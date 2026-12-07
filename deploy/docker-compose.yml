@@ -1,0 +1,24 @@
+services:
+  kumod:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    container_name: kumobot-kumod
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      RUST_LOG: "${RUST_LOG:-info}"
+      KUMO_MASTER_KEY: "${KUMO_MASTER_KEY:?Set KUMO_MASTER_KEY before starting kumod}"
+    volumes:
+      - kumobot_data:/data
+      - ../plugins:/app/plugins:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8787/api/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  kumobot_data:

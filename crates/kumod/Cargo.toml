@@ -1,0 +1,16 @@
+[package]
+name = "kumod"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "KumoBot 24/7 background micro-kernel daemon"
+
+[dependencies]
+kumo-proto = { workspace = true }
+kumo-luau = { workspace = true }
+kumo-core = { workspace = true }
+tokio = { workspace = true }
+clap = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+anyhow = { workspace = true }

@@ -1,0 +1,252 @@
+import type {
+  ApprovalRequest,
+  BotProfile,
+  CreateBotRequest,
+  CreateSessionRequest,
+  DecideApprovalRequest,
+  DecideApprovalResponse,
+  EventEnvelope,
+  HealthResponse,
+  McpServerSummary,
+  MessageDto,
+  PluginSummary,
+  SendMessageRequest,
+  SendMessageResponse,
+  SessionSummary,
+  SetVaultKeyRequest,
+  TelemetrySummary,
+  UiActionRequest,
+  UiActionResponse,
+  UiPanel,
+  UpdateBotRequest,
+  VaultKeyEntry,
+} from "../generated";
+import { normalizeBaseUrl } from "./storage";
+
+export class ApiError extends Error {
+  status: number;
+  bodyText: string;
+
+  constructor(status: number, message: string, bodyText = "") {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.bodyText = bodyText;
+  }
+}
+
+export interface CancelSessionResponse {
+  session_id?: string;
+  cancelled?: boolean;
+}
+
+export class KumoApiClient {
+  private baseUrl: string;
+
+  constructor(baseUrl = "") {
+    this.baseUrl = normalizeBaseUrl(baseUrl);
+  }
+
+  setBaseUrl(baseUrl: string): void {
+    this.baseUrl = normalizeBaseUrl(baseUrl);
+  }
+
+  getBaseUrl(): string {
+    return this.baseUrl;
+  }
+
+  private buildUrl(path: string): string {
+    const cleanPath = path.startsWith("/") ? path : `/${path}`;
+    return `${this.baseUrl}${cleanPath}`;
+  }
+
+  private async request<T>(
+    path: string,
+    init: RequestInit = {},
+    timeoutMs = 10000
+  ): Promise<T> {
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+
+    try {
+      const headers = new Headers(init.headers);
+      if (init.body && !headers.has("Content-Type")) {
+        headers.set("Content-Type", "application/json");
+      }
+
+      const response = await fetch(this.buildUrl(path), {
+        ...init,
+        headers,
+        signal: controller.signal,
+      });
+
+      const text = await response.text();
+      if (!response.ok) {
+        let message = `${response.status} ${response.statusText}`;
+        if (text) {
+          try {
+            const parsed = JSON.parse(text) as { error?: string; message?: string };
+            message = parsed.error ?? parsed.message ?? text;
+          } catch {
+            message = text;
+          }
+        }
+        throw new ApiError(response.status, message, text);
+      }
+
+      if (!text) {
+        return undefined as T;
+      }
+      return JSON.parse(text) as T;
+    } finally {
+      window.clearTimeout(timer);
+    }
+  }
+
+  getHealth(): Promise<HealthResponse> {
+    return this.request<HealthResponse>("/api/health", { method: "GET" }, 5000);
+  }
+
+  listBots(): Promise<BotProfile[]> {
+    return this.request<BotProfile[]>("/api/bots", { method: "GET" });
+  }
+
+  createBot(payload: CreateBotRequest): Promise<BotProfile> {
+    return this.request<BotProfile>("/api/bots", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  updateBot(botId: string, payload: UpdateBotRequest): Promise<BotProfile> {
+    return this.request<BotProfile>(`/api/bots/${encodeURIComponent(botId)}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  listSessions(): Promise<SessionSummary[]> {
+    return this.request<SessionSummary[]>("/api/sessions", { method: "GET" });
+  }
+
+  createSession(payload: CreateSessionRequest): Promise<SessionSummary> {
+    return this.request<SessionSummary>("/api/sessions", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  listMessages(sessionId: string): Promise<MessageDto[]> {
+    return this.request<MessageDto[]>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/messages`,
+      { method: "GET" }
+    );
+  }
+
+  sendMessage(
+    sessionId: string,
+    payload: SendMessageRequest
+  ): Promise<SendMessageResponse> {
+    return this.request<SendMessageResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/messages`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    );
+  }
+
+  cancelSession(sessionId: string): Promise<CancelSessionResponse> {
+    return this.request<CancelSessionResponse>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/cancel`,
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      }
+    );
+  }
+
+  listEvents(since: number): Promise<EventEnvelope[]> {
+    return this.request<EventEnvelope[]>(
+      `/api/events?since=${encodeURIComponent(String(since))}`,
+      { method: "GET" }
+    );
+  }
+
+  listApprovals(): Promise<ApprovalRequest[]> {
+    return this.request<ApprovalRequest[]>("/api/approvals", { method: "GET" });
+  }
+
+  decideApproval(
+    approvalId: string,
+    payload: DecideApprovalRequest
+  ): Promise<DecideApprovalResponse> {
+    return this.request<DecideApprovalResponse>(
+      `/api/approvals/${encodeURIComponent(approvalId)}/decide`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    );
+  }
+
+  listPlugins(): Promise<PluginSummary[]> {
+    return this.request<PluginSummary[]>("/api/plugins", { method: "GET" });
+  }
+
+  reloadPlugin(pluginId: string): Promise<PluginSummary> {
+    return this.request<PluginSummary>(
+      `/api/plugins/${encodeURIComponent(pluginId)}/reload`,
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      }
+    );
+  }
+
+  approvePlugin(pluginId: string): Promise<PluginSummary> {
+    return this.request<PluginSummary>(
+      `/api/plugins/${encodeURIComponent(pluginId)}/approve`,
+      {
+        method: "POST",
+        body: JSON.stringify({}),
+      }
+    );
+  }
+
+  listUiPanels(): Promise<UiPanel[]> {
+    return this.request<UiPanel[]>("/api/ui/panels", { method: "GET" });
+  }
+
+  dispatchUiAction(
+    panelId: string,
+    payload: UiActionRequest
+  ): Promise<UiActionResponse> {
+    return this.request<UiActionResponse>(
+      `/api/ui/panels/${encodeURIComponent(panelId)}/action`,
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    );
+  }
+
+  listVaultKeys(): Promise<VaultKeyEntry[]> {
+    return this.request<VaultKeyEntry[]>("/api/vault/keys", { method: "GET" });
+  }
+
+  setVaultKey(payload: SetVaultKeyRequest): Promise<VaultKeyEntry> {
+    return this.request<VaultKeyEntry>("/api/vault/keys", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    });
+  }
+
+  listMcpServers(): Promise<McpServerSummary[]> {
+    return this.request<McpServerSummary[]>("/api/mcp/servers", { method: "GET" });
+  }
+
+  getTelemetry(): Promise<TelemetrySummary> {
+    return this.request<TelemetrySummary>("/api/telemetry", { method: "GET" });
+  }
+}

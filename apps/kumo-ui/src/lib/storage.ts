@@ -1,0 +1,145 @@
+export type ThemeMode = "dark" | "light";
+
+export interface DaemonProfile {
+  id: string;
+  label: string;
+  baseUrl: string;
+  kind: "local" | "remote";
+}
+
+export interface ConnectionSettings {
+  activeProfileId: string;
+  profiles: DaemonProfile[];
+}
+
+const KEYS = {
+  connection: "kumo_ui_connection_v1",
+  theme: "kumo_ui_theme_v1",
+  mobilePreview: "kumo_ui_mobile_preview_v1",
+  eventCursorPrefix: "kumo_ui_event_cursor_v1:",
+} as const;
+
+export const DEFAULT_PROFILES: DaemonProfile[] = [
+  {
+    id: "local",
+    label: "Local Daemon",
+    baseUrl: "",
+    kind: "local",
+  },
+  {
+    id: "remote-vps",
+    label: "Remote VPS",
+    baseUrl: "https://kumo.example.ts.net",
+    kind: "remote",
+  },
+];
+
+export function normalizeBaseUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  return trimmed.replace(/\/+$/, "");
+}
+
+export function loadConnectionSettings(): ConnectionSettings {
+  try {
+    const raw = localStorage.getItem(KEYS.connection);
+    if (!raw) {
+      return {
+        activeProfileId: "local",
+        profiles: DEFAULT_PROFILES,
+      };
+    }
+    const parsed = JSON.parse(raw) as Partial<ConnectionSettings>;
+    const profiles =
+      Array.isArray(parsed.profiles) && parsed.profiles.length > 0
+        ? parsed.profiles
+        : DEFAULT_PROFILES;
+    const activeProfileId =
+      typeof parsed.activeProfileId === "string" &&
+      profiles.some((p) => p.id === parsed.activeProfileId)
+        ? parsed.activeProfileId
+        : profiles[0].id;
+    return { activeProfileId, profiles };
+  } catch {
+    return {
+      activeProfileId: "local",
+      profiles: DEFAULT_PROFILES,
+    };
+  }
+}
+
+export function saveConnectionSettings(settings: ConnectionSettings): void {
+  try {
+    localStorage.setItem(KEYS.connection, JSON.stringify(settings));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function getActiveBaseUrl(settings: ConnectionSettings): string {
+  const active = settings.profiles.find((p) => p.id === settings.activeProfileId);
+  return normalizeBaseUrl(active?.baseUrl ?? "");
+}
+
+export function loadEventCursor(baseUrl: string): number {
+  try {
+    const key = KEYS.eventCursorPrefix + (normalizeBaseUrl(baseUrl) || "same-origin");
+    const raw = localStorage.getItem(key);
+    if (!raw) return 0;
+    const n = Number(raw);
+    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function saveEventCursor(baseUrl: string, eventId: number): void {
+  try {
+    const key = KEYS.eventCursorPrefix + (normalizeBaseUrl(baseUrl) || "same-origin");
+    localStorage.setItem(key, String(Math.max(0, Math.floor(eventId))));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function clearEventCursor(baseUrl: string): void {
+  try {
+    const key = KEYS.eventCursorPrefix + (normalizeBaseUrl(baseUrl) || "same-origin");
+    localStorage.removeItem(key);
+  } catch {
+    // Ignore
+  }
+}
+
+export function loadThemeMode(): ThemeMode {
+  try {
+    const raw = localStorage.getItem(KEYS.theme);
+    return raw === "light" ? "light" : "dark";
+  } catch {
+    return "dark";
+  }
+}
+
+export function saveThemeMode(theme: ThemeMode): void {
+  try {
+    localStorage.setItem(KEYS.theme, theme);
+  } catch {
+    // Ignore
+  }
+}
+
+export function loadMobilePreview(): boolean {
+  try {
+    return localStorage.getItem(KEYS.mobilePreview) === "true";
+  } catch {
+    return false;
+  }
+}
+
+export function saveMobilePreview(enabled: boolean): void {
+  try {
+    localStorage.setItem(KEYS.mobilePreview, String(enabled));
+  } catch {
+    // Ignore
+  }
+}

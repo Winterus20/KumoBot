@@ -1,0 +1,11 @@
+[package]
+name = "kumo-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Frozen shared DTOs, events, and TypeScript contract definitions for KumoBot"
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }
+ts-rs = { workspace = true }

@@ -1,0 +1,120 @@
+@import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+  }
+}
+
+.kumo-markdown h1,
+.kumo-markdown h2,
+.kumo-markdown h3,
+.kumo-markdown h4 {
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  margin-top: 0.75em;
+  margin-bottom: 0.35em;
+}
+
+.kumo-markdown h1 {
+  font-size: 1.125rem;
+}
+
+.kumo-markdown h2 {
+  font-size: 1rem;
+}
+
+.kumo-markdown h3 {
+  font-size: 0.925rem;
+}
+
+.kumo-markdown p {
+  margin-top: 0.35em;
+  margin-bottom: 0.35em;
+}
+
+.kumo-markdown p:first-child {
+  margin-top: 0;
+}
+
+.kumo-markdown p:last-child {
+  margin-bottom: 0;
+}
+
+.kumo-markdown ul,
+.kumo-markdown ol {
+  margin: 0.45em 0;
+  padding-left: 1.25rem;
+}
+
+.kumo-markdown ul {
+  list-style-type: disc;
+}
+
+.kumo-markdown ol {
+  list-style-type: decimal;
+}
+
+.kumo-markdown li + li {
+  margin-top: 0.2em;
+}
+
+.kumo-markdown blockquote {
+  margin: 0.5em 0;
+  border-left: 3px solid rgb(14 165 233 / 0.5);
+  padding-left: 0.75rem;
+  opacity: 0.85;
+}
+
+.kumo-markdown code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.85em;
+  border-radius: 0.35rem;
+  padding: 0.1rem 0.35rem;
+  background-color: rgb(113 113 122 / 0.15);
+}
+
+.kumo-markdown pre {
+  margin: 0.6em 0;
+  overflow-x: auto;
+  border-radius: 0.65rem;
+  padding: 0.75rem 0.9rem;
+  background-color: rgb(9 9 11 / 0.92);
+  color: rgb(244 244 245);
+  border: 1px solid rgb(39 39 42);
+}
+
+.kumo-markdown pre code {
+  background-color: transparent;
+  padding: 0;
+  font-size: 0.78rem;
+  color: inherit;
+}
+
+.kumo-markdown table {
+  width: 100%;
+  margin: 0.6em 0;
+  border-collapse: collapse;
+  font-size: 0.8rem;
+}
+
+.kumo-markdown th,
+.kumo-markdown td {
+  border: 1px solid rgb(113 113 122 / 0.25);
+  padding: 0.35rem 0.6rem;
+  text-align: left;
+}
+
+.kumo-markdown th {
+  font-weight: 600;
+  background-color: rgb(113 113 122 / 0.1);
+}
+
+.kumo-markdown a {
+  color: rgb(14 165 233);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}

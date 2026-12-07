@@ -34,13 +34,13 @@ Kullanıcı bilgisayarında Node.js, Python veya Rust kurulu olmadan ajanların 
 ### 3. Neden `remoc` ve Özel Dış RPC Protokolü Elendi? (Luau + Standart MCP/ACP)
 Başlangıçta Rust eklentileri için `remoc`, dış dünya için `JSON-RPC` + `mcp-bridge` düşünülüyordu; iki aşamalı sadeleştirmeyle **özel dış süreç RPC protokolü tamamen kaldırıldı**:
 
-1. **KumoBot'a özel her şey Luau'da birleşir:** `kumo.http` ve `kumo.ws` host API'leri sayesinde yalnızca hafıza/kanca/UI değil, Telegram/Discord gibi kanallar ve REST araçları da tek bir Luau sisteminde yazılabilir. Böylece iki kişilik ekip hem Luau API'si hem de özel dış süreç JSON-RPC protokolü (`kumo-plugin-sdk`) tasarlayıp bakımını yapmak zorunda kalmaz.
+1. **KumoBot'a özel her şey Luau'da birleşir:** `kumo.http` ve `kumo.ws` host API'leri sayesinde yalnızca hafıza/kanca/UI değil, Telegram/Discord gibi kanallar ve REST araçları da tek bir Luau sisteminde yazılabilir. Böylece tek kişilik geliştirici hem Luau API'si hem de özel dış süreç JSON-RPC protokolü (`kumo-plugin-sdk`) tasarlayıp bakımını yapmak zorunda kalmaz.
 2. **Ağır/native ve 3. parti araçlar için standart MCP + ACP yeterlidir:** Yerel ses/video (FFmpeg/Whisper), tarayıcı (Playwright) veya ağır Rust/Python SDK'sı isteyen işler özel bir KumoBot protokolü yerine **standart MCP sunucusu** olarak bağlanır (böylece geliştiricinin yazdığı araç tüm MCP ekosisteminde de çalışır). Harici CLI ajanları ise zaten standart **ACP (JSON-RPC 2.0)** konuşur.
 3. **Neden `remoc`, `tarpc`, `tonic` veya dinamik kütüphane (`.so`/`.dylib`) değil?**
    - `remoc`: Yalnızca Rust-to-Rust çalışır; MCP/ACP ile çift protokol ve bridge yükü yaratır. Yerel JSON-RPC (~0.2 ms) vs ikili IPC (~0.02 ms) farkı LLM süresi (1–10 sn) yanında görünmezdir.
    - `.so`/`.dylib`: Rust'ta sabit ABI olmadığı için sürüm uyumsuzluğu ve çökme riski yaratır.
    - `tarpc`: Varsayılan `bincode` şema evrimine (yeni alan ekleme) kırılgan.
-   - `tonic` (gRPC): `.proto` ve kod üretimi iki kişilik ekip için gereksiz ağırlık.
+   - `tonic` (gRPC): `.proto` ve kod üretimi tek kişilik geliştirici için gereksiz ağırlık.
 
 ### 4. WASM (Wasmtime + WIT) Rolü
 - Zed, OpenFang ve IronClaw gibi projeler katı sandbox için Wasmtime + WIT kullanıyor; ancak WASM içinde doğrudan shell, soket, Telegram bağlantısı veya CLI süreç yönetimi yok, ayrıca ajanların anında kod yazıp yüklemesi için derleme/toolchain sürtünmesi yüksek.

@@ -1,0 +1,1675 @@
+//! Thin agent state-machine loop, streaming, cancellation, loop breaker, and tool dispatch.
+
+mod tools;
+
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::Utc;
+use kumo_proto::{
+    ApprovalKind, ApprovalStatus, BotProfile, BotRole, CreateSessionRequest, EventEnvelope,
+    EventKind, HookDecision, HookPoint, MessageRole, ProviderKind, SendMessageResponse,
+    ToolCallDto,
+};
+use serde_json::json;
+use thiserror::Error;
+use tokio::sync::{Notify, broadcast, mpsc};
+use uuid::Uuid;
+
+use crate::bots::{
+    BotError, BotManager, format_roster_update, primary_management_tool_defs, validate_delegation,
+};
+use crate::hooks::{HookError, PluginManager};
+use crate::memory::{MemoryEngine, MemoryError};
+use crate::provider::{
+    AnthropicProvider, ChatMessage, ChatToolDef, ModelProvider, MockProvider, OpenAiCompatProvider,
+    ProviderError, ProviderRequest, ProviderStreamChunk, StreamAccumulator,
+};
+use crate::security::{ApprovalGate, SecurityError, Vault};
+use crate::store::{Db, NewMessage, StoreError, UsageRecord};
+
+pub use tools::{builtin_tool_defs, resolve_workspace_path};
+
+/// Pluggable external tool provider (implemented by `mcp::McpManager` without circular imports).
+#[async_trait]
+pub trait ExternalToolProvider: Send + Sync {
+    async fn list_tools(&self) -> Vec<ChatToolDef>;
+    async fn call_tool(&self, name: &str, args: serde_json::Value) -> anyhow::Result<String>;
+}
+
+/// Runtime configuration for [`AgentLoop`].
+#[derive(Debug, Clone)]
+pub struct AgentConfig {
+    pub max_iterations: usize,
+    pub max_identical_tool_calls: usize,
+    pub approval_wait_timeout: Duration,
+    pub enable_prompt_cache: bool,
+    pub max_tokens: Option<u32>,
+    pub temperature: Option<f32>,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            max_iterations: 25,
+            max_identical_tool_calls: 3,
+            approval_wait_timeout: Duration::from_secs(300),
+            enable_prompt_cache: true,
+            max_tokens: Some(4096),
+            temperature: None,
+        }
+    }
+}
+
+/// Errors returned by [`AgentLoop`].
+#[derive(Debug, Error)]
+pub enum AgentError {
+    #[error("store error: {0}")]
+    Store(#[from] StoreError),
+    #[error("security error: {0}")]
+    Security(#[from] SecurityError),
+    #[error("hook error: {0}")]
+    Hook(#[from] HookError),
+    #[error("memory error: {0}")]
+    Memory(#[from] MemoryError),
+    #[error("bot error: {0}")]
+    Bot(#[from] BotError),
+    #[error("provider error: {0}")]
+    Provider(#[from] ProviderError),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("session '{0}' not found")]
+    SessionNotFound(String),
+    #[error("bot '{0}' not found")]
+    BotNotFound(String),
+    #[error("missing API key '{0}' in Vault for provider")]
+    MissingProviderKey(String),
+    #[error("turn '{0}' was cancelled")]
+    Cancelled(String),
+    #[error("turn blocked by hook '{hook}': {reason}")]
+    BlockedByHook { hook: String, reason: String },
+    #[error("infinite-loop breaker tripped: {0}")]
+    LoopBroken(String),
+}
+
+pub type AgentResult<T> = Result<T, AgentError>;
+
+#[derive(Clone, Default)]
+struct CancelToken {
+    flag: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl CancelToken {
+    fn cancel(&self) {
+        self.flag.store(true, Ordering::SeqCst);
+        self.notify.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.flag.load(Ordering::SeqCst)
+    }
+
+    async fn cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+struct TurnContext {
+    session_id: String,
+    bot: BotProfile,
+    turn_id: String,
+    delegation_depth: u32,
+    cancel: CancelToken,
+}
+
+struct ActiveTurnGuard {
+    session_id: String,
+    turn_id: String,
+    active_cancels: Arc<Mutex<HashMap<String, (String, CancelToken)>>>,
+}
+
+impl Drop for ActiveTurnGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.active_cancels.lock() {
+            if let Some((active_turn_id, _)) = guard.get(&self.session_id) {
+                if active_turn_id == &self.turn_id {
+                    guard.remove(&self.session_id);
+                }
+            }
+        }
+    }
+}
+
+struct AgentLoopInner {
+    db: Db,
+    vault: Vault,
+    approval_gate: ApprovalGate,
+    plugin_manager: PluginManager,
+    memory: MemoryEngine,
+    bot_manager: BotManager,
+    event_tx: broadcast::Sender<EventEnvelope>,
+    workspace_root: PathBuf,
+    config: AgentConfig,
+    external_tools: RwLock<Option<Arc<dyn ExternalToolProvider>>>,
+    custom_providers: RwLock<HashMap<String, Arc<dyn ModelProvider>>>,
+    system_updates: Mutex<HashMap<String, VecDeque<String>>>,
+    active_cancels: Arc<Mutex<HashMap<String, (String, CancelToken)>>>,
+    session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// Core agent state-machine turn loop.
+#[derive(Clone)]
+pub struct AgentLoop {
+    inner: Arc<AgentLoopInner>,
+}
+
+impl AgentLoop {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        db: Db,
+        vault: Vault,
+        approval_gate: ApprovalGate,
+        plugin_manager: PluginManager,
+        memory: MemoryEngine,
+        bot_manager: BotManager,
+        event_tx: broadcast::Sender<EventEnvelope>,
+        workspace_root: impl Into<PathBuf>,
+        config: AgentConfig,
+    ) -> Self {
+        Self {
+            inner: Arc::new(AgentLoopInner {
+                db,
+                vault,
+                approval_gate,
+                plugin_manager,
+                memory,
+                bot_manager,
+                event_tx,
+                workspace_root: workspace_root.into(),
+                config,
+                external_tools: RwLock::new(None),
+                custom_providers: RwLock::new(HashMap::new()),
+                system_updates: Mutex::new(HashMap::new()),
+                active_cancels: Arc::new(Mutex::new(HashMap::new())),
+                session_locks: Mutex::new(HashMap::new()),
+            }),
+        }
+    }
+
+    pub fn set_external_tools(&self, provider: Arc<dyn ExternalToolProvider>) {
+        if let Ok(mut guard) = self.inner.external_tools.write() {
+            *guard = Some(provider);
+        }
+    }
+
+    /// Registers a custom `ModelProvider` keyed by bot ID or provider alias (e.g. `"mock"`).
+    pub fn register_provider(&self, key: impl Into<String>, provider: Arc<dyn ModelProvider>) {
+        if let Ok(mut guard) = self.inner.custom_providers.write() {
+            guard.insert(key.into(), provider);
+        }
+    }
+
+    /// Enqueues a `<system-update>` notification to be appended at the tail of the next LLM
+    /// request for `session_id` (preserving the fixed system prompt prefix for prompt cache).
+    pub fn push_system_update(&self, session_id: &str, text: impl Into<String>) {
+        if let Ok(mut guard) = self.inner.system_updates.lock() {
+            guard
+                .entry(session_id.to_string())
+                .or_default()
+                .push_back(text.into());
+        }
+    }
+
+    /// Signals an active turn on `session_id` to cancel immediately.
+    pub fn cancel_session(&self, session_id: &str) -> bool {
+        if let Ok(guard) = self.inner.active_cancels.lock() {
+            if let Some((_, token)) = guard.get(session_id) {
+                token.cancel();
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn active_session_count(&self) -> u32 {
+        self.inner
+            .active_cancels
+            .lock()
+            .map(|g| g.len() as u32)
+            .unwrap_or(0)
+    }
+
+    /// Runs a complete user turn to completion and returns `SendMessageResponse`.
+    pub async fn run_turn(
+        &self,
+        session_id: &str,
+        user_text: &str,
+    ) -> AgentResult<SendMessageResponse> {
+        self.run_turn_with_options(session_id, user_text, None, 0)
+            .await
+    }
+
+    /// Runs a complete user turn with an optional bot override and delegation depth.
+    pub async fn run_turn_with_options(
+        &self,
+        session_id: &str,
+        user_text: &str,
+        bot_id_override: Option<&str>,
+        delegation_depth: u32,
+    ) -> AgentResult<SendMessageResponse> {
+        let session_lock = self.session_mutex(session_id);
+        let _seq_guard = session_lock.lock().await;
+
+        let (bot, user_msg_id, turn_id, cancel) = self
+            .prepare_turn(session_id, user_text, bot_id_override)
+            .await?;
+
+        let _active_guard = ActiveTurnGuard {
+            session_id: session_id.to_string(),
+            turn_id: turn_id.clone(),
+            active_cancels: Arc::clone(&self.inner.active_cancels),
+        };
+
+        self.execute_turn_loop(TurnContext {
+            session_id: session_id.to_string(),
+            bot,
+            turn_id: turn_id.clone(),
+            delegation_depth,
+            cancel,
+        }, user_text)
+        .await?;
+
+        Ok(SendMessageResponse {
+            session_id: session_id.to_string(),
+            user_message_id: user_msg_id,
+            turn_id,
+            accepted: true,
+        })
+    }
+
+    /// Persists the user message, registers the cancellation handle, spawns the turn on Tokio,
+    /// and returns `SendMessageResponse` immediately for non-blocking HTTP streaming.
+    pub async fn start_turn(
+        &self,
+        session_id: &str,
+        user_text: &str,
+        bot_id_override: Option<String>,
+    ) -> AgentResult<SendMessageResponse> {
+        let session_lock = self.session_mutex(session_id);
+        let (bot, user_msg_id, turn_id, cancel) = self
+            .prepare_turn(session_id, user_text, bot_id_override.as_deref())
+            .await?;
+
+        let agent = self.clone();
+        let sess_owned = session_id.to_string();
+        let user_text_owned = user_text.to_string();
+        let turn_id_owned = turn_id.clone();
+
+        tokio::spawn(async move {
+            let _seq_guard = session_lock.lock().await;
+            let _active_guard = ActiveTurnGuard {
+                session_id: sess_owned.clone(),
+                turn_id: turn_id_owned.clone(),
+                active_cancels: Arc::clone(&agent.inner.active_cancels),
+            };
+            if let Err(err) = agent
+                .execute_turn_loop(
+                    TurnContext {
+                        session_id: sess_owned.clone(),
+                        bot,
+                        turn_id: turn_id_owned.clone(),
+                        delegation_depth: 0,
+                        cancel,
+                    },
+                    &user_text_owned,
+                )
+                .await
+            {
+                if !matches!(err, AgentError::Cancelled(_) | AgentError::LoopBroken(_)) {
+                    agent
+                        .emit_persisted_event(
+                            Some(&sess_owned),
+                            &EventKind::TurnError {
+                                turn_id: turn_id_owned,
+                                error: err.to_string(),
+                            },
+                        )
+                        .await;
+                }
+            }
+        });
+
+        Ok(SendMessageResponse {
+            session_id: session_id.to_string(),
+            user_message_id: user_msg_id,
+            turn_id,
+            accepted: true,
+        })
+    }
+
+    fn session_mutex(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = self
+            .inner
+            .session_locks
+            .lock()
+            .expect("session_locks mutex");
+        Arc::clone(
+            guard
+                .entry(session_id.to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
+        )
+    }
+
+    async fn prepare_turn(
+        &self,
+        session_id: &str,
+        user_text: &str,
+        bot_id_override: Option<&str>,
+    ) -> AgentResult<(BotProfile, String, String, CancelToken)> {
+        let session = self
+            .inner
+            .db
+            .get_session(session_id)
+            .await?
+            .ok_or_else(|| AgentError::SessionNotFound(session_id.to_string()))?;
+
+        let target_bot_id = bot_id_override.unwrap_or(&session.bot_id);
+        let bot = self
+            .inner
+            .db
+            .get_bot(target_bot_id)
+            .await?
+            .ok_or_else(|| AgentError::BotNotFound(target_bot_id.to_string()))?;
+
+        let user_msg = self
+            .inner
+            .db
+            .append_message(NewMessage {
+                id: None,
+                session_id: session_id.to_string(),
+                role: MessageRole::User,
+                content_text: user_text.to_string(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                token_count: estimate_tokens(user_text),
+                raw_artifact_path: None,
+            })
+            .await?;
+
+        let turn_id = format!("turn_{}", Uuid::new_v4().simple());
+        let cancel = CancelToken::default();
+        if let Ok(mut guard) = self.inner.active_cancels.lock() {
+            if let Some((_, prev)) = guard.insert(
+                session_id.to_string(),
+                (turn_id.clone(), cancel.clone()),
+            ) {
+                prev.cancel();
+            }
+        }
+
+        Ok((bot, user_msg.id, turn_id, cancel))
+    }
+
+    async fn execute_turn_loop(
+        &self,
+        ctx: TurnContext,
+        initial_user_text: &str,
+    ) -> AgentResult<String> {
+        let mut prev_call_signature: Option<String> = None;
+        let mut consecutive_identical: usize = 0;
+
+        for _iteration in 0..self.inner.config.max_iterations {
+            if ctx.cancel.is_cancelled() {
+                return self.handle_cancellation(&ctx).await;
+            }
+
+            let queued_updates = self.drain_system_updates(&ctx.session_id);
+            let built = self
+                .inner
+                .memory
+                .build_context(
+                    &ctx.session_id,
+                    &ctx.bot.id,
+                    initial_user_text,
+                    &queued_updates,
+                )
+                .await?;
+
+            let tools = self.collect_tools_for_bot(&ctx.bot).await;
+            let provider = self.resolve_provider(&ctx.bot)?;
+
+            let mut req = ProviderRequest {
+                model: ctx.bot.model.clone(),
+                // Fixed system prompt prefix: NEVER mutated with dynamic memory/plugins/roster!
+                system_prompt: ctx.bot.system_prompt.clone(),
+                messages: built.messages,
+                tools,
+                max_tokens: self.inner.config.max_tokens,
+                temperature: self.inner.config.temperature,
+                enable_prompt_cache: self.inner.config.enable_prompt_cache,
+            };
+
+            // on_before_model hook
+            let before_payload = serde_json::json!({
+                "session_id": ctx.session_id,
+                "bot_id": ctx.bot.id,
+                "turn_id": ctx.turn_id,
+                "model": req.model,
+                "messages": req.messages,
+            });
+            match self
+                .inner
+                .plugin_manager
+                .invoke_hook_pipeline(HookPoint::OnBeforeModel, before_payload, |_p| async {
+                    Ok(HookDecision::Continue)
+                })
+                .await?
+            {
+                HookDecision::Continue => {}
+                HookDecision::Block { reason } => {
+                    self.emit_persisted_event(
+                        Some(&ctx.session_id),
+                        &EventKind::TurnError {
+                            turn_id: ctx.turn_id.clone(),
+                            error: format!("Blocked by on_before_model: {reason}"),
+                        },
+                    )
+                    .await;
+                    return Err(AgentError::BlockedByHook {
+                        hook: "on_before_model".into(),
+                        reason,
+                    });
+                }
+                HookDecision::Modify { payload } => {
+                    if let Some(msgs_val) = payload.get("messages") {
+                        if let Ok(msgs) =
+                            serde_json::from_value::<Vec<ChatMessage>>(msgs_val.clone())
+                        {
+                            req.messages = msgs;
+                        }
+                    }
+                }
+            }
+
+            // Stream completion from ModelProvider with instant cancellation support.
+            let (chunk_tx, mut chunk_rx) = mpsc::channel::<ProviderStreamChunk>(64);
+            let req_for_task = req.clone();
+            let provider_clone = Arc::clone(&provider);
+            let stream_task = tokio::spawn(async move {
+                provider_clone.stream_chat(req_for_task, chunk_tx).await
+            });
+
+            let mut acc = StreamAccumulator::default();
+            loop {
+                tokio::select! {
+                    _ = ctx.cancel.cancelled() => {
+                        stream_task.abort();
+                        return self.handle_cancellation(&ctx).await;
+                    }
+                    maybe_chunk = chunk_rx.recv() => {
+                        match maybe_chunk {
+                            Some(chunk) => {
+                                if let ProviderStreamChunk::TextDelta { ref text } = chunk {
+                                    self.emit_ephemeral_event(
+                                        Some(ctx.session_id.clone()),
+                                        EventKind::TextDelta {
+                                            turn_id: ctx.turn_id.clone(),
+                                            delta: text.clone(),
+                                        },
+                                    );
+                                }
+                                acc.push(chunk);
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+
+            if ctx.cancel.is_cancelled() {
+                return self.handle_cancellation(&ctx).await;
+            }
+
+            match stream_task.await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => return Err(AgentError::Provider(err)),
+                Err(join_err) => {
+                    if join_err.is_cancelled() {
+                        return self.handle_cancellation(&ctx).await;
+                    }
+                    return Err(AgentError::Provider(ProviderError::MockError(
+                        join_err.to_string(),
+                    )));
+                }
+            }
+
+            let usage = acc.usage.clone();
+            let mut assistant_text = std::mem::take(&mut acc.text);
+            let mut tool_calls = acc.into_tool_calls();
+
+            // on_after_model hook
+            let after_payload = serde_json::json!({
+                "session_id": ctx.session_id,
+                "bot_id": ctx.bot.id,
+                "turn_id": ctx.turn_id,
+                "text": assistant_text,
+                "tool_calls": tool_calls,
+            });
+            match self
+                .inner
+                .plugin_manager
+                .invoke_hook_pipeline(HookPoint::OnAfterModel, after_payload, |_p| async {
+                    Ok(HookDecision::Continue)
+                })
+                .await?
+            {
+                HookDecision::Continue => {}
+                HookDecision::Block { reason } => {
+                    self.emit_persisted_event(
+                        Some(&ctx.session_id),
+                        &EventKind::TurnError {
+                            turn_id: ctx.turn_id.clone(),
+                            error: format!("Blocked by on_after_model: {reason}"),
+                        },
+                    )
+                    .await;
+                    return Err(AgentError::BlockedByHook {
+                        hook: "on_after_model".into(),
+                        reason,
+                    });
+                }
+                HookDecision::Modify { payload } => {
+                    if let Some(t) = payload.get("text").and_then(|v| v.as_str()) {
+                        assistant_text = t.to_string();
+                    }
+                    if let Some(tcs) = payload.get("tool_calls") {
+                        if let Ok(parsed) = serde_json::from_value::<Vec<ToolCallDto>>(tcs.clone())
+                        {
+                            tool_calls = parsed;
+                        }
+                    }
+                }
+            }
+
+            if usage.prompt_tokens > 0 || usage.completion_tokens > 0 || usage.cached_tokens > 0 {
+                let cost = if ctx.bot.provider == ProviderKind::Mock {
+                    0.0
+                } else {
+                    (usage.prompt_tokens as f64 * 0.000_003)
+                        + (usage.completion_tokens as f64 * 0.000_015)
+                        + (usage.cached_tokens as f64 * 0.000_000_3)
+                };
+                let _ = self
+                    .inner
+                    .db
+                    .record_usage(UsageRecord {
+                        session_id: Some(ctx.session_id.clone()),
+                        bot_id: Some(ctx.bot.id.clone()),
+                        provider: format!("{:?}", ctx.bot.provider),
+                        model: ctx.bot.model.clone(),
+                        prompt_tokens: usage.prompt_tokens,
+                        completion_tokens: usage.completion_tokens,
+                        cached_tokens: usage.cached_tokens,
+                        estimated_cost_usd: cost,
+                    })
+                    .await;
+            }
+
+            let assistant_msg = self
+                .inner
+                .db
+                .append_message(NewMessage {
+                    id: None,
+                    session_id: ctx.session_id.clone(),
+                    role: MessageRole::Assistant,
+                    content_text: assistant_text.clone(),
+                    tool_calls: tool_calls.clone(),
+                    tool_call_id: None,
+                    token_count: (usage.completion_tokens as u32)
+                        .max(estimate_tokens(&assistant_text)),
+                    raw_artifact_path: None,
+                })
+                .await?;
+
+            if tool_calls.is_empty() {
+                let turn_end_payload = serde_json::json!({
+                    "session_id": ctx.session_id,
+                    "bot_id": ctx.bot.id,
+                    "turn_id": ctx.turn_id,
+                    "response_text": assistant_text,
+                    "assistant_message": assistant_msg,
+                });
+                let _ = self
+                    .inner
+                    .plugin_manager
+                    .invoke_hook_pipeline(HookPoint::OnTurnEnd, turn_end_payload, |_p| async {
+                        Ok(HookDecision::Continue)
+                    })
+                    .await;
+
+                let _ = self
+                    .inner
+                    .memory
+                    .maybe_compact(&ctx.session_id, &ctx.bot.id)
+                    .await;
+
+                self.emit_persisted_event(
+                    Some(&ctx.session_id),
+                    &EventKind::TurnCompleted {
+                        turn_id: ctx.turn_id.clone(),
+                        message: assistant_msg,
+                    },
+                )
+                .await;
+
+                return Ok(assistant_text);
+            }
+
+            // Infinite-loop breaker: detect consecutive identical tool-call batches.
+            let sig = tool_batch_signature(&tool_calls);
+            if prev_call_signature.as_deref() == Some(sig.as_str()) {
+                consecutive_identical += 1;
+            } else {
+                prev_call_signature = Some(sig);
+                consecutive_identical = 1;
+            }
+
+            if consecutive_identical >= self.inner.config.max_identical_tool_calls {
+                let err_msg = format!(
+                    "infinite-loop breaker tripped after {consecutive_identical} identical tool calls"
+                );
+                self.emit_persisted_event(
+                    Some(&ctx.session_id),
+                    &EventKind::TurnError {
+                        turn_id: ctx.turn_id.clone(),
+                        error: err_msg.clone(),
+                    },
+                )
+                .await;
+                return Err(AgentError::LoopBroken(err_msg));
+            }
+
+            // Execute each tool call sequentially in this turn step.
+            for tc in tool_calls {
+                if ctx.cancel.is_cancelled() {
+                    return self.handle_cancellation(&ctx).await;
+                }
+
+                self.emit_persisted_event(
+                    Some(&ctx.session_id),
+                    &EventKind::ToolCallStart {
+                        turn_id: ctx.turn_id.clone(),
+                        tool_call: tc.clone(),
+                    },
+                )
+                .await;
+
+                let (output, is_error) = self.execute_single_tool(&ctx, &tc).await?;
+
+                self.inner
+                    .db
+                    .append_message(NewMessage {
+                        id: None,
+                        session_id: ctx.session_id.clone(),
+                        role: MessageRole::Tool,
+                        content_text: output.clone(),
+                        tool_calls: Vec::new(),
+                        tool_call_id: Some(tc.id.clone()),
+                        token_count: estimate_tokens(&output),
+                        raw_artifact_path: None,
+                    })
+                    .await?;
+
+                let _ = self
+                    .inner
+                    .memory
+                    .prune_oversized_tool_outputs(&ctx.session_id)
+                    .await;
+
+                let preview: String = output.chars().take(280).collect();
+                self.emit_persisted_event(
+                    Some(&ctx.session_id),
+                    &EventKind::ToolCallResult {
+                        turn_id: ctx.turn_id.clone(),
+                        tool_call_id: tc.id,
+                        tool_name: tc.name,
+                        output_preview: preview,
+                        is_error,
+                    },
+                )
+                .await;
+            }
+        }
+
+        let err_msg = format!(
+            "maximum turn iterations ({}) exceeded",
+            self.inner.config.max_iterations
+        );
+        self.emit_persisted_event(
+            Some(&ctx.session_id),
+            &EventKind::TurnError {
+                turn_id: ctx.turn_id,
+                error: err_msg.clone(),
+            },
+        )
+        .await;
+        Err(AgentError::LoopBroken(err_msg))
+    }
+
+    async fn handle_cancellation(&self, ctx: &TurnContext) -> AgentResult<String> {
+        self.emit_persisted_event(
+            Some(&ctx.session_id),
+            &EventKind::TurnCancelled {
+                turn_id: ctx.turn_id.clone(),
+                reason: Some("cancelled".to_string()),
+            },
+        )
+        .await;
+        Err(AgentError::Cancelled(ctx.turn_id.clone()))
+    }
+
+    async fn execute_single_tool(
+        &self,
+        ctx: &TurnContext,
+        tc: &ToolCallDto,
+    ) -> AgentResult<(String, bool)> {
+        // on_before_tool hook
+        let before_payload = serde_json::json!({
+            "session_id": ctx.session_id,
+            "bot_id": ctx.bot.id,
+            "tool_name": tc.name,
+            "arguments": tc.arguments,
+        });
+        let mut effective_args = tc.arguments.clone();
+        match self
+            .inner
+            .plugin_manager
+            .invoke_hook_pipeline(HookPoint::OnBeforeTool, before_payload, |_p| async {
+                Ok(HookDecision::Continue)
+            })
+            .await?
+        {
+            HookDecision::Continue => {}
+            HookDecision::Block { reason } => {
+                return Ok((format!("Blocked by on_before_tool hook: {reason}"), true));
+            }
+            HookDecision::Modify { payload } => {
+                if let Some(args) = payload.get("arguments") {
+                    effective_args = args.clone();
+                }
+            }
+        }
+
+        let (mut output, mut is_error) = match tc.name.as_str() {
+            "fs_read" => match tools::exec_fs_read(&self.inner.workspace_root, &effective_args).await {
+                Ok(out) => (out, false),
+                Err(e) => (e, true),
+            },
+            "fs_write" => {
+                let path_preview = effective_args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("<unknown>");
+                match self
+                    .await_tool_approval(
+                        ctx,
+                        ApprovalKind::FsWrite,
+                        format!("Write file '{path_preview}'"),
+                        effective_args.clone(),
+                    )
+                    .await?
+                {
+                    Ok(()) => match tools::exec_fs_write(&self.inner.workspace_root, &effective_args).await {
+                        Ok(out) => (out, false),
+                        Err(e) => (e, true),
+                    },
+                    Err(denial) => (denial, true),
+                }
+            }
+            "shell_exec" => {
+                let cmd_preview = effective_args
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("<unknown>");
+                match self
+                    .await_tool_approval(
+                        ctx,
+                        ApprovalKind::ShellExec,
+                        format!("Run shell command: {cmd_preview}"),
+                        effective_args.clone(),
+                    )
+                    .await?
+                {
+                    Ok(()) => match tools::exec_shell_exec(&self.inner.workspace_root, &effective_args).await {
+                        Ok(out) => (out, false),
+                        Err(e) => (e, true),
+                    },
+                    Err(denial) => (denial, true),
+                }
+            }
+            "recall_history" => {
+                match tools::exec_recall_history(
+                    &self.inner.memory,
+                    &ctx.session_id,
+                    &ctx.bot.id,
+                    &effective_args,
+                )
+                .await
+                {
+                    Ok(out) => (out, false),
+                    Err(e) => (e, true),
+                }
+            }
+            "create_luau_plugin" => {
+                match tools::exec_create_luau_plugin(&self.inner.plugin_manager, &effective_args)
+                    .await
+                {
+                    Ok(out) => (out, false),
+                    Err(e) => (e, true),
+                }
+            }
+            "bot_list" => {
+                if ctx.bot.role != BotRole::Primary {
+                    ("bot_list is restricted to Primary bots".to_string(), true)
+                } else {
+                    match self.inner.bot_manager.list_bots().await {
+                        Ok(bots) => (serde_json::to_string_pretty(&bots)?, false),
+                        Err(e) => (e.to_string(), true),
+                    }
+                }
+            }
+            "bot_delegate" => {
+                if ctx.bot.role != BotRole::Primary && ctx.delegation_depth == 0 {
+                    ("bot_delegate is restricted to Primary bots".to_string(), true)
+                } else {
+                    match self.exec_bot_delegate(ctx, &effective_args).await {
+                        Ok(out) => (out, false),
+                        Err(e) => (e, true),
+                    }
+                }
+            }
+            "bot_stop" => {
+                if ctx.bot.role != BotRole::Primary {
+                    ("bot_stop is restricted to Primary bots".to_string(), true)
+                } else {
+                    let target_sess = effective_args
+                        .get("session_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let stopped = self.cancel_session(target_sess);
+                    (
+                        json!({ "session_id": target_sess, "cancelled": stopped }).to_string(),
+                        false,
+                    )
+                }
+            }
+            "bot_set_primary" => {
+                if ctx.bot.role != BotRole::Primary {
+                    (
+                        "bot_set_primary is restricted to Primary bots".to_string(),
+                        true,
+                    )
+                } else {
+                    let needle = effective_args
+                        .get("bot_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    match self.inner.bot_manager.find_bot_by_id_or_name(needle).await {
+                        Ok(Some(target)) => match self.inner.bot_manager.set_primary(&target.id).await {
+                            Ok(promoted) => {
+                                if let Ok(roster) = self.inner.bot_manager.list_bots().await {
+                                    self.push_system_update(
+                                        &ctx.session_id,
+                                        format_roster_update(&roster),
+                                    );
+                                }
+                                (serde_json::to_string_pretty(&promoted)?, false)
+                            }
+                            Err(e) => (e.to_string(), true),
+                        },
+                        Ok(None) => (format!("bot '{needle}' not found"), true),
+                        Err(e) => (e.to_string(), true),
+                    }
+                }
+            }
+            other => {
+                // Check dynamic Luau plugin tools first, then ExternalToolProvider (MCP).
+                let plugin_tools = self.inner.plugin_manager.list_plugin_tools().await;
+                if plugin_tools.iter().any(|t| t.name == other) {
+                    match self
+                        .inner
+                        .plugin_manager
+                        .invoke_plugin_tool(other, effective_args.clone())
+                        .await
+                    {
+                        Ok(val) => (serde_json::to_string_pretty(&val)?, false),
+                        Err(e) => (format!("plugin tool '{other}' error: {e}"), true),
+                    }
+                } else {
+                    let ext = self
+                        .inner
+                        .external_tools
+                        .read()
+                        .ok()
+                        .and_then(|g| g.clone());
+                    if let Some(provider) = ext {
+                        match provider.call_tool(other, effective_args.clone()).await {
+                            Ok(out) => (out, false),
+                            Err(e) => (format!("external tool '{other}' error: {e}"), true),
+                        }
+                    } else {
+                        (format!("unknown tool '{other}'"), true)
+                    }
+                }
+            }
+        };
+
+        // on_after_tool hook
+        let after_payload = serde_json::json!({
+            "session_id": ctx.session_id,
+            "bot_id": ctx.bot.id,
+            "tool_name": tc.name,
+            "output": output,
+            "is_error": is_error,
+        });
+        if let Ok(HookDecision::Modify { payload }) = self
+            .inner
+            .plugin_manager
+            .invoke_hook_pipeline(HookPoint::OnAfterTool, after_payload, |_p| async {
+                Ok(HookDecision::Continue)
+            })
+            .await
+        {
+            if let Some(new_out) = payload.get("output").and_then(|v| v.as_str()) {
+                output = new_out.to_string();
+            }
+            if let Some(err_flag) = payload.get("is_error").and_then(|v| v.as_bool()) {
+                is_error = err_flag;
+            }
+        }
+
+        Ok((output, is_error))
+    }
+
+    async fn exec_bot_delegate(
+        &self,
+        ctx: &TurnContext,
+        args: &serde_json::Value,
+    ) -> Result<String, String> {
+        let target_needle = args
+            .get("target_bot")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "bot_delegate requires 'target_bot'".to_string())?;
+        let prompt = args
+            .get("prompt")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| "bot_delegate requires 'prompt'".to_string())?;
+
+        let target_bot = self
+            .inner
+            .bot_manager
+            .find_bot_by_id_or_name(target_needle)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| format!("target bot '{target_needle}' not found"))?;
+
+        let next_depth = validate_delegation(&ctx.bot, &target_bot, ctx.delegation_depth)
+            .map_err(|e| e.to_string())?;
+
+        let worker_session_id = match args.get("session_id").and_then(|v| v.as_str()) {
+            Some(sid) if !sid.trim().is_empty() => sid.to_string(),
+            _ => {
+                let sess = self
+                    .inner
+                    .db
+                    .create_session(CreateSessionRequest {
+                        bot_id: target_bot.id.clone(),
+                        title: Some(format!("Delegated: {}", target_bot.name)),
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                sess.id
+            }
+        };
+
+        let res = Box::pin(self.run_turn_with_options(
+            &worker_session_id,
+            prompt,
+            Some(&target_bot.id),
+            next_depth,
+        ))
+        .await
+        .map_err(|e| format!("delegated turn failed: {e}"))?;
+
+        let messages = self
+            .inner
+            .db
+            .list_messages(&worker_session_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let final_reply = messages
+            .iter()
+            .rev()
+            .find(|m| m.role == MessageRole::Assistant)
+            .map(|m| m.content_text.clone())
+            .unwrap_or_default();
+
+        Ok(json!({
+            "target_bot_id": target_bot.id,
+            "target_bot_name": target_bot.name,
+            "session_id": worker_session_id,
+            "turn_id": res.turn_id,
+            "delegation_depth": next_depth,
+            "response": final_reply,
+        })
+        .to_string())
+    }
+
+    async fn await_tool_approval(
+        &self,
+        ctx: &TurnContext,
+        kind: ApprovalKind,
+        summary: String,
+        payload: serde_json::Value,
+    ) -> AgentResult<Result<(), String>> {
+        // Subscribe BEFORE requesting approval so no resolution broadcast can be missed.
+        let mut rx = self.inner.event_tx.subscribe();
+        let apr = self
+            .inner
+            .approval_gate
+            .request_approval(
+                Some(ctx.session_id.clone()),
+                Some(ctx.bot.id.clone()),
+                kind,
+                summary,
+                payload,
+            )
+            .await?;
+
+        // Check immediately in case an external handler resolved synchronously.
+        if let Some(existing) = self.inner.approval_gate.get(&apr.id).await? {
+            if existing.status != ApprovalStatus::Pending {
+                return Ok(map_approval_status(existing.status, &apr.id));
+            }
+        }
+
+        let deadline = tokio::time::sleep(self.inner.config.approval_wait_timeout);
+        tokio::pin!(deadline);
+
+        loop {
+            tokio::select! {
+                _ = ctx.cancel.cancelled() => {
+                    let _ = self.inner.approval_gate.expire(&apr.id, "cancelled").await;
+                    return Err(AgentError::Cancelled(ctx.turn_id.clone()));
+                }
+                _ = &mut deadline => {
+                    let _ = self.inner.approval_gate.expire(&apr.id, "timeout").await;
+                    return Ok(Err(format!("pending_approval:{} (timed out waiting for decision)", apr.id)));
+                }
+                recv_res = rx.recv() => {
+                    match recv_res {
+                        Ok(env) => {
+                            if let EventKind::ApprovalResolved { approval } = env.kind {
+                                if approval.id == apr.id {
+                                    return Ok(map_approval_status(approval.status, &apr.id));
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => {
+                            if let Some(latest) = self.inner.approval_gate.get(&apr.id).await? {
+                                if latest.status != ApprovalStatus::Pending {
+                                    return Ok(map_approval_status(latest.status, &apr.id));
+                                }
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Closed) => {
+                            return Ok(Err(format!("pending_approval:{} (event channel closed)", apr.id)));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    async fn collect_tools_for_bot(&self, bot: &BotProfile) -> Vec<ChatToolDef> {
+        let mut tools = builtin_tool_defs();
+
+        if bot.role == BotRole::Primary {
+            tools.extend(primary_management_tool_defs());
+        }
+
+        let plugin_tools = self.inner.plugin_manager.list_plugin_tools().await;
+        for pt in plugin_tools {
+            let allowed = bot.enabled_plugins.is_empty()
+                || bot.enabled_plugins.iter().any(|p| p == &pt.plugin_id);
+            if allowed {
+                tools.push(ChatToolDef {
+                    name: pt.name,
+                    description: pt.description,
+                    input_schema: pt.parameters,
+                });
+            }
+        }
+
+        let ext = self
+            .inner
+            .external_tools
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(provider) = ext {
+            tools.extend(provider.list_tools().await);
+        }
+
+        tools
+    }
+
+    fn resolve_provider(&self, bot: &BotProfile) -> AgentResult<Arc<dyn ModelProvider>> {
+        if let Ok(guard) = self.inner.custom_providers.read() {
+            if let Some(p) = guard.get(&bot.id) {
+                return Ok(Arc::clone(p));
+            }
+            if bot.provider == ProviderKind::Mock {
+                if let Some(p) = guard.get("mock") {
+                    return Ok(Arc::clone(p));
+                }
+            }
+        }
+
+        match bot.provider {
+            ProviderKind::Mock => Ok(Arc::new(MockProvider::new())),
+            ProviderKind::OpenAiCompat => {
+                let api_key = self.find_first_secret(&[
+                    &format!("bot_{}", bot.id),
+                    "openai_api_key",
+                    "openrouter_api_key",
+                    "deepseek_api_key",
+                    "openai",
+                ])?;
+                let is_local = bot
+                    .base_url
+                    .as_deref()
+                    .map(|u| u.contains("localhost") || u.contains("127.0.0.1"))
+                    .unwrap_or(false);
+                let key = match api_key {
+                    Some(k) => k,
+                    None if is_local => String::new(),
+                    None => {
+                        return Err(AgentError::MissingProviderKey(
+                            "openai_api_key".to_string(),
+                        ));
+                    }
+                };
+                Ok(Arc::new(OpenAiCompatProvider::new(
+                    key,
+                    bot.base_url.clone(),
+                )))
+            }
+            ProviderKind::Anthropic => {
+                let api_key = self
+                    .find_first_secret(&[&format!("bot_{}", bot.id), "anthropic_api_key", "anthropic"])?
+                    .ok_or_else(|| {
+                        AgentError::MissingProviderKey("anthropic_api_key".to_string())
+                    })?;
+                Ok(Arc::new(AnthropicProvider::new(
+                    api_key,
+                    bot.base_url.clone(),
+                )))
+            }
+        }
+    }
+
+    fn find_first_secret(&self, candidates: &[&str]) -> AgentResult<Option<String>> {
+        for key in candidates {
+            if let Some(val) = self.inner.vault.get_secret(key)? {
+                return Ok(Some(val));
+            }
+        }
+        Ok(None)
+    }
+
+    fn drain_system_updates(&self, session_id: &str) -> Vec<String> {
+        let Ok(mut guard) = self.inner.system_updates.lock() else {
+            return Vec::new();
+        };
+        guard
+            .get_mut(session_id)
+            .map(|q| q.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    fn emit_ephemeral_event(&self, session_id: Option<String>, kind: EventKind) {
+        let _ = self.inner.event_tx.send(EventEnvelope {
+            event_id: 0,
+            session_id,
+            kind,
+            created_at: Utc::now().to_rfc3339(),
+        });
+    }
+
+    async fn emit_persisted_event(&self, session_id: Option<&str>, kind: &EventKind) {
+        if let Ok(env) = self.inner.db.append_event(session_id, kind).await {
+            let _ = self.inner.event_tx.send(env);
+        }
+    }
+}
+
+fn map_approval_status(status: ApprovalStatus, approval_id: &str) -> Result<(), String> {
+    match status {
+        ApprovalStatus::Approved => Ok(()),
+        ApprovalStatus::Denied => Err(format!(
+            "Action denied by user (approval_id={approval_id})"
+        )),
+        ApprovalStatus::Expired => Err(format!(
+            "Approval expired (approval_id={approval_id})"
+        )),
+        ApprovalStatus::Pending => Err(format!("pending_approval:{approval_id}")),
+    }
+}
+
+fn tool_batch_signature(calls: &[ToolCallDto]) -> String {
+    serde_json::to_string(
+        &calls
+            .iter()
+            .map(|c| (&c.name, &c.arguments))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap_or_default()
+}
+
+fn estimate_tokens(text: &str) -> u32 {
+    let chars = text.chars().count();
+    chars.div_ceil(4).max(1) as u32
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::MemoryConfig;
+    use crate::provider::MockTurn;
+    use kumo_proto::{ApprovalDecision, CreateBotRequest, DecideApprovalRequest};
+
+    struct AgentTestEnv {
+        dir: PathBuf,
+        db: Db,
+        gate: ApprovalGate,
+        plugins: PluginManager,
+        bots: BotManager,
+        agent: AgentLoop,
+        event_tx: broadcast::Sender<EventEnvelope>,
+        primary_bot: BotProfile,
+        session_id: String,
+    }
+
+    impl AgentTestEnv {
+        async fn new(label: &str, config: AgentConfig) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "kumo_agent_{label}_{}",
+                Uuid::new_v4().simple()
+            ));
+            let workspace = dir.join("workspace");
+            let plugins_dir = dir.join("plugins");
+            std::fs::create_dir_all(&workspace).unwrap();
+            std::fs::create_dir_all(&plugins_dir).unwrap();
+
+            let db = Db::open_in_memory().unwrap();
+            let vault = Vault::open(dir.join("vault.json"), Some("agent-test-key")).unwrap();
+            let (event_tx, _rx) = broadcast::channel(128);
+            let gate = ApprovalGate::with_broadcaster(db.clone(), event_tx.clone());
+            let plugins = PluginManager::new(
+                &plugins_dir,
+                db.clone(),
+                vault.clone(),
+                gate.clone(),
+                event_tx.clone(),
+            );
+            let memory = MemoryEngine::new(
+                db.clone(),
+                plugins.clone(),
+                event_tx.clone(),
+                MemoryConfig::default(),
+            );
+            let bots = BotManager::new(db.clone(), event_tx.clone());
+            let primary_bot = bots.ensure_default_primary().await.unwrap();
+
+            let sess = db
+                .create_session(CreateSessionRequest {
+                    bot_id: primary_bot.id.clone(),
+                    title: Some("Agent Test".into()),
+                })
+                .await
+                .unwrap();
+
+            let agent = AgentLoop::new(
+                db.clone(),
+                vault,
+                gate.clone(),
+                plugins.clone(),
+                memory,
+                bots.clone(),
+                event_tx.clone(),
+                workspace,
+                config,
+            );
+
+            Self {
+                dir,
+                db,
+                gate,
+                plugins,
+                bots,
+                agent,
+                event_tx,
+                primary_bot,
+                session_id: sess.id,
+            }
+        }
+    }
+
+    impl Drop for AgentTestEnv {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    struct SlowStreamingProvider;
+
+    #[async_trait]
+    impl ModelProvider for SlowStreamingProvider {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Mock
+        }
+
+        fn name(&self) -> &str {
+            "slow-mock"
+        }
+
+        async fn stream_chat(
+            &self,
+            _req: ProviderRequest,
+            tx: mpsc::Sender<ProviderStreamChunk>,
+        ) -> crate::provider::ProviderResult<()> {
+            let _ = tx
+                .send(ProviderStreamChunk::TextDelta {
+                    text: "Starting ".into(),
+                })
+                .await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let _ = tx
+                .send(ProviderStreamChunk::Done {
+                    stop_reason: Some("end_turn".into()),
+                })
+                .await;
+            Ok(())
+        }
+    }
+
+    struct MockExternalTools;
+
+    #[async_trait]
+    impl ExternalToolProvider for MockExternalTools {
+        async fn list_tools(&self) -> Vec<ChatToolDef> {
+            vec![ChatToolDef {
+                name: "mcp_ping".into(),
+                description: "Ping external MCP server".into(),
+                input_schema: json!({ "type": "object", "properties": {} }),
+            }]
+        }
+
+        async fn call_tool(&self, name: &str, _args: serde_json::Value) -> anyhow::Result<String> {
+            Ok(format!("pong:{name}"))
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_loop_cancels_active_streaming_turn_cleanly() {
+        let env = AgentTestEnv::new("cancel", AgentConfig::default()).await;
+        env.agent
+            .register_provider("mock", Arc::new(SlowStreamingProvider));
+
+        let mut rx = env.event_tx.subscribe();
+        let agent = env.agent.clone();
+        let sess_id = env.session_id.clone();
+
+        let handle = tokio::spawn(async move { agent.run_turn(&sess_id, "Hello slow").await });
+
+        // Wait until first TextDelta arrives so we know streaming is active
+        loop {
+            let ev = rx.recv().await.unwrap();
+            if matches!(ev.kind, EventKind::TextDelta { .. }) {
+                break;
+            }
+        }
+
+        assert!(env.agent.cancel_session(&env.session_id));
+        let res = handle.await.unwrap();
+        assert!(matches!(res, Err(AgentError::Cancelled(_))));
+
+        let events = env.db.events_since(0, None).await.unwrap();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::TurnCancelled { .. })));
+    }
+
+    #[tokio::test]
+    async fn infinite_loop_breaker_trips_on_repeated_identical_tool_calls() {
+        let cfg = AgentConfig {
+            max_identical_tool_calls: 3,
+            ..Default::default()
+        };
+        let env = AgentTestEnv::new("loop_breaker", cfg).await;
+
+        let mock = MockProvider::from_turns([
+            MockTurn::tool_call("c1", "fs_read", json!({ "path": "missing.txt" })),
+            MockTurn::tool_call("c2", "fs_read", json!({ "path": "missing.txt" })),
+            MockTurn::tool_call("c3", "fs_read", json!({ "path": "missing.txt" })),
+        ]);
+        env.agent.register_provider("mock", Arc::new(mock));
+
+        let err = env
+            .agent
+            .run_turn(&env.session_id, "Read missing")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AgentError::LoopBroken(_)));
+
+        let events = env.db.events_since(0, None).await.unwrap();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::TurnError { .. })));
+    }
+
+    #[tokio::test]
+    async fn prompt_cache_keeps_system_prefix_fixed_and_appends_system_update_at_tail() {
+        let env = AgentTestEnv::new("prompt_cache", AgentConfig::default()).await;
+        let mock = Arc::new(MockProvider::from_turns([
+            MockTurn::text("First reply"),
+            MockTurn::text("Second reply"),
+        ]));
+        env.agent.register_provider("mock", mock.clone());
+
+        env.agent.run_turn(&env.session_id, "Turn 1").await.unwrap();
+        env.agent.push_system_update(
+            &env.session_id,
+            "<system-update type=\"bot_roster\">bot-worker added</system-update>",
+        );
+        env.agent.run_turn(&env.session_id, "Turn 2").await.unwrap();
+
+        let recorded = mock.recorded_requests();
+        assert_eq!(recorded.len(), 2);
+        // Fixed system prefix MUST be byte-for-byte identical across turns!
+        assert_eq!(recorded[0].system_prompt, env.primary_bot.system_prompt);
+        assert_eq!(recorded[1].system_prompt, env.primary_bot.system_prompt);
+        assert!(!recorded[1].system_prompt.contains("bot-worker added"));
+
+        // <system-update> MUST appear at the tail of messages!
+        let tail = recorded[1].messages.last().unwrap();
+        assert_eq!(tail.role, MessageRole::System);
+        assert!(tail.content.contains("bot-worker added"));
+    }
+
+    #[tokio::test]
+    async fn approval_gate_gates_fs_write_and_create_luau_plugin_and_external_tools() {
+        let cfg = AgentConfig {
+            approval_wait_timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let env = AgentTestEnv::new("approvals", cfg).await;
+        env.agent.set_external_tools(Arc::new(MockExternalTools));
+
+        let mock = Arc::new(MockProvider::from_turns([
+            MockTurn::tool_call(
+                "call_write",
+                "fs_write",
+                json!({ "path": "notes/hello.txt", "content": "hello world" }),
+            ),
+            MockTurn::tool_call("call_mcp", "mcp_ping", json!({})),
+            MockTurn::tool_call(
+                "call_plugin",
+                "create_luau_plugin",
+                json!({
+                    "plugin_id": "word-counter",
+                    "name": "Word Counter",
+                    "script": r#"
+kumo.tool({
+    name = "count_words",
+    description = "Count words",
+    parameters = { type = "object", properties = { text = { type = "string" } } }
+}, function(args)
+    return { words = 3 }
+end)
+"#
+                }),
+            ),
+            MockTurn::text("All tools finished"),
+        ]));
+        env.agent.register_provider("mock", mock.clone());
+
+        // Background approver that approves the FsWrite request when it appears.
+        let mut rx = env.event_tx.subscribe();
+        let gate = env.gate.clone();
+        let approver = tokio::spawn(async move {
+            while let Ok(env) = rx.recv().await {
+                if let EventKind::ApprovalRequested { approval } = env.kind {
+                    if approval.kind == ApprovalKind::FsWrite {
+                        gate.decide(
+                            &approval.id,
+                            DecideApprovalRequest {
+                                decision: ApprovalDecision::Approve,
+                                decided_by: "test_user".into(),
+                                reason: None,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                }
+            }
+        });
+
+        env.agent
+            .run_turn(&env.session_id, "Write file, ping MCP, and create plugin")
+            .await
+            .unwrap();
+        approver.await.unwrap();
+
+        // fs_write succeeded after approval
+        let written = std::fs::read_to_string(env.dir.join("workspace/notes/hello.txt")).unwrap();
+        assert_eq!(written, "hello world");
+
+        // Plugin was staged as PendingApproval via ApprovalGate
+        let pending = env.gate.list(Some(ApprovalStatus::Pending)).await.unwrap();
+        assert!(pending
+            .iter()
+            .any(|a| a.kind == ApprovalKind::PluginPermission));
+
+        // Approve plugin and verify dynamic Luau tool appears in next turn's tool list
+        env.plugins.approve_plugin("word-counter").await.unwrap();
+        mock.push_turn(MockTurn::tool_call(
+            "call_luau",
+            "count_words",
+            json!({ "text": "one two three" }),
+        ));
+        mock.push_turn(MockTurn::text("Counted!"));
+
+        env.agent
+            .run_turn(&env.session_id, "Now use count_words")
+            .await
+            .unwrap();
+
+        let msgs = env.db.list_messages(&env.session_id).await.unwrap();
+        assert!(msgs.iter().any(|m| m.content_text.contains("pong:mcp_ping")));
+        assert!(msgs.iter().any(|m| m.content_text.contains("\"words\": 3")));
+    }
+
+    #[tokio::test]
+    async fn primary_bot_delegates_to_worker_and_worker_lacks_primary_tools() {
+        let env = AgentTestEnv::new("delegate", AgentConfig::default()).await;
+
+        let worker = env
+            .bots
+            .create_bot(CreateBotRequest {
+                name: "WorkerOne".into(),
+                role: Some(BotRole::Worker),
+                provider: ProviderKind::Mock,
+                model: "mock".into(),
+                base_url: None,
+                system_prompt: "Worker prompt".into(),
+                is_primary: Some(false),
+                enabled_plugins: None,
+                max_delegation_depth: Some(3),
+            })
+            .await
+            .unwrap();
+
+        let prime_mock = Arc::new(MockProvider::from_turns([
+            MockTurn::tool_call(
+                "del_1",
+                "bot_delegate",
+                json!({ "target_bot": "WorkerOne", "prompt": "Summarize status" }),
+            ),
+            MockTurn::text("Delegation complete"),
+        ]));
+        let worker_mock = Arc::new(MockProvider::from_turns([MockTurn::text(
+            "Worker status: OK",
+        )]));
+
+        env.agent
+            .register_provider(&env.primary_bot.id, prime_mock.clone());
+        env.agent
+            .register_provider(&worker.id, worker_mock.clone());
+
+        env.agent
+            .run_turn(&env.session_id, "Delegate to worker")
+            .await
+            .unwrap();
+
+        let prime_req = &prime_mock.recorded_requests()[0];
+        assert!(prime_req.tools.iter().any(|t| t.name == "bot_delegate"));
+
+        let worker_req = &worker_mock.recorded_requests()[0];
+        assert!(!worker_req.tools.iter().any(|t| t.name == "bot_delegate"));
+        assert!(!worker_req.tools.iter().any(|t| t.name == "bot_set_primary"));
+
+        let msgs = env.db.list_messages(&env.session_id).await.unwrap();
+        assert!(msgs
+            .iter()
+            .any(|m| m.content_text.contains("Worker status: OK")));
+    }
+}

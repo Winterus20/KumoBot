@@ -1,0 +1,201 @@
+//! Stateless `ModelProvider` trait and OpenAI-compat / Anthropic / Mock adapters.
+
+mod anthropic;
+mod mock;
+mod openai;
+mod types;
+
+pub use anthropic::{AnthropicProvider, AnthropicSseParser, build_anthropic_request_body};
+pub use mock::{MockProvider, MockTurn};
+pub use openai::{OpenAiCompatProvider, OpenAiSseParser, build_openai_request_body};
+pub use types::{
+    ChatMessage, ChatToolDef, ModelProvider, ProviderError, ProviderRequest, ProviderResult,
+    ProviderStreamChunk, ProviderUsage, StreamAccumulator,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kumo_proto::{MessageRole, ProviderKind, ToolCallDto};
+    use serde_json::json;
+    use tokio::sync::mpsc;
+
+    #[test]
+    fn openai_sse_parser_handles_fragmented_text_and_tool_calls() {
+        let mut parser = OpenAiSseParser::default();
+
+        let chunk1 = b"data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n\n";
+        let chunk2 = b"data: {\"choices\":[{\"delta\":{\"content\":\"lo\",\"tool_calls\":[{\"index\":0,\"id\":\"call_abc\",\"function\":{\"name\":\"fs_read\",\"arguments\":\"{\\\"pa\"}}]}}]}\r\n";
+        // Split across TCP boundary mid-line!
+        let chunk3_part1 = b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"th\\\":\\\"a.txt\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n";
+        let chunk3_part2 = b"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":25,\"prompt_tokens_details\":{\"cached_tokens\":64}}}\n";
+        let chunk4 = b"data: [DONE]\n\n";
+
+        let mut acc = StreamAccumulator::default();
+        for bytes in [
+            chunk1.as_slice(),
+            chunk2.as_slice(),
+            chunk3_part1.as_slice(),
+            chunk3_part2.as_slice(),
+            chunk4.as_slice(),
+        ] {
+            for ev in parser.push_bytes(bytes).unwrap() {
+                acc.push(ev);
+            }
+        }
+        for ev in parser.finish().unwrap() {
+            acc.push(ev);
+        }
+
+        assert_eq!(acc.text, "Hello");
+        assert_eq!(acc.usage.prompt_tokens, 100);
+        assert_eq!(acc.usage.completion_tokens, 25);
+        assert_eq!(acc.usage.cached_tokens, 64);
+        assert_eq!(acc.stop_reason.as_deref(), Some("tool_calls"));
+
+        let calls = acc.into_tool_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "call_abc");
+        assert_eq!(calls[0].name, "fs_read");
+        assert_eq!(calls[0].arguments, json!({ "path": "a.txt" }));
+    }
+
+    #[test]
+    fn anthropic_request_sets_ephemeral_cache_and_coalesces_tool_results() {
+        let req = ProviderRequest {
+            model: "claude-sonnet-4-20250514".into(),
+            system_prompt: "Fixed immutable system prompt".into(),
+            messages: vec![
+                ChatMessage::user("Read two files"),
+                ChatMessage::assistant(
+                    "",
+                    vec![
+                        ToolCallDto {
+                            id: "tu_1".into(),
+                            name: "fs_read".into(),
+                            arguments: json!({ "path": "a.txt" }),
+                        },
+                        ToolCallDto {
+                            id: "tu_2".into(),
+                            name: "fs_read".into(),
+                            arguments: json!({ "path": "b.txt" }),
+                        },
+                    ],
+                ),
+                ChatMessage::tool_result("tu_1", "contents of a"),
+                ChatMessage::tool_result("tu_2", "contents of b"),
+            ],
+            tools: vec![ChatToolDef {
+                name: "fs_read".into(),
+                description: "Read a file".into(),
+                input_schema: json!({"type": "object"}),
+            }],
+            max_tokens: Some(1024),
+            temperature: Some(0.2),
+            enable_prompt_cache: true,
+        };
+
+        let body = build_anthropic_request_body(&req);
+        assert_eq!(
+            body["system"][0]["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
+        assert_eq!(
+            body["tools"][0]["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
+        // Consecutive tool results coalesced into a single user message with 2 tool_result blocks
+        let msgs = body["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 3);
+        assert_eq!(msgs[2]["role"], "user");
+        assert_eq!(msgs[2]["content"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn anthropic_sse_parser_handles_text_tool_use_and_cache_usage() {
+        let mut parser = AnthropicSseParser::default();
+        let sse_stream = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":50,\"cache_read_input_tokens\":400,\"cache_creation_input_tokens\":10}}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Checking \"}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"file.\"}}\n\n",
+            "event: content_block_start\n",
+            "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_01\",\"name\":\"shell_exec\",\"input\":{}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":1,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":33}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+
+        let mut acc = StreamAccumulator::default();
+        // Feed byte slices of awkward length (17 bytes) to stress line buffering
+        for chunk in sse_stream.as_bytes().chunks(17) {
+            for ev in parser.push_bytes(chunk).unwrap() {
+                acc.push(ev);
+            }
+        }
+        for ev in parser.finish().unwrap() {
+            acc.push(ev);
+        }
+
+        assert_eq!(acc.text, "Checking file.");
+        assert_eq!(acc.usage.prompt_tokens, 50);
+        assert_eq!(acc.usage.cached_tokens, 400);
+        assert_eq!(acc.usage.cache_creation_tokens, 10);
+        assert_eq!(acc.usage.completion_tokens, 33);
+        assert_eq!(acc.stop_reason.as_deref(), Some("tool_use"));
+
+        let calls = acc.into_tool_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "toolu_01");
+        assert_eq!(calls[0].name, "shell_exec");
+        assert_eq!(calls[0].arguments, json!({ "cmd": "ls" }));
+    }
+
+    #[tokio::test]
+    async fn mock_provider_streams_scripted_turns_and_records_requests() {
+        let mock = MockProvider::from_turns([
+            MockTurn::tool_call("call_1", "recall_history", json!({ "query": "deploy" })),
+            MockTurn::text_deltas(["Done ", "deploying!"]),
+        ]);
+        assert_eq!(mock.kind(), ProviderKind::Mock);
+
+        let req = ProviderRequest {
+            model: "mock-model".into(),
+            system_prompt: "Fixed system".into(),
+            messages: vec![ChatMessage {
+                role: MessageRole::User,
+                content: "Where did we deploy?".into(),
+                tool_calls: vec![],
+                tool_call_id: None,
+                cache_control: false,
+            }],
+            ..Default::default()
+        };
+
+        let (tx1, mut rx1) = mpsc::channel(16);
+        mock.stream_chat(req.clone(), tx1).await.unwrap();
+        let mut acc1 = StreamAccumulator::default();
+        while let Some(c) = rx1.recv().await {
+            acc1.push(c);
+        }
+        let calls = acc1.into_tool_calls();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "recall_history");
+
+        let (tx2, mut rx2) = mpsc::channel(16);
+        mock.stream_chat(req, tx2).await.unwrap();
+        let mut acc2 = StreamAccumulator::default();
+        while let Some(c) = rx2.recv().await {
+            acc2.push(c);
+        }
+        assert_eq!(acc2.text, "Done deploying!");
+        assert_eq!(mock.recorded_requests().len(), 2);
+    }
+}

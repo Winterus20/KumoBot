@@ -40,7 +40,7 @@ Kullanıcı PC'de bir eklentiyle arayüze yeni bir özellik veya panel eklediği
 
 - Proaktif sabah brifingleri ve Claude Duet tarzı **onay kapıları**, kullanıcı uygulamayı kapalı tutarken bile telefona anlık bildirim düşmesini gerektirir.
 - iOS ve Android arka planda açık WebSocket (WSS) bağlantılarını kısa sürede uyutur; tamamen self-hosted bir kurulumda harici bir APNs/FCM push relay olmadan native mobil bildirim ulaştırmak ek altyapı gerektirir.
-- **İki kişilik ekip için fazlı strateji (açık karar):** İlk sürümde native mobil uygulama + push relay yazmak yerine **Telegram/Discord (interaktif onay butonlarıyla) + mobil uyumlu Web UI / PWA** ile çıkmak aylarca geliştirme süresi kazandırır; native mobil uygulama + bildirim köprüsü sonraki fazda ele alınabilir.
+- **Tek kişilik geliştirici için fazlı strateji (açık karar):** İlk sürümde native mobil uygulama + push relay yazmak yerine **Telegram/Discord (interaktif onay butonlarıyla) + mobil uyumlu Web UI / PWA** ile çıkmak aylarca geliştirme süresi kazandırır; native mobil uygulama + bildirim köprüsü sonraki fazda ele alınabilir.
 
 ## Neden Doğrudan Masaüstü Arayüz Kodu Eklenmez?
 

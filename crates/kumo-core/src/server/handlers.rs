@@ -1,0 +1,388 @@
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use kumo_proto::{
+    ApprovalRequest, ApprovalStatus, BotProfile, CreateBotRequest, CreateSessionRequest,
+    DecideApprovalRequest, DecideApprovalResponse, EventEnvelope, HealthResponse, McpServerConfig,
+    McpServerSummary, MessageDto, PluginLogEntry, PluginSummary, SendMessageRequest,
+    SendMessageResponse, SessionSummary, SetVaultKeyRequest, TelemetrySummary, UiActionRequest,
+    UiActionResponse, UiPanel, UpdateBotRequest, VaultKeyEntry,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::agent::AgentError;
+use crate::bots::BotError;
+use crate::hooks::HookError;
+use crate::security::SecurityError;
+use crate::store::StoreError;
+
+use super::AppState;
+
+/// Structured HTTP error converted to `{ "error": "..." }` JSON responses.
+#[derive(Debug)]
+pub struct ApiError {
+    pub status: StatusCode,
+    pub message: String,
+}
+
+impl ApiError {
+    pub fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+        }
+    }
+
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, message)
+    }
+
+    pub fn bad_request(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, message)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({ "error": self.message }))).into_response()
+    }
+}
+
+impl From<StoreError> for ApiError {
+    fn from(err: StoreError) -> Self {
+        match err {
+            StoreError::NotFound(msg) => Self::not_found(msg),
+            StoreError::InvalidEnum { .. } => Self::bad_request(err.to_string()),
+            other => Self::new(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+        }
+    }
+}
+
+impl From<SecurityError> for ApiError {
+    fn from(err: SecurityError) -> Self {
+        match err {
+            SecurityError::ApprovalNotFound(_) => Self::not_found(err.to_string()),
+            SecurityError::InvalidKeyName(_)
+            | SecurityError::SecretNotAllowed(_)
+            | SecurityError::SecretNotFound(_) => Self::bad_request(err.to_string()),
+            SecurityError::Store(e) => Self::from(e),
+            other => Self::new(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+        }
+    }
+}
+
+impl From<BotError> for ApiError {
+    fn from(err: BotError) -> Self {
+        match err {
+            BotError::NotFound(_) => Self::not_found(err.to_string()),
+            BotError::NotPrimary(_)
+            | BotError::SelfDelegation(_)
+            | BotError::DelegationDepthExceeded { .. } => Self::bad_request(err.to_string()),
+            BotError::Store(e) => Self::from(e),
+        }
+    }
+}
+
+impl From<HookError> for ApiError {
+    fn from(err: HookError) -> Self {
+        match err {
+            HookError::PluginNotFound(_)
+            | HookError::ToolNotFound(_, _)
+            | HookError::PanelNotFound(_) => Self::not_found(err.to_string()),
+            HookError::OverrideConflict { .. } => Self::new(StatusCode::CONFLICT, err.to_string()),
+            HookError::PendingApproval(_, _) => Self::new(StatusCode::ACCEPTED, err.to_string()),
+            HookError::Luau(_) => Self::bad_request(err.to_string()),
+            HookError::Security(e) => Self::from(e),
+            HookError::Store(e) => Self::from(e),
+            other => Self::new(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+        }
+    }
+}
+
+impl From<AgentError> for ApiError {
+    fn from(err: AgentError) -> Self {
+        match err {
+            AgentError::SessionNotFound(_) | AgentError::BotNotFound(_) => {
+                Self::not_found(err.to_string())
+            }
+            AgentError::MissingProviderKey(_) | AgentError::BlockedByHook { .. } => {
+                Self::bad_request(err.to_string())
+            }
+            AgentError::Store(e) => Self::from(e),
+            AgentError::Security(e) => Self::from(e),
+            AgentError::Hook(e) => Self::from(e),
+            AgentError::Bot(e) => Self::from(e),
+            other => Self::new(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct CancelSessionResponse {
+    pub session_id: String,
+    pub cancelled: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct DeleteVaultKeyResponse {
+    pub key_name: String,
+    pub deleted: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EventsQuery {
+    pub since: Option<i64>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ApprovalsQuery {
+    pub status: Option<ApprovalStatus>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct PluginLogsQuery {
+    pub plugin_id: Option<String>,
+}
+
+pub async fn api_not_found() -> ApiError {
+    ApiError::not_found("API endpoint not found")
+}
+
+pub async fn get_health(State(state): State<AppState>) -> Result<Json<HealthResponse>, ApiError> {
+    let active_plugins = state.plugin_manager.active_plugin_count().await;
+    Ok(Json(HealthResponse {
+        status: "ok".to_string(),
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        uptime_secs: state.started_at.elapsed().as_secs(),
+        active_sessions: state.agent_loop.active_session_count(),
+        active_plugins,
+    }))
+}
+
+pub async fn list_bots(State(state): State<AppState>) -> Result<Json<Vec<BotProfile>>, ApiError> {
+    Ok(Json(state.bot_manager.list_bots().await?))
+}
+
+pub async fn create_bot(
+    State(state): State<AppState>,
+    Json(req): Json<CreateBotRequest>,
+) -> Result<(StatusCode, Json<BotProfile>), ApiError> {
+    if req.name.trim().is_empty() {
+        return Err(ApiError::bad_request("bot name cannot be empty"));
+    }
+    let bot = state.bot_manager.create_bot(req).await?;
+    Ok((StatusCode::CREATED, Json(bot)))
+}
+
+pub async fn update_bot(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateBotRequest>,
+) -> Result<Json<BotProfile>, ApiError> {
+    let updated = state
+        .bot_manager
+        .update_bot(&id, req)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("bot '{id}' not found")))?;
+    Ok(Json(updated))
+}
+
+pub async fn set_primary_bot(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<BotProfile>, ApiError> {
+    let updated = state.bot_manager.set_primary(&id).await?;
+    Ok(Json(updated))
+}
+
+pub async fn list_sessions(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<SessionSummary>>, ApiError> {
+    Ok(Json(state.db.list_sessions(None).await?))
+}
+
+pub async fn create_session(
+    State(state): State<AppState>,
+    Json(req): Json<CreateSessionRequest>,
+) -> Result<(StatusCode, Json<SessionSummary>), ApiError> {
+    if state.bot_manager.get_bot(&req.bot_id).await?.is_none() {
+        return Err(ApiError::not_found(format!(
+            "bot '{}' not found",
+            req.bot_id
+        )));
+    }
+    let session = state.db.create_session(req).await?;
+    Ok((StatusCode::CREATED, Json(session)))
+}
+
+pub async fn list_messages(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<MessageDto>>, ApiError> {
+    if state.db.get_session(&id).await?.is_none() {
+        return Err(ApiError::not_found(format!("session '{id}' not found")));
+    }
+    Ok(Json(state.db.list_messages(&id).await?))
+}
+
+pub async fn send_message(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<SendMessageRequest>,
+) -> Result<Json<SendMessageResponse>, ApiError> {
+    if req.content.trim().is_empty() {
+        return Err(ApiError::bad_request("message content cannot be empty"));
+    }
+    let ack = state
+        .agent_loop
+        .start_turn(&id, &req.content, req.bot_id)
+        .await?;
+    Ok(Json(ack))
+}
+
+pub async fn cancel_session(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<CancelSessionResponse>, ApiError> {
+    if state.db.get_session(&id).await?.is_none() {
+        return Err(ApiError::not_found(format!("session '{id}' not found")));
+    }
+    let cancelled = state.agent_loop.cancel_session(&id);
+    Ok(Json(CancelSessionResponse {
+        session_id: id,
+        cancelled,
+    }))
+}
+
+pub async fn list_events(
+    State(state): State<AppState>,
+    Query(query): Query<EventsQuery>,
+) -> Result<Json<Vec<EventEnvelope>>, ApiError> {
+    let since = query.since.unwrap_or(0).max(0);
+    let limit = query.limit.unwrap_or(500).min(5000);
+    let events = state.db.events_since(since, Some(limit)).await?;
+    Ok(Json(events))
+}
+
+pub async fn list_approvals(
+    State(state): State<AppState>,
+    Query(query): Query<ApprovalsQuery>,
+) -> Result<Json<Vec<ApprovalRequest>>, ApiError> {
+    Ok(Json(state.approval_gate.list(query.status).await?))
+}
+
+pub async fn decide_approval(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<DecideApprovalRequest>,
+) -> Result<Json<DecideApprovalResponse>, ApiError> {
+    let resp = state.approval_gate.decide(&id, req).await?;
+    Ok(Json(resp))
+}
+
+pub async fn list_plugins(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<PluginSummary>>, ApiError> {
+    Ok(Json(state.plugin_manager.list_plugins().await))
+}
+
+pub async fn reload_plugin(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<PluginSummary>, ApiError> {
+    let summary = state.plugin_manager.load_or_reload_plugin(&id, false).await?;
+    Ok(Json(summary))
+}
+
+pub async fn approve_plugin(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<PluginSummary>, ApiError> {
+    let summary = state.plugin_manager.approve_plugin(&id).await?;
+    Ok(Json(summary))
+}
+
+pub async fn list_plugin_logs(
+    State(state): State<AppState>,
+    Query(query): Query<PluginLogsQuery>,
+) -> Result<Json<Vec<PluginLogEntry>>, ApiError> {
+    Ok(Json(
+        state.plugin_manager.list_logs(query.plugin_id.as_deref()),
+    ))
+}
+
+pub async fn list_ui_panels(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<UiPanel>>, ApiError> {
+    Ok(Json(state.plugin_manager.list_panels().await))
+}
+
+pub async fn dispatch_ui_action(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(mut req): Json<UiActionRequest>,
+) -> Result<Json<UiActionResponse>, ApiError> {
+    if req.panel_id.trim().is_empty() {
+        req.panel_id = id.clone();
+    }
+    let resp = state.plugin_manager.dispatch_panel_action(&id, req).await?;
+    Ok(Json(resp))
+}
+
+pub async fn list_vault_keys(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<VaultKeyEntry>>, ApiError> {
+    Ok(Json(state.vault.list_keys()?))
+}
+
+pub async fn set_vault_key(
+    State(state): State<AppState>,
+    Json(req): Json<SetVaultKeyRequest>,
+) -> Result<Json<VaultKeyEntry>, ApiError> {
+    if req.secret_value.is_empty() {
+        return Err(ApiError::bad_request("secret_value cannot be empty"));
+    }
+    Ok(Json(state.vault.set_secret(req)?))
+}
+
+pub async fn delete_vault_key(
+    State(state): State<AppState>,
+    Path(key_name): Path<String>,
+) -> Result<Json<DeleteVaultKeyResponse>, ApiError> {
+    let deleted = state.vault.delete_secret(&key_name)?;
+    Ok(Json(DeleteVaultKeyResponse { key_name, deleted }))
+}
+
+pub async fn list_mcp_servers(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<McpServerSummary>>, ApiError> {
+    Ok(Json(state.mcp_manager.list_servers().await))
+}
+
+pub async fn upsert_mcp_server(
+    State(state): State<AppState>,
+    Json(config): Json<McpServerConfig>,
+) -> Result<Json<McpServerSummary>, ApiError> {
+    if config.id.trim().is_empty() {
+        return Err(ApiError::bad_request("MCP server id cannot be empty"));
+    }
+    Ok(Json(state.mcp_manager.add_or_update_server(config).await))
+}
+
+pub async fn get_telemetry(
+    State(state): State<AppState>,
+) -> Result<Json<TelemetrySummary>, ApiError> {
+    let totals = state.db.get_usage_totals().await?;
+    let active_plugins = state.plugin_manager.active_plugin_count().await;
+    Ok(Json(TelemetrySummary {
+        total_prompt_tokens: totals.total_prompt_tokens,
+        total_completion_tokens: totals.total_completion_tokens,
+        total_cached_tokens: totals.total_cached_tokens,
+        estimated_cost_usd: totals.estimated_cost_usd,
+        active_sessions: state.agent_loop.active_session_count(),
+        active_plugins,
+    }))
+}

@@ -1,0 +1,25 @@
+# Rust
+/target/
+**/target/
+**/*.rs.bk
+
+# Node / UI
+node_modules/
+**/node_modules/
+apps/kumo-ui/dist/
+apps/kumo-ui/.vite/
+
+# Local runtime / secrets / DB
+.kumo-data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+vault.json
+master.key
+.env
+.env.*
+!.env.example
+.DS_Store
+Thumbs.db

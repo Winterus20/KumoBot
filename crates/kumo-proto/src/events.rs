@@ -1,0 +1,75 @@
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::api::{MessageDto, ToolCallDto};
+use crate::approval::ApprovalRequest;
+use crate::bot::BotProfile;
+use crate::plugin::{PluginLogEntry, PluginSummary};
+use crate::ui::UiPanel;
+
+/// Sequenced event envelope delivered over WebSocket and `GET /events?since=<event_id>`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct EventEnvelope {
+    pub event_id: i64,
+    pub session_id: Option<String>,
+    pub kind: EventKind,
+    pub created_at: String,
+}
+
+/// Domain event payloads broadcast from `kumod` to connected clients.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(tag = "type", content = "data", rename_all = "snake_case")]
+#[ts(export)]
+pub enum EventKind {
+    TextDelta {
+        turn_id: String,
+        delta: String,
+    },
+    ToolCallStart {
+        turn_id: String,
+        tool_call: ToolCallDto,
+    },
+    ToolCallResult {
+        turn_id: String,
+        tool_call_id: String,
+        tool_name: String,
+        output_preview: String,
+        is_error: bool,
+    },
+    TurnCompleted {
+        turn_id: String,
+        message: MessageDto,
+    },
+    TurnCancelled {
+        turn_id: String,
+        reason: Option<String>,
+    },
+    TurnError {
+        turn_id: String,
+        error: String,
+    },
+    ApprovalRequested {
+        approval: ApprovalRequest,
+    },
+    ApprovalResolved {
+        approval: ApprovalRequest,
+    },
+    PluginReloaded {
+        plugin: PluginSummary,
+    },
+    PluginLog {
+        entry: PluginLogEntry,
+    },
+    UiPanelUpdated {
+        panel: UiPanel,
+    },
+    SessionCompacted {
+        session_id: String,
+        compacted_up_to_msg_id: String,
+        summary_markdown: String,
+    },
+    BotRosterUpdated {
+        bots: Vec<BotProfile>,
+    },
+}
