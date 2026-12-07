@@ -1,11 +1,14 @@
 # Sıradaki Açık Teknik Başlıklar
 
-Henüz yönü seçilmemiş ana mimari ikilemler için bkz. [10-kararsiz-konular.md](./10-kararsiz-konular.md). Kodlamaya geçmeden önce tasarlanması gereken diğer teknik başlıklar:
+Kesinleşen mimari kararlar ve kalan açık karar noktaları için bkz. [10-kararsiz-konular.md](./10-kararsiz-konular.md). Kodlamaya geçmeden önce tasarlanması gereken teknik başlıklar:
 
-1. **Ortak eklenti sözleşmesi ve paket yapısı (yüksek öncelik):** Seçilen protokole (`remoc` veya `JSON-RPC`) göre çekirdek <-> eklenti sözleşmesi, sürüm el sıkışması, manifest formatı, ayar isteme ve kapanış/temizlik yaşam döngüsü.
-2. **Güvenlik, sandbox ve onay kapısı (yüksek öncelik):** Claude Duet tarzı geri dönüşsüz adımlarda (mesaj atma, silme, ödeme, komut çalıştırma) onay akışı, eklentilerin dosya/ağ sınırları ve sınırda anahtar enjeksiyonu.
-3. **Hafıza ve bağlam sıkıştırma motoru:** Ham geçmiş tablosu (SQLite), erken çıktı budama, sıkıştırma öncesi hafızaya süzme ve geri çağırma aracı (detay: [09-vizyon-hafiza-ve-referanslar.md](./09-vizyon-hafiza-ve-referanslar.md)).
-4. **Çoklu ekran (Server-Driven UI) şeması:** Eklentilerin PC (Tauri) ve mobilde ortak çizilecek hazır arayüz bloklarının veri formatı ve WebView izin sınırı.
-5. **Kanallar ve medya akışı:** Başlangıçta desteklenecek kanallar (Telegram, Discord, Web, Tauri, Mobil, CLI) ve ses/görsel/dosya eklerinin ortak akışa çevrilmesi.
-6. **Arka plan işleri, Teach-a-task ve zamanlayıcı:** Proaktif brifing/cron görevleri, kodsuz tekrarlanabilir görev kaydı ve iş bitince bildirim.
-7. **Gözlem, hata kurtarma ve maliyet takibi:** Token/maliyet sayımı, prompt önbellek bütünlüğü, eklenti süre/hata logları ve sonsuz döngü kesici.
+1. **Ortak eklenti sözleşmesi, Luau Host API ve Yetki Manifesti (yüksek öncelik):**
+   - Katman 1 (`kumo-luau` / `mlua`): Host API yüzeyi (`kumo.kv`, `kumo.db`, `kumo.memory`, `kumo.http`, `kumo.llm`, `kumo.ui`, `kumo.on`), `override: true` kanca semantiği, yetki manifesti şeması ve RAM/CPU limit değerleri.
+   - Katman 2 (Tek Hat `JSON-RPC 2.0` / MCP + `kumo/*`): Ortak Rust `kumo-plugin-sdk` crate yapısı, sürüm el sıkışması, manifest formatı ve kapsam/temizlik yaşam döngüsü.
+2. **Güvenlik, sandbox ve onay kapısı (yüksek öncelik):** Claude Duet tarzı geri dönüşsüz adımlarda (mesaj atma, silme, ödeme, komut çalıştırma, yeni Luau yetki talebi) onay akışı, dosya/ağ sınırları ve sınırda anahtar enjeksiyonu (credential vault).
+3. **v0.1 MVP dikey kesit kapsamı (yüksek öncelik):** İki kişilik ekipte ilk çalışan sürümü hızla çıkarmak için ilk fazın kesin sınırlarının çizilmesi (daemon + 1 HTTP `ModelProvider` + SQLite ham geçmiş/hafıza/compaction + `mlua` kanca motoru + onay kapısı + ilk kanal).
+4. **Hafıza ve bağlam sıkıştırma motoru:** Ham geçmiş tablosu (SQLite), erken çıktı budama, `on_before_compact` ile hafızaya süzme, sabit özet şablonu ve geri çağırma aracı (detay: [09-vizyon-hafiza-ve-referanslar.md](./09-vizyon-hafiza-ve-referanslar.md)).
+5. **Çoklu ekran (Server-Driven UI) şeması:** Hem Luau (`kumo.ui`) hem JSON-RPC eklentilerinin PC (`kumo-desktop` / Tauri) ve mobilde ortak çizilecek hazır arayüz bloklarının veri formatı ve WebView izin sınırı.
+6. **Kanallar, medya akışı ve mobil bildirim köprüsü:** Başlangıç kanalları (Telegram, Discord, Web/PWA, Tauri, CLI), ses/görsel/dosya eklerinin ortak akışa çevrilmesi ve mobilde arka planda uyuyan WSS için bildirim/onay stratejisi.
+7. **Arka plan işleri, Teach-a-task ve zamanlayıcı:** Proaktif brifing/cron görevleri, kodsuz tekrarlanabilir görev kaydı ve iş bitince bildirim.
+8. **Gözlem, hata kurtarma ve maliyet takibi:** Token/maliyet sayımı, prompt önbellek bütünlüğü, eklenti süre/hata/RAM logları ve sonsuz döngü kesici.
