@@ -1,13 +1,17 @@
+use std::time::Instant;
+
 use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use kumo_proto::{
-    ApprovalRequest, ApprovalStatus, BotProfile, CreateBotRequest, CreateSessionRequest,
-    DecideApprovalRequest, DecideApprovalResponse, EventEnvelope, HealthResponse, McpServerConfig,
-    McpServerSummary, MessageDto, PluginLogEntry, PluginSummary, SendMessageRequest,
-    SendMessageResponse, SessionSummary, SetVaultKeyRequest, TelemetrySummary, UiActionRequest,
-    UiActionResponse, UiPanel, UpdateBotRequest, VaultKeyEntry,
+    AcpPreset, ApprovalRequest, ApprovalStatus, BotProfile, CreateBotRequest,
+    CreateSessionRequest, DecideApprovalRequest, DecideApprovalResponse, EventEnvelope,
+    HealthResponse, McpServerConfig, McpServerSummary, MessageDto, PluginLogEntry, PluginSummary,
+    ProviderCatalogEntry, ProviderKind, ProviderModelInfo, ProviderTestRequest,
+    ProviderTestResponse, SendMessageRequest, SendMessageResponse, SessionSummary,
+    SetVaultKeyRequest, TelemetrySummary, UiActionRequest, UiActionResponse, UiPanel,
+    UpdateBotRequest, VaultKeyEntry,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -15,6 +19,10 @@ use serde_json::json;
 use crate::agent::AgentError;
 use crate::bots::BotError;
 use crate::hooks::HookError;
+use crate::provider::{
+    build_provider_catalog, fetch_openai_models, find_first_secret, infer_api_model_efforts,
+    resolve_models_base_url, vault_candidates_for_provider,
+};
 use crate::security::SecurityError;
 use crate::store::StoreError;
 
@@ -145,6 +153,15 @@ pub struct ApprovalsQuery {
 #[derive(Debug, Deserialize)]
 pub struct PluginLogsQuery {
     pub plugin_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ProviderModelsQuery {
+    pub provider: ProviderKind,
+    pub acp_preset: Option<AcpPreset>,
+    pub base_url: Option<String>,
+    pub bot_id: Option<String>,
+    pub model: Option<String>,
 }
 
 pub async fn api_not_found() -> ApiError {
@@ -385,4 +402,199 @@ pub async fn get_telemetry(
         active_sessions: state.agent_loop.active_session_count(),
         active_plugins,
     }))
+}
+
+pub async fn list_providers(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<ProviderCatalogEntry>>, ApiError> {
+    Ok(Json(build_provider_catalog(&state.vault)))
+}
+
+pub async fn list_provider_models(
+    State(state): State<AppState>,
+    Query(query): Query<ProviderModelsQuery>,
+) -> Result<Json<Vec<ProviderModelInfo>>, ApiError> {
+    match query.provider {
+        ProviderKind::TokenHarbor | ProviderKind::OpenAiCompat => {
+            let candidates =
+                vault_candidates_for_provider(query.provider, query.bot_id.as_deref());
+            let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+            let base_url = resolve_models_base_url(query.provider, query.base_url.as_deref());
+            let is_local = base_url.contains("localhost") || base_url.contains("127.0.0.1");
+            let key = match find_first_secret(&state.vault, &candidate_refs)? {
+                Some(k) => k,
+                None if is_local => String::new(),
+                None => {
+                    let expected = if query.provider == ProviderKind::TokenHarbor {
+                        "tokenharbor_api_key"
+                    } else {
+                        "openai_api_key"
+                    };
+                    return Err(ApiError::bad_request(format!(
+                        "missing Vault key '{expected}' for {:?}",
+                        query.provider
+                    )));
+                }
+            };
+            let models = fetch_openai_models(&base_url, &key)
+                .await
+                .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+            Ok(Json(models))
+        }
+        ProviderKind::AcpExternal => {
+            let preset = query.acp_preset.unwrap_or(AcpPreset::OpenCode);
+            if let Some(model_id) = query
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && !s.eq_ignore_ascii_case("auto")
+                        && !s.eq_ignore_ascii_case("default")
+                })
+            {
+                let info = state
+                    .external_agents
+                    .probe_acp_model_efforts(preset, None, model_id)
+                    .await
+                    .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+                return Ok(Json(vec![info]));
+            }
+            let models = state
+                .external_agents
+                .list_acp_models(preset, None)
+                .await
+                .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+            Ok(Json(models))
+        }
+        ProviderKind::CopilotSdk => {
+            let models = state
+                .external_agents
+                .list_copilot_models()
+                .await
+                .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+            Ok(Json(models))
+        }
+        ProviderKind::Anthropic => {
+            let static_models = [
+                ("claude-sonnet-4-20250514", "Claude Sonnet 4"),
+                ("claude-opus-4-20250514", "Claude Opus 4"),
+                ("claude-3-5-haiku-20241022", "Claude 3.5 Haiku"),
+            ];
+            let models = static_models
+                .into_iter()
+                .map(|(id, name)| {
+                    let (supported_efforts, default_effort) = infer_api_model_efforts(id);
+                    ProviderModelInfo {
+                        id: id.into(),
+                        display_name: Some(name.into()),
+                        is_free: false,
+                        context_window: Some(200_000),
+                        supported_efforts,
+                        default_effort,
+                    }
+                })
+                .collect();
+            Ok(Json(models))
+        }
+        ProviderKind::Mock => Ok(Json(vec![ProviderModelInfo {
+            id: "mock-default".into(),
+            display_name: Some("Mock Default".into()),
+            is_free: true,
+            context_window: None,
+            supported_efforts: Vec::new(),
+            default_effort: None,
+        }])),
+    }
+}
+
+pub async fn test_provider(
+    State(state): State<AppState>,
+    Json(req): Json<ProviderTestRequest>,
+) -> Result<Json<ProviderTestResponse>, ApiError> {
+    let started = Instant::now();
+    match req.provider {
+        ProviderKind::TokenHarbor | ProviderKind::OpenAiCompat => {
+            let candidates = vault_candidates_for_provider(req.provider, req.bot_id.as_deref());
+            let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+            let base_url = resolve_models_base_url(req.provider, req.base_url.as_deref());
+            let is_local = base_url.contains("localhost") || base_url.contains("127.0.0.1");
+            let key = match find_first_secret(&state.vault, &candidate_refs)? {
+                Some(k) => k,
+                None if is_local => String::new(),
+                None => {
+                    let expected = if req.provider == ProviderKind::TokenHarbor {
+                        "tokenharbor_api_key"
+                    } else {
+                        "openai_api_key"
+                    };
+                    return Ok(Json(ProviderTestResponse {
+                        ok: false,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        models_count: None,
+                        detail: None,
+                        error: Some(format!("Missing Vault key '{expected}'")),
+                    }));
+                }
+            };
+            match fetch_openai_models(&base_url, &key).await {
+                Ok(models) => Ok(Json(ProviderTestResponse {
+                    ok: true,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    models_count: Some(models.len() as u32),
+                    detail: Some(format!("Connected to {base_url}")),
+                    error: None,
+                })),
+                Err(err) => Ok(Json(ProviderTestResponse {
+                    ok: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    models_count: None,
+                    detail: Some(base_url),
+                    error: Some(err.to_string()),
+                })),
+            }
+        }
+        ProviderKind::Anthropic => {
+            let candidates = vault_candidates_for_provider(req.provider, req.bot_id.as_deref());
+            let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+            let has_key = find_first_secret(&state.vault, &candidate_refs)?.is_some();
+            Ok(Json(ProviderTestResponse {
+                ok: has_key,
+                latency_ms: started.elapsed().as_millis() as u64,
+                models_count: Some(3),
+                detail: Some(if has_key {
+                    "Vault key anthropic_api_key found".to_string()
+                } else {
+                    "Missing anthropic_api_key".to_string()
+                }),
+                error: if has_key {
+                    None
+                } else {
+                    Some("Missing Vault key 'anthropic_api_key'".to_string())
+                },
+            }))
+        }
+        ProviderKind::AcpExternal => {
+            let preset = req
+                .acp_preset
+                .or_else(|| req.provider_config.as_ref().and_then(|c| c.acp_preset))
+                .unwrap_or(AcpPreset::OpenCode);
+            let resp = state
+                .external_agents
+                .test_acp(preset, req.provider_config.as_ref())
+                .await;
+            Ok(Json(resp))
+        }
+        ProviderKind::CopilotSdk => {
+            let resp = state.external_agents.test_copilot().await;
+            Ok(Json(resp))
+        }
+        ProviderKind::Mock => Ok(Json(ProviderTestResponse {
+            ok: true,
+            latency_ms: 0,
+            models_count: Some(1),
+            detail: Some("Mock provider ready".to_string()),
+            error: None,
+        })),
+    }
 }

@@ -3,6 +3,7 @@ import {
   LayoutGrid,
   MessageSquarePlus,
   MessageSquareText,
+  Plug,
   Puzzle,
   Settings,
   ShieldAlert,
@@ -11,7 +12,13 @@ import {
 import type { BotProfile, SessionSummary } from "../generated";
 import type { DaemonMode } from "../hooks/useKumoStore";
 
-export type NavTab = "chat" | "approvals" | "plugins" | "panels" | "settings";
+export type NavTab =
+  | "chat"
+  | "providers"
+  | "approvals"
+  | "plugins"
+  | "panels"
+  | "settings";
 
 interface SidebarProps {
   activeTab: NavTab;
@@ -21,6 +28,7 @@ interface SidebarProps {
   onSelectSession: (sessionId: string) => void;
   onCreateSession: () => void;
   bots: BotProfile[];
+  connectedProvidersCount: number;
   pendingApprovalsCount: number;
   pendingPluginsCount: number;
   panelsCount: number;
@@ -48,6 +56,7 @@ export function Sidebar({
   onSelectSession,
   onCreateSession,
   bots,
+  connectedProvidersCount,
   pendingApprovalsCount,
   pendingPluginsCount,
   panelsCount,
@@ -67,6 +76,13 @@ export function Sidebar({
     badgeTone?: "amber" | "sky";
   }> = [
     { id: "chat", label: "Chat", icon: MessageSquareText },
+    {
+      id: "providers",
+      label: "Providers",
+      icon: Plug,
+      badge: connectedProvidersCount > 0 ? connectedProvidersCount : undefined,
+      badgeTone: "sky",
+    },
     {
       id: "approvals",
       label: "Approvals",

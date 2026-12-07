@@ -683,6 +683,7 @@ mod tests {
                     provider: ProviderKind::Mock,
                     model: "mock".into(),
                     base_url: None,
+                    provider_config: None,
                     system_prompt: "Fixed system".into(),
                     is_primary: Some(true),
                     enabled_plugins: None,

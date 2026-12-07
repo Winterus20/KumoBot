@@ -6,6 +6,7 @@ import type {
   MessageDto,
   PluginLogEntry,
   PluginSummary,
+  ProviderCatalogEntry,
   SessionSummary,
   TelemetrySummary,
   UiPanel,
@@ -15,6 +16,7 @@ import type {
 export interface DemoSnapshot {
   health: HealthResponse;
   bots: BotProfile[];
+  providers: ProviderCatalogEntry[];
   sessions: SessionSummary[];
   messagesBySession: Record<string, MessageDto[]>;
   approvals: ApprovalRequest[];
@@ -37,6 +39,7 @@ export function createDemoSnapshot(): DemoSnapshot {
       provider: "anthropic",
       model: "claude-sonnet-4-20250514",
       base_url: null,
+      provider_config: null,
       system_prompt:
         "You are Kumo Prime, the primary orchestrator running inside kumod.",
       is_primary: true,
@@ -52,6 +55,7 @@ export function createDemoSnapshot(): DemoSnapshot {
       provider: "open_ai_compat",
       model: "gpt-4.1-mini",
       base_url: "https://api.openai.com/v1",
+      provider_config: null,
       system_prompt:
         "You are a focused infrastructure & deployment worker delegated by Kumo Prime.",
       is_primary: false,
@@ -521,9 +525,104 @@ export function createDemoSnapshot(): DemoSnapshot {
     active_plugins: 2,
   };
 
+  const providers: ProviderCatalogEntry[] = [
+    {
+      id: "token_harbor",
+      label: "TokenHarbor (API Key)",
+      provider: "token_harbor",
+      acp_preset: null,
+      auth_kind: "api_key",
+      default_base_url: "https://tokenharbor.ai/v1",
+      vault_key_name: "tokenharbor_api_key",
+      has_vault_key: false,
+      available: false,
+      status_detail: "Add tokenharbor_api_key (thk_live_...) in Vault",
+      default_model: "deepseek-v4.1-flash:free",
+    },
+    {
+      id: "acp_opencode",
+      label: "OpenCode CLI (Free Tier / ACP)",
+      provider: "acp_external",
+      acp_preset: "opencode",
+      auth_kind: "acp_cli",
+      default_base_url: null,
+      vault_key_name: null,
+      has_vault_key: false,
+      available: true,
+      status_detail: "Demo mode: opencode acp",
+      default_model: "auto",
+    },
+    {
+      id: "acp_antigravity",
+      label: "Antigravity CLI (Gemini / ACP)",
+      provider: "acp_external",
+      acp_preset: "antigravity",
+      auth_kind: "acp_cli",
+      default_base_url: null,
+      vault_key_name: null,
+      has_vault_key: false,
+      available: true,
+      status_detail: "Demo mode: agy acp",
+      default_model: "auto",
+    },
+    {
+      id: "copilot_sdk",
+      label: "GitHub Copilot (Official Rust SDK)",
+      provider: "copilot_sdk",
+      acp_preset: null,
+      auth_kind: "copilot_sdk",
+      default_base_url: null,
+      vault_key_name: "github_copilot_token",
+      has_vault_key: false,
+      available: true,
+      status_detail: "Official Rust copilot-sdk",
+      default_model: "auto",
+    },
+    {
+      id: "open_ai_compat",
+      label: "OpenAI-Compatible API",
+      provider: "open_ai_compat",
+      acp_preset: null,
+      auth_kind: "api_key",
+      default_base_url: "https://api.openai.com/v1",
+      vault_key_name: "openai_api_key",
+      has_vault_key: false,
+      available: false,
+      status_detail: "Set openai_api_key in Vault (or use localhost URL)",
+      default_model: "gpt-4o",
+    },
+    {
+      id: "anthropic",
+      label: "Anthropic API",
+      provider: "anthropic",
+      acp_preset: null,
+      auth_kind: "api_key",
+      default_base_url: "https://api.anthropic.com/v1",
+      vault_key_name: "anthropic_api_key",
+      has_vault_key: true,
+      available: true,
+      status_detail: "Demo mode: anthropic_api_key configured",
+      default_model: "claude-sonnet-4-20250514",
+    },
+    {
+      id: "mock",
+      label: "Mock Provider (Testing)",
+      provider: "mock",
+      acp_preset: null,
+      auth_kind: "none",
+      default_base_url: null,
+      vault_key_name: null,
+      has_vault_key: false,
+      available: true,
+      status_detail: "Deterministic offline test provider",
+      default_model: "mock-default",
+    },
+  ];
+
   return {
     health,
     bots,
+    providers,
     sessions,
     messagesBySession,
     approvals,

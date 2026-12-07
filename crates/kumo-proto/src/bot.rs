@@ -10,14 +10,129 @@ pub enum BotRole {
     Worker,
 }
 
-/// Supported stateless LLM provider adapters.
+/// Supported LLM provider and external agent adapters.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum ProviderKind {
     OpenAiCompat,
     Anthropic,
+    TokenHarbor,
+    AcpExternal,
+    CopilotSdk,
     Mock,
+}
+
+/// Wire protocol used by dual-protocol gateways such as TokenHarbor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum WireProtocol {
+    OpenAi,
+    Anthropic,
+}
+
+/// Supported built-in ACP (Agent Client Protocol) CLI presets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum AcpPreset {
+    #[serde(rename = "opencode")]
+    OpenCode,
+    Antigravity,
+    Custom,
+}
+
+/// Optional provider-specific runtime configuration stored on a bot profile.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProviderConfig {
+    #[serde(default)]
+    pub wire_protocol: Option<WireProtocol>,
+    #[serde(default)]
+    pub acp_preset: Option<AcpPreset>,
+    #[serde(default)]
+    pub acp_command: Option<String>,
+    #[serde(default)]
+    pub acp_args: Option<Vec<String>>,
+    #[serde(default)]
+    pub acp_agent: Option<String>,
+    #[serde(default)]
+    pub acp_effort: Option<String>,
+    #[serde(default)]
+    pub acp_sandbox: Option<bool>,
+    #[serde(default)]
+    pub working_dir: Option<String>,
+}
+
+/// Authentication mechanism expected by a provider catalog entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ProviderAuthKind {
+    ApiKey,
+    AcpCli,
+    CopilotSdk,
+    None,
+}
+
+/// Discovery entry summarizing a provider's availability and defaults.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProviderCatalogEntry {
+    pub id: String,
+    pub label: String,
+    pub provider: ProviderKind,
+    pub acp_preset: Option<AcpPreset>,
+    pub auth_kind: ProviderAuthKind,
+    pub default_base_url: Option<String>,
+    pub vault_key_name: Option<String>,
+    pub has_vault_key: bool,
+    pub available: bool,
+    pub status_detail: Option<String>,
+    pub default_model: Option<String>,
+}
+
+/// Model metadata discovered from a provider's live endpoint or CLI handshake.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProviderModelInfo {
+    pub id: String,
+    pub display_name: Option<String>,
+    pub is_free: bool,
+    pub context_window: Option<u64>,
+    #[serde(default)]
+    pub supported_efforts: Vec<String>,
+    #[serde(default)]
+    pub default_effort: Option<String>,
+}
+
+/// Request payload for `POST /api/providers/test`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProviderTestRequest {
+    pub provider: ProviderKind,
+    #[serde(default)]
+    pub acp_preset: Option<AcpPreset>,
+    #[serde(default)]
+    pub base_url: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub provider_config: Option<ProviderConfig>,
+    #[serde(default)]
+    pub bot_id: Option<String>,
+}
+
+/// Response payload for `POST /api/providers/test`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProviderTestResponse {
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub models_count: Option<u32>,
+    pub detail: Option<String>,
+    pub error: Option<String>,
 }
 
 /// Persisted bot profile configuration.
@@ -30,6 +145,8 @@ pub struct BotProfile {
     pub provider: ProviderKind,
     pub model: String,
     pub base_url: Option<String>,
+    #[serde(default)]
+    pub provider_config: Option<ProviderConfig>,
     pub system_prompt: String,
     pub is_primary: bool,
     pub enabled_plugins: Vec<String>,
@@ -47,6 +164,8 @@ pub struct CreateBotRequest {
     pub provider: ProviderKind,
     pub model: String,
     pub base_url: Option<String>,
+    #[serde(default)]
+    pub provider_config: Option<ProviderConfig>,
     pub system_prompt: String,
     pub is_primary: Option<bool>,
     pub enabled_plugins: Option<Vec<String>>,
@@ -62,6 +181,8 @@ pub struct UpdateBotRequest {
     pub provider: Option<ProviderKind>,
     pub model: Option<String>,
     pub base_url: Option<String>,
+    #[serde(default)]
+    pub provider_config: Option<ProviderConfig>,
     pub system_prompt: Option<String>,
     pub is_primary: Option<bool>,
     pub enabled_plugins: Option<Vec<String>>,

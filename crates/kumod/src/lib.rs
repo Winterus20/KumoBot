@@ -14,6 +14,7 @@ use tracing::{info, warn};
 
 use kumo_core::agent::{AgentConfig, AgentLoop};
 use kumo_core::bots::BotManager;
+use kumo_core::external::ExternalAgentManager;
 use kumo_core::hooks::PluginManager;
 use kumo_core::mcp::McpManager;
 use kumo_core::memory::{MemoryConfig, MemoryEngine};
@@ -76,6 +77,7 @@ impl RunningDaemon {
             handle.abort();
         }
         self.state.mcp_manager.shutdown_all().await;
+        self.state.external_agents.shutdown().await;
         Ok(())
     }
 }
@@ -123,6 +125,11 @@ pub async fn bootstrap_state(
         .context("failed to bootstrap default Primary Bot")?;
 
     let mcp_manager = McpManager::new();
+    let external_agents = ExternalAgentManager::new(
+        vault.clone(),
+        approval_gate.clone(),
+        &opts.workspace_dir,
+    );
     let agent_loop = AgentLoop::new(
         db.clone(),
         vault.clone(),
@@ -135,6 +142,7 @@ pub async fn bootstrap_state(
         AgentConfig::default(),
     );
     agent_loop.set_external_tools(Arc::new(mcp_manager.clone()));
+    agent_loop.set_external_agents(external_agents.clone());
 
     if opts.mock_llm {
         let mock = Arc::new(MockProvider::new());
@@ -173,6 +181,7 @@ pub async fn bootstrap_state(
         bot_manager,
         agent_loop,
         mcp_manager,
+        external_agents,
         event_tx,
         started_at: Instant::now(),
         ui_dist_dir,

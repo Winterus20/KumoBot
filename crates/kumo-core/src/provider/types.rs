@@ -21,6 +21,8 @@ pub enum ProviderError {
     ChannelClosed,
     #[error("mock provider script error: {0}")]
     MockError(String),
+    #[error("external agent error: {0}")]
+    External(String),
 }
 
 pub type ProviderResult<T> = Result<T, ProviderError>;
@@ -110,6 +112,8 @@ pub struct ProviderRequest {
     pub temperature: Option<f32>,
     #[serde(default = "default_true")]
     pub enable_prompt_cache: bool,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -126,6 +130,7 @@ impl Default for ProviderRequest {
             max_tokens: None,
             temperature: None,
             enable_prompt_cache: true,
+            reasoning_effort: None,
         }
     }
 }

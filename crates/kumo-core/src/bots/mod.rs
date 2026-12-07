@@ -62,6 +62,7 @@ impl BotManager {
             provider: ProviderKind::Mock,
             model: "mock-default".to_string(),
             base_url: None,
+            provider_config: None,
             system_prompt: concat!(
                 "You are Kumo Prime, the primary assistant running inside KumoBot. ",
                 "Use tools carefully, respect approvals, and delegate specialized tasks to worker bots when helpful."
@@ -357,6 +358,7 @@ mod tests {
                 provider: ProviderKind::Mock,
                 model: "mock-coder".into(),
                 base_url: None,
+                provider_config: None,
                 system_prompt: "You write code.".into(),
                 is_primary: Some(false),
                 enabled_plugins: None,
@@ -400,6 +402,7 @@ mod tests {
                 provider: ProviderKind::Mock,
                 model: "mock".into(),
                 base_url: None,
+                provider_config: None,
                 system_prompt: "Research".into(),
                 is_primary: Some(false),
                 enabled_plugins: None,

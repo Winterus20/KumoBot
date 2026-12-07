@@ -23,11 +23,13 @@ use uuid::Uuid;
 use crate::bots::{
     BotError, BotManager, format_roster_update, primary_management_tool_defs, validate_delegation,
 };
+use crate::external::{ExternalAgentEvent, ExternalAgentManager};
 use crate::hooks::{HookError, PluginManager};
 use crate::memory::{MemoryEngine, MemoryError};
 use crate::provider::{
     AnthropicProvider, ChatMessage, ChatToolDef, ModelProvider, MockProvider, OpenAiCompatProvider,
     ProviderError, ProviderRequest, ProviderStreamChunk, StreamAccumulator,
+    build_tokenharbor_provider, is_external_provider,
 };
 use crate::security::{ApprovalGate, SecurityError, Vault};
 use crate::store::{Db, NewMessage, StoreError, UsageRecord};
@@ -162,6 +164,7 @@ struct AgentLoopInner {
     workspace_root: PathBuf,
     config: AgentConfig,
     external_tools: RwLock<Option<Arc<dyn ExternalToolProvider>>>,
+    external_agents: RwLock<Option<ExternalAgentManager>>,
     custom_providers: RwLock<HashMap<String, Arc<dyn ModelProvider>>>,
     system_updates: Mutex<HashMap<String, VecDeque<String>>>,
     active_cancels: Arc<Mutex<HashMap<String, (String, CancelToken)>>>,
@@ -199,6 +202,7 @@ impl AgentLoop {
                 workspace_root: workspace_root.into(),
                 config,
                 external_tools: RwLock::new(None),
+                external_agents: RwLock::new(None),
                 custom_providers: RwLock::new(HashMap::new()),
                 system_updates: Mutex::new(HashMap::new()),
                 active_cancels: Arc::new(Mutex::new(HashMap::new())),
@@ -210,6 +214,12 @@ impl AgentLoop {
     pub fn set_external_tools(&self, provider: Arc<dyn ExternalToolProvider>) {
         if let Ok(mut guard) = self.inner.external_tools.write() {
             *guard = Some(provider);
+        }
+    }
+
+    pub fn set_external_agents(&self, manager: ExternalAgentManager) {
+        if let Ok(mut guard) = self.inner.external_agents.write() {
+            *guard = Some(manager);
         }
     }
 
@@ -233,13 +243,21 @@ impl AgentLoop {
 
     /// Signals an active turn on `session_id` to cancel immediately.
     pub fn cancel_session(&self, session_id: &str) -> bool {
+        let mut any = false;
         if let Ok(guard) = self.inner.active_cancels.lock() {
             if let Some((_, token)) = guard.get(session_id) {
                 token.cancel();
-                return true;
+                any = true;
             }
         }
-        false
+        if let Ok(guard) = self.inner.external_agents.read() {
+            if let Some(mgr) = guard.as_ref() {
+                if mgr.cancel_session(session_id) {
+                    any = true;
+                }
+            }
+        }
+        any
     }
 
     pub fn active_session_count(&self) -> u32 {
@@ -426,6 +444,10 @@ impl AgentLoop {
         ctx: TurnContext,
         initial_user_text: &str,
     ) -> AgentResult<String> {
+        if is_external_provider(ctx.bot.provider) {
+            return self.execute_external_turn(ctx, initial_user_text).await;
+        }
+
         let mut prev_call_signature: Option<String> = None;
         let mut consecutive_identical: usize = 0;
 
@@ -458,6 +480,14 @@ impl AgentLoop {
                 max_tokens: self.inner.config.max_tokens,
                 temperature: self.inner.config.temperature,
                 enable_prompt_cache: self.inner.config.enable_prompt_cache,
+                reasoning_effort: ctx
+                    .bot
+                    .provider_config
+                    .as_ref()
+                    .and_then(|c| c.acp_effort.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
             };
 
             // on_before_model hook
@@ -777,6 +807,233 @@ impl AgentLoop {
         )
         .await;
         Err(AgentError::Cancelled(ctx.turn_id.clone()))
+    }
+
+    async fn execute_external_turn(
+        &self,
+        ctx: TurnContext,
+        initial_user_text: &str,
+    ) -> AgentResult<String> {
+        if ctx.cancel.is_cancelled() {
+            return self.handle_cancellation(&ctx).await;
+        }
+
+        let mgr = self
+            .inner
+            .external_agents
+            .read()
+            .ok()
+            .and_then(|g| g.clone())
+            .ok_or_else(|| {
+                AgentError::Provider(ProviderError::External(
+                    "ExternalAgentManager is not configured".to_string(),
+                ))
+            })?;
+
+        // Include concise prior conversation history (excluding the just-persisted tail user msg)
+        // so fresh ACP/SDK sessions maintain multi-turn context.
+        let active_msgs = self
+            .inner
+            .db
+            .list_active_messages(&ctx.session_id)
+            .await
+            .unwrap_or_default();
+        let effective_prompt = if active_msgs.len() > 1 {
+            let prior = &active_msgs[..active_msgs.len() - 1];
+            let start = prior.len().saturating_sub(8);
+            let mut lines = vec!["[Conversation History]".to_string()];
+            for m in &prior[start..] {
+                let role = match m.role {
+                    MessageRole::User => "User",
+                    MessageRole::Assistant => "Assistant",
+                    MessageRole::System => "System",
+                    MessageRole::Tool => "Tool",
+                };
+                let snippet: String = m.content_text.chars().take(600).collect();
+                if !snippet.trim().is_empty() {
+                    lines.push(format!("{role}: {snippet}"));
+                }
+            }
+            lines.push(String::new());
+            lines.push(format!("[Current Request]\n{initial_user_text}"));
+            lines.join("\n")
+        } else {
+            initial_user_text.to_string()
+        };
+
+        let (ext_tx, mut ext_rx) = mpsc::channel::<ExternalAgentEvent>(64);
+        let bot_clone = ctx.bot.clone();
+        let sid_clone = ctx.session_id.clone();
+        let mgr_for_task = mgr.clone();
+        let prompt_for_task = effective_prompt;
+        let ext_task = tokio::spawn(async move {
+            mgr_for_task
+                .run_bot_turn(&bot_clone, &sid_clone, &prompt_for_task, ext_tx)
+                .await
+        });
+
+        let mut assistant_text = String::new();
+        let mut last_error: Option<String> = None;
+        let mut resolved_model: Option<String> = None;
+        let mut tool_seq: usize = 0;
+
+        loop {
+            tokio::select! {
+                _ = ctx.cancel.cancelled() => {
+                    mgr.cancel_session(&ctx.session_id);
+                    ext_task.abort();
+                    return self.handle_cancellation(&ctx).await;
+                }
+                maybe_ev = ext_rx.recv() => {
+                    match maybe_ev {
+                        Some(ExternalAgentEvent::OutputChunk { text, .. }) => {
+                            if !text.is_empty() {
+                                assistant_text.push_str(&text);
+                                self.emit_ephemeral_event(
+                                    Some(ctx.session_id.clone()),
+                                    EventKind::TextDelta {
+                                        turn_id: ctx.turn_id.clone(),
+                                        delta: text,
+                                    },
+                                );
+                            }
+                        }
+                        Some(ExternalAgentEvent::ToolActivity { name, summary }) => {
+                            tool_seq += 1;
+                            let call_id = format!("ext_tool_{tool_seq}");
+                            self.emit_persisted_event(
+                                Some(&ctx.session_id),
+                                &EventKind::ToolCallStart {
+                                    turn_id: ctx.turn_id.clone(),
+                                    tool_call: ToolCallDto {
+                                        id: call_id.clone(),
+                                        name: name.clone(),
+                                        arguments: serde_json::json!({ "summary": summary }),
+                                    },
+                                },
+                            )
+                            .await;
+                            self.emit_persisted_event(
+                                Some(&ctx.session_id),
+                                &EventKind::ToolCallResult {
+                                    turn_id: ctx.turn_id.clone(),
+                                    tool_call_id: call_id,
+                                    tool_name: name,
+                                    output_preview: summary,
+                                    is_error: false,
+                                },
+                            )
+                            .await;
+                        }
+                        Some(ExternalAgentEvent::ModelResolved { model }) => {
+                            resolved_model = Some(model);
+                        }
+                        Some(ExternalAgentEvent::Failed { error }) => {
+                            last_error = Some(error);
+                        }
+                        Some(ExternalAgentEvent::Started { .. })
+                        | Some(ExternalAgentEvent::ApprovalNeeded { .. })
+                        | Some(ExternalAgentEvent::Completed { .. }) => {}
+                        None => break,
+                    }
+                }
+            }
+        }
+
+        if ctx.cancel.is_cancelled() {
+            return self.handle_cancellation(&ctx).await;
+        }
+
+        match ext_task.await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                return Err(AgentError::Provider(ProviderError::External(
+                    err.to_string(),
+                )));
+            }
+            Err(join_err) => {
+                if join_err.is_cancelled() {
+                    return self.handle_cancellation(&ctx).await;
+                }
+                return Err(AgentError::Provider(ProviderError::External(
+                    join_err.to_string(),
+                )));
+            }
+        }
+
+        if assistant_text.is_empty() {
+            if let Some(err_msg) = last_error {
+                return Err(AgentError::Provider(ProviderError::External(err_msg)));
+            }
+        }
+
+        let assistant_msg = self
+            .inner
+            .db
+            .append_message(NewMessage {
+                id: None,
+                session_id: ctx.session_id.clone(),
+                role: MessageRole::Assistant,
+                content_text: assistant_text.clone(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                token_count: estimate_tokens(&assistant_text),
+                raw_artifact_path: None,
+            })
+            .await?;
+
+        let turn_end_payload = serde_json::json!({
+            "session_id": ctx.session_id,
+            "bot_id": ctx.bot.id,
+            "turn_id": ctx.turn_id,
+            "response_text": assistant_text,
+            "assistant_message": assistant_msg,
+        });
+        let _ = self
+            .inner
+            .plugin_manager
+            .invoke_hook_pipeline(HookPoint::OnTurnEnd, turn_end_payload, |_p| async {
+                Ok(HookDecision::Continue)
+            })
+            .await;
+
+        let _ = self
+            .inner
+            .memory
+            .maybe_compact(&ctx.session_id, &ctx.bot.id)
+            .await;
+
+        if let Some(resolved) = resolved_model {
+            let requested = ctx.bot.model.clone();
+            // Only worth reporting when the selection was opaque or overridden;
+            // a pinned model that resolved to itself tells the user nothing.
+            if requested.eq_ignore_ascii_case("auto")
+                || requested.eq_ignore_ascii_case("default")
+                || requested.trim().is_empty()
+                || !requested.eq_ignore_ascii_case(&resolved)
+            {
+                self.emit_persisted_event(
+                    Some(&ctx.session_id),
+                    &EventKind::TurnModelResolved {
+                        turn_id: ctx.turn_id.clone(),
+                        requested_model: requested,
+                        resolved_model: resolved,
+                    },
+                )
+                .await;
+            }
+        }
+
+        self.emit_persisted_event(
+            Some(&ctx.session_id),
+            &EventKind::TurnCompleted {
+                turn_id: ctx.turn_id.clone(),
+                message: assistant_msg,
+            },
+        )
+        .await;
+
+        Ok(assistant_text)
     }
 
     async fn execute_single_tool(
@@ -1231,6 +1488,28 @@ impl AgentLoop {
                     bot.base_url.clone(),
                 )))
             }
+            ProviderKind::TokenHarbor => {
+                let api_key = self
+                    .find_first_secret(&[
+                        &format!("bot_{}", bot.id),
+                        "tokenharbor_api_key",
+                        "tokenharbor",
+                    ])?
+                    .ok_or_else(|| {
+                        AgentError::MissingProviderKey("tokenharbor_api_key".to_string())
+                    })?;
+                Ok(build_tokenharbor_provider(
+                    api_key,
+                    bot.base_url.as_deref(),
+                    bot.provider_config.as_ref(),
+                ))
+            }
+            ProviderKind::AcpExternal | ProviderKind::CopilotSdk => Err(AgentError::Provider(
+                ProviderError::External(format!(
+                    "provider {:?} is executed by ExternalAgentManager, not ModelProvider",
+                    bot.provider
+                )),
+            )),
         }
     }
 
@@ -1630,6 +1909,7 @@ end)
                 provider: ProviderKind::Mock,
                 model: "mock".into(),
                 base_url: None,
+                provider_config: None,
                 system_prompt: "Worker prompt".into(),
                 is_primary: Some(false),
                 enabled_plugins: None,

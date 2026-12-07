@@ -1,4 +1,15 @@
+import type { WireProtocol } from "../generated";
+import type { ProviderRailId } from "../components/ProviderLogo";
+
 export type ThemeMode = "dark" | "light";
+
+export interface ProviderPreferences {
+  initialized: boolean;
+  connectedRails: ProviderRailId[];
+  selectedModelsByRail: Partial<Record<ProviderRailId, string[]>>;
+  baseUrlByRail: Partial<Record<ProviderRailId, string>>;
+  wireProtocolByRail: Partial<Record<ProviderRailId, WireProtocol>>;
+}
 
 export interface DaemonProfile {
   id: string;
@@ -17,6 +28,7 @@ const KEYS = {
   theme: "kumo_ui_theme_v1",
   mobilePreview: "kumo_ui_mobile_preview_v1",
   eventCursorPrefix: "kumo_ui_event_cursor_v1:",
+  providerPrefs: "kumo_ui_provider_prefs_v1",
 } as const;
 
 export const DEFAULT_PROFILES: DaemonProfile[] = [
@@ -141,5 +153,48 @@ export function saveMobilePreview(enabled: boolean): void {
     localStorage.setItem(KEYS.mobilePreview, String(enabled));
   } catch {
     // Ignore
+  }
+}
+
+export function loadProviderPreferences(): ProviderPreferences {
+  const empty: ProviderPreferences = {
+    initialized: false,
+    connectedRails: [],
+    selectedModelsByRail: {},
+    baseUrlByRail: {},
+    wireProtocolByRail: {},
+  };
+  try {
+    const raw = localStorage.getItem(KEYS.providerPrefs);
+    if (!raw) return empty;
+    const parsed = JSON.parse(raw) as Partial<ProviderPreferences>;
+    return {
+      initialized: Boolean(parsed.initialized),
+      connectedRails: Array.isArray(parsed.connectedRails)
+        ? parsed.connectedRails
+        : [],
+      selectedModelsByRail:
+        parsed.selectedModelsByRail && typeof parsed.selectedModelsByRail === "object"
+          ? parsed.selectedModelsByRail
+          : {},
+      baseUrlByRail:
+        parsed.baseUrlByRail && typeof parsed.baseUrlByRail === "object"
+          ? parsed.baseUrlByRail
+          : {},
+      wireProtocolByRail:
+        parsed.wireProtocolByRail && typeof parsed.wireProtocolByRail === "object"
+          ? parsed.wireProtocolByRail
+          : {},
+    };
+  } catch {
+    return empty;
+  }
+}
+
+export function saveProviderPreferences(prefs: ProviderPreferences): void {
+  try {
+    localStorage.setItem(KEYS.providerPrefs, JSON.stringify(prefs));
+  } catch {
+    // Ignore storage quota errors
   }
 }

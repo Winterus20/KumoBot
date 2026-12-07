@@ -1,9 +1,10 @@
 use anyhow::{Context, Result, bail};
 use kumo_proto::{
-    ApprovalRequest, BotProfile, CreateBotRequest, CreateSessionRequest, DecideApprovalRequest,
-    DecideApprovalResponse, EventEnvelope, HealthResponse, McpServerSummary, MessageDto,
-    PluginLogEntry, PluginSummary, SendMessageRequest, SendMessageResponse, SessionSummary,
-    SetVaultKeyRequest, TelemetrySummary, VaultKeyEntry,
+    AcpPreset, ApprovalRequest, BotProfile, CreateBotRequest, CreateSessionRequest,
+    DecideApprovalRequest, DecideApprovalResponse, EventEnvelope, HealthResponse, McpServerSummary,
+    MessageDto, PluginLogEntry, PluginSummary, ProviderCatalogEntry, ProviderKind,
+    ProviderModelInfo, ProviderTestRequest, ProviderTestResponse, SendMessageRequest,
+    SendMessageResponse, SessionSummary, SetVaultKeyRequest, TelemetrySummary, VaultKeyEntry,
 };
 use reqwest::Client;
 use serde::de::DeserializeOwned;
@@ -209,6 +210,38 @@ impl KumoHttpClient {
 
     pub async fn list_mcp_servers(&self) -> Result<Vec<McpServerSummary>> {
         self.get_json("/api/mcp/servers").await
+    }
+
+    pub async fn list_providers(&self) -> Result<Vec<ProviderCatalogEntry>> {
+        self.get_json("/api/providers").await
+    }
+
+    pub async fn list_provider_models(
+        &self,
+        provider: ProviderKind,
+        acp_preset: Option<AcpPreset>,
+        base_url: Option<&str>,
+    ) -> Result<Vec<ProviderModelInfo>> {
+        let mut qs = vec![format!(
+            "provider={}",
+            serde_json::to_value(provider)?
+                .as_str()
+                .unwrap_or("open_ai_compat")
+        )];
+        if let Some(p) = acp_preset {
+            if let Some(s) = serde_json::to_value(p)?.as_str() {
+                qs.push(format!("acp_preset={s}"));
+            }
+        }
+        if let Some(url) = base_url.filter(|u| !u.trim().is_empty()) {
+            qs.push(format!("base_url={url}"));
+        }
+        self.get_json(&format!("/api/providers/models?{}", qs.join("&")))
+            .await
+    }
+
+    pub async fn test_provider(&self, req: &ProviderTestRequest) -> Result<ProviderTestResponse> {
+        self.post_json("/api/providers/test", req).await
     }
 }
 

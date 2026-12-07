@@ -1,4 +1,16 @@
-//! `ExternalAgentRunner` trait boundary (reserved for v0.2 ACP/CLI runners).
+//! `ExternalAgentRunner` trait boundary, shared ACP stdio JSON-RPC engine,
+//! and official Rust `copilot-sdk` runner.
+
+pub mod acp;
+pub mod copilot;
+pub mod manager;
+
+pub use acp::{AcpClient, AcpPermissionContext, AcpSessionInfo, build_acp_command, probe_acp_models};
+pub use copilot::{
+    CopilotSdkManager, KumoCopilotPermissionHandler, map_copilot_permission_kind,
+    summarize_copilot_permission,
+};
+pub use manager::ExternalAgentManager;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -80,6 +92,13 @@ pub enum ExternalAgentEvent {
     ToolActivity {
         name: String,
         summary: String,
+    },
+    /// The provider reported which model actually produced the response.
+    ///
+    /// Only external runtimes can surface this: they resolve `auto` at turn time
+    /// and disclose the result, which a pinned model id never needs.
+    ModelResolved {
+        model: String,
     },
     ApprovalNeeded {
         summary: String,

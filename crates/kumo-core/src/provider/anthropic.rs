@@ -17,6 +17,7 @@ const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 /// Anthropic Messages API SSE streaming provider with `cache_control: ephemeral` support.
 #[derive(Clone)]
 pub struct AnthropicProvider {
+    kind: ProviderKind,
     name: String,
     base_url: String,
     api_key: String,
@@ -26,6 +27,7 @@ pub struct AnthropicProvider {
 impl fmt::Debug for AnthropicProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AnthropicProvider")
+            .field("kind", &self.kind)
             .field("name", &self.name)
             .field("base_url", &self.base_url)
             .field("api_key", &"[REDACTED]")
@@ -41,11 +43,17 @@ impl AnthropicProvider {
             .trim_end_matches('/')
             .to_string();
         Self {
+            kind: ProviderKind::Anthropic,
             name: "anthropic".to_string(),
             base_url,
             api_key: api_key.into(),
             client: reqwest::Client::new(),
         }
+    }
+
+    pub fn with_kind(mut self, kind: ProviderKind) -> Self {
+        self.kind = kind;
+        self
     }
 
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
@@ -57,7 +65,7 @@ impl AnthropicProvider {
 #[async_trait]
 impl ModelProvider for AnthropicProvider {
     fn kind(&self) -> ProviderKind {
-        ProviderKind::Anthropic
+        self.kind
     }
 
     fn name(&self) -> &str {
@@ -208,6 +216,15 @@ pub fn build_anthropic_request_body(req: &ProviderRequest) -> Value {
 
     if let Some(temp) = req.temperature {
         body["temperature"] = json!(temp);
+    }
+
+    if let Some(effort) = req
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body["output_config"] = json!({ "effort": effort });
     }
 
     if !req.tools.is_empty() {

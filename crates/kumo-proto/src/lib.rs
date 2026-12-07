@@ -44,6 +44,14 @@ mod tests {
         // works standalone as well as during full test runs.
         BotRole::export_all(&cfg).unwrap();
         ProviderKind::export_all(&cfg).unwrap();
+        WireProtocol::export_all(&cfg).unwrap();
+        AcpPreset::export_all(&cfg).unwrap();
+        ProviderConfig::export_all(&cfg).unwrap();
+        ProviderAuthKind::export_all(&cfg).unwrap();
+        ProviderCatalogEntry::export_all(&cfg).unwrap();
+        ProviderModelInfo::export_all(&cfg).unwrap();
+        ProviderTestRequest::export_all(&cfg).unwrap();
+        ProviderTestResponse::export_all(&cfg).unwrap();
         BotProfile::export_all(&cfg).unwrap();
         CreateBotRequest::export_all(&cfg).unwrap();
         UpdateBotRequest::export_all(&cfg).unwrap();
@@ -206,6 +214,7 @@ mod tests {
             provider: ProviderKind::Anthropic,
             model: "claude-sonnet-4-20250514".into(),
             base_url: None,
+            provider_config: None,
             system_prompt: "You are Kumo Prime.".into(),
             is_primary: true,
             enabled_plugins: vec!["channel-telegram".into()],

@@ -1,13 +1,23 @@
 //! Stateless `ModelProvider` trait and OpenAI-compat / Anthropic / Mock adapters.
 
 mod anthropic;
+pub mod catalog;
 mod mock;
 mod openai;
 mod types;
 
 pub use anthropic::{AnthropicProvider, AnthropicSseParser, build_anthropic_request_body};
+pub use catalog::{
+    DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_OPENAI_BASE_URL, TOKENHARBOR_ANTHROPIC_BASE_URL,
+    TOKENHARBOR_OPENAI_BASE_URL, build_provider_catalog, build_tokenharbor_provider,
+    find_first_secret, is_external_provider, resolve_cli_binary, resolve_models_base_url,
+    vault_candidates_for_provider,
+};
 pub use mock::{MockProvider, MockTurn};
-pub use openai::{OpenAiCompatProvider, OpenAiSseParser, build_openai_request_body};
+pub use openai::{
+    OpenAiCompatProvider, OpenAiSseParser, build_openai_request_body, fetch_openai_models,
+    infer_api_model_efforts,
+};
 pub use types::{
     ChatMessage, ChatToolDef, ModelProvider, ProviderError, ProviderRequest, ProviderResult,
     ProviderStreamChunk, ProviderUsage, StreamAccumulator,
@@ -93,6 +103,7 @@ mod tests {
             max_tokens: Some(1024),
             temperature: Some(0.2),
             enable_prompt_cache: true,
+            reasoning_effort: None,
         };
 
         let body = build_anthropic_request_body(&req);
@@ -197,5 +208,160 @@ mod tests {
         }
         assert_eq!(acc2.text, "Done deploying!");
         assert_eq!(mock.recorded_requests().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn tokenharbor_builds_openai_and_anthropic_protocols_and_fetches_models() {
+        use axum::extract::State;
+        use axum::http::HeaderMap;
+        use axum::routing::get;
+        use axum::{Json, Router};
+        use kumo_proto::{ProviderConfig, WireProtocol};
+        use std::sync::{Arc, Mutex};
+
+        let openai_p = build_tokenharbor_provider("thk_live_test".into(), None, None);
+        assert_eq!(openai_p.kind(), ProviderKind::TokenHarbor);
+        assert_eq!(openai_p.name(), "tokenharbor");
+
+        let anthropic_cfg = ProviderConfig {
+            wire_protocol: Some(WireProtocol::Anthropic),
+            ..Default::default()
+        };
+        let anth_p = build_tokenharbor_provider(
+            "thk_live_test".into(),
+            None,
+            Some(&anthropic_cfg),
+        );
+        assert_eq!(anth_p.kind(), ProviderKind::TokenHarbor);
+        assert_eq!(anth_p.name(), "tokenharbor");
+
+        let seen_auth = Arc::new(Mutex::new(None::<String>));
+        let app = Router::new()
+            .route(
+                "/v1/models",
+                get(
+                    |State(auth_slot): State<Arc<Mutex<Option<String>>>>, headers: HeaderMap| async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        *auth_slot.lock().unwrap() = auth;
+                        Json(json!({
+                            "data": [
+                                {
+                                    "id": "deepseek-v4.1-flash:free",
+                                    "name": "DeepSeek Flash Free",
+                                    "context_length": 131072
+                                },
+                                {
+                                    "id": "claude-opus-5.5",
+                                    "name": "Claude Opus 5.5"
+                                }
+                            ]
+                        }))
+                    },
+                ),
+            )
+            .with_state(Arc::clone(&seen_auth));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let base = format!("http://{addr}/v1");
+        let models = fetch_openai_models(&base, "thk_live_abc").await.unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].id, "deepseek-v4.1-flash:free");
+        assert!(models[0].is_free);
+        assert_eq!(models[0].context_window, Some(131072));
+        assert!(!models[1].is_free);
+        assert_eq!(
+            seen_auth.lock().unwrap().as_deref(),
+            Some("Bearer thk_live_abc")
+        );
+
+        server_task.abort();
+    }
+
+    #[test]
+    fn openai_and_anthropic_requests_serialize_reasoning_effort() {
+        let req = ProviderRequest {
+            model: "claude-opus-4-6".into(),
+            system_prompt: "Fixed system prompt".into(),
+            messages: vec![ChatMessage::user("Solve this cleanly")],
+            reasoning_effort: Some("high".into()),
+            ..Default::default()
+        };
+
+        let openai_body = build_openai_request_body(&req, true);
+        assert_eq!(openai_body["reasoning_effort"], json!("high"));
+
+        let anth_body = build_anthropic_request_body(&req);
+        assert_eq!(anth_body["output_config"]["effort"], json!("high"));
+    }
+
+    #[tokio::test]
+    async fn fetch_openai_models_extracts_explicit_and_inferred_efforts() {
+        use axum::routing::get;
+        use axum::{Json, Router};
+
+        let app = Router::new().route(
+            "/v1/models",
+            get(|| async {
+                Json(json!({
+                    "data": [
+                        {
+                            "id": "custom/model-explicit",
+                            "supported_reasoning_efforts": ["high", "low", "max"],
+                            "default_reasoning_effort": "high"
+                        },
+                        {
+                            "id": "custom/param-only",
+                            "supported_parameters": ["temperature", "reasoning_effort"]
+                        },
+                        { "id": "deepseek-v4.1-flash:free" },
+                        { "id": "anthropic/claude-opus-4-6" },
+                        { "id": "openai/gpt-5.2" },
+                        { "id": "o4-mini" },
+                        { "id": "gpt-4.1" }
+                    ]
+                }))
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let base = format!("http://{addr}/v1");
+        let models = fetch_openai_models(&base, "thk_live_test").await.unwrap();
+        assert_eq!(models.len(), 7);
+
+        assert_eq!(models[0].supported_efforts, vec!["low", "high", "max"]);
+        assert_eq!(models[0].default_effort.as_deref(), Some("high"));
+
+        assert_eq!(models[1].supported_efforts, vec!["low", "medium", "high"]);
+        assert_eq!(models[1].default_effort.as_deref(), Some("medium"));
+
+        assert_eq!(models[2].supported_efforts, vec!["low", "medium", "high"]);
+        assert_eq!(
+            models[3].supported_efforts,
+            vec!["low", "medium", "high", "xhigh", "max"]
+        );
+        assert_eq!(models[3].default_effort.as_deref(), Some("high"));
+
+        assert_eq!(
+            models[4].supported_efforts,
+            vec!["low", "medium", "high", "xhigh"]
+        );
+        assert_eq!(models[5].supported_efforts, vec!["low", "medium", "high"]);
+        assert!(models[6].supported_efforts.is_empty());
+        assert_eq!(models[6].default_effort, None);
+
+        server_task.abort();
     }
 }

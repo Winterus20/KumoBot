@@ -10,4 +10,12 @@ import type { UiPanel } from "./UiPanel";
 /**
  * Domain event payloads broadcast from `kumod` to connected clients.
  */
-export type EventKind = { "type": "text_delta", "data": { turn_id: string, delta: string, } } | { "type": "tool_call_start", "data": { turn_id: string, tool_call: ToolCallDto, } } | { "type": "tool_call_result", "data": { turn_id: string, tool_call_id: string, tool_name: string, output_preview: string, is_error: boolean, } } | { "type": "turn_completed", "data": { turn_id: string, message: MessageDto, } } | { "type": "turn_cancelled", "data": { turn_id: string, reason: string | null, } } | { "type": "turn_error", "data": { turn_id: string, error: string, } } | { "type": "approval_requested", "data": { approval: ApprovalRequest, } } | { "type": "approval_resolved", "data": { approval: ApprovalRequest, } } | { "type": "plugin_reloaded", "data": { plugin: PluginSummary, } } | { "type": "plugin_log", "data": { entry: PluginLogEntry, } } | { "type": "ui_panel_updated", "data": { panel: UiPanel, } } | { "type": "session_compacted", "data": { session_id: string, compacted_up_to_msg_id: string, summary_markdown: string, } } | { "type": "bot_roster_updated", "data": { bots: Array<BotProfile>, } };
+export type EventKind = { "type": "text_delta", "data": { turn_id: string, delta: string, } } | { "type": "tool_call_start", "data": { turn_id: string, tool_call: ToolCallDto, } } | { "type": "tool_call_result", "data": { turn_id: string, tool_call_id: string, tool_name: string, output_preview: string, is_error: boolean, } } | { "type": "turn_completed", "data": { turn_id: string, message: MessageDto, } } | { "type": "turn_cancelled", "data": { turn_id: string, reason: string | null, } } | { "type": "turn_error", "data": { turn_id: string, error: string, } } | { "type": "turn_model_resolved", "data": { turn_id: string, 
+/**
+ * Model id the request asked for (`auto` for runtime routing).
+ */
+requested_model: string, 
+/**
+ * Model id the provider reported as the producer of the response.
+ */
+resolved_model: string, } } | { "type": "approval_requested", "data": { approval: ApprovalRequest, } } | { "type": "approval_resolved", "data": { approval: ApprovalRequest, } } | { "type": "plugin_reloaded", "data": { plugin: PluginSummary, } } | { "type": "plugin_log", "data": { entry: PluginLogEntry, } } | { "type": "ui_panel_updated", "data": { panel: UiPanel, } } | { "type": "session_compacted", "data": { session_id: string, compacted_up_to_msg_id: string, summary_markdown: string, } } | { "type": "bot_roster_updated", "data": { bots: Array<BotProfile>, } };

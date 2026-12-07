@@ -1,26 +1,46 @@
-# KumoBot Workspace Guide
+# KumoBot — Agent Talimatları (Single Source of Truth)
 
-## Repository Layout
-- `crates/kumo-proto`: Frozen shared Rust DTOs + `ts-rs` TypeScript generator (`apps/kumo-ui/src/generated/`).
-- `crates/kumo-luau`: Embedded `mlua` (`luau`) sandbox runtime, `kumo.toml` manifest parser, and `kumo.*` Host API.
-- `crates/kumo-core`: Micro-kernel core (`agent`, `hooks`, `memory`, `provider`, `external`, `mcp`, `security`, `bots`, `store`, `server`).
-- `crates/kumod`: 24/7 daemon binary (`kumod`).
-- `crates/kumo-cli`: CLI binary (`kumo`).
-- `apps/kumo-ui`: Shared Vite + React + TypeScript + Tailwind CSS UI (Web / PWA / Tauri).
-- `docs/`: Architecture and v0.1 MVP implementation plan (`docs/11-mvp-implementation-plan.md`).
+Tüm ajanlar için tek bağlayıcı kural kaynağıdır. Uzun vadeli hafıza `brain/` altında yaşar; ayrıntılar burada tekrarlanmaz.
 
-## Build & Verification Commands (Windows PowerShell 5.1)
-Use `;` instead of `&&` / `||` and check `$LASTEXITCODE` in PowerShell 5.1.
-- Export TS bindings & test contracts: `cargo test -p kumo-proto`
-- Check entire Rust workspace: `cargo check --workspace`
-- Run Rust workspace tests: `cargo test --workspace`
-- Install & build UI: `pnpm --dir apps/kumo-ui install; pnpm --dir apps/kumo-ui build`
+**Proje Aşaması:** v0.1 MVP çekirdeği (`9181464`: 5 Rust crate, `kumo-ui` React PWA, Tauri v2 kabuğu, 2 Luau eklentisi); güncel çalışma ağacı durumu için [brain/state.md](brain/state.md) esas alınır.
 
-## Hard Architectural Constraints
-- **Frozen Contract:** Do not break `kumo-proto` field names or serde tags without regenerating `apps/kumo-ui/src/generated/` via `cargo test -p kumo-proto`.
-- **Tauri Exclusion:** `apps/kumo-desktop/src-tauri` is intentionally excluded from root `Cargo.toml`.
-- **Prompt Cache Integrity:** Never inject dynamic memory, plugin lists, or bot rosters into the system prompt prefix; append updates as `<system-update>` messages.
-- **Secret Boundary:** Luau plugins never read plaintext secrets; inject `{{secret:name}}` only at the `kumo.http` network boundary after `http_domains` allowlist verification.
-- **Luau Isolation:** Each plugin runs in its own isolated `mlua::Lua` VM/actor (`sandbox(true)`, memory limit, interrupt deadline) — never share one VM across concurrent Tokio tasks.
-- **External Gate:** External tools and CLI agents use standard stdio JSON-RPC 2.0 (`MCP` / `ACP`) only; no custom RPC protocols.
-- **Single Source of Truth:** Client UIs follow `event_id` cursors and idempotent `approval_id` / `action_id` endpoints on `kumod`.
+## Oturum Başı Okuma Rotası (30 sn)
+1. [brain/state.md](brain/state.md) — aktif faz, doğrulama durumu, açık kararlar.
+2. [brain/index.md](brain/index.md) — tüm ADR, spec, araştırma ve günlük kayıtları.
+3. `AGENTS.md` — bağlayıcı kurallar ve teslim kriterleri (bu dosya).
+4. [brain/lessons.md](brain/lessons.md) — tekrar edilmemesi gereken dersler.
+5. Yalnızca görevle ilgili `brain/decisions/`, `brain/specs/` ve `brain/research/` dosyaları.
+
+## Mimari Özet ve Katı Kısıtlar
+- **Workspace:** `crates/kumo-proto` (donmuş DTO + `ts-rs` -> `apps/kumo-ui/src/generated/`), `crates/kumo-luau` (`mlua` Luau sandbox + `kumo.*`), `crates/kumo-core` (mikro-çekirdek), `crates/kumod` (7/24 daemon), `crates/kumo-cli` (`kumo`), `apps/kumo-ui` (Web/PWA/Tauri UI).
+- **Frozen Contract:** `kumo-proto` alan/serde değişikliğinde `cargo test -p kumo-proto` ile `apps/kumo-ui/src/generated/` yenilenir.
+- **Tauri Exclusion:** `apps/kumo-desktop/src-tauri` kök `Cargo.toml` dışında tutulur.
+- **Prompt Cache Integrity:** Dinamik hafıza, eklenti listesi veya bot kadrosu system prompt başına yazılmaz; `<system-update>` olarak mesaj sonuna eklenir.
+- **Secret Boundary:** Luau düz metin sır okumaz; `{{secret:name}}` yalnızca `http_domains` doğrulaması sonrası `kumo.http` ağ sınırında enjekte edilir.
+- **Luau Isolation:** Her eklenti kendi izole `mlua::Lua` VM/aktöründe çalışır (`sandbox(true)`, bellek/CPU limiti); VM Tokio task'ları arasında paylaşılmaz.
+- **External Gate & SSOT:** Harici araç/CLI ajanları yalnızca standart stdio JSON-RPC 2.0 (`MCP`/`ACP`) kullanır; istemciler `kumod` üzerindeki `event_id` cursor ve idempotent `approval_id`/`action_id` uçlarını izler.
+
+## Komutlar (Windows PowerShell 5.1)
+PowerShell 5.1'de `;` kullanın ve `$LASTEXITCODE` kontrol edin.
+```powershell
+cargo test -p kumo-proto
+cargo check --workspace
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+pnpm --dir apps/kumo-ui build
+.\scripts\check.ps1
+```
+
+## Çalışma Sınırları (3-Tier Boundaries)
+- **Always do:** Oturum başında `brain/state.md` oku; sonunda `brain/state.md` güncelle, `brain/log/YYYY-MM-DD-<konu>.md` ekle ve `brain/index.md` tazele. Yeni hata/mimari dersi `brain/lessons.md` sonuna ekle. Epistemik sınırı koru; dış iddialarda birincil kaynak URL/dosya yolu ver.
+- **Ask first:** Yeni workspace crate'i veya harici bağımlılık ekleme; `brain/decisions/` altına `status: accepted` ADR yazma veya mevcut kararı supersede etme; kırıcı `kumo-proto` API değişikliği veya `AGENTS.md` kapsam genişletmesi.
+- **Never do:** `brain/decisions/` ve `brain/log/` dosyalarını geriye dönük değiştirme/silme (append-only); çalıştırılmamış testi geçti diye raporlama; `AGENTS.md` dosyasını 80 satır üstüne şişirme.
+
+## Definition of Done
+- [ ] Değişiklik kapsam içinde tamamlandı ve tasarım/kod gerçekliği çarpıtılmadı.
+- [ ] İlgili teknik doğrulamalar çalıştırıldı (`cargo test`/`clippy`, UI build veya belge link/`git status` kontrolü).
+- [ ] `brain/state.md` güncel durumu yansıtıyor.
+- [ ] `brain/log/YYYY-MM-DD-<konu>.md` eklendi ve `brain/index.md` güncellendi.
+
+## Hızlı Harita
+- [README.md](README.md) · [docs/11-mvp-implementation-plan.md](docs/11-mvp-implementation-plan.md) · [brain/state.md](brain/state.md) · [brain/index.md](brain/index.md) · [brain/README.md](brain/README.md)

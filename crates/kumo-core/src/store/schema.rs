@@ -8,10 +8,11 @@ struct Migration {
     sql: &'static str,
 }
 
-const MIGRATIONS: &[Migration] = &[Migration {
-    version: 1,
-    name: "initial_v1_schema",
-    sql: r#"
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "initial_v1_schema",
+        sql: r#"
 CREATE TABLE IF NOT EXISTS bots (
     id TEXT PRIMARY KEY,
     name TEXT NOT NULL,
@@ -162,7 +163,15 @@ CREATE TABLE IF NOT EXISTS usage_records (
 
 CREATE INDEX IF NOT EXISTS idx_usage_records_session_id ON usage_records(session_id);
 "#,
-}];
+    },
+    Migration {
+        version: 2,
+        name: "add_bot_provider_config",
+        sql: r#"
+ALTER TABLE bots ADD COLUMN provider_config_json TEXT NOT NULL DEFAULT '{}';
+"#,
+    },
+];
 
 pub(crate) fn configure_pragmas(conn: &Connection, is_in_memory: bool) -> StoreResult<()> {
     conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;

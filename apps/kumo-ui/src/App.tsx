@@ -14,6 +14,7 @@ import { BotsSettingsView } from "./components/BotsSettingsView";
 import { ChatView } from "./components/ChatView";
 import { MobilePreviewFrame } from "./components/MobilePreviewFrame";
 import { PluginManager } from "./components/PluginManager";
+import { ProvidersView } from "./components/ProvidersView";
 import { SduiRenderer } from "./components/SduiRenderer";
 import { Sidebar, type NavTab } from "./components/Sidebar";
 import { useKumoStore } from "./hooks/useKumoStore";
@@ -27,6 +28,7 @@ import {
 
 const TAB_TITLES: Record<NavTab, string> = {
   chat: "Chat Workspace",
+  providers: "Providers",
   approvals: "Approval Center",
   plugins: "Plugin Manager",
   panels: "SDUI Panels",
@@ -98,6 +100,7 @@ export default function App() {
         onSelectSession={store.setActiveSessionId}
         onCreateSession={handleCreateSession}
         bots={store.bots}
+        connectedProvidersCount={store.providerPrefs.connectedRails.length}
         pendingApprovalsCount={pendingApprovalsCount}
         pendingPluginsCount={pendingPluginsCount}
         panelsCount={store.panels.length}
@@ -202,8 +205,11 @@ export default function App() {
             <ChatView
               session={activeSession}
               bots={store.bots}
+              providers={store.providers}
+              providerPrefs={store.providerPrefs}
               messages={activeMessages}
               activeTurn={activeTurn}
+              messageModels={store.messageModels}
               sessionApprovals={sessionApprovals}
               optimisticApprovalIds={store.optimisticApprovalIds}
               telemetry={store.telemetry}
@@ -211,6 +217,28 @@ export default function App() {
               onSendMessage={store.sendMessage}
               onCancelTurn={store.cancelTurn}
               onDecideApproval={store.decideApproval}
+              onUpdateBot={store.updateBot}
+              onListProviderModels={store.listProviderModels}
+              onTestProvider={store.testProvider}
+              onSetVaultKey={store.setVaultKey}
+              onOpenProviders={() => setActiveTab("providers")}
+              onOpenSettings={() => setActiveTab("settings")}
+            />
+          )}
+
+          {activeTab === "providers" && (
+            <ProvidersView
+              providers={store.providers}
+              providerPrefs={store.providerPrefs}
+              primaryBot={primaryBot}
+              onConnectProvider={store.connectProviderRail}
+              onDisconnectProvider={store.disconnectProviderRail}
+              onToggleModel={store.toggleModelSelection}
+              onSetSelectedModels={store.setSelectedModelsForRail}
+              onUpdateRailConfig={store.updateProviderRailConfig}
+              onListProviderModels={store.listProviderModels}
+              onTestProvider={store.testProvider}
+              onUpdateBot={store.updateBot}
             />
           )}
 
@@ -241,6 +269,8 @@ export default function App() {
           {activeTab === "settings" && (
             <BotsSettingsView
               bots={store.bots}
+              providers={store.providers}
+              providerPrefs={store.providerPrefs}
               plugins={store.plugins}
               vaultKeys={store.vaultKeys}
               mcpServers={store.mcpServers}
@@ -254,6 +284,9 @@ export default function App() {
               onCreateBot={store.createBot}
               onUpdateBot={store.updateBot}
               onSetVaultKey={store.setVaultKey}
+              onListProviderModels={store.listProviderModels}
+              onTestProvider={store.testProvider}
+              onOpenProviders={() => setActiveTab("providers")}
             />
           )}
         </main>

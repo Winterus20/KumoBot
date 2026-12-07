@@ -49,6 +49,18 @@ pub enum EventKind {
         turn_id: String,
         error: String,
     },
+    /// Which model actually served the turn, when the provider reports it.
+    ///
+    /// Copilot's `auto` selection routes each turn to a concrete model that is
+    /// only known at runtime, so the selection shown in the UI is a request, not
+    /// a guarantee. Emitted once per turn, before `TurnCompleted`.
+    TurnModelResolved {
+        turn_id: String,
+        /// Model id the request asked for (`auto` for runtime routing).
+        requested_model: String,
+        /// Model id the provider reported as the producer of the response.
+        resolved_model: String,
+    },
     ApprovalRequested {
         approval: ApprovalRequest,
     },

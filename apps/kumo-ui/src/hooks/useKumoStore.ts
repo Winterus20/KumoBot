@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
+  AcpPreset,
   ApprovalDecision,
   ApprovalRequest,
   BotProfile,
@@ -11,6 +12,11 @@ import type {
   MessageDto,
   PluginLogEntry,
   PluginSummary,
+  ProviderCatalogEntry,
+  ProviderKind,
+  ProviderModelInfo,
+  ProviderTestRequest,
+  ProviderTestResponse,
   SessionSummary,
   SetVaultKeyRequest,
   TelemetrySummary,
@@ -19,16 +25,28 @@ import type {
   UiPanel,
   UpdateBotRequest,
   VaultKeyEntry,
+  WireProtocol,
 } from "../generated";
+import type { ProviderRailId } from "../components/ProviderLogo";
 import { KumoApiClient } from "../lib/api";
 import { createDemoSnapshot } from "../lib/demoData";
+import {
+  getDemoModelsForRail,
+  PROVIDER_RAIL_ORDER,
+  RAIL_DESCRIPTORS,
+  railIdFromBot,
+  railIdFromCatalogEntry,
+} from "../lib/providerModels";
 import {
   clearEventCursor,
   getActiveBaseUrl,
   loadConnectionSettings,
   loadEventCursor,
+  loadProviderPreferences,
   saveConnectionSettings,
+  saveProviderPreferences,
   type ConnectionSettings,
+  type ProviderPreferences,
 } from "../lib/storage";
 import { KumoWsClient, type WsStatus } from "../lib/ws";
 
@@ -45,6 +63,10 @@ export interface ActiveTurnState {
   streamingText: string;
   tools: LiveToolExecution[];
   error: string | null;
+  /// Model the request asked for, when the provider reported a different one.
+  requestedModel: string | null;
+  /// Model the provider reported for this turn, when it differs from the request.
+  resolvedModel: string | null;
 }
 
 export type DaemonMode = "connecting" | "live" | "demo";
@@ -91,6 +113,9 @@ export function useKumoStore() {
 
   const [health, setHealth] = useState<HealthResponse | null>(initialDemo.health);
   const [bots, setBots] = useState<BotProfile[]>(initialDemo.bots);
+  const [providers, setProviders] = useState<ProviderCatalogEntry[]>(
+    initialDemo.providers
+  );
   const [sessions, setSessions] = useState<SessionSummary[]>(
     initialDemo.sessions
   );
@@ -102,6 +127,16 @@ export function useKumoStore() {
   >(initialDemo.messagesBySession);
   const [activeTurns, setActiveTurns] = useState<
     Record<string, ActiveTurnState>
+  >({});
+  /// Model attribution keyed by assistant message id, so the badge survives
+  /// after the turn ends and the active-turn state is cleared.
+  const [messageModels, setMessageModels] = useState<
+    Record<string, { requested: string; resolved: string }>
+  >({});
+  /// Turn id → attribution, staging the value until `turn_completed` reveals
+  /// which message the turn produced.
+  const pendingTurnModelsRef = useRef<
+    Record<string, { requested: string; resolved: string }>
   >({});
   const [approvals, setApprovals] = useState<ApprovalRequest[]>(
     initialDemo.approvals
@@ -123,6 +158,41 @@ export function useKumoStore() {
   const [telemetry, setTelemetry] = useState<TelemetrySummary>(
     initialDemo.telemetry
   );
+  const [providerPrefs, setProviderPrefs] = useState<ProviderPreferences>(() =>
+    loadProviderPreferences()
+  );
+
+  // Persist providerPrefs changes
+  useEffect(() => {
+    saveProviderPreferences(providerPrefs);
+  }, [providerPrefs]);
+
+  // Seed connectedRails on very first launch once daemonMode settles
+  useEffect(() => {
+    if (providerPrefs.initialized || daemonMode === "connecting") return;
+    if (providers.length === 0) return;
+
+    const seeded = new Set<ProviderRailId>();
+    for (const entry of providers) {
+      if (entry.available) {
+        seeded.add(railIdFromCatalogEntry(entry));
+      }
+    }
+    for (const bot of bots) {
+      seeded.add(railIdFromBot(bot.provider, bot.provider_config));
+    }
+
+    const ordered = PROVIDER_RAIL_ORDER.filter((id) => seeded.has(id));
+    setProviderPrefs((prev) =>
+      prev.initialized
+        ? prev
+        : {
+            ...prev,
+            initialized: true,
+            connectedRails: ordered,
+          }
+    );
+  }, [providerPrefs.initialized, daemonMode, providers, bots]);
 
   const applyEvent = useCallback((envelope: EventEnvelope) => {
     const kind = envelope.kind;
@@ -148,6 +218,29 @@ export function useKumoStore() {
               streamingText: kind.data.delta,
               tools: [],
               error: null,
+              requestedModel: null,
+              resolvedModel: null,
+            },
+          };
+        });
+        break;
+      }
+
+      case "turn_model_resolved": {
+        const sid = envelope.session_id ?? "default";
+        pendingTurnModelsRef.current[kind.data.turn_id] = {
+          requested: kind.data.requested_model,
+          resolved: kind.data.resolved_model,
+        };
+        setActiveTurns((prev) => {
+          const existing = prev[sid];
+          if (!existing || existing.turnId !== kind.data.turn_id) return prev;
+          return {
+            ...prev,
+            [sid]: {
+              ...existing,
+              requestedModel: kind.data.requested_model,
+              resolvedModel: kind.data.resolved_model,
             },
           };
         });
@@ -163,6 +256,8 @@ export function useKumoStore() {
             streamingText: "",
             tools: [],
             error: null,
+            requestedModel: null,
+            resolvedModel: null,
           };
           const exists = existing.tools.some(
             (t) => t.toolCall.id === kind.data.tool_call.id
@@ -216,6 +311,11 @@ export function useKumoStore() {
       case "turn_completed": {
         const msg = kind.data.message;
         const sid = envelope.session_id ?? msg.session_id;
+        const attribution = pendingTurnModelsRef.current[kind.data.turn_id];
+        if (attribution) {
+          delete pendingTurnModelsRef.current[kind.data.turn_id];
+          setMessageModels((prev) => ({ ...prev, [msg.id]: attribution }));
+        }
         setMessagesBySession((prev) => {
           const existing = prev[sid] ?? [];
           if (existing.some((m) => m.id === msg.id)) {
@@ -289,6 +389,8 @@ export function useKumoStore() {
                 streamingText: "",
                 tools: [],
                 error: kind.data.error,
+                requestedModel: null,
+                resolvedModel: null,
               },
             };
           }
@@ -374,6 +476,7 @@ export function useKumoStore() {
 
         const [
           botsRes,
+          providersRes,
           sessionsRes,
           approvalsRes,
           pluginsRes,
@@ -383,6 +486,7 @@ export function useKumoStore() {
           telemetryRes,
         ] = await Promise.all([
           client.listBots().catch(() => [] as BotProfile[]),
+          client.listProviders().catch(() => initialDemo.providers),
           client.listSessions().catch(() => [] as SessionSummary[]),
           client.listApprovals().catch(() => [] as ApprovalRequest[]),
           client.listPlugins().catch(() => [] as PluginSummary[]),
@@ -400,6 +504,7 @@ export function useKumoStore() {
         ]);
 
         setBots(botsRes);
+        setProviders(providersRes);
         setSessions(sessionsRes);
         setApprovals(approvalsRes);
         setPlugins(pluginsRes);
@@ -418,6 +523,32 @@ export function useKumoStore() {
           setMessagesBySession({ [firstSessionId]: msgs });
         } else {
           setMessagesBySession({});
+        }
+
+        // Model attribution lives in events, not in the message row, so a fresh
+        // page load has to replay them to keep the badge on historical replies.
+        const backfill = await client.listEvents(0).catch(() => []);
+        if (backfill.length > 0) {
+          const staged: Record<string, { requested: string; resolved: string }> =
+            {};
+          const byMessage: Record<
+            string,
+            { requested: string; resolved: string }
+          > = {};
+          for (const ev of backfill) {
+            if (ev.kind.type === "turn_model_resolved") {
+              staged[ev.kind.data.turn_id] = {
+                requested: ev.kind.data.requested_model,
+                resolved: ev.kind.data.resolved_model,
+              };
+            } else if (ev.kind.type === "turn_completed") {
+              const attr = staged[ev.kind.data.turn_id];
+              if (attr) byMessage[ev.kind.data.message.id] = attr;
+            }
+          }
+          if (Object.keys(byMessage).length > 0) {
+            setMessageModels((prev) => ({ ...byMessage, ...prev }));
+          }
         }
 
         const savedCursor = loadEventCursor(client.getBaseUrl());
@@ -576,6 +707,8 @@ export function useKumoStore() {
             streamingText: "",
             tools: [],
             error: null,
+            requestedModel: null,
+            resolvedModel: null,
           },
         }));
         return;
@@ -601,6 +734,8 @@ export function useKumoStore() {
           streamingText: "",
           tools: [],
           error: null,
+          requestedModel: null,
+          resolvedModel: null,
         },
       }));
 
@@ -890,6 +1025,7 @@ export function useKumoStore() {
         provider: payload.provider,
         model: payload.model,
         base_url: payload.base_url,
+        provider_config: payload.provider_config,
         system_prompt: payload.system_prompt,
         is_primary: Boolean(payload.is_primary),
         enabled_plugins: payload.enabled_plugins ?? [],
@@ -928,13 +1064,28 @@ export function useKumoStore() {
           if (b.id !== botId) {
             return payload.is_primary ? { ...b, is_primary: false } : b;
           }
+          const providerChanged =
+            payload.provider !== null && payload.provider !== b.provider;
+          const nextBaseUrl =
+            payload.base_url !== null
+              ? payload.base_url.trim() || null
+              : providerChanged
+                ? null
+                : b.base_url;
+          const nextProviderConfig =
+            payload.provider_config !== null
+              ? payload.provider_config
+              : providerChanged
+                ? null
+                : b.provider_config;
           updatedBot = {
             ...b,
             name: payload.name ?? b.name,
             role: payload.role ?? b.role,
             provider: payload.provider ?? b.provider,
             model: payload.model ?? b.model,
-            base_url: payload.base_url !== undefined ? payload.base_url : b.base_url,
+            base_url: nextBaseUrl,
+            provider_config: nextProviderConfig,
             system_prompt: payload.system_prompt ?? b.system_prompt,
             is_primary: payload.is_primary ?? b.is_primary,
             enabled_plugins: payload.enabled_plugins ?? b.enabled_plugins,
@@ -961,6 +1112,7 @@ export function useKumoStore() {
           copy[idx] = entry;
           return copy;
         });
+        void apiRef.current.listProviders().then(setProviders).catch(() => {});
         return entry;
       }
 
@@ -977,6 +1129,18 @@ export function useKumoStore() {
         copy[idx] = entry;
         return copy;
       });
+      setProviders((prev) =>
+        prev.map((p) =>
+          p.vault_key_name === entry.key_name
+            ? {
+                ...p,
+                has_vault_key: true,
+                available: true,
+                status_detail: `Vault key ${entry.key_name} configured (demo)`,
+              }
+            : p
+        )
+      );
       return entry;
     },
     [daemonMode]
@@ -987,6 +1151,194 @@ export function useKumoStore() {
     const next = await apiRef.current.getTelemetry();
     setTelemetry(next);
   }, [daemonMode]);
+
+  const listProviderModels = useCallback(
+    async (params: {
+      provider: ProviderKind;
+      acp_preset?: AcpPreset | null;
+      base_url?: string | null;
+      bot_id?: string | null;
+      model?: string | null;
+    }): Promise<ProviderModelInfo[]> => {
+      if (daemonMode === "live") {
+        return apiRef.current.listProviderModels(params);
+      }
+      const railId = railIdFromBot(params.provider, {
+        wire_protocol: null,
+        acp_preset: params.acp_preset ?? null,
+        acp_command: null,
+        acp_args: null,
+        acp_agent: null,
+        acp_effort: null,
+        acp_sandbox: null,
+        working_dir: null,
+      });
+      const list = getDemoModelsForRail(railId);
+      if (params.model?.trim()) {
+        const matched = list.find((m) => m.id === params.model?.trim());
+        return matched ? [matched] : [];
+      }
+      return list;
+    },
+    [daemonMode]
+  );
+
+  const testProvider = useCallback(
+    async (payload: ProviderTestRequest): Promise<ProviderTestResponse> => {
+      if (daemonMode === "live") {
+        return apiRef.current.testProvider(payload);
+      }
+      return {
+        ok: true,
+        latency_ms: 1,
+        models_count: 1,
+        detail: "Demo mode test OK",
+        error: null,
+      };
+    },
+    [daemonMode]
+  );
+
+  const deleteVaultKey = useCallback(
+    async (keyName: string) => {
+      if (daemonMode === "live") {
+        await apiRef.current.deleteVaultKey(keyName);
+        setVaultKeys((prev) => prev.filter((k) => k.key_name !== keyName));
+        void apiRef.current.listProviders().then(setProviders).catch(() => {});
+        return;
+      }
+
+      setVaultKeys((prev) => prev.filter((k) => k.key_name !== keyName));
+      setProviders((prev) =>
+        prev.map((p) => {
+          if (p.vault_key_name !== keyName) return p;
+          const isApiKey = p.auth_kind === "api_key";
+          return {
+            ...p,
+            has_vault_key: false,
+            available: !isApiKey,
+            status_detail: isApiKey
+              ? `Add ${keyName} in Vault`
+              : "Official Rust copilot-sdk",
+          };
+        })
+      );
+    },
+    [daemonMode]
+  );
+
+  const connectProviderRail = useCallback(
+    async (
+      railId: ProviderRailId,
+      opts?: {
+        apiKey?: string;
+        baseUrl?: string;
+        wireProtocol?: WireProtocol;
+      }
+    ) => {
+      const desc = RAIL_DESCRIPTORS[railId];
+      if (opts?.apiKey?.trim() && desc.vaultKeyName) {
+        await setVaultKey({
+          key_name: desc.vaultKeyName,
+          secret_value: opts.apiKey.trim(),
+          provider_hint: desc.provider,
+        });
+      }
+
+      const trimmedUrl = opts?.baseUrl?.trim();
+      setProviderPrefs((prev) => {
+        const nextConnected = prev.connectedRails.includes(railId)
+          ? prev.connectedRails
+          : PROVIDER_RAIL_ORDER.filter(
+              (id) => id === railId || prev.connectedRails.includes(id)
+            );
+        return {
+          ...prev,
+          initialized: true,
+          connectedRails: nextConnected,
+          baseUrlByRail:
+            trimmedUrl !== undefined
+              ? { ...prev.baseUrlByRail, [railId]: trimmedUrl }
+              : prev.baseUrlByRail,
+          wireProtocolByRail: opts?.wireProtocol
+            ? { ...prev.wireProtocolByRail, [railId]: opts.wireProtocol }
+            : prev.wireProtocolByRail,
+        };
+      });
+    },
+    [setVaultKey]
+  );
+
+  const disconnectProviderRail = useCallback(
+    async (railId: ProviderRailId, opts?: { removeVaultKey?: boolean }) => {
+      const desc = RAIL_DESCRIPTORS[railId];
+      if (opts?.removeVaultKey && desc.vaultKeyName) {
+        await deleteVaultKey(desc.vaultKeyName);
+      }
+      setProviderPrefs((prev) => ({
+        ...prev,
+        initialized: true,
+        connectedRails: prev.connectedRails.filter((id) => id !== railId),
+      }));
+    },
+    [deleteVaultKey]
+  );
+
+  const toggleModelSelection = useCallback(
+    (railId: ProviderRailId, modelId: string) => {
+      setProviderPrefs((prev) => {
+        const current = prev.selectedModelsByRail[railId] ?? [];
+        const exists = current.includes(modelId);
+        const nextList = exists
+          ? current.filter((m) => m !== modelId)
+          : [...current, modelId];
+        return {
+          ...prev,
+          initialized: true,
+          selectedModelsByRail: {
+            ...prev.selectedModelsByRail,
+            [railId]: nextList,
+          },
+        };
+      });
+    },
+    []
+  );
+
+  const setSelectedModelsForRail = useCallback(
+    (railId: ProviderRailId, modelIds: string[]) => {
+      setProviderPrefs((prev) => ({
+        ...prev,
+        initialized: true,
+        selectedModelsByRail: {
+          ...prev.selectedModelsByRail,
+          [railId]: Array.from(new Set(modelIds)),
+        },
+      }));
+    },
+    []
+  );
+
+  const updateProviderRailConfig = useCallback(
+    (
+      railId: ProviderRailId,
+      patch: { baseUrl?: string; wireProtocol?: WireProtocol }
+    ) => {
+      setProviderPrefs((prev) => ({
+        ...prev,
+        initialized: true,
+        baseUrlByRail:
+          patch.baseUrl !== undefined
+            ? { ...prev.baseUrlByRail, [railId]: patch.baseUrl }
+            : prev.baseUrlByRail,
+        wireProtocolByRail:
+          patch.wireProtocol !== undefined
+            ? { ...prev.wireProtocolByRail, [railId]: patch.wireProtocol }
+            : prev.wireProtocolByRail,
+      }));
+    },
+    []
+  );
 
   return {
     daemonMode,
@@ -1001,11 +1353,14 @@ export function useKumoStore() {
     resetSyncCursor,
     health,
     bots,
+    providers,
+    providerPrefs,
     sessions,
     activeSessionId,
     setActiveSessionId,
     messagesBySession,
     activeTurns,
+    messageModels,
     approvals,
     optimisticApprovalIds,
     plugins,
@@ -1024,6 +1379,14 @@ export function useKumoStore() {
     createBot,
     updateBot,
     setVaultKey,
+    deleteVaultKey,
+    connectProviderRail,
+    disconnectProviderRail,
+    toggleModelSelection,
+    setSelectedModelsForRail,
+    updateProviderRailConfig,
+    listProviderModels,
+    testProvider,
     refreshTelemetry,
   };
 }

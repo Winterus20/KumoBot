@@ -20,22 +20,37 @@ import {
   X,
 } from "lucide-react";
 import type {
+  AcpPreset,
   ApprovalDecision,
   ApprovalRequest,
   BotProfile,
   DecideApprovalResponse,
   MessageDto,
+  ProviderCatalogEntry,
+  ProviderKind,
+  ProviderModelInfo,
+  ProviderTestRequest,
+  ProviderTestResponse,
   SessionSummary,
+  SetVaultKeyRequest,
   TelemetrySummary,
   ToolCallDto,
+  UpdateBotRequest,
+  VaultKeyEntry,
 } from "../generated";
 import type { ActiveTurnState, LiveToolExecution } from "../hooks/useKumoStore";
+import type { ProviderPreferences } from "../lib/storage";
+import { ProviderModelPicker } from "./ProviderModelPicker";
 
 interface ChatViewProps {
   session: SessionSummary | null;
   bots: BotProfile[];
+  providers: ProviderCatalogEntry[];
+  providerPrefs: ProviderPreferences;
   messages: MessageDto[];
   activeTurn: ActiveTurnState | null;
+  /// Model attribution per assistant message id, from `turn_model_resolved`.
+  messageModels: Record<string, { requested: string; resolved: string }>;
   sessionApprovals: ApprovalRequest[];
   optimisticApprovalIds: Record<string, ApprovalDecision>;
   telemetry: TelemetrySummary;
@@ -50,6 +65,18 @@ interface ChatViewProps {
     approvalId: string,
     decision: ApprovalDecision
   ) => Promise<DecideApprovalResponse>;
+  onUpdateBot: (botId: string, payload: UpdateBotRequest) => Promise<BotProfile>;
+  onListProviderModels: (params: {
+    provider: ProviderKind;
+    acp_preset?: AcpPreset | null;
+    base_url?: string | null;
+    bot_id?: string | null;
+    model?: string | null;
+  }) => Promise<ProviderModelInfo[]>;
+  onTestProvider: (payload: ProviderTestRequest) => Promise<ProviderTestResponse>;
+  onSetVaultKey: (payload: SetVaultKeyRequest) => Promise<VaultKeyEntry>;
+  onOpenProviders: () => void;
+  onOpenSettings: () => void;
 }
 
 function CollapsibleToolCard({
@@ -131,7 +158,13 @@ function CollapsibleToolCard({
   );
 }
 
-function MessageBubble({ msg }: { msg: MessageDto }) {
+function MessageBubble({
+  msg,
+  modelAttribution,
+}: {
+  msg: MessageDto;
+  modelAttribution?: { requested: string; resolved: string };
+}) {
   const [toolExpanded, setToolExpanded] = useState(false);
 
   if (msg.role === "system") {
@@ -220,6 +253,17 @@ function MessageBubble({ msg }: { msg: MessageDto }) {
             ))}
           </div>
         )}
+
+        {!isUser && modelAttribution && (
+          <div className="flex items-center gap-1.5 px-1 text-[10px] font-medium text-zinc-500 dark:text-zinc-500">
+            <Cpu className="h-3 w-3 shrink-0" />
+            <span className="font-mono">
+              {modelAttribution.requested === modelAttribution.resolved
+                ? modelAttribution.resolved
+                : `${modelAttribution.requested} → ${modelAttribution.resolved}`}
+            </span>
+          </div>
+        )}
       </div>
 
       {isUser && (
@@ -234,8 +278,11 @@ function MessageBubble({ msg }: { msg: MessageDto }) {
 export function ChatView({
   session,
   bots,
+  providers,
+  providerPrefs,
   messages,
   activeTurn,
+  messageModels,
   sessionApprovals,
   optimisticApprovalIds,
   telemetry,
@@ -243,17 +290,28 @@ export function ChatView({
   onSendMessage,
   onCancelTurn,
   onDecideApproval,
+  onUpdateBot,
+  onListProviderModels,
+  onTestProvider,
+  onSetVaultKey,
+  onOpenProviders,
+  onOpenSettings,
 }: ChatViewProps) {
   const [input, setInput] = useState("");
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [selectedBotOverride, setSelectedBotOverride] = useState<string>("");
+  const [updatingModel, setUpdatingModel] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
 
   const primaryBot = bots.find((b) => b.is_primary) ?? bots[0] ?? null;
   const sessionBot = session
     ? bots.find((b) => b.id === session.bot_id) ?? primaryBot
     : primaryBot;
+  const activeTargetBot =
+    (selectedBotOverride
+      ? bots.find((b) => b.id === selectedBotOverride)
+      : sessionBot) ?? sessionBot;
 
   useEffect(() => {
     setSelectedBotOverride("");
@@ -336,14 +394,58 @@ export function ChatView({
           <span className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 truncate">
             {session.title}
           </span>
-          {sessionBot && (
-            <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[11px] font-medium text-sky-700 dark:text-sky-300 shrink-0">
-              <Cpu className="h-3 w-3" />
-              <span>{sessionBot.name}</span>
-              <span className="hidden sm:inline font-mono text-[10px] opacity-80">
-                · {sessionBot.model}
-              </span>
+          {activeTargetBot && (
+            <span className="hidden md:inline-flex items-center gap-1 rounded-full border border-zinc-200 dark:border-zinc-800 bg-zinc-100/80 dark:bg-zinc-900 px-2 py-0.5 text-[11px] font-medium text-zinc-600 dark:text-zinc-300 shrink-0">
+              <Cpu className="h-3 w-3 text-sky-500" />
+              <span>{activeTargetBot.name}</span>
             </span>
+          )}
+          {activeTargetBot && (
+            <ProviderModelPicker
+              variant="pill"
+              provider={activeTargetBot.provider}
+              model={activeTargetBot.model}
+              baseUrl={activeTargetBot.base_url}
+              providerConfig={activeTargetBot.provider_config}
+              providers={providers}
+              connectedRails={providerPrefs.connectedRails}
+              selectedModelsByRail={providerPrefs.selectedModelsByRail}
+              baseUrlByRail={providerPrefs.baseUrlByRail}
+              wireProtocolByRail={providerPrefs.wireProtocolByRail}
+              saving={updatingModel}
+              disabled={Boolean(activeTurn)}
+              onListProviderModels={onListProviderModels}
+              onTestProvider={onTestProvider}
+              onSetVaultKey={onSetVaultKey}
+              onOpenProviders={onOpenProviders}
+              onOpenSettings={onOpenSettings}
+              onChange={async (sel) => {
+                setUpdatingModel(true);
+                setSendError(null);
+                try {
+                  await onUpdateBot(activeTargetBot.id, {
+                    name: null,
+                    role: null,
+                    provider: sel.provider,
+                    model: sel.model,
+                    base_url: sel.base_url,
+                    provider_config: sel.provider_config,
+                    system_prompt: null,
+                    is_primary: null,
+                    enabled_plugins: null,
+                    max_delegation_depth: null,
+                  });
+                } catch (err) {
+                  setSendError(
+                    err instanceof Error
+                      ? err.message
+                      : "Failed to switch bot model"
+                  );
+                } finally {
+                  setUpdatingModel(false);
+                }
+              }}
+            />
           )}
         </div>
 
@@ -395,7 +497,11 @@ export function ChatView({
         )}
 
         {messages.map((msg) => (
-          <MessageBubble key={msg.id} msg={msg} />
+          <MessageBubble
+            key={msg.id}
+            msg={msg}
+            modelAttribution={messageModels[msg.id]}
+          />
         ))}
 
         {/* Active streaming turn */}
@@ -420,6 +526,17 @@ export function ChatView({
               )}
 
               <div className="rounded-2xl border border-sky-500/30 bg-white dark:bg-zinc-900/80 px-4 py-3 text-sm text-zinc-900 dark:text-zinc-100 shadow-xs">
+                {activeTurn.resolvedModel && (
+                  <div className="mb-2 flex items-center gap-1.5 text-[10px] font-medium text-sky-600 dark:text-sky-400">
+                    <Cpu className="h-3 w-3 shrink-0" />
+                    <span>
+                      {activeTurn.requestedModel &&
+                      activeTurn.requestedModel !== activeTurn.resolvedModel
+                        ? `${activeTurn.requestedModel} → ${activeTurn.resolvedModel}`
+                        : `Auto → ${activeTurn.resolvedModel}`}
+                    </span>
+                  </div>
+                )}
                 {activeTurn.streamingText ? (
                   <div className="kumo-markdown text-sm">
                     <ReactMarkdown remarkPlugins={[remarkGfm]}>

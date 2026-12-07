@@ -7,6 +7,8 @@ import {
   EyeOff,
   KeyRound,
   Loader2,
+  Pencil,
+  Plug,
   Plus,
   RefreshCw,
   Server,
@@ -15,6 +17,7 @@ import {
   X,
 } from "lucide-react";
 import type {
+  AcpPreset,
   BotProfile,
   BotRole,
   CreateBotRequest,
@@ -22,7 +25,12 @@ import type {
   McpServerStatus,
   McpServerSummary,
   PluginSummary,
+  ProviderCatalogEntry,
+  ProviderConfig,
   ProviderKind,
+  ProviderModelInfo,
+  ProviderTestRequest,
+  ProviderTestResponse,
   SetVaultKeyRequest,
   UpdateBotRequest,
   VaultKeyEntry,
@@ -32,10 +40,15 @@ import {
   normalizeBaseUrl,
   type ConnectionSettings,
   type DaemonProfile,
+  type ProviderPreferences,
 } from "../lib/storage";
+import { ProviderModelPicker } from "./ProviderModelPicker";
+import { buildSelectionPayload, RAIL_DESCRIPTORS } from "../lib/providerModels";
 
 interface BotsSettingsViewProps {
   bots: BotProfile[];
+  providers: ProviderCatalogEntry[];
+  providerPrefs: ProviderPreferences;
   plugins: PluginSummary[];
   vaultKeys: VaultKeyEntry[];
   mcpServers: McpServerSummary[];
@@ -49,6 +62,15 @@ interface BotsSettingsViewProps {
   onCreateBot: (payload: CreateBotRequest) => Promise<BotProfile>;
   onUpdateBot: (botId: string, payload: UpdateBotRequest) => Promise<BotProfile>;
   onSetVaultKey: (payload: SetVaultKeyRequest) => Promise<VaultKeyEntry>;
+  onListProviderModels: (params: {
+    provider: ProviderKind;
+    acp_preset?: AcpPreset | null;
+    base_url?: string | null;
+    bot_id?: string | null;
+    model?: string | null;
+  }) => Promise<ProviderModelInfo[]>;
+  onTestProvider: (payload: ProviderTestRequest) => Promise<ProviderTestResponse>;
+  onOpenProviders: () => void;
 }
 
 const MCP_STATUS_CLASSES: Record<McpServerStatus, string> = {
@@ -63,6 +85,8 @@ const MCP_STATUS_CLASSES: Record<McpServerStatus, string> = {
 
 export function BotsSettingsView({
   bots,
+  providers,
+  providerPrefs,
   plugins,
   vaultKeys,
   mcpServers,
@@ -76,22 +100,39 @@ export function BotsSettingsView({
   onCreateBot,
   onUpdateBot,
   onSetVaultKey,
+  onListProviderModels,
+  onTestProvider,
+  onOpenProviders,
 }: BotsSettingsViewProps) {
-  // Create Bot modal state
-  const [showCreateBot, setShowCreateBot] = useState(false);
+  // Create / Edit Bot modal state
+  const [showBotModal, setShowBotModal] = useState(false);
+  const [editingBotId, setEditingBotId] = useState<string | null>(null);
   const [botName, setBotName] = useState("");
   const [botRole, setBotRole] = useState<BotRole>("worker");
-  const [botProvider, setBotProvider] = useState<ProviderKind>("anthropic");
-  const [botModel, setBotModel] = useState("claude-sonnet-4-20250514");
-  const [botBaseUrl, setBotBaseUrl] = useState("");
+  const [botProvider, setBotProvider] = useState<ProviderKind>("token_harbor");
+  const [botProviderConfig, setBotProviderConfig] = useState<ProviderConfig | null>({
+    wire_protocol: "open_ai",
+    acp_preset: null,
+    acp_command: null,
+    acp_args: null,
+    acp_agent: null,
+    acp_effort: null,
+    acp_sandbox: null,
+    working_dir: null,
+  });
+  const [botWorkingDir, setBotWorkingDir] = useState("");
+  const [botModel, setBotModel] = useState("deepseek-v4.1-flash:free");
+  const [botBaseUrl, setBotBaseUrl] = useState("https://tokenharbor.ai/v1");
   const [botPrompt, setBotPrompt] = useState(
     "You are a focused specialist assistant."
   );
   const [botPrimary, setBotPrimary] = useState(false);
   const [botMaxDepth, setBotMaxDepth] = useState("1");
   const [botPlugins, setBotPlugins] = useState<string[]>([]);
-  const [creatingBot, setCreatingBot] = useState(false);
+  const [savingBotModal, setSavingBotModal] = useState(false);
   const [promotingBotId, setPromotingBotId] = useState<string | null>(null);
+  const [updatingBotModelId, setUpdatingBotModelId] = useState<string | null>(null);
+  const [botCardError, setBotCardError] = useState<string | null>(null);
 
   // Write-only Vault key setter state (never stores or renders persisted raw secrets)
   const [vaultKeyName, setVaultKeyName] = useState("");
@@ -138,6 +179,7 @@ export function BotsSettingsView({
         provider: null,
         model: null,
         base_url: null,
+        provider_config: null,
         system_prompt: null,
         is_primary: true,
         enabled_plugins: null,
@@ -148,29 +190,145 @@ export function BotsSettingsView({
     }
   };
 
-  const handleCreateBotSubmit = async (e: FormEvent) => {
+  const openCreateModal = () => {
+    const firstRail = providerPrefs.connectedRails[0] ?? "token_harbor";
+    const firstSelected =
+      providerPrefs.selectedModelsByRail[firstRail]?.[0] ??
+      RAIL_DESCRIPTORS[firstRail].defaultModel;
+    const defaults = buildSelectionPayload(firstRail, firstSelected, {
+      wireProtocol: providerPrefs.wireProtocolByRail[firstRail] ?? "open_ai",
+      baseUrl: providerPrefs.baseUrlByRail[firstRail],
+    });
+    setEditingBotId(null);
+    setBotName("");
+    setBotRole("worker");
+    setBotProvider(defaults.provider);
+    setBotModel(defaults.model);
+    setBotBaseUrl(defaults.base_url ?? "");
+    setBotProviderConfig(defaults.provider_config);
+    setBotWorkingDir("");
+    setBotPrompt("You are a focused specialist assistant.");
+    setBotPrimary(false);
+    setBotMaxDepth("1");
+    setBotPlugins([]);
+    setShowBotModal(true);
+  };
+
+  const openEditModal = (bot: BotProfile) => {
+    setEditingBotId(bot.id);
+    setBotName(bot.name);
+    setBotRole(bot.role);
+    setBotProvider(bot.provider);
+    setBotModel(bot.model);
+    setBotBaseUrl(bot.base_url ?? "");
+    setBotProviderConfig(bot.provider_config ?? null);
+    setBotWorkingDir(bot.provider_config?.working_dir ?? "");
+    setBotPrompt(bot.system_prompt);
+    setBotPrimary(bot.is_primary);
+    setBotMaxDepth(String(bot.max_delegation_depth));
+    setBotPlugins(bot.enabled_plugins);
+    setShowBotModal(true);
+  };
+
+  const buildModalProviderConfig = (): ProviderConfig | null => {
+    const cleanWorkingDir = botWorkingDir.trim() || null;
+    if (botProvider === "acp_external") {
+      return {
+        wire_protocol: null,
+        acp_preset: botProviderConfig?.acp_preset ?? "opencode",
+        acp_command: botProviderConfig?.acp_command ?? null,
+        acp_args: botProviderConfig?.acp_args ?? null,
+        acp_agent: botProviderConfig?.acp_agent ?? null,
+        acp_effort: botProviderConfig?.acp_effort ?? null,
+        acp_sandbox: botProviderConfig?.acp_sandbox ?? null,
+        working_dir: cleanWorkingDir,
+      };
+    }
+    const cleanEffort = botProviderConfig?.acp_effort ?? null;
+    if (botProvider === "copilot_sdk") {
+      return cleanWorkingDir || cleanEffort
+        ? {
+            wire_protocol: null,
+            acp_preset: null,
+            acp_command: null,
+            acp_args: null,
+            acp_agent: null,
+            acp_effort: cleanEffort,
+            acp_sandbox: null,
+            working_dir: cleanWorkingDir,
+          }
+        : null;
+    }
+    if (botProvider === "token_harbor") {
+      return {
+        wire_protocol: botProviderConfig?.wire_protocol ?? "open_ai",
+        acp_preset: null,
+        acp_command: null,
+        acp_args: null,
+        acp_agent: null,
+        acp_effort: cleanEffort,
+        acp_sandbox: null,
+        working_dir: null,
+      };
+    }
+    if (botProvider === "open_ai_compat" || botProvider === "anthropic") {
+      return cleanEffort
+        ? {
+            wire_protocol: null,
+            acp_preset: null,
+            acp_command: null,
+            acp_args: null,
+            acp_agent: null,
+            acp_effort: cleanEffort,
+            acp_sandbox: null,
+            working_dir: null,
+          }
+        : null;
+    }
+    return null;
+  };
+
+  const handleBotModalSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!botName.trim() || !botModel.trim()) return;
-    setCreatingBot(true);
+    setSavingBotModal(true);
+    const cleanBaseUrl =
+      botProvider === "token_harbor" || botProvider === "open_ai_compat"
+        ? botBaseUrl.trim() || null
+        : null;
+    const finalConfig = buildModalProviderConfig();
+
     try {
-      await onCreateBot({
-        name: botName.trim(),
-        role: botRole,
-        provider: botProvider,
-        model: botModel.trim(),
-        base_url: botBaseUrl.trim() || null,
-        system_prompt: botPrompt.trim(),
-        is_primary: botPrimary,
-        enabled_plugins: botPlugins,
-        max_delegation_depth: Math.max(0, Number(botMaxDepth) || 1),
-      });
-      setShowCreateBot(false);
-      setBotName("");
-      setBotBaseUrl("");
-      setBotPrimary(false);
-      setBotPlugins([]);
+      if (editingBotId) {
+        await onUpdateBot(editingBotId, {
+          name: botName.trim(),
+          role: botRole,
+          provider: botProvider,
+          model: botModel.trim(),
+          base_url: cleanBaseUrl,
+          provider_config: finalConfig,
+          system_prompt: botPrompt.trim(),
+          is_primary: botPrimary,
+          enabled_plugins: botPlugins,
+          max_delegation_depth: Math.max(0, Number(botMaxDepth) || 1),
+        });
+      } else {
+        await onCreateBot({
+          name: botName.trim(),
+          role: botRole,
+          provider: botProvider,
+          model: botModel.trim(),
+          base_url: cleanBaseUrl,
+          provider_config: finalConfig,
+          system_prompt: botPrompt.trim(),
+          is_primary: botPrimary,
+          enabled_plugins: botPlugins,
+          max_delegation_depth: Math.max(0, Number(botMaxDepth) || 1),
+        });
+      }
+      setShowBotModal(false);
     } finally {
-      setCreatingBot(false);
+      setSavingBotModal(false);
     }
   };
 
@@ -214,13 +372,46 @@ export function BotsSettingsView({
           </div>
           <button
             type="button"
-            onClick={() => setShowCreateBot(true)}
+            onClick={openCreateModal}
             className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 transition-colors"
           >
             <Plus className="h-3.5 w-3.5" />
             <span>Create Bot</span>
           </button>
         </div>
+
+        {/* Compact link to dedicated Providers tab */}
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 px-4 py-3 text-xs shadow-xs">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <Plug className="h-4 w-4 text-sky-500 shrink-0" />
+            <div className="min-w-0">
+              <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+                Connected Providers ({providerPrefs.connectedRails.length}):
+              </span>{" "}
+              <span className="text-zinc-500 dark:text-zinc-400">
+                {providerPrefs.connectedRails.length > 0
+                  ? providerPrefs.connectedRails
+                      .map((id) => RAIL_DESCRIPTORS[id].shortName)
+                      .join(", ")
+                  : "None connected yet"}
+              </span>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={onOpenProviders}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:border-sky-500/50 hover:text-sky-600 dark:hover:text-sky-300 shrink-0"
+          >
+            <Plug className="h-3.5 w-3.5" />
+            <span>Manage Providers &amp; Models</span>
+          </button>
+        </div>
+
+        {botCardError && (
+          <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+            {botCardError}
+          </div>
+        )}
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
           {bots.map((bot) => (
@@ -250,30 +441,82 @@ export function BotsSettingsView({
                       </span>
                     )}
                   </div>
-                  <div className="mt-1 flex flex-wrap items-center gap-2 text-[11px] font-mono text-zinc-500 dark:text-zinc-400">
-                    <span>{bot.provider}</span>
-                    <span>·</span>
-                    <span>{bot.model}</span>
-                    <span>·</span>
-                    <span>depth {bot.max_delegation_depth}</span>
+                  <div className="mt-2 flex flex-wrap items-center gap-2">
+                    <ProviderModelPicker
+                      variant="pill"
+                      provider={bot.provider}
+                      model={bot.model}
+                      baseUrl={bot.base_url}
+                      providerConfig={bot.provider_config}
+                      providers={providers}
+                      connectedRails={providerPrefs.connectedRails}
+                      selectedModelsByRail={providerPrefs.selectedModelsByRail}
+                      baseUrlByRail={providerPrefs.baseUrlByRail}
+                      wireProtocolByRail={providerPrefs.wireProtocolByRail}
+                      saving={updatingBotModelId === bot.id}
+                      onListProviderModels={onListProviderModels}
+                      onTestProvider={onTestProvider}
+                      onSetVaultKey={onSetVaultKey}
+                      onOpenProviders={onOpenProviders}
+                      onChange={async (sel) => {
+                        setUpdatingBotModelId(bot.id);
+                        setBotCardError(null);
+                        try {
+                          await onUpdateBot(bot.id, {
+                            name: null,
+                            role: null,
+                            provider: sel.provider,
+                            model: sel.model,
+                            base_url: sel.base_url,
+                            provider_config: sel.provider_config,
+                            system_prompt: null,
+                            is_primary: null,
+                            enabled_plugins: null,
+                            max_delegation_depth: null,
+                          });
+                        } catch (err) {
+                          setBotCardError(
+                            err instanceof Error
+                              ? err.message
+                              : "Failed to update bot model"
+                          );
+                        } finally {
+                          setUpdatingBotModelId(null);
+                        }
+                      }}
+                    />
+                    <span className="text-[11px] font-mono text-zinc-500 dark:text-zinc-400">
+                      depth {bot.max_delegation_depth}
+                    </span>
                   </div>
                 </div>
 
-                {!bot.is_primary && (
+                <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
-                    disabled={promotingBotId === bot.id}
-                    onClick={() => void handlePromotePrimary(bot.id)}
-                    className="inline-flex items-center gap-1 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-2.5 py-1 text-[11px] font-medium text-zinc-700 dark:text-zinc-200 hover:border-sky-500/50 hover:text-sky-600 dark:hover:text-sky-300 shrink-0"
+                    onClick={() => openEditModal(bot)}
+                    title="Edit bot settings"
+                    className="inline-flex items-center gap-1 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-2 py-1 text-[11px] font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
                   >
-                    {promotingBotId === bot.id ? (
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                    ) : (
-                      <Crown className="h-3 w-3" />
-                    )}
-                    <span>Set as Primary Bot</span>
+                    <Pencil className="h-3 w-3" />
+                    <span>Edit</span>
                   </button>
-                )}
+                  {!bot.is_primary && (
+                    <button
+                      type="button"
+                      disabled={promotingBotId === bot.id}
+                      onClick={() => void handlePromotePrimary(bot.id)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-2.5 py-1 text-[11px] font-medium text-zinc-700 dark:text-zinc-200 hover:border-sky-500/50 hover:text-sky-600 dark:hover:text-sky-300"
+                    >
+                      {promotingBotId === bot.id ? (
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                      ) : (
+                        <Crown className="h-3 w-3" />
+                      )}
+                      <span>Primary</span>
+                    </button>
+                  )}
+                </div>
               </div>
 
               <p className="text-xs text-zinc-600 dark:text-zinc-400 line-clamp-2">
@@ -616,24 +859,30 @@ export function BotsSettingsView({
         </section>
       </div>
 
-      {/* Create Bot Modal */}
-      {showCreateBot && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-[1px]">
-          <div className="w-full max-w-lg rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 p-5 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto">
+      {/* Unified Create / Edit Bot Modal */}
+      {showBotModal && (
+        <div
+          onClick={() => setShowBotModal(false)}
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-[1px]"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-lg rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 p-5 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto"
+          >
             <div className="flex items-center justify-between">
               <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                Create Bot Profile
+                {editingBotId ? "Edit Bot Profile" : "Create Bot Profile"}
               </h3>
               <button
                 type="button"
-                onClick={() => setShowCreateBot(false)}
+                onClick={() => setShowBotModal(false)}
                 className="rounded-md p-1 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            <form onSubmit={handleCreateBotSubmit} className="space-y-3 text-xs">
+            <form onSubmit={handleBotModalSubmit} className="space-y-3 text-xs">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
                   <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
@@ -663,65 +912,114 @@ export function BotsSettingsView({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
-                    Provider
-                  </label>
-                  <select
-                    value={botProvider}
-                    onChange={(e) =>
-                      setBotProvider(e.target.value as ProviderKind)
-                    }
-                    className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-3 py-1.5 text-zinc-900 dark:text-zinc-100"
-                  >
-                    <option value="anthropic">anthropic</option>
-                    <option value="open_ai_compat">open_ai_compat</option>
-                    <option value="mock">mock</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
-                    Model ID
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={botModel}
-                    onChange={(e) => setBotModel(e.target.value)}
-                    placeholder="claude-sonnet-4-20250514"
-                    className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-3 py-1.5 font-mono text-zinc-900 dark:text-zinc-100"
-                  />
-                </div>
+              <div>
+                <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                  Provider & Model
+                </label>
+                <ProviderModelPicker
+                  variant="field"
+                  label="Model"
+                  provider={botProvider}
+                  model={botModel}
+                  baseUrl={botBaseUrl}
+                  providerConfig={botProviderConfig}
+                  providers={providers}
+                  connectedRails={providerPrefs.connectedRails}
+                  selectedModelsByRail={providerPrefs.selectedModelsByRail}
+                  baseUrlByRail={providerPrefs.baseUrlByRail}
+                  wireProtocolByRail={providerPrefs.wireProtocolByRail}
+                  workingDir={botWorkingDir}
+                  onListProviderModels={onListProviderModels}
+                  onTestProvider={onTestProvider}
+                  onSetVaultKey={onSetVaultKey}
+                  onOpenProviders={onOpenProviders}
+                  onChange={(sel) => {
+                    setBotProvider(sel.provider);
+                    setBotModel(sel.model);
+                    setBotBaseUrl(sel.base_url ?? "");
+                    setBotProviderConfig(sel.provider_config);
+                  }}
+                />
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                <div>
-                  <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
-                    Custom Base URL (optional)
-                  </label>
-                  <input
-                    type="text"
-                    value={botBaseUrl}
-                    onChange={(e) => setBotBaseUrl(e.target.value)}
-                    placeholder="https://api.openai.com/v1"
-                    className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-3 py-1.5 font-mono text-zinc-900 dark:text-zinc-100"
-                  />
+              {(botProvider === "acp_external" || botProvider === "copilot_sdk") && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                      Working Directory (optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={botWorkingDir}
+                      onChange={(e) => setBotWorkingDir(e.target.value)}
+                      placeholder="Default daemon workspace"
+                      className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-3 py-1.5 font-mono text-zinc-900 dark:text-zinc-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                      Max Delegation Depth
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={5}
+                      value={botMaxDepth}
+                      onChange={(e) => setBotMaxDepth(e.target.value)}
+                      className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-3 py-1.5 font-mono text-zinc-900 dark:text-zinc-100"
+                    />
+                  </div>
                 </div>
-                <div>
-                  <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
-                    Max Delegation Depth
-                  </label>
-                  <input
-                    type="number"
-                    min={0}
-                    max={5}
-                    value={botMaxDepth}
-                    onChange={(e) => setBotMaxDepth(e.target.value)}
-                    className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-3 py-1.5 font-mono text-zinc-900 dark:text-zinc-100"
-                  />
+              )}
+
+              {(botProvider === "token_harbor" || botProvider === "open_ai_compat") && (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                      Custom Base URL (optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={botBaseUrl}
+                      onChange={(e) => setBotBaseUrl(e.target.value)}
+                      placeholder="https://api.openai.com/v1"
+                      className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-3 py-1.5 font-mono text-zinc-900 dark:text-zinc-100"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                      Max Delegation Depth
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={5}
+                      value={botMaxDepth}
+                      onChange={(e) => setBotMaxDepth(e.target.value)}
+                      className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-3 py-1.5 font-mono text-zinc-900 dark:text-zinc-100"
+                    />
+                  </div>
                 </div>
-              </div>
+              )}
+
+              {botProvider !== "acp_external" &&
+                botProvider !== "copilot_sdk" &&
+                botProvider !== "token_harbor" &&
+                botProvider !== "open_ai_compat" && (
+                  <div>
+                    <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                      Max Delegation Depth
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={5}
+                      value={botMaxDepth}
+                      onChange={(e) => setBotMaxDepth(e.target.value)}
+                      className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-3 py-1.5 font-mono text-zinc-900 dark:text-zinc-100"
+                    />
+                  </div>
+                )}
 
               <div>
                 <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
@@ -773,24 +1071,28 @@ export function BotsSettingsView({
                   checked={botPrimary}
                   onChange={(e) => setBotPrimary(e.target.checked)}
                 />
-                <span>Set as Primary Bot immediately</span>
+                <span>
+                  {editingBotId
+                    ? "Set as Primary Bot"
+                    : "Set as Primary Bot immediately"}
+                </span>
               </label>
 
               <div className="flex justify-end gap-2 pt-2">
                 <button
                   type="button"
-                  onClick={() => setShowCreateBot(false)}
+                  onClick={() => setShowBotModal(false)}
                   className="rounded-lg border border-zinc-300 dark:border-zinc-700 px-3 py-1.5 font-medium text-zinc-700 dark:text-zinc-300"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
-                  disabled={creatingBot}
+                  disabled={savingBotModal}
                   className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-1.5 font-medium text-white hover:bg-sky-500 disabled:opacity-50"
                 >
-                  {creatingBot && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                  <span>Create Bot</span>
+                  {savingBotModal && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  <span>{editingBotId ? "Save Changes" : "Create Bot"}</span>
                 </button>
               </div>
             </form>

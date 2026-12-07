@@ -7,8 +7,9 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use client::KumoHttpClient;
 use kumo_proto::{
-    ApprovalDecision, BotRole, CreateBotRequest, CreateSessionRequest, DecideApprovalRequest,
-    EventKind, ProviderKind, SendMessageRequest, SetVaultKeyRequest,
+    AcpPreset, ApprovalDecision, BotRole, CreateBotRequest, CreateSessionRequest,
+    DecideApprovalRequest, EventKind, ProviderConfig, ProviderKind, ProviderTestRequest,
+    SendMessageRequest, SetVaultKeyRequest, WireProtocol,
 };
 
 #[derive(Debug, Parser)]
@@ -49,6 +50,11 @@ enum Commands {
     Vault {
         #[command(subcommand)]
         action: VaultCmd,
+    },
+    /// Inspect provider catalog, list models, and test connections.
+    Providers {
+        #[command(subcommand)]
+        action: ProvidersCmd,
     },
     /// Show daemon health, telemetry, bots, plugins, and MCP servers.
     Status,
@@ -123,6 +129,12 @@ enum CliProviderKind {
     OpenAiCompat,
     #[value(name = "anthropic")]
     Anthropic,
+    #[value(name = "token_harbor")]
+    TokenHarbor,
+    #[value(name = "acp_external")]
+    AcpExternal,
+    #[value(name = "copilot_sdk")]
+    CopilotSdk,
     #[value(name = "mock")]
     Mock,
 }
@@ -132,7 +144,47 @@ impl From<CliProviderKind> for ProviderKind {
         match value {
             CliProviderKind::OpenAiCompat => ProviderKind::OpenAiCompat,
             CliProviderKind::Anthropic => ProviderKind::Anthropic,
+            CliProviderKind::TokenHarbor => ProviderKind::TokenHarbor,
+            CliProviderKind::AcpExternal => ProviderKind::AcpExternal,
+            CliProviderKind::CopilotSdk => ProviderKind::CopilotSdk,
             CliProviderKind::Mock => ProviderKind::Mock,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliAcpPreset {
+    #[value(name = "opencode")]
+    OpenCode,
+    #[value(name = "antigravity")]
+    Antigravity,
+    #[value(name = "custom")]
+    Custom,
+}
+
+impl From<CliAcpPreset> for AcpPreset {
+    fn from(value: CliAcpPreset) -> Self {
+        match value {
+            CliAcpPreset::OpenCode => AcpPreset::OpenCode,
+            CliAcpPreset::Antigravity => AcpPreset::Antigravity,
+            CliAcpPreset::Custom => AcpPreset::Custom,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliWireProtocol {
+    #[value(name = "open_ai")]
+    OpenAi,
+    #[value(name = "anthropic")]
+    Anthropic,
+}
+
+impl From<CliWireProtocol> for WireProtocol {
+    fn from(value: CliWireProtocol) -> Self {
+        match value {
+            CliWireProtocol::OpenAi => WireProtocol::OpenAi,
+            CliWireProtocol::Anthropic => WireProtocol::Anthropic,
         }
     }
 }
@@ -168,6 +220,12 @@ enum BotsCmd {
         model: String,
         #[arg(long)]
         base_url: Option<String>,
+        #[arg(long, value_enum)]
+        acp_preset: Option<CliAcpPreset>,
+        #[arg(long, value_enum)]
+        wire_protocol: Option<CliWireProtocol>,
+        #[arg(long)]
+        working_dir: Option<String>,
         #[arg(long)]
         system_prompt: String,
         #[arg(long)]
@@ -195,6 +253,30 @@ enum VaultCmd {
     Delete { key_name: String },
 }
 
+#[derive(Debug, Subcommand)]
+enum ProvidersCmd {
+    /// List supported providers and local CLI/Vault availability.
+    List,
+    /// Fetch models for a provider.
+    Models {
+        #[arg(long, value_enum)]
+        provider: CliProviderKind,
+        #[arg(long, value_enum)]
+        acp_preset: Option<CliAcpPreset>,
+        #[arg(long)]
+        base_url: Option<String>,
+    },
+    /// Test a provider connection / CLI handshake.
+    Test {
+        #[arg(long, value_enum)]
+        provider: CliProviderKind,
+        #[arg(long, value_enum)]
+        acp_preset: Option<CliAcpPreset>,
+        #[arg(long)]
+        base_url: Option<String>,
+    },
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -210,6 +292,7 @@ async fn run_command(client: &KumoHttpClient, as_json: bool, cmd: Commands) -> R
         Commands::Plugins { action } => handle_plugins(client, as_json, action).await,
         Commands::Bots { action } => handle_bots(client, as_json, action).await,
         Commands::Vault { action } => handle_vault(client, as_json, action).await,
+        Commands::Providers { action } => handle_providers(client, as_json, action).await,
     }
 }
 
@@ -622,16 +705,33 @@ async fn handle_bots(client: &KumoHttpClient, as_json: bool, action: BotsCmd) ->
             provider,
             model,
             base_url,
+            acp_preset,
+            wire_protocol,
+            working_dir,
             system_prompt,
             primary,
             max_delegation_depth,
         } => {
+            let provider_config = if acp_preset.is_some()
+                || wire_protocol.is_some()
+                || working_dir.is_some()
+            {
+                Some(ProviderConfig {
+                    wire_protocol: wire_protocol.map(Into::into),
+                    acp_preset: acp_preset.map(Into::into),
+                    working_dir,
+                    ..Default::default()
+                })
+            } else {
+                None
+            };
             let req = CreateBotRequest {
                 name,
                 role: Some(role.into()),
                 provider: provider.into(),
                 model,
                 base_url,
+                provider_config,
                 system_prompt,
                 is_primary: Some(primary),
                 enabled_plugins: None,
@@ -723,6 +823,87 @@ async fn handle_vault(client: &KumoHttpClient, as_json: bool, action: VaultCmd) 
     Ok(())
 }
 
+async fn handle_providers(
+    client: &KumoHttpClient,
+    as_json: bool,
+    action: ProvidersCmd,
+) -> Result<()> {
+    match action {
+        ProvidersCmd::List => {
+            let entries = client.list_providers().await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&entries)?);
+                return Ok(());
+            }
+            for e in entries {
+                let status = if e.available { "READY" } else { "UNAVAILABLE" };
+                println!(
+                    "{} | {} | [{}] | {}",
+                    e.id,
+                    e.label,
+                    status,
+                    e.status_detail.as_deref().unwrap_or("")
+                );
+            }
+        }
+        ProvidersCmd::Models {
+            provider,
+            acp_preset,
+            base_url,
+        } => {
+            let models = client
+                .list_provider_models(
+                    provider.into(),
+                    acp_preset.map(Into::into),
+                    base_url.as_deref(),
+                )
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&models)?);
+                return Ok(());
+            }
+            for m in models {
+                let free = if m.is_free { " [FREE]" } else { "" };
+                println!(
+                    "{}{} | {}",
+                    m.id,
+                    free,
+                    m.display_name.as_deref().unwrap_or("")
+                );
+            }
+        }
+        ProvidersCmd::Test {
+            provider,
+            acp_preset,
+            base_url,
+        } => {
+            let resp = client
+                .test_provider(&ProviderTestRequest {
+                    provider: provider.into(),
+                    acp_preset: acp_preset.map(Into::into),
+                    base_url,
+                    model: None,
+                    provider_config: None,
+                    bot_id: None,
+                })
+                .await?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else {
+                println!(
+                    "ok={} latency={}ms models={:?} detail={} error={}",
+                    resp.ok,
+                    resp.latency_ms,
+                    resp.models_count,
+                    resp.detail.as_deref().unwrap_or("-"),
+                    resp.error.as_deref().unwrap_or("-"),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -763,5 +944,34 @@ mod tests {
         assert!(Cli::try_parse_from(["kumo", "vault", "list"]).is_ok());
         assert!(Cli::try_parse_from(["kumo", "vault", "set", "openai_api_key", "sk-test"]).is_ok());
         assert!(Cli::try_parse_from(["kumo", "chat", "--message", "hello"]).is_ok());
+        assert!(Cli::try_parse_from(["kumo", "providers", "list"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "kumo",
+                "providers",
+                "test",
+                "--provider",
+                "token_harbor"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "kumo",
+                "bots",
+                "create",
+                "--name",
+                "OC",
+                "--provider",
+                "acp_external",
+                "--acp-preset",
+                "opencode",
+                "--model",
+                "auto",
+                "--system-prompt",
+                "OpenCode worker"
+            ])
+            .is_ok()
+        );
     }
 }

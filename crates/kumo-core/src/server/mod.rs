@@ -22,6 +22,7 @@ use tower_http::trace::TraceLayer;
 
 use crate::agent::AgentLoop;
 use crate::bots::BotManager;
+use crate::external::ExternalAgentManager;
 use crate::hooks::PluginManager;
 use crate::mcp::McpManager;
 use crate::memory::MemoryEngine;
@@ -41,6 +42,7 @@ pub struct AppState {
     pub bot_manager: BotManager,
     pub agent_loop: AgentLoop,
     pub mcp_manager: McpManager,
+    pub external_agents: ExternalAgentManager,
     pub event_tx: broadcast::Sender<EventEnvelope>,
     pub started_at: Instant,
     pub ui_dist_dir: Option<PathBuf>,
@@ -87,6 +89,9 @@ pub fn build_router(state: AppState) -> Router {
             get(handlers::list_mcp_servers).post(handlers::upsert_mcp_server),
         )
         .route("/telemetry", get(handlers::get_telemetry))
+        .route("/providers", get(handlers::list_providers))
+        .route("/providers/models", get(handlers::list_provider_models))
+        .route("/providers/test", post(handlers::test_provider))
         .fallback(handlers::api_not_found);
 
     let mut router = Router::new()
@@ -222,6 +227,11 @@ mod tests {
         bot_manager.ensure_default_primary().await.unwrap();
 
         let mcp_manager = McpManager::new();
+        let external_agents = ExternalAgentManager::new(
+            vault.clone(),
+            approval_gate.clone(),
+            &temp_dir,
+        );
         let agent_loop = AgentLoop::new(
             db.clone(),
             vault.clone(),
@@ -234,6 +244,7 @@ mod tests {
             AgentConfig::default(),
         );
         agent_loop.set_external_tools(Arc::new(mcp_manager.clone()));
+        agent_loop.set_external_agents(external_agents.clone());
         agent_loop.register_provider(
             "mock",
             Arc::new(MockProvider::from_turns(vec![MockTurn::text(
@@ -250,6 +261,7 @@ mod tests {
             bot_manager,
             agent_loop,
             mcp_manager,
+            external_agents,
             event_tx,
             started_at: Instant::now(),
             ui_dist_dir,
@@ -313,6 +325,7 @@ mod tests {
             provider: ProviderKind::Mock,
             model: "mock-v1".into(),
             base_url: None,
+            provider_config: None,
             system_prompt: "Review carefully.".into(),
             is_primary: Some(false),
             enabled_plugins: None,
@@ -536,5 +549,130 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let entry: VaultKeyEntry = read_json(resp).await;
         assert!(!entry.masked_preview.contains("super-secret"));
+    }
+
+    #[tokio::test]
+    async fn providers_catalog_test_and_bot_provider_config_roundtrip() {
+        use kumo_proto::{
+            AcpPreset, ProviderCatalogEntry, ProviderConfig, ProviderTestRequest,
+            ProviderTestResponse, WireProtocol,
+        };
+
+        let h = setup_test_app(false).await;
+
+        // GET /api/providers
+        let resp = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/providers")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let catalog: Vec<ProviderCatalogEntry> = read_json(resp).await;
+        assert!(catalog.iter().any(|c| c.id == "token_harbor"));
+        assert!(catalog.iter().any(|c| c.id == "acp_opencode"));
+        assert!(catalog.iter().any(|c| c.id == "acp_antigravity"));
+        assert!(catalog.iter().any(|c| c.id == "copilot_sdk"));
+
+        // POST /api/bots with TokenHarbor provider_config
+        let create_th = CreateBotRequest {
+            name: "TokenHarbor Prime".into(),
+            role: Some(BotRole::Worker),
+            provider: ProviderKind::TokenHarbor,
+            model: "deepseek-v4.1-flash:free".into(),
+            base_url: Some("https://tokenharbor.ai/v1".into()),
+            provider_config: Some(ProviderConfig {
+                wire_protocol: Some(WireProtocol::Anthropic),
+                ..Default::default()
+            }),
+            system_prompt: "TokenHarbor bot".into(),
+            is_primary: Some(false),
+            enabled_plugins: None,
+            max_delegation_depth: Some(2),
+        };
+        let resp = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/bots")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&create_th).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let created_bot: BotProfile = read_json(resp).await;
+        assert_eq!(created_bot.provider, ProviderKind::TokenHarbor);
+        assert_eq!(
+            created_bot.provider_config.as_ref().and_then(|c| c.wire_protocol),
+            Some(WireProtocol::Anthropic)
+        );
+
+        // POST /api/providers/test without Vault key returns ok=false cleanly
+        let test_req = ProviderTestRequest {
+            provider: ProviderKind::TokenHarbor,
+            acp_preset: None,
+            base_url: None,
+            model: None,
+            provider_config: None,
+            bot_id: None,
+        };
+        let resp = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/providers/test")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&test_req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let test_res: ProviderTestResponse = read_json(resp).await;
+        assert!(!test_res.ok);
+        assert!(
+            test_res
+                .error
+                .as_deref()
+                .unwrap_or("")
+                .contains("tokenharbor_api_key")
+        );
+
+        // Mock test succeeds
+        let mock_req = ProviderTestRequest {
+            provider: ProviderKind::Mock,
+            acp_preset: Some(AcpPreset::OpenCode),
+            base_url: None,
+            model: None,
+            provider_config: None,
+            bot_id: None,
+        };
+        let resp = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/providers/test")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&mock_req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mock_res: ProviderTestResponse = read_json(resp).await;
+        assert!(mock_res.ok);
     }
 }

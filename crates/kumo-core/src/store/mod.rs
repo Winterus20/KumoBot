@@ -9,7 +9,7 @@ use chrono::Utc;
 use kumo_proto::{
     ApprovalKind, ApprovalRequest, ApprovalStatus, BotProfile, BotRole, CreateBotRequest,
     CreateSessionRequest, EventEnvelope, EventKind, MemoryItemDto, MessageDto, MessageRole,
-    ProviderKind, SessionSummary, ToolCallDto, UpdateBotRequest,
+    ProviderConfig, ProviderKind, SessionSummary, ToolCallDto, UpdateBotRequest,
 };
 pub use rusqlite;
 use rusqlite::{Connection, OptionalExtension, params};
@@ -640,6 +640,26 @@ fn enum_to_str<T: Serialize>(value: &T) -> StoreResult<String> {
     }
 }
 
+fn serialize_provider_config(cfg: &Option<ProviderConfig>) -> StoreResult<String> {
+    match cfg {
+        Some(c) => Ok(serde_json::to_string(c)?),
+        None => Ok("{}".to_string()),
+    }
+}
+
+fn deserialize_provider_config(raw: &str) -> Result<Option<ProviderConfig>, serde_json::Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "{}" || trimmed == "null" {
+        return Ok(None);
+    }
+    let cfg: ProviderConfig = serde_json::from_str(trimmed)?;
+    if cfg == ProviderConfig::default() {
+        Ok(None)
+    } else {
+        Ok(Some(cfg))
+    }
+}
+
 fn create_bot_sync(conn: &mut Connection, req: CreateBotRequest) -> StoreResult<BotProfile> {
     let tx = conn.transaction()?;
     let id = format!("bot_{}", Uuid::new_v4().simple());
@@ -656,13 +676,14 @@ fn create_bot_sync(conn: &mut Connection, req: CreateBotRequest) -> StoreResult<
     let role_str = enum_to_str(&role)?;
     let provider_str = enum_to_str(&req.provider)?;
     let plugins_json = serde_json::to_string(&enabled_plugins)?;
+    let provider_config_json = serialize_provider_config(&req.provider_config)?;
 
     tx.execute(
         r#"
         INSERT INTO bots (
-            id, name, role, provider, model, base_url, system_prompt,
+            id, name, role, provider, model, base_url, provider_config_json, system_prompt,
             is_primary, enabled_plugins_json, max_delegation_depth, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
         "#,
         params![
             id,
@@ -671,6 +692,7 @@ fn create_bot_sync(conn: &mut Connection, req: CreateBotRequest) -> StoreResult<
             provider_str,
             req.model,
             req.base_url,
+            provider_config_json,
             req.system_prompt,
             if is_primary { 1 } else { 0 },
             plugins_json,
@@ -688,16 +710,19 @@ fn create_bot_sync(conn: &mut Connection, req: CreateBotRequest) -> StoreResult<
 fn row_to_bot(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotProfile> {
     let role_str: String = row.get(2)?;
     let provider_str: String = row.get(3)?;
-    let is_primary_int: i64 = row.get(7)?;
-    let plugins_json: String = row.get(8)?;
-    let max_depth: i64 = row.get(9)?;
+    let provider_config_json: String = row.get(6)?;
+    let is_primary_int: i64 = row.get(8)?;
+    let plugins_json: String = row.get(9)?;
+    let max_depth: i64 = row.get(10)?;
 
     let role: BotRole = serde_json::from_value(serde_json::Value::String(role_str))
         .map_err(|e| rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e)))?;
     let provider: ProviderKind = serde_json::from_value(serde_json::Value::String(provider_str))
         .map_err(|e| rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(e)))?;
+    let provider_config = deserialize_provider_config(&provider_config_json)
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e)))?;
     let enabled_plugins: Vec<String> = serde_json::from_str(&plugins_json)
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(e)))?;
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, Box::new(e)))?;
 
     Ok(BotProfile {
         id: row.get(0)?,
@@ -706,19 +731,20 @@ fn row_to_bot(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotProfile> {
         provider,
         model: row.get(4)?,
         base_url: row.get(5)?,
-        system_prompt: row.get(6)?,
+        provider_config,
+        system_prompt: row.get(7)?,
         is_primary: is_primary_int != 0,
         enabled_plugins,
         max_delegation_depth: max_depth.max(0) as u32,
-        created_at: row.get(10)?,
-        updated_at: row.get(11)?,
+        created_at: row.get(11)?,
+        updated_at: row.get(12)?,
     })
 }
 
 fn get_bot_sync(conn: &mut Connection, id: &str) -> StoreResult<Option<BotProfile>> {
     conn.query_row(
         r#"
-        SELECT id, name, role, provider, model, base_url, system_prompt,
+        SELECT id, name, role, provider, model, base_url, provider_config_json, system_prompt,
                is_primary, enabled_plugins_json, max_delegation_depth, created_at, updated_at
         FROM bots WHERE id = ?1
         "#,
@@ -732,7 +758,7 @@ fn get_bot_sync(conn: &mut Connection, id: &str) -> StoreResult<Option<BotProfil
 fn get_primary_bot_sync(conn: &mut Connection) -> StoreResult<Option<BotProfile>> {
     conn.query_row(
         r#"
-        SELECT id, name, role, provider, model, base_url, system_prompt,
+        SELECT id, name, role, provider, model, base_url, provider_config_json, system_prompt,
                is_primary, enabled_plugins_json, max_delegation_depth, created_at, updated_at
         FROM bots WHERE is_primary = 1
         ORDER BY created_at ASC
@@ -748,7 +774,7 @@ fn get_primary_bot_sync(conn: &mut Connection) -> StoreResult<Option<BotProfile>
 fn list_bots_sync(conn: &mut Connection) -> StoreResult<Vec<BotProfile>> {
     let mut stmt = conn.prepare(
         r#"
-        SELECT id, name, role, provider, model, base_url, system_prompt,
+        SELECT id, name, role, provider, model, base_url, provider_config_json, system_prompt,
                is_primary, enabled_plugins_json, max_delegation_depth, created_at, updated_at
         FROM bots
         ORDER BY is_primary DESC, created_at ASC
@@ -771,6 +797,16 @@ fn update_bot_sync(
         return Ok(None);
     };
 
+    let provider_changed = req.provider.is_some_and(|p| p != bot.provider);
+    if provider_changed {
+        if req.base_url.is_none() {
+            bot.base_url = None;
+        }
+        if req.provider_config.is_none() {
+            bot.provider_config = None;
+        }
+    }
+
     if let Some(name) = req.name {
         bot.name = name;
     }
@@ -784,7 +820,19 @@ fn update_bot_sync(
         bot.model = model;
     }
     if let Some(base_url) = req.base_url {
-        bot.base_url = Some(base_url);
+        let trimmed = base_url.trim();
+        bot.base_url = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+    if let Some(provider_config) = req.provider_config {
+        bot.provider_config = if provider_config == ProviderConfig::default() {
+            None
+        } else {
+            Some(provider_config)
+        };
     }
     if let Some(system_prompt) = req.system_prompt {
         bot.system_prompt = system_prompt;
@@ -803,6 +851,7 @@ fn update_bot_sync(
     let role_str = enum_to_str(&bot.role)?;
     let provider_str = enum_to_str(&bot.provider)?;
     let plugins_json = serde_json::to_string(&bot.enabled_plugins)?;
+    let provider_config_json = serialize_provider_config(&bot.provider_config)?;
 
     let tx = conn.transaction()?;
     if bot.is_primary {
@@ -819,12 +868,13 @@ fn update_bot_sync(
             provider = ?3,
             model = ?4,
             base_url = ?5,
-            system_prompt = ?6,
-            is_primary = ?7,
-            enabled_plugins_json = ?8,
-            max_delegation_depth = ?9,
-            updated_at = ?10
-        WHERE id = ?11
+            provider_config_json = ?6,
+            system_prompt = ?7,
+            is_primary = ?8,
+            enabled_plugins_json = ?9,
+            max_delegation_depth = ?10,
+            updated_at = ?11
+        WHERE id = ?12
         "#,
         params![
             bot.name,
@@ -832,6 +882,7 @@ fn update_bot_sync(
             provider_str,
             bot.model,
             bot.base_url,
+            provider_config_json,
             bot.system_prompt,
             if bot.is_primary { 1 } else { 0 },
             plugins_json,
@@ -1477,6 +1528,7 @@ mod tests {
                 provider: ProviderKind::Anthropic,
                 model: "claude-sonnet-4-20250514".into(),
                 base_url: None,
+                provider_config: None,
                 system_prompt: "You are Kumo.".into(),
                 is_primary: Some(true),
                 enabled_plugins: Some(vec!["channel-telegram".into()]),
@@ -1528,6 +1580,7 @@ mod tests {
                 provider: ProviderKind::OpenAiCompat,
                 model: "gpt-4o".into(),
                 base_url: None,
+                provider_config: None,
                 system_prompt: "A".into(),
                 is_primary: Some(true),
                 enabled_plugins: None,
@@ -1543,6 +1596,7 @@ mod tests {
                 provider: ProviderKind::Mock,
                 model: "mock-1".into(),
                 base_url: Some("http://localhost:11434/v1".into()),
+                provider_config: None,
                 system_prompt: "B".into(),
                 is_primary: Some(true),
                 enabled_plugins: None,
@@ -1731,5 +1785,87 @@ mod tests {
         assert_eq!(since_1.len(), 1);
         assert_eq!(since_1[0].event_id, 2);
         assert_eq!(db.latest_event_id().await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn update_bot_switches_provider_and_clears_stale_fields() {
+        let db = Db::open_in_memory().unwrap();
+        let created = db
+            .create_bot(CreateBotRequest {
+                name: "Switcher".into(),
+                role: Some(BotRole::Worker),
+                provider: ProviderKind::TokenHarbor,
+                model: "deepseek-v4.1-flash:free".into(),
+                base_url: Some("https://tokenharbor.ai/v1".into()),
+                provider_config: Some(ProviderConfig {
+                    wire_protocol: Some(kumo_proto::WireProtocol::OpenAi),
+                    ..Default::default()
+                }),
+                system_prompt: "Switch cleanly.".into(),
+                is_primary: Some(false),
+                enabled_plugins: None,
+                max_delegation_depth: Some(1),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(created.base_url.as_deref(), Some("https://tokenharbor.ai/v1"));
+        assert!(created.provider_config.is_some());
+
+        // Switching provider without explicit base_url / provider_config clears stale values.
+        let switched_anthropic = db
+            .update_bot(
+                &created.id,
+                UpdateBotRequest {
+                    name: None,
+                    role: None,
+                    provider: Some(ProviderKind::Anthropic),
+                    model: Some("claude-sonnet-4-20250514".into()),
+                    base_url: None,
+                    provider_config: None,
+                    system_prompt: None,
+                    is_primary: None,
+                    enabled_plugins: None,
+                    max_delegation_depth: None,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(switched_anthropic.provider, ProviderKind::Anthropic);
+        assert_eq!(switched_anthropic.base_url, None);
+        assert_eq!(switched_anthropic.provider_config, None);
+
+        // Switching to ACP with explicit provider_config and blank base_url stores clean ACP state.
+        let switched_acp = db
+            .update_bot(
+                &created.id,
+                UpdateBotRequest {
+                    name: None,
+                    role: None,
+                    provider: Some(ProviderKind::AcpExternal),
+                    model: Some("auto".into()),
+                    base_url: Some("   ".into()),
+                    provider_config: Some(ProviderConfig {
+                        acp_preset: Some(kumo_proto::AcpPreset::OpenCode),
+                        ..Default::default()
+                    }),
+                    system_prompt: None,
+                    is_primary: None,
+                    enabled_plugins: None,
+                    max_delegation_depth: None,
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(switched_acp.provider, ProviderKind::AcpExternal);
+        assert_eq!(switched_acp.base_url, None);
+        assert_eq!(
+            switched_acp.provider_config.as_ref().and_then(|c| c.acp_preset),
+            Some(kumo_proto::AcpPreset::OpenCode)
+        );
     }
 }

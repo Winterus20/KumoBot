@@ -17,6 +17,7 @@ apps/kumo-ui/.vite/
 *.sqlite
 *.sqlite3
 vault.json
+vault.json.key
 master.key
 .env
 .env.*

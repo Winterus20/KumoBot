@@ -1,4 +1,5 @@
 import type {
+  AcpPreset,
   ApprovalRequest,
   BotProfile,
   CreateBotRequest,
@@ -10,6 +11,11 @@ import type {
   McpServerSummary,
   MessageDto,
   PluginSummary,
+  ProviderCatalogEntry,
+  ProviderKind,
+  ProviderModelInfo,
+  ProviderTestRequest,
+  ProviderTestResponse,
   SendMessageRequest,
   SendMessageResponse,
   SessionSummary,
@@ -242,11 +248,52 @@ export class KumoApiClient {
     });
   }
 
+  deleteVaultKey(keyName: string): Promise<void> {
+    return this.request<void>(
+      `/api/vault/keys/${encodeURIComponent(keyName)}`,
+      { method: "DELETE" }
+    );
+  }
+
   listMcpServers(): Promise<McpServerSummary[]> {
     return this.request<McpServerSummary[]>("/api/mcp/servers", { method: "GET" });
   }
 
   getTelemetry(): Promise<TelemetrySummary> {
     return this.request<TelemetrySummary>("/api/telemetry", { method: "GET" });
+  }
+
+  listProviders(): Promise<ProviderCatalogEntry[]> {
+    return this.request<ProviderCatalogEntry[]>("/api/providers", { method: "GET" });
+  }
+
+  listProviderModels(params: {
+    provider: ProviderKind;
+    acp_preset?: AcpPreset | null;
+    base_url?: string | null;
+    bot_id?: string | null;
+    model?: string | null;
+  }): Promise<ProviderModelInfo[]> {
+    const qs = new URLSearchParams({ provider: params.provider });
+    if (params.acp_preset) qs.set("acp_preset", params.acp_preset);
+    if (params.base_url?.trim()) qs.set("base_url", params.base_url.trim());
+    if (params.bot_id?.trim()) qs.set("bot_id", params.bot_id.trim());
+    if (params.model?.trim()) qs.set("model", params.model.trim());
+    return this.request<ProviderModelInfo[]>(
+      `/api/providers/models?${qs.toString()}`,
+      { method: "GET" },
+      25000
+    );
+  }
+
+  testProvider(payload: ProviderTestRequest): Promise<ProviderTestResponse> {
+    return this.request<ProviderTestResponse>(
+      "/api/providers/test",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+      25000
+    );
   }
 }

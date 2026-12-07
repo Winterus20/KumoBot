@@ -2,7 +2,7 @@ use std::fmt;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use kumo_proto::{MessageRole, ProviderKind};
+use kumo_proto::{MessageRole, ProviderKind, ProviderModelInfo};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -13,9 +13,10 @@ use super::types::{
 
 const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 
-/// OpenAI-compatible Chat Completions SSE streaming provider (OpenAI, OpenRouter, Ollama, DeepSeek).
+/// OpenAI-compatible Chat Completions SSE streaming provider (OpenAI, OpenRouter, TokenHarbor, Ollama, DeepSeek).
 #[derive(Clone)]
 pub struct OpenAiCompatProvider {
+    kind: ProviderKind,
     name: String,
     base_url: String,
     api_key: String,
@@ -27,6 +28,7 @@ pub struct OpenAiCompatProvider {
 impl fmt::Debug for OpenAiCompatProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OpenAiCompatProvider")
+            .field("kind", &self.kind)
             .field("name", &self.name)
             .field("base_url", &self.base_url)
             .field("api_key", &"[REDACTED]")
@@ -43,6 +45,7 @@ impl OpenAiCompatProvider {
             .trim_end_matches('/')
             .to_string();
         Self {
+            kind: ProviderKind::OpenAiCompat,
             name: "openai-compat".to_string(),
             base_url,
             api_key: api_key.into(),
@@ -50,6 +53,11 @@ impl OpenAiCompatProvider {
             send_stream_options: true,
             client: reqwest::Client::new(),
         }
+    }
+
+    pub fn with_kind(mut self, kind: ProviderKind) -> Self {
+        self.kind = kind;
+        self
     }
 
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
@@ -71,7 +79,7 @@ impl OpenAiCompatProvider {
 #[async_trait]
 impl ModelProvider for OpenAiCompatProvider {
     fn kind(&self) -> ProviderKind {
-        ProviderKind::OpenAiCompat
+        self.kind
     }
 
     fn name(&self) -> &str {
@@ -208,6 +216,14 @@ pub fn build_openai_request_body(req: &ProviderRequest, send_stream_options: boo
     }
     if let Some(temp) = req.temperature {
         body["temperature"] = json!(temp);
+    }
+    if let Some(effort) = req
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body["reasoning_effort"] = json!(effort);
     }
     if !req.tools.is_empty() {
         let tools: Vec<Value> = req
@@ -378,4 +394,317 @@ fn truncate_err(s: &str) -> String {
     } else {
         format!("{}...", &s[..MAX])
     }
+}
+
+fn sort_api_efforts_canonical(efforts: &mut Vec<String>) {
+    const ORDER: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+    efforts.sort_by_key(|e| {
+        ORDER
+            .iter()
+            .position(|known| known.eq_ignore_ascii_case(e))
+            .unwrap_or(ORDER.len())
+    });
+    efforts.dedup();
+}
+
+fn extract_effort_array(value: Option<&Value>) -> Option<Vec<String>> {
+    let arr = value?.as_array()?;
+    let mut out = Vec::new();
+    for item in arr {
+        let Some(raw) = item.as_str() else {
+            continue;
+        };
+        let normalized = raw.trim().to_ascii_lowercase();
+        if !normalized.is_empty() && normalized != "default" && !out.contains(&normalized) {
+            out.push(normalized);
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        sort_api_efforts_canonical(&mut out);
+        Some(out)
+    }
+}
+
+fn extract_default_effort(item: &Value) -> Option<String> {
+    let containers = [Some(item), item.get("capabilities"), item.get("reasoning")];
+    for container in containers.into_iter().flatten() {
+        for key in ["default_reasoning_effort", "default_effort"] {
+            if let Some(val) = container
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(val.to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
+fn contains_any(haystack: &str, needles: &[&str]) -> bool {
+    needles.iter().any(|needle| haystack.contains(needle))
+}
+
+/// Infer supported reasoning effort tiers for API-served models when `/v1/models` omits explicit capabilities.
+pub fn infer_api_model_efforts(model_id: &str) -> (Vec<String>, Option<String>) {
+    let lower = model_id.trim().to_ascii_lowercase();
+    let bare = lower.rsplit('/').next().unwrap_or(&lower);
+    let (stem, tag) = match bare.split_once(':') {
+        Some((s, t)) => (s, t),
+        None => (bare, ""),
+    };
+    let has_thinking_tag = tag.contains("thinking") || tag.contains("reason");
+
+    let non_reasoning = stem == "gpt-4"
+        || stem == "gpt-4-turbo"
+        || contains_any(
+            stem,
+            &[
+                "embedding",
+                "whisper",
+                "tts",
+                "dall-e",
+                "moderation",
+                "rerank",
+                "o1-mini",
+                "o1-preview",
+                "gpt-4o",
+                "gpt-4.1",
+                "gpt-4-",
+                "gpt-3.5",
+                "claude-3-5",
+                "claude-3.5",
+                "claude-3-haiku",
+                "claude-3-sonnet",
+                "claude-3-opus",
+                "deepseek-chat",
+                "orchestrator",
+                "image",
+            ],
+        );
+    if non_reasoning && !has_thinking_tag {
+        return (Vec::new(), None);
+    }
+
+    let make = |levels: &[&str], default: &str| {
+        (
+            levels.iter().map(|s| (*s).to_string()).collect(),
+            Some(default.to_string()),
+        )
+    };
+
+    if contains_any(
+        stem,
+        &[
+            "claude-opus-4-6",
+            "claude-opus-4.6",
+            "claude-opus-5",
+            "claude-fable",
+        ],
+    ) {
+        return make(&["low", "medium", "high", "xhigh", "max"], "high");
+    }
+
+    if contains_any(
+        stem,
+        &[
+            "claude-opus-4-5",
+            "claude-opus-4.5",
+            "claude-sonnet-4-6",
+            "claude-sonnet-4.6",
+            "claude-sonnet-4-5",
+            "claude-sonnet-4.5",
+            "claude-sonnet-5",
+            "claude-sonnet-4",
+            "claude-opus-4",
+            "claude-haiku-4-5",
+            "claude-haiku-4.5",
+            "claude-3-7-sonnet",
+            "claude-3.7-sonnet",
+        ],
+    ) {
+        return make(&["low", "medium", "high", "max"], "high");
+    }
+
+    if contains_any(stem, &["gpt-5.2", "gpt-5.3", "gpt-5.4", "gpt-5-pro"])
+        || (stem.contains("gpt-5") && stem.contains("codex"))
+    {
+        return make(&["low", "medium", "high", "xhigh"], "medium");
+    }
+
+    if stem.contains("gpt-5") {
+        return make(&["minimal", "low", "medium", "high"], "medium");
+    }
+
+    if stem.starts_with("o1") || stem.starts_with("o3") || stem.starts_with("o4-mini") {
+        return make(&["low", "medium", "high"], "medium");
+    }
+
+    if contains_any(
+        stem,
+        &["gemini-2.5-pro", "gemini-2.5-flash", "gemini-3", "gemini-4"],
+    ) {
+        return make(&["low", "medium", "high"], "medium");
+    }
+
+    if contains_any(
+        stem,
+        &[
+            "deepseek-r1",
+            "deepseek-reasoner",
+            "deepseek-v3.2",
+            "deepseek-v4",
+            "qwq",
+            "qwen3-max",
+            "qwen3.5",
+            "grok-3-mini",
+            "grok-4",
+            "kimi-k2-thinking",
+            "kimi-k2.5",
+            "glm-4.5",
+            "glm-4.6",
+            "glm-4.7",
+            "glm-5",
+            "minimax-m2",
+            "-thinking",
+            "-reasoning",
+        ],
+    ) || (stem.contains("qwen3") && stem.contains("thinking"))
+        || has_thinking_tag
+    {
+        return make(&["low", "medium", "high"], "medium");
+    }
+
+    (Vec::new(), None)
+}
+
+fn extract_openai_model_efforts(item: &Value, model_id: &str) -> (Vec<String>, Option<String>) {
+    let containers = [Some(item), item.get("capabilities"), item.get("reasoning")];
+    for container in containers.into_iter().flatten() {
+        for key in [
+            "supported_reasoning_efforts",
+            "supported_efforts",
+            "reasoning_efforts",
+            "effort_levels",
+            "efforts",
+        ] {
+            if let Some(efforts) = extract_effort_array(container.get(key)) {
+                let default_effort = extract_default_effort(item);
+                return (efforts, default_effort);
+            }
+        }
+    }
+
+    let explicitly_disabled = item.get("reasoning").and_then(|v| v.as_bool()) == Some(false)
+        || item.get("supports_reasoning").and_then(|v| v.as_bool()) == Some(false)
+        || item
+            .pointer("/capabilities/reasoning")
+            .and_then(|v| v.as_bool())
+            == Some(false);
+    if explicitly_disabled {
+        return (Vec::new(), None);
+    }
+
+    let (inferred, inferred_default) = infer_api_model_efforts(model_id);
+    if !inferred.is_empty() {
+        return (inferred, inferred_default);
+    }
+
+    let has_reasoning_param = item
+        .get("supported_parameters")
+        .and_then(|v| v.as_array())
+        .is_some_and(|params| {
+            params.iter().any(|p| {
+                p.as_str().is_some_and(|s| {
+                    s.eq_ignore_ascii_case("reasoning_effort")
+                        || s.eq_ignore_ascii_case("reasoning")
+                })
+            })
+        });
+    let explicitly_enabled = item.get("reasoning").and_then(|v| v.as_bool()) == Some(true)
+        || item.get("supports_reasoning").and_then(|v| v.as_bool()) == Some(true)
+        || item
+            .pointer("/capabilities/reasoning")
+            .and_then(|v| v.as_bool())
+            == Some(true);
+
+    if has_reasoning_param || explicitly_enabled {
+        return (
+            vec!["low".to_string(), "medium".to_string(), "high".to_string()],
+            extract_default_effort(item).or_else(|| Some("medium".to_string())),
+        );
+    }
+
+    (Vec::new(), None)
+}
+
+/// Fetch model list from an OpenAI-compatible `GET {base_url}/models` endpoint.
+pub async fn fetch_openai_models(
+    base_url: &str,
+    api_key: &str,
+) -> ProviderResult<Vec<ProviderModelInfo>> {
+    let trimmed_base = base_url.trim().trim_end_matches('/');
+    let url = format!("{trimmed_base}/models");
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(15))
+        .build()?;
+    let mut builder = client.get(&url);
+    if !api_key.trim().is_empty() {
+        builder = builder.bearer_auth(api_key.trim());
+    }
+    let resp = builder.send().await?;
+    let status = resp.status();
+    if !status.is_success() {
+        let err_text = resp.text().await.unwrap_or_default();
+        return Err(ProviderError::ApiStatus {
+            status: status.as_u16(),
+            message: truncate_err(&err_text),
+        });
+    }
+    let body: Value = resp.json().await?;
+    let items = body
+        .get("data")
+        .and_then(|v| v.as_array())
+        .or_else(|| body.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    let mut models = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(id) = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let display_name = item
+            .get("name")
+            .or_else(|| item.get("display_name"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let context_window = item
+            .get("context_length")
+            .or_else(|| item.get("context_window"))
+            .and_then(|v| v.as_u64());
+        let is_free = id.ends_with(":free")
+            || item
+                .get("is_free")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+        let (supported_efforts, default_effort) = extract_openai_model_efforts(&item, id);
+        models.push(ProviderModelInfo {
+            id: id.to_string(),
+            display_name,
+            is_free,
+            context_window,
+            supported_efforts,
+            default_effort,
+        });
+    }
+    Ok(models)
 }
