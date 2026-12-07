@@ -22,7 +22,7 @@ Kodlamada çatlak oluşmaması için sağlayıcı bağlantıları tek bir arayü
 ### 1. `ModelProvider` (Stateless LLM API — Resmi API Key / OAuth)
 - Doğrudan modele mesaj + araç şemaları gönderir ve token/tool-call akışı döndürür.
 - **Kontrol tamamen çekirdektedir:** Ajan döngüsü, hafıza, bağlam sıkıştırma, prompt cache sabitliği, token sayımı ve onay kapısı bizim Rust çekirdeğimiz tarafından yönetilir.
-- Çekirdek içi yerleşik Rust sağlayıcıları veya dış süreç **JSON-RPC 2.0** eklentisi (ortak Rust `kumo-plugin-sdk` crate'iyle) olarak bağlanır.
+- Çekirdek içi yerleşik Rust sağlayıcıları (OpenAI, Anthropic, Gemini vb.) veya özel HTTP sağlayıcıları için `kumo.http` kullanan **Luau eklentisi** olarak bağlanır.
 
 ### 2. `ExternalAgentRunner` (ACP ve Resmi CLI Köprüleri)
 - Claude Code, Codex CLI gibi ACP/CLI tabanlı araçlar **kendi ajan döngüsünü, kendi hafızasını ve kendi araç setini** çalıştırır; bunları stateless bir `ModelProvider` gibi davranmaya zorlamak streaming, compaction ve tool-calling tarafında kırılganlık yaratır.

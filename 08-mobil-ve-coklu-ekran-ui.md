@@ -13,7 +13,7 @@ Kullanıcı PC'de bir eklentiyle arayüze yeni bir özellik veya panel eklediği
 ## Eklenti Arayüzünü İki Cihazda Birden Gösterme Yolları
 
 ### Yöntem 1: Hazır Arayüz Blokları / Server-Driven UI (Ana Yol)
-- Eklenti doğrudan masaüstü HTML/React kodu enjekte etmez; çekirdeğe yapısal bir ekran tarifi gönderir (Katman 1 Luau eklentileri `kumo.ui` host API'siyle, Katman 2 dış eklentiler ise **JSON-RPC 2.0** `kumo/ui` blok şemasıyla — örneğin: durum kartı, liste, tablo, form alanları, butonlar, grafik verisi).
+- Eklenti doğrudan masaüstü HTML/React kodu enjekte etmez; çekirdeğe `kumo.ui` host API'siyle yapısal bir ekran tarifi gönderir (örneğin: durum kartı, liste, tablo, form alanları, butonlar, grafik verisi).
 - Çekirdek bu ekran tarifini bağlı tüm istemcilere (Tauri ve Mobil/Web) iletir.
 - Tauri bunu kendi masaüstü bileşenleriyle, mobil istemci ise kendi telefon bileşenleriyle otomatik çizer.
 - **Artıları:** Eklenti yazarı mobil ekran tasarlamak zorunda kalmaz, iki platformda da doğal görünür ve iOS/Android mağazalarının çalıştırılabilir kod indirme yasağına takılmaz.

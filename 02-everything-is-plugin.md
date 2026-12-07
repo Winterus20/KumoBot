@@ -32,5 +32,5 @@ Karar netleşti: Ne katı monolitik bir çekirdek ne de dağıtık süreç karma
 ### 2. Varsayılan Rust Bileşenleri ve Tam Değiştirilebilirlik
 - **Varsayılan Hafıza, Sıkıştırma (Compactor), Temel Araçlar ve Temel Kanallar** kutudan çıktığı an çalışan **%100 Rust** modülleri olarak gelir.
 - **Kısmi Genişletme (Hook):** Kullanıcı mevcut hafızayı beğenip 2 özellik eklemek istediğinde, varsayılanı silmeden ilgili kancalara (ör. `on_context_build`, `on_before_compact`) hafif bir **Luau eklentisi** bağlar.
-- **Tam Değiştirme (`override: true`):** Kullanıcı varsayılan hafızayı veya sıkıştırmayı hiç beğenmezse kancada/ayarda `override: true` ile varsayılanı tamamen devre dışı bırakıp yerine kendi Luau veya dış süreç JSON-RPC eklentisini takar.
+- **Tam Değiştirme (`override: true`):** Kullanıcı varsayılan hafızayı veya sıkıştırmayı hiç beğenmezse kancada/ayarda `override: true` ile varsayılanı tamamen devre dışı bırakıp yerine kendi Luau eklentisini takar (ağır dış veritabanı/vektör servisi gerekiyorsa Luau eklentisi bunu `kumo.http` veya standart MCP aracı üzerinden çağırabilir).
 - **Özel Ajan Döngüsü Kapısı:** İleri seviye bir kullanıcı standart döngü yerine tamamen özel bir ajan mimarisi (ör. Tree-of-Thought veya özel orkestratör) çalıştırmak isterse bunu **`ExternalAgentRunner` (ACP / JSON-RPC alt-bot)** olarak sisteme bağlayabilir.

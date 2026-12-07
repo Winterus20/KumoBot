@@ -9,9 +9,9 @@ Tarih: 2026-12-07
 1. **Çekirdek (İnce Rust Mikro-Çekirdek Daemon):** Çekirdek **Rust** ile masaüstünden bağımsız bir arka plan servisi olarak yazılır; VPS üzerinde 7/24 çalışabilir. Tauri masaüstü ve mobil uygulama bu servise bağlanan ince istemcilerdir.
 2. **Self-Hosted Konumlandırma:** Grok Bot / Dots / Duet deneyimini tek bir buluta veya aboneliğe hapsetmeden kullanıcının kendi donanımına taşımak (sıfır platform kilidi).
 3. **Çekirdek Sınırı (İnce Mikro-Çekirdek + Override'lı Kanca Pipeline):** İnce ajan döngüsü (state machine), ham SQLite oturum deposu, güvenlik/onay kapısı, sır kasası ve süreç yöneticisi çekirdekte sabit kalır. Varsayılan hafıza, sıkıştırma ve temel araçlar **%100 Rust** olarak kutudan çıkar; ancak durdurulabilir/ezilebilir (override) kanca noktalarıyla kullanıcı mevcut sisteme özellik ekleyebilir veya `override: true` ile komple kapatıp sıfırdan kendi sürümünü takabilir.
-4. **2 Katmanlı Eklenti Mimarisi (Luau + Tek Hat JSON-RPC/MCP):**
-   - **Katman 1 — Gömülü `mlua` (Luau) (v0.1'den itibaren):** Tek Rust binary'sine auto-vendored gömülür; sıfır harici kurulum, anlık hot-reload, yerleşik `sandbox(true)` + bellek/CPU kesici + **Yetki Manifesti ve Onay Kapısı** ile ajanların canlı hafıza/sıkıştırma/kanca/araç üretmesini sağlar. Kullanıcı makinesine otomatik Rust kurdurmaya gerek kalmaz.
-   - **Katman 2 — Tek Hat `JSON-RPC 2.0` (MCP uyumlu + `kumo/*` uzantıları):** `remoc` ve ayrı `mcp-bridge` kaldırıldı. Hazır MCP sunucuları, kanallar, provider'lar ve önceden derlenmiş native Rust eklentiler (ortak Rust `kumo-plugin-sdk` crate'i ile derleme zamanı `serde` tip güvenliği koruyarak) tek hattan konuşur.
+4. **Sade Eklenti Mimarisi (`mlua`/Luau + Standart MCP/ACP):**
+   - **KumoBot'un Tek Eklenti Sistemi — Gömülü `mlua` (Luau) (`kumo-luau`, v0.1'den itibaren):** Tek Rust binary'sine auto-vendored gömülür; sıfır harici kurulum, anlık hot-reload, yerleşik `sandbox(true)` + bellek/CPU kesici + **Yetki Manifesti ve Onay Kapısı**. Hafıza, sıkıştırma (`override` dahil), kancalar, `kumo.ui` ekranları, REST araçları, hatta `kumo.http`/`kumo.ws` ile kanallar (Telegram, Discord, Webhook) ve özel HTTP provider'lar tek sistemde Luau ile yazılır.
+   - **Harici Süreç Kapısı — Yalnızca Standart `MCP` + `ACP` (JSON-RPC 2.0):** Özel bir dış süreç RPC protokolü (`remoc`, `mcp-bridge` veya özel `kumo/*` uzantısı) icat edilmez. Hazır MCP sunucuları (Playwright, Postgres vb.), ağır yerel/native araçlar (standart MCP sunucusu olarak) ve harici CLI ajanlar (ACP) doğrudan standart JSON-RPC 2.0 ile bağlanır.
 5. **Çoklu Provider ve Harici Ajan Ayrımı:** Stateless LLM bağlantıları (`ModelProvider`: resmi API key, OAuth) ile kendi döngüsünü süren harici ajanlar (`ExternalAgentRunner`: ACP, resmi CLI köprüsü) mimari olarak ayrı sözleşmelerde tutulur.
 6. **Ana Bot + Normal Botlar:** Kullanıcı birden fazla normal bot oluşturur ve istediği birini **ana bot** olarak atayarak diğerlerini yönettirir (prompt cache bütünlüğünü bozmayan kadro enjeksiyonuyla).
 7. **Hafıza ve Sonsuz Akış Hissi:** Ham geçmiş asla silinmez (SQLite); büyük araç çıktıları erken budanır, sıkıştırma öncesi kalıcı bilgiler hafızaya süzülür ve sabit özet şablonu korunur.
@@ -21,11 +21,10 @@ Tarih: 2026-12-07
 
 - **Binary'ler:** `kumod` (7/24 arka plan Rust daemon'ı), `kumo` (CLI istemcisi).
 - **Ana Rust Crate'leri ve Arayüz:**
-  - `kumo-core`: İnce Rust mikro-çekirdek (ajan döngüsü, onay kapısı, sır kasası, SQLite oturum deposu, kanca/override yönlendiricisi, süreç yöneticisi).
-  - `kumo-luau`: Gömülü `mlua` (Luau) çalışma zamanı, sandbox/limit yönetimi ve `kumo.*` Host API köprüsü.
-  - `kumo-plugin-sdk`: Harici Rust eklentileri için ortak `serde` + `schemars` + JSON-RPC 2.0 SDK crate'i.
+  - `kumo-core`: İnce Rust mikro-çekirdek (ajan döngüsü, onay kapısı, sır kasası, SQLite oturum deposu, kanca/override yönlendiricisi, süreç yöneticisi, standart MCP/ACP istemcileri).
+  - `kumo-luau`: Gömülü `mlua` (Luau) çalışma zamanı, sandbox/limit yönetimi ve `kumo.*` Host API köprüsü (`kumo.kv`, `kumo.db`, `kumo.memory`, `kumo.http`, `kumo.ws`, `kumo.llm`, `kumo.ui`, `kumo.on`).
   - `kumo-ui` + `kumo-desktop`: Tek ortak responsive React + TypeScript + Tailwind arayüzü (`ts-rs` ile Rust→TS otomatik tip üretimi); masaüstünde Tauri v2, web'de `kumod` Web UI, mobilde PWA / Tauri v2 Mobile.
-- **Namespace'ler:** Luau Host API için `kumo.*` (`kumo.kv`, `kumo.db`, `kumo.memory`, `kumo.http`, `kumo.llm`, `kumo.ui`, `kumo.on`); MCP dışındaki özel JSON-RPC metotları için `kumo/*`.
+- **Namespace'ler:** KumoBot eklentileri için `kumo.*` Luau Host API; harici araç/ajan süreçleri için yalnızca standart **MCP** ve **ACP** (JSON-RPC 2.0).
 
 ## Kalan Açık Başlıklar (Özet)
 
