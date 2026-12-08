@@ -1419,7 +1419,11 @@ fn list_active_messages_sync(
 }
 
 /// Sanitizes arbitrary user search input into safe quoted FTS5 terms.
-fn build_fts5_query(raw: &str) -> Option<String> {
+/// Sanitizes arbitrary user search input into safe quoted FTS5 terms.
+///
+/// `join_with` is `" "` for implicit AND (precise, but a natural-language query
+/// rarely matches every term) and `" OR "` for recall.
+fn build_fts5_query_with(raw: &str, join_with: &str) -> Option<String> {
     let mut terms = Vec::new();
     let mut current = String::new();
 
@@ -1442,7 +1446,17 @@ fn build_fts5_query(raw: &str) -> Option<String> {
         .into_iter()
         .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
         .collect();
-    Some(formatted.join(" "))
+    Some(formatted.join(join_with))
+}
+
+fn build_fts5_query(raw: &str) -> Option<String> {
+    build_fts5_query_with(raw, " ")
+}
+
+/// Same terms joined with OR, for the recall path where requiring every term of a
+/// natural-language question would match nothing.
+fn build_fts5_or_query(raw: &str) -> Option<String> {
+    build_fts5_query_with(raw, " OR ")
 }
 
 fn search_messages_sync(
@@ -1451,27 +1465,39 @@ fn search_messages_sync(
     query: &str,
     limit: usize,
 ) -> StoreResult<Vec<MessageDto>> {
-    let Some(fts_query) = build_fts5_query(query) else {
-        return Ok(Vec::new());
-    };
-    let limit = limit.clamp(1, 500) as i64;
-    let mut stmt = conn.prepare(
-        r#"
-        SELECT m.id, m.session_id, m.role, m.content_text, m.tool_calls_json,
-               m.tool_call_id, m.token_count, m.is_pruned, m.raw_artifact_path, m.created_at
-        FROM messages_fts
-        INNER JOIN messages m ON m.id = messages_fts.message_id
-        WHERE messages_fts MATCH ?1 AND m.session_id = ?2
-        ORDER BY bm25(messages_fts), m.rowid DESC
-        LIMIT ?3
-        "#,
-    )?;
-    let rows = stmt.query_map(params![fts_query, session_id, limit], row_to_message)?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
+    // Try the precise AND form first; a natural-language question rarely satisfies every
+    // term, so fall back to OR which at least lets bm25 rank the partial matches.
+    for join_or in [false, true] {
+        let fts_query = if join_or {
+            build_fts5_or_query(query)
+        } else {
+            build_fts5_query(query)
+        };
+        let Some(fts_query) = fts_query else {
+            return Ok(Vec::new());
+        };
+        let limit = limit.clamp(1, 500) as i64;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT m.id, m.session_id, m.role, m.content_text, m.tool_calls_json,
+                   m.tool_call_id, m.token_count, m.is_pruned, m.raw_artifact_path, m.created_at
+            FROM messages_fts
+            INNER JOIN messages m ON m.id = messages_fts.message_id
+            WHERE messages_fts MATCH ?1 AND m.session_id = ?2
+            ORDER BY bm25(messages_fts), m.rowid DESC
+            LIMIT ?3
+            "#,
+        )?;
+        let rows = stmt.query_map(params![fts_query, session_id, limit], row_to_message)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        if !out.is_empty() {
+            return Ok(out);
+        }
     }
-    Ok(out)
+    Ok(Vec::new())
 }
 
 fn add_memory_sync(conn: &mut Connection, item: NewMemory) -> StoreResult<MemoryItemDto> {
@@ -1575,26 +1601,38 @@ fn search_memories_sync(
     query: &str,
     limit: usize,
 ) -> StoreResult<Vec<MemoryItemDto>> {
-    let Some(fts_query) = build_fts5_query(query) else {
-        return Ok(Vec::new());
-    };
-    let limit = limit.clamp(1, 500) as i64;
-    let mut stmt = conn.prepare(
-        r#"
-        SELECT m.id, m.bot_id, m.scope, m.kind, m.content, m.source_session_id, m.created_at, m.updated_at
-        FROM memories_fts
-        INNER JOIN memories m ON m.id = memories_fts.memory_id
-        WHERE memories_fts MATCH ?1 AND m.bot_id = ?2
-        ORDER BY bm25(memories_fts), m.rowid DESC
-        LIMIT ?3
-        "#,
-    )?;
-    let rows = stmt.query_map(params![fts_query, bot_id, limit], row_to_memory)?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
+    // Same AND-then-OR ladder as message search: an all-terms match is the better
+    // answer, but a natural-language query usually needs the broader pass.
+    for join_or in [false, true] {
+        let fts_query = if join_or {
+            build_fts5_or_query(query)
+        } else {
+            build_fts5_query(query)
+        };
+        let Some(fts_query) = fts_query else {
+            return Ok(Vec::new());
+        };
+        let limit = limit.clamp(1, 500) as i64;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT m.id, m.bot_id, m.scope, m.kind, m.content, m.source_session_id, m.created_at, m.updated_at
+            FROM memories_fts
+            INNER JOIN memories m ON m.id = memories_fts.memory_id
+            WHERE memories_fts MATCH ?1 AND m.bot_id = ?2
+            ORDER BY bm25(memories_fts), m.rowid DESC
+            LIMIT ?3
+            "#,
+        )?;
+        let rows = stmt.query_map(params![fts_query, bot_id, limit], row_to_memory)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        if !out.is_empty() {
+            return Ok(out);
+        }
     }
-    Ok(out)
+    Ok(Vec::new())
 }
 
 fn append_event_sync(
@@ -2206,6 +2244,46 @@ mod tests {
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].id, m3.id);
         assert_eq!(db.list_messages(&session.id).await.unwrap().len(), 3);
+    }
+
+    /// A natural-language question rarely satisfies every FTS term at once. The AND pass
+    /// finds nothing, so search must fall back to OR or recall degrades to "most recent".
+    #[tokio::test]
+    async fn message_search_falls_back_to_or_when_no_term_matches_all() {
+        let db = Db::open_in_memory().unwrap();
+        let (_bot, session) = setup_bot_and_session(&db).await;
+
+        db.append_message(NewMessage {
+            id: None,
+            session_id: session.id.clone(),
+            role: MessageRole::User,
+            content_text: "The deployment pipeline failed on the staging cluster".into(),
+            tool_calls: vec![],
+            tool_call_id: None,
+            token_count: 12,
+            raw_artifact_path: None,
+        })
+        .await
+        .unwrap();
+
+        // No single message contains every one of these words.
+        let hits = db
+            .search_messages(&session.id, "how did the deployment fail yesterday", 10)
+            .await
+            .unwrap();
+        assert_eq!(
+            hits.len(),
+            1,
+            "OR fallback should surface the partial match"
+        );
+        assert!(hits[0].content_text.contains("deployment"));
+
+        // A query that matches nothing at all must still return empty, not everything.
+        let none = db
+            .search_messages(&session.id, "zzzznope qqqqnothere", 10)
+            .await
+            .unwrap();
+        assert!(none.is_empty());
     }
 
     #[tokio::test]
