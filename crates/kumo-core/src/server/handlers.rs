@@ -393,7 +393,18 @@ pub async fn set_vault_key(
     if req.secret_value.is_empty() {
         return Err(ApiError::bad_request("secret_value cannot be empty"));
     }
-    Ok(Json(state.vault.set_secret(req)?))
+    let is_copilot_token = matches!(
+        req.key_name.trim(),
+        "github_copilot_token" | "github_token"
+    );
+    let entry = state.vault.set_secret(req)?;
+    // The Copilot SDK client captures the credential when it starts, so a token
+    // written after a failed start would otherwise be ignored until the daemon
+    // restarts. Dropping the client makes the next request pick the new token up.
+    if is_copilot_token {
+        state.external_agents.shutdown().await;
+    }
+    Ok(Json(entry))
 }
 
 pub async fn delete_vault_key(
@@ -521,11 +532,14 @@ pub async fn list_provider_models(
             Ok(Json(models))
         }
         ProviderKind::CopilotSdk => {
+            // Auth/permission failures here are the user's to fix (missing or
+            // rejected token), not a daemon fault: keep them out of 5xx so a
+            // proxy cannot swallow the message and replace it with HTML.
             let models = state
                 .external_agents
                 .list_copilot_models()
                 .await
-                .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+                .map_err(|e| provider_setup_error(e.to_string()))?;
             Ok(Json(models))
         }
         ProviderKind::Anthropic => {

@@ -219,20 +219,27 @@ export function ProvidersView({
     fetchModelsForRail,
   ]);
 
+  // A rail only counts as connected when the daemon also reports it usable.
+  // Without this, a stored connection whose CLI was removed (or whose token was
+  // cleared) keeps rendering a green "Connected" card that cannot answer a
+  // single request; treating it as available instead routes the user back
+  // through install/token setup.
   const connectedList = useMemo(
     () =>
-      PROVIDER_RAIL_ORDER.filter((id) =>
-        providerPrefs.connectedRails.includes(id)
-      ),
-    [providerPrefs.connectedRails]
+      PROVIDER_RAIL_ORDER.filter((id) => {
+        if (!providerPrefs.connectedRails.includes(id)) return false;
+        const cat = catalogByRail.get(id);
+        return cat === undefined || cat.available;
+      }),
+    [providerPrefs.connectedRails, catalogByRail]
   );
 
   const availableList = useMemo(
     () =>
       PROVIDER_RAIL_ORDER.filter(
-        (id) => !providerPrefs.connectedRails.includes(id)
+        (id) => !connectedList.includes(id)
       ),
-    [providerPrefs.connectedRails]
+    [connectedList]
   );
 
   const handleInstall = async (railId: ProviderRailId) => {
@@ -300,6 +307,22 @@ export function ProvidersView({
       return;
     }
 
+    // A provider whose runtime is built in but which has no credential cannot
+    // connect either; it needs a token, so open the credential drawer instead of
+    // failing at the first model request.
+    if (cat && !cat.available && desc.vaultKeyName && !cat.has_vault_key) {
+      setConnectingRail(railId);
+      setApiKeyInput("");
+      setShowKeyText(false);
+      setConnectWireProtocol(
+        providerPrefs.wireProtocolByRail[railId] ?? "open_ai"
+      );
+      setConnectBaseUrl(
+        providerPrefs.baseUrlByRail[railId] ?? desc.defaultBaseUrl ?? ""
+      );
+      return;
+    }
+
     // If CLI/SDK/Mock or already has a Vault key, connect right away and load models!
     if (desc.authKind !== "api_key" || cat?.has_vault_key) {
       void (async () => {
@@ -334,11 +357,17 @@ export function ProvidersView({
 
   const submitConnectForm = async (railId: ProviderRailId) => {
     const desc = RAIL_DESCRIPTORS[railId];
+    const cat = catalogByRail.get(railId);
     const cleanUrl = connectBaseUrl.trim();
     const isLocal =
       cleanUrl.includes("localhost") || cleanUrl.includes("127.0.0.1");
-    if (desc.authKind === "api_key" && !apiKeyInput.trim() && !isLocal) {
-      setConnectError(`Please enter ${desc.vaultKeyName ?? "an API key"}.`);
+    // Any rail that authenticates through a Vault secret needs that secret
+    // before connecting: API keys for HTTP providers, a GitHub token for the
+    // in-process Copilot SDK.
+    const needsSecret =
+      Boolean(desc.vaultKeyName) && !cat?.has_vault_key && !isLocal;
+    if (needsSecret && !apiKeyInput.trim()) {
+      setConnectError(`Please enter ${desc.vaultKeyName ?? "a credential"}.`);
       return;
     }
 
@@ -1092,6 +1121,11 @@ export function ProvidersView({
                               Not installed
                             </span>
                           )}
+                          {cat && !cat.available && !cat.install_kind && desc.vaultKeyName && (
+                            <span className="rounded-full bg-amber-500/12 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                              Needs token
+                            </span>
+                          )}
                         </div>
                         <div className="mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
                           {cat?.status_detail ?? desc.subtitle}
@@ -1142,6 +1176,18 @@ export function ProvidersView({
                         >
                           <AlertCircle className="h-3.5 w-3.5" />
                           <span>Install manually first</span>
+                        </button>
+                      ) : cat && !cat.available && desc.vaultKeyName ? (
+                        // The runtime is built in; only the credential is
+                        // missing, so ask for that instead of connecting.
+                        <button
+                          type="button"
+                          disabled={connectBusy}
+                          onClick={() => beginConnect(railId)}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-500 transition-colors disabled:opacity-50"
+                        >
+                          <KeyRound className="h-3.5 w-3.5" />
+                          <span>{isFormOpen ? "Cancel" : "Add token"}</span>
                         </button>
                       ) : (
                         <button
@@ -1271,6 +1317,15 @@ export function ProvidersView({
                         <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300">
                           {connectError}
                         </div>
+                      )}
+
+                      {railId === "copilot_sdk" && (
+                        <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                          Copilot needs a GitHub credential, not a download: it is
+                          built into the daemon. A Copilot user access token works;
+                          a GitHub App installation token from this host is
+                          rejected by the API.
+                        </p>
                       )}
 
                       <div className="flex justify-end gap-2">

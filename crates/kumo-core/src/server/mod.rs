@@ -999,8 +999,12 @@ mod tests {
                 );
             }
             if entry.id == "acp_antigravity" && !entry.available {
-                assert_eq!(entry.install_kind, Some(ProviderInstallKind::ManualOnly));
-                assert!(entry.install_command.is_some());
+                assert_eq!(entry.install_kind, Some(ProviderInstallKind::Automatic));
+                assert!(entry
+                    .install_command
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("antigravity.google"));
             }
             // An installed provider must not offer to install itself again, and
             // providers without a CLI dependency never advertise one.
@@ -1012,6 +1016,25 @@ mod tests {
                     entry.id
                 );
             }
+        }
+
+        // The Copilot runtime is linked into the daemon, so it never advertises an
+        // install. Its availability must instead track the credential: with no
+        // Vault token and no environment token it is unusable, and saying
+        // otherwise would render a green card that cannot answer a request.
+        let copilot = catalog
+            .iter()
+            .find(|c| c.id == "copilot_sdk")
+            .expect("copilot entry");
+        assert!(copilot.install_kind.is_none());
+        let has_env_token = ["GITHUB_TOKEN", "GH_TOKEN"]
+            .iter()
+            .any(|k| std::env::var(k).map(|v| !v.trim().is_empty()).unwrap_or(false));
+        if !copilot.has_vault_key && !has_env_token {
+            assert!(
+                !copilot.available,
+                "copilot without a credential must not report itself available"
+            );
         }
     }
 
