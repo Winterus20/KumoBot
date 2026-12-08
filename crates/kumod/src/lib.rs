@@ -96,7 +96,8 @@ impl DaemonOptions {
             enable_prompt_cache: true,
             max_tokens: Some(self.max_tokens),
             temperature: None,
-            max_turn_wall_clock: Duration::from_secs(self.turn_wall_clock_secs.max(1)),
+            max_turn_wall_clock: (self.turn_wall_clock_secs > 0)
+                .then(|| Duration::from_secs(self.turn_wall_clock_secs)),
             ..AgentConfig::default()
         }
     }
@@ -329,7 +330,10 @@ pub async fn bootstrap_state(
         max_identical_tool_calls = agent_config.max_identical_tool_calls,
         approval_wait_timeout_secs = agent_config.approval_wait_timeout.as_secs(),
         max_tokens = ?agent_config.max_tokens,
-        turn_wall_clock_secs = agent_config.max_turn_wall_clock.as_secs(),
+        turn_wall_clock_secs = agent_config
+            .max_turn_wall_clock
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
         tool_timeout_secs = agent_config.tool_timeout.as_secs(),
         "agent loop configuration"
     );

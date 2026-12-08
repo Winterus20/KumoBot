@@ -214,6 +214,34 @@ CREATE INDEX IF NOT EXISTS idx_tool_policies_lookup ON tool_policies(tool_name, 
 ALTER TABLE usage_records ADD COLUMN cache_creation_tokens INTEGER NOT NULL DEFAULT 0;
 "#,
     },
+    Migration {
+        version: 4,
+        name: "background_jobs",
+        sql: r#"
+CREATE TABLE IF NOT EXISTS shell_jobs (
+    job_id        TEXT PRIMARY KEY,
+    session_id    TEXT NOT NULL,
+    bot_id        TEXT,
+    turn_id       TEXT,
+    command       TEXT NOT NULL,
+    cwd           TEXT NOT NULL,
+    pid           INTEGER,
+    pgid          INTEGER,
+    boot_id       TEXT,                 -- /proc/sys/kernel/random/boot_id at spawn
+    proc_starttime INTEGER,             -- /proc/<pid>/stat field 22, guards PID reuse
+    status        TEXT NOT NULL,        -- 'running' | 'exited' | 'killed' | 'lost'
+    exit_code     INTEGER,
+    output_path   TEXT NOT NULL,
+    sentinel_path TEXT NOT NULL,        -- '<output_path>.exit' written by the wrapper
+    started_at    TEXT NOT NULL,
+    ended_at      TEXT,
+    last_seen_at  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_shell_jobs_status ON shell_jobs(status);
+CREATE INDEX IF NOT EXISTS idx_shell_jobs_session ON shell_jobs(session_id);
+CREATE INDEX IF NOT EXISTS idx_shell_jobs_turn ON shell_jobs(turn_id);
+"#,
+    },
 ];
 
 pub(crate) fn configure_pragmas(conn: &Connection, is_in_memory: bool) -> StoreResult<()> {

@@ -112,6 +112,63 @@ pub struct ToolPolicy {
     pub created_at: String,
 }
 
+/// Durable record of one background shell job (`shell_exec` with `on_timeout="background"`).
+///
+/// The row outlives the tool call and the daemon: `boot_id` + `proc_starttime` let a later boot
+/// prove a recorded PID is still the same live process instead of a recycled PID, and
+/// `sentinel_path` points at the exit-status file the wrapper writes when the child ends.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ShellJobRecord {
+    pub job_id: String,
+    pub session_id: String,
+    pub bot_id: Option<String>,
+    pub turn_id: Option<String>,
+    pub command: String,
+    pub cwd: String,
+    pub pid: Option<i64>,
+    pub pgid: Option<i64>,
+    pub boot_id: Option<String>,
+    pub proc_starttime: Option<i64>,
+    pub status: ShellJobStatus,
+    pub exit_code: Option<i32>,
+    pub output_path: String,
+    pub sentinel_path: String,
+    pub started_at: String,
+    pub ended_at: Option<String>,
+    pub last_seen_at: Option<String>,
+}
+
+/// Lifecycle of a background shell job.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShellJobStatus {
+    Running,
+    Exited,
+    Killed,
+    Lost,
+}
+
+impl ShellJobStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ShellJobStatus::Running => "running",
+            ShellJobStatus::Exited => "exited",
+            ShellJobStatus::Killed => "killed",
+            ShellJobStatus::Lost => "lost",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "running" => Some(ShellJobStatus::Running),
+            "exited" => Some(ShellJobStatus::Exited),
+            "killed" => Some(ShellJobStatus::Killed),
+            "lost" => Some(ShellJobStatus::Lost),
+            _ => None,
+        }
+    }
+}
+
 /// Thread-safe, clonable SQLite database handle backed by `tokio::task::spawn_blocking`.
 #[derive(Clone, Debug)]
 pub struct Db {
@@ -845,6 +902,93 @@ impl Db {
                 }
                 None => conn.execute("DELETE FROM tool_policies", [])?,
             };
+            Ok(deleted)
+        })
+        .await
+    }
+
+    // -------------------------------------------------------------------------
+    // Background shell jobs (durable record; process supervision lives elsewhere)
+    // -------------------------------------------------------------------------
+
+    /// Persists a newly spawned background job. Fails if `job.job_id` already exists.
+    pub async fn insert_shell_job(&self, job: ShellJobRecord) -> StoreResult<()> {
+        self.call(move |conn| insert_shell_job_sync(conn, &job))
+            .await
+    }
+
+    pub async fn get_shell_job(&self, job_id: &str) -> StoreResult<Option<ShellJobRecord>> {
+        let job_id = job_id.to_string();
+        self.call(move |conn| get_shell_job_sync(conn, &job_id))
+            .await
+    }
+
+    /// Lists jobs newest first, optionally restricted to one status.
+    pub async fn list_shell_jobs(
+        &self,
+        status: Option<ShellJobStatus>,
+    ) -> StoreResult<Vec<ShellJobRecord>> {
+        self.call(move |conn| list_shell_jobs_sync(conn, status))
+            .await
+    }
+
+    /// Lists one session's jobs newest first.
+    pub async fn list_shell_jobs_for_session(
+        &self,
+        session_id: &str,
+    ) -> StoreResult<Vec<ShellJobRecord>> {
+        let session_id = session_id.to_string();
+        self.call(move |conn| list_shell_jobs_for_session_sync(conn, &session_id))
+            .await
+    }
+
+    /// Marks a job terminal, recording `exit_code`. Returns `true` only if this call performed
+    /// the `running -> terminal` transition; a job that is already terminal is left untouched,
+    /// so a duplicate observation can never overwrite a real exit code with a fabricated one.
+    /// Passing `Running` is rejected with `false`: "finishing" into a non-terminal state would
+    /// leave a half-closed row no reattach pass could interpret.
+    pub async fn finish_shell_job(
+        &self,
+        job_id: &str,
+        status: ShellJobStatus,
+        exit_code: Option<i32>,
+    ) -> StoreResult<bool> {
+        let job_id = job_id.to_string();
+        self.call(move |conn| finish_shell_job_sync(conn, &job_id, status, exit_code))
+            .await
+    }
+
+    /// Bumps `last_seen_at` so a long-running job can be proven alive. Terminal jobs are left
+    /// alone: their `last_seen_at` already records the moment they ended.
+    pub async fn touch_shell_job(&self, job_id: &str) -> StoreResult<()> {
+        let job_id = job_id.to_string();
+        self.call(move |conn| {
+            conn.execute(
+                "UPDATE shell_jobs SET last_seen_at = ?1 WHERE job_id = ?2 AND status = 'running'",
+                params![Utc::now().to_rfc3339(), job_id],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Jobs still marked `running` — the boot-reattach candidate set.
+    pub async fn running_shell_jobs(&self) -> StoreResult<Vec<ShellJobRecord>> {
+        self.call(|conn| list_shell_jobs_sync(conn, Some(ShellJobStatus::Running)))
+            .await
+    }
+
+    /// Deletes terminal job rows that became terminal before `created_at` (RFC 3339),
+    /// falling back to `started_at` when `ended_at` is unset. Running jobs are never pruned,
+    /// however old: they may still own a live process. Returns rows deleted.
+    pub async fn prune_shell_jobs_before(&self, created_at: &str) -> StoreResult<usize> {
+        let created_at = created_at.to_string();
+        self.call(move |conn| {
+            let deleted = conn.execute(
+                "DELETE FROM shell_jobs \
+                 WHERE status <> 'running' AND COALESCE(ended_at, started_at) < ?1",
+                params![created_at],
+            )?;
             Ok(deleted)
         })
         .await
@@ -2097,6 +2241,155 @@ fn find_tool_policy_sync(
     Ok(found)
 }
 
+const SHELL_JOB_COLUMNS: &str = r#"
+    job_id, session_id, bot_id, turn_id, command, cwd, pid, pgid, boot_id, proc_starttime,
+    status, exit_code, output_path, sentinel_path, started_at, ended_at, last_seen_at
+"#;
+
+fn row_to_shell_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShellJobRecord> {
+    let status_raw: String = row.get(10)?;
+    let status = ShellJobStatus::parse(&status_raw).ok_or_else(|| {
+        rusqlite::Error::FromSqlConversionFailure(
+            10,
+            rusqlite::types::Type::Text,
+            Box::new(StoreError::InvalidEnum {
+                kind: "shell_job_status",
+                value: status_raw,
+            }),
+        )
+    })?;
+    Ok(ShellJobRecord {
+        job_id: row.get(0)?,
+        session_id: row.get(1)?,
+        bot_id: row.get(2)?,
+        turn_id: row.get(3)?,
+        command: row.get(4)?,
+        cwd: row.get(5)?,
+        pid: row.get(6)?,
+        pgid: row.get(7)?,
+        boot_id: row.get(8)?,
+        proc_starttime: row.get(9)?,
+        status,
+        exit_code: row.get(11)?,
+        output_path: row.get(12)?,
+        sentinel_path: row.get(13)?,
+        started_at: row.get(14)?,
+        ended_at: row.get(15)?,
+        last_seen_at: row.get(16)?,
+    })
+}
+
+fn collect_shell_jobs<P: rusqlite::Params>(
+    stmt: &mut rusqlite::Statement<'_>,
+    params: P,
+) -> StoreResult<Vec<ShellJobRecord>> {
+    let rows = stmt.query_map(params, row_to_shell_job)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+fn insert_shell_job_sync(conn: &mut Connection, job: &ShellJobRecord) -> StoreResult<()> {
+    conn.execute(
+        r#"
+        INSERT INTO shell_jobs (
+            job_id, session_id, bot_id, turn_id, command, cwd, pid, pgid, boot_id,
+            proc_starttime, status, exit_code, output_path, sentinel_path, started_at,
+            ended_at, last_seen_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+        "#,
+        params![
+            job.job_id,
+            job.session_id,
+            job.bot_id,
+            job.turn_id,
+            job.command,
+            job.cwd,
+            job.pid,
+            job.pgid,
+            job.boot_id,
+            job.proc_starttime,
+            job.status.as_str(),
+            job.exit_code,
+            job.output_path,
+            job.sentinel_path,
+            job.started_at,
+            job.ended_at,
+            job.last_seen_at,
+        ],
+    )?;
+    Ok(())
+}
+
+fn get_shell_job_sync(conn: &mut Connection, job_id: &str) -> StoreResult<Option<ShellJobRecord>> {
+    conn.query_row(
+        &format!("SELECT {SHELL_JOB_COLUMNS} FROM shell_jobs WHERE job_id = ?1"),
+        params![job_id],
+        row_to_shell_job,
+    )
+    .optional()
+    .map_err(StoreError::from)
+}
+
+fn list_shell_jobs_sync(
+    conn: &mut Connection,
+    status: Option<ShellJobStatus>,
+) -> StoreResult<Vec<ShellJobRecord>> {
+    // Newest first; rowid breaks ties so jobs sharing a whole-second timestamp stay stable.
+    match status {
+        Some(status) => {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {SHELL_JOB_COLUMNS} FROM shell_jobs WHERE status = ?1 \
+                 ORDER BY started_at DESC, rowid DESC"
+            ))?;
+            collect_shell_jobs(&mut stmt, params![status.as_str()])
+        }
+        None => {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {SHELL_JOB_COLUMNS} FROM shell_jobs ORDER BY started_at DESC, rowid DESC"
+            ))?;
+            collect_shell_jobs(&mut stmt, [])
+        }
+    }
+}
+
+fn list_shell_jobs_for_session_sync(
+    conn: &mut Connection,
+    session_id: &str,
+) -> StoreResult<Vec<ShellJobRecord>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {SHELL_JOB_COLUMNS} FROM shell_jobs WHERE session_id = ?1 \
+         ORDER BY started_at DESC, rowid DESC"
+    ))?;
+    collect_shell_jobs(&mut stmt, params![session_id])
+}
+
+fn finish_shell_job_sync(
+    conn: &mut Connection,
+    job_id: &str,
+    status: ShellJobStatus,
+    exit_code: Option<i32>,
+) -> StoreResult<bool> {
+    // Refuse to "finish" a job into a non-terminal state: that would stamp `ended_at` on a row
+    // that `running_shell_jobs` still returns, which no reattach pass could interpret.
+    if matches!(status, ShellJobStatus::Running) {
+        return Ok(false);
+    }
+    // The `status = 'running'` guard makes the transition write-once: whoever observes the
+    // process first wins, and a late duplicate cannot clobber a real exit code.
+    let changed = conn.execute(
+        r#"
+        UPDATE shell_jobs
+        SET status = ?1, exit_code = ?2, ended_at = ?3, last_seen_at = ?3
+        WHERE job_id = ?4 AND status = 'running'
+        "#,
+        params![status.as_str(), exit_code, Utc::now().to_rfc3339(), job_id],
+    )?;
+    Ok(changed > 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2903,6 +3196,284 @@ mod tests {
         assert!((totals.estimated_cost_usd - 0.25).abs() < f64::EPSILON);
     }
 
+    // -------------------------------------------------------------------------
+    // Background shell jobs
+    // -------------------------------------------------------------------------
+
+    fn sample_shell_job(job_id: &str, session_id: &str, status: ShellJobStatus) -> ShellJobRecord {
+        ShellJobRecord {
+            job_id: job_id.into(),
+            session_id: session_id.into(),
+            bot_id: Some("bot_test".into()),
+            turn_id: Some(format!("turn_{job_id}")),
+            command: "cargo build --release".into(),
+            cwd: "/srv/work".into(),
+            pid: Some(4242),
+            pgid: Some(4242),
+            boot_id: Some("11111111-2222-3333-4444-555555555555".into()),
+            proc_starttime: Some(987_654_321),
+            status,
+            exit_code: None,
+            output_path: format!("/tmp/kumo/{job_id}.log"),
+            sentinel_path: format!("/tmp/kumo/{job_id}.log.exit"),
+            started_at: "2026-12-01T00:00:00Z".into(),
+            ended_at: None,
+            last_seen_at: Some("2026-12-01T00:00:05Z".into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn shell_job_insert_and_get_round_trip_every_field() {
+        let db = Db::open_in_memory().unwrap();
+        let job = sample_shell_job("job_rt", "sess_rt", ShellJobStatus::Running);
+
+        db.insert_shell_job(job.clone()).await.unwrap();
+        let loaded = db.get_shell_job("job_rt").await.unwrap().unwrap();
+        assert_eq!(loaded, job);
+
+        assert_eq!(db.get_shell_job("job_missing").await.unwrap(), None);
+
+        // job_id is the identity of a live process: a second row for the same id would make
+        // "which PID do I signal?" ambiguous, so the insert must fail loudly.
+        assert!(matches!(
+            db.insert_shell_job(job).await.unwrap_err(),
+            StoreError::Sqlite(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn shell_jobs_list_filters_by_status() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_shell_job(sample_shell_job("job_running", "sess_a", ShellJobStatus::Running))
+            .await
+            .unwrap();
+        db.insert_shell_job(sample_shell_job("job_exited", "sess_a", ShellJobStatus::Exited))
+            .await
+            .unwrap();
+        db.insert_shell_job(sample_shell_job("job_killed", "sess_a", ShellJobStatus::Killed))
+            .await
+            .unwrap();
+
+        let running = db.list_shell_jobs(Some(ShellJobStatus::Running)).await.unwrap();
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].job_id, "job_running");
+
+        let killed = db.list_shell_jobs(Some(ShellJobStatus::Killed)).await.unwrap();
+        assert_eq!(killed.len(), 1);
+        assert_eq!(killed[0].job_id, "job_killed");
+
+        assert!(db.list_shell_jobs(Some(ShellJobStatus::Lost)).await.unwrap().is_empty());
+        assert_eq!(db.list_shell_jobs(None).await.unwrap().len(), 3);
+    }
+
+    /// The `status = 'running'` guard makes completion write-once: whoever sees the process
+    /// exit first records the truth, and a later duplicate cannot fabricate a different code.
+    #[tokio::test]
+    async fn finish_shell_job_transitions_once_and_keeps_the_first_exit_code() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_shell_job(sample_shell_job("job_fin", "sess_fin", ShellJobStatus::Running))
+            .await
+            .unwrap();
+
+        assert!(
+            db.finish_shell_job("job_fin", ShellJobStatus::Exited, Some(0))
+                .await
+                .unwrap(),
+            "first completion must win"
+        );
+        let done = db.get_shell_job("job_fin").await.unwrap().unwrap();
+        assert_eq!(done.status, ShellJobStatus::Exited);
+        assert_eq!(done.exit_code, Some(0));
+        assert!(done.ended_at.is_some(), "terminal jobs must record ended_at");
+
+        assert!(
+            !db.finish_shell_job("job_fin", ShellJobStatus::Killed, Some(137))
+                .await
+                .unwrap(),
+            "a second completion must be a no-op"
+        );
+        let again = db.get_shell_job("job_fin").await.unwrap().unwrap();
+        assert_eq!(again.status, ShellJobStatus::Exited);
+        assert_eq!(again.exit_code, Some(0), "exit code must not be overwritten");
+        assert_eq!(again.ended_at, done.ended_at);
+
+        assert!(!db
+            .finish_shell_job("job_unknown", ShellJobStatus::Exited, Some(0))
+            .await
+            .unwrap());
+
+        // "Finishing" into a non-terminal state would stamp `ended_at` on a row that
+        // `running_shell_jobs` still returns, so it must be rejected outright.
+        db.insert_shell_job(sample_shell_job("job_open", "sess_fin", ShellJobStatus::Running))
+            .await
+            .unwrap();
+        assert!(!db
+            .finish_shell_job("job_open", ShellJobStatus::Running, None)
+            .await
+            .unwrap());
+        let still_open = db.get_shell_job("job_open").await.unwrap().unwrap();
+        assert_eq!(still_open.status, ShellJobStatus::Running);
+        assert_eq!(still_open.ended_at, None);
+    }
+
+    #[tokio::test]
+    async fn running_shell_jobs_excludes_already_terminal_jobs() {
+        let db = Db::open_in_memory().unwrap();
+        db.insert_shell_job(sample_shell_job("job_live", "sess_x", ShellJobStatus::Running))
+            .await
+            .unwrap();
+        db.insert_shell_job(sample_shell_job("job_done", "sess_x", ShellJobStatus::Exited))
+            .await
+            .unwrap();
+
+        let running = db.running_shell_jobs().await.unwrap();
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].job_id, "job_live");
+
+        db.touch_shell_job("job_live").await.unwrap();
+        let touched = db.get_shell_job("job_live").await.unwrap().unwrap();
+        assert_ne!(
+            touched.last_seen_at.as_deref(),
+            Some("2026-12-01T00:00:05Z"),
+            "touch must bump last_seen_at"
+        );
+
+        db.touch_shell_job("job_done").await.unwrap();
+        let done = db.get_shell_job("job_done").await.unwrap().unwrap();
+        assert_eq!(
+            done.last_seen_at.as_deref(),
+            Some("2026-12-01T00:00:05Z"),
+            "a terminal job's last_seen_at is history, not liveness"
+        );
+    }
+
+    #[tokio::test]
+    async fn prune_shell_jobs_before_keeps_running_jobs_and_recent_terminals() {
+        let db = Db::open_in_memory().unwrap();
+
+        let mut old_exited = sample_shell_job("job_old_exited", "sess_p", ShellJobStatus::Exited);
+        old_exited.started_at = "2020-01-01T00:00:00Z".into();
+        let mut old_killed = sample_shell_job("job_old_killed", "sess_p", ShellJobStatus::Killed);
+        old_killed.started_at = "2020-02-01T00:00:00Z".into();
+        old_killed.ended_at = Some("2020-02-01T00:05:00Z".into());
+        let mut old_running = sample_shell_job("job_old_running", "sess_p", ShellJobStatus::Running);
+        old_running.started_at = "2020-01-01T00:00:00Z".into();
+        let mut new_exited = sample_shell_job("job_new_exited", "sess_p", ShellJobStatus::Exited);
+        new_exited.started_at = "2026-06-01T00:00:00Z".into();
+        // Retention follows completion, so a job that ran for years but just ended is kept:
+        // its output is still the fresh thing the operator would want to inspect.
+        let mut long_lived = sample_shell_job("job_long_lived", "sess_p", ShellJobStatus::Exited);
+        long_lived.started_at = "2020-01-01T00:00:00Z".into();
+        long_lived.ended_at = Some("2026-06-01T00:00:00Z".into());
+
+        for job in [old_exited, old_killed, old_running, new_exited, long_lived] {
+            db.insert_shell_job(job).await.unwrap();
+        }
+
+        assert_eq!(
+            db.prune_shell_jobs_before("2026-01-01T00:00:00Z").await.unwrap(),
+            2,
+            "only the two old terminal rows are prunable"
+        );
+        assert!(db.get_shell_job("job_old_exited").await.unwrap().is_none());
+        assert!(db.get_shell_job("job_old_killed").await.unwrap().is_none());
+        assert!(
+            db.get_shell_job("job_old_running").await.unwrap().is_some(),
+            "a running job may still own a live process and must survive any cutoff"
+        );
+        assert!(db.get_shell_job("job_new_exited").await.unwrap().is_some());
+        assert!(db.get_shell_job("job_long_lived").await.unwrap().is_some());
+
+        assert_eq!(
+            db.prune_shell_jobs_before("2026-01-01T00:00:00Z").await.unwrap(),
+            0,
+            "pruning is idempotent"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_shell_jobs_for_session_is_scoped_and_newest_first() {
+        let db = Db::open_in_memory().unwrap();
+
+        let mut a_old = sample_shell_job("job_a_old", "sess_a", ShellJobStatus::Exited);
+        a_old.started_at = "2026-01-01T00:00:00Z".into();
+        let mut a_new = sample_shell_job("job_a_new", "sess_a", ShellJobStatus::Running);
+        a_new.started_at = "2026-05-01T00:00:00Z".into();
+        let mut b = sample_shell_job("job_b", "sess_b", ShellJobStatus::Running);
+        b.started_at = "2026-03-01T00:00:00Z".into();
+
+        for job in [a_old, a_new, b] {
+            db.insert_shell_job(job).await.unwrap();
+        }
+
+        let for_a = db.list_shell_jobs_for_session("sess_a").await.unwrap();
+        assert_eq!(
+            for_a.iter().map(|j| j.job_id.as_str()).collect::<Vec<_>>(),
+            vec!["job_a_new", "job_a_old"]
+        );
+        assert!(for_a.iter().all(|j| j.session_id == "sess_a"));
+
+        let for_missing = db.list_shell_jobs_for_session("sess_missing").await.unwrap();
+        assert!(for_missing.is_empty());
+    }
+
+    /// A shipped v3 install must pick up the `shell_jobs` table on the next daemon start
+    /// without disturbing existing rows.
+    #[tokio::test]
+    async fn migration_v4_applies_on_top_of_an_existing_v3_database() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("kumo_store_v4_{}", Uuid::new_v4().simple()));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let db_path = temp_dir.join("kumo.db");
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            super::schema::configure_pragmas(&conn, false).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    applied_at TEXT NOT NULL
+                );",
+            )
+            .unwrap();
+            for migration in super::schema::MIGRATIONS
+                .iter()
+                .filter(|m| m.version <= 3)
+            {
+                conn.execute_batch(migration.sql).unwrap();
+                conn.execute(
+                    "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+                    params![migration.version, migration.name, Utc::now().to_rfc3339()],
+                )
+                .unwrap();
+            }
+        }
+
+        let db = Db::open(&db_path).unwrap();
+        let (version, has_shell_jobs): (i64, i64) = db
+            .with_conn_sync(|conn| {
+                let version: i64 =
+                    conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))?;
+                let has_shell_jobs: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'shell_jobs'",
+                    [],
+                    |r| r.get(0),
+                )?;
+                Ok((version, has_shell_jobs))
+            })
+            .unwrap();
+        assert_eq!(version, super::schema::MIGRATIONS.last().unwrap().version);
+        assert_eq!(has_shell_jobs, 1);
+
+        let job = sample_shell_job("job_v4", "sess_v4", ShellJobStatus::Running);
+        db.insert_shell_job(job.clone()).await.unwrap();
+        assert_eq!(db.get_shell_job("job_v4").await.unwrap(), Some(job));
+
+        drop(db);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
     #[tokio::test]
     async fn migration_v3_upgrades_an_existing_v2_database() {
         let temp_dir = std::env::temp_dir().join(format!("kumo_store_v3_{}", Uuid::new_v4().simple()));
@@ -2940,7 +3511,7 @@ mod tests {
             .unwrap();
         }
 
-        // Opening runs v3 over the pre-existing data.
+        // Opening runs v3 (and every later migration) over the pre-existing data.
         let db = Db::open(&db_path).unwrap();
         let (version, rows): (i64, i64) = db
             .with_conn_sync(|conn| {
@@ -2957,7 +3528,7 @@ mod tests {
                 Ok((version, rows))
             })
             .unwrap();
-        assert_eq!(version, 3);
+        assert_eq!(version, super::schema::MIGRATIONS.last().unwrap().version);
         assert_eq!(rows, 0);
 
         let totals = db.get_usage_totals().await.unwrap();
@@ -2990,8 +3561,8 @@ mod tests {
             })
             .unwrap();
 
-        assert_eq!(max_version, 3);
-        assert_eq!(applied, 3);
+        assert_eq!(max_version, super::schema::MIGRATIONS.last().unwrap().version);
+        assert_eq!(applied, super::schema::MIGRATIONS.len() as i64);
         assert_eq!(has_cache_creation_col, 1);
 
         // Re-running the runner must not re-apply v3 (which contains a non-idempotent ALTER).
@@ -3002,6 +3573,6 @@ mod tests {
                     .map_err(StoreError::from)
             })
             .unwrap();
-        assert_eq!(applied_after, 3);
+        assert_eq!(applied_after, super::schema::MIGRATIONS.len() as i64);
     }
 }
