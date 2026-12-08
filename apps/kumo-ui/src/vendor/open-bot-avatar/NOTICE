@@ -1,0 +1,8 @@
+Open Bot Avatar
+Copyright (c) 2026 Dominik Scholz
+
+Vendored into KumoBot from https://github.com/DominikScholz/open-bot-avatar
+Pinned commit: e10afe49d46da8ffcc6545f5d6e8ba1de4ea8c5d
+Upstream package: packages/core (open-bot-avatar e10afe4) + gallery/*.json
+
+Licensed under the MIT License. See LICENSE in this directory.
