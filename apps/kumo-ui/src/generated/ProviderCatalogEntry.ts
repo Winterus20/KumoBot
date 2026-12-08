@@ -3,11 +3,12 @@ import type { AcpPreset } from "./AcpPreset";
 import type { ProviderAuthKind } from "./ProviderAuthKind";
 import type { ProviderInstallKind } from "./ProviderInstallKind";
 import type { ProviderKind } from "./ProviderKind";
+import type { ProviderSetupStep } from "./ProviderSetupStep";
 
 /**
  * Discovery entry summarizing a provider's availability and defaults.
  */
-export type ProviderCatalogEntry = { id: string, label: string, provider: ProviderKind, acp_preset: AcpPreset | null, auth_kind: ProviderAuthKind, default_base_url: string | null, vault_key_name: string | null, has_vault_key: boolean, available: boolean, status_detail: string | null, default_model: string | null, 
+export type ProviderCatalogEntry = { setup_step: ProviderSetupStep, device_sign_in_available: boolean, id: string, label: string, provider: ProviderKind, acp_preset: AcpPreset | null, auth_kind: ProviderAuthKind, default_base_url: string | null, vault_key_name: string | null, has_vault_key: boolean, available: boolean, status_detail: string | null, default_model: string | null, 
 /**
  * `Some` when this provider needs a CLI/SDK that is missing on this host and
  * the daemon knows how to (or how the user can) install it.

@@ -14,6 +14,8 @@ import type {
   PluginSummary,
   ProviderCatalogEntry,
   ProviderInstallResponse,
+  ProviderLoginRequest,
+  ProviderLoginResponse,
   ProviderKind,
   ProviderModelInfo,
   ProviderTestRequest,
@@ -1298,6 +1300,7 @@ export function useKumoStore() {
           detail: null,
           error:
             "Installing a CLI needs a running kumod daemon; the demo mode cannot install anything.",
+          next_step: "install_cli",
         };
       }
 
@@ -1312,6 +1315,37 @@ export function useKumoStore() {
         }
       }
       return result;
+    },
+    [daemonMode]
+  );
+
+  const providerLoginRail = useCallback(
+    async (
+      payload: ProviderLoginRequest
+    ): Promise<ProviderLoginResponse> => {
+      if (daemonMode !== "live") {
+        return {
+          ok: false,
+          session_id: payload.session_id ?? null,
+          phase: "failed",
+          authorization_url: null,
+          user_code: null,
+          setup_step: "ready",
+          detail: null,
+          error:
+            "Provider login needs a running kumod daemon; demo mode cannot start a login session.",
+        };
+      }
+      const response = await apiRef.current.providerLogin(payload);
+      if (response.phase === "completed") {
+        try {
+          const fresh = await apiRef.current.listProviders();
+          setProviders(fresh);
+        } catch {
+          // Login still succeeded; catalog refresh is best-effort.
+        }
+      }
+      return response;
     },
     [daemonMode]
   );
@@ -1415,6 +1449,7 @@ export function useKumoStore() {
     connectProviderRail,
     disconnectProviderRail,
     installProviderRail,
+    providerLoginRail,
     toggleModelSelection,
     setSelectedModelsForRail,
     updateProviderRailConfig,

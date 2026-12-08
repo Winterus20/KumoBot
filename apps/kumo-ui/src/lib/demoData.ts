@@ -527,6 +527,8 @@ export function createDemoSnapshot(): DemoSnapshot {
 
   const providers: ProviderCatalogEntry[] = [
     {
+      setup_step: "vault_token",
+      device_sign_in_available: false,
       id: "token_harbor",
       label: "TokenHarbor (API Key)",
       provider: "token_harbor",
@@ -542,6 +544,8 @@ export function createDemoSnapshot(): DemoSnapshot {
       install_command: null,
     },
     {
+      setup_step: "ready",
+      device_sign_in_available: true,
       id: "acp_opencode",
       label: "OpenCode CLI (Free Tier / ACP)",
       provider: "acp_external",
@@ -557,6 +561,8 @@ export function createDemoSnapshot(): DemoSnapshot {
       install_command: null,
     },
     {
+      setup_step: "ready",
+      device_sign_in_available: false,
       id: "acp_antigravity",
       label: "Antigravity CLI (Gemini / ACP)",
       provider: "acp_external",
@@ -572,6 +578,8 @@ export function createDemoSnapshot(): DemoSnapshot {
       install_command: null,
     },
     {
+      setup_step: "ready",
+      device_sign_in_available: false,
       id: "copilot_sdk",
       label: "GitHub Copilot (Official Rust SDK)",
       provider: "copilot_sdk",
@@ -587,6 +595,8 @@ export function createDemoSnapshot(): DemoSnapshot {
       install_command: null,
     },
     {
+      setup_step: "vault_token",
+      device_sign_in_available: false,
       id: "open_ai_compat",
       label: "OpenAI-Compatible API",
       provider: "open_ai_compat",
@@ -602,6 +612,8 @@ export function createDemoSnapshot(): DemoSnapshot {
       install_command: null,
     },
     {
+      setup_step: "ready",
+      device_sign_in_available: false,
       id: "anthropic",
       label: "Anthropic API",
       provider: "anthropic",
@@ -617,6 +629,8 @@ export function createDemoSnapshot(): DemoSnapshot {
       install_command: null,
     },
     {
+      setup_step: "ready",
+      device_sign_in_available: false,
       id: "mock",
       label: "Mock Provider (Testing)",
       provider: "mock",

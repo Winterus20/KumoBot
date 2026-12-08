@@ -8,7 +8,8 @@ use kumo_proto::{
     AcpPreset, ApprovalRequest, ApprovalStatus, BotProfile, CreateBotRequest, CreateSessionRequest,
     DecideApprovalRequest, DecideApprovalResponse, EventEnvelope, McpServerConfig,
     McpServerSummary, MessageDto, PluginLogEntry, PluginSummary, ProviderCatalogEntry,
-    ProviderInstallRequest, ProviderInstallResponse, ProviderKind, ProviderModelInfo,
+    ProviderInstallRequest, ProviderInstallResponse, ProviderKind, ProviderLoginRequest,
+    ProviderLoginResponse, ProviderModelInfo,
     ProviderTestRequest, ProviderTestResponse, SendMessageRequest, SendMessageResponse,
     SessionSummary, SetVaultKeyRequest, TelemetrySummary, UiActionRequest, UiActionResponse,
     UiPanel, UpdateBotRequest, VaultKeyEntry,
@@ -478,6 +479,20 @@ pub async fn install_provider(
         )));
     };
     Ok(Json(crate::provider::install::install_cli(&spec).await))
+}
+
+/// Start, poll, submit, or cancel a whitelisted provider login session.
+pub async fn provider_login(
+    State(state): State<AppState>,
+    Json(req): Json<ProviderLoginRequest>,
+) -> Result<Json<ProviderLoginResponse>, ApiError> {
+    if !crate::provider::login_rail_allowed(req.rail_id.trim()) {
+        return Err(ApiError::bad_request(format!(
+            "'{}' does not support daemon-managed login",
+            req.rail_id
+        )));
+    }
+    Ok(Json(state.provider_login.handle(req).await))
 }
 
 pub async fn list_provider_models(

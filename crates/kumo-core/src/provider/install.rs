@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use kumo_proto::{ProviderInstallKind, ProviderInstallResponse};
+use kumo_proto::{ProviderInstallKind, ProviderInstallResponse, ProviderSetupStep};
+
+use super::login::setup_step_after_install;
 use tokio::process::Command;
 
 use super::resolve_cli_binary;
@@ -41,6 +43,7 @@ pub enum InstallRecipe {
 /// A known installation path for a provider's missing runtime dependency.
 #[derive(Debug, Clone)]
 pub struct InstallSpec {
+    pub rail_id: &'static str,
     pub kind: ProviderInstallKind,
     /// Binary that must resolve for the provider to become available.
     pub binary: &'static str,
@@ -68,6 +71,7 @@ pub fn install_spec(rail_id: &str) -> Option<InstallSpec> {
         // `opencode-ai` is the package whose binary exposes both `opencode acp`
         // and `opencode models`, which is what the ACP adapter drives.
         "acp_opencode" => Some(InstallSpec {
+            rail_id: "acp_opencode",
             kind: ProviderInstallKind::Automatic,
             binary: "opencode",
             command_display: "npm install -g opencode-ai".to_string(),
@@ -80,6 +84,7 @@ pub fn install_spec(rail_id: &str) -> Option<InstallSpec> {
         // `resolve_cli_binary` already searches even when the daemon's PATH does
         // not carry it.
         "acp_antigravity" => Some(InstallSpec {
+            rail_id: "acp_antigravity",
             kind: ProviderInstallKind::Automatic,
             binary: "agy",
             command_display: "curl -fsSL https://antigravity.google/cli/install.sh | bash".to_string(),
@@ -102,6 +107,7 @@ pub async fn install_cli(spec: &InstallSpec) -> ProviderInstallResponse {
             output: None,
             detail: Some(format!("Already installed at {}", existing.display())),
             error: None,
+            next_step: setup_step_after_install(&spec.rail_id),
         };
     }
 
@@ -116,6 +122,7 @@ pub async fn install_cli(spec: &InstallSpec) -> ProviderInstallResponse {
                 "This provider has no unattended installer; install it manually and reload."
                     .to_string(),
             ),
+            next_step: ProviderSetupStep::InstallCli,
         };
     };
 
@@ -136,6 +143,7 @@ pub async fn install_cli(spec: &InstallSpec) -> ProviderInstallResponse {
                 output: None,
                 detail: None,
                 error: Some(message),
+                next_step: ProviderSetupStep::InstallCli,
             };
         }
     };
@@ -161,6 +169,11 @@ pub async fn install_cli(spec: &InstallSpec) -> ProviderInstallResponse {
                 "The installer finished but `{}` is still not resolvable. Check the installer output.",
                 spec.binary
             ))
+        },
+        next_step: if installed {
+            setup_step_after_install(&spec.rail_id)
+        } else {
+            ProviderSetupStep::InstallCli
         },
     }
 }

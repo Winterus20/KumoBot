@@ -5,8 +5,10 @@ use std::sync::Arc;
 
 use kumo_proto::{
     AcpPreset, BotProfile, ProviderAuthKind, ProviderCatalogEntry, ProviderConfig, ProviderKind,
-    WireProtocol,
+    ProviderSetupStep, WireProtocol,
 };
+
+use super::auth_probe::{antigravity_signed_in, opencode_lists_models};
 
 use crate::security::Vault;
 
@@ -242,6 +244,8 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
 
     let entries = vec![
         ProviderCatalogEntry {
+            setup_step: ProviderSetupStep::default(),
+            device_sign_in_available: false,
             id: "token_harbor".to_string(),
             label: "TokenHarbor (API Key)".to_string(),
             provider: ProviderKind::TokenHarbor,
@@ -260,6 +264,8 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
             install_command: None,
         },
         ProviderCatalogEntry {
+            setup_step: ProviderSetupStep::default(),
+            device_sign_in_available: false,
             id: "acp_opencode".to_string(),
             label: "OpenCode CLI (Free Tier / ACP)".to_string(),
             provider: ProviderKind::AcpExternal,
@@ -278,6 +284,8 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
             install_command: None,
         },
         ProviderCatalogEntry {
+            setup_step: ProviderSetupStep::default(),
+            device_sign_in_available: false,
             id: "acp_antigravity".to_string(),
             label: "Antigravity CLI (Gemini / ACP)".to_string(),
             provider: ProviderKind::AcpExternal,
@@ -296,6 +304,8 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
             install_command: None,
         },
         ProviderCatalogEntry {
+            setup_step: ProviderSetupStep::default(),
+            device_sign_in_available: false,
             id: "copilot_sdk".to_string(),
             label: "GitHub Copilot (Official Rust SDK)".to_string(),
             provider: ProviderKind::CopilotSdk,
@@ -311,6 +321,8 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
             install_command: None,
         },
         ProviderCatalogEntry {
+            setup_step: ProviderSetupStep::default(),
+            device_sign_in_available: false,
             id: "open_ai_compat".to_string(),
             label: "OpenAI-Compatible API".to_string(),
             provider: ProviderKind::OpenAiCompat,
@@ -330,6 +342,8 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
             install_command: None,
         },
         ProviderCatalogEntry {
+            setup_step: ProviderSetupStep::default(),
+            device_sign_in_available: false,
             id: "anthropic".to_string(),
             label: "Anthropic API".to_string(),
             provider: ProviderKind::Anthropic,
@@ -349,6 +363,8 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
             install_command: None,
         },
         ProviderCatalogEntry {
+            setup_step: ProviderSetupStep::default(),
+            device_sign_in_available: false,
             id: "mock".to_string(),
             label: "Mock Provider (Testing)".to_string(),
             provider: ProviderKind::Mock,
@@ -365,23 +381,82 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
         },
     ];
 
-    // A CLI-backed provider that is installed needs no install affordance; one
-    // that is missing advertises how it can be installed. Keeping this out of the
-    // literals above means the command strings live in a single place
-    // (`provider::install`) instead of drifting across seven entries.
     entries
         .into_iter()
-        .map(|mut entry| {
-            if entry.available {
-                return entry;
-            }
-            if let Some(spec) = super::install::install_spec(&entry.id) {
-                entry.install_kind = Some(spec.kind);
-                entry.install_command = Some(spec.command_display);
-            }
-            entry
-        })
+        .map(apply_setup_state)
         .collect()
+}
+
+fn apply_setup_state(mut entry: ProviderCatalogEntry) -> ProviderCatalogEntry {
+    match entry.id.as_str() {
+        "acp_opencode" => {
+            let has_bin = resolve_cli_binary("opencode").is_some();
+            entry.device_sign_in_available = has_bin;
+            if !has_bin {
+                entry.available = false;
+                entry.setup_step = ProviderSetupStep::InstallCli;
+            } else if opencode_lists_models() {
+                entry.available = true;
+                entry.setup_step = ProviderSetupStep::Ready;
+            } else {
+                entry.available = false;
+                entry.setup_step = ProviderSetupStep::DeviceSignIn;
+                entry.status_detail = Some(
+                    "opencode detected but no models are reachable yet — sign in or retry"
+                        .to_string(),
+                );
+            }
+        }
+        "acp_antigravity" => {
+            entry.device_sign_in_available = false;
+            let has_bin = resolve_cli_binary("agy").is_some();
+            if !has_bin {
+                entry.available = false;
+                entry.setup_step = ProviderSetupStep::InstallCli;
+            } else if antigravity_signed_in() {
+                entry.available = true;
+                entry.setup_step = ProviderSetupStep::Ready;
+            } else {
+                entry.available = false;
+                entry.setup_step = ProviderSetupStep::PasteOAuthCode;
+                if let Some(path) = resolve_cli_binary("agy") {
+                    entry.status_detail = Some(format!(
+                        "Detected: {} — Google sign-in required",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        "copilot_sdk" => {
+            entry.device_sign_in_available = false;
+            entry.setup_step = if entry.available {
+                ProviderSetupStep::Ready
+            } else {
+                ProviderSetupStep::VaultToken
+            };
+        }
+        _ => {
+            entry.device_sign_in_available = false;
+            entry.setup_step = if entry.available {
+                ProviderSetupStep::Ready
+            } else if entry.vault_key_name.is_some() {
+                ProviderSetupStep::VaultToken
+            } else {
+                ProviderSetupStep::Ready
+            };
+        }
+    }
+
+    entry.install_kind = None;
+    entry.install_command = None;
+    if entry.setup_step == ProviderSetupStep::InstallCli {
+        if let Some(spec) = super::install::install_spec(&entry.id) {
+            entry.install_kind = Some(spec.kind);
+            entry.install_command = Some(spec.command_display);
+        }
+    }
+
+    entry
 }
 
 /// Resolve a `BotProfile` into a stateless `ModelProvider` if it uses HTTP/Mock inference.

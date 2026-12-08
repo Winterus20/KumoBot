@@ -13,6 +13,7 @@ import type {
   PluginSummary,
   ProviderCatalogEntry,
   ProviderInstallResponse,
+  ProviderLoginResponse,
   ProviderKind,
   ProviderModelInfo,
   ProviderTestRequest,
@@ -266,6 +267,22 @@ export class KumoApiClient {
 
   listProviders(): Promise<ProviderCatalogEntry[]> {
     return this.request<ProviderCatalogEntry[]>("/api/providers", { method: "GET" });
+  }
+
+  providerLogin(payload: {
+    rail_id: string;
+    action?: "start" | "status" | "submit_code" | "cancel";
+    session_id?: string | null;
+    auth_code?: string | null;
+  }): Promise<ProviderLoginResponse> {
+    return this.request<ProviderLoginResponse>(
+      "/api/providers/login",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+      120000
+    );
   }
 
   installProvider(railId: string): Promise<ProviderInstallResponse> {

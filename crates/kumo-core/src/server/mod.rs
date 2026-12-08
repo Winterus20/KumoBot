@@ -36,6 +36,7 @@ use crate::hooks::PluginManager;
 use crate::mcp::McpManager;
 use crate::memory::MemoryEngine;
 use crate::security::{ApprovalGate, Vault};
+use crate::provider::ProviderLoginManager;
 use crate::store::Db;
 
 pub use handlers::{ApiError, CancelSessionResponse, DeleteVaultKeyResponse};
@@ -88,6 +89,7 @@ pub struct AppState {
     pub agent_loop: AgentLoop,
     pub mcp_manager: McpManager,
     pub external_agents: ExternalAgentManager,
+    pub provider_login: ProviderLoginManager,
     pub event_tx: broadcast::Sender<EventEnvelope>,
     pub started_at: Instant,
     pub ui_dist_dir: Option<PathBuf>,
@@ -133,6 +135,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/telemetry", get(handlers::get_telemetry))
         .route("/providers", get(handlers::list_providers))
         .route("/providers/install", post(handlers::install_provider))
+        .route("/providers/login", post(handlers::provider_login))
         .route("/providers/models", get(handlers::list_provider_models))
         .route("/providers/test", post(handlers::test_provider))
         .fallback(handlers::api_not_found);
@@ -396,7 +399,8 @@ mod tests {
     use kumo_proto::{
         ApprovalDecision, ApprovalKind, ApprovalStatus, BotProfile, BotRole, CreateBotRequest,
         CreateSessionRequest, DecideApprovalRequest, DecideApprovalResponse, EventEnvelope,
-        EventKind, ProviderCatalogEntry, ProviderInstallKind, ProviderKind, SendMessageRequest,
+        EventKind, ProviderCatalogEntry, ProviderInstallKind, ProviderKind, ProviderSetupStep,
+        SendMessageRequest,
         SendMessageResponse, SessionSummary, SetVaultKeyRequest, VaultKeyEntry,
     };
     use serde_json::json;
@@ -411,7 +415,8 @@ mod tests {
     use crate::hooks::PluginManager;
     use crate::mcp::McpManager;
     use crate::memory::{MemoryConfig, MemoryEngine};
-    use crate::provider::{MockProvider, MockTurn};
+    use crate::provider::ProviderLoginManager;
+use crate::provider::{MockProvider, MockTurn};
     use crate::security::{ApprovalGate, Vault};
     use crate::store::Db;
 
@@ -504,6 +509,7 @@ mod tests {
             agent_loop,
             mcp_manager,
             external_agents,
+            provider_login: ProviderLoginManager::new(),
             event_tx,
             started_at: Instant::now(),
             ui_dist_dir,
@@ -973,6 +979,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provider_login_rejects_non_whitelisted_rails() {
+        let h = setup_test_app(false).await;
+        let resp = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/providers/login")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({ "rail_id": "copilot_sdk" })).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
     async fn catalog_advertises_install_for_missing_cli_backed_rails() {
         let h = setup_test_app(false).await;
 
@@ -991,14 +1018,15 @@ mod tests {
         let catalog: Vec<ProviderCatalogEntry> = read_json(resp).await;
 
         for entry in &catalog {
-            if entry.id == "acp_opencode" && !entry.available {
+            if entry.id == "acp_opencode" && entry.setup_step == ProviderSetupStep::InstallCli {
                 assert_eq!(entry.install_kind, Some(ProviderInstallKind::Automatic));
                 assert_eq!(
                     entry.install_command.as_deref(),
                     Some("npm install -g opencode-ai")
                 );
             }
-            if entry.id == "acp_antigravity" && !entry.available {
+            if entry.id == "acp_antigravity" && entry.setup_step == ProviderSetupStep::InstallCli
+            {
                 assert_eq!(entry.install_kind, Some(ProviderInstallKind::Automatic));
                 assert!(entry
                     .install_command
@@ -1006,14 +1034,21 @@ mod tests {
                     .unwrap_or("")
                     .contains("antigravity.google"));
             }
-            // An installed provider must not offer to install itself again, and
-            // providers without a CLI dependency never advertise one.
-            if entry.available || !matches!(entry.id.as_str(), "acp_opencode" | "acp_antigravity")
+            if entry.id == "acp_antigravity"
+                && entry.setup_step == ProviderSetupStep::PasteOAuthCode
             {
                 assert!(
+                    !entry.available,
+                    "installed but signed-out Antigravity must not be available"
+                );
+                assert!(entry.install_kind.is_none());
+            }
+            if entry.available || entry.setup_step != ProviderSetupStep::InstallCli {
+                assert!(
                     entry.install_kind.is_none(),
-                    "{} should not advertise an install",
-                    entry.id
+                    "{} should not advertise an install when setup_step is {:?}",
+                    entry.id,
+                    entry.setup_step
                 );
             }
         }

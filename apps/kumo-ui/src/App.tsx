@@ -234,6 +234,7 @@ export default function App() {
               onConnectProvider={store.connectProviderRail}
               onDisconnectProvider={store.disconnectProviderRail}
               onInstallProvider={store.installProviderRail}
+              onProviderLogin={store.providerLoginRail}
               onToggleModel={store.toggleModelSelection}
               onSetSelectedModels={store.setSelectedModelsForRail}
               onUpdateRailConfig={store.updateProviderRailConfig}
