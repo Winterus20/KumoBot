@@ -1578,6 +1578,8 @@ impl AgentLoop {
                 prompt_tokens: estimated_input,
                 completion_tokens: estimated_output,
                 cached_tokens: 0,
+                // An unreported turn gives no evidence of a cache write, so it records a
+                // known zero rather than inventing one.
                 cache_creation_tokens: 0,
                 estimated_cost_usd: 0.0,
                 cost_known: false,
@@ -3277,6 +3279,53 @@ mod tests {
 
     struct ZeroUsageProvider;
 
+    /// Anthropic-shaped provider that reports the cache-exclusive usage split, including a
+    /// non-zero cache write. Used to prove cache-write tokens survive into the session line.
+    struct CacheWriteProvider {
+        cache_write: u64,
+    }
+
+    #[async_trait]
+    impl ModelProvider for CacheWriteProvider {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Anthropic
+        }
+
+        fn name(&self) -> &str {
+            "anthropic-cache-write"
+        }
+
+        fn usage_accounting(&self) -> crate::provider::UsageAccounting {
+            crate::provider::UsageAccounting::ExclusiveCached
+        }
+
+        async fn stream_chat(
+            &self,
+            _req: ProviderRequest,
+            tx: mpsc::Sender<ProviderStreamChunk>,
+        ) -> crate::provider::ProviderResult<()> {
+            let _ = tx
+                .send(ProviderStreamChunk::TextDelta {
+                    text: "Cached reply.".into(),
+                })
+                .await;
+            let _ = tx
+                .send(ProviderStreamChunk::Usage(crate::provider::ProviderUsage {
+                    prompt_tokens: 900,
+                    completion_tokens: 200,
+                    cached_tokens: 12_000,
+                    cache_creation_tokens: self.cache_write,
+                }))
+                .await;
+            let _ = tx
+                .send(ProviderStreamChunk::Done {
+                    stop_reason: Some("end_turn".into()),
+                })
+                .await;
+            Ok(())
+        }
+    }
+
     #[async_trait]
     impl ModelProvider for ZeroUsageProvider {
         fn kind(&self) -> ProviderKind {
@@ -3628,7 +3677,7 @@ mod tests {
                 .contains("turn: calls=2 in=24 cache_read=16 cache_write=0 out=30"),
             "unexpected cumulative meter: {meter_after_call_2}"
         );
-        assert!(meter_after_call_2.contains("session: calls=2 in=24 cache_read=16 out=30"));
+        assert!(meter_after_call_2.contains("session: calls=2 in=24 cache_read=16 cache_write=0 out=30"));
 
         // Nothing was persisted: the session has exactly 2 user turns' worth of rows.
         let persisted = env.db.list_messages(&env.session_id).await.unwrap();
@@ -3658,6 +3707,99 @@ mod tests {
         assert!(totals.total_completion_tokens > 0);
         assert!(totals.cost_unknown_records > 0);
         assert_eq!(totals.estimated_cost_usd, 0.0);
+    }
+
+    #[tokio::test]
+    async fn cache_write_tokens_survive_into_the_session_meter_line() {
+        // Regression: cache writes are billed at 1.25x base input, so dropping them at
+        // persistence silently undercounts every Anthropic session that warms a cache.
+        let env = AgentTestEnv::new("cache_write_meter", AgentConfig::default()).await;
+        env.agent.register_provider(
+            &env.primary_bot.id,
+            Arc::new(CacheWriteProvider { cache_write: 300 }),
+        );
+        env.db
+            .update_bot(
+                &env.primary_bot.id,
+                kumo_proto::UpdateBotRequest {
+                    provider: Some(ProviderKind::Anthropic),
+                    model: Some("claude-sonnet-4-6".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        env.agent.run_turn(&env.session_id, "First").await.unwrap();
+        env.agent.run_turn(&env.session_id, "Second").await.unwrap();
+
+        // The persisted row keeps the cache-write count...
+        let totals = env
+            .db
+            .get_usage_totals_for_session(&env.session_id)
+            .await
+            .unwrap();
+        assert_eq!(totals.records, 2);
+        assert_eq!(totals.total_cache_creation_tokens, 600);
+        assert_eq!(totals.total_cached_tokens, 24_000);
+        assert_eq!(totals.total_prompt_tokens, 1_800);
+
+        // ...and the session line prints it, at the canonical position.
+        let block = env
+            .agent
+            .drain_system_updates(&env.session_id)
+            .into_iter()
+            .find(|u| u.contains("type=\"usage_meter\""))
+            .expect("meter block queued");
+        let session_line = block
+            .lines()
+            .find(|l| l.starts_with("session: "))
+            .expect("session line");
+        assert_eq!(
+            session_line,
+            "session: calls=2 in=1800 cache_read=24000 cache_write=600 out=400 est_cost=$0.0209"
+        );
+
+        // Cost check with verified Sonnet 4.6 prices ($3 in / $15 out / $3.75 write /
+        // $0.30 read), summed over both turns:
+        //   in          1800 * $3/MTok    = $0.005400
+        //   cache_read 24000 * $0.30/MTok = $0.007200
+        //   cache_write  600 * $3.75/MTok = $0.002250
+        //   out          400 * $15/MTok   = $0.006000
+        //                           total = $0.020850 -> $0.0209
+        let priced = totals.estimated_cost_usd;
+        assert!((priced - 0.020_85).abs() < 1e-9, "got {priced}");
+
+        // ...and it is strictly greater than the same turn priced with cache_write forced to
+        // zero, which is exactly the undercount this column prevents.
+        let without_writes = crate::provider::estimate_cost(
+            ProviderKind::Anthropic,
+            crate::provider::UsageAccounting::ExclusiveCached,
+            "claude-sonnet-4-6",
+            &crate::provider::ProviderUsage {
+                prompt_tokens: 900,
+                completion_tokens: 200,
+                cached_tokens: 12_000,
+                cache_creation_tokens: 0,
+            },
+        )
+        .1
+        .expect("priced");
+        let with_writes = crate::provider::estimate_cost(
+            ProviderKind::Anthropic,
+            crate::provider::UsageAccounting::ExclusiveCached,
+            "claude-sonnet-4-6",
+            &crate::provider::ProviderUsage {
+                prompt_tokens: 900,
+                completion_tokens: 200,
+                cached_tokens: 12_000,
+                cache_creation_tokens: 300,
+            },
+        )
+        .1
+        .expect("priced");
+        assert!(with_writes > without_writes);
+        assert!((with_writes - without_writes - 300.0 * 3.75 / 1_000_000.0).abs() < 1e-12);
     }
 
     #[test]

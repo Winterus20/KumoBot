@@ -443,5 +443,131 @@ pub(crate) fn run_migrations(conn: &mut Connection) -> StoreResult<()> {
         verify_and_apply_migration(conn, migration)?;
     }
 
+    repair_pre_release_v3_usage_columns(conn)?;
+
     Ok(())
+}
+
+/// Brings a database that applied an **earlier, unreleased draft of v3** up to the final
+/// v3 shape without inventing a v4.
+///
+/// v3 shipped inside one unmerged branch, so a developer database can legitimately hold
+/// `schema_migrations.version = 3` from a draft that lacked `cache_creation_tokens`. The
+/// version check above would then skip v3 forever and every totals query would fail with
+/// "no such column". Adding the column here is idempotent and harmless on a fresh v3; it
+/// is a repair of an in-flight schema, not a schema change.
+fn repair_pre_release_v3_usage_columns(conn: &Connection) -> StoreResult<()> {
+    let has_cache_creation = conn
+        .prepare("PRAGMA table_info(usage_records)")?
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<String>>>()?
+        .iter()
+        .any(|name| name == "cache_creation_tokens");
+
+    if !has_cache_creation {
+        conn.execute_batch(
+            "ALTER TABLE usage_records ADD COLUMN cache_creation_tokens INTEGER NOT NULL DEFAULT 0;",
+        )?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn column_names(conn: &Connection, table: &str) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .expect("prepare table_info");
+        let rows = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .expect("query table_info");
+        rows.map(|r| r.expect("column name")).collect()
+    }
+
+    #[test]
+    fn migration_v3_records_cache_creation_tokens_and_stays_the_latest_version() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_migrations(&mut conn).unwrap();
+
+        let usage_columns = column_names(&conn, "usage_records");
+        for expected in [
+            "cost_known",
+            "usage_estimated",
+            "meter_source",
+            "cache_creation_tokens",
+        ] {
+            assert!(
+                usage_columns.iter().any(|c| c == expected),
+                "usage_records is missing {expected}: {usage_columns:?}"
+            );
+        }
+
+        // The cache-write column carries DEFAULT 0, so pre-v3 rows read back as zero rather
+        // than NULL (the value was never recorded, and a session total spanning them is a
+        // lower bound).
+        let default_value: i64 = conn
+            .query_row(
+                "SELECT CAST(dflt_value AS INTEGER) FROM pragma_table_info('usage_records')
+                 WHERE name = 'cache_creation_tokens'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(default_value, 0);
+
+        // v3 is still the newest migration: the column ships with it, not a v4.
+        let latest: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(latest, 3);
+    }
+
+    #[test]
+    fn earlier_v3_draft_without_the_cache_write_column_is_repaired_in_place() {
+        // A developer DB that ran the pre-release v3 draft records version 3 but has no
+        // `cache_creation_tokens`. Migration is skipped by version, so the repair must add
+        // the column; otherwise every totals query fails with "no such column".
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_migrations(&mut conn).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE usage_records DROP COLUMN cache_creation_tokens;
+             INSERT INTO usage_records (session_id, bot_id, provider, model, prompt_tokens,
+                                        completion_tokens, cached_tokens, estimated_cost_usd,
+                                        created_at)
+             VALUES ('sess_old', 'bot_old', 'OpenAiCompat', 'legacy', 10, 5, 0, 0.001,
+                     '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+        assert!(!column_names(&conn, "usage_records")
+            .iter()
+            .any(|c| c == "cache_creation_tokens"));
+
+        run_migrations(&mut conn).unwrap();
+
+        assert!(column_names(&conn, "usage_records")
+            .iter()
+            .any(|c| c == "cache_creation_tokens"));
+        // The row written before the repair keeps its data and reads back as zero.
+        let (prompt, cache_write): (i64, i64) = conn
+            .query_row(
+                "SELECT prompt_tokens, cache_creation_tokens FROM usage_records WHERE session_id = 'sess_old'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(prompt, 10);
+        assert_eq!(cache_write, 0);
+
+        // Running it again is a no-op, so `Db::open` stays safe on every boot.
+        run_migrations(&mut conn).unwrap();
+        assert_eq!(
+            column_names(&conn, "usage_records")
+                .iter()
+                .filter(|c| *c == "cache_creation_tokens")
+                .count(),
+            1
+        );
+    }
 }

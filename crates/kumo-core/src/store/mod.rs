@@ -76,6 +76,11 @@ pub struct UsageRecord {
     pub completion_tokens: u64,
     /// Prompt-cache read tokens, billed at the cache-read rate.
     pub cached_tokens: u64,
+    /// Prompt-cache write tokens, billed above the base input rate (1.25x for the 5m TTL).
+    ///
+    /// Recorded separately because a cache write is usually more expensive than the
+    /// uncached input it replaces: dropping the column silently undercounts every
+    /// Anthropic session that warms a cache.
     #[serde(default)]
     pub cache_creation_tokens: u64,
     pub estimated_cost_usd: f64,
@@ -93,6 +98,8 @@ pub struct UsageTotals {
     pub total_prompt_tokens: u64,
     pub total_completion_tokens: u64,
     pub total_cached_tokens: u64,
+    /// Sum of recorded cache-write tokens. Pre-v3 rows contribute 0 because the value was
+    /// never stored, so this total is a lower bound across a migrated database.
     pub total_cache_creation_tokens: u64,
     pub estimated_cost_usd: f64,
     /// Number of usage rows aggregated (one per model call), surfaced as `calls=N`.
@@ -2451,9 +2458,10 @@ fn get_shell_job_sync(conn: &mut Connection, job_id: &str) -> StoreResult<Option
 /// it is never inflated by guessed token counts. Unknown-price and estimated rows are
 /// counted separately instead: their cost is absent from the sum, which makes the total
 /// a documented lower bound whenever either counter is non-zero.
-/// `cache_creation_tokens` is summed straight from the v3 column. Rows written before that
-/// column existed carry its `DEFAULT 0` because the value was never recorded, so this sum
-/// is also a lower bound on a migrated database.
+///
+/// `cache_creation_tokens` is summed straight from the v3 column. Rows written before v3
+/// carry the column's `DEFAULT 0` because the value was never recorded, so this sum is
+/// also a lower bound on a migrated database.
 fn usage_totals_for(conn: &Connection, session_id: Option<&str>) -> StoreResult<UsageTotals> {
     let mut stmt = conn.prepare(
         r#"
@@ -2640,7 +2648,7 @@ mod tests {
             prompt_tokens: prompt,
             completion_tokens: 10,
             cached_tokens: 5,
-            cache_creation_tokens: 0,
+            cache_creation_tokens: 2,
             estimated_cost_usd: cost,
             cost_known: known,
             usage_estimated: estimated,
@@ -2664,6 +2672,8 @@ mod tests {
         assert_eq!(a.total_prompt_tokens, 147);
         assert_eq!(a.total_completion_tokens, 30);
         assert_eq!(a.total_cached_tokens, 15);
+        // Each of the three rows records 2 cache-write tokens.
+        assert_eq!(a.total_cache_creation_tokens, 6);
         assert_eq!(a.records, 3);
         assert_eq!(a.cost_unknown_records, 2);
         assert_eq!(a.estimated_records, 1);
@@ -2672,11 +2682,13 @@ mod tests {
 
         let b = db.get_usage_totals_for_session(&session_b.id).await.unwrap();
         assert_eq!(b.total_prompt_tokens, 900);
+        assert_eq!(b.total_cache_creation_tokens, 2);
         assert_eq!(b.records, 1);
         assert_eq!(b.cost_unknown_records, 0);
 
         let all = db.get_usage_totals().await.unwrap();
         assert_eq!(all.total_prompt_tokens, 1047);
+        assert_eq!(all.total_cache_creation_tokens, 8);
         assert_eq!(all.records, 4);
         assert_eq!(all.cost_unknown_records, 2);
         assert_eq!(all.estimated_records, 1);
@@ -2685,6 +2697,67 @@ mod tests {
         // A session with no usage yet reports zeros rather than failing.
         let empty = db.get_usage_totals_for_session("sess_missing").await.unwrap();
         assert_eq!(empty, UsageTotals::default());
+    }
+
+    #[tokio::test]
+    async fn cache_creation_tokens_round_trip_through_session_and_global_totals() {
+        let db = Db::open_in_memory().unwrap();
+        let (_bot, session) = setup_bot_and_session(&db).await;
+        let other = db
+            .create_session(CreateSessionRequest {
+                bot_id: _bot.id.clone(),
+                title: Some("Other".into()),
+            })
+            .await
+            .unwrap();
+
+        let mk = |session: &str, cache_write: u64| UsageRecord {
+            session_id: Some(session.to_string()),
+            bot_id: Some("bot_x".into()),
+            provider: "Anthropic".into(),
+            model: "claude-sonnet-4-6".into(),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cached_tokens: 0,
+            cache_creation_tokens: cache_write,
+            estimated_cost_usd: 0.001,
+            cost_known: true,
+            usage_estimated: false,
+            meter_source: "api_priced".into(),
+        };
+
+        db.record_usage(mk(&session.id, 500)).await.unwrap();
+
+        let session_totals = db.get_usage_totals_for_session(&session.id).await.unwrap();
+        assert_eq!(session_totals.total_cache_creation_tokens, 500);
+        let global = db.get_usage_totals().await.unwrap();
+        assert_eq!(global.total_cache_creation_tokens, 500);
+
+        // A second session's writes stay isolated from the first session's total...
+        db.record_usage(mk(&other.id, 40)).await.unwrap();
+        assert_eq!(
+            db.get_usage_totals_for_session(&session.id)
+                .await
+                .unwrap()
+                .total_cache_creation_tokens,
+            500
+        );
+        // ...but both are visible in the global aggregate.
+        assert_eq!(db.get_usage_totals().await.unwrap().total_cache_creation_tokens, 540);
+
+        // The stored column itself must hold the value, not just the derived sum.
+        let stored: i64 = db
+            .call(move |conn| {
+                conn.query_row(
+                    "SELECT cache_creation_tokens FROM usage_records WHERE session_id = ?1",
+                    params![session.id.clone()],
+                    |r| r.get(0),
+                )
+                .map_err(StoreError::from)
+            })
+            .await
+            .unwrap();
+        assert_eq!(stored, 500);
     }
 
     #[tokio::test]
@@ -2784,18 +2857,20 @@ mod tests {
         })
         .await
         .unwrap();
-        let legacy_flag: i64 = db
+        let (legacy_flag, legacy_cache_write): (i64, i64) = db
             .call(|conn| {
                 conn.query_row(
-                    "SELECT cost_known FROM usage_records WHERE session_id = 'sess_legacy'",
+                    "SELECT cost_known, cache_creation_tokens FROM usage_records WHERE session_id = 'sess_legacy'",
                     [],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .map_err(StoreError::from)
             })
             .await
             .unwrap();
         assert_eq!(legacy_flag, 1);
+        // Pre-v3 rows never recorded a cache write, so the column's DEFAULT 0 applies.
+        assert_eq!(legacy_cache_write, 0);
     }
 
     #[tokio::test]

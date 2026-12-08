@@ -190,15 +190,25 @@ fn render_session_line(session: &UsageTotals, source: MeterSource) -> String {
         base
     };
     // Agent-reported sessions carry no priced cache axis (subscription runtimes bill in
-    // requests/credits), so the key is omitted rather than printed as a meaningless zero.
-    let cache = match source {
-        MeterSource::AgentReported => String::new(),
-        MeterSource::ApiPriced | MeterSource::Unpriced => {
-            format!(" cache_read={}", session.total_cached_tokens)
-        }
+    // requests/credits), so `cache_read` is omitted rather than printed as a meaningless
+    // zero. `cache_write` IS available from the Copilot path, but is printed only when the
+    // runtime actually reported writes - a zero is skipped, never zero-filled.
+    let (cache_read, cache_write) = match source {
+        MeterSource::AgentReported => (
+            String::new(),
+            if session.total_cache_creation_tokens > 0 {
+                format!(" cache_write={}", session.total_cache_creation_tokens)
+            } else {
+                String::new()
+            },
+        ),
+        MeterSource::ApiPriced | MeterSource::Unpriced => (
+            format!(" cache_read={}", session.total_cached_tokens),
+            format!(" cache_write={}", session.total_cache_creation_tokens),
+        ),
     };
     format!(
-        "session: calls={} in={}{cache} out={} est_cost={est}",
+        "session: calls={} in={}{cache_read}{cache_write} out={} est_cost={est}",
         session.records, session.total_prompt_tokens, session.total_completion_tokens,
     )
 }
@@ -330,6 +340,13 @@ mod tests {
         }
     }
 
+    /// Adds a cache-write total to a session aggregate (kept separate so the base helper
+    /// stays within clippy's argument budget).
+    fn with_cache_write(mut totals: UsageTotals, cache_write: u64) -> UsageTotals {
+        totals.total_cache_creation_tokens = cache_write;
+        totals
+    }
+
     fn api_turn() -> TurnUsage {
         TurnUsage {
             normalized: NormalizedUsage {
@@ -366,14 +383,14 @@ mod tests {
             session_budget_usd: Some(2.0),
             session_budget_tokens: Some(1_000_000),
         };
-        let session = session_totals(48_000, 21_000, 1_900, 0.0512, 5, 0, 0);
+        let session = with_cache_write(session_totals(48_000, 21_000, 1_900, 0.0512, 5, 0, 0), 200);
         let block = build_usage_meter_update(&api_turn(), &session, None, &cfg);
         assert_eq!(
             block,
             concat!(
                 "<system-update type=\"usage_meter\">\n",
                 "turn: calls=2 in=1200 cache_read=8000 cache_write=200 out=340 est_cost=$0.0121\n",
-                "session: calls=5 in=48000 cache_read=21000 out=1900 est_cost=$0.0512\n",
+                "session: calls=5 in=48000 cache_read=21000 cache_write=200 out=1900 est_cost=$0.0512\n",
                 "budget: tokens=70900/1000000 usd=$0.0512/2.0000 status=ok\n",
                 "note: advisory only - do not finish early or shrink scope because of this meter.\n",
                 "</system-update>"
@@ -449,23 +466,99 @@ mod tests {
         let mut turn = api_turn();
         turn.estimated = true;
         // The turn line marks the fallback estimator with `(~est)`.
-        let priced = session_totals(1200, 8000, 340, 0.0121, 1, 0, 0);
+        let priced = with_cache_write(session_totals(1200, 8000, 340, 0.0121, 1, 0, 0), 200);
         let block = build_usage_meter_update(&turn, &priced, None, &UsageMeterConfig::default());
         assert!(block.contains(
             "turn: calls=2 in=1200 cache_read=8000 cache_write=200 out=340 est_cost=$0.0121(~est)"
         ));
-        assert!(block.contains("session: calls=1 in=1200 cache_read=8000 out=340 est_cost=$0.0121"));
+        assert!(block.contains(
+            "session: calls=1 in=1200 cache_read=8000 cache_write=200 out=340 est_cost=$0.0121"
+        ));
 
         // An all-zero-usage turn is recorded with BOTH `usage_estimated = true` and
         // `cost_known = false` (per the contract), so its session total is a lower bound and
         // carries both markers: unknown price, estimated source.
-        let fallback = session_totals(1200, 8000, 340, 0.0121, 1, 1, 1);
+        let fallback = with_cache_write(session_totals(1200, 8000, 340, 0.0121, 1, 1, 1), 200);
         let block = build_usage_meter_update(&turn, &fallback, None, &UsageMeterConfig::default());
         assert!(
             block.contains(
-                "session: calls=1 in=1200 cache_read=8000 out=340 est_cost=unknown(~est)"
+                "session: calls=1 in=1200 cache_read=8000 cache_write=200 out=340 est_cost=unknown(~est)"
             ),
             "got: {block}"
+        );
+    }
+
+    #[test]
+    fn session_line_prints_cache_write_in_canonical_position() {
+        // cache writes are billed above base input, so they must survive into the session
+        // aggregate instead of being dropped once the turn ends.
+        let session = with_cache_write(session_totals(12_000, 21_000, 1_900, 0.0512, 5, 0, 0), 200);
+        let block =
+            build_usage_meter_update(&api_turn(), &session, None, &UsageMeterConfig::default());
+        let session_line = block
+            .lines()
+            .find(|l| l.starts_with("session: "))
+            .expect("session line");
+        assert_eq!(
+            session_line,
+            "session: calls=5 in=12000 cache_read=21000 cache_write=200 out=1900 est_cost=$0.0512"
+        );
+
+        // Canonical field order is calls, in, cache_read, cache_write, out, est_cost.
+        let keys: Vec<&str> = session_line[9..]
+            .split(' ')
+            .map(|pair| pair.split('=').next().unwrap_or(pair))
+            .collect();
+        assert_eq!(
+            keys,
+            vec!["calls", "in", "cache_read", "cache_write", "out", "est_cost"]
+        );
+
+        // A known zero still prints, exactly like `cache_read=0`.
+        let zero = session_totals(10, 0, 5, 0.1, 1, 0, 0);
+        let block = build_usage_meter_update(&api_turn(), &zero, None, &UsageMeterConfig::default());
+        assert!(block.contains("session: calls=1 in=10 cache_read=0 cache_write=0 out=5"));
+    }
+
+    #[test]
+    fn agent_reported_session_prints_cache_write_only_when_reported() {
+        let turn = TurnUsage {
+            source: MeterSource::AgentReported,
+            ..Default::default()
+        };
+
+        // Copilot reports cacheWriteTokens, so the session line carries the value...
+        let with_writes = with_cache_write(session_totals(9000, 0, 340, 0.0, 1, 1, 0), 500);
+        let block = build_usage_meter_update(
+            &turn,
+            &with_writes,
+            None,
+            &UsageMeterConfig::default(),
+        );
+        let line = block
+            .lines()
+            .find(|l| l.starts_with("session: "))
+            .expect("session line");
+        assert_eq!(
+            line,
+            "session: calls=1 in=9000 cache_write=500 out=340 est_cost=unknown"
+        );
+
+        // ...and is omitted entirely when the runtime reported none (never zero-filled).
+        let without_writes = session_totals(9000, 0, 340, 0.0, 1, 1, 0);
+        let block = build_usage_meter_update(
+            &turn,
+            &without_writes,
+            None,
+            &UsageMeterConfig::default(),
+        );
+        let line = block
+            .lines()
+            .find(|l| l.starts_with("session: "))
+            .expect("session line");
+        assert_eq!(
+            line,
+            "session: calls=1 in=9000 out=340 est_cost=unknown"
         );
     }
 

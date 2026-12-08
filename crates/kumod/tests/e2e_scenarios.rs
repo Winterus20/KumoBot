@@ -961,7 +961,9 @@ async fn scenario_e_usage_meter_rides_the_message_tail_without_touching_the_syst
     assert_eq!(tail.role, MessageRole::System);
     assert!(tail.content.starts_with("<system-update type=\"usage_meter\">"));
     assert!(tail.content.contains("turn: calls=1 in=10 cache_read=0 cache_write=0 out=20 est_cost=$0.0000"));
-    assert!(tail.content.contains("session: calls=1 in=10 cache_read=0 out=20 est_cost=$0.0000"));
+    assert!(tail
+        .content
+        .contains("session: calls=1 in=10 cache_read=0 cache_write=0 out=20 est_cost=$0.0000"));
     assert!(tail
         .content
         .contains("note: advisory only - do not finish early or shrink scope because of this meter."));

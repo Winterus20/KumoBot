@@ -54,7 +54,7 @@ Zarf:
 ```
 <system-update type="usage_meter">
 turn: calls=2 in=1200 cache_read=8000 cache_write=200 out=340 est_cost=$0.0121
-session: calls=5 in=48000 cache_read=21000 out=1900 est_cost=$0.0512
+session: calls=5 in=48000 cache_read=21000 cache_write=200 out=1900 est_cost=$0.0512
 budget: tokens=180000/1000000 usd=$1.9488/2.0000 status=ok
 note: advisory only - do not finish early or shrink scope because of this meter.
 </system-update>
@@ -97,11 +97,12 @@ Biçim kuralları:
 
 `turn:` satırı — `agent_reported`: `source=agent_reported` **ilk** çift olarak zorunludur; ardından `in`, `out`, kaynak bildiriyorsa `cache_read` / `cache_write` gelir. `calls` yazılmaz (tek çağrı gözlemi).
 
-`session:` satırı: `calls`, `in`, `cache_read`, (`cache_write`), `out`, `est_cost`.
+`session:` satırı: `calls`, `in`, `cache_read`, `cache_write`, `out`, `est_cost`.
 
-- `session` satırının sayaçları SQLite `usage_records` toplamından gelir. Bu tabloda **`cache_creation_tokens` kolonu yoktur** ([schema.rs](../../crates/kumo-core/src/store/schema.rs), `usage_records`), bu yüzden `session` satırı `cache_write` alanını yalnızca depo ileride bu sayacı taşırsa yazar; bugünkü hâlde yazmaz. Örnek bloktaki bu asimetri (turda `cache_write=200`, oturumda yok) tesadüf değil, şemanın sınırıdır.
+- `session` satırının sayaçları SQLite `usage_records` toplamından gelir. `cache_creation_tokens` kolonu **v3 migration'ından itibaren mevcuttur** ([schema.rs](../../crates/kumo-core/src/store/schema.rs), `usage_records`) ve `ProviderUsage::cache_creation_tokens` değerinden doldurulur ([agent/mod.rs](../../crates/kumo-core/src/agent/mod.rs), `record_usage` çağrısı); bu yüzden `session` satırı `cache_write` alanını toplam anlamlı olduğunda yazar. Örnek bloklar dondurulmuş biçimi gösterir; gerçek çıktıda `api_priced` oturum satırı `cache_write` taşır.
+- **v3 öncesi satırlar için `cache_creation_tokens = 0`'dır** çünkü bu sayaç o dönemde hiç kaydedilmiyordu. Dolayısıyla eski ve yeni satırları birlikte kapsayan bir oturum toplamı `cache_write` için bir **alt sınırdır** ve eski turların önbellek yazma maliyeti geriye dönük olarak yeniden kurulamaz.
 - `usage_records` tablosunda `turn_id` kolonu yoktur; bu yüzden `turn` satırı SQLite'tan yeniden kurulamaz, tur boyunca bellekte biriktirilmelidir.
-- Harici ajan yolunda bugün `record_usage` çağrısı **yoktur** (tek çağrı yeri `api_priced` yoludur), bu nedenle `agent_reported` için `session` sayaçları ancak oturum bazlı bir bellek içi biriktiriciden gelebilir.
+- Harici ajan yolu da artık `record_usage` yazar: turda gelen `ExternalAgentEvent::Usage` sayaçları `meter_source = agent_reported` ve `cost_known = 0` ile kalıcılaşır, böylece `agent_reported` oturum sayaçları da SQLite toplamından gelir. `agent_reported` oturum satırı `cache_read` alanını hiç yazmaz; `cache_write` alanını ise yalnızca kaynak gerçekten bir değer bildirdiyse yazar (sıfır doldurulmaz).
 
 Ortak atlama kuralları:
 
@@ -251,7 +252,7 @@ Gerekçe: Claude'un kendi ajan döngüsündeki sunucu taraflı görev bütçesi 
 - **Harici ajan `usage_update` göndermiyor:** Kota satırı yazılmaz, ölçer `unpriced` davranışına düşer; bu bir hata değil, bilinen boşluktur.
 - **`size == 0`:** Yüzde hesaplanmaz, `remaining=0.0%` yazılır; sıfıra bölme ve `NaN`/`inf` yasak.
 - **USD dışı `cost.currency`:** `$` alanına yazılmaz, dönüştürülmez; USD ekseni `unknown`.
-- **Oturum düzeyinde `cache_write` bilinmiyor:** Alan atlanır (şema sınırı), sıfır varsayılmaz.
+- **v3 öncesi satırlar:** `cache_creation_tokens` kolonu bu satırlarda `0`'dır çünkü değer hiç kaydedilmiyordu; eski ve yeni satırları kapsayan oturum toplamı `cache_write` için alt sınırdır, geriye dönük yeniden kurulamaz.
 - **İlk tur / kullanım yok:** `session` satırı sıfır sayaçlarla yazılabilir; bütçe yapılandırılmışsa `status=none` olur, `over` değil.
 - **Bütçe aşıldı:** Yalnızca `status=over` yazılır; tur devam eder.
 - **`Mock` sağlayıcısı:** `est_cost=$0.0000` (bilinen sıfır), `unknown` değil.
@@ -264,6 +265,7 @@ Gerekçe: Claude'un kendi ajan döngüsündeki sunucu taraflı görev bütçesi 
 - [ ] `messages[]`'in son elemanı ölçer bloğu; bloktan sonra eleman yok.
 - [ ] Ölçer açık/kapalı N tur sonunda `messages` tablosu satır sayısı aynı.
 - [ ] Anthropic yanıtında `in=0 cache_read=8000 cache_write=200 out=340` gibi bir turda toplam girdi 8200'e eşit ve maliyet önbellek fiyatlarıyla hesaplanmış.
+- [ ] Önbellek yazması içeren bir oturumda `session` satırı sıfırdan farklı `cache_write` yazar; aynı tur `cache_write` sıfıra zorlandığında hesaplanan maliyet bu değerden **küçüktür** (önbellek yazması 1,25x girdi fiyatıyla faturalanır, bu kolonun önlediği eksik sayım regresyonu).
 - [ ] OpenAI uyumlu yanıtta `prompt_tokens=10000 cache_read=8000` iken `in=2000` yazılır ve maliyet 10000 yerine 2000 girdi + 8000 okuma olarak hesaplanır.
 - [ ] Fiyat tablosunda olmayan model kimliğinde blok `est_cost=unknown` içerir ve `$0` içermez.
 - [ ] USD limiti + bilinmeyen fiyat kombinasyonunda `status=paused(price_unknown)`.

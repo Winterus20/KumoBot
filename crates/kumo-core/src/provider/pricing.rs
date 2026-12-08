@@ -318,6 +318,34 @@ mod tests {
         assert_eq!(norm.cache_write, 1_000_000);
         let cost = cost.unwrap();
         assert!((cost - 3.75).abs() < 1e-9, "got {cost}");
+
+        // 300 cache-write tokens (the shape the meter's `cache_write` line reports) must be
+        // charged at the cache-write rate, i.e. 1.25x the base input rate for Sonnet 4.6:
+        // 300 * $3.75/MTok = $0.001125, versus 300 * $3/MTok = $0.0009 if they were priced
+        // as ordinary input.
+        let price = price_for(ProviderKind::Anthropic, "claude-sonnet-4-6").unwrap();
+        assert_eq!(
+            price.cache_write_per_mtok,
+            price.input_per_mtok * 1.25,
+            "cache writes must be priced at 1.25x the input rate"
+        );
+
+        let (norm, cost) = estimate_cost(
+            ProviderKind::Anthropic,
+            UsageAccounting::ExclusiveCached,
+            "claude-sonnet-4-6",
+            &usage(0, 0, 0, 300),
+        );
+        assert_eq!(norm.cache_write, 300);
+        let cost = cost.unwrap();
+        assert!((cost - 0.001_125).abs() < 1e-12, "got {cost}");
+
+        // The regression this column exists to prevent: pricing the same 300 tokens as plain
+        // input (i.e. dropping `cache_write` from the sum) undercounts by 25%.
+        let as_plain_input = 300.0 * price.input_per_mtok / 1_000_000.0;
+        assert!((cost - as_plain_input).abs() > 1e-12);
+        assert!((cost / as_plain_input - 1.25).abs() < 1e-9);
+        assert_eq!(cost, as_plain_input * 1.25);
     }
 
     #[test]
