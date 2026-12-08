@@ -26,8 +26,8 @@ function assertNeverBlock(block: never): never {
 
 const TONE_BADGE_CLASSES: Record<UiBadgeTone, string> = {
   neutral:
-    "bg-zinc-200/80 text-zinc-700 border-zinc-300 dark:bg-zinc-800 dark:text-zinc-300 dark:border-zinc-700",
-  info: "bg-sky-500/15 text-sky-700 border-sky-500/30 dark:text-sky-300",
+    "bg-surface-raised text-ink-secondary border-line",
+  info: "bg-accent-soft text-accent border-accent/30",
   success:
     "bg-emerald-500/15 text-emerald-700 border-emerald-500/30 dark:text-emerald-300",
   warning:
@@ -38,16 +38,16 @@ const TONE_BADGE_CLASSES: Record<UiBadgeTone, string> = {
 
 const TONE_BUTTON_CLASSES: Record<UiBadgeTone, string> = {
   neutral:
-    "bg-zinc-900 text-white hover:bg-zinc-800 dark:bg-zinc-800 dark:text-zinc-100 dark:hover:bg-zinc-700 border-zinc-700",
-  info: "bg-sky-600 text-white hover:bg-sky-500 border-sky-500",
+    "bg-ink text-canvas hover:opacity-90 border-line",
+  info: "bg-accent text-white hover:bg-accent-strong border-accent",
   success: "bg-emerald-600 text-white hover:bg-emerald-500 border-emerald-500",
   warning: "bg-amber-600 text-white hover:bg-amber-500 border-amber-500",
   danger: "bg-rose-600 text-white hover:bg-rose-500 border-rose-500",
 };
 
 const TONE_STAT_ACCENT: Record<UiBadgeTone, string> = {
-  neutral: "text-zinc-900 dark:text-zinc-100",
-  info: "text-sky-600 dark:text-sky-400",
+  neutral: "text-ink",
+  info: "text-accent",
   success: "text-emerald-600 dark:text-emerald-400",
   warning: "text-amber-600 dark:text-amber-400",
   danger: "text-rose-600 dark:text-rose-400",
@@ -101,18 +101,18 @@ function SduiFormBlock({
   return (
     <form
       onSubmit={handleSubmit}
-      className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/50 p-3.5 space-y-3"
+      className="rounded-xl border border-line bg-surface-raised p-3.5 space-y-3"
     >
       {fields.map((field) => {
         const currentVal = values[field.name];
         const inputClasses =
-          "w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-3 py-1.5 text-xs text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-sky-500/40";
+          "w-full rounded-lg border border-line bg-surface px-3 py-1.5 text-ui text-ink placeholder:text-ink-muted focus:outline-none focus:ring-2 focus:ring-accent/40";
 
         if (field.field_type === "checkbox" || field.field_type === "boolean") {
           return (
             <label
               key={field.name}
-              className="flex items-center gap-2.5 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer"
+              className="flex items-center gap-2.5 text-ui text-ink-secondary cursor-pointer"
             >
               <input
                 type="checkbox"
@@ -120,7 +120,7 @@ function SduiFormBlock({
                 onChange={(e) =>
                   setValues((prev) => ({ ...prev, [field.name]: e.target.checked }))
                 }
-                className="h-4 w-4 rounded border-zinc-300 dark:border-zinc-700 text-sky-600 focus:ring-sky-500"
+                className="h-4 w-4 rounded border-line text-accent focus:ring-accent"
               />
               <span className="font-medium">{field.label}</span>
               {field.required && <span className="text-rose-500">*</span>}
@@ -130,7 +130,7 @@ function SduiFormBlock({
 
         return (
           <div key={field.name} className="space-y-1">
-            <label className="block text-[11px] font-medium text-zinc-700 dark:text-zinc-300">
+            <label className="block text-meta font-medium text-ink-secondary">
               {field.label}
               {field.required && <span className="text-rose-500 ml-0.5">*</span>}
             </label>
@@ -185,7 +185,7 @@ function SduiFormBlock({
         <button
           type="submit"
           disabled={disabled}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-50 transition-colors"
+          className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3.5 py-1.5 text-ui font-medium text-white hover:bg-accent-strong disabled:opacity-50 transition-colors"
         >
           {disabled && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
           <span>{submitLabel}</span>
@@ -211,13 +211,13 @@ function BlockNode({
   switch (block.type) {
     case "card":
       return (
-        <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/50 p-4 space-y-3">
+        <div className="rounded-xl border border-line bg-surface-raised p-4 space-y-3">
           <div>
-            <h4 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+            <h4 className="text-ui font-semibold text-ink">
               {block.title}
             </h4>
             {block.subtitle && (
-              <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5">
+              <p className="text-meta text-ink-muted mt-0.5">
                 {block.subtitle}
               </p>
             )}
@@ -239,15 +239,15 @@ function BlockNode({
     case "stat": {
       const tone: UiBadgeTone = block.tone ?? "neutral";
       return (
-        <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950/60 px-3.5 py-2.5">
-          <div className="text-[11px] font-medium text-zinc-500 dark:text-zinc-400">
+        <div className="rounded-lg border border-line bg-surface px-3.5 py-2.5">
+          <div className="text-meta font-medium text-ink-muted">
             {block.label}
           </div>
           <div className={`text-lg font-semibold tracking-tight mt-0.5 ${TONE_STAT_ACCENT[tone]}`}>
             {block.value}
           </div>
           {block.hint && (
-            <div className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5">
+            <div className="text-meta text-ink-muted mt-0.5">
               {block.hint}
             </div>
           )}
@@ -259,7 +259,7 @@ function BlockNode({
       const Tag = block.ordered ? "ol" : "ul";
       return (
         <Tag
-          className={`space-y-1 text-xs text-zinc-700 dark:text-zinc-300 pl-5 ${
+          className={`space-y-1 text-ui text-ink-secondary pl-5 ${
             block.ordered ? "list-decimal" : "list-disc"
           }`}
         >
@@ -272,27 +272,27 @@ function BlockNode({
 
     case "table":
       return (
-        <div className="overflow-x-auto rounded-lg border border-zinc-200 dark:border-zinc-800">
-          <table className="w-full border-collapse text-left text-xs">
-            <thead className="bg-zinc-100 dark:bg-zinc-900/90 text-zinc-600 dark:text-zinc-400">
+        <div className="overflow-x-auto rounded-lg border border-line">
+          <table className="w-full border-collapse text-left text-ui">
+            <thead className="bg-surface-raised text-ink-secondary">
               <tr>
                 {block.headers.map((header, idx) => (
                   <th
                     key={idx}
-                    className="px-3 py-2 font-semibold border-b border-zinc-200 dark:border-zinc-800 whitespace-nowrap"
+                    className="px-3 py-2 font-semibold border-b border-line whitespace-nowrap"
                   >
                     {header}
                   </th>
                 ))}
               </tr>
             </thead>
-            <tbody className="divide-y divide-zinc-200 dark:divide-zinc-800/80 bg-white dark:bg-zinc-950/50">
+            <tbody className="divide-y divide-line bg-surface">
               {block.rows.map((row, rowIdx) => (
                 <tr key={rowIdx}>
                   {row.map((cell, cellIdx) => (
                     <td
                       key={cellIdx}
-                      className="px-3 py-2 text-zinc-700 dark:text-zinc-300 whitespace-nowrap"
+                      className="px-3 py-2 text-ink-secondary whitespace-nowrap"
                     >
                       {cell}
                     </td>
@@ -306,7 +306,7 @@ function BlockNode({
 
     case "markdown":
       return (
-        <div className="kumo-markdown text-xs leading-relaxed text-zinc-700 dark:text-zinc-300">
+        <div className="kumo-markdown text-ui leading-relaxed text-ink-secondary">
           <ReactMarkdown remarkPlugins={[remarkGfm]}>
             {block.content}
           </ReactMarkdown>
@@ -333,7 +333,7 @@ function BlockNode({
           type="button"
           disabled={isBusy}
           onClick={() => void onAction(block.action_id, block.payload ?? {})}
-          className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition-colors disabled:opacity-50 ${TONE_BUTTON_CLASSES[tone]}`}
+          className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-ui font-medium transition-colors disabled:opacity-50 ${TONE_BUTTON_CLASSES[tone]}`}
         >
           {isBusy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
           <span>{block.label}</span>
@@ -344,7 +344,7 @@ function BlockNode({
     case "badge":
       return (
         <span
-          className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${TONE_BADGE_CLASSES[block.tone]}`}
+          className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-meta font-medium ${TONE_BADGE_CLASSES[block.tone]}`}
         >
           {block.label}
         </span>
@@ -393,12 +393,12 @@ export function SduiRenderer({ panels, onDispatchAction }: SduiRendererProps) {
   if (panels.length === 0) {
     return (
       <div className="p-6 max-w-4xl mx-auto">
-        <div className="rounded-2xl border border-dashed border-zinc-300 dark:border-zinc-800 p-10 text-center">
-          <LayoutGrid className="h-8 w-8 mx-auto text-zinc-400 mb-3" />
-          <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+        <div className="rounded-card border border-dashed border-line p-10 text-center">
+          <LayoutGrid className="h-8 w-8 mx-auto text-ink-muted mb-3" />
+          <h2 className="text-sm font-semibold text-ink">
             No Server-Driven UI panels registered
           </h2>
-          <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
+          <p className="text-ui text-ink-muted mt-1">
             Luau plugins that call <code>kumo.ui.register_panel(...)</code> will
             appear here automatically across desktop, web, and mobile.
           </p>
@@ -410,15 +410,15 @@ export function SduiRenderer({ panels, onDispatchAction }: SduiRendererProps) {
   return (
     <div className="p-4 sm:p-6 max-w-6xl mx-auto space-y-5">
       <div>
-        <h2 className="text-base font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
+        <h2 className="text-base font-semibold tracking-tight text-ink">
           Plugin UI Panels (Server-Driven UI)
         </h2>
-        <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+        <p className="text-ui text-ink-muted mt-0.5">
           Declarative <code>kumo.ui</code> panels synchronized from <code>kumod</code>.
         </p>
       </div>
 
-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+      <div className="rounded-card border border-line bg-surface divide-y divide-line overflow-hidden">
         {panels.map((panel) => {
           const feedback = feedbackByPanel[panel.id];
           const busyActionId =
@@ -429,27 +429,27 @@ export function SduiRenderer({ panels, onDispatchAction }: SduiRendererProps) {
           return (
             <section
               key={panel.id}
-              className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 p-4 sm:p-5 space-y-4 shadow-xs"
+              className="p-4 sm:p-5 space-y-4"
             >
-              <div className="flex items-start justify-between gap-3 border-b border-zinc-200 dark:border-zinc-800 pb-3">
+              <div className="flex items-start justify-between gap-3 border-b border-line pb-3">
                 <div className="min-w-0">
-                  <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                  <h3 className="text-sm font-semibold text-ink truncate">
                     {panel.title}
                   </h3>
-                  <div className="flex items-center gap-2 mt-1 text-[11px] font-mono text-zinc-500 dark:text-zinc-400">
+                  <div className="flex items-center gap-2 mt-1 text-meta font-mono text-ink-muted">
                     <span>{panel.plugin_id}</span>
                     <span>·</span>
                     <span>{panel.id}</span>
                   </div>
                 </div>
-                <span className="shrink-0 rounded-md bg-zinc-100 dark:bg-zinc-800 px-2 py-0.5 text-[10px] font-mono text-zinc-600 dark:text-zinc-400">
+                <span className="shrink-0 rounded-md bg-surface-raised px-2 py-0.5 text-meta font-mono text-ink-secondary">
                   {panel.blocks.length} blocks
                 </span>
               </div>
 
               {feedback && (
                 <div
-                  className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-xs ${
+                  className={`flex items-center gap-2 rounded-lg border px-3 py-2 text-ui ${
                     feedback.ok
                       ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-700 dark:text-emerald-300"
                       : "bg-rose-500/10 border-rose-500/30 text-rose-700 dark:text-rose-300"

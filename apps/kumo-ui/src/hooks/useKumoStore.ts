@@ -112,22 +112,19 @@ export function useKumoStore() {
   );
   const [lastError, setLastError] = useState<string | null>(null);
 
+  // Demo snapshot is created lazily and only APPLIED if the daemon turns
+  // out to be unreachable (see the demo fallback in hydrateLiveDaemon).
+  // Initial state starts empty so the first paint never flashes demo data.
   const initialDemo = useMemo(() => createDemoSnapshot(), []);
 
-  const [health, setHealth] = useState<HealthResponse | null>(initialDemo.health);
-  const [bots, setBots] = useState<BotProfile[]>(initialDemo.bots);
-  const [providers, setProviders] = useState<ProviderCatalogEntry[]>(
-    initialDemo.providers
-  );
-  const [sessions, setSessions] = useState<SessionSummary[]>(
-    initialDemo.sessions
-  );
-  const [activeSessionId, setActiveSessionId] = useState<string | null>(
-    initialDemo.sessions[0]?.id ?? null
-  );
+  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [bots, setBots] = useState<BotProfile[]>([]);
+  const [providers, setProviders] = useState<ProviderCatalogEntry[]>([]);
+  const [sessions, setSessions] = useState<SessionSummary[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const [messagesBySession, setMessagesBySession] = useState<
     Record<string, MessageDto[]>
-  >(initialDemo.messagesBySession);
+  >({});
   const [activeTurns, setActiveTurns] = useState<
     Record<string, ActiveTurnState>
   >({});
@@ -141,26 +138,26 @@ export function useKumoStore() {
   const pendingTurnModelsRef = useRef<
     Record<string, { requested: string; resolved: string }>
   >({});
-  const [approvals, setApprovals] = useState<ApprovalRequest[]>(
-    initialDemo.approvals
-  );
+  const [approvals, setApprovals] = useState<ApprovalRequest[]>([]);
   const [optimisticApprovalIds, setOptimisticApprovalIds] = useState<
     Record<string, ApprovalDecision>
   >({});
-  const [plugins, setPlugins] = useState<PluginSummary[]>(initialDemo.plugins);
-  const [pluginLogs, setPluginLogs] = useState<PluginLogEntry[]>(
-    initialDemo.pluginLogs
-  );
-  const [panels, setPanels] = useState<UiPanel[]>(initialDemo.panels);
-  const [vaultKeys, setVaultKeys] = useState<VaultKeyEntry[]>(
-    initialDemo.vaultKeys
-  );
-  const [mcpServers, setMcpServers] = useState<McpServerSummary[]>(
-    initialDemo.mcpServers
-  );
-  const [telemetry, setTelemetry] = useState<TelemetrySummary>(
-    initialDemo.telemetry
-  );
+  const [plugins, setPlugins] = useState<PluginSummary[]>([]);
+  const [pluginLogs, setPluginLogs] = useState<PluginLogEntry[]>([]);
+  const [panels, setPanels] = useState<UiPanel[]>([]);
+  const [vaultKeys, setVaultKeys] = useState<VaultKeyEntry[]>([]);
+  const [mcpServers, setMcpServers] = useState<McpServerSummary[]>([]);
+  const [telemetry, setTelemetry] = useState<TelemetrySummary>({
+    total_prompt_tokens: 0,
+    total_completion_tokens: 0,
+    total_cached_tokens: 0,
+    estimated_cost_usd: 0,
+    cost_unknown_records: 0,
+    estimated_usage_records: 0,
+    quota: null,
+    active_sessions: 0,
+    active_plugins: 0,
+  });
   const [providerPrefs, setProviderPrefs] = useState<ProviderPreferences>(() =>
     loadProviderPreferences()
   );
@@ -474,7 +471,23 @@ export function useKumoStore() {
       setDaemonMode("connecting");
       setLastError(null);
       try {
-        const healthResp = await client.getHealth();
+        // Retry health with backoff: dev.ps1 opens the page before kumod
+        // accepts connections, and the first fetch can fail instantly.
+        // Stay on the "connecting" splash until the daemon answers —
+        // never fall through to demo data on a transient startup race.
+        let healthResp: HealthResponse | null = null;
+        let lastHealthError: unknown = null;
+        for (let attempt = 0; attempt < 12; attempt++) {
+          try {
+            healthResp = await client.getHealth();
+            break;
+          } catch (err) {
+            lastHealthError = err;
+            const backoffMs = Math.min(3000, 400 * 2 ** attempt);
+            await new Promise((resolve) => window.setTimeout(resolve, backoffMs));
+          }
+        }
+        if (!healthResp) throw lastHealthError ?? new Error("kumod unreachable");
         setHealth(healthResp);
 
         const [
@@ -489,7 +502,7 @@ export function useKumoStore() {
           telemetryRes,
         ] = await Promise.all([
           client.listBots().catch(() => [] as BotProfile[]),
-          client.listProviders().catch(() => initialDemo.providers),
+          client.listProviders().catch(() => [] as ProviderCatalogEntry[]),
           client.listSessions().catch(() => [] as SessionSummary[]),
           client.listApprovals().catch(() => [] as ApprovalRequest[]),
           client.listPlugins().catch(() => [] as PluginSummary[]),
@@ -571,6 +584,21 @@ export function useKumoStore() {
         setDaemonMode("live");
         wsRef.current?.reconnectNow();
       } catch (err) {
+        // Daemon unreachable: only now apply the demo snapshot, so a slow
+        // first paint never flashes mock data before live data arrives.
+        setHealth(initialDemo.health);
+        setBots(initialDemo.bots);
+        setProviders(initialDemo.providers);
+        setSessions(initialDemo.sessions);
+        setActiveSessionId(initialDemo.sessions[0]?.id ?? null);
+        setMessagesBySession(initialDemo.messagesBySession);
+        setApprovals(initialDemo.approvals);
+        setPlugins(initialDemo.plugins);
+        setPluginLogs(initialDemo.pluginLogs);
+        setPanels(initialDemo.panels);
+        setVaultKeys(initialDemo.vaultKeys);
+        setMcpServers(initialDemo.mcpServers);
+        setTelemetry(initialDemo.telemetry);
         setDaemonMode("demo");
         setLastError(
           err instanceof Error
@@ -579,7 +607,7 @@ export function useKumoStore() {
         );
       }
     },
-    [applyEvent]
+    [applyEvent, initialDemo]
   );
 
   useEffect(() => {
@@ -1300,7 +1328,10 @@ export function useKumoStore() {
   // Install a provider's missing CLI, then refresh the catalog so the card can
   // switch from "not installed" to "connected" without a page reload.
   const installProviderRail = useCallback(
-    async (railId: ProviderRailId): Promise<ProviderInstallResponse> => {
+    async (
+      railId: ProviderRailId,
+      action: "install" | "update" = "install"
+    ): Promise<ProviderInstallResponse> => {
       if (daemonMode !== "live") {
         return {
           ok: false,
@@ -1314,7 +1345,7 @@ export function useKumoStore() {
         };
       }
 
-      const result = await apiRef.current.installProvider(railId);
+      const result = await apiRef.current.installProvider(railId, action);
       if (result.installed) {
         try {
           const fresh = await apiRef.current.listProviders();

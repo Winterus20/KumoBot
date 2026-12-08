@@ -285,12 +285,15 @@ export class KumoApiClient {
     );
   }
 
-  installProvider(railId: string): Promise<ProviderInstallResponse> {
+  installProvider(
+    railId: string,
+    action: "install" | "update" = "install"
+  ): Promise<ProviderInstallResponse> {
     return this.request<ProviderInstallResponse>(
       "/api/providers/install",
       {
         method: "POST",
-        body: JSON.stringify({ rail_id: railId }),
+        body: JSON.stringify({ rail_id: railId, action }),
       },
       // An npm install can legitimately take a while; the daemon bounds it at
       // 150 s, so the client waits slightly longer than that.

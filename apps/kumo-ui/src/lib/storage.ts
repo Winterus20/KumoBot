@@ -1,5 +1,6 @@
 import type { WireProtocol } from "../generated";
 import type { ProviderRailId } from "../components/ProviderLogo";
+import type { NavTab } from "../ui/Rail";
 
 export type ThemeMode = "dark" | "light";
 
@@ -29,6 +30,8 @@ const KEYS = {
   mobilePreview: "kumo_ui_mobile_preview_v1",
   eventCursorPrefix: "kumo_ui_event_cursor_v1:",
   providerPrefs: "kumo_ui_provider_prefs_v1",
+  nav: "kumo_ui_nav_v1",
+  installDismissed: "kumo_ui_install_dismissed_v1",
 } as const;
 
 export const DEFAULT_PROFILES: DaemonProfile[] = [
@@ -194,6 +197,69 @@ export function loadProviderPreferences(): ProviderPreferences {
 export function saveProviderPreferences(prefs: ProviderPreferences): void {
   try {
     localStorage.setItem(KEYS.providerPrefs, JSON.stringify(prefs));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export interface NavState {
+  tab: NavTab;
+  sessionId: string | null;
+}
+
+const NAV_TABS: readonly NavTab[] = [
+  "chat",
+  "providers",
+  "approvals",
+  "plugins",
+  "panels",
+  "settings",
+];
+
+/**
+ * Last active tab + session, restored on reload so the web shell behaves
+ * like an app window with memory instead of resetting to Chat every time.
+ * The stored session id is only a hint: callers must verify it still
+ * exists in the daemon session list before applying it.
+ */
+export function loadNavState(): NavState {
+  const fallback: NavState = { tab: "chat", sessionId: null };
+  try {
+    const raw = localStorage.getItem(KEYS.nav);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Partial<NavState>;
+    const tab = NAV_TABS.includes(parsed.tab as NavTab)
+      ? (parsed.tab as NavTab)
+      : fallback.tab;
+    const sessionId =
+      typeof parsed.sessionId === "string" && parsed.sessionId !== ""
+        ? parsed.sessionId
+        : null;
+    return { tab, sessionId };
+  } catch {
+    return fallback;
+  }
+}
+
+export function saveNavState(state: NavState): void {
+  try {
+    localStorage.setItem(KEYS.nav, JSON.stringify(state));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function loadInstallDismissed(): boolean {
+  try {
+    return localStorage.getItem(KEYS.installDismissed) === "true";
+  } catch {
+    return false;
+  }
+}
+
+export function saveInstallDismissed(): void {
+  try {
+    localStorage.setItem(KEYS.installDismissed, "true");
   } catch {
     // Ignore storage quota errors
   }

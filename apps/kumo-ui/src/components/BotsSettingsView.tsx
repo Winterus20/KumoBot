@@ -82,7 +82,7 @@ const MCP_STATUS_CLASSES: Record<McpServerStatus, string> = {
   starting:
     "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30",
   disconnected:
-    "bg-zinc-200 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-400 border-zinc-300 dark:border-zinc-700",
+    "bg-surface-raised text-ink-muted border-line",
   error: "bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30",
 };
 
@@ -371,10 +371,10 @@ export function BotsSettingsView({
       <section className="space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 className="text-base font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
+            <h2 className="text-base font-semibold tracking-tight text-ink">
               Bot Roster & Primary Orchestrator
             </h2>
-            <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+            <p className="text-ui text-ink-muted mt-0.5">
               Configure Primary and Worker bot profiles with isolated models and
               plugin allowlists.
             </p>
@@ -382,7 +382,7 @@ export function BotsSettingsView({
           <button
             type="button"
             onClick={openCreateModal}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 transition-colors"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-ui font-medium text-white hover:bg-accent-strong transition-colors"
           >
             <Plus className="h-3.5 w-3.5" />
             <span>Create Bot</span>
@@ -390,14 +390,14 @@ export function BotsSettingsView({
         </div>
 
         {/* Compact link to dedicated Providers tab */}
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 px-4 py-3 text-xs shadow-xs">
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-card border border-line bg-surface px-4 py-3 text-ui">
           <div className="flex items-center gap-2.5 min-w-0">
-            <Plug className="h-4 w-4 text-sky-500 shrink-0" />
+            <Plug className="h-4 w-4 text-accent shrink-0" />
             <div className="min-w-0">
-              <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+              <span className="font-semibold text-ink">
                 Connected Providers ({providerPrefs.connectedRails.length}):
               </span>{" "}
-              <span className="text-zinc-500 dark:text-zinc-400">
+              <span className="text-ink-muted">
                 {providerPrefs.connectedRails.length > 0
                   ? providerPrefs.connectedRails
                       .map((id) => RAIL_DESCRIPTORS[id].shortName)
@@ -409,7 +409,7 @@ export function BotsSettingsView({
           <button
             type="button"
             onClick={onOpenProviders}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:border-sky-500/50 hover:text-sky-600 dark:hover:text-sky-300 shrink-0"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface-raised px-3 py-1.5 text-ui font-medium text-ink-secondary hover:border-accent/50 hover:text-accent shrink-0"
           >
             <Plug className="h-3.5 w-3.5" />
             <span>Manage Providers &amp; Models</span>
@@ -417,20 +417,16 @@ export function BotsSettingsView({
         </div>
 
         {botCardError && (
-          <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+          <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-ui text-rose-700 dark:text-rose-300">
             {botCardError}
           </div>
         )}
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+        <div className="rounded-card border border-line bg-surface divide-y divide-line overflow-hidden">
           {bots.map((bot) => (
             <article
               key={bot.id}
-              className={`rounded-2xl border p-4 space-y-3 shadow-xs ${
-                bot.is_primary
-                  ? "border-sky-500/40 bg-sky-500/5 dark:bg-sky-500/10"
-                  : "border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70"
-              }`}
+              className={`p-4 space-y-3 ${bot.is_primary ? "bg-accent-soft" : ""}`}
             >
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
@@ -441,16 +437,16 @@ export function BotsSettingsView({
                       appearance={bot.appearance}
                       size={28}
                     />
-                    <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                    <h3 className="text-sm font-semibold text-ink">
                       {bot.name}
                     </h3>
                     {bot.is_primary ? (
-                      <span className="inline-flex items-center gap-1 rounded-full bg-sky-500/20 text-sky-700 dark:text-sky-300 border border-sky-500/30 px-2 py-0.5 text-[10px] font-semibold">
+                      <span className="inline-flex items-center gap-1 rounded-full bg-accent-soft text-accent border border-accent/30 px-2 py-0.5 text-meta font-semibold">
                         <Crown className="h-3 w-3" />
                         Primary Bot
                       </span>
                     ) : (
-                      <span className="rounded-full bg-zinc-200 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-400 px-2 py-0.5 text-[10px] font-medium">
+                      <span className="rounded-full bg-surface-raised text-ink-secondary px-2 py-0.5 text-meta font-medium">
                         {bot.role}
                       </span>
                     )}
@@ -500,7 +496,7 @@ export function BotsSettingsView({
                         }
                       }}
                     />
-                    <span className="text-[11px] font-mono text-zinc-500 dark:text-zinc-400">
+                    <span className="text-meta font-mono text-ink-muted">
                       depth {bot.max_delegation_depth}
                     </span>
                   </div>
@@ -511,7 +507,7 @@ export function BotsSettingsView({
                     type="button"
                     onClick={() => openEditModal(bot)}
                     title="Edit bot settings"
-                    className="inline-flex items-center gap-1 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-2 py-1 text-[11px] font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                    className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface px-2 py-1 text-meta font-medium text-ink-secondary hover:bg-surface-raised"
                   >
                     <Pencil className="h-3 w-3" />
                     <span>Edit</span>
@@ -521,7 +517,7 @@ export function BotsSettingsView({
                       type="button"
                       disabled={promotingBotId === bot.id}
                       onClick={() => void handlePromotePrimary(bot.id)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-2.5 py-1 text-[11px] font-medium text-zinc-700 dark:text-zinc-200 hover:border-sky-500/50 hover:text-sky-600 dark:hover:text-sky-300"
+                      className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface px-2.5 py-1 text-meta font-medium text-ink-secondary hover:border-accent/50 hover:text-accent"
                     >
                       {promotingBotId === bot.id ? (
                         <Loader2 className="h-3 w-3 animate-spin" />
@@ -534,23 +530,23 @@ export function BotsSettingsView({
                 </div>
               </div>
 
-              <p className="text-xs text-zinc-600 dark:text-zinc-400 line-clamp-2">
+              <p className="text-ui text-ink-secondary line-clamp-2">
                 {bot.system_prompt}
               </p>
 
-              <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
-                <span className="text-zinc-500">plugins:</span>
+              <div className="flex flex-wrap items-center gap-1.5 text-meta font-mono">
+                <span className="text-ink-muted">plugins:</span>
                 {bot.enabled_plugins.length > 0 ? (
                   bot.enabled_plugins.map((pid) => (
                     <span
                       key={pid}
-                      className="rounded bg-zinc-100 dark:bg-zinc-800 px-1.5 py-0.5 text-zinc-700 dark:text-zinc-300"
+                      className="rounded bg-surface-raised px-1.5 py-0.5 text-ink-secondary"
                     >
                       {pid}
                     </span>
                   ))
                 ) : (
-                  <span className="text-zinc-400">none</span>
+                  <span className="text-ink-muted">none</span>
                 )}
               </div>
             </article>
@@ -559,28 +555,28 @@ export function BotsSettingsView({
       </section>
 
       {/* Section 2: Encrypted Secret Vault (Write-only) */}
-      <section className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 p-4 sm:p-5 space-y-4 shadow-xs">
+      <section className="rounded-card border border-line bg-surface p-4 sm:p-5 space-y-4">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-2">
             <KeyRound className="h-4 w-4 text-amber-500" />
             <div>
-              <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+              <h3 className="text-sm font-semibold text-ink">
                 Encrypted Vault Keys (Write-Only)
               </h3>
-              <p className="text-xs text-zinc-500 dark:text-zinc-400">
+              <p className="text-ui text-ink-muted">
                 Raw secrets are never returned by <code>kumod</code> and are
                 injected only at the <code>kumo.http</code> network boundary.
               </p>
             </div>
           </div>
-          <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700 dark:text-emerald-300">
+          <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-meta font-medium text-emerald-700 dark:text-emerald-300">
             <Shield className="h-3 w-3" />
             Masked Readout Only
           </span>
         </div>
 
         {vaultMessage && (
-          <div className="flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-700 dark:text-emerald-300">
+          <div className="flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-ui text-emerald-700 dark:text-emerald-300">
             <CheckCircle2 className="h-4 w-4 shrink-0" />
             <span>{vaultMessage}</span>
           </div>
@@ -588,30 +584,30 @@ export function BotsSettingsView({
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <div className="space-y-2">
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+            <div className="text-meta font-semibold uppercase tracking-wider text-ink-muted">
               Stored Keys ({vaultKeys.length})
             </div>
             {vaultKeys.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-zinc-300 dark:border-zinc-800 p-4 text-xs text-zinc-500">
+              <div className="rounded-xl border border-dashed border-line p-4 text-ui text-ink-muted">
                 No secrets stored yet.
               </div>
             ) : (
-              <div className="divide-y divide-zinc-200 dark:divide-zinc-800 rounded-xl border border-zinc-200 dark:border-zinc-800 overflow-hidden">
+              <div className="divide-y divide-line rounded-xl border border-line overflow-hidden">
                 {vaultKeys.map((entry) => (
                   <div
                     key={entry.key_name}
-                    className="flex items-center justify-between gap-2 px-3.5 py-2.5 bg-zinc-50/70 dark:bg-zinc-950/60 text-xs"
+                    className="flex items-center justify-between gap-2 px-3.5 py-2.5 bg-surface-raised text-ui"
                   >
                     <div className="min-w-0">
-                      <div className="font-mono font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                      <div className="font-mono font-semibold text-ink truncate">
                         {entry.key_name}
                       </div>
-                      <div className="text-[11px] text-zinc-500 truncate">
+                      <div className="text-meta text-ink-muted truncate">
                         {entry.provider_hint ?? "generic"} · updated{" "}
                         {entry.updated_at}
                       </div>
                     </div>
-                    <span className="font-mono text-[11px] rounded bg-zinc-200/70 dark:bg-zinc-800 px-2 py-0.5 text-zinc-700 dark:text-zinc-300 shrink-0">
+                    <span className="font-mono text-meta rounded bg-surface-raised px-2 py-0.5 text-ink-secondary shrink-0">
                       {entry.masked_preview}
                     </span>
                   </div>
@@ -622,14 +618,14 @@ export function BotsSettingsView({
 
           <form
             onSubmit={handleSaveVaultSubmit}
-            className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/60 p-3.5 space-y-3"
+            className="rounded-xl border border-line bg-surface-raised p-3.5 space-y-3"
           >
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500">
+            <div className="text-meta font-semibold uppercase tracking-wider text-ink-muted">
               Set / Rotate Secret
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <div>
-                <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                <label className="block text-meta font-medium text-ink-secondary mb-1">
                   Key Name
                 </label>
                 <input
@@ -638,11 +634,11 @@ export function BotsSettingsView({
                   value={vaultKeyName}
                   onChange={(e) => setVaultKeyName(e.target.value)}
                   placeholder="anthropic_api_key"
-                  className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs font-mono text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
+                  className="w-full rounded-lg border border-line bg-surface px-2.5 py-1.5 text-ui font-mono text-ink focus:outline-none focus:ring-2 focus:ring-accent/40"
                 />
               </div>
               <div>
-                <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                <label className="block text-meta font-medium text-ink-secondary mb-1">
                   Provider / Scope Hint
                 </label>
                 <input
@@ -650,13 +646,13 @@ export function BotsSettingsView({
                   value={vaultProviderHint}
                   onChange={(e) => setVaultProviderHint(e.target.value)}
                   placeholder="anthropic / plugin:telegram"
-                  className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
+                  className="w-full rounded-lg border border-line bg-surface px-2.5 py-1.5 text-ui text-ink focus:outline-none focus:ring-2 focus:ring-accent/40"
                 />
               </div>
             </div>
 
             <div>
-              <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+              <label className="block text-meta font-medium text-ink-secondary mb-1">
                 Secret Value (write-only)
               </label>
               <div className="relative">
@@ -667,13 +663,13 @@ export function BotsSettingsView({
                   value={vaultSecretInput}
                   onChange={(e) => setVaultSecretInput(e.target.value)}
                   placeholder="Paste API key or token..."
-                  className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 pl-2.5 pr-9 py-1.5 text-xs font-mono text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
+                  className="w-full rounded-lg border border-line bg-surface pl-2.5 pr-9 py-1.5 text-ui font-mono text-ink focus:outline-none focus:ring-2 focus:ring-accent/40"
                 />
                 <button
                   type="button"
                   onClick={() => setShowTypingSecret((v) => !v)}
                   aria-label="Toggle input visibility"
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-200"
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-muted hover:text-ink-secondary"
                 >
                   {showTypingSecret ? (
                     <EyeOff className="h-3.5 w-3.5" />
@@ -687,7 +683,7 @@ export function BotsSettingsView({
             <button
               type="submit"
               disabled={savingVault || !vaultKeyName.trim() || !vaultSecretInput}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900 dark:bg-zinc-100 px-3 py-1.5 text-xs font-medium text-white dark:text-zinc-900 hover:opacity-90 disabled:opacity-50"
+              className="inline-flex items-center gap-1.5 rounded-lg bg-ink px-3 py-1.5 text-ui font-medium text-canvas hover:opacity-90 disabled:opacity-50"
             >
               {savingVault && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
               <span>Store in Vault</span>
@@ -699,45 +695,45 @@ export function BotsSettingsView({
       {/* Section 3: MCP Servers & Daemon Connection */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         {/* MCP Servers */}
-        <section className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 p-4 sm:p-5 space-y-3 shadow-xs">
+        <section className="rounded-card border border-line bg-surface p-4 sm:p-5 space-y-3">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2">
-              <Wrench className="h-4 w-4 text-sky-500" />
-              <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+              <Wrench className="h-4 w-4 text-accent" />
+              <h3 className="text-sm font-semibold text-ink">
                 MCP Servers (stdio JSON-RPC 2.0)
               </h3>
             </div>
-            <span className="text-[11px] font-mono text-zinc-500">
+            <span className="text-meta font-mono text-ink-muted">
               {mcpServers.length} configured
             </span>
           </div>
 
           {mcpServers.length === 0 ? (
-            <p className="text-xs text-zinc-500">No MCP servers configured.</p>
+            <p className="text-ui text-ink-muted">No MCP servers configured.</p>
           ) : (
-            <div className="space-y-2">
+            <div className="rounded-card border border-line bg-surface-raised divide-y divide-line overflow-hidden">
               {mcpServers.map((srv) => {
                 const expanded = expandedMcpId === srv.id;
                 return (
                   <div
                     key={srv.id}
-                    className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-950/60 p-3 space-y-2"
+                    className="p-3 space-y-2"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="min-w-0">
                         <div className="flex items-center gap-2">
-                          <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                          <span className="text-ui font-semibold text-ink">
                             {srv.name}
                           </span>
                           <span
-                            className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                            className={`rounded-full border px-2 py-0.5 text-meta font-medium ${
                               MCP_STATUS_CLASSES[srv.status]
                             }`}
                           >
                             {srv.status}
                           </span>
                         </div>
-                        <div className="text-[11px] font-mono text-zinc-500">
+                        <div className="text-meta font-mono text-ink-muted">
                           {srv.id} · {srv.tools.length} tools
                         </div>
                       </div>
@@ -747,7 +743,7 @@ export function BotsSettingsView({
                           onClick={() =>
                             setExpandedMcpId(expanded ? null : srv.id)
                           }
-                          className="text-[11px] font-medium text-sky-600 dark:text-sky-400 hover:underline"
+                          className="text-meta font-medium text-accent hover:underline"
                         >
                           {expanded ? "Hide Tools" : "Inspect Tools"}
                         </button>
@@ -755,23 +751,23 @@ export function BotsSettingsView({
                     </div>
 
                     {srv.error_message && (
-                      <div className="text-[11px] font-mono text-rose-600 dark:text-rose-400">
+                      <div className="text-meta font-mono text-rose-600 dark:text-rose-400">
                         {srv.error_message}
                       </div>
                     )}
 
                     {expanded && (
-                      <div className="pt-1 space-y-1.5 border-t border-zinc-200 dark:border-zinc-800">
+                      <div className="pt-1 space-y-1.5 border-t border-line">
                         {srv.tools.map((tool) => (
                           <div
                             key={tool.name}
-                            className="rounded-lg bg-white dark:bg-zinc-900 p-2 text-[11px]"
+                            className="rounded-lg bg-surface p-2 text-meta"
                           >
-                            <div className="font-mono font-semibold text-zinc-900 dark:text-zinc-100">
+                            <div className="font-mono font-semibold text-ink">
                               {tool.name}
                             </div>
                             {tool.description && (
-                              <div className="text-zinc-500 dark:text-zinc-400">
+                              <div className="text-ink-muted">
                                 {tool.description}
                               </div>
                             )}
@@ -787,15 +783,15 @@ export function BotsSettingsView({
         </section>
 
         {/* kumod Connection Profile */}
-        <section className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 p-4 sm:p-5 space-y-4 shadow-xs">
+        <section className="rounded-card border border-line bg-surface p-4 sm:p-5 space-y-4">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <Server className="h-4 w-4 text-sky-500" />
-              <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+              <Server className="h-4 w-4 text-accent" />
+              <h3 className="text-sm font-semibold text-ink">
                 kumod Daemon Connection
               </h3>
             </div>
-            <span className="text-[11px] font-mono text-zinc-500">
+            <span className="text-meta font-mono text-ink-muted">
               cursor #{eventCursor}
             </span>
           </div>
@@ -810,14 +806,14 @@ export function BotsSettingsView({
                   onClick={() => handleSelectProfile(profile)}
                   className={`rounded-xl border p-2.5 text-left transition-colors ${
                     selected
-                      ? "border-sky-500/50 bg-sky-500/10"
-                      : "border-zinc-200 dark:border-zinc-800 hover:bg-zinc-50 dark:hover:bg-zinc-950/60"
+                      ? "border-accent/50 bg-accent-soft"
+                      : "border-line hover:bg-surface-raised"
                   }`}
                 >
-                  <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                  <div className="text-ui font-semibold text-ink">
                     {profile.label}
                   </div>
-                  <div className="text-[11px] font-mono text-zinc-500 truncate mt-0.5">
+                  <div className="text-meta font-mono text-ink-muted truncate mt-0.5">
                     {profile.baseUrl || "same-origin (/api, /ws)"}
                   </div>
                 </button>
@@ -826,7 +822,7 @@ export function BotsSettingsView({
           </div>
 
           <form onSubmit={handleSaveProfileUrl} className="space-y-2">
-            <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400">
+            <label className="block text-meta font-medium text-ink-secondary">
               Active Base URL ({activeProfile.label}) — leave blank for Vite/Axum
               same-origin
             </label>
@@ -836,19 +832,19 @@ export function BotsSettingsView({
                 value={profileUrlInput}
                 onChange={(e) => setProfileUrlInput(e.target.value)}
                 placeholder="http://127.0.0.1:7700 or https://vps.ts.net"
-                className="flex-1 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-1.5 text-xs font-mono text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
+                className="flex-1 rounded-lg border border-line bg-surface-raised px-3 py-1.5 text-ui font-mono text-ink focus:outline-none focus:ring-2 focus:ring-accent/40"
               />
               <button
                 type="submit"
-                className="rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500"
+                className="rounded-lg bg-accent px-3 py-1.5 text-ui font-medium text-white hover:bg-accent-strong"
               >
                 Apply
               </button>
             </div>
           </form>
 
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-zinc-200 dark:border-zinc-800 text-xs">
-            <div className="text-zinc-500 dark:text-zinc-400 font-mono text-[11px]">
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-line text-ui">
+            <div className="text-ink-muted font-mono text-meta">
               {daemonMode === "live" && health
                 ? `Connected v${health.version} (${health.status})`
                 : "Offline / Demo fallback"}
@@ -857,14 +853,14 @@ export function BotsSettingsView({
               <button
                 type="button"
                 onClick={onResetSyncCursor}
-                className="rounded-lg border border-zinc-300 dark:border-zinc-700 px-2.5 py-1 text-[11px] font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                className="rounded-lg border border-line px-2.5 py-1 text-meta font-medium text-ink-secondary hover:bg-surface-raised"
               >
                 Reset Cursor
               </button>
               <button
                 type="button"
                 onClick={onReconnectDaemon}
-                className="inline-flex items-center gap-1 rounded-lg border border-zinc-300 dark:border-zinc-700 px-2.5 py-1 text-[11px] font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                className="inline-flex items-center gap-1 rounded-lg border border-line px-2.5 py-1 text-meta font-medium text-ink-secondary hover:bg-surface-raised"
               >
                 <RefreshCw className="h-3 w-3" />
                 <span>Reconnect</span>
@@ -878,29 +874,29 @@ export function BotsSettingsView({
       {showBotModal && (
         <div
           onClick={() => setShowBotModal(false)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-[1px]"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-lg rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 p-5 shadow-2xl space-y-4 max-h-[90vh] overflow-y-auto"
+            className="glass-surface w-full max-w-lg p-5 space-y-4 max-h-[90vh] overflow-y-auto"
           >
             <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+              <h3 className="text-sm font-semibold text-ink">
                 {editingBotId ? "Edit Bot Profile" : "Create Bot Profile"}
               </h3>
               <button
                 type="button"
                 onClick={() => setShowBotModal(false)}
-                className="rounded-md p-1 text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                className="rounded-md p-1 text-ink-muted hover:bg-surface-raised"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            <form onSubmit={handleBotModalSubmit} className="space-y-3 text-xs">
+            <form onSubmit={handleBotModalSubmit} className="space-y-3 text-ui">
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                  <label className="block text-meta font-medium text-ink-secondary mb-1">
                     Name
                   </label>
                   <input
@@ -909,17 +905,17 @@ export function BotsSettingsView({
                     value={botName}
                     onChange={(e) => setBotName(e.target.value)}
                     placeholder="Research Worker"
-                    className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-3 py-1.5 text-zinc-900 dark:text-zinc-100"
+                    className="w-full rounded-lg border border-line bg-surface-raised px-3 py-1.5 text-ink"
                   />
                 </div>
                 <div>
-                  <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                  <label className="block text-meta font-medium text-ink-secondary mb-1">
                     Role
                   </label>
                   <select
                     value={botRole}
                     onChange={(e) => setBotRole(e.target.value as BotRole)}
-                    className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-3 py-1.5 text-zinc-900 dark:text-zinc-100"
+                    className="w-full rounded-lg border border-line bg-surface-raised px-3 py-1.5 text-ink"
                   >
                     <option value="worker">worker</option>
                     <option value="primary">primary</option>
@@ -935,7 +931,7 @@ export function BotsSettingsView({
               />
 
               <div>
-                <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                <label className="block text-meta font-medium text-ink-secondary mb-1">
                   Provider & Model
                 </label>
                 <ProviderModelPicker
@@ -967,7 +963,7 @@ export function BotsSettingsView({
               {(botProvider === "acp_external" || botProvider === "copilot_sdk") && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                    <label className="block text-meta font-medium text-ink-secondary mb-1">
                       Working Directory (optional)
                     </label>
                     <input
@@ -975,11 +971,11 @@ export function BotsSettingsView({
                       value={botWorkingDir}
                       onChange={(e) => setBotWorkingDir(e.target.value)}
                       placeholder="Default daemon workspace"
-                      className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-3 py-1.5 font-mono text-zinc-900 dark:text-zinc-100"
+                      className="w-full rounded-lg border border-line bg-surface-raised px-3 py-1.5 font-mono text-ink"
                     />
                   </div>
                   <div>
-                    <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                    <label className="block text-meta font-medium text-ink-secondary mb-1">
                       Max Delegation Depth
                     </label>
                     <input
@@ -988,7 +984,7 @@ export function BotsSettingsView({
                       max={5}
                       value={botMaxDepth}
                       onChange={(e) => setBotMaxDepth(e.target.value)}
-                      className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-3 py-1.5 font-mono text-zinc-900 dark:text-zinc-100"
+                      className="w-full rounded-lg border border-line bg-surface-raised px-3 py-1.5 font-mono text-ink"
                     />
                   </div>
                 </div>
@@ -997,7 +993,7 @@ export function BotsSettingsView({
               {(botProvider === "token_harbor" || botProvider === "open_ai_compat") && (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <div>
-                    <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                    <label className="block text-meta font-medium text-ink-secondary mb-1">
                       Custom Base URL (optional)
                     </label>
                     <input
@@ -1005,11 +1001,11 @@ export function BotsSettingsView({
                       value={botBaseUrl}
                       onChange={(e) => setBotBaseUrl(e.target.value)}
                       placeholder="https://api.openai.com/v1"
-                      className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-3 py-1.5 font-mono text-zinc-900 dark:text-zinc-100"
+                      className="w-full rounded-lg border border-line bg-surface-raised px-3 py-1.5 font-mono text-ink"
                     />
                   </div>
                   <div>
-                    <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                    <label className="block text-meta font-medium text-ink-secondary mb-1">
                       Max Delegation Depth
                     </label>
                     <input
@@ -1018,7 +1014,7 @@ export function BotsSettingsView({
                       max={5}
                       value={botMaxDepth}
                       onChange={(e) => setBotMaxDepth(e.target.value)}
-                      className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-3 py-1.5 font-mono text-zinc-900 dark:text-zinc-100"
+                      className="w-full rounded-lg border border-line bg-surface-raised px-3 py-1.5 font-mono text-ink"
                     />
                   </div>
                 </div>
@@ -1029,7 +1025,7 @@ export function BotsSettingsView({
                 botProvider !== "token_harbor" &&
                 botProvider !== "open_ai_compat" && (
                   <div>
-                    <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                    <label className="block text-meta font-medium text-ink-secondary mb-1">
                       Max Delegation Depth
                     </label>
                     <input
@@ -1038,26 +1034,26 @@ export function BotsSettingsView({
                       max={5}
                       value={botMaxDepth}
                       onChange={(e) => setBotMaxDepth(e.target.value)}
-                      className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-3 py-1.5 font-mono text-zinc-900 dark:text-zinc-100"
+                      className="w-full rounded-lg border border-line bg-surface-raised px-3 py-1.5 font-mono text-ink"
                     />
                   </div>
                 )}
 
               <div>
-                <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                <label className="block text-meta font-medium text-ink-secondary mb-1">
                   Static System Prompt Prefix
                 </label>
                 <textarea
                   rows={3}
                   value={botPrompt}
                   onChange={(e) => setBotPrompt(e.target.value)}
-                  className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 px-3 py-1.5 text-zinc-900 dark:text-zinc-100"
+                  className="w-full rounded-lg border border-line bg-surface-raised px-3 py-1.5 text-ink"
                 />
               </div>
 
               {plugins.length > 0 && (
                 <div>
-                  <div className="text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                  <div className="text-meta font-medium text-ink-secondary mb-1">
                     Enabled Plugins
                   </div>
                   <div className="flex flex-wrap gap-2">
@@ -1066,7 +1062,7 @@ export function BotsSettingsView({
                       return (
                         <label
                           key={p.id}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 px-2.5 py-1 cursor-pointer"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1 cursor-pointer"
                         >
                           <input
                             type="checkbox"
@@ -1079,7 +1075,7 @@ export function BotsSettingsView({
                               )
                             }
                           />
-                          <span className="font-mono text-[11px]">{p.id}</span>
+                          <span className="font-mono text-meta">{p.id}</span>
                         </label>
                       );
                     })}
@@ -1087,7 +1083,7 @@ export function BotsSettingsView({
                 </div>
               )}
 
-              <label className="flex items-center gap-2 text-xs text-zinc-700 dark:text-zinc-300 cursor-pointer">
+              <label className="flex items-center gap-2 text-ui text-ink-secondary cursor-pointer">
                 <input
                   type="checkbox"
                   checked={botPrimary}
@@ -1104,14 +1100,14 @@ export function BotsSettingsView({
                 <button
                   type="button"
                   onClick={() => setShowBotModal(false)}
-                  className="rounded-lg border border-zinc-300 dark:border-zinc-700 px-3 py-1.5 font-medium text-zinc-700 dark:text-zinc-300"
+                  className="rounded-lg border border-line px-3 py-1.5 font-medium text-ink-secondary"
                 >
                   Cancel
                 </button>
                 <button
                   type="submit"
                   disabled={savingBotModal}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3.5 py-1.5 font-medium text-white hover:bg-sky-500 disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3.5 py-1.5 font-medium text-white hover:bg-accent-strong disabled:opacity-50"
                 >
                   {savingBotModal && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                   <span>{editingBotId ? "Save Changes" : "Create Bot"}</span>

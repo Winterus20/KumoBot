@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Copy,
   Download,
   Eye,
   EyeOff,
@@ -62,7 +63,10 @@ interface ProvidersViewProps {
     railId: ProviderRailId,
     opts?: { removeVaultKey?: boolean }
   ) => Promise<void>;
-  onInstallProvider: (railId: ProviderRailId) => Promise<ProviderInstallResponse>;
+  onInstallProvider: (
+    railId: ProviderRailId,
+    action?: "install" | "update"
+  ) => Promise<ProviderInstallResponse>;
   onProviderLogin: (
     payload: ProviderLoginRequest
   ) => Promise<ProviderLoginResponse>;
@@ -91,6 +95,72 @@ const AUTH_LABELS: Record<ProviderCatalogEntry["auth_kind"], string> = {
   copilot_sdk: "Copilot SDK",
   none: "Local",
 };
+
+function formatCliVersion(version: string): string {
+  return version.startsWith("v") ? version : `v${version}`;
+}
+
+/**
+ * Live install/update progress for a card. The daemon runs the installer as
+ * one blocking command and offers no byte-level progress, so the bar uses an
+ * eased elapsed-time estimate (asymptotic, capped below 100%) and always
+ * states the elapsed seconds — that way it reads as an estimate, never as
+ * fake precision, and "can take a minute on a slow connection" stays honest.
+ * The text is live ticked (1s) while the operation runs; CSS animates width.
+ */
+function InstallProgressBar(props: {
+  action: "install" | "update";
+  startedAt: number;
+}) {
+  const [elapsedMs, setElapsedMs] = useState(() =>
+    Math.max(0, Date.now() - props.startedAt)
+  );
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      setElapsedMs(Math.max(0, Date.now() - props.startedAt));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [props.startedAt]);
+
+  const elapsedSec = Math.floor(elapsedMs / 1000);
+  // Eased estimate: quick early rise, asymptotic approach to the cap (~60s
+  // median install). install_cli itself enforces a 150s daemon timeout.
+  const pct = Math.min(95, Math.round(100 * (1 - Math.exp(-elapsedSec / 35))));
+  const verb = props.action === "update" ? "Updating" : "Installing";
+  return (
+    <div
+      className="rounded-xl border border-line bg-surface-raised px-3 py-2.5"
+      role="status"
+      aria-live="polite"
+    >
+      <div className="flex items-center justify-between gap-2 text-meta">
+        <span className="font-medium text-ink-secondary">
+          {verb} CLI… {pct}%
+        </span>
+        <span className="text-ink-muted tabular-nums">
+          {elapsedSec}s elapsed
+        </span>
+      </div>
+      <div
+        className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-line"
+        role="progressbar"
+        aria-valuenow={pct}
+        aria-valuemin={0}
+        aria-valuemax={100}
+      >
+        <div
+          className="h-full rounded-full bg-accent transition-[width] duration-1000 ease-linear"
+          style={{ width: `${pct}%` }}
+        />
+      </div>
+      <p className="mt-1 text-meta text-ink-muted">
+        The daemon is running the installer; this is an elapsed-time estimate
+        (percent updates as time passes). On a slow connection this can take
+        a minute.
+      </p>
+    </div>
+  );
+}
 
 type ModelFilterMode = "all" | "free" | "selected";
 
@@ -146,12 +216,16 @@ export function ProvidersView({
   const [installResultByRail, setInstallResultByRail] = useState<
     Partial<Record<ProviderRailId, ProviderInstallResponse>>
   >({});
+  const [opencodeKeyInput, setOpencodeKeyInput] = useState("");
+  const [opencodeKeyBusy, setOpencodeKeyBusy] = useState(false);
   const [loginRail, setLoginRail] = useState<ProviderRailId | null>(null);
   const [loginBusy, setLoginBusy] = useState(false);
   const [loginSessionId, setLoginSessionId] = useState<string | null>(null);
   const [loginUrl, setLoginUrl] = useState<string | null>(null);
   const [loginUserCode, setLoginUserCode] = useState<string | null>(null);
   const [loginError, setLoginError] = useState<string | null>(null);
+  const [loginDetail, setLoginDetail] = useState<string | null>(null);
+  const [codeCopied, setCodeCopied] = useState(false);
 
   const catalogByRail = useMemo(() => {
     const map = new Map<ProviderRailId, ProviderCatalogEntry>();
@@ -236,6 +310,7 @@ export function ProvidersView({
       });
       if (res.authorization_url) setLoginUrl(res.authorization_url);
       if (res.user_code) setLoginUserCode(res.user_code);
+      if (res.detail) setLoginDetail(res.detail);
       if (res.error) setLoginError(res.error);
       return res;
     },
@@ -249,6 +324,8 @@ export function ProvidersView({
       setLoginError(null);
       setLoginUrl(null);
       setLoginUserCode(null);
+      setLoginDetail(null);
+      setCodeCopied(false);
       setLoginSessionId(null);
       setStatusNotice(`${RAIL_DESCRIPTORS[railId].name} — starting sign-in…`);
       try {
@@ -259,6 +336,7 @@ export function ProvidersView({
         if (res.session_id) setLoginSessionId(res.session_id);
         if (res.authorization_url) setLoginUrl(res.authorization_url);
         if (res.user_code) setLoginUserCode(res.user_code);
+        if (res.detail) setLoginDetail(res.detail);
         if (res.error) setLoginError(res.error);
         if (res.phase === "completed") {
           await finishProviderSetup(
@@ -293,7 +371,9 @@ export function ProvidersView({
         setApiKeyInput("");
         setShowKeyText(false);
         setStatusNotice(
-          `${RAIL_DESCRIPTORS[railId].name} installed — add your token to connect.`
+          railId === "copilot_sdk"
+            ? `${RAIL_DESCRIPTORS[railId].name} installed — sign in with GitHub to connect.`
+            : `${RAIL_DESCRIPTORS[railId].name} installed — add your token to connect.`
         );
         return;
       }
@@ -339,6 +419,23 @@ export function ProvidersView({
     finishProviderSetup,
   ]);
 
+  // Device codes exist to be typed on another screen; put the fresh one on
+  // the clipboard once so the browser step is a single paste. Best-effort:
+  // clipboard access can be denied (permissions, non-secure origin).
+  useEffect(() => {
+    if (!loginUserCode || codeCopied) return;
+    let cancelled = false;
+    void navigator.clipboard
+      ?.writeText(loginUserCode)
+      .then(() => {
+        if (!cancelled) setCodeCopied(true);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [loginUserCode, codeCopied]);
+
   // Auto-load models whenever a connected card is expanded and hasn't loaded yet
   useEffect(() => {
     for (const railId of providerPrefs.connectedRails) {
@@ -383,8 +480,19 @@ export function ProvidersView({
     [connectedList]
   );
 
-  const handleInstall = async (railId: ProviderRailId) => {
+  const [installProgressByRail, setInstallProgressByRail] = useState<
+    Record<string, { action: "install" | "update"; startedAt: number }>
+  >({});
+
+  const handleInstall = async (
+    railId: ProviderRailId,
+    action: "install" | "update" = "install"
+  ) => {
     setInstallingRail(railId);
+    setInstallProgressByRail((prev) => ({
+      ...prev,
+      [railId]: { action, startedAt: Date.now() },
+    }));
     setConnectError(null);
     setStatusNotice(null);
     setInstallResultByRail((prev) => {
@@ -393,10 +501,15 @@ export function ProvidersView({
       return next;
     });
     try {
-      const result = await onInstallProvider(railId);
+      const result = await onInstallProvider(railId, action);
       setInstallResultByRail((prev) => ({ ...prev, [railId]: result }));
       if (result.installed) {
-        await continueAfterSetup(railId, result.next_step);
+        if (action === "update") {
+          clearProviderModelCache(railId);
+          await fetchModelsForRail(railId);
+        } else {
+          await continueAfterSetup(railId, result.next_step);
+        }
       }
     } catch (err) {
       setInstallResultByRail((prev) => ({
@@ -408,12 +521,40 @@ export function ProvidersView({
           output: null,
           detail: null,
           error:
-            err instanceof Error ? err.message : "Failed to install the CLI",
+            err instanceof Error
+              ? err.message
+              : action === "update"
+                ? "Failed to update the CLI"
+                : "Failed to install the CLI",
           next_step: "install_cli",
         },
       }));
     } finally {
       setInstallingRail((cur) => (cur === railId ? null : cur));
+      setInstallProgressByRail((prev) => {
+        const next = { ...prev };
+        delete next[railId];
+        return next;
+      });
+    }
+  };
+
+  const handleSaveOpencodeKey = async () => {
+    const trimmed = opencodeKeyInput.trim();
+    if (!trimmed || opencodeKeyBusy) return;
+    setOpencodeKeyBusy(true);
+    setConnectError(null);
+    try {
+      await onConnectProvider("acp_opencode", { apiKey: trimmed });
+      clearProviderModelCache("acp_opencode");
+      setOpencodeKeyInput("");
+      await fetchModelsForRail("acp_opencode");
+    } catch (err) {
+      setConnectError(
+        err instanceof Error ? err.message : "Failed to save the OpenCode API key"
+      );
+    } finally {
+      setOpencodeKeyBusy(false);
     }
   };
 
@@ -634,22 +775,22 @@ export function ProvidersView({
     <div className="@container p-3 @lg:p-6 max-w-5xl mx-auto space-y-6 w-full">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-base font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
+          <h2 className="text-base font-semibold tracking-tight text-ink">
             Providers &amp; Model Selection
           </h2>
-          <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+          <p className="text-ui text-ink-muted mt-0.5">
             Connect or disconnect providers, load their live model catalog, and
             choose which models appear in your picker.
           </p>
         </div>
-        <div className="inline-flex items-center gap-1.5 rounded-full border border-white/50 dark:border-white/10 bg-white/55 dark:bg-zinc-900/55 backdrop-blur-sm px-3 py-1 text-[11px] font-medium text-zinc-600 dark:text-zinc-300">
-          <Plug className="h-3.5 w-3.5 text-sky-500" />
+        <div className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface-raised px-3 py-1 text-meta font-medium text-ink-secondary">
+          <Plug className="h-3.5 w-3.5 text-accent" />
           <span>{connectedList.length} connected</span>
         </div>
       </div>
 
       {statusNotice && (
-        <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-700 dark:text-emerald-300">
+        <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 text-ui text-emerald-700 dark:text-emerald-300">
           <span className="flex items-center gap-2">
             <CheckCircle2 className="h-4 w-4 shrink-0" />
             <span>{statusNotice}</span>
@@ -665,7 +806,7 @@ export function ProvidersView({
       )}
 
       {connectError && !connectingRail && (
-        <div className="flex items-center gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-700 dark:text-rose-300">
+        <div className="flex items-center gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2 text-ui text-rose-700 dark:text-rose-300">
           <AlertCircle className="h-4 w-4 shrink-0" />
           <span>{connectError}</span>
         </div>
@@ -674,18 +815,18 @@ export function ProvidersView({
       {/* Section 1: Connected Providers */}
       <section className="space-y-3">
         <div className="flex items-center justify-between">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+          <h3 className="text-ui font-semibold uppercase tracking-wider text-ink-muted">
             Connected Providers ({connectedList.length})
           </h3>
         </div>
 
         {connectedList.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-zinc-300 dark:border-zinc-800 p-6 text-center text-xs text-zinc-500 dark:text-zinc-400">
+          <div className="rounded-card border border-dashed border-line p-6 text-center text-ui text-ink-muted">
             No providers connected yet. Connect one from the list below to load
             its models.
           </div>
         ) : (
-          <div className="space-y-3">
+          <div className="rounded-card border border-line bg-surface divide-y divide-line overflow-hidden">
             {connectedList.map((railId) => {
               const desc = RAIL_DESCRIPTORS[railId];
               const cat = catalogByRail.get(railId);
@@ -722,45 +863,48 @@ export function ProvidersView({
               return (
                 <div
                   key={railId}
-                  className="@container rounded-2xl border border-white/50 dark:border-white/10 bg-white/60 dark:bg-zinc-900/55 backdrop-blur-md overflow-hidden shadow-xs"
+                  className="@container"
                 >
                   {/* Header Row */}
                   <div className="flex flex-col gap-3 px-4 py-3.5 @lg:flex-row @lg:items-center @lg:justify-between">
                     <div className="flex items-start gap-3 min-w-0 flex-1">
-                      <div className="grid h-10 w-10 shrink-0 place-items-center rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100">
+                      <div className="grid h-10 w-10 shrink-0 place-items-center rounded-xl border border-line bg-surface-raised text-ink">
                         <ProviderLogo rail={railId} className="h-5 w-5" />
                       </div>
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                          <span className="text-sm font-semibold text-ink">
                             {desc.name}
                           </span>
                           <span
-                            className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
-                              cat && !cat.available && cat.install_kind
+                            className={`rounded-full px-2 py-0.5 text-meta font-medium ${
+                              (cat && !cat.available && cat.install_kind) ||
+                              cat?.update_available
                                 ? "bg-amber-500/12 text-amber-700 dark:text-amber-300"
                                 : "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
                             }`}
                           >
                             {cat && !cat.available && cat.install_kind
                               ? "Not installed"
-                              : "Connected"}
+                              : cat?.update_available
+                                ? "Update available"
+                                : "Connected"}
                           </span>
-                          <span className="rounded-full bg-zinc-100 dark:bg-zinc-800 px-2 py-0.5 text-[10px] font-medium text-zinc-600 dark:text-zinc-400">
+                          <span className="rounded-full bg-surface-raised px-2 py-0.5 text-meta font-medium text-ink-secondary">
                             {AUTH_LABELS[desc.authKind]}
                           </span>
                           {selectedIds.length > 0 && (
-                            <span className="rounded-full bg-sky-500/12 px-2 py-0.5 text-[10px] font-medium text-sky-700 dark:text-sky-300">
+                            <span className="rounded-full bg-accent-soft px-2 py-0.5 text-meta font-medium text-accent">
                               {selectedIds.length} models selected
                             </span>
                           )}
                         </div>
-                        <div className="mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+                        <div className="mt-0.5 text-meta text-ink-muted truncate">
                           {cat?.status_detail ?? desc.subtitle}
                         </div>
                         {testRes && (
                           <div
-                            className={`mt-1 inline-flex items-center gap-1 text-[11px] ${
+                            className={`mt-1 inline-flex items-center gap-1 text-meta ${
                               testRes.ok
                                 ? "text-emerald-600 dark:text-emerald-400"
                                 : "text-rose-600 dark:text-rose-400"
@@ -787,7 +931,7 @@ export function ProvidersView({
                           type="button"
                           disabled={installingRail === railId}
                           onClick={() => void handleInstall(railId)}
-                          className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-amber-500 disabled:opacity-50"
+                          className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1.5 text-ui font-medium text-white hover:bg-amber-500 disabled:opacity-50"
                         >
                           {installingRail === railId ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -801,6 +945,32 @@ export function ProvidersView({
                           </span>
                         </button>
                       )}
+                      {cat?.update_available && (
+                        <button
+                          type="button"
+                          disabled={installingRail === railId}
+                          title={
+                            cat.cli_version && cat.latest_cli_version
+                              ? `${formatCliVersion(cat.cli_version)} to ${formatCliVersion(cat.latest_cli_version)}`
+                              : cat.latest_cli_version
+                                ? `Latest version: ${formatCliVersion(cat.latest_cli_version)}`
+                                : (cat.update_command ?? undefined)
+                          }
+                          onClick={() => void handleInstall(railId, "update")}
+                          className="inline-flex items-center gap-1 rounded-lg border border-amber-600/60 px-2.5 py-1.5 text-ui font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-500/10 disabled:opacity-50"
+                        >
+                          {installingRail === railId ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <RefreshCw className="h-3.5 w-3.5" />
+                          )}
+                          <span>
+                            {installingRail === railId
+                              ? "Updating..."
+                              : "Update"}
+                          </span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() =>
@@ -809,10 +979,10 @@ export function ProvidersView({
                             [railId]: !prev[railId],
                           }))
                         }
-                        className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                        className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-ui font-medium transition-colors ${
                           isExpanded
-                            ? "border-sky-500/40 bg-sky-500/10 text-sky-700 dark:text-sky-300"
-                            : "border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800"
+                            ? "border-accent/40 bg-accent-soft text-accent"
+                            : "border-line bg-surface text-ink-secondary hover:bg-surface-raised"
                         }`}
                       >
                         {isExpanded ? (
@@ -830,7 +1000,7 @@ export function ProvidersView({
                         type="button"
                         disabled={isTesting}
                         onClick={() => void handleTest(railId)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-2.5 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800 disabled:opacity-50"
+                        className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-ui font-medium text-ink-secondary hover:bg-surface-raised disabled:opacity-50"
                       >
                         {isTesting ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -844,7 +1014,7 @@ export function ProvidersView({
                         type="button"
                         disabled={isDisconnecting}
                         onClick={() => void handleDisconnect(railId, false)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-2.5 py-1.5 text-xs font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 hover:border-rose-500/30 disabled:opacity-50"
+                        className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-ui font-medium text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 hover:border-rose-500/30 disabled:opacity-50"
                       >
                         {isDisconnecting ? (
                           <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -860,7 +1030,7 @@ export function ProvidersView({
                           disabled={isDisconnecting}
                           title={`Disconnect and delete ${desc.vaultKeyName} from Vault`}
                           onClick={() => void handleDisconnect(railId, true)}
-                          className="grid h-8 w-8 place-items-center rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-zinc-500 hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-500/10"
+                          className="grid h-8 w-8 place-items-center rounded-lg border border-line bg-surface text-ink-muted hover:text-rose-600 dark:hover:text-rose-400 hover:bg-rose-500/10"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
@@ -868,19 +1038,86 @@ export function ProvidersView({
                     </div>
                   </div>
 
+{installProgressByRail[railId] && (
+                    <div className="px-4 pb-3">
+                      <InstallProgressBar
+                        action={installProgressByRail[railId]!.action}
+                        startedAt={installProgressByRail[railId]!.startedAt}
+                      />
+                    </div>
+                    )}
+
                   {/* Expanded Model Catalog & Selection Drawer */}
                   {isExpanded && (
-                    <div className="border-t border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50/70 dark:bg-zinc-950/60 p-4 space-y-3">
+                    <div className="border-t border-line bg-surface-raised p-4 space-y-3">
+                      {/* Optional OpenCode API key (Zen / Go unlock) */}
+                      {railId === "acp_opencode" && cat?.available && (
+                        <div className="rounded-xl border border-line bg-surface px-3.5 py-3 space-y-2">
+                          <div className="flex items-center gap-1.5 text-ui font-medium text-ink">
+                            <KeyRound className="h-3.5 w-3.5" />
+                            <span>OpenCode API key (optional)</span>
+                          </div>
+                          <p className="text-meta text-ink-muted">
+                            Free models work without a key; paste your console
+                            API key (oc_sk_...) to unlock Zen and Go models.
+                          </p>
+                          {cat.has_vault_key && (
+                            <p className="text-meta text-emerald-700 dark:text-emerald-300">
+                              API key saved — Zen and Go models unlocked. Enter
+                              a new key to replace it.
+                            </p>
+                          )}
+                          <div className="flex flex-wrap items-center gap-2">
+                            <input
+                              type="password"
+                              value={opencodeKeyInput}
+                              disabled={opencodeKeyBusy}
+                              onChange={(e) =>
+                                setOpencodeKeyInput(e.target.value)
+                              }
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  void handleSaveOpencodeKey();
+                                }
+                              }}
+                              placeholder="oc_sk_..."
+                              autoComplete="off"
+                              className="flex-1 min-w-[220px] rounded-lg border border-line bg-surface px-2.5 py-1.5 font-mono text-meta text-ink placeholder:text-ink-muted focus:outline-none focus:border-accent/60 disabled:opacity-50"
+                            />
+                            <button
+                              type="button"
+                              disabled={
+                                opencodeKeyBusy || !opencodeKeyInput.trim()
+                              }
+                              onClick={() => void handleSaveOpencodeKey()}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-ui font-medium text-white hover:bg-accent-strong transition-colors disabled:opacity-50"
+                            >
+                              {opencodeKeyBusy ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <KeyRound className="h-3.5 w-3.5" />
+                              )}
+                              <span>
+                                {opencodeKeyBusy ? "Saving..." : "Save"}
+                              </span>
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Search + Filter + Bulk Controls */}
+                      <div className="flex flex-wrap items-center gap-2">
+                        <div className="relative flex-1 min-w-[180px]">
                       {/* Optional Endpoint / Protocol Config */}
                       {(railId === "token_harbor" ||
                         railId === "open_ai_compat") && (
-                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs pb-2 border-b border-zinc-200/70 dark:border-zinc-800/70">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-ui pb-2 border-b border-line">
                           {railId === "token_harbor" && (
                             <div className="flex items-center gap-2">
-                              <span className="text-zinc-500 dark:text-zinc-400">
+                              <span className="text-ink-muted">
                                 Protocol:
                               </span>
-                              <div className="inline-flex rounded-lg bg-zinc-200/70 dark:bg-zinc-900 p-0.5">
+                              <div className="inline-flex rounded-lg bg-surface-raised p-0.5">
                                 {(
                                   [
                                     { id: "open_ai", label: "OpenAI (/v1)" },
@@ -899,10 +1136,10 @@ export function ProvidersView({
                                           wireProtocol: opt.id,
                                         })
                                       }
-                                      className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                                      className={`rounded-md px-2.5 py-1 text-meta font-medium transition-colors ${
                                         active
-                                          ? "bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-2xs"
-                                          : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"
+                                          ? "bg-surface-raised text-ink"
+                                          : "text-ink-muted hover:text-ink"
                                       }`}
                                     >
                                       {opt.label}
@@ -915,7 +1152,7 @@ export function ProvidersView({
 
                           {railId === "open_ai_compat" && (
                             <div className="flex items-center gap-2 flex-1 min-w-[220px]">
-                              <span className="text-zinc-500 dark:text-zinc-400 shrink-0">
+                              <span className="text-ink-muted shrink-0">
                                 Endpoint:
                               </span>
                               <input
@@ -929,12 +1166,12 @@ export function ProvidersView({
                                     baseUrl: e.target.value,
                                   })
                                 }
-                                className="flex-1 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-2.5 py-1 font-mono text-[11px]"
+                                className="flex-1 rounded-lg border border-line bg-surface px-2.5 py-1 font-mono text-meta"
                               />
                               <button
                                 type="button"
                                 onClick={() => void fetchModelsForRail(railId)}
-                                className="rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1 text-[11px] font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                                className="rounded-lg border border-line bg-surface px-2.5 py-1 text-meta font-medium hover:bg-surface-raised"
                               >
                                 Reload
                               </button>
@@ -943,10 +1180,7 @@ export function ProvidersView({
                         </div>
                       )}
 
-                      {/* Search + Filter + Bulk Controls */}
-                      <div className="flex flex-wrap items-center gap-2">
-                        <div className="relative flex-1 min-w-[180px]">
-                          <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-zinc-400" />
+                          <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-ink-muted" />
                           <input
                             type="text"
                             value={query}
@@ -957,7 +1191,7 @@ export function ProvidersView({
                               }))
                             }
                             placeholder="Search models or type custom model ID..."
-                            className="w-full rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 pl-8 pr-7 py-1.5 text-xs text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none focus:border-sky-500/60"
+                            className="w-full rounded-xl border border-line bg-surface pl-8 pr-7 py-1.5 text-ui text-ink placeholder:text-ink-muted focus:outline-none focus:border-accent/60"
                           />
                           {query && (
                             <button
@@ -968,14 +1202,14 @@ export function ProvidersView({
                                   [railId]: "",
                                 }))
                               }
-                              className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700"
+                              className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-muted hover:text-ink-secondary"
                             >
                               <X className="h-3.5 w-3.5" />
                             </button>
                           )}
                         </div>
 
-                        <div className="inline-flex rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 p-0.5 text-[11px]">
+                        <div className="inline-flex rounded-xl border border-line bg-surface p-0.5 text-meta">
                           {(
                             [
                               { id: "all", label: "All" },
@@ -997,8 +1231,8 @@ export function ProvidersView({
                               }
                               className={`rounded-lg px-2 py-1 font-medium transition-colors ${
                                 filterMode === tab.id
-                                  ? "bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-950"
-                                  : "text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100"
+                                  ? "bg-ink text-canvas"
+                                  : "text-ink-secondary hover:text-ink"
                               }`}
                             >
                               {tab.label}
@@ -1006,7 +1240,7 @@ export function ProvidersView({
                           ))}
                         </div>
 
-                        <div className="flex items-center gap-1 text-[11px]">
+                        <div className="flex items-center gap-1 text-meta">
                           <button
                             type="button"
                             disabled={rawModels.length === 0}
@@ -1016,7 +1250,7 @@ export function ProvidersView({
                                 filteredBase.map((m) => m.id)
                               )
                             }
-                            className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-2 py-1 font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40"
+                            className="rounded-lg border border-line bg-surface px-2 py-1 font-medium text-ink-secondary hover:bg-surface-raised disabled:opacity-40"
                           >
                             Select All
                           </button>
@@ -1024,7 +1258,7 @@ export function ProvidersView({
                             type="button"
                             disabled={selectedIds.length === 0}
                             onClick={() => onSetSelectedModels(railId, [])}
-                            className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-2 py-1 font-medium text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40"
+                            className="rounded-lg border border-line bg-surface px-2 py-1 font-medium text-ink-secondary hover:bg-surface-raised disabled:opacity-40"
                           >
                             Clear
                           </button>
@@ -1036,7 +1270,7 @@ export function ProvidersView({
                               void fetchModelsForRail(railId);
                             }}
                             title="Refresh models"
-                            className="grid h-7 w-7 place-items-center rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40"
+                            className="grid h-7 w-7 place-items-center rounded-lg border border-line bg-surface text-ink-secondary hover:bg-surface-raised disabled:opacity-40"
                           >
                             <RefreshCw
                               className={`h-3.5 w-3.5 ${isLoading ? "animate-spin" : ""}`}
@@ -1047,25 +1281,25 @@ export function ProvidersView({
 
                       {/* Model List Body */}
                       {isLoading && rawModels.length === 0 ? (
-                        <div className="flex items-center justify-center gap-2 py-8 text-xs text-zinc-500">
+                        <div className="flex items-center justify-center gap-2 py-8 text-ui text-ink-muted">
                           <Loader2 className="h-4 w-4 animate-spin" />
                           <span>Loading models from {desc.name}...</span>
                         </div>
                       ) : loadError && rawModels.length === 0 ? (
-                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2.5 text-xs text-rose-700 dark:text-rose-300">
+                        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2.5 text-ui text-rose-700 dark:text-rose-300">
                           <span>{loadError}</span>
                           <button
                             type="button"
                             onClick={() => void fetchModelsForRail(railId)}
-                            className="rounded-lg border border-rose-500/30 bg-white/80 dark:bg-zinc-900 px-2.5 py-1 text-[11px] font-medium"
+                            className="rounded-lg border border-rose-500/30 bg-surface px-2.5 py-1 text-meta font-medium"
                           >
                             Retry
                           </button>
                         </div>
                       ) : (
-                        <div className="kumo-picker-scroll max-h-[320px] overflow-y-auto rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-white dark:bg-zinc-900/90 divide-y divide-zinc-200/60 dark:divide-zinc-800/60">
+                        <div className="kumo-picker-scroll max-h-[320px] overflow-y-auto rounded-xl border border-line bg-surface/90 divide-y divide-line">
                           {grouped.length === 0 ? (
-                            <div className="p-4 text-center text-xs text-zinc-500">
+                            <div className="p-4 text-center text-ui text-ink-muted">
                               {query.trim()
                                 ? "No matching models in list."
                                 : filterMode === "selected"
@@ -1075,7 +1309,7 @@ export function ProvidersView({
                           ) : (
                             grouped.map((group) => (
                               <div key={group.name} className="p-1.5 space-y-0.5">
-                                <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-zinc-500">
+                                <div className="px-2.5 py-1 text-meta font-semibold uppercase tracking-wider text-ink-muted">
                                   {group.name}
                                 </div>
                                 {group.models.map((item) => {
@@ -1093,10 +1327,10 @@ export function ProvidersView({
                                   return (
                                     <div
                                       key={item.info.id}
-                                      className={`flex items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-xs transition-colors ${
+                                      className={`flex items-center justify-between gap-2 rounded-xl px-2.5 py-1.5 text-ui transition-colors ${
                                         checked
-                                          ? "bg-sky-500/8 dark:bg-sky-500/10"
-                                          : "hover:bg-zinc-100/80 dark:hover:bg-zinc-800/60"
+                                          ? "bg-accent-soft"
+                                          : "hover:bg-surface-raised"
                                       }`}
                                     >
                                       <label className="flex min-w-0 flex-1 items-center gap-2.5 cursor-pointer">
@@ -1109,8 +1343,8 @@ export function ProvidersView({
                                           }
                                           className={`grid h-4 w-4 shrink-0 place-items-center rounded border transition-colors ${
                                             checked
-                                              ? "border-sky-600 bg-sky-600 text-white"
-                                              : "border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950"
+                                              ? "border-accent bg-accent text-white"
+                                              : "border-line bg-surface"
                                           }`}
                                         >
                                           {checked && (
@@ -1120,22 +1354,22 @@ export function ProvidersView({
 
                                         <div className="min-w-0 flex-1">
                                           <div className="flex flex-wrap items-center gap-1.5">
-                                            <span className="font-medium text-zinc-900 dark:text-zinc-100 truncate">
+                                            <span className="font-medium text-ink truncate">
                                               {item.displayName}
                                             </span>
                                             {item.info.is_free && (
-                                              <span className="rounded-full bg-emerald-500/12 px-1.5 py-0.2 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                                              <span className="rounded-full bg-emerald-500/12 px-1.5 py-0.2 text-meta font-medium text-emerald-700 dark:text-emerald-300">
                                                 Free
                                               </span>
                                             )}
                                             {ctxLabel && (
-                                              <span className="font-mono text-[10px] text-zinc-400">
+                                              <span className="font-mono text-meta text-ink-muted">
                                                 {ctxLabel}
                                               </span>
                                             )}
                                           </div>
                                           {item.displayName !== item.info.id && (
-                                            <div className="font-mono text-[10px] text-zinc-400 dark:text-zinc-500 truncate">
+                                            <div className="font-mono text-meta text-ink-muted truncate">
                                               {item.info.id}
                                             </div>
                                           )}
@@ -1155,10 +1389,10 @@ export function ProvidersView({
                                               item.info.id
                                             )
                                           }
-                                          className={`shrink-0 rounded-lg px-2 py-1 text-[11px] font-medium transition-colors ${
+                                          className={`shrink-0 rounded-lg px-2 py-1 text-meta font-medium transition-colors ${
                                             isPrimaryUsing
                                               ? "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-                                              : "border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 text-zinc-700 dark:text-zinc-200 hover:border-sky-500/50 hover:text-sky-600 dark:hover:text-sky-300"
+                                              : "border border-line bg-surface text-ink-secondary hover:border-accent/50 hover:text-accent"
                                           }`}
                                         >
                                           {applyingModelKey === applyKey
@@ -1185,7 +1419,7 @@ export function ProvidersView({
                                     onToggleModel(railId, clean);
                                   }
                                 }}
-                                className="flex w-full items-center justify-between rounded-xl border border-dashed border-zinc-300 dark:border-zinc-700 px-3 py-2 text-xs text-zinc-700 dark:text-zinc-200 hover:bg-zinc-50 dark:hover:bg-zinc-800"
+                                className="flex w-full items-center justify-between rounded-xl border border-dashed border-line px-3 py-2 text-ui text-ink-secondary hover:bg-surface-raised"
                               >
                                 <span>
                                   Add custom model ID:{" "}
@@ -1193,7 +1427,7 @@ export function ProvidersView({
                                     {query.trim()}
                                   </code>
                                 </span>
-                                <span className="text-[11px] font-medium text-sky-600 dark:text-sky-400">
+                                <span className="text-meta font-medium text-accent">
                                   + Add &amp; Select
                                 </span>
                               </button>
@@ -1202,7 +1436,7 @@ export function ProvidersView({
                         </div>
                       )}
 
-                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-meta text-ink-muted">
                         <span>
                           {selectedIds.length > 0
                             ? `${selectedIds.length} selected model(s) will appear first in your model picker.`
@@ -1221,17 +1455,17 @@ export function ProvidersView({
       {/* Section 2: Available Providers to Connect */}
       <section className="space-y-3">
         <div className="flex items-center justify-between">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+          <h3 className="text-ui font-semibold uppercase tracking-wider text-ink-muted">
             Available Providers ({availableList.length})
           </h3>
         </div>
 
         {availableList.length === 0 ? (
-          <div className="rounded-2xl border border-dashed border-zinc-300 dark:border-zinc-800 p-4 text-center text-xs text-zinc-500 dark:text-zinc-400">
+          <div className="rounded-card border border-dashed border-line p-4 text-center text-ui text-ink-muted">
             All supported providers are currently connected.
           </div>
         ) : (
-          <div className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 divide-y divide-zinc-200/80 dark:divide-zinc-800/80 overflow-hidden shadow-xs">
+          <div className="rounded-card border border-line bg-surface divide-y divide-line overflow-hidden">
             {availableList.map((railId) => {
               const desc = RAIL_DESCRIPTORS[railId];
               const cat = catalogByRail.get(railId);
@@ -1241,51 +1475,57 @@ export function ProvidersView({
                 <div key={railId} className="@container px-4 py-3.5 space-y-3">
                   <div className="flex flex-col gap-3 @lg:flex-row @lg:items-center @lg:justify-between">
                     <div className="flex items-start gap-3 min-w-0 flex-1">
-                      <div className="grid h-10 w-10 shrink-0 place-items-center rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-950 text-zinc-600 dark:text-zinc-300">
+                      <div className="grid h-10 w-10 shrink-0 place-items-center rounded-xl border border-line bg-surface-raised text-ink-secondary">
                         <ProviderLogo rail={railId} className="h-5 w-5" />
                       </div>
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                          <span className="text-sm font-semibold text-ink">
                             {desc.name}
                           </span>
-                          <span className="rounded-full bg-zinc-100 dark:bg-zinc-800 px-2 py-0.5 text-[10px] font-medium text-zinc-600 dark:text-zinc-400">
+                          <span className="rounded-full bg-surface-raised px-2 py-0.5 text-meta font-medium text-ink-secondary">
                             {AUTH_LABELS[desc.authKind]}
                           </span>
                           {cat?.has_vault_key && (
-                            <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                            <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-meta font-medium text-emerald-700 dark:text-emerald-300">
                               Key saved
                             </span>
                           )}
                           {cat?.setup_step === "install_cli" && (
-                            <span className="rounded-full bg-amber-500/12 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                            <span className="rounded-full bg-amber-500/12 px-2 py-0.5 text-meta font-medium text-amber-700 dark:text-amber-300">
                               Not installed
                             </span>
                           )}
+                          {cat?.update_available &&
+                            cat?.setup_step !== "install_cli" && (
+                              <span className="rounded-full bg-amber-500/12 px-2 py-0.5 text-meta font-medium text-amber-700 dark:text-amber-300">
+                                Update available
+                              </span>
+                            )}
                           {cat &&
                             !cat.available &&
                             needsInteractiveLogin(cat.setup_step) && (
-                              <span className="rounded-full bg-amber-500/12 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                              <span className="rounded-full bg-amber-500/12 px-2 py-0.5 text-meta font-medium text-amber-700 dark:text-amber-300">
                                 Needs sign-in
                               </span>
                             )}
                           {cat?.setup_step === "vault_token" && (
-                            <span className="rounded-full bg-amber-500/12 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                            <span className="rounded-full bg-amber-500/12 px-2 py-0.5 text-meta font-medium text-amber-700 dark:text-amber-300">
                               Needs token
                             </span>
                           )}
                         </div>
-                        <div className="mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+                        <div className="mt-0.5 text-meta text-ink-muted truncate">
                           {cat?.status_detail ?? desc.subtitle}
                         </div>
                         {cat && !cat.available && cat.install_command && (
-                          <div className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400">
+                          <div className="mt-1 text-meta text-ink-muted">
                             {cat.install_kind === "automatic" ? (
                               <>Install on this machine: </>
                             ) : (
                               <>Install manually, then reload: </>
                             )}
-                            <code className="rounded bg-zinc-100 dark:bg-zinc-800 px-1 py-0.5 font-mono text-[10px] text-zinc-700 dark:text-zinc-300">
+                            <code className="rounded bg-surface-raised px-1 py-0.5 font-mono text-meta text-ink-secondary">
                               {cat.install_command}
                             </code>
                           </div>
@@ -1300,7 +1540,7 @@ export function ProvidersView({
                           type="button"
                           disabled={connectBusy || installingRail === railId}
                           onClick={() => void handleInstall(railId)}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-500 transition-colors disabled:opacity-50"
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-ui font-medium text-white hover:bg-amber-500 transition-colors disabled:opacity-50"
                         >
                           {installingRail === railId ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1313,6 +1553,31 @@ export function ProvidersView({
                               : "Install first"}
                           </span>
                         </button>
+                      ) : cat?.update_available ? (
+                        <button
+                          type="button"
+                          disabled={connectBusy || installingRail === railId}
+                          title={
+                            cat.cli_version && cat.latest_cli_version
+                              ? `${formatCliVersion(cat.cli_version)} to ${formatCliVersion(cat.latest_cli_version)}`
+                              : cat.latest_cli_version
+                                ? `Latest version: ${formatCliVersion(cat.latest_cli_version)}`
+                                : (cat.update_command ?? undefined)
+                          }
+                          onClick={() => void handleInstall(railId, "update")}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-amber-600/60 px-3 py-1.5 text-ui font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-500/10 transition-colors disabled:opacity-50"
+                        >
+                          {installingRail === railId ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <RefreshCw className="h-3.5 w-3.5" />
+                          )}
+                          <span>
+                            {installingRail === railId
+                              ? "Updating..."
+                              : "Update"}
+                          </span>
+                        </button>
                       ) : cat &&
                         !cat.available &&
                         needsInteractiveLogin(cat.setup_step) ? (
@@ -1320,7 +1585,7 @@ export function ProvidersView({
                           type="button"
                           disabled={connectBusy || loginBusy}
                           onClick={() => void startLoginFlow(railId)}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-500 transition-colors disabled:opacity-50"
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-ui font-medium text-white hover:bg-amber-500 transition-colors disabled:opacity-50"
                         >
                           {loginBusy && loginRail === railId ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1330,7 +1595,9 @@ export function ProvidersView({
                           <span>
                             {loginRail === railId && loginBusy
                               ? "Signing in…"
-                              : "Sign in"}
+                              : railId === "copilot_sdk"
+                                ? "Sign in with GitHub"
+                                : "Sign in"}
                           </span>
                         </button>
                       ) : cat?.setup_step === "install_cli" &&
@@ -1342,7 +1609,7 @@ export function ProvidersView({
                           type="button"
                           disabled
                           title={cat.install_command ?? "Install the CLI manually first"}
-                          className="inline-flex cursor-not-allowed items-center gap-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-100 dark:bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-500 dark:text-zinc-400"
+                          className="inline-flex cursor-not-allowed items-center gap-1.5 rounded-lg border border-line bg-surface-raised px-3 py-1.5 text-ui font-medium text-ink-muted"
                         >
                           <AlertCircle className="h-3.5 w-3.5" />
                           <span>Install manually first</span>
@@ -1352,7 +1619,7 @@ export function ProvidersView({
                           type="button"
                           disabled={connectBusy}
                           onClick={() => beginConnect(railId)}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-500 transition-colors disabled:opacity-50"
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-ui font-medium text-white hover:bg-amber-500 transition-colors disabled:opacity-50"
                         >
                           <KeyRound className="h-3.5 w-3.5" />
                           <span>{isFormOpen ? "Cancel" : "Add token"}</span>
@@ -1362,7 +1629,7 @@ export function ProvidersView({
                           type="button"
                           disabled={connectBusy || loginBusy}
                           onClick={() => void startLoginFlow(railId)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 px-3 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors disabled:opacity-50"
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-line px-3 py-1.5 text-ui font-medium text-ink-secondary hover:bg-surface-raised transition-colors disabled:opacity-50"
                         >
                           <KeyRound className="h-3.5 w-3.5" />
                           <span>Sign in (optional)</span>
@@ -1376,7 +1643,7 @@ export function ProvidersView({
                               ? setConnectingRail(null)
                               : beginConnect(railId)
                           }
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 transition-colors disabled:opacity-50"
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-ui font-medium text-white hover:bg-accent-strong transition-colors disabled:opacity-50"
                         >
                           <Sparkles className="h-3.5 w-3.5" />
                           <span>{isFormOpen ? "Cancel" : "Connect"}</span>
@@ -1387,7 +1654,7 @@ export function ProvidersView({
 
                   {installResultByRail[railId] && (
                     <div
-                      className={`rounded-xl border px-3 py-2.5 text-[11px] whitespace-pre-wrap break-words ${
+                      className={`rounded-xl border px-3 py-2.5 text-meta whitespace-pre-wrap break-words ${
                         installResultByRail[railId]!.ok
                           ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
                           : "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300"
@@ -1400,10 +1667,10 @@ export function ProvidersView({
                           "Install failed."}
                       {installResultByRail[railId]!.output && (
                         <details className="mt-1.5">
-                          <summary className="cursor-pointer text-[10px] opacity-80">
+                          <summary className="cursor-pointer text-meta opacity-80">
                             Installer output
                           </summary>
-                          <pre className="mt-1 max-h-40 overflow-auto rounded bg-black/20 p-2 font-mono text-[10px] whitespace-pre-wrap break-words">
+                          <pre className="mt-1 max-h-40 overflow-auto rounded bg-black/20 p-2 font-mono text-meta whitespace-pre-wrap break-words">
                             {installResultByRail[railId]!.output}
                           </pre>
                         </details>
@@ -1412,22 +1679,27 @@ export function ProvidersView({
                   )}
 
                   {loginRail === railId && (
-                    <div className="rounded-xl border border-sky-500/30 bg-sky-500/5 px-3.5 py-3 space-y-2.5 text-xs">
-                      <p className="text-[11px] text-zinc-600 dark:text-zinc-400">
-                        {cat?.setup_step === "paste_o_auth_code"
-                          ? "Open the Google URL and finish sign-in in the browser. The daemon polls until Antigravity is ready — piped code paste is not supported by this CLI."
-                          : "Open the device URL, enter the code, then wait while the daemon finishes sign-in."}
+                    <div className="rounded-xl border border-accent/30 bg-accent-soft px-3.5 py-3 space-y-2.5 text-ui">
+                      <p className="text-meta text-ink-secondary">
+                        {railId === "copilot_sdk"
+                          ? "1. Open the GitHub link below. 2. Enter the device code and approve access. 3. Stay on this page — sign-in completes automatically and Copilot connects. No token to copy or paste. The signed-in GitHub account needs an active Muse subscription."
+                          : cat?.setup_step === "paste_o_auth_code"
+                            ? "Open the Google URL and finish sign-in in the browser. The daemon polls until Antigravity is ready — piped code paste is not supported by this CLI."
+                            : "Open the device URL, enter the code, then wait while the daemon finishes sign-in."}
                       </p>
+                      {loginDetail && (
+                        <p className="text-meta text-ink-muted">{loginDetail}</p>
+                      )}
                       {loginUrl && (
                         <div>
-                          <div className="text-[10px] font-medium text-zinc-500 dark:text-zinc-400 mb-0.5">
+                          <div className="text-meta font-medium text-ink-muted mb-0.5">
                             Authorization URL
                           </div>
                           <a
                             href={loginUrl}
                             target="_blank"
                             rel="noreferrer"
-                            className="break-all font-mono text-[11px] text-sky-700 dark:text-sky-300 underline"
+                            className="break-all font-mono text-meta text-accent underline"
                           >
                             {loginUrl}
                           </a>
@@ -1435,20 +1707,52 @@ export function ProvidersView({
                       )}
                       {loginUserCode && (
                         <div>
-                          <div className="text-[10px] font-medium text-zinc-500 dark:text-zinc-400 mb-0.5">
+                          <div className="text-meta font-medium text-ink-muted mb-0.5">
                             Device code
                           </div>
-                          <code className="rounded bg-zinc-100 dark:bg-zinc-800 px-2 py-1 font-mono text-sm tracking-wide">
-                            {loginUserCode}
-                          </code>
+                          <div className="flex items-center gap-2">
+                            <code className="rounded bg-surface-raised px-2 py-1 font-mono text-sm tracking-wide">
+                              {loginUserCode}
+                            </code>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                void navigator.clipboard
+                                  ?.writeText(loginUserCode)
+                                  .then(() => setCodeCopied(true))
+                                  .catch(() => {});
+                              }}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-line px-2.5 py-1 text-meta font-medium text-ink-secondary hover:bg-surface-raised transition-colors"
+                            >
+                              {codeCopied ? (
+                                <Check className="h-3.5 w-3.5" />
+                              ) : (
+                                <Copy className="h-3.5 w-3.5" />
+                              )}
+                              <span>{codeCopied ? "Copied" : "Copy code"}</span>
+                            </button>
+                          </div>
                         </div>
                       )}
                       {loginError && (
-                        <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300">
+                        <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-meta text-rose-700 dark:text-rose-300">
                           {loginError}
                         </div>
                       )}
                       <div className="flex justify-end gap-2">
+                        {railId === "copilot_sdk" && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setConnectingRail(railId);
+                              setApiKeyInput("");
+                              setShowKeyText(false);
+                            }}
+                            className="rounded-lg border border-line px-3 py-1.5 text-ui font-medium text-ink-secondary"
+                          >
+                            Paste a token instead
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => {
@@ -1461,8 +1765,12 @@ export function ProvidersView({
                             }
                             setLoginRail(null);
                             setLoginSessionId(null);
+                            setLoginDetail(null);
+                            setLoginUrl(null);
+                            setLoginUserCode(null);
+                            setCodeCopied(false);
                           }}
-                          className="rounded-lg border border-zinc-300 dark:border-zinc-700 px-3 py-1.5 text-xs font-medium"
+                          className="rounded-lg border border-line px-3 py-1.5 text-ui font-medium"
                         >
                           Cancel
                         </button>
@@ -1472,14 +1780,15 @@ export function ProvidersView({
 
                   {/* Inline Connect Drawer for API Key Providers */}
                   {isFormOpen && (
-                    <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/90 dark:bg-zinc-950/70 p-3.5 space-y-3 text-xs">
+                    <div className="rounded-xl border border-line bg-surface-raised p-3.5 space-y-3 text-ui">
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <div>
-                          <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                          <label className="block text-meta font-medium text-ink-secondary mb-1">
                             <span className="inline-flex items-center gap-1">
                               <KeyRound className="h-3 w-3 text-amber-500" />
                               <span>
-                                API Key ({desc.vaultKeyName ?? "api_key"})
+                                {railId === "copilot_sdk" ? "GitHub token" : "API Key"} (
+                                {desc.vaultKeyName ?? "api_key"})
                               </span>
                             </span>
                           </label>
@@ -1489,13 +1798,13 @@ export function ProvidersView({
                               value={apiKeyInput}
                               onChange={(e) => setApiKeyInput(e.target.value)}
                               placeholder={`Paste ${desc.vaultKeyName ?? "API key"}...`}
-                              className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 pl-2.5 pr-8 py-1.5 font-mono text-xs text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-sky-500/40"
+                              className="w-full rounded-lg border border-line bg-surface pl-2.5 pr-8 py-1.5 font-mono text-ui text-ink focus:outline-none focus:ring-2 focus:ring-accent/40"
                             />
                             <button
                               type="button"
                               onClick={() => setShowKeyText((v) => !v)}
                               aria-label="Toggle API key visibility"
-                              className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-600"
+                              className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-muted hover:text-ink-secondary"
                             >
                               {showKeyText ? (
                                 <EyeOff className="h-3.5 w-3.5" />
@@ -1508,7 +1817,7 @@ export function ProvidersView({
 
                         {railId === "token_harbor" && (
                           <div>
-                            <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                            <label className="block text-meta font-medium text-ink-secondary mb-1">
                               Wire Protocol
                             </label>
                             <select
@@ -1522,7 +1831,7 @@ export function ProvidersView({
                                     : "https://tokenharbor.ai/v1"
                                 );
                               }}
-                              className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 text-xs text-zinc-900 dark:text-zinc-100"
+                              className="w-full rounded-lg border border-line bg-surface px-2.5 py-1.5 text-ui text-ink"
                             >
                               <option value="open_ai">
                                 OpenAI-Compatible (/v1)
@@ -1536,7 +1845,7 @@ export function ProvidersView({
 
                         {railId === "open_ai_compat" && (
                           <div>
-                            <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">
+                            <label className="block text-meta font-medium text-ink-secondary mb-1">
                               Base URL
                             </label>
                             <input
@@ -1544,24 +1853,26 @@ export function ProvidersView({
                               value={connectBaseUrl}
                               onChange={(e) => setConnectBaseUrl(e.target.value)}
                               placeholder="https://api.openai.com/v1"
-                              className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 font-mono text-xs text-zinc-900 dark:text-zinc-100"
+                              className="w-full rounded-lg border border-line bg-surface px-2.5 py-1.5 font-mono text-ui text-ink"
                             />
                           </div>
                         )}
                       </div>
 
                       {connectError && (
-                        <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300">
+                        <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-meta text-rose-700 dark:text-rose-300">
                           {connectError}
                         </div>
                       )}
 
                       {railId === "copilot_sdk" && (
-                        <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                          Copilot needs a GitHub credential, not a download: it is
-                          built into the daemon. A Copilot user access token works;
-                          a GitHub App installation token from this host is
-                          rejected by the API.
+                        <p className="text-meta text-ink-muted">
+                          Fastest path: use Sign in with GitHub above — the daemon
+                          runs the device flow and stores the token in the Vault
+                          for you. Manual fallback: paste a Copilot user access
+                          token (for example the output of gh auth token on this
+                          machine). A GitHub App installation token is rejected
+                          by the Copilot API.
                         </p>
                       )}
 
@@ -1569,7 +1880,7 @@ export function ProvidersView({
                         <button
                           type="button"
                           onClick={() => setConnectingRail(null)}
-                          className="rounded-lg border border-zinc-300 dark:border-zinc-700 px-3 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-300"
+                          className="rounded-lg border border-line px-3 py-1.5 text-ui font-medium text-ink-secondary"
                         >
                           Cancel
                         </button>
@@ -1577,7 +1888,7 @@ export function ProvidersView({
                           type="button"
                           disabled={connectBusy}
                           onClick={() => void submitConnectForm(railId)}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900 dark:bg-zinc-100 px-3.5 py-1.5 text-xs font-medium text-white dark:text-zinc-900 hover:opacity-90 disabled:opacity-50"
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-ink px-3.5 py-1.5 text-ui font-medium text-canvas hover:opacity-90 disabled:opacity-50"
                         >
                           {connectBusy && (
                             <Loader2 className="h-3.5 w-3.5 animate-spin" />

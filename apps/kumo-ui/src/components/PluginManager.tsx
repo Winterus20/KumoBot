@@ -41,7 +41,7 @@ const STATUS_STYLES: Record<PluginStatus, { label: string; classes: string }> = 
   disabled: {
     label: "Disabled",
     classes:
-      "bg-zinc-200 text-zinc-700 dark:bg-zinc-800 dark:text-zinc-400 border-zinc-300 dark:border-zinc-700",
+      "bg-surface-raised text-ink-muted border-line",
   },
   error: {
     label: "Error",
@@ -112,15 +112,15 @@ export function PluginManager({
     <div className="p-4 sm:p-6 max-w-6xl mx-auto space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
-          <h2 className="text-base font-semibold tracking-tight text-zinc-900 dark:text-zinc-100">
+          <h2 className="text-base font-semibold tracking-tight text-ink">
             Luau Plugin Manager
           </h2>
-          <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+          <p className="text-ui text-ink-muted mt-0.5">
             Sandboxed <code>mlua</code> plugins with <code>kumo.toml</code>{" "}
             capability manifests and instant hot-reload.
           </p>
         </div>
-        <span className="rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-100 dark:bg-zinc-900 px-3 py-1 text-xs font-mono text-zinc-700 dark:text-zinc-300">
+        <span className="rounded-lg border border-line bg-surface-raised px-3 py-1 text-ui font-mono text-ink-secondary">
           {plugins.filter((p) => p.status === "active").length} / {plugins.length}{" "}
           active
         </span>
@@ -128,7 +128,7 @@ export function PluginManager({
 
       {actionMsg && (
         <div
-          className={`flex items-center gap-2 rounded-xl border px-3.5 py-2.5 text-xs ${
+          className={`flex items-center gap-2 rounded-xl border px-3.5 py-2.5 text-ui ${
             actionMsg.ok
               ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
               : "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300"
@@ -143,8 +143,8 @@ export function PluginManager({
         </div>
       )}
 
-      {/* Plugin cards */}
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+      {/* Plugin rows */}
+      <div className="rounded-card border border-line bg-surface divide-y divide-line overflow-hidden">
         {plugins.map((plugin) => {
           const statusMeta = STATUS_STYLES[plugin.status];
           const busy = busyPluginId === plugin.id;
@@ -153,29 +153,29 @@ export function PluginManager({
           return (
             <article
               key={plugin.id}
-              className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 p-4 sm:p-5 space-y-4 shadow-xs"
+              className="p-4 sm:p-5 space-y-4"
             >
               <div className="flex flex-wrap items-start justify-between gap-3">
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
-                    <Puzzle className="h-4 w-4 text-sky-500 shrink-0" />
-                    <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                    <Puzzle className="h-4 w-4 text-accent shrink-0" />
+                    <h3 className="text-sm font-semibold text-ink">
                       {plugin.name}
                     </h3>
-                    <span className="font-mono text-[11px] text-zinc-400">
+                    <span className="font-mono text-meta text-ink-muted">
                       v{plugin.version}
                     </span>
                     <span
-                      className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-medium ${statusMeta.classes}`}
+                      className={`inline-flex items-center rounded-full border px-2 py-0.5 text-meta font-medium ${statusMeta.classes}`}
                     >
                       {statusMeta.label}
                     </span>
                   </div>
-                  <p className="text-[11px] font-mono text-zinc-500 mt-0.5">
+                  <p className="text-meta font-mono text-ink-muted mt-0.5">
                     id: {plugin.id}
                   </p>
                   {plugin.description && (
-                    <p className="text-xs text-zinc-600 dark:text-zinc-400 mt-2">
+                    <p className="text-ui text-ink-secondary mt-2">
                       {plugin.description}
                     </p>
                   )}
@@ -187,7 +187,7 @@ export function PluginManager({
                       type="button"
                       disabled={busy}
                       onClick={() => void handleApprove(plugin.id)}
-                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-ui font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
                     >
                       {busy ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -201,7 +201,7 @@ export function PluginManager({
                     type="button"
                     disabled={busy}
                     onClick={() => void handleReload(plugin.id)}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-3 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50"
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface-raised px-3 py-1.5 text-ui font-medium text-ink-secondary hover:bg-surface-raised disabled:opacity-50"
                   >
                     <RefreshCw
                       className={`h-3.5 w-3.5 ${busy ? "animate-spin" : ""}`}
@@ -212,47 +212,47 @@ export function PluginManager({
               </div>
 
               {plugin.error_message && (
-                <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs font-mono text-rose-700 dark:text-rose-300">
+                <div className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-ui font-mono text-rose-700 dark:text-rose-300">
                   {plugin.error_message}
                 </div>
               )}
 
               {/* Resource limits */}
-              <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-zinc-600 dark:text-zinc-400">
-                <span className="inline-flex items-center gap-1 rounded-md bg-zinc-100 dark:bg-zinc-800 px-2 py-1">
-                  <HardDrive className="h-3 w-3 text-sky-500" />
+              <div className="flex flex-wrap items-center gap-2 text-meta font-mono text-ink-secondary">
+                <span className="inline-flex items-center gap-1 rounded-md bg-surface-raised px-2 py-1">
+                  <HardDrive className="h-3 w-3 text-accent" />
                   {plugin.limits.memory_mb} MB RAM
                 </span>
-                <span className="inline-flex items-center gap-1 rounded-md bg-zinc-100 dark:bg-zinc-800 px-2 py-1">
+                <span className="inline-flex items-center gap-1 rounded-md bg-surface-raised px-2 py-1">
                   <Cpu className="h-3 w-3 text-amber-500" />
                   {plugin.limits.cpu_ms_per_call} ms/call
                 </span>
-                <span className="inline-flex items-center gap-1 rounded-md bg-zinc-100 dark:bg-zinc-800 px-2 py-1">
+                <span className="inline-flex items-center gap-1 rounded-md bg-surface-raised px-2 py-1">
                   <LayoutGrid className="h-3 w-3 text-emerald-500" />
                   ui: {String(perms.ui)}
                 </span>
               </div>
 
               {/* kumo.toml permission manifest inspector */}
-              <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-950/60 p-3 space-y-2 text-xs">
-                <div className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500">
+              <div className="rounded-xl border border-line bg-surface-raised p-3 space-y-2 text-ui">
+                <div className="text-meta font-semibold uppercase tracking-wider text-ink-muted">
                   kumo.toml Permission Manifest
                 </div>
 
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-meta">
                   <div>
-                    <span className="text-zinc-500">hooks:</span>{" "}
-                    <span className="font-mono text-zinc-800 dark:text-zinc-200">
+                    <span className="text-ink-muted">hooks:</span>{" "}
+                    <span className="font-mono text-ink">
                       {perms.hooks.length > 0 ? perms.hooks.join(", ") : "none"}
                     </span>
                   </div>
                   <div>
-                    <span className="text-zinc-500">override_hooks:</span>{" "}
+                    <span className="text-ink-muted">override_hooks:</span>{" "}
                     <span
                       className={`font-mono ${
                         perms.override_hooks.length > 0
                           ? "text-amber-600 dark:text-amber-300 font-semibold"
-                          : "text-zinc-800 dark:text-zinc-200"
+                          : "text-ink"
                       }`}
                     >
                       {perms.override_hooks.length > 0
@@ -261,22 +261,22 @@ export function PluginManager({
                     </span>
                   </div>
                   <div>
-                    <span className="text-zinc-500">kv:</span>{" "}
-                    <span className="font-mono text-zinc-800 dark:text-zinc-200">
+                    <span className="text-ink-muted">kv:</span>{" "}
+                    <span className="font-mono text-ink">
                       {perms.kv}
                     </span>
                   </div>
                   <div>
-                    <span className="text-zinc-500">memory:</span>{" "}
-                    <span className="font-mono text-zinc-800 dark:text-zinc-200">
+                    <span className="text-ink-muted">memory:</span>{" "}
+                    <span className="font-mono text-ink">
                       {perms.memory}
                     </span>
                   </div>
                   <div className="sm:col-span-2 flex items-start gap-1.5">
-                    <Globe className="h-3.5 w-3.5 text-zinc-400 shrink-0 mt-0.5" />
+                    <Globe className="h-3.5 w-3.5 text-ink-muted shrink-0 mt-0.5" />
                     <div>
-                      <span className="text-zinc-500">http_domains:</span>{" "}
-                      <span className="font-mono text-zinc-800 dark:text-zinc-200">
+                      <span className="text-ink-muted">http_domains:</span>{" "}
+                      <span className="font-mono text-ink">
                         {perms.http_domains.length > 0
                           ? perms.http_domains.join(", ")
                           : "none"}
@@ -284,10 +284,10 @@ export function PluginManager({
                     </div>
                   </div>
                   <div className="sm:col-span-2 flex items-start gap-1.5">
-                    <KeyRound className="h-3.5 w-3.5 text-zinc-400 shrink-0 mt-0.5" />
+                    <KeyRound className="h-3.5 w-3.5 text-ink-muted shrink-0 mt-0.5" />
                     <div>
-                      <span className="text-zinc-500">secrets (boundary):</span>{" "}
-                      <span className="font-mono text-zinc-800 dark:text-zinc-200">
+                      <span className="text-ink-muted">secrets (boundary):</span>{" "}
+                      <span className="font-mono text-ink">
                         {perms.secrets.length > 0
                           ? perms.secrets.join(", ")
                           : "none"}
@@ -304,16 +304,16 @@ export function PluginManager({
                   {plugin.registered_tools.map((tool) => (
                     <span
                       key={tool}
-                      className="inline-flex items-center gap-1 rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 px-2 py-0.5 text-[11px] font-mono text-zinc-700 dark:text-zinc-300"
+                      className="inline-flex items-center gap-1 rounded-md border border-line bg-surface px-2 py-0.5 text-meta font-mono text-ink-secondary"
                     >
-                      <Wrench className="h-3 w-3 text-sky-500" />
+                      <Wrench className="h-3 w-3 text-accent" />
                       {tool}
                     </span>
                   ))}
                   {plugin.registered_panels.map((panel) => (
                     <span
                       key={panel}
-                      className="inline-flex items-center gap-1 rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 px-2 py-0.5 text-[11px] font-mono text-zinc-700 dark:text-zinc-300"
+                      className="inline-flex items-center gap-1 rounded-md border border-line bg-surface px-2 py-0.5 text-meta font-mono text-ink-secondary"
                     >
                       <LayoutGrid className="h-3 w-3 text-emerald-500" />
                       {panel}
@@ -327,14 +327,14 @@ export function PluginManager({
       </div>
 
       {/* Live plugin log stream */}
-      <section className="rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 overflow-hidden shadow-xs">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-zinc-200 dark:border-zinc-800 px-4 py-3">
+      <section className="rounded-card border border-line bg-surface overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3">
           <div className="flex items-center gap-2">
-            <Terminal className="h-4 w-4 text-sky-500" />
-            <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+            <Terminal className="h-4 w-4 text-accent" />
+            <h3 className="text-sm font-semibold text-ink">
               Live Plugin Log Stream
             </h3>
-            <span className="rounded bg-zinc-100 dark:bg-zinc-800 px-1.5 py-0.5 text-[10px] font-mono text-zinc-500">
+            <span className="rounded bg-surface-raised px-1.5 py-0.5 text-meta font-mono text-ink-muted">
               {filteredLogs.length}
             </span>
           </div>
@@ -343,7 +343,7 @@ export function PluginManager({
             value={logPluginFilter}
             onChange={(e) => setLogPluginFilter(e.target.value)}
             aria-label="Filter logs by plugin"
-            className="rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 px-2.5 py-1 text-xs text-zinc-700 dark:text-zinc-300 focus:outline-none"
+            className="rounded-lg border border-line bg-surface-raised px-2.5 py-1 text-ui text-ink-secondary focus:outline-none"
           >
             <option value="all">All Plugins</option>
             {plugins.map((p) => (
@@ -354,9 +354,9 @@ export function PluginManager({
           </select>
         </div>
 
-        <div className="max-h-72 overflow-y-auto divide-y divide-zinc-100 dark:divide-zinc-800/70 bg-zinc-50/60 dark:bg-zinc-950/60 font-mono text-xs">
+        <div className="max-h-72 overflow-y-auto divide-y divide-line bg-surface-raised font-mono text-ui">
           {filteredLogs.length === 0 ? (
-            <div className="p-6 text-center text-zinc-500">
+            <div className="p-6 text-center text-ink-muted">
               No plugin log entries yet.
             </div>
           ) : (
@@ -373,18 +373,18 @@ export function PluginManager({
                   key={`${entry.created_at}-${idx}`}
                   className="px-4 py-2 flex flex-wrap sm:flex-nowrap items-baseline gap-2"
                 >
-                  <span className="text-[11px] text-zinc-400 shrink-0">
+                  <span className="text-meta text-ink-muted shrink-0">
                     {entry.created_at}
                   </span>
                   <span
-                    className={`text-[11px] font-semibold uppercase w-12 shrink-0 ${lvlClass}`}
+                    className={`text-meta font-semibold uppercase w-12 shrink-0 ${lvlClass}`}
                   >
                     {entry.level}
                   </span>
-                  <span className="text-[11px] text-sky-600 dark:text-sky-400 shrink-0">
+                  <span className="text-meta text-accent shrink-0">
                     [{entry.plugin_id}]
                   </span>
-                  <span className="text-zinc-800 dark:text-zinc-200 break-words">
+                  <span className="text-ink break-words">
                     {entry.message}
                   </span>
                 </div>

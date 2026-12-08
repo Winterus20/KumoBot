@@ -76,7 +76,7 @@ export const RAIL_DESCRIPTORS: Record<ProviderRailId, RailDescriptor> = {
     authKind: "acp_cli",
     defaultBaseUrl: null,
     defaultModel: "auto",
-    vaultKeyName: null,
+    vaultKeyName: "opencode_api_key",
     supportsEffort: true,
     supportsSandbox: false,
     supportsWireProtocol: false,

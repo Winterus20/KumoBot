@@ -104,7 +104,7 @@ export function BotAvatar({
     return (
       <div
         ref={hostRef}
-        className={`inline-flex shrink-0 overflow-hidden rounded-2xl ${className}`}
+        className={`inline-flex shrink-0 overflow-hidden rounded-xl ${className}`}
         style={{ width: size, height: size }}
         aria-label={name ?? definition.name}
       />

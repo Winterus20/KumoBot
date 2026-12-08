@@ -1,40 +1,31 @@
-import { useEffect, useState } from "react";
-import {
-  Menu,
-  Monitor,
-  Moon,
-  RefreshCw,
-  Smartphone,
-  Sun,
-  Wifi,
-  WifiOff,
-} from "lucide-react";
-import { Atmosphere } from "./components/Atmosphere";
+import { useEffect, useRef, useState } from "react";
+import { Loader2 } from "lucide-react";
+import { MobilePreviewFrame } from "./components/MobilePreviewFrame";
 import { ApprovalCenter } from "./components/ApprovalCenter";
 import { BotsSettingsView } from "./components/BotsSettingsView";
+import { BotAvatar } from "./components/BotAvatar";
 import { ChatView } from "./components/ChatView";
-import { MobilePreviewFrame } from "./components/MobilePreviewFrame";
 import { PluginManager } from "./components/PluginManager";
 import { ProvidersView } from "./components/ProvidersView";
 import { SduiRenderer } from "./components/SduiRenderer";
-import { Sidebar, type NavTab } from "./components/Sidebar";
-import {
-  GlassButton,
-  GlassButtonGroup,
-  GlassButtonGroupItem,
-  GlassButtonGroupSeparator,
-} from "./components/liquid-glass";
+import { SettingsView, type ThemeChoice } from "./components/SettingsView";
+import { AppShell, type StatusTone } from "./ui/AppShell";
+import { Rail, type NavTab, type RailBadge } from "./ui/Rail";
+import { SessionList } from "./ui/SessionList";
+import { CommandPalette } from "./ui/CommandPalette";
 import { useKumoStore } from "./hooks/useKumoStore";
 import {
   loadMobilePreview,
-  loadThemeMode,
+  loadNavState,
   saveMobilePreview,
-  saveThemeMode,
-  type ThemeMode,
+  saveNavState,
 } from "./lib/storage";
+import { usePwaInstall } from "./lib/usePwaInstall";
+import { withViewTransition } from "./lib/viewTransition";
+import { InstallBanner } from "./components/InstallBanner";
 
 const TAB_TITLES: Record<NavTab, string> = {
-  chat: "Chat Workspace",
+  chat: "Chat",
   providers: "Providers",
   approvals: "Approval Center",
   plugins: "Plugin Manager",
@@ -42,30 +33,93 @@ const TAB_TITLES: Record<NavTab, string> = {
   settings: "Bots & Settings",
 };
 
-export default function App() {
-  const store = useKumoStore();
-  const [activeTab, setActiveTab] = useState<NavTab>("chat");
-  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
-  const [theme, setTheme] = useState<ThemeMode>(() => loadThemeMode());
-  const [mobilePreview, setMobilePreview] = useState<boolean>(() =>
-    loadMobilePreview()
+/* Theme choice: "system" follows prefers-color-scheme. Persisted under the
+   key the index.html bootstrap script reads ("kumo_ui_theme_choice_v1"); the
+   legacy "kumo_ui_theme_v1" value is honored as a fallback on first run. */
+const THEME_CHOICE_KEY = "kumo_ui_theme_choice_v1";
+const LEGACY_THEME_KEY = "kumo_ui_theme_v1";
+
+function loadThemeChoice(): ThemeChoice {
+  try {
+    const raw = localStorage.getItem(THEME_CHOICE_KEY);
+    if (raw === "system" || raw === "dark" || raw === "light") return raw;
+    const legacy = localStorage.getItem(LEGACY_THEME_KEY);
+    if (legacy === "dark" || legacy === "light") return legacy;
+  } catch {
+    // Ignore storage errors
+  }
+  return "system";
+}
+
+function saveThemeChoice(choice: ThemeChoice): void {
+  try {
+    localStorage.setItem(THEME_CHOICE_KEY, choice);
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function useSystemPrefersDark(): boolean {
+  const [prefersDark, setPrefersDark] = useState(
+    () => window.matchMedia("(prefers-color-scheme: dark)").matches
   );
 
   useEffect(() => {
-    document.documentElement.classList.toggle("dark", theme === "dark");
-    saveThemeMode(theme);
-  }, [theme]);
+    const query = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = (event: MediaQueryListEvent) =>
+      setPrefersDark(event.matches);
+    query.addEventListener("change", onChange);
+    return () => query.removeEventListener("change", onChange);
+  }, []);
 
-  const toggleTheme = () => {
-    setTheme((prev) => (prev === "dark" ? "light" : "dark"));
+  return prefersDark;
+}
+
+export default function App() {
+  const store = useKumoStore();
+  // Restored once at mount: the tab comes straight back; the session id is
+  // only applied after the daemon list confirms it still exists (below).
+  const [initialNav] = useState(loadNavState);
+  const [activeTab, setActiveTab] = useState<NavTab>(initialNav.tab);
+  const navRestoredRef = useRef(false);
+  const navTouchedRef = useRef(false);
+  const pwa = usePwaInstall();
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [themeChoice, setThemeChoice] = useState<ThemeChoice>(() =>
+    loadThemeChoice()
+  );
+  const [mobilePreview, setMobilePreview] = useState<boolean>(() => loadMobilePreview());
+  const prefersDark = useSystemPrefersDark();
+
+  const resolvedTheme =
+    themeChoice === "system" ? (prefersDark ? "dark" : "light") : themeChoice;
+
+  useEffect(() => {
+    document.documentElement.classList.toggle("dark", resolvedTheme === "dark");
+  }, [resolvedTheme]);
+
+  useEffect(() => {
+    saveThemeChoice(themeChoice);
+  }, [themeChoice]);
+
+  const switchToTab = (tab: NavTab) => {
+    if (tab === activeTab) {
+      setActiveTab(tab);
+      return;
+    }
+    withViewTransition(() => setActiveTab(tab));
   };
 
-  const toggleMobilePreview = () => {
-    setMobilePreview((prev) => {
-      const next = !prev;
-      saveMobilePreview(next);
-      return next;
-    });
+  const handleSelectTab = (tab: NavTab) => {
+    switchToTab(tab);
+    setMobileDrawerOpen(false);
+  };
+
+  const handleSelectSession = (sessionId: string) => {
+    navTouchedRef.current = true;
+    store.setActiveSessionId(sessionId);
+    switchToTab("chat");
+    setMobileDrawerOpen(false);
   };
 
   const activeSession =
@@ -91,10 +145,72 @@ export default function App() {
 
   const primaryBot =
     store.bots.find((b) => b.is_primary) ?? store.bots[0] ?? null;
+  const sessionBot = activeSession
+    ? store.bots.find((b) => b.id === activeSession.bot_id) ?? null
+    : null;
 
   const handleCreateSession = () => {
     if (!primaryBot) return;
+    navTouchedRef.current = true;
     void store.createSession(primaryBot.id);
+    switchToTab("chat");
+    setMobileDrawerOpen(false);
+  };
+
+  // Persist tab + session so a reload/reopen lands where the user left
+  // off. The initialNav session id is the fallback while the store still
+  // has no active session (connecting), so boot never wipes the saved id.
+  useEffect(() => {
+    saveNavState({
+      tab: activeTab,
+      sessionId: store.activeSessionId ?? initialNav.sessionId,
+    });
+  }, [activeTab, store.activeSessionId, initialNav.sessionId]);
+
+  // Restore the saved session once the daemon list is available, unless
+  // the user already picked one. Unknown ids (other daemon, deleted
+  // session, demo/live mismatch) keep the store default selection.
+  useEffect(() => {
+    if (navRestoredRef.current || navTouchedRef.current) return;
+    if (store.sessions.length === 0) return;
+    navRestoredRef.current = true;
+    const savedId = initialNav.sessionId;
+    if (savedId && store.sessions.some((s) => s.id === savedId)) {
+      store.setActiveSessionId(savedId);
+    }
+  }, [store.sessions, initialNav.sessionId, store]);
+
+  // Expose display mode for CSS hooks / debugging.
+  useEffect(() => {
+    document.documentElement.dataset.displayMode = pwa.isStandalone
+      ? "standalone"
+      : "browser";
+  }, [pwa.isStandalone]);
+
+  // App-shell shortcuts. Ctrl+Alt+N creates a session - Ctrl+N is reserved
+  // by browsers for a new window and never reaches the page. Esc closes
+  // the mobile drawer (the command palette handles its own Esc).
+  const createSessionRef = useRef(handleCreateSession);
+  createSessionRef.current = handleCreateSession;
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setMobileDrawerOpen(false);
+        return;
+      }
+      const modified = event.ctrlKey || event.metaKey;
+      if (modified && event.altKey && event.key.toLowerCase() === "n") {
+        event.preventDefault();
+        createSessionRef.current();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, []);
+
+  const handleMobilePreviewChange = (enabled: boolean) => {
+    setMobilePreview(enabled);
+    saveMobilePreview(enabled);
   };
 
   const liveConnected =
@@ -102,228 +218,242 @@ export default function App() {
   const connecting =
     store.daemonMode === "connecting" || store.wsStatus === "reconnecting";
 
-  const statusLabel = liveConnected
-    ? "Live"
+  const statusTone: StatusTone = liveConnected
+    ? "live"
     : connecting
-      ? "Wait"
-      : "Demo";
+      ? "wait"
+      : "offline";
+  const statusLabel = liveConnected ? "Live" : connecting ? "Connecting" : "Demo";
+  const statusDetail =
+    store.lastError ??
+    "WS: " +
+      store.wsStatus +
+      " (attempt " +
+      store.wsAttempt +
+      ") · cursor #" +
+      store.eventCursor;
 
-  const workspaceShell = (
-    <Atmosphere className="relative flex-1 min-h-0 h-full text-slate-800 dark:text-zinc-100">
-      {/* OpenBot window: 8px inset, 4px slab gap */}
-      <div className="relative flex flex-1 min-h-0 h-full gap-1 p-2">
-        <Sidebar
-          activeTab={activeTab}
-          onSelectTab={setActiveTab}
-          sessions={store.sessions}
-          activeSessionId={store.activeSessionId}
-          onSelectSession={store.setActiveSessionId}
-          onCreateSession={handleCreateSession}
-          bots={store.bots}
-          connectedProvidersCount={store.providerPrefs.connectedRails.length}
-          pendingApprovalsCount={pendingApprovalsCount}
-          pendingPluginsCount={pendingPluginsCount}
-          panelsCount={store.panels.length}
-          daemonMode={store.daemonMode}
-          mobileDrawerOpen={mobileDrawerOpen}
-          onCloseMobileDrawer={() => setMobileDrawerOpen(false)}
-          forceCompactLayout={mobilePreview}
-        />
+  const railBadges: Partial<Record<NavTab, RailBadge>> = {
+    providers:
+      store.providerPrefs.connectedRails.length > 0
+        ? { count: store.providerPrefs.connectedRails.length, tone: "accent" }
+        : undefined,
+    approvals:
+      pendingApprovalsCount > 0
+        ? { count: pendingApprovalsCount, tone: "amber" }
+        : undefined,
+    plugins:
+      pendingPluginsCount > 0
+        ? { count: pendingPluginsCount, tone: "amber" }
+        : undefined,
+    panels:
+      store.panels.length > 0
+        ? { count: store.panels.length, tone: "accent" }
+        : undefined,
+  };
 
-        <div className="kumo-slab flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
-          {/* 40px glass controls in a quiet 56px bar — glass only on controls */}
-          <header className="shrink-0 h-14 px-4 sm:px-6 flex items-center gap-3">
-            <div className="flex items-center gap-3 min-w-0">
-              <GlassButton
-                size="md"
-                tint={0.35}
-                aria-label="Open navigation"
-                className={`${mobilePreview ? "" : "lg:hidden"} w-10 !px-0`}
-                icon={<Menu />}
-                onClick={() => setMobileDrawerOpen(true)}
-              />
-              <div className="min-w-0">
-                <p className="text-[11px] font-medium uppercase tracking-[0.14em] text-slate-500 dark:text-zinc-500">
-                  KumoBot
-                </p>
-                <h1 className="text-[15px] font-semibold tracking-tight text-slate-900 dark:text-zinc-50 truncate">
-                  {TAB_TITLES[activeTab]}
-                </h1>
-              </div>
-            </div>
+  const headerTitle =
+    activeTab === "chat"
+      ? activeSession?.title || TAB_TITLES.chat
+      : TAB_TITLES[activeTab];
 
-            <div className="ml-auto flex items-center gap-2 shrink-0">
-              <GlassButton
-                size="md"
-                tint={0.3}
-                material={liveConnected ? "clear" : "tinted"}
-                className={
-                  liveConnected
-                    ? ""
-                    : connecting
-                      ? "bg-amber-500 text-white"
-                      : "bg-slate-900 text-white dark:bg-zinc-100 dark:text-zinc-900"
-                }
-                icon={
-                  liveConnected ? (
-                    <Wifi />
-                  ) : connecting ? (
-                    <RefreshCw />
-                  ) : (
-                    <WifiOff />
-                  )
-                }
-                iconPosition="start"
-                title={
-                  store.lastError ??
-                  `WS: ${store.wsStatus} (attempt ${store.wsAttempt}) · cursor #${store.eventCursor}`
-                }
-                onClick={store.reconnectDaemon}
-              >
-                {statusLabel}
-              </GlassButton>
+  const modelLabel =
+    activeTab === "chat"
+      ? (sessionBot?.name ?? primaryBot?.name ?? undefined)
+      : undefined;
 
-              <GlassButtonGroup
-                aria-label="Workspace controls"
-                size="md"
-                material="clear"
-                className="hidden md:inline-flex"
-              >
-                <GlassButtonGroupItem
-                  aria-label={
-                    mobilePreview ? "Exit mobile preview" : "Open 390px preview"
-                  }
-                  aria-pressed={mobilePreview}
-                  onClick={toggleMobilePreview}
-                >
-                  {mobilePreview ? <Monitor /> : <Smartphone />}
-                </GlassButtonGroupItem>
-                <GlassButtonGroupSeparator />
-                <GlassButtonGroupItem
-                  aria-label="Toggle color theme"
-                  onClick={toggleTheme}
-                >
-                  {theme === "dark" ? <Sun /> : <Moon />}
-                </GlassButtonGroupItem>
-              </GlassButtonGroup>
+  const railLogo = primaryBot ? (
+    <BotAvatar
+      botId={primaryBot.id}
+      name={primaryBot.name}
+      appearance={primaryBot.appearance}
+      size={28}
+    />
+  ) : null;
 
-              <GlassButton
-                size="md"
-                tint={0.3}
-                aria-label="Toggle color theme"
-                className="md:hidden w-10 !px-0"
-                icon={theme === "dark" ? <Sun /> : <Moon />}
-                onClick={toggleTheme}
-              />
-            </div>
-          </header>
-
-          <main className="flex-1 min-h-0 flex flex-col overflow-y-auto">
-            {activeTab === "chat" && (
-              <ChatView
-                session={activeSession}
-                bots={store.bots}
-                providers={store.providers}
-                providerPrefs={store.providerPrefs}
-                messages={activeMessages}
-                activeTurn={activeTurn}
-                messageModels={store.messageModels}
-                sessionApprovals={sessionApprovals}
-                optimisticApprovalIds={store.optimisticApprovalIds}
-                telemetry={store.telemetry}
-                onCreateSession={(botId) => void store.createSession(botId)}
-                onSendMessage={store.sendMessage}
-                onCancelTurn={store.cancelTurn}
-                onDecideApproval={store.decideApproval}
-                onUpdateBot={store.updateBot}
-                onListProviderModels={store.listProviderModels}
-                onTestProvider={store.testProvider}
-                onSetVaultKey={store.setVaultKey}
-                onOpenProviders={() => setActiveTab("providers")}
-                onOpenSettings={() => setActiveTab("settings")}
-              />
-            )}
-
-            {activeTab === "providers" && (
-              <ProvidersView
-                providers={store.providers}
-                providerPrefs={store.providerPrefs}
-                primaryBot={primaryBot}
-                onConnectProvider={store.connectProviderRail}
-                onDisconnectProvider={store.disconnectProviderRail}
-                onInstallProvider={store.installProviderRail}
-                onProviderLogin={store.providerLoginRail}
-                onToggleModel={store.toggleModelSelection}
-                onSetSelectedModels={store.setSelectedModelsForRail}
-                onUpdateRailConfig={store.updateProviderRailConfig}
-                onListProviderModels={store.listProviderModels}
-                onTestProvider={store.testProvider}
-                onUpdateBot={store.updateBot}
-              />
-            )}
-
-            {activeTab === "approvals" && (
-              <ApprovalCenter
-                approvals={store.approvals}
-                optimisticApprovalIds={store.optimisticApprovalIds}
-                onDecide={store.decideApproval}
-              />
-            )}
-
-            {activeTab === "plugins" && (
-              <PluginManager
-                plugins={store.plugins}
-                logs={store.pluginLogs}
-                onApprovePlugin={store.approvePlugin}
-                onReloadPlugin={store.reloadPlugin}
-              />
-            )}
-
-            {activeTab === "panels" && (
-              <SduiRenderer
-                panels={store.panels}
-                onDispatchAction={store.dispatchUiAction}
-              />
-            )}
-
-            {activeTab === "settings" && (
-              <BotsSettingsView
-                bots={store.bots}
-                providers={store.providers}
-                providerPrefs={store.providerPrefs}
-                plugins={store.plugins}
-                vaultKeys={store.vaultKeys}
-                mcpServers={store.mcpServers}
-                health={store.health}
-                daemonMode={store.daemonMode}
-                eventCursor={store.eventCursor}
-                connectionSettings={store.connectionSettings}
-                onUpdateConnectionSettings={store.updateConnectionSettings}
-                onReconnectDaemon={store.reconnectDaemon}
-                onResetSyncCursor={store.resetSyncCursor}
-                onCreateBot={store.createBot}
-                onUpdateBot={store.updateBot}
-                onSetVaultKey={store.setVaultKey}
-                onListProviderModels={store.listProviderModels}
-                onTestProvider={store.testProvider}
-                onOpenProviders={() => setActiveTab("providers")}
-              />
-            )}
-          </main>
+  // While the daemon is still connecting, show a neutral splash instead of
+  // rendering the shell with empty/demo data that flashes mock content.
+  if (store.daemonMode === "connecting") {
+    return (
+      <div className="flex h-full flex-col items-center justify-center gap-4 bg-canvas p-8 text-center">
+        <Loader2 className="h-8 w-8 animate-spin text-accent" strokeWidth={1.5} />
+        <div>
+          <p className="text-section font-semibold text-ink">Connecting to KumoBot…</p>
+          <p className="mt-1 text-ui text-ink-secondary">
+            Waiting for the local daemon (kumod)…
+          </p>
         </div>
       </div>
-    </Atmosphere>
+    );
+  }
+
+  const showInstallBanner =
+    !pwa.isStandalone && !pwa.bannerDismissed && (pwa.canInstall || pwa.isIOS);
+  const installBanner = showInstallBanner ? (
+    <InstallBanner
+      mode={pwa.isIOS && !pwa.canInstall ? "ios" : "prompt"}
+      onInstall={() => {
+        void pwa.promptInstall();
+      }}
+      onDismiss={pwa.dismissBanner}
+    />
+  ) : null;
+
+  const workspaceShell = (
+    <AppShell
+      rail={
+        <Rail
+          activeTab={activeTab}
+          onSelectTab={handleSelectTab}
+          badges={railBadges}
+          logo={railLogo}
+          installVisible={!pwa.isStandalone && pwa.canInstall}
+          onInstall={() => {
+            void pwa.promptInstall();
+          }}
+        />
+      }
+      sessionList={
+        <SessionList
+          sessions={store.sessions}
+          bots={store.bots}
+          activeSessionId={store.activeSessionId}
+          highlightSelection={activeTab === "chat"}
+          onSelectSession={handleSelectSession}
+          onCreateSession={handleCreateSession}
+        />
+      }
+      title={headerTitle}
+      modelLabel={modelLabel}
+      status={{ tone: statusTone, label: statusLabel, detail: statusDetail }}
+      onOpenNavigation={() => setMobileDrawerOpen(true)}
+      onCloseNavigation={() => setMobileDrawerOpen(false)}
+      mobileNavOpen={mobileDrawerOpen}
+      compact={mobilePreview}
+      banner={installBanner}
+    >
+      <main
+        className={
+          "flex-1 min-h-0 flex flex-col " +
+          (activeTab === "chat" ? "overflow-hidden" : "overflow-y-auto")
+        }
+      >
+        {activeTab === "chat" && (
+          <ChatView
+            session={activeSession}
+            bots={store.bots}
+            providers={store.providers}
+            providerPrefs={store.providerPrefs}
+            messages={activeMessages}
+            activeTurn={activeTurn}
+            messageModels={store.messageModels}
+            sessionApprovals={sessionApprovals}
+            optimisticApprovalIds={store.optimisticApprovalIds}
+            telemetry={store.telemetry}
+            onCreateSession={(botId) => void store.createSession(botId)}
+            onSendMessage={store.sendMessage}
+            onCancelTurn={store.cancelTurn}
+            onDecideApproval={store.decideApproval}
+            onUpdateBot={store.updateBot}
+            onListProviderModels={store.listProviderModels}
+            onTestProvider={store.testProvider}
+            onSetVaultKey={store.setVaultKey}
+            onOpenProviders={() => handleSelectTab("providers")}
+            onOpenSettings={() => handleSelectTab("settings")}
+          />
+        )}
+
+        {activeTab === "providers" && (
+          <ProvidersView
+            providers={store.providers}
+            providerPrefs={store.providerPrefs}
+            primaryBot={primaryBot}
+            onConnectProvider={store.connectProviderRail}
+            onDisconnectProvider={store.disconnectProviderRail}
+            onInstallProvider={store.installProviderRail}
+            onProviderLogin={store.providerLoginRail}
+            onToggleModel={store.toggleModelSelection}
+            onSetSelectedModels={store.setSelectedModelsForRail}
+            onUpdateRailConfig={store.updateProviderRailConfig}
+            onListProviderModels={store.listProviderModels}
+            onTestProvider={store.testProvider}
+            onUpdateBot={store.updateBot}
+          />
+        )}
+
+        {activeTab === "approvals" && (
+          <ApprovalCenter
+            approvals={store.approvals}
+            optimisticApprovalIds={store.optimisticApprovalIds}
+            onDecide={store.decideApproval}
+          />
+        )}
+
+        {activeTab === "plugins" && (
+          <PluginManager
+            plugins={store.plugins}
+            logs={store.pluginLogs}
+            onApprovePlugin={store.approvePlugin}
+            onReloadPlugin={store.reloadPlugin}
+          />
+        )}
+
+        {activeTab === "panels" && (
+          <SduiRenderer
+            panels={store.panels}
+            onDispatchAction={store.dispatchUiAction}
+          />
+        )}
+
+        {activeTab === "settings" && (
+          <>
+            <SettingsView
+              theme={themeChoice}
+              onThemeChange={setThemeChoice}
+              mobilePreview={mobilePreview}
+              onMobilePreviewChange={handleMobilePreviewChange}
+            />
+            <BotsSettingsView
+              bots={store.bots}
+              providers={store.providers}
+              providerPrefs={store.providerPrefs}
+              plugins={store.plugins}
+              vaultKeys={store.vaultKeys}
+              mcpServers={store.mcpServers}
+              health={store.health}
+              daemonMode={store.daemonMode}
+              eventCursor={store.eventCursor}
+              connectionSettings={store.connectionSettings}
+              onUpdateConnectionSettings={store.updateConnectionSettings}
+              onReconnectDaemon={store.reconnectDaemon}
+              onResetSyncCursor={store.resetSyncCursor}
+              onCreateBot={store.createBot}
+              onUpdateBot={store.updateBot}
+              onSetVaultKey={store.setVaultKey}
+              onListProviderModels={store.listProviderModels}
+              onTestProvider={store.testProvider}
+              onOpenProviders={() => handleSelectTab("providers")}
+            />
+          </>
+        )}
+      </main>
+    </AppShell>
   );
 
   return (
-    <div
-      className={
-        theme === "dark" ? "dark h-full flex flex-col" : "h-full flex flex-col"
-      }
-    >
+    <div className="h-full flex flex-col">
       <MobilePreviewFrame enabled={mobilePreview}>
         {workspaceShell}
       </MobilePreviewFrame>
+      <CommandPalette
+        sessions={store.sessions}
+        bots={store.bots}
+        activeSessionId={store.activeSessionId}
+        activeTab={activeTab}
+        onSelectSession={handleSelectSession}
+        onSelectTab={handleSelectTab}
+        onCreateSession={handleCreateSession}
+      />
     </div>
   );
 }

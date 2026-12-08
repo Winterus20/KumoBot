@@ -1,0 +1,168 @@
+/* KumoBot premium glass - CSS glass surface recipe + shell chrome.
+   Source: brain/research/2026-12-08 premium glass plan
+   ("Teknik Reçete", "Cam haritası", "Erişilebilirlik ve performans").
+
+   Glass rules:
+   - Glass only on chrome/overlay surfaces; content stays opaque.
+   - Max 3 glass surfaces at once, never glass on glass.
+   - No glass inside scroll areas. Blur stays between 12-20px.
+
+   Variants:
+   - chrome   rail / window frame: high tint, inset highlights only.
+   - floating composer / palette / modal: full recipe incl. outer shadow.
+   - control  send / badge: accent tint from --accent-soft. */
+
+.glass-surface {
+  position: relative;
+  isolation: isolate;
+  contain: paint;
+  background:
+    linear-gradient(180deg, rgb(255 255 255 / 0.08), transparent 42%),
+    var(--glass-tint);
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(160%) brightness(1.04);
+  backdrop-filter: blur(var(--glass-blur)) saturate(160%) brightness(1.04);
+  border: 1px solid var(--glass-border);
+  box-shadow:
+    inset 0 1px 0 var(--glass-highlight),
+    inset 0 -1px 0 rgb(0 0 0 / 0.18),
+    0 16px 40px rgb(0 0 0 / 0.24);
+  border-radius: var(--radius, 14px);
+}
+
+/* Rail / window chrome: same recipe with a higher tint (the tint layer is
+   stacked twice - no extra token values), no outer drop shadow. */
+.glass-surface--chrome {
+  background:
+    linear-gradient(180deg, rgb(255 255 255 / 0.06), transparent 42%),
+    var(--glass-tint),
+    var(--glass-tint);
+  box-shadow:
+    inset 0 1px 0 var(--glass-highlight),
+    inset 0 -1px 0 rgb(0 0 0 / 0.18);
+}
+
+/* Small tinted controls (send, badge): accent tint, no outer shadow. */
+.glass-surface--control {
+  background:
+    linear-gradient(180deg, rgb(255 255 255 / 0.08), transparent 42%),
+    var(--accent-soft);
+  box-shadow:
+    inset 0 1px 0 var(--glass-highlight),
+    inset 0 -1px 0 rgb(0 0 0 / 0.18);
+}
+
+/* Pointer specular (Faz 4, composer hero): a subtle radial highlight that
+   follows the pointer. GlassSurface feeds --pointer-x/--pointer-y and
+   --specular-on from pointer events; the sheen paints under the content
+   (z-index: -1) so text contrast is untouched. No hover scale, no motion
+   beyond the opacity ramp; the fallbacks below disable it entirely. */
+.glass-surface--specular::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: radial-gradient(
+    220px circle at var(--pointer-x, 50%) var(--pointer-y, 50%),
+    rgb(255 255 255 / 0.14),
+    transparent 70%
+  );
+  opacity: var(--specular-on, 0);
+  transition: opacity 160ms ease-out;
+  z-index: -1;
+}
+
+/* SVG edge refraction (Faz 4): the single global filter def is rendered by
+   the composer's GlassSurface; the class is gated behind
+   supportsBackdropRefraction() in ui/glassRefraction.ts because url() filter
+   references parse everywhere but only paint in Chromium - Safari/Firefox
+   must keep the base CSS glass. The chain keeps the blur and bends the
+   already-blurred backdrop at the rim. */
+@supports (backdrop-filter: url(#kumo-glass-refraction)) {
+  .glass-refraction {
+    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(160%) brightness(1.04)
+      url(#kumo-glass-refraction);
+    backdrop-filter: blur(var(--glass-blur)) saturate(160%) brightness(1.04)
+      url(#kumo-glass-refraction);
+  }
+}
+
+/* Window shell is solid chrome, not glass: the rail is the single shell glass
+   layer and glass-on-glass is forbidden. The backdrop behind it is the one
+   neutral desktop gradient the glass bends. */
+.kumo-backdrop {
+  background-color: var(--canvas);
+  background-image:
+    radial-gradient(120% 60% at 50% 0%, rgb(255 255 255 / 0.05), transparent 70%),
+    linear-gradient(180deg, var(--backdrop-from), var(--backdrop-to));
+}
+
+.kumo-window {
+  background: var(--canvas);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-floating, 20px);
+  box-shadow: 0 10px 24px rgb(0 0 0 / 0.28);
+}
+
+/* Accessibility fallbacks: every glass surface turns fully opaque and the
+   pointer sheen switches off. Source order matters: these blocks come after
+   the @supports refraction block, so backdrop-filter: none wins. */
+@media (prefers-reduced-motion: reduce) {
+  .glass-surface--specular::before {
+    content: none;
+  }
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .glass-surface,
+  .glass-surface--chrome,
+  .glass-refraction {
+    background: var(--surface-raised);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .glass-surface--control {
+    background: var(--accent-soft);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+
+  .glass-surface--specular::before {
+    content: none;
+  }
+}
+
+@media (prefers-contrast: more) {
+  .glass-surface,
+  .glass-surface--chrome,
+  .glass-surface--control,
+  .glass-refraction {
+    background: var(--surface);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    border-color: var(--text-muted);
+    box-shadow: none;
+  }
+
+  .glass-surface--specular::before {
+    content: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .glass-surface,
+  .glass-surface--chrome,
+  .glass-surface--control,
+  .glass-refraction {
+    background: Canvas;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    border: 1px solid ButtonText;
+    box-shadow: none;
+  }
+
+  .glass-surface--specular::before {
+    content: none;
+  }
+}

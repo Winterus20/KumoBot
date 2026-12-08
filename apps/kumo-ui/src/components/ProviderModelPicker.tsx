@@ -822,10 +822,10 @@ export function ProviderModelPicker({
               maxHeight: popoverCoords.maxHeight,
               zIndex: 80,
             }}
-            className="kumo-picker-popover flex overflow-hidden rounded-3xl border border-zinc-200/90 dark:border-zinc-800 bg-white/90 dark:bg-zinc-950/90 backdrop-blur-xl text-zinc-900 dark:text-zinc-100 shadow-2xl ring-1 ring-black/5 dark:ring-white/5"
+            className="kumo-picker-popover glass-surface [--radius:20px] flex overflow-hidden"
           >
             {/* Left Vertical Provider Rail (OpenBot style) */}
-            <div className="flex w-[54px] shrink-0 flex-col items-center justify-between border-r border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50/90 dark:bg-zinc-900/75 py-2 px-1.5">
+            <div className="flex w-[54px] shrink-0 flex-col items-center justify-between border-r border-line bg-surface-raised py-2 px-1.5">
               <div
                 role="tablist"
                 aria-orientation="vertical"
@@ -887,12 +887,12 @@ export function ProviderModelPicker({
                           preventScroll: true,
                         });
                       }}
-                      className={`relative grid h-9 w-9 shrink-0 place-items-center rounded-xl transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 ${
+                      className={`relative grid h-9 w-9 shrink-0 place-items-center rounded-xl transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
                         selected
-                          ? "bg-zinc-900/8 dark:bg-white/10 ring-1 ring-zinc-300 dark:ring-zinc-700 text-zinc-900 dark:text-zinc-50 shadow-2xs"
+                          ? "bg-accent-soft ring-1 ring-accent/30 text-ink"
                           : available
-                            ? "text-zinc-500 dark:text-zinc-400 hover:bg-zinc-200/60 dark:hover:bg-zinc-800/70 hover:text-zinc-900 dark:hover:text-zinc-100"
-                            : "text-zinc-400/65 dark:text-zinc-500/60 hover:bg-zinc-200/50 dark:hover:bg-zinc-800/60 hover:text-zinc-700 dark:hover:text-zinc-300"
+                            ? "text-ink-muted hover:bg-surface-raised hover:text-ink"
+                            : "text-ink-muted/65 dark:text-ink-muted/60 hover:bg-surface-raised hover:text-ink-secondary dark:hover:text-ink-secondary"
                       }`}
                     >
                       <ProviderLogo rail={railId} className="h-[18px] w-[18px]" />
@@ -901,8 +901,8 @@ export function ProviderModelPicker({
                       {!available && (
                         <span
                           aria-hidden="true"
-                          className={`absolute top-1 right-1 h-1.5 w-1.5 rounded-full ring-2 ring-zinc-50 dark:ring-zinc-900 ${
-                            isApiKey ? "bg-amber-500" : "bg-zinc-400 dark:bg-zinc-500"
+                          className={`absolute top-1 right-1 h-1.5 w-1.5 rounded-full ring-2 ring-surface-raised ${
+                            isApiKey ? "bg-amber-500" : "bg-ink-muted"
                           }`}
                         />
                       )}
@@ -911,7 +911,7 @@ export function ProviderModelPicker({
                       {isApiKey && (
                         <span
                           aria-hidden="true"
-                          className="absolute -right-0.5 -bottom-0.5 grid h-3.5 w-3.5 place-items-center rounded-full bg-white dark:bg-zinc-950 ring-1 ring-zinc-200 dark:ring-zinc-800 text-zinc-500 dark:text-zinc-400"
+                          className="absolute -right-0.5 -bottom-0.5 grid h-3.5 w-3.5 place-items-center rounded-full bg-surface ring-1 ring-line text-ink-muted"
                         >
                           <KeyRound className="h-2 w-2" />
                         </span>
@@ -931,7 +931,7 @@ export function ProviderModelPicker({
                     if (onOpenProviders) onOpenProviders();
                     else onOpenSettings?.();
                   }}
-                  className="mt-1 grid h-8 w-8 shrink-0 place-items-center rounded-xl text-zinc-500 dark:text-zinc-400 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
+                  className="mt-1 grid h-8 w-8 shrink-0 place-items-center rounded-xl text-ink-muted hover:bg-surface-raised hover:text-ink transition-colors"
                 >
                   <Plus className="h-4 w-4" />
                 </button>
@@ -944,11 +944,11 @@ export function ProviderModelPicker({
               <div className="flex items-start justify-between gap-2 px-1.5 pb-2">
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
-                    <span className="text-[13px] font-semibold leading-tight text-zinc-900 dark:text-zinc-100 truncate">
+                    <span className="text-[13px] font-semibold leading-tight text-ink truncate">
                       {inspectDescriptor.name}
                     </span>
                     <span
-                      className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium leading-none ${
+                      className={`rounded-full px-1.5 py-0.5 text-meta font-medium leading-none ${
                         !needsSetup
                           ? "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
                           : "bg-amber-500/15 text-amber-700 dark:text-amber-300"
@@ -957,7 +957,7 @@ export function ProviderModelPicker({
                       {!needsSetup ? "ready" : "setup"}
                     </span>
                   </div>
-                  <div className="mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+                  <div className="mt-0.5 text-meta text-ink-muted truncate">
                     {inspectCatalog?.status_detail ?? inspectDescriptor.subtitle}
                   </div>
                 </div>
@@ -969,7 +969,7 @@ export function ProviderModelPicker({
                       disabled={testingRail === inspectRail}
                       onClick={() => void handleRunTest()}
                       title="Test provider connection"
-                      className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-[11px] font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50"
+                      className="inline-flex h-7 items-center gap-1 rounded-lg px-2 text-meta font-medium text-ink-secondary hover:bg-surface-raised disabled:opacity-50"
                     >
                       {testingRail === inspectRail ? (
                         <Loader2 className="h-3 w-3 animate-spin" />
@@ -988,7 +988,7 @@ export function ProviderModelPicker({
                     }}
                     title="Refresh models"
                     aria-label="Refresh models"
-                    className="grid h-7 w-7 place-items-center rounded-lg text-zinc-500 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800 hover:text-zinc-900 dark:hover:text-zinc-100 disabled:opacity-50"
+                    className="grid h-7 w-7 place-items-center rounded-lg text-ink-muted hover:bg-surface-raised hover:text-ink disabled:opacity-50"
                   >
                     <RefreshCw
                       className={`h-3.5 w-3.5 ${isLoadingModels ? "animate-spin" : ""}`}
@@ -1000,7 +1000,7 @@ export function ProviderModelPicker({
               {/* Inline Test Result */}
               {currentTest && (
                 <div
-                  className={`mx-1 mb-2 flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-[11px] ${
+                  className={`mx-1 mb-2 flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-meta ${
                     currentTest.ok
                       ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
                       : "bg-rose-500/10 text-rose-700 dark:text-rose-300"
@@ -1021,13 +1021,13 @@ export function ProviderModelPicker({
 
               {/* Inline Quick Setup when provider needs API Key or CLI check */}
               {needsSetup && (
-                <div className="mx-1 mb-2 rounded-xl bg-zinc-100/90 dark:bg-zinc-900/90 border border-zinc-200/80 dark:border-zinc-800 p-2.5 space-y-2 text-[11px]">
+                <div className="mx-1 mb-2 rounded-xl bg-surface-raised/90 dark:bg-surface-raised border border-line p-2.5 space-y-2 text-meta">
                   {inspectDescriptor.vaultKeyName && onSetVaultKey ? (
                     <>
-                      <div className="flex items-center justify-between gap-2 text-zinc-600 dark:text-zinc-300">
+                      <div className="flex items-center justify-between gap-2 text-ink-secondary">
                         <span>
                           Vault key{" "}
-                          <code className="font-mono text-[10px] px-1 py-0.5 rounded bg-zinc-200/70 dark:bg-zinc-800">
+                          <code className="font-mono text-meta px-1 py-0.5 rounded bg-surface-raised">
                             {inspectDescriptor.vaultKeyName}
                           </code>{" "}
                           required
@@ -1045,25 +1045,25 @@ export function ProviderModelPicker({
                             }
                           }}
                           placeholder={`Paste ${inspectDescriptor.vaultKeyName}...`}
-                          className="min-w-0 flex-1 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-2 py-1 font-mono text-[11px] text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-1 focus:ring-sky-500"
+                          className="min-w-0 flex-1 rounded-lg border border-line bg-surface px-2 py-1 font-mono text-meta text-ink focus:outline-none focus:ring-1 focus:ring-accent"
                         />
                         <button
                           type="button"
                           disabled={savingQuickKey || !quickKeyValue.trim()}
                           onClick={() => void handleQuickSaveKey()}
-                          className="shrink-0 rounded-lg bg-zinc-900 dark:bg-zinc-100 px-2.5 py-1 text-[11px] font-medium text-white dark:text-zinc-900 hover:opacity-90 disabled:opacity-40"
+                          className="shrink-0 rounded-lg bg-ink px-2.5 py-1 text-meta font-medium text-canvas hover:opacity-90 disabled:opacity-40"
                         >
                           {savingQuickKey ? "Saving..." : "Save Key"}
                         </button>
                       </div>
                       {quickKeyMessage && (
-                        <div className="text-[10px] text-zinc-500 dark:text-zinc-400">
+                        <div className="text-meta text-ink-muted">
                           {quickKeyMessage}
                         </div>
                       )}
                     </>
                   ) : (
-                    <div className="flex items-center justify-between gap-2 text-zinc-600 dark:text-zinc-300">
+                    <div className="flex items-center justify-between gap-2 text-ink-secondary">
                       <span className="truncate">
                         {inspectCatalog?.status_detail ??
                           "CLI runtime not detected on PATH."}
@@ -1077,7 +1077,7 @@ export function ProviderModelPicker({
                             true
                           )
                         }
-                        className="shrink-0 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-2 py-0.5 text-[11px] font-medium hover:bg-zinc-50 dark:hover:bg-zinc-800"
+                        className="shrink-0 rounded-lg border border-line bg-surface px-2 py-0.5 text-meta font-medium hover:bg-surface-raised"
                       >
                         Retry
                       </button>
@@ -1088,7 +1088,7 @@ export function ProviderModelPicker({
 
               {/* Search Input */}
               <div className="relative mx-1 mb-2">
-                <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-zinc-400" />
+                <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-ink-muted" />
                 <input
                   ref={searchInputRef}
                   type="text"
@@ -1096,14 +1096,14 @@ export function ProviderModelPicker({
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder="Search models..."
                   aria-label="Search models"
-                  className="w-full rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-100/75 dark:bg-zinc-900/75 pl-8 pr-7 py-1.5 text-xs text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none focus:border-sky-500/60 focus:bg-white dark:focus:bg-zinc-900"
+                  className="w-full rounded-xl border border-line bg-surface-raised/75 dark:bg-surface-raised pl-8 pr-7 py-1.5 text-ui text-ink placeholder:text-ink-muted focus:outline-none focus:border-accent/60 focus:bg-surface dark:focus:bg-surface-raised"
                 />
                 {search && (
                   <button
                     type="button"
                     aria-label="Clear model search"
                     onClick={() => setSearch("")}
-                    className="absolute right-2 top-1/2 -translate-y-1/2 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-muted hover:text-ink-secondary dark:hover:text-ink"
                   >
                     <X className="h-3.5 w-3.5" />
                   </button>
@@ -1117,12 +1117,12 @@ export function ProviderModelPicker({
                 className="kumo-picker-scroll min-h-[120px] flex-1 overflow-y-auto px-0.5 space-y-2"
               >
                 {isLoadingModels && currentModels.length === 0 ? (
-                  <div className="flex items-center justify-center gap-2 py-8 text-xs text-zinc-500">
+                  <div className="flex items-center justify-center gap-2 py-8 text-ui text-ink-muted">
                     <Loader2 className="h-3.5 w-3.5 animate-spin" />
                     <span>Loading models...</span>
                   </div>
                 ) : loadError && currentModels.length === 0 ? (
-                  <div className="mx-1 rounded-xl bg-rose-500/10 border border-rose-500/25 p-2.5 text-[11px] text-rose-700 dark:text-rose-300 space-y-1.5">
+                  <div className="mx-1 rounded-xl bg-rose-500/10 border border-rose-500/25 p-2.5 text-meta text-rose-700 dark:text-rose-300 space-y-1.5">
                     <div>{loadError}</div>
                     <button
                       type="button"
@@ -1133,19 +1133,19 @@ export function ProviderModelPicker({
                           true
                         )
                       }
-                      className="rounded-lg bg-white/80 dark:bg-zinc-900 px-2 py-0.5 text-[11px] font-medium text-zinc-800 dark:text-zinc-200 border border-zinc-300/80 dark:border-zinc-700"
+                      className="rounded-lg bg-surface px-2 py-0.5 text-meta font-medium text-ink border border-line/80 dark:border-line"
                     >
                       Retry
                     </button>
                   </div>
                 ) : groupedModels.length === 0 && !search.trim() ? (
-                  <div className="mx-1 rounded-xl bg-zinc-100/80 dark:bg-zinc-900/70 p-3 text-[11px] text-zinc-500 dark:text-zinc-400">
+                  <div className="mx-1 rounded-xl bg-surface-raised/80 dark:bg-surface-raised p-3 text-meta text-ink-muted">
                     No models reported yet. Type a model ID above or refresh.
                   </div>
                 ) : (
                   groupedModels.map((group) => (
                     <div key={group.name} className="space-y-0.5">
-                      <div className="px-2 pt-1 pb-0.5 text-[10px] font-semibold uppercase tracking-wider text-zinc-400 dark:text-zinc-500">
+                      <div className="px-2 pt-1 pb-0.5 text-meta font-semibold uppercase tracking-wider text-ink-muted">
                         {group.name}
                       </div>
                       {group.models.map((item) => {
@@ -1165,8 +1165,8 @@ export function ProviderModelPicker({
                             onClick={() => handleSelectModel(item.info.id)}
                             className={`group flex w-full items-center gap-2.5 rounded-xl px-2 py-1.5 text-left transition-colors ${
                               isSelected
-                                ? "bg-zinc-900/6 dark:bg-white/8 text-zinc-950 dark:text-zinc-50"
-                                : "text-zinc-800 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800/70"
+                                ? "bg-accent-soft text-ink"
+                                : "text-ink hover:bg-surface-raised/70"
                             }`}
                           >
                             {/* OpenBot left circular check/radio mark */}
@@ -1174,8 +1174,8 @@ export function ProviderModelPicker({
                               aria-hidden="true"
                               className={`grid h-4 w-4 shrink-0 place-items-center rounded-full border transition-colors ${
                                 isSelected
-                                  ? "border-transparent bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-950"
-                                  : "border-zinc-300 dark:border-zinc-700 group-hover:border-zinc-400 dark:group-hover:border-zinc-500"
+                                  ? "border-transparent bg-ink text-canvas"
+                                  : "border-line group-hover:border-ink-muted"
                               }`}
                             >
                               {isSelected && (
@@ -1188,19 +1188,19 @@ export function ProviderModelPicker({
                                 {item.displayName}
                               </span>
                               {item.info.is_free && (
-                                <span className="shrink-0 rounded-full bg-emerald-500/12 px-1.5 py-0.2 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
+                                <span className="shrink-0 rounded-full bg-emerald-500/12 px-1.5 py-0.2 text-meta font-medium text-emerald-700 dark:text-emerald-300">
                                   Free
                                 </span>
                               )}
                               {item.isDefault && (
-                                <span className="shrink-0 rounded-full bg-zinc-200/80 dark:bg-zinc-800 px-1.5 py-0.2 text-[10px] font-medium text-zinc-600 dark:text-zinc-400">
+                                <span className="shrink-0 rounded-full bg-surface-raised/80 dark:bg-surface-raised px-1.5 py-0.2 text-meta font-medium text-ink-secondary">
                                   Default
                                 </span>
                               )}
                             </span>
 
                             {ctxLabel && (
-                              <span className="shrink-0 font-mono text-[10px] text-zinc-400 dark:text-zinc-500">
+                              <span className="shrink-0 font-mono text-meta text-ink-muted">
                                 {ctxLabel}
                               </span>
                             )}
@@ -1216,7 +1216,7 @@ export function ProviderModelPicker({
                   <button
                     type="button"
                     onClick={() => handleSelectModel(search.trim())}
-                    className="flex w-full items-center gap-2 rounded-xl border border-dashed border-zinc-300 dark:border-zinc-700 px-2.5 py-1.5 text-left text-xs text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800/70"
+                    className="flex w-full items-center gap-2 rounded-xl border border-dashed border-line px-2.5 py-1.5 text-left text-ui text-ink-secondary hover:bg-surface-raised/70"
                   >
                     <span className="truncate">
                       Use custom model ID:{" "}
@@ -1229,7 +1229,7 @@ export function ProviderModelPicker({
 
                 {/* Curated models filter notice / toggle */}
                 {curatedModelIds.length > 0 && !search.trim() && (
-                  <div className="flex items-center justify-between px-2 pt-1 text-[10.5px] text-zinc-500 dark:text-zinc-400">
+                  <div className="flex items-center justify-between px-2 pt-1 text-[10.5px] text-ink-muted">
                     <span>
                       {showAllModels
                         ? `Showing all (${allRailModels.length})`
@@ -1238,7 +1238,7 @@ export function ProviderModelPicker({
                     <button
                       type="button"
                       onClick={() => setShowAllModels((v) => !v)}
-                      className="font-medium text-sky-600 dark:text-sky-400 hover:underline"
+                      className="font-medium text-accent hover:underline"
                     >
                       {showAllModels
                         ? "Selected only"
@@ -1250,11 +1250,11 @@ export function ProviderModelPicker({
 
               {/* Contextual Footer Controls (Effort, Sandbox, Wire Protocol, Base URL) */}
               {inspectDescriptor.supportsWireProtocol && (
-                <div className="mt-2 flex items-center justify-between gap-2 border-t border-zinc-200/80 dark:border-zinc-800/80 pt-2 px-1 text-[11px]">
-                  <span className="text-zinc-500 dark:text-zinc-400">
+                <div className="mt-2 flex items-center justify-between gap-2 border-t border-line pt-2 px-1 text-meta">
+                  <span className="text-ink-muted">
                     Protocol
                   </span>
-                  <div className="inline-flex rounded-lg bg-zinc-100 dark:bg-zinc-900 p-0.5 border border-zinc-200/70 dark:border-zinc-800">
+                  <div className="inline-flex rounded-lg bg-surface-raised p-0.5 border border-line/70 dark:border-line">
                     {(
                       [
                         { id: "open_ai", label: "OpenAI /v1" },
@@ -1276,10 +1276,10 @@ export function ProviderModelPicker({
                               );
                             }
                           }}
-                          className={`rounded-md px-2 py-0.5 text-[11px] font-medium transition-colors ${
+                          className={`rounded-md px-2 py-0.5 text-meta font-medium transition-colors ${
                             active
-                              ? "bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-2xs"
-                              : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-800 dark:hover:text-zinc-200"
+                              ? "bg-surface-raised text-ink"
+                              : "text-ink-muted hover:text-ink"
                           }`}
                         >
                           {opt.label}
@@ -1294,10 +1294,10 @@ export function ProviderModelPicker({
                 (resolvedEfforts.length > 0 ||
                   isProbingEffort ||
                   inspectDescriptor.supportsSandbox) && (
-                <div className="mt-2 space-y-1.5 border-t border-zinc-200/80 dark:border-zinc-800/80 pt-2 px-1 text-[11px]">
+                <div className="mt-2 space-y-1.5 border-t border-line pt-2 px-1 text-meta">
                   {(resolvedEfforts.length > 0 || isProbingEffort) && (
                     <div className="flex items-center justify-between gap-2">
-                      <span className="text-zinc-500 dark:text-zinc-400">
+                      <span className="text-ink-muted">
                         Effort
                       </span>
                       {resolvedEfforts.length > 0 ? (
@@ -1317,8 +1317,8 @@ export function ProviderModelPicker({
                             }}
                             className={`rounded-md px-1.5 py-0.5 text-[10.5px] font-medium transition-colors ${
                               draftEffort === ""
-                                ? "bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-950"
-                                : "bg-zinc-100 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100"
+                                ? "bg-ink text-canvas"
+                                : "bg-surface-raised text-ink-secondary hover:text-ink"
                             }`}
                           >
                             {resolvedDefaultEffort
@@ -1343,8 +1343,8 @@ export function ProviderModelPicker({
                                 }}
                                 className={`rounded-md px-1.5 py-0.5 text-[10.5px] font-medium transition-colors ${
                                   active
-                                    ? "bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-950"
-                                    : "bg-zinc-100 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100"
+                                    ? "bg-ink text-canvas"
+                                    : "bg-surface-raised text-ink-secondary hover:text-ink"
                                 }`}
                               >
                                 {formatEffortLabel(eff)}
@@ -1353,14 +1353,14 @@ export function ProviderModelPicker({
                           })}
                         </div>
                       ) : (
-                        <span className="text-[10.5px] text-zinc-400 dark:text-zinc-500">
+                        <span className="text-[10.5px] text-ink-muted">
                           Checking...
                         </span>
                       )}
                     </div>
                   )}
                   {inspectDescriptor.supportsSandbox && (
-                    <label className="flex items-center justify-between cursor-pointer text-zinc-500 dark:text-zinc-400">
+                    <label className="flex items-center justify-between cursor-pointer text-ink-muted">
                       <span>ACP Sandbox</span>
                       <input
                         type="checkbox"
@@ -1376,7 +1376,7 @@ export function ProviderModelPicker({
                             );
                           }
                         }}
-                        className="rounded border-zinc-300 dark:border-zinc-700"
+                        className="rounded border-line"
                       />
                     </label>
                   )}
@@ -1384,8 +1384,8 @@ export function ProviderModelPicker({
               )}
 
               {inspectRail === "open_ai_compat" && (
-                <div className="mt-2 flex items-center gap-1.5 border-t border-zinc-200/80 dark:border-zinc-800/80 pt-2 px-1 text-[11px]">
-                  <span className="shrink-0 text-zinc-500 dark:text-zinc-400">
+                <div className="mt-2 flex items-center gap-1.5 border-t border-line pt-2 px-1 text-meta">
+                  <span className="shrink-0 text-ink-muted">
                     Endpoint
                   </span>
                   <input
@@ -1393,7 +1393,7 @@ export function ProviderModelPicker({
                     value={draftOpenAiBaseUrl}
                     onChange={(e) => setDraftOpenAiBaseUrl(e.target.value)}
                     placeholder="https://api.openai.com/v1"
-                    className="min-w-0 flex-1 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 px-2 py-1 font-mono text-[10.5px] text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-sky-500/60"
+                    className="min-w-0 flex-1 rounded-lg border border-line bg-surface-raised px-2 py-1 font-mono text-[10.5px] text-ink focus:outline-none focus:border-accent/60"
                   />
                   <button
                     type="button"
@@ -1407,7 +1407,7 @@ export function ProviderModelPicker({
                         true
                       );
                     }}
-                    className="shrink-0 rounded-lg border border-zinc-200 dark:border-zinc-700 px-2 py-1 text-[10.5px] font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                    className="shrink-0 rounded-lg border border-line px-2 py-1 text-[10.5px] font-medium hover:bg-surface-raised"
                   >
                     Load
                   </button>
@@ -1438,18 +1438,18 @@ export function ProviderModelPicker({
         onClick={() => setOpen((prev) => !prev)}
         className={
           isField
-            ? `flex h-11 w-full items-center justify-between gap-2 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-100/70 dark:bg-zinc-900/75 px-3 text-xs text-zinc-900 dark:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-900 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/50 transition-colors disabled:opacity-50 ${
-                open ? "border-zinc-300 dark:border-zinc-700 bg-zinc-100 dark:bg-zinc-900" : ""
+            ? `flex h-11 w-full items-center justify-between gap-2 rounded-xl border border-line bg-surface-raised/70 dark:bg-surface-raised px-3 text-ui text-ink hover:bg-surface-raised dark:hover:bg-surface-raised focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50 transition-colors disabled:opacity-50 ${
+                open ? "border-line bg-surface-raised" : ""
               }`
-            : `inline-flex h-7 max-w-[250px] items-center gap-1.5 rounded-full border px-2.5 text-xs transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/50 disabled:opacity-50 ${
+            : `inline-flex h-7 max-w-[250px] items-center gap-1.5 rounded-full border px-2.5 text-ui transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50 disabled:opacity-50 ${
                 open
-                  ? "border-zinc-400/70 dark:border-zinc-600 bg-zinc-100 dark:bg-zinc-800 text-zinc-950 dark:text-zinc-50"
-                  : "border-zinc-200/90 dark:border-zinc-800 bg-white/90 dark:bg-zinc-900/90 text-zinc-900 dark:text-zinc-100 hover:border-zinc-300 dark:hover:border-zinc-700"
+                  ? "border-line bg-surface-raised text-ink"
+                  : "border-line bg-surface text-ink hover:border-line"
               }`
         }
       >
         {isField && (
-          <span className="shrink-0 text-xs text-zinc-500 dark:text-zinc-400">
+          <span className="shrink-0 text-ui text-ink-muted">
             {label}
           </span>
         )}
@@ -1460,25 +1460,25 @@ export function ProviderModelPicker({
           }`}
         >
           {saving ? (
-            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-500" />
+            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
           ) : (
             <ProviderLogo
               rail={activeRail}
-              className="h-3.5 w-3.5 shrink-0 text-zinc-800 dark:text-zinc-200"
+              className="h-3.5 w-3.5 shrink-0 text-ink"
             />
           )}
           <span className="truncate font-medium">
             {triggerDisplay.modelName}
           </span>
           {triggerDisplay.chip && (
-            <span className="hidden sm:inline shrink-0 text-[11px] text-zinc-500 dark:text-zinc-400">
+            <span className="hidden sm:inline shrink-0 text-meta text-ink-muted">
               · {triggerDisplay.chip}
             </span>
           )}
         </span>
 
         <ChevronDown
-          className={`h-3.5 w-3.5 shrink-0 text-zinc-400 transition-transform duration-150 ${
+          className={`h-3.5 w-3.5 shrink-0 text-ink-muted transition-transform duration-150 ${
             open ? "rotate-180" : ""
           }`}
         />

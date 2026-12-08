@@ -564,6 +564,10 @@ export function createDemoSnapshot(): DemoSnapshot {
       default_model: "deepseek-v4.1-flash:free",
       install_kind: null,
       install_command: null,
+      cli_version: null,
+      latest_cli_version: null,
+      update_available: false,
+      update_command: null,
     },
     {
       setup_step: "ready",
@@ -581,6 +585,10 @@ export function createDemoSnapshot(): DemoSnapshot {
       default_model: "auto",
       install_kind: null,
       install_command: null,
+      cli_version: null,
+      latest_cli_version: null,
+      update_available: false,
+      update_command: null,
     },
     {
       setup_step: "ready",
@@ -598,6 +606,10 @@ export function createDemoSnapshot(): DemoSnapshot {
       default_model: "auto",
       install_kind: null,
       install_command: null,
+      cli_version: null,
+      latest_cli_version: null,
+      update_available: false,
+      update_command: null,
     },
     {
       setup_step: "ready",
@@ -615,6 +627,10 @@ export function createDemoSnapshot(): DemoSnapshot {
       default_model: "auto",
       install_kind: null,
       install_command: null,
+      cli_version: null,
+      latest_cli_version: null,
+      update_available: false,
+      update_command: null,
     },
     {
       setup_step: "vault_token",
@@ -632,6 +648,10 @@ export function createDemoSnapshot(): DemoSnapshot {
       default_model: "gpt-4o",
       install_kind: null,
       install_command: null,
+      cli_version: null,
+      latest_cli_version: null,
+      update_available: false,
+      update_command: null,
     },
     {
       setup_step: "ready",
@@ -649,6 +669,10 @@ export function createDemoSnapshot(): DemoSnapshot {
       default_model: "claude-sonnet-4-20250514",
       install_kind: null,
       install_command: null,
+      cli_version: null,
+      latest_cli_version: null,
+      update_available: false,
+      update_command: null,
     },
     {
       setup_step: "ready",
@@ -666,6 +690,10 @@ export function createDemoSnapshot(): DemoSnapshot {
       default_model: "mock-default",
       install_kind: null,
       install_command: null,
+      cli_version: null,
+      latest_cli_version: null,
+      update_available: false,
+      update_command: null,
     },
   ];
 

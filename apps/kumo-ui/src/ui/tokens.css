@@ -1,0 +1,92 @@
+/* KumoBot Liquid Glass foundation - design tokens.
+   Source of truth: brain/research/2026-12-08 premium glass plan ("Token seti").
+   Values are copied verbatim from the plan: light on :root, dark on .dark /
+   [data-theme="dark"]. The inline bootstrap script in index.html sets the
+   class on <html> before first paint, so both selectors stay consistent. */
+
+:root {
+  /* Surfaces & text - light */
+  --canvas: #eef0f3;
+  --surface: #ffffff;
+  --surface-raised: #f7f8fa;
+  --border: rgba(15, 23, 42, 0.08);
+  --text-primary: #111827;
+  --text-secondary: #4b5563;
+  --text-muted: #6b7280;
+
+  /* Single accent (status colors stay reserved for status) */
+  --accent: #2563eb;
+  --accent-strong: #1d4ed8;
+  --accent-soft: rgba(37, 99, 235, 0.10);
+
+  /* Glass material */
+  --glass-tint: rgba(255, 255, 255, 0.66);
+  --glass-border: rgba(255, 255, 255, 0.55);
+  --glass-highlight: rgba(255, 255, 255, 0.75);
+  --glass-blur: 20px;
+
+  /* Neutral desktop backdrop gradient behind the window (no colored orbs) */
+  --backdrop-from: #f7f8fa;
+  --backdrop-to: #e9ebef;
+
+  /* Typography: one sans family + one mono stack; weights 400/500/600 only */
+  --font-body: -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI",
+    Inter, sans-serif;
+  --font-heading: var(--font-body);
+  --font-code: ui-monospace, "Cascadia Code", "SF Mono", Menlo, monospace;
+
+  /* Type scale px / line-height px: 12 meta - 13 UI - 14 body - 15 chat -
+     16 section - 20 heading - 24 hero. Nothing below 12px outside badges. */
+  --text-meta: 12px;
+  --text-meta-lh: 16px;
+  --text-ui: 13px;
+  --text-ui-lh: 18px;
+  --text-body: 14px;
+  --text-body-lh: 20px;
+  --text-chat: 15px;
+  --text-chat-lh: 22px;
+  --text-section: 16px;
+  --text-section-lh: 24px;
+  --text-heading: 20px;
+  --text-heading-lh: 28px;
+  --text-hero: 24px;
+  --text-hero-lh: 32px;
+
+  /* Spacing scale */
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 24px;
+  --space-6: 32px;
+
+  /* Radius scale: 6 input - 10 button - 14 card/panel - 20 floating - 22 composer */
+  --radius-input: 6px;
+  --radius-button: 10px;
+  --radius-card: 14px;
+  --radius-floating: 20px;
+  --radius-composer: 22px;
+}
+
+.dark,
+[data-theme="dark"] {
+  --canvas: #0e0f11;
+  --surface: #141518;
+  --surface-raised: #1a1c20;
+  --border: rgba(255, 255, 255, 0.07);
+  --text-primary: #f4f5f7;
+  --text-secondary: #b6bac2;
+  --text-muted: #7e838d;
+
+  --accent: #4c8dff;
+  --accent-strong: #2f7cf6;
+  --accent-soft: rgba(76, 141, 255, 0.14);
+
+  --glass-tint: rgba(22, 24, 28, 0.62);
+  --glass-border: rgba(255, 255, 255, 0.14);
+  --glass-highlight: rgba(255, 255, 255, 0.28);
+  --glass-blur: 20px;
+
+  --backdrop-from: #17181b;
+  --backdrop-to: #0b0c0e;
+}
