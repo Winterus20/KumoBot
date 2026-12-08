@@ -10,7 +10,7 @@ use super::types::{
     ModelProvider, ProviderError, ProviderRequest, ProviderResult, ProviderStreamChunk,
     ProviderUsage, ToolChoice, parse_retry_after, truncate_err,
 };
-use super::{NON_STREAMING_TIMEOUT, shared_client};
+use super::{MODELS_TIMEOUT, shared_client};
 
 const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 
@@ -715,7 +715,7 @@ pub async fn fetch_openai_models(
     let url = format!("{trimmed_base}/models");
     let mut builder = shared_client()
         .get(&url)
-        .timeout(NON_STREAMING_TIMEOUT);
+        .timeout(MODELS_TIMEOUT);
     if !api_key.trim().is_empty() {
         builder = builder.bearer_auth(api_key.trim());
     }

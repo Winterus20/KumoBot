@@ -61,6 +61,10 @@ pub struct AgentConfig {
     pub tool_timeout: Duration,
     /// Upper bound on a single `shell_exec` call.
     pub shell_timeout: Duration,
+    /// Total attempts for one model call, including the first. `1` disables retries.
+    pub max_provider_retries: u32,
+    /// Base delay for exponential backoff when the provider sends no `Retry-After`.
+    pub retry_base_delay: Duration,
 }
 
 impl Default for AgentConfig {
@@ -76,6 +80,8 @@ impl Default for AgentConfig {
             tool_timeout: Duration::from_secs(120),
             // Delegated sub-turns run a nested loop, so they are bounded by `tool_timeout`.
             shell_timeout: Duration::from_secs(30),
+            max_provider_retries: 4,
+            retry_base_delay: Duration::from_millis(500),
         }
     }
 }
@@ -668,56 +674,9 @@ impl AgentLoop {
             }
 
             // Stream completion from ModelProvider with instant cancellation support.
-            let (chunk_tx, mut chunk_rx) = mpsc::channel::<ProviderStreamChunk>(64);
-            let req_for_task = req.clone();
-            let provider_clone = Arc::clone(&provider);
-            let stream_task = tokio::spawn(async move {
-                provider_clone.stream_chat(req_for_task, chunk_tx).await
-            });
-
-            let mut acc = StreamAccumulator::default();
-            loop {
-                tokio::select! {
-                    _ = ctx.cancel.cancelled() => {
-                        stream_task.abort();
-                        return self.handle_cancellation(&ctx).await;
-                    }
-                    maybe_chunk = chunk_rx.recv() => {
-                        match maybe_chunk {
-                            Some(chunk) => {
-                                if let ProviderStreamChunk::TextDelta { ref text } = chunk {
-                                    self.emit_ephemeral_event(
-                                        Some(ctx.session_id.clone()),
-                                        EventKind::TextDelta {
-                                            turn_id: ctx.turn_id.clone(),
-                                            delta: text.clone(),
-                                        },
-                                    );
-                                }
-                                acc.push(chunk);
-                            }
-                            None => break,
-                        }
-                    }
-                }
-            }
-
-            if ctx.cancel.is_cancelled() {
-                return self.handle_cancellation(&ctx).await;
-            }
-
-            match stream_task.await {
-                Ok(Ok(())) => {}
-                Ok(Err(err)) => return Err(AgentError::Provider(err)),
-                Err(join_err) => {
-                    if join_err.is_cancelled() {
-                        return self.handle_cancellation(&ctx).await;
-                    }
-                    return Err(AgentError::Provider(ProviderError::MockError(
-                        join_err.to_string(),
-                    )));
-                }
-            }
+            let mut acc = self
+                .stream_with_retry(&ctx, &provider, &req)
+                .await?;
 
             let usage = acc.usage.clone();
             let mut assistant_text = std::mem::take(&mut acc.text);
@@ -1079,7 +1038,8 @@ impl AgentLoop {
         Err(AgentError::LoopBroken(err_msg))
     }
 
-    async fn handle_cancellation(&self, ctx: &TurnContext) -> AgentResult<String> {
+    /// Emits `TurnCancelled` and returns the error, usable from any return type.
+    async fn cancelled(&self, ctx: &TurnContext) -> AgentError {
         self.emit_persisted_event(
             Some(&ctx.session_id),
             &EventKind::TurnCancelled {
@@ -1088,7 +1048,11 @@ impl AgentLoop {
             },
         )
         .await;
-        Err(AgentError::Cancelled(ctx.turn_id.clone()))
+        AgentError::Cancelled(ctx.turn_id.clone())
+    }
+
+    async fn handle_cancellation(&self, ctx: &TurnContext) -> AgentResult<String> {
+        Err(self.cancelled(ctx).await)
     }
 
     async fn execute_external_turn(
@@ -1375,6 +1339,119 @@ impl AgentLoop {
                 error = %err,
                 "failed to persist interrupted tool turn"
             );
+        }
+    }
+
+    /// Streams one completion, retrying transient provider failures.
+    ///
+    /// A stream that has already forwarded text to the client cannot be retried: the
+    /// duplicate would appear twice in the transcript. Only a failure before the first
+    /// visible delta is retryable, which is also the case that matters most — a 429 on
+    /// the initial request.
+    async fn stream_with_retry(
+        &self,
+        ctx: &TurnContext,
+        provider: &Arc<dyn ModelProvider>,
+        req: &ProviderRequest,
+    ) -> AgentResult<StreamAccumulator> {
+        let max_attempts = self.inner.config.max_provider_retries.max(1);
+        let mut attempt = 0u32;
+
+        loop {
+            attempt += 1;
+            if ctx.cancel.is_cancelled() {
+                return Err(self.cancelled(ctx).await);
+            }
+
+            let (chunk_tx, mut chunk_rx) = mpsc::channel::<ProviderStreamChunk>(64);
+            let req_for_task = req.clone();
+            let provider_clone = Arc::clone(provider);
+            let stream_task = tokio::spawn(async move {
+                provider_clone.stream_chat(req_for_task, chunk_tx).await
+            });
+
+            let mut acc = StreamAccumulator::default();
+            let mut emitted_visible = false;
+            loop {
+                tokio::select! {
+                    _ = ctx.cancel.cancelled() => {
+                        stream_task.abort();
+                        return Err(self.cancelled(ctx).await);
+                    }
+                    maybe_chunk = chunk_rx.recv() => {
+                        match maybe_chunk {
+                            Some(chunk) => {
+                                if let ProviderStreamChunk::TextDelta { ref text } = chunk {
+                                    emitted_visible = true;
+                                    self.emit_ephemeral_event(
+                                        Some(ctx.session_id.clone()),
+                                        EventKind::TextDelta {
+                                            turn_id: ctx.turn_id.clone(),
+                                            delta: text.clone(),
+                                        },
+                                    );
+                                }
+                                acc.push(chunk);
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+
+            let failure = match stream_task.await {
+                Ok(Ok(())) => None,
+                Ok(Err(err)) => Some(err),
+                Err(join_err) => {
+                    if join_err.is_cancelled() {
+                        return Err(self.cancelled(ctx).await);
+                    }
+                    Some(ProviderError::MockError(join_err.to_string()))
+                }
+            };
+
+            let Some(err) = failure else {
+                return Ok(acc);
+            };
+
+            let class = err.class();
+            let retryable = class.is_retryable() && !emitted_visible;
+            if !retryable || attempt >= max_attempts {
+                if retryable {
+                    tracing::warn!(
+                        session_id = %ctx.session_id,
+                        turn_id = %ctx.turn_id,
+                        attempt,
+                        error = %err,
+                        "provider retries exhausted"
+                    );
+                }
+                return Err(AgentError::Provider(err));
+            }
+
+            // `Retry-After` wins over local backoff when the provider supplied one.
+            let delay = err.retry_after().unwrap_or_else(|| {
+                let base = self.inner.config.retry_base_delay;
+                let factor = 1u32 << (attempt - 1).min(5);
+                base.saturating_mul(factor)
+            });
+            tracing::warn!(
+                session_id = %ctx.session_id,
+                turn_id = %ctx.turn_id,
+                attempt,
+                max_attempts,
+                delay_ms = delay.as_millis() as u64,
+                class = ?class,
+                error = %err,
+                "retrying provider request after transient failure"
+            );
+
+            tokio::select! {
+                _ = ctx.cancel.cancelled() => {
+                    return Err(self.cancelled(ctx).await);
+                }
+                _ = tokio::time::sleep(delay) => {}
+            }
         }
     }
 
@@ -2277,6 +2354,73 @@ mod tests {
 
     struct MockExternalTools;
 
+    /// Fails with a retryable provider error a fixed number of times, then succeeds.
+    struct FlakyProvider {
+        remaining_failures: Arc<Mutex<usize>>,
+        attempts: Arc<Mutex<usize>>,
+        retry_after: Option<Duration>,
+    }
+
+    impl FlakyProvider {
+        fn new(failures: usize, retry_after: Option<Duration>) -> Self {
+            Self {
+                remaining_failures: Arc::new(Mutex::new(failures)),
+                attempts: Arc::new(Mutex::new(0)),
+                retry_after,
+            }
+        }
+
+        fn attempts(&self) -> usize {
+            *self.attempts.lock().unwrap()
+        }
+    }
+
+    #[async_trait]
+    impl ModelProvider for FlakyProvider {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Mock
+        }
+
+        fn name(&self) -> &str {
+            "flaky"
+        }
+
+        async fn stream_chat(
+            &self,
+            _req: ProviderRequest,
+            tx: mpsc::Sender<ProviderStreamChunk>,
+        ) -> crate::provider::ProviderResult<()> {
+            *self.attempts.lock().unwrap() += 1;
+            let should_fail = {
+                let mut left = self.remaining_failures.lock().unwrap();
+                if *left > 0 {
+                    *left -= 1;
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_fail {
+                return Err(ProviderError::RateLimited {
+                    status: 429,
+                    message: "slow down".into(),
+                    retry_after: self.retry_after,
+                });
+            }
+            let _ = tx
+                .send(ProviderStreamChunk::TextDelta {
+                    text: "Recovered".into(),
+                })
+                .await;
+            let _ = tx
+                .send(ProviderStreamChunk::Done {
+                    stop_reason: Some("end_turn".into()),
+                })
+                .await;
+            Ok(())
+        }
+    }
+
     /// Emits a completion the provider reports as cut off by the output limit.
     struct TruncatingProvider;
 
@@ -2765,8 +2909,98 @@ end)
     }
 
     #[tokio::test]
-    async fn journal_records_a_terminal_status_for_every_turn() {
-        let env = AgentTestEnv::new("journal", AgentConfig::default()).await;
+    async fn rate_limited_request_is_retried_and_the_turn_succeeds() {
+        let cfg = AgentConfig {
+            retry_base_delay: Duration::from_millis(1),
+            ..Default::default()
+        };
+        let env = AgentTestEnv::new("retry_429", cfg).await;
+        // Two 429s then success. `Retry-After` is absent so local backoff applies.
+        let flaky = Arc::new(FlakyProvider::new(2, None));
+        env.agent.register_provider("mock", flaky.clone());
+
+        env.agent
+            .run_turn(&env.session_id, "Hi")
+            .await
+            .expect("a transient 429 must not fail the turn");
+
+        assert_eq!(flaky.attempts(), 3, "expected two retries then a success");
+        let msgs = env.db.list_messages(&env.session_id).await.unwrap();
+        assert!(msgs
+            .iter()
+            .any(|m| m.content_text.contains("Recovered")));
+    }
+
+    #[tokio::test]
+    async fn retry_after_header_is_honoured_over_local_backoff() {
+        let cfg = AgentConfig {
+            // If the header were ignored, backoff would be fast and the test would still
+            // pass; a long base delay makes an honoured header the only fast path.
+            retry_base_delay: Duration::from_secs(30),
+            ..Default::default()
+        };
+        let env = AgentTestEnv::new("retry_after", cfg).await;
+        let flaky = Arc::new(FlakyProvider::new(1, Some(Duration::from_millis(1))));
+        env.agent.register_provider("mock", flaky.clone());
+
+        let started = std::time::Instant::now();
+        env.agent
+            .run_turn(&env.session_id, "Hi")
+            .await
+            .expect("turn should recover");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "Retry-After must override the 30s local backoff, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(flaky.attempts(), 2);
+    }
+
+    #[tokio::test]
+    async fn retries_are_bounded_and_surface_the_provider_error() {
+        let cfg = AgentConfig {
+            max_provider_retries: 2,
+            retry_base_delay: Duration::from_millis(1),
+            ..Default::default()
+        };
+        let env = AgentTestEnv::new("retry_exhausted", cfg).await;
+        let flaky = Arc::new(FlakyProvider::new(10, None));
+        env.agent.register_provider("mock", flaky.clone());
+
+        let err = env
+            .agent
+            .run_turn(&env.session_id, "Hi")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AgentError::Provider(_)),
+            "exhausted retries must surface the provider error, got {err:?}"
+        );
+        assert_eq!(flaky.attempts(), 2, "must stop at max_provider_retries");
+    }
+
+    #[tokio::test]
+    async fn terminal_errors_are_not_retried() {
+        let env = AgentTestEnv::new("no_retry_terminal", AgentConfig::default()).await;
+        // `MockError` classifies as Terminal.
+        let mock = Arc::new(MockProvider::from_turns([MockTurn::error("nope")]));
+        env.agent.register_provider("mock", mock.clone());
+
+        let err = env
+            .agent
+            .run_turn(&env.session_id, "Hi")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AgentError::Provider(_)));
+        assert_eq!(
+            mock.recorded_requests().len(),
+            1,
+            "a terminal error must not be retried"
+        );
+    }
+
+    #[tokio::test]
+    async fn journal_records_a_terminal_status_for_every_turn() {        let env = AgentTestEnv::new("journal", AgentConfig::default()).await;
         let mock = Arc::new(MockProvider::from_turns([MockTurn::text("Hi")]));
         env.agent.register_provider("mock", mock);
 

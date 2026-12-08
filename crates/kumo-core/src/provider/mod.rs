@@ -35,6 +35,9 @@ pub const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(90);
 /// Applied per-request, never to the shared client: a total deadline there would
 /// also cap the lifetime of legitimate long SSE streams.
 pub const NON_STREAMING_TIMEOUT: Duration = Duration::from_secs(120);
+/// Tighter deadline for the cheap `/models` catalogue listing so a hung provider
+/// does not stall the settings UI; preserves the pre-existing 15s behaviour.
+pub const MODELS_TIMEOUT: Duration = Duration::from_secs(15);
 /// How long an idle keep-alive connection may stay in the pool.
 pub const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 

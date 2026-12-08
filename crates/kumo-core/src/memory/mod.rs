@@ -240,6 +240,15 @@ impl MemoryEngine {
         &self.config
     }
 
+    /// Overrides the workspace root used for `artifacts/tool_output` offloads.
+    ///
+    /// The process cwd is a poor default for a daemon, so the orchestrator should set the same
+    /// workspace root it hands to the tool executor.
+    pub fn with_workspace_root(mut self, workspace_root: impl Into<PathBuf>) -> Self {
+        self.config.workspace_root = Some(workspace_root.into());
+        self
+    }
+
     /// Scans active tool outputs in `session_id` and marks any exceeding `tool_output_prune_chars`
     /// as `is_pruned = 1` in SQLite while preserving raw `content_text` intact.
     ///
@@ -585,10 +594,11 @@ impl MemoryEngine {
                     .await
                 {
                     Ok(path) => {
-                        // TODO(orchestrator): the loop's `append_message` path must persist
-                        // `raw_artifact_path` when it creates a Tool row, and the post-tool
-                        // pruner should pass the offload path instead of `None`, so oversized
-                        // output is offloaded at write time rather than on the first context build.
+                        // TODO(orchestrator): store must persist raw_artifact_path. The loop's
+                        // `append_message` path must persist it when it creates a Tool row, and the
+                        // post-tool pruner should pass this offload path instead of `None`, so an
+                        // oversized output is offloaded at write time rather than on the first
+                        // context build (and survives a restart without re-writing the file).
                         if let Err(err) = self.db.mark_message_pruned(&msg.id, Some(&path)).await {
                             tracing::warn!(
                                 msg_id = msg.id,
@@ -1141,7 +1151,9 @@ fn recall_query_ladder(raw: &str, min_term_len: usize) -> Vec<String> {
 /// next clean boundary (compacting more), `false` returns `0`, which callers read as "nothing to
 /// compact" — a malformed window is never split.
 fn safe_compact_boundary(active: &[MessageDto], keep: usize, fallback_from_end: bool) -> usize {
-    if active.is_empty() {
+    // A single message is the whole window: there is nothing to compact and no boundary index
+    // that could be valid.
+    if active.len() < 2 {
         return 0;
     }
     let is_clean = |msg: &MessageDto| match msg.role {
@@ -1150,9 +1162,8 @@ fn safe_compact_boundary(active: &[MessageDto], keep: usize, fallback_from_end: 
         MessageRole::Tool | MessageRole::System => false,
     };
 
-    let keep = keep.min(active.len().saturating_sub(1));
-    let mut requested = active.len().saturating_sub(keep);
-    requested = requested.clamp(1, active.len() - 1);
+    let keep = keep.min(active.len() - 1);
+    let requested = (active.len() - keep).clamp(1, active.len() - 1);
     if let Some(idx) = (1..=requested).rev().find(|idx| is_clean(&active[*idx])) {
         return idx;
     }
@@ -1712,6 +1723,17 @@ end)
         assert_eq!(safe_compact_boundary(&[], 3, true), 0);
         // Force-only path may scan forward and still finds nothing clean.
         assert_eq!(safe_compact_boundary(&active, 1, true), 0);
+
+        // A one-message window has no compactable boundary at all (and must not underflow).
+        let single = vec![dto("t0", MessageRole::Tool, vec![])];
+        assert_eq!(safe_compact_boundary(&single, 0, true), 0);
+        assert_eq!(safe_compact_boundary(&single, 5, true), 0);
+
+        // Two messages: keep=0 asks for a cut at index 2, which is out of range for the survivor
+        // set, so it clamps to 1 and keeps only the final message.
+        let pair = vec![dto("u0", MessageRole::User, vec![]), dto("u1", MessageRole::User, vec![])];
+        assert_eq!(safe_compact_boundary(&pair, 0, true), 1);
+        assert_eq!(safe_compact_boundary(&pair, 1, true), 1);
     }
 
     fn working(id: &str, role: MessageRole, chars: usize, tool_calls: Vec<ToolCallDto>) -> WorkingMessage {
@@ -1756,21 +1778,57 @@ end)
         assert_eq!(report.evicted_turns, 0, "tier 1 alone must satisfy the budget");
         assert!(!report.needs_compaction);
 
-        // The three most recent tool results stay byte-identical.
-        for i in 3..6 {
-            assert_eq!(
-                messages[i + 2].content,
-                "x".repeat(4_000),
-                "tool result t{i} must not be elided"
+        // The three most recent tool results (t3, t4, t5) stay byte-identical.
+        for (idx, msg) in messages.iter().enumerate().skip(2) {
+            let protected = idx >= 5;
+            if protected {
+                assert_eq!(msg.content, "x".repeat(4_000), "{} must not be elided", msg.id);
+                assert!(!msg.elided);
+            } else if msg.elided {
+                assert!(
+                    msg.content.starts_with(PRUNED_STUB_PREFIX),
+                    "{} was elided but is not a stub",
+                    msg.id
+                );
+            }
+        }
+        // Elision always starts from the oldest tool result, never from the middle.
+        let first_live = messages
+            .iter()
+            .skip(2)
+            .position(|m| !m.elided)
+            .map(|p| p + 2);
+        if let Some(first_live) = first_live {
+            assert!(
+                messages[first_live..].iter().all(|m| !m.elided),
+                "elision must be a prefix of the tool results"
             );
-            assert!(!messages[i + 2].elided);
         }
-        // Older ones become stubs, and the assistant's tool_calls stay visible.
-        for i in 0..3 {
-            assert!(messages[i + 2].content.starts_with(PRUNED_STUB_PREFIX));
-            assert!(messages[i + 2].elided);
-        }
+        // Only tool results are ever elided; the assistant's tool_calls stay visible.
+        assert!(messages[0..2].iter().all(|m| !m.elided));
         assert_eq!(messages[1].tool_calls.len(), 6);
+
+        // Elision stops the moment the window fits: restoring the last elided result must push
+        // it back over budget.
+        let total: u32 = messages
+            .iter()
+            .map(|m| message_tokens(&m.content, &m.tool_calls))
+            .sum();
+        assert!(total <= 3_500, "elision must reach the budget, got {total}");
+        let last_elided = messages
+            .iter()
+            .rposition(|m| m.elided)
+            .expect("at least one result was elided");
+        let restored = total
+            + message_tokens(&"x".repeat(4_000), &messages[last_elided].tool_calls)
+            - message_tokens(
+                &messages[last_elided].content,
+                &messages[last_elided].tool_calls,
+            );
+        assert!(
+            restored > 3_500,
+            "eliding one fewer result should still exceed the budget, got {restored}"
+        );
     }
 
     #[tokio::test]
