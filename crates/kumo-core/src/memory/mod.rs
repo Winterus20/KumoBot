@@ -594,11 +594,10 @@ impl MemoryEngine {
                     .await
                 {
                     Ok(path) => {
-                        // TODO(orchestrator): store must persist raw_artifact_path. The loop's
-                        // `append_message` path must persist it when it creates a Tool row, and the
-                        // post-tool pruner should pass this offload path instead of `None`, so an
-                        // oversized output is offloaded at write time rather than on the first
-                        // context build (and survives a restart without re-writing the file).
+                        // Persisting the path is what makes the offload survive a restart:
+                        // the next context build sees `raw_artifact_path` set and reuses the
+                        // file instead of re-writing it. Until this row exists the offload
+                        // would be redone on every build.
                         if let Err(err) = self.db.mark_message_pruned(&msg.id, Some(&path)).await {
                             tracing::warn!(
                                 msg_id = msg.id,
