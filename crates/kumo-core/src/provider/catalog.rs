@@ -5,8 +5,10 @@ use std::sync::Arc;
 
 use kumo_proto::{
     AcpPreset, BotProfile, ProviderAuthKind, ProviderCatalogEntry, ProviderConfig, ProviderKind,
-    WireProtocol,
+    ProviderSetupStep, WireProtocol,
 };
+
+use super::auth_probe::{antigravity_signed_in, opencode_lists_models};
 
 use crate::security::Vault;
 
@@ -17,7 +19,30 @@ pub const TOKENHARBOR_ANTHROPIC_BASE_URL: &str = "https://tokenharbor.ai/anthrop
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com/v1";
 
+/// Well-known per-user binary directories that installers target.
+///
+/// User-level installers (`agy`, `cargo install`, `pipx`, …) write into one of
+/// these instead of `/usr/local/bin`, and a daemon started from a service
+/// manager often has a `PATH` that predates them. Checking them explicitly keeps
+/// a freshly installed CLI reachable without forcing the user to restart the
+/// daemon with a new environment.
+fn fallback_bin_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        dirs.push(home.join(".local").join("bin"));
+        dirs.push(home.join(".cargo").join("bin"));
+        dirs.push(home.join(".bun").join("bin"));
+    }
+    #[cfg(target_os = "macos")]
+    dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    dirs
+}
+
 /// Locate a CLI binary on `PATH` (handling Windows `.exe`/`.cmd`/`.bat` extensions).
+///
+/// Falls back to well-known per-user install directories, because user-level
+/// installers frequently target a directory the daemon's `PATH` does not carry.
 pub fn resolve_cli_binary(command: &str) -> Option<PathBuf> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
@@ -41,8 +66,16 @@ pub fn resolve_cli_binary(command: &str) -> Option<PathBuf> {
         return None;
     }
 
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
+    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|path_var| std::env::split_paths(&path_var).collect())
+        .unwrap_or_default();
+    for fallback in fallback_bin_dirs() {
+        if !dirs.contains(&fallback) {
+            dirs.push(fallback);
+        }
+    }
+
+    for dir in dirs {
         let candidate = dir.join(trimmed);
         if candidate.is_file() {
             return Some(candidate);
@@ -178,25 +211,46 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
     let agy_bin = resolve_cli_binary("agy");
     let gh_bin = resolve_cli_binary("gh");
 
+    // Copilot's runtime is compiled into the daemon, so there is nothing to
+    // install; what it needs is a credential. Detect the cases we can see
+    // without a subprocess: a Vault token, or a GitHub token in the environment.
+    // When only the `gh` CLI is visible we cannot cheaply ask it, so the runtime
+    // test is left to answer and the catalog stays optimistic.
+    let copilot_env_token = ["GITHUB_TOKEN", "GH_TOKEN"]
+        .iter()
+        .any(|k| std::env::var(k).map(|v| !v.trim().is_empty()).unwrap_or(false));
+
     let copilot_detail = if copilot_has_key {
         Some("Official Rust copilot-sdk (Vault token configured)".to_string())
-    } else if let Some(gh) = gh_bin {
+    } else if copilot_env_token {
+        Some("Official Rust copilot-sdk (GitHub token in environment)".to_string())
+    } else if let Some(gh) = gh_bin.as_ref() {
         Some(format!(
-            "Official Rust copilot-sdk (uses Copilot/gh auth: {})",
+            "Official Rust copilot-sdk — add github_copilot_token in Vault or sign in with `gh auth login` (gh: {})",
             gh.display()
         ))
     } else {
-        Some("Official Rust copilot-sdk (uses local Copilot login or Vault token)".to_string())
+        Some(
+            "Official Rust copilot-sdk — add github_copilot_token in Vault".to_string(),
+        )
     };
 
-    vec![
+    // Copilot's runtime needs a credential, not a download: it is linked into the
+    // daemon. A resolvable `gh` binary is *not* proof of a usable credential —
+    // `gh` may hold an installation token Copilot rejects — so only an explicit
+    // Vault token or an environment token marks the provider ready. Otherwise the
+    // UI asks for a token instead of offering an install that does not exist.
+    let copilot_needs_auth = !copilot_has_key && !copilot_env_token;
+
+    let entries = vec![
         ProviderCatalogEntry {
+            setup_step: ProviderSetupStep::default(),
+            device_sign_in_available: false,
             id: "token_harbor".to_string(),
             label: "TokenHarbor (API Key)".to_string(),
             provider: ProviderKind::TokenHarbor,
             acp_preset: None,
-            auth_kind: ProviderAuthKind::ApiKey,
-            default_base_url: Some(TOKENHARBOR_OPENAI_BASE_URL.to_string()),
+            auth_kind: ProviderAuthKind::ApiKey,            default_base_url: Some(TOKENHARBOR_OPENAI_BASE_URL.to_string()),
             vault_key_name: Some("tokenharbor_api_key".to_string()),
             has_vault_key: tokenharbor_has_key,
             available: tokenharbor_has_key,
@@ -206,8 +260,12 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
                 "Add tokenharbor_api_key (thk_live_...) in Vault".to_string()
             }),
             default_model: Some("deepseek-v4.1-flash:free".to_string()),
+            install_kind: None,
+            install_command: None,
         },
         ProviderCatalogEntry {
+            setup_step: ProviderSetupStep::default(),
+            device_sign_in_available: false,
             id: "acp_opencode".to_string(),
             label: "OpenCode CLI (Free Tier / ACP)".to_string(),
             provider: ProviderKind::AcpExternal,
@@ -222,8 +280,12 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
                 None => "opencode CLI not found on PATH".to_string(),
             }),
             default_model: Some("auto".to_string()),
+            install_kind: None,
+            install_command: None,
         },
         ProviderCatalogEntry {
+            setup_step: ProviderSetupStep::default(),
+            device_sign_in_available: false,
             id: "acp_antigravity".to_string(),
             label: "Antigravity CLI (Gemini / ACP)".to_string(),
             provider: ProviderKind::AcpExternal,
@@ -238,8 +300,12 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
                 None => "agy CLI not found on PATH".to_string(),
             }),
             default_model: Some("auto".to_string()),
+            install_kind: None,
+            install_command: None,
         },
         ProviderCatalogEntry {
+            setup_step: ProviderSetupStep::default(),
+            device_sign_in_available: false,
             id: "copilot_sdk".to_string(),
             label: "GitHub Copilot (Official Rust SDK)".to_string(),
             provider: ProviderKind::CopilotSdk,
@@ -248,11 +314,15 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
             default_base_url: None,
             vault_key_name: Some("github_copilot_token".to_string()),
             has_vault_key: copilot_has_key,
-            available: true,
+            available: !copilot_needs_auth,
             status_detail: copilot_detail,
             default_model: Some("auto".to_string()),
+            install_kind: None,
+            install_command: None,
         },
         ProviderCatalogEntry {
+            setup_step: ProviderSetupStep::default(),
+            device_sign_in_available: false,
             id: "open_ai_compat".to_string(),
             label: "OpenAI-Compatible API".to_string(),
             provider: ProviderKind::OpenAiCompat,
@@ -268,8 +338,12 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
                 "Set openai_api_key in Vault (or use localhost URL)".to_string()
             }),
             default_model: Some("gpt-4o".to_string()),
+            install_kind: None,
+            install_command: None,
         },
         ProviderCatalogEntry {
+            setup_step: ProviderSetupStep::default(),
+            device_sign_in_available: false,
             id: "anthropic".to_string(),
             label: "Anthropic API".to_string(),
             provider: ProviderKind::Anthropic,
@@ -285,8 +359,12 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
                 "Set anthropic_api_key in Vault".to_string()
             }),
             default_model: Some("claude-sonnet-4-20250514".to_string()),
+            install_kind: None,
+            install_command: None,
         },
         ProviderCatalogEntry {
+            setup_step: ProviderSetupStep::default(),
+            device_sign_in_available: false,
             id: "mock".to_string(),
             label: "Mock Provider (Testing)".to_string(),
             provider: ProviderKind::Mock,
@@ -298,8 +376,87 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
             available: true,
             status_detail: Some("Deterministic offline test provider".to_string()),
             default_model: Some("mock-default".to_string()),
+            install_kind: None,
+            install_command: None,
         },
-    ]
+    ];
+
+    entries
+        .into_iter()
+        .map(apply_setup_state)
+        .collect()
+}
+
+fn apply_setup_state(mut entry: ProviderCatalogEntry) -> ProviderCatalogEntry {
+    match entry.id.as_str() {
+        "acp_opencode" => {
+            let has_bin = resolve_cli_binary("opencode").is_some();
+            entry.device_sign_in_available = has_bin;
+            if !has_bin {
+                entry.available = false;
+                entry.setup_step = ProviderSetupStep::InstallCli;
+            } else if opencode_lists_models() {
+                entry.available = true;
+                entry.setup_step = ProviderSetupStep::Ready;
+            } else {
+                entry.available = false;
+                entry.setup_step = ProviderSetupStep::DeviceSignIn;
+                entry.status_detail = Some(
+                    "opencode detected but no models are reachable yet — sign in or retry"
+                        .to_string(),
+                );
+            }
+        }
+        "acp_antigravity" => {
+            entry.device_sign_in_available = false;
+            let has_bin = resolve_cli_binary("agy").is_some();
+            if !has_bin {
+                entry.available = false;
+                entry.setup_step = ProviderSetupStep::InstallCli;
+            } else if antigravity_signed_in() {
+                entry.available = true;
+                entry.setup_step = ProviderSetupStep::Ready;
+            } else {
+                entry.available = false;
+                entry.setup_step = ProviderSetupStep::PasteOAuthCode;
+                if let Some(path) = resolve_cli_binary("agy") {
+                    entry.status_detail = Some(format!(
+                        "Detected: {} — Google sign-in required",
+                        path.display()
+                    ));
+                }
+            }
+        }
+        "copilot_sdk" => {
+            entry.device_sign_in_available = false;
+            entry.setup_step = if entry.available {
+                ProviderSetupStep::Ready
+            } else {
+                ProviderSetupStep::VaultToken
+            };
+        }
+        _ => {
+            entry.device_sign_in_available = false;
+            entry.setup_step = if entry.available {
+                ProviderSetupStep::Ready
+            } else if entry.vault_key_name.is_some() {
+                ProviderSetupStep::VaultToken
+            } else {
+                ProviderSetupStep::Ready
+            };
+        }
+    }
+
+    entry.install_kind = None;
+    entry.install_command = None;
+    if entry.setup_step == ProviderSetupStep::InstallCli {
+        if let Some(spec) = super::install::install_spec(&entry.id) {
+            entry.install_kind = Some(spec.kind);
+            entry.install_command = Some(spec.command_display);
+        }
+    }
+
+    entry
 }
 
 /// Resolve a `BotProfile` into a stateless `ModelProvider` if it uses HTTP/Mock inference.

@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Download,
   Eye,
   EyeOff,
   KeyRound,
@@ -22,7 +23,11 @@ import type {
   AcpPreset,
   BotProfile,
   ProviderCatalogEntry,
+  ProviderInstallResponse,
+  ProviderLoginRequest,
+  ProviderLoginResponse,
   ProviderKind,
+  ProviderSetupStep,
   ProviderModelInfo,
   ProviderTestRequest,
   ProviderTestResponse,
@@ -57,6 +62,10 @@ interface ProvidersViewProps {
     railId: ProviderRailId,
     opts?: { removeVaultKey?: boolean }
   ) => Promise<void>;
+  onInstallProvider: (railId: ProviderRailId) => Promise<ProviderInstallResponse>;
+  onProviderLogin: (
+    payload: ProviderLoginRequest
+  ) => Promise<ProviderLoginResponse>;
   onToggleModel: (railId: ProviderRailId, modelId: string) => void;
   onSetSelectedModels: (railId: ProviderRailId, modelIds: string[]) => void;
   onUpdateRailConfig: (
@@ -91,6 +100,8 @@ export function ProvidersView({
   primaryBot,
   onConnectProvider,
   onDisconnectProvider,
+  onInstallProvider,
+  onProviderLogin,
   onToggleModel,
   onSetSelectedModels,
   onUpdateRailConfig,
@@ -129,6 +140,18 @@ export function ProvidersView({
     useState<ProviderRailId | null>(null);
   const [applyingModelKey, setApplyingModelKey] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [installingRail, setInstallingRail] = useState<ProviderRailId | null>(
+    null
+  );
+  const [installResultByRail, setInstallResultByRail] = useState<
+    Partial<Record<ProviderRailId, ProviderInstallResponse>>
+  >({});
+  const [loginRail, setLoginRail] = useState<ProviderRailId | null>(null);
+  const [loginBusy, setLoginBusy] = useState(false);
+  const [loginSessionId, setLoginSessionId] = useState<string | null>(null);
+  const [loginUrl, setLoginUrl] = useState<string | null>(null);
+  const [loginUserCode, setLoginUserCode] = useState<string | null>(null);
+  const [loginError, setLoginError] = useState<string | null>(null);
 
   const catalogByRail = useMemo(() => {
     const map = new Map<ProviderRailId, ProviderCatalogEntry>();
@@ -188,6 +211,134 @@ export function ProvidersView({
     [onListProviderModels, effectiveBaseUrl]
   );
 
+  const needsInteractiveLogin = useCallback((step: ProviderSetupStep) => {
+    return step === "device_sign_in" || step === "paste_o_auth_code";
+  }, []);
+
+  const finishProviderSetup = useCallback(
+    async (railId: ProviderRailId, noticePrefix: string) => {
+      setStatusNotice(`${noticePrefix} — connecting…`);
+      await onConnectProvider(railId);
+      clearProviderModelCache(railId);
+      setExpandedRails((prev) => ({ ...prev, [railId]: true }));
+      await fetchModelsForRail(railId);
+      setStatusNotice(`${noticePrefix} and connected.`);
+    },
+    [onConnectProvider, fetchModelsForRail]
+  );
+
+  const pollLoginStatus = useCallback(
+    async (railId: ProviderRailId, sessionId: string) => {
+      const res = await onProviderLogin({
+        rail_id: railId,
+        action: "status",
+        session_id: sessionId,
+      });
+      if (res.authorization_url) setLoginUrl(res.authorization_url);
+      if (res.user_code) setLoginUserCode(res.user_code);
+      if (res.error) setLoginError(res.error);
+      return res;
+    },
+    [onProviderLogin]
+  );
+
+  const startLoginFlow = useCallback(
+    async (railId: ProviderRailId) => {
+      setLoginRail(railId);
+      setLoginBusy(true);
+      setLoginError(null);
+      setLoginUrl(null);
+      setLoginUserCode(null);
+      setLoginSessionId(null);
+      setStatusNotice(`${RAIL_DESCRIPTORS[railId].name} — starting sign-in…`);
+      try {
+        const res = await onProviderLogin({
+          rail_id: railId,
+          action: "start",
+        });
+        if (res.session_id) setLoginSessionId(res.session_id);
+        if (res.authorization_url) setLoginUrl(res.authorization_url);
+        if (res.user_code) setLoginUserCode(res.user_code);
+        if (res.error) setLoginError(res.error);
+        if (res.phase === "completed") {
+          await finishProviderSetup(
+            railId,
+            `${RAIL_DESCRIPTORS[railId].name} signed in`
+          );
+          setLoginRail(null);
+          setLoginSessionId(null);
+        }
+      } catch (err) {
+        setLoginError(
+          err instanceof Error ? err.message : "Failed to start provider login"
+        );
+      } finally {
+        setLoginBusy(false);
+      }
+    },
+    [onProviderLogin, finishProviderSetup]
+  );
+
+  const continueAfterSetup = useCallback(
+    async (railId: ProviderRailId, step: ProviderSetupStep) => {
+      if (step === "ready") {
+        await finishProviderSetup(
+          railId,
+          `${RAIL_DESCRIPTORS[railId].name} installed`
+        );
+        return;
+      }
+      if (step === "vault_token") {
+        setConnectingRail(railId);
+        setApiKeyInput("");
+        setShowKeyText(false);
+        setStatusNotice(
+          `${RAIL_DESCRIPTORS[railId].name} installed — add your token to connect.`
+        );
+        return;
+      }
+      if (needsInteractiveLogin(step)) {
+        await startLoginFlow(railId);
+      }
+    },
+    [finishProviderSetup, needsInteractiveLogin, startLoginFlow]
+  );
+
+  useEffect(() => {
+    if (!loginRail || !loginSessionId || loginBusy) return;
+    let cancelled = false;
+    const tick = async () => {
+      try {
+        const res = await pollLoginStatus(loginRail, loginSessionId);
+        if (cancelled) return;
+        if (res.phase === "completed") {
+          await finishProviderSetup(
+            loginRail,
+            `${RAIL_DESCRIPTORS[loginRail].name} signed in`
+          );
+          setLoginRail(null);
+          setLoginSessionId(null);
+        } else if (res.phase === "failed") {
+          setLoginError(res.error ?? "Sign-in failed");
+        }
+      } catch {
+        // Polling is best-effort; the user can retry Sign in.
+      }
+    };
+    void tick();
+    const id = window.setInterval(() => void tick(), 2500);
+    return () => {
+      cancelled = true;
+      window.clearInterval(id);
+    };
+  }, [
+    loginRail,
+    loginSessionId,
+    loginBusy,
+    pollLoginStatus,
+    finishProviderSetup,
+  ]);
+
   // Auto-load models whenever a connected card is expanded and hasn't loaded yet
   useEffect(() => {
     for (const railId of providerPrefs.connectedRails) {
@@ -209,27 +360,108 @@ export function ProvidersView({
     fetchModelsForRail,
   ]);
 
+  // A rail only counts as connected when the daemon also reports it usable.
+  // Without this, a stored connection whose CLI was removed (or whose token was
+  // cleared) keeps rendering a green "Connected" card that cannot answer a
+  // single request; treating it as available instead routes the user back
+  // through install/token setup.
   const connectedList = useMemo(
     () =>
-      PROVIDER_RAIL_ORDER.filter((id) =>
-        providerPrefs.connectedRails.includes(id)
-      ),
-    [providerPrefs.connectedRails]
+      PROVIDER_RAIL_ORDER.filter((id) => {
+        if (!providerPrefs.connectedRails.includes(id)) return false;
+        const cat = catalogByRail.get(id);
+        return cat === undefined || cat.available;
+      }),
+    [providerPrefs.connectedRails, catalogByRail]
   );
 
   const availableList = useMemo(
     () =>
       PROVIDER_RAIL_ORDER.filter(
-        (id) => !providerPrefs.connectedRails.includes(id)
+        (id) => !connectedList.includes(id)
       ),
-    [providerPrefs.connectedRails]
+    [connectedList]
   );
+
+  const handleInstall = async (railId: ProviderRailId) => {
+    setInstallingRail(railId);
+    setConnectError(null);
+    setStatusNotice(null);
+    setInstallResultByRail((prev) => {
+      const next = { ...prev };
+      delete next[railId];
+      return next;
+    });
+    try {
+      const result = await onInstallProvider(railId);
+      setInstallResultByRail((prev) => ({ ...prev, [railId]: result }));
+      if (result.installed) {
+        await continueAfterSetup(railId, result.next_step);
+      }
+    } catch (err) {
+      setInstallResultByRail((prev) => ({
+        ...prev,
+        [railId]: {
+          ok: false,
+          installed: false,
+          command: null,
+          output: null,
+          detail: null,
+          error:
+            err instanceof Error ? err.message : "Failed to install the CLI",
+          next_step: "install_cli",
+        },
+      }));
+    } finally {
+      setInstallingRail((cur) => (cur === railId ? null : cur));
+    }
+  };
 
   const beginConnect = (railId: ProviderRailId) => {
     const desc = RAIL_DESCRIPTORS[railId];
     const cat = catalogByRail.get(railId);
     setConnectError(null);
     setStatusNotice(null);
+
+    // A CLI-backed provider whose runtime is missing cannot connect: the daemon
+    // would answer every model request with "not found on PATH". Offer install
+    // instead of a button that is guaranteed to fail — but only when an
+    // unattended installer exists.
+    if (cat?.setup_step === "install_cli" && cat.install_kind === "automatic") {
+      void handleInstall(railId);
+      return;
+    }
+    if (cat?.setup_step === "install_cli" && cat.install_kind === "manual_only") {
+      setConnectError(
+        `${desc.name} needs its CLI installed manually first: ${cat.install_command ?? "see the install note on this card"}`
+      );
+      return;
+    }
+
+    if (cat && needsInteractiveLogin(cat.setup_step)) {
+      void startLoginFlow(railId);
+      return;
+    }
+
+    // A provider whose runtime is built in but which has no credential cannot
+    // connect either; it needs a token, so open the credential drawer instead of
+    // failing at the first model request.
+    if (
+      cat &&
+      (cat.setup_step === "vault_token" ||
+        (!cat.available && desc.vaultKeyName && !cat.has_vault_key))
+    ) {
+      setConnectingRail(railId);
+      setApiKeyInput("");
+      setShowKeyText(false);
+      setConnectWireProtocol(
+        providerPrefs.wireProtocolByRail[railId] ?? "open_ai"
+      );
+      setConnectBaseUrl(
+        providerPrefs.baseUrlByRail[railId] ?? desc.defaultBaseUrl ?? ""
+      );
+      return;
+    }
 
     // If CLI/SDK/Mock or already has a Vault key, connect right away and load models!
     if (desc.authKind !== "api_key" || cat?.has_vault_key) {
@@ -265,11 +497,17 @@ export function ProvidersView({
 
   const submitConnectForm = async (railId: ProviderRailId) => {
     const desc = RAIL_DESCRIPTORS[railId];
+    const cat = catalogByRail.get(railId);
     const cleanUrl = connectBaseUrl.trim();
     const isLocal =
       cleanUrl.includes("localhost") || cleanUrl.includes("127.0.0.1");
-    if (desc.authKind === "api_key" && !apiKeyInput.trim() && !isLocal) {
-      setConnectError(`Please enter ${desc.vaultKeyName ?? "an API key"}.`);
+    // Any rail that authenticates through a Vault secret needs that secret
+    // before connecting: API keys for HTTP providers, a GitHub token for the
+    // in-process Copilot SDK.
+    const needsSecret =
+      Boolean(desc.vaultKeyName) && !cat?.has_vault_key && !isLocal;
+    if (needsSecret && !apiKeyInput.trim()) {
+      setConnectError(`Please enter ${desc.vaultKeyName ?? "a credential"}.`);
       return;
     }
 
@@ -496,8 +734,16 @@ export function ProvidersView({
                           <span className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
                             {desc.name}
                           </span>
-                          <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
-                            Connected
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                              cat && !cat.available && cat.install_kind
+                                ? "bg-amber-500/12 text-amber-700 dark:text-amber-300"
+                                : "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                            }`}
+                          >
+                            {cat && !cat.available && cat.install_kind
+                              ? "Not installed"
+                              : "Connected"}
                           </span>
                           <span className="rounded-full bg-zinc-100 dark:bg-zinc-800 px-2 py-0.5 text-[10px] font-medium text-zinc-600 dark:text-zinc-400">
                             {AUTH_LABELS[desc.authKind]}
@@ -535,6 +781,25 @@ export function ProvidersView({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5 @lg:shrink-0">
+                      {cat && !cat.available && cat.install_kind === "automatic" && (
+                        <button
+                          type="button"
+                          disabled={installingRail === railId}
+                          onClick={() => void handleInstall(railId)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-amber-500 disabled:opacity-50"
+                        >
+                          {installingRail === railId ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Download className="h-3.5 w-3.5" />
+                          )}
+                          <span>
+                            {installingRail === railId
+                              ? "Installing…"
+                              : "Install first"}
+                          </span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() =>
@@ -991,29 +1256,218 @@ export function ProvidersView({
                               Key saved
                             </span>
                           )}
+                          {cat?.setup_step === "install_cli" && (
+                            <span className="rounded-full bg-amber-500/12 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                              Not installed
+                            </span>
+                          )}
+                          {cat &&
+                            !cat.available &&
+                            needsInteractiveLogin(cat.setup_step) && (
+                              <span className="rounded-full bg-amber-500/12 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                                Needs sign-in
+                              </span>
+                            )}
+                          {cat?.setup_step === "vault_token" && (
+                            <span className="rounded-full bg-amber-500/12 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                              Needs token
+                            </span>
+                          )}
                         </div>
                         <div className="mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
                           {cat?.status_detail ?? desc.subtitle}
                         </div>
+                        {cat && !cat.available && cat.install_command && (
+                          <div className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400">
+                            {cat.install_kind === "automatic" ? (
+                              <>Install on this machine: </>
+                            ) : (
+                              <>Install manually, then reload: </>
+                            )}
+                            <code className="rounded bg-zinc-100 dark:bg-zinc-800 px-1 py-0.5 font-mono text-[10px] text-zinc-700 dark:text-zinc-300">
+                              {cat.install_command}
+                            </code>
+                          </div>
+                        )}
                       </div>
                     </div>
 
                     <div className="flex items-center gap-2 @lg:shrink-0">
-                      <button
-                        type="button"
-                        disabled={connectBusy}
-                        onClick={() =>
-                          isFormOpen
-                            ? setConnectingRail(null)
-                            : beginConnect(railId)
-                        }
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 transition-colors disabled:opacity-50"
-                      >
-                        <Sparkles className="h-3.5 w-3.5" />
-                        <span>{isFormOpen ? "Cancel" : "Connect"}</span>
-                      </button>
+                      {cat?.setup_step === "install_cli" &&
+                      cat.install_kind === "automatic" ? (
+                        <button
+                          type="button"
+                          disabled={connectBusy || installingRail === railId}
+                          onClick={() => void handleInstall(railId)}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-500 transition-colors disabled:opacity-50"
+                        >
+                          {installingRail === railId ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Download className="h-3.5 w-3.5" />
+                          )}
+                          <span>
+                            {installingRail === railId
+                              ? "Installing…"
+                              : "Install first"}
+                          </span>
+                        </button>
+                      ) : cat &&
+                        !cat.available &&
+                        needsInteractiveLogin(cat.setup_step) ? (
+                        <button
+                          type="button"
+                          disabled={connectBusy || loginBusy}
+                          onClick={() => void startLoginFlow(railId)}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-500 transition-colors disabled:opacity-50"
+                        >
+                          {loginBusy && loginRail === railId ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <KeyRound className="h-3.5 w-3.5" />
+                          )}
+                          <span>
+                            {loginRail === railId && loginBusy
+                              ? "Signing in…"
+                              : "Sign in"}
+                          </span>
+                        </button>
+                      ) : cat?.setup_step === "install_cli" &&
+                        cat.install_kind === "manual_only" ? (
+                        // There is no unattended installer for this CLI, so a
+                        // Connect button could only fail. Disable it and point at
+                        // the command printed above instead.
+                        <button
+                          type="button"
+                          disabled
+                          title={cat.install_command ?? "Install the CLI manually first"}
+                          className="inline-flex cursor-not-allowed items-center gap-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-100 dark:bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-500 dark:text-zinc-400"
+                        >
+                          <AlertCircle className="h-3.5 w-3.5" />
+                          <span>Install manually first</span>
+                        </button>
+                      ) : cat?.setup_step === "vault_token" ? (
+                        <button
+                          type="button"
+                          disabled={connectBusy}
+                          onClick={() => beginConnect(railId)}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-500 transition-colors disabled:opacity-50"
+                        >
+                          <KeyRound className="h-3.5 w-3.5" />
+                          <span>{isFormOpen ? "Cancel" : "Add token"}</span>
+                        </button>
+                      ) : cat?.available && cat.device_sign_in_available ? (
+                        <button
+                          type="button"
+                          disabled={connectBusy || loginBusy}
+                          onClick={() => void startLoginFlow(railId)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 px-3 py-1.5 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors disabled:opacity-50"
+                        >
+                          <KeyRound className="h-3.5 w-3.5" />
+                          <span>Sign in (optional)</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={connectBusy}
+                          onClick={() =>
+                            isFormOpen
+                              ? setConnectingRail(null)
+                              : beginConnect(railId)
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 transition-colors disabled:opacity-50"
+                        >
+                          <Sparkles className="h-3.5 w-3.5" />
+                          <span>{isFormOpen ? "Cancel" : "Connect"}</span>
+                        </button>
+                      )}
                     </div>
                   </div>
+
+                  {installResultByRail[railId] && (
+                    <div
+                      className={`rounded-xl border px-3 py-2.5 text-[11px] whitespace-pre-wrap break-words ${
+                        installResultByRail[railId]!.ok
+                          ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                          : "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+                      }`}
+                    >
+                      {installResultByRail[railId]!.ok
+                        ? installResultByRail[railId]!.detail ??
+                          "CLI installed."
+                        : installResultByRail[railId]!.error ??
+                          "Install failed."}
+                      {installResultByRail[railId]!.output && (
+                        <details className="mt-1.5">
+                          <summary className="cursor-pointer text-[10px] opacity-80">
+                            Installer output
+                          </summary>
+                          <pre className="mt-1 max-h-40 overflow-auto rounded bg-black/20 p-2 font-mono text-[10px] whitespace-pre-wrap break-words">
+                            {installResultByRail[railId]!.output}
+                          </pre>
+                        </details>
+                      )}
+                    </div>
+                  )}
+
+                  {loginRail === railId && (
+                    <div className="rounded-xl border border-sky-500/30 bg-sky-500/5 px-3.5 py-3 space-y-2.5 text-xs">
+                      <p className="text-[11px] text-zinc-600 dark:text-zinc-400">
+                        {cat?.setup_step === "paste_o_auth_code"
+                          ? "Open the Google URL and finish sign-in in the browser. The daemon polls until Antigravity is ready — piped code paste is not supported by this CLI."
+                          : "Open the device URL, enter the code, then wait while the daemon finishes sign-in."}
+                      </p>
+                      {loginUrl && (
+                        <div>
+                          <div className="text-[10px] font-medium text-zinc-500 dark:text-zinc-400 mb-0.5">
+                            Authorization URL
+                          </div>
+                          <a
+                            href={loginUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="break-all font-mono text-[11px] text-sky-700 dark:text-sky-300 underline"
+                          >
+                            {loginUrl}
+                          </a>
+                        </div>
+                      )}
+                      {loginUserCode && (
+                        <div>
+                          <div className="text-[10px] font-medium text-zinc-500 dark:text-zinc-400 mb-0.5">
+                            Device code
+                          </div>
+                          <code className="rounded bg-zinc-100 dark:bg-zinc-800 px-2 py-1 font-mono text-sm tracking-wide">
+                            {loginUserCode}
+                          </code>
+                        </div>
+                      )}
+                      {loginError && (
+                        <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300">
+                          {loginError}
+                        </div>
+                      )}
+                      <div className="flex justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (loginSessionId) {
+                              void onProviderLogin({
+                                rail_id: railId,
+                                action: "cancel",
+                                session_id: loginSessionId,
+                              });
+                            }
+                            setLoginRail(null);
+                            setLoginSessionId(null);
+                          }}
+                          className="rounded-lg border border-zinc-300 dark:border-zinc-700 px-3 py-1.5 text-xs font-medium"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   {/* Inline Connect Drawer for API Key Providers */}
                   {isFormOpen && (
@@ -1099,6 +1553,15 @@ export function ProvidersView({
                         <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300">
                           {connectError}
                         </div>
+                      )}
+
+                      {railId === "copilot_sdk" && (
+                        <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                          Copilot needs a GitHub credential, not a download: it is
+                          built into the daemon. A Copilot user access token works;
+                          a GitHub App installation token from this host is
+                          rejected by the API.
+                        </p>
                       )}
 
                       <div className="flex justify-end gap-2">

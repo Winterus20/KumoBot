@@ -13,6 +13,9 @@ import type {
   PluginLogEntry,
   PluginSummary,
   ProviderCatalogEntry,
+  ProviderInstallResponse,
+  ProviderLoginRequest,
+  ProviderLoginResponse,
   ProviderKind,
   ProviderModelInfo,
   ProviderTestRequest,
@@ -1287,6 +1290,69 @@ export function useKumoStore() {
     [deleteVaultKey]
   );
 
+  // Install a provider's missing CLI, then refresh the catalog so the card can
+  // switch from "not installed" to "connected" without a page reload.
+  const installProviderRail = useCallback(
+    async (railId: ProviderRailId): Promise<ProviderInstallResponse> => {
+      if (daemonMode !== "live") {
+        return {
+          ok: false,
+          installed: false,
+          command: null,
+          output: null,
+          detail: null,
+          error:
+            "Installing a CLI needs a running kumod daemon; the demo mode cannot install anything.",
+          next_step: "install_cli",
+        };
+      }
+
+      const result = await apiRef.current.installProvider(railId);
+      if (result.installed) {
+        try {
+          const fresh = await apiRef.current.listProviders();
+          setProviders(fresh);
+        } catch {
+          // The install still succeeded even if the catalog refresh did not; the
+          // user can press Reload.
+        }
+      }
+      return result;
+    },
+    [daemonMode]
+  );
+
+  const providerLoginRail = useCallback(
+    async (
+      payload: ProviderLoginRequest
+    ): Promise<ProviderLoginResponse> => {
+      if (daemonMode !== "live") {
+        return {
+          ok: false,
+          session_id: payload.session_id ?? null,
+          phase: "failed",
+          authorization_url: null,
+          user_code: null,
+          setup_step: "ready",
+          detail: null,
+          error:
+            "Provider login needs a running kumod daemon; demo mode cannot start a login session.",
+        };
+      }
+      const response = await apiRef.current.providerLogin(payload);
+      if (response.phase === "completed") {
+        try {
+          const fresh = await apiRef.current.listProviders();
+          setProviders(fresh);
+        } catch {
+          // Login still succeeded; catalog refresh is best-effort.
+        }
+      }
+      return response;
+    },
+    [daemonMode]
+  );
+
   const toggleModelSelection = useCallback(
     (railId: ProviderRailId, modelId: string) => {
       setProviderPrefs((prev) => {
@@ -1385,6 +1451,8 @@ export function useKumoStore() {
     deleteVaultKey,
     connectProviderRail,
     disconnectProviderRail,
+    installProviderRail,
+    providerLoginRail,
     toggleModelSelection,
     setSelectedModelsForRail,
     updateProviderRailConfig,

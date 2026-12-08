@@ -76,10 +76,70 @@ pub enum ProviderAuthKind {
     None,
 }
 
+/// What the UI should do after install or before the provider can answer requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ProviderSetupStep {
+    /// Runtime and credentials are satisfied; connect and load models.
+    #[default]
+    Ready,
+    /// The provider CLI is missing on the daemon host.
+    InstallCli,
+    /// Show a device URL and user code; the daemon polls until credentials land.
+    DeviceSignIn,
+    /// Show an OAuth URL and accept a pasted authorization code.
+    PasteOAuthCode,
+    /// Ask the user for a Vault token (no unattended login exists).
+    VaultToken,
+}
+
+/// Action for `POST /api/providers/login`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ProviderLoginAction {
+    /// Start (or restart) an interactive login session for the rail.
+    #[default]
+    Start,
+    /// Poll an in-flight session without starting a new one.
+    Status,
+    /// Submit a pasted OAuth authorization code (Antigravity).
+    SubmitCode,
+    /// Tear down an in-flight session.
+    Cancel,
+}
+
+/// Phase of a provider login session returned to the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ProviderLoginPhase {
+    Pending,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// How the daemon can install a provider's missing CLI dependency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ProviderInstallKind {
+    /// Package-managed install the daemon runs itself (`POST /api/providers/install`).
+    Automatic,
+    /// No safe unattended install exists; the UI shows the command to run manually.
+    ManualOnly,
+}
+
 /// Discovery entry summarizing a provider's availability and defaults.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ProviderCatalogEntry {
+    #[serde(default)]
+    pub setup_step: ProviderSetupStep,
+    #[serde(default)]
+    pub device_sign_in_available: bool,
     pub id: String,
     pub label: String,
     pub provider: ProviderKind,
@@ -91,6 +151,13 @@ pub struct ProviderCatalogEntry {
     pub available: bool,
     pub status_detail: Option<String>,
     pub default_model: Option<String>,
+    /// `Some` when this provider needs a CLI/SDK that is missing on this host and
+    /// the daemon knows how to (or how the user can) install it.
+    #[serde(default)]
+    pub install_kind: Option<ProviderInstallKind>,
+    /// Human-readable install command, shown verbatim in the UI.
+    #[serde(default)]
+    pub install_command: Option<String>,
 }
 
 /// Model metadata discovered from a provider's live endpoint or CLI handshake.
@@ -131,6 +198,61 @@ pub struct ProviderTestResponse {
     pub ok: bool,
     pub latency_ms: u64,
     pub models_count: Option<u32>,
+    pub detail: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Request payload for `POST /api/providers/install`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProviderInstallRequest {
+    /// Catalog rail id, e.g. `acp_opencode` or `copilot_sdk`.
+    pub rail_id: String,
+}
+
+/// Result of an attempted CLI/SDK installation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProviderInstallResponse {
+    pub ok: bool,
+    /// `true` once the binary resolves on the daemon's `PATH` after the attempt.
+    pub installed: bool,
+    /// Command the daemon actually ran, for auditability.
+    pub command: Option<String>,
+    /// Combined stdout/stderr tail (bounded), useful when the install fails.
+    pub output: Option<String>,
+    pub detail: Option<String>,
+    pub error: Option<String>,
+    /// What the UI should do immediately after a successful install.
+    #[serde(default)]
+    pub next_step: ProviderSetupStep,
+}
+
+/// Request payload for `POST /api/providers/login`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProviderLoginRequest {
+    pub rail_id: String,
+    #[serde(default)]
+    pub action: ProviderLoginAction,
+    #[serde(default)]
+    #[ts(optional)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub auth_code: Option<String>,
+}
+
+/// Response payload for `POST /api/providers/login`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProviderLoginResponse {
+    pub ok: bool,
+    pub session_id: Option<String>,
+    pub phase: ProviderLoginPhase,
+    pub authorization_url: Option<String>,
+    pub user_code: Option<String>,
+    pub setup_step: ProviderSetupStep,
     pub detail: Option<String>,
     pub error: Option<String>,
 }

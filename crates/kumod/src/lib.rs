@@ -437,6 +437,7 @@ pub async fn bootstrap_state(
         agent_loop,
         mcp_manager,
         external_agents,
+        provider_login: kumo_core::provider::ProviderLoginManager::new(),
         event_tx,
         started_at: Instant::now(),
         ui_dist_dir,

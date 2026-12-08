@@ -48,10 +48,18 @@ mod tests {
         AcpPreset::export_all(&cfg).unwrap();
         ProviderConfig::export_all(&cfg).unwrap();
         ProviderAuthKind::export_all(&cfg).unwrap();
+        ProviderSetupStep::export_all(&cfg).unwrap();
+        ProviderLoginAction::export_all(&cfg).unwrap();
+        ProviderLoginPhase::export_all(&cfg).unwrap();
+        ProviderLoginRequest::export_all(&cfg).unwrap();
+        ProviderLoginResponse::export_all(&cfg).unwrap();
         ProviderCatalogEntry::export_all(&cfg).unwrap();
         ProviderModelInfo::export_all(&cfg).unwrap();
         ProviderTestRequest::export_all(&cfg).unwrap();
         ProviderTestResponse::export_all(&cfg).unwrap();
+        ProviderInstallKind::export_all(&cfg).unwrap();
+        ProviderInstallRequest::export_all(&cfg).unwrap();
+        ProviderInstallResponse::export_all(&cfg).unwrap();
         BotProfile::export_all(&cfg).unwrap();
         CreateBotRequest::export_all(&cfg).unwrap();
         UpdateBotRequest::export_all(&cfg).unwrap();

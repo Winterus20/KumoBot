@@ -58,6 +58,22 @@ cargo run --manifest-path apps/kumo-desktop/src-tauri/Cargo.toml
   ```
 - **systemd (Linux VPS):** [deploy/kumod.service](./deploy/kumod.service) ve [deploy/kumod.env.example](./deploy/kumod.env.example)
 
+### 6. Dışarıya Açma (Tünel / LAN) — Kimlik Doğrulamalı Kapı
+`kumod` HTTP katmanında kimlik doğrulaması yapmaz: döngü tarafındaki `127.0.0.1` güvenlidir, ancak tünel, LAN bind'i veya VPS portu açıldığında `/api` ve `/ws` herkese açık olur. [scripts/kumo-auth-proxy.js](./scripts/kumo-auth-proxy.js) daemon'ın önüne oturum çerezi tabanlı bir kapı koyar (tarayıcı WebSocket el sıkışmasına `Authorization` başlığı ekleyemez, bu yüzden Basic auth tek başına yetmez):
+
+```bash
+# 8788 -> 8787 kimlik doğrulamalı proxy
+PROXY_PASS="<güçlü-parola>" node scripts/kumo-auth-proxy.js
+
+# Başka bir terminalde tünel (ör. Cloudflare Quick Tunnel)
+cloudflared tunnel --url http://127.0.0.1:8788
+```
+
+- `/` ve SPA istekleri giriş sayfasına düşer; doğru parola `HttpOnly` + `SameSite=Lax` `kumo_session` çerezi yazar, çerez `/api` ve `wss://.../ws` için de geçerlidir.
+- CLI/curl istemcileri `-u kumo:<parola>` ile Basic auth kullanabilir (`PROXY_USER` ile kullanıcı adı değişir).
+- `PROXY_PORT` ve `KUMO_UPSTREAM` (varsayılan `127.0.0.1:8787`) ile dinleme/upstream adresi değiştirilir; başarısız girişler IP başına 10 deneme / 10 dakika ile sınırlanır.
+- Quick Tunnel adresi geçicidir ve tünel kapandığında kaybolur; kalıcı erişim için adlandırılmış Cloudflare Tunnel veya yukarıdaki VPS dağıtımını kullan.
+
 ## Netleşen Ana Kararlar
 
 1. **Çekirdek (İnce Rust Mikro-Çekirdek Daemon):** Çekirdek **Rust** ile masaüstünden bağımsız bir arka plan servisi olarak yazılır; VPS üzerinde 7/24 çalışabilir. Tauri masaüstü ve mobil uygulama bu servise bağlanan ince istemcilerdir.

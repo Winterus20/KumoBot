@@ -8,9 +8,10 @@ use kumo_proto::{
     AcpPreset, ApprovalRequest, ApprovalStatus, BotProfile, CreateBotRequest, CreateSessionRequest,
     DecideApprovalRequest, DecideApprovalResponse, EventEnvelope, McpServerConfig,
     McpServerSummary, MessageDto, PluginLogEntry, PluginSummary, ProviderCatalogEntry,
-    ProviderKind, ProviderModelInfo, ProviderTestRequest, ProviderTestResponse, QuotaSummary,
-    SendMessageRequest, SendMessageResponse, SessionSummary, SetVaultKeyRequest, TelemetrySummary,
-    UiActionRequest, UiActionResponse, UiPanel, UpdateBotRequest, VaultKeyEntry,
+    ProviderInstallRequest, ProviderInstallResponse, ProviderKind, ProviderLoginRequest,
+    ProviderLoginResponse, ProviderModelInfo, ProviderTestRequest, ProviderTestResponse,
+    QuotaSummary, SendMessageRequest, SendMessageResponse, SessionSummary, SetVaultKeyRequest,
+    TelemetrySummary, UiActionRequest, UiActionResponse, UiPanel, UpdateBotRequest, VaultKeyEntry,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -392,7 +393,18 @@ pub async fn set_vault_key(
     if req.secret_value.is_empty() {
         return Err(ApiError::bad_request("secret_value cannot be empty"));
     }
-    Ok(Json(state.vault.set_secret(req)?))
+    let is_copilot_token = matches!(
+        req.key_name.trim(),
+        "github_copilot_token" | "github_token"
+    );
+    let entry = state.vault.set_secret(req)?;
+    // The Copilot SDK client captures the credential when it starts, so a token
+    // written after a failed start would otherwise be ignored until the daemon
+    // restarts. Dropping the client makes the next request pick the new token up.
+    if is_copilot_token {
+        state.external_agents.shutdown().await;
+    }
+    Ok(Json(entry))
 }
 
 pub async fn delete_vault_key(
@@ -451,10 +463,52 @@ pub async fn get_telemetry(
     }))
 }
 
+/// `422 Unprocessable Entity` for provider configuration failures that the user
+/// can fix (missing CLI, absent binary, unusable provider setup).
+///
+/// These used to be reported as `502 Bad Gateway`, which has two problems: it
+/// reads as "the daemon is broken" when the real cause is a local setup gap, and
+/// Cloudflare (and other proxies) replace a 5xx body with their own HTML error
+/// page, so the structured `{ "error": ... }` message never reaches the UI.
+fn provider_setup_error(message: impl Into<String>) -> ApiError {
+    ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, message)
+}
+
 pub async fn list_providers(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<ProviderCatalogEntry>>, ApiError> {
     Ok(Json(build_provider_catalog(&state.vault)))
+}
+
+/// Install the CLI dependency a provider needs, then report the new state.
+///
+/// The request only names a rail; the command itself comes from the
+/// `provider::install` whitelist, so this endpoint cannot be used to run
+/// arbitrary programs.
+pub async fn install_provider(
+    Json(req): Json<ProviderInstallRequest>,
+) -> Result<Json<ProviderInstallResponse>, ApiError> {
+    let Some(spec) = crate::provider::install::install_spec(req.rail_id.trim()) else {
+        return Err(ApiError::bad_request(format!(
+            "'{}' has no CLI dependency to install",
+            req.rail_id
+        )));
+    };
+    Ok(Json(crate::provider::install::install_cli(&spec).await))
+}
+
+/// Start, poll, submit, or cancel a whitelisted provider login session.
+pub async fn provider_login(
+    State(state): State<AppState>,
+    Json(req): Json<ProviderLoginRequest>,
+) -> Result<Json<ProviderLoginResponse>, ApiError> {
+    if !crate::provider::login_rail_allowed(req.rail_id.trim()) {
+        return Err(ApiError::bad_request(format!(
+            "'{}' does not support daemon-managed login",
+            req.rail_id
+        )));
+    }
+    Ok(Json(state.provider_login.handle(req).await))
 }
 
 pub async fn list_provider_models(
@@ -484,7 +538,7 @@ pub async fn list_provider_models(
             };
             let models = fetch_openai_models(&base_url, &key)
                 .await
-                .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+                .map_err(|e| provider_setup_error(e.to_string()))?;
             Ok(Json(models))
         }
         ProviderKind::AcpExternal => {
@@ -498,22 +552,25 @@ pub async fn list_provider_models(
                     .external_agents
                     .probe_acp_model_efforts(preset, None, model_id)
                     .await
-                    .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+                    .map_err(|e| provider_setup_error(e.to_string()))?;
                 return Ok(Json(vec![info]));
             }
             let models = state
                 .external_agents
                 .list_acp_models(preset, None)
                 .await
-                .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+                .map_err(|e| provider_setup_error(e.to_string()))?;
             Ok(Json(models))
         }
         ProviderKind::CopilotSdk => {
+            // Auth/permission failures here are the user's to fix (missing or
+            // rejected token), not a daemon fault: keep them out of 5xx so a
+            // proxy cannot swallow the message and replace it with HTML.
             let models = state
                 .external_agents
                 .list_copilot_models()
                 .await
-                .map_err(|e| ApiError::new(StatusCode::BAD_GATEWAY, e.to_string()))?;
+                .map_err(|e| provider_setup_error(e.to_string()))?;
             Ok(Json(models))
         }
         ProviderKind::Anthropic => {
