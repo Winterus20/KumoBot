@@ -57,6 +57,10 @@ pub struct AgentConfig {
     pub temperature: Option<f32>,
     /// Upper bound on how long a turn may wait for the per-session lock before failing.
     pub turn_lock_timeout: Duration,
+    /// Upper bound on a single non-shell tool call (filesystem, memory, plugin, MCP).
+    pub tool_timeout: Duration,
+    /// Upper bound on a single `shell_exec` call.
+    pub shell_timeout: Duration,
 }
 
 impl Default for AgentConfig {
@@ -69,6 +73,9 @@ impl Default for AgentConfig {
             max_tokens: Some(4096),
             temperature: None,
             turn_lock_timeout: Duration::from_secs(30),
+            tool_timeout: Duration::from_secs(120),
+            // Delegated sub-turns run a nested loop, so they are bounded by `tool_timeout`.
+            shell_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -1425,10 +1432,17 @@ impl AgentLoop {
         }
 
         let (mut output, mut is_error) = match tc.name.as_str() {
-            "fs_read" => match tools::exec_fs_read(&self.inner.workspace_root, &effective_args).await {
-                Ok(out) => (out, false),
-                Err(e) => (e, true),
-            },
+            "fs_read" => {
+                let root = self.inner.workspace_root.clone();
+                let args = effective_args.clone();
+                let out = tools::with_tool_timeout(
+                    "fs_read",
+                    self.inner.config.tool_timeout,
+                    async move { tools::exec_fs_read_capped(&root, &args, tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES).await },
+                )
+                .await;
+                split_result(out)
+            }
             "fs_write" => {
                 let path_preview = effective_args
                     .get("path")
@@ -1444,10 +1458,17 @@ impl AgentLoop {
                     )
                     .await?
                 {
-                    Ok(()) => match tools::exec_fs_write(&self.inner.workspace_root, &effective_args).await {
-                        Ok(out) => (out, false),
-                        Err(e) => (e, true),
-                    },
+                    Ok(()) => {
+                        let root = self.inner.workspace_root.clone();
+                        let args = effective_args.clone();
+                        let out = tools::with_tool_timeout(
+                            "fs_write",
+                            self.inner.config.tool_timeout,
+                            async move { tools::exec_fs_write(&root, &args).await },
+                        )
+                        .await;
+                        split_result(out)
+                    }
                     Err(denial) => (denial, true),
                 }
             }
@@ -1497,33 +1518,61 @@ impl AgentLoop {
                     )
                     .await?
                 {
-                    Ok(()) => match tools::exec_shell_exec(&self.inner.workspace_root, &effective_args).await {
-                        Ok(out) => (out, false),
-                        Err(e) => (e, true),
-                    },
+                    Ok(()) => {
+                        let root = self.inner.workspace_root.clone();
+                        let args = effective_args.clone();
+                        let timeout = self.inner.config.shell_timeout;
+                        let out = tools::with_tool_timeout(
+                            "shell_exec",
+                            // The executor enforces its own deadline and returns partial
+                            // output; this outer bound only catches a wedged supervisor.
+                            timeout + Duration::from_secs(15),
+                            async move {
+                                let out = tools::exec_shell_exec_capped(
+                                    &root,
+                                    &args,
+                                    timeout,
+                                    tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES,
+                                )
+                                .await?;
+                                Ok(tools::shell_output_to_json_capped(
+                                    &out,
+                                    tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES,
+                                ))
+                            },
+                        )
+                        .await;
+                        split_result(out)
+                    }
                     Err(denial) => (denial, true),
                 }
             }
             "recall_history" => {
-                match tools::exec_recall_history(
-                    &self.inner.memory,
-                    &ctx.session_id,
-                    &ctx.bot.id,
-                    &effective_args,
+                let memory = self.inner.memory.clone();
+                let session_id = ctx.session_id.clone();
+                let bot_id = ctx.bot.id.clone();
+                let args = effective_args.clone();
+                let out = tools::with_tool_timeout(
+                    "recall_history",
+                    self.inner.config.tool_timeout,
+                    async move {
+                        let out = tools::exec_recall_history(&memory, &session_id, &bot_id, &args).await?;
+                        Ok(tools::cap_tool_output(out, tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES))
+                    },
                 )
-                .await
-                {
-                    Ok(out) => (out, false),
-                    Err(e) => (e, true),
-                }
+                .await;
+                split_result(out)
             }
             "create_luau_plugin" => {
-                match tools::exec_create_luau_plugin(&self.inner.plugin_manager, &effective_args)
-                    .await
-                {
-                    Ok(out) => (out, false),
-                    Err(e) => (e, true),
-                }
+                let plugins = self.inner.plugin_manager.clone();
+                let args = effective_args.clone();
+                let out = tools::with_tool_timeout(
+                    "create_luau_plugin",
+                    self.inner.config.tool_timeout,
+                    async move { tools::exec_create_luau_plugin(&plugins, &args).await },
+                )
+                .await;
+                split_result(out)
             }
             "bot_list" => {
                 if ctx.bot.role != BotRole::Primary {
@@ -1539,10 +1588,18 @@ impl AgentLoop {
                 if ctx.bot.role != BotRole::Primary && ctx.delegation_depth == 0 {
                     ("bot_delegate is restricted to Primary bots".to_string(), true)
                 } else {
-                    match self.exec_bot_delegate(ctx, &effective_args).await {
-                        Ok(out) => (out, false),
-                        Err(e) => (e, true),
-                    }
+                    let this = self.clone();
+                    let ctx_owned = ctx.clone();
+                    let args = effective_args.clone();
+                    // A delegated turn runs its own loop, so it needs the same bound as any
+                    // other tool rather than being able to stall the parent indefinitely.
+                    let out = tools::with_tool_timeout(
+                        "bot_delegate",
+                        self.inner.config.tool_timeout,
+                        async move { this.exec_bot_delegate(&ctx_owned, &args).await },
+                    )
+                    .await;
+                    split_result(out)
                 }
             }
             "bot_stop" => {
@@ -1593,15 +1650,22 @@ impl AgentLoop {
                 // Check dynamic Luau plugin tools first, then ExternalToolProvider (MCP).
                 let plugin_tools = self.inner.plugin_manager.list_plugin_tools().await;
                 if plugin_tools.iter().any(|t| t.name == other) {
-                    match self
-                        .inner
-                        .plugin_manager
-                        .invoke_plugin_tool(other, effective_args.clone())
-                        .await
-                    {
-                        Ok(val) => (serde_json::to_string_pretty(&val)?, false),
-                        Err(e) => (format!("plugin tool '{other}' error: {e}"), true),
-                    }
+                    let plugins = self.inner.plugin_manager.clone();
+                    let name = other.to_string();
+                    let args = effective_args.clone();
+                    let out = tools::with_tool_timeout(
+                        other,
+                        self.inner.config.tool_timeout,
+                        async move {
+                            let val = plugins.invoke_plugin_tool(&name, args).await
+                                .map_err(|e| format!("plugin tool '{name}' error: {e}"))?;
+                            let text = serde_json::to_string_pretty(&val)
+                                .map_err(|e| format!("plugin tool '{name}' returned unserializable value: {e}"))?;
+                            Ok(tools::cap_tool_output(text, tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES))
+                        },
+                    )
+                    .await;
+                    split_result(out)
                 } else {
                     let ext = self
                         .inner
@@ -1610,10 +1674,21 @@ impl AgentLoop {
                         .ok()
                         .and_then(|g| g.clone());
                     if let Some(provider) = ext {
-                        match provider.call_tool(other, effective_args.clone()).await {
-                            Ok(out) => (out, false),
-                            Err(e) => (format!("external tool '{other}' error: {e}"), true),
-                        }
+                        let name = other.to_string();
+                        let args = effective_args.clone();
+                        let out = tools::with_tool_timeout(
+                            other,
+                            self.inner.config.tool_timeout,
+                            async move {
+                                let text = provider
+                                    .call_tool(&name, args)
+                                    .await
+                                    .map_err(|e| format!("external tool '{name}' error: {e}"))?;
+                                Ok(tools::cap_tool_output(text, tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES))
+                            },
+                        )
+                        .await;
+                        split_result(out)
                     } else {
                         (format!("unknown tool '{other}'"), true)
                     }
@@ -2062,6 +2137,14 @@ fn tool_batch_signature(calls: &[ToolCallDto]) -> String {
 fn estimate_tokens(text: &str) -> u32 {
     let chars = text.chars().count();
     chars.div_ceil(4).max(1) as u32
+}
+
+/// Maps a tool's `Result<String, String>` onto the dispatcher's `(output, is_error)` pair.
+fn split_result(result: Result<String, String>) -> (String, bool) {
+    match result {
+        Ok(out) => (out, false),
+        Err(err) => (err, true),
+    }
 }
 
 /// Journal step numbering: 1000 slots per iteration so a tool batch can be recorded

@@ -17,9 +17,32 @@ pub const DEFAULT_TOOL_OUTPUT_MAX_BYTES: usize = 64 * 1024;
 /// Default wall-clock limit for `shell_exec`.
 pub const DEFAULT_SHELL_TIMEOUT_SECS: u64 = 30;
 /// Upper bound on how much of a file `fs_read` will scan while selecting lines.
-/// Files larger than this must be read through `shell_exec` (tail/sed/cut).
-const MAX_FS_READ_SCAN_BYTES: u64 = 64 * 1024 * 1024;
+/// Ranged reads of larger files get an explicit error pointing at
+/// `shell_exec` (tail/sed/cut). This also bounds per-line memory, since a file
+/// with no newlines is read as one line.
+const MAX_FS_READ_SCAN_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_TOOL_NAME_LEN: usize = 64;
+/// Cap on how many extra lines `fs_read` will scan just to report a total.
+const MAX_COUNT_LINES: usize = 1_000_000;
+
+/// Runs a tool future under a wall-clock limit so a hung tool cannot wedge the
+/// whole turn. Errors are phrased for the model to self-correct from.
+pub async fn with_tool_timeout<F, T>(
+    tool_name: &str,
+    timeout: Duration,
+    fut: F,
+) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, String>>,
+{
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(result) => result,
+        Err(_) => Err(format!(
+            "{tool_name} timed out after {} ms. Narrow the request (smaller line range, simpler command) or split it into several calls.",
+            timeout.as_millis()
+        )),
+    }
+}
 
 /// Truncates `text` to at most `max_bytes` bytes on a UTF-8 char boundary and
 /// appends an explicit marker describing the loss. Never returns invalid UTF-8
@@ -737,15 +760,15 @@ async fn read_line_range(
     max_output_bytes: usize,
     file_len: u64,
 ) -> Result<String, String> {
+    let start = start_line.unwrap_or(1);
+    let end = end_line.unwrap_or(usize::MAX);
     if file_len > MAX_FS_READ_SCAN_BYTES {
         return Err(format!(
-            "fs_read: '{}' is {file_len} bytes, which exceeds the {MAX_FS_READ_SCAN_BYTES}-byte line-scan limit; use shell_exec (e.g. `sed -n 'START,ENDp' FILE` or `tail -n N FILE`) to read a range",
+            "fs_read: '{}' is {file_len} bytes, which exceeds the {MAX_FS_READ_SCAN_BYTES}-byte line-scan limit; use shell_exec (e.g. `sed -n '{start},+200p' FILE` or `tail -n 200 FILE`) to read that range, or fs_read without start_line/end_line to read the head",
             target.display()
         ));
     }
 
-    let start = start_line.unwrap_or(1);
-    let end = end_line.unwrap_or(usize::MAX);
     let file = tokio::fs::File::open(target)
         .await
         .map_err(|e| format!("failed to read '{}': {e}", target.display()))?;
@@ -829,10 +852,14 @@ async fn read_line_range(
         break;
     }
 
+    let mut count_capped = false;
     if !reached_eof {
         if truncated {
-            // The marker reports the total line count, so finish counting.
-            total_lines = line_no + count_remaining_lines(&mut reader, target).await?;
+            // The marker reports the total line count, so finish counting —
+            // bounded, so a pathological file cannot stall the tool call.
+            let (extra, complete) = count_remaining_lines(&mut reader, target, MAX_COUNT_LINES).await?;
+            total_lines = line_no + extra;
+            count_capped = !complete;
         } else {
             // Range satisfied early and nothing was lost: the exact total is
             // irrelevant, so skip scanning the rest of a potentially large file.
@@ -847,15 +874,21 @@ async fn read_line_range(
         ));
     }
 
+    let line_count_label = if count_capped {
+        format!("more than {total_lines}")
+    } else {
+        total_lines.to_string()
+    };
+
     if truncated {
         match clipped_line {
             Some((line_number, kept_bytes, full_len)) => out.push_str(&format!(
-                "\n\n[truncated: line {line_number} is {full_len} bytes; only the first {kept_bytes} bytes are shown (output limit {max_output_bytes}; '{}' has {total_lines} lines). Use shell_exec with cut/sed to read the rest, or start_line={} to continue after it.]",
+                "\n\n[truncated: line {line_number} is {full_len} bytes; only the first {kept_bytes} bytes are shown (output limit {max_output_bytes}; '{}' has {line_count_label} lines). Use shell_exec with cut/sed to read the rest, or start_line={} to continue after it.]",
                 path_str,
                 line_number + 1
             )),
             None => out.push_str(&format!(
-                "\n\n[truncated: kept {} bytes (output limit {max_output_bytes}); '{}' has {total_lines} lines, showing lines {start}-{last_shown}. Re-run with start_line={} to continue.]",
+                "\n\n[truncated: kept {} bytes (output limit {max_output_bytes}); '{}' has {line_count_label} lines, showing lines {start}-{last_shown}. Re-run with start_line={} to continue.]",
                 out.len(),
                 path_str,
                 last_shown + 1
@@ -866,21 +899,26 @@ async fn read_line_range(
     Ok(out)
 }
 
-/// Counts the newline-terminated records left in `reader`, without buffering them.
+/// Counts the newline-terminated records left in `reader`, without buffering
+/// them, up to `max_lines`. Returns `(counted, reached_eof)`.
 async fn count_remaining_lines(
     reader: &mut BufReader<tokio::fs::File>,
     target: &Path,
-) -> Result<usize, String> {
+    max_lines: usize,
+) -> Result<(usize, bool), String> {
     let mut scratch = Vec::new();
     let mut count = 0usize;
     loop {
+        if count >= max_lines {
+            return Ok((count, false));
+        }
         scratch.clear();
         let read = reader
             .read_until(b'\n', &mut scratch)
             .await
             .map_err(|e| format!("failed to read '{}': {e}", target.display()))?;
         if read == 0 {
-            return Ok(count);
+            return Ok((count, true));
         }
         count += 1;
     }
@@ -1661,7 +1699,21 @@ mod tests {
 
     // ---- cap_tool_output ----
 
-    #[test]
+    #[tokio::test]
+    async fn with_tool_timeout_passes_results_and_times_out_with_advice() {
+        let ok = with_tool_timeout("fs_read", Duration::from_secs(5), async { Ok::<_, String>(7) })
+            .await
+            .unwrap();
+        assert_eq!(ok, 7);
+        let err = with_tool_timeout("fs_read", Duration::from_millis(20), async {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok::<_, String>(())
+        })
+        .await
+        .unwrap_err();
+        assert!(err.contains("fs_read timed out after 20 ms"), "got {err}");
+        assert!(err.contains("Narrow the request"), "got {err}");
+    }    #[test]
     fn cap_tool_output_truncates_on_char_boundary_with_marker() {
         let text = "€".repeat(40); // 120 bytes, every char 3 bytes
         let capped = cap_tool_output(text.clone(), 10);
@@ -1829,6 +1881,26 @@ mod tests {
             .unwrap();
         assert!(out.contains("second"), "text after invalid bytes must survive: {out:?}");
         assert!(out.contains("tail"), "got {out:?}");
+    }
+
+    #[tokio::test]
+    async fn fs_read_range_on_oversized_file_points_at_shell_exec() {
+        let workspace = TempWorkspace::new("fs_read_huge");
+        let path = workspace.root.join("huge.txt");
+        // Sparse-ish 20 MiB file: past the line-scan limit.
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(20 * 1024 * 1024).unwrap();
+        drop(file);
+        let err = exec_fs_read(&workspace.root, &json!({ "path": "huge.txt", "start_line": 5 }))
+            .await
+            .unwrap_err();
+        assert!(err.contains("line-scan limit"), "got {err}");
+        assert!(err.contains("shell_exec"), "got {err}");
+        // The unbounded form still reads the head instead of failing.
+        let head = exec_fs_read_capped(&workspace.root, &json!({ "path": "huge.txt" }), 64)
+            .await
+            .unwrap();
+        assert!(head.contains("[truncated: kept"), "got {head:?}");
     }
 
     #[tokio::test]
