@@ -8,6 +8,7 @@ Bu dizin; KumoBot için yapılan birincil kaynaklı yeni teknik araştırmaları
 
 | Belge | Konu Özeti |
 | :--- | :--- |
+| [openbot-chat-ui.md](openbot-chat-ui.md) | OpenBot sohbet pane mimarisi (Header/Timeline/Composer, virtualizer, streaming reveal, queue/threads) ve KumoBot `ChatView` kıyası |
 | [01-provider-baglantilari.md](../../docs/01-provider-baglantilari.md) | `ModelProvider` vs `ExternalAgentRunner` ayrımı, API key, OAuth, ACP/CLI bağlantıları ve hesap/ban riski |
 | [02-everything-is-plugin.md](../../docs/02-everything-is-plugin.md) | DeepSeek Harness / Cordis / Pi / Goose dersleri ve Mikro-Çekirdek + Override'lı Kanca mimarisi |
 | [03-dil-ve-mimari-tradeoff.md](../../docs/03-dil-ve-mimari-tradeoff.md) | Rust daemon, Tauri, `mlua` (Luau) vs JS motorları, Tek Hat MCP/ACP ve `remoc`/WASM eleme gerekçeleri |

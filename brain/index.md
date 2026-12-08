@@ -49,6 +49,7 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. Oturum başında [state.
 | :--- | :--- | :---: | :--- |
 | [research/README.md](research/README.md) | Araştırma Standardı ve `docs/` Köprüsü | `active` | Araştırma kuralları ve 11 kök tasarım belgesine bağlantı |
 | [research/usage-meter-injection.md](research/usage-meter-injection.md) | Prompt Cache'ini Kırmadan Modele Kullanım Göstermek | `active` | Önek eşleşmesi, sayaç semantiği, ACP usage_update ve Copilot kota birincil kaynakları |
+| [research/openbot-chat-ui.md](research/openbot-chat-ui.md) | OpenBot Sohbet UI Mimarisi | `active` | Header/Timeline/Composer shell, `AgentMessage` timeline, virtualizer, streaming reveal, zengin composer, queue/threads; KumoBot `ChatView` kıyası |
 | [01-provider-baglantilari.md](../docs/01-provider-baglantilari.md) | `ModelProvider` vs `ExternalAgentRunner` | `docs-ref` | API key, OAuth, ACP/CLI bağlantıları ve ban riski |
 | [02-everything-is-plugin.md](../docs/02-everything-is-plugin.md) | Mikro-Çekirdek + Override'lı Kanca Mimarisi | `docs-ref` | DeepSeek Harness / Cordis / Pi / Goose dersleri |
 | [03-dil-ve-mimari-tradeoff.md](../docs/03-dil-ve-mimari-tradeoff.md) | Dil ve Mimari Tradeoff'lar | `docs-ref` | Rust, Tauri, `mlua` (Luau), Tek Hat MCP/ACP, `remoc`/WASM elemesi |
@@ -67,6 +68,7 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. Oturum başında [state.
 
 | Tarih | Başlık | Özet |
 | :--- | :--- | :--- |
+| [2026-12-08](log/2026-12-08-openbot-chat-ui-arastirma.md) | OpenBot Sohbet UI Araştırması | OpenBot conversation pane: UI paketi + renderer wiring, zengin `AgentMessage` timeline, virtualizer/stick-to-bottom, streaming reveal, contentEditable composer, FIFO queue/threads; KumoBot `ChatView` ile kıyas ve alınabilir dilimler. |
 | [2026-12-08](log/2026-12-08-pr4-merge-main.md) | PR #4 `main` Birleştirme | `origin/main` merge ile üç dosyada çakışma çözüldü (login/install importları + `QuotaSummary`, brain faz/lessons birleşimi); `cargo test --workspace` yeşil. |
 | [2026-12-08](log/2026-12-08-usage-meter.md) | Kullanım Ölçeri: Dürüst Maliyet ve Kota Ekseni | Sabit `$3/$15` fiyatı ve çift faturalama tel protokolü bazlı normalizasyonla kapatıldı; danışmanlık niteliğindeki `<system-update type="usage_meter">` bloğu her model çağrısından sonra kuyruğa bırakılıp `messages[]`'in sonuna ekleniyor, kalıcılaşmıyor; ACP `usage_update` ve Copilot kota probe'u ayrı eksen olarak eklendi ve Migration v5 (`cost_known`/`usage_estimated`/`meter_source`/`cache_creation_tokens`) ile geldi. |
 | [2026-12-07](log/2026-12-07-brain-ve-agents-kurulumu.md) | `brain/` ve `AGENTS.md` Kurulumu | FrameShift modeliyle 3 katmanlı kalıcı hafıza sistemi, 4 kurucu ADR, 5 ders ve `< 80` satırlık `AGENTS.md` + `CLAUDE.md` oluşturuldu. |
