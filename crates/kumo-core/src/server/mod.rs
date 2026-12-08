@@ -132,6 +132,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/telemetry", get(handlers::get_telemetry))
         .route("/providers", get(handlers::list_providers))
+        .route("/providers/install", post(handlers::install_provider))
         .route("/providers/models", get(handlers::list_provider_models))
         .route("/providers/test", post(handlers::test_provider))
         .fallback(handlers::api_not_found);
@@ -395,8 +396,8 @@ mod tests {
     use kumo_proto::{
         ApprovalDecision, ApprovalKind, ApprovalStatus, BotProfile, BotRole, CreateBotRequest,
         CreateSessionRequest, DecideApprovalRequest, DecideApprovalResponse, EventEnvelope,
-        EventKind, ProviderKind, SendMessageRequest, SendMessageResponse, SessionSummary,
-        SetVaultKeyRequest, VaultKeyEntry,
+        EventKind, ProviderCatalogEntry, ProviderInstallKind, ProviderKind, SendMessageRequest,
+        SendMessageResponse, SessionSummary, SetVaultKeyRequest, VaultKeyEntry,
     };
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -917,6 +918,101 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::OK);
         let mock_res: ProviderTestResponse = read_json(resp).await;
         assert!(mock_res.ok);
+    }
+
+    #[tokio::test]
+    async fn missing_cli_is_reported_as_a_client_error_never_a_gateway_error() {
+        let h = setup_test_app(false).await;
+
+        // A missing CLI is a local setup gap the user can fix, so the API must
+        // answer 4xx. A 5xx would be rewritten by Cloudflare (and other proxies)
+        // into their own HTML error page, hiding the JSON message entirely.
+        let resp = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/providers/models?provider=acp_external&acp_preset=opencode")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            !resp.status().is_server_error(),
+            "a missing CLI must never surface as {}, got {}",
+            "5xx",
+            resp.status()
+        );
+        if resp.status() == StatusCode::UNPROCESSABLE_ENTITY {
+            let body: serde_json::Value = read_json(resp).await;
+            assert!(body["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("not found on PATH"));
+        }
+
+        // Requesting an install for a rail with no CLI dependency is a bad request,
+        // not a silent no-op: it means the caller and the catalog disagree.
+        let resp = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/providers/install")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({ "rail_id": "token_harbor" })).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn catalog_advertises_install_for_missing_cli_backed_rails() {
+        let h = setup_test_app(false).await;
+
+        let resp = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/providers")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let catalog: Vec<ProviderCatalogEntry> = read_json(resp).await;
+
+        for entry in &catalog {
+            if entry.id == "acp_opencode" && !entry.available {
+                assert_eq!(entry.install_kind, Some(ProviderInstallKind::Automatic));
+                assert_eq!(
+                    entry.install_command.as_deref(),
+                    Some("npm install -g opencode-ai")
+                );
+            }
+            if entry.id == "acp_antigravity" && !entry.available {
+                assert_eq!(entry.install_kind, Some(ProviderInstallKind::ManualOnly));
+                assert!(entry.install_command.is_some());
+            }
+            // An installed provider must not offer to install itself again, and
+            // providers without a CLI dependency never advertise one.
+            if entry.available || !matches!(entry.id.as_str(), "acp_opencode" | "acp_antigravity")
+            {
+                assert!(
+                    entry.install_kind.is_none(),
+                    "{} should not advertise an install",
+                    entry.id
+                );
+            }
+        }
     }
 
     // ---------------------------------------------------------------

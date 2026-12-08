@@ -76,6 +76,17 @@ pub enum ProviderAuthKind {
     None,
 }
 
+/// How the daemon can install a provider's missing CLI dependency.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ProviderInstallKind {
+    /// Package-managed install the daemon runs itself (`POST /api/providers/install`).
+    Automatic,
+    /// No safe unattended install exists; the UI shows the command to run manually.
+    ManualOnly,
+}
+
 /// Discovery entry summarizing a provider's availability and defaults.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -91,6 +102,13 @@ pub struct ProviderCatalogEntry {
     pub available: bool,
     pub status_detail: Option<String>,
     pub default_model: Option<String>,
+    /// `Some` when this provider needs a CLI/SDK that is missing on this host and
+    /// the daemon knows how to (or how the user can) install it.
+    #[serde(default)]
+    pub install_kind: Option<ProviderInstallKind>,
+    /// Human-readable install command, shown verbatim in the UI.
+    #[serde(default)]
+    pub install_command: Option<String>,
 }
 
 /// Model metadata discovered from a provider's live endpoint or CLI handshake.
@@ -131,6 +149,29 @@ pub struct ProviderTestResponse {
     pub ok: bool,
     pub latency_ms: u64,
     pub models_count: Option<u32>,
+    pub detail: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Request payload for `POST /api/providers/install`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProviderInstallRequest {
+    /// Catalog rail id, e.g. `acp_opencode` or `copilot_sdk`.
+    pub rail_id: String,
+}
+
+/// Result of an attempted CLI/SDK installation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProviderInstallResponse {
+    pub ok: bool,
+    /// `true` once the binary resolves on the daemon's `PATH` after the attempt.
+    pub installed: bool,
+    /// Command the daemon actually ran, for auditability.
+    pub command: Option<String>,
+    /// Combined stdout/stderr tail (bounded), useful when the install fails.
+    pub output: Option<String>,
     pub detail: Option<String>,
     pub error: Option<String>,
 }

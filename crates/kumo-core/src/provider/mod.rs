@@ -5,6 +5,7 @@ use std::time::Duration;
 
 mod anthropic;
 pub mod catalog;
+pub mod install;
 mod mock;
 mod openai;
 mod types;

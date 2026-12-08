@@ -189,7 +189,7 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
         Some("Official Rust copilot-sdk (uses local Copilot login or Vault token)".to_string())
     };
 
-    vec![
+    let entries = vec![
         ProviderCatalogEntry {
             id: "token_harbor".to_string(),
             label: "TokenHarbor (API Key)".to_string(),
@@ -206,6 +206,8 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
                 "Add tokenharbor_api_key (thk_live_...) in Vault".to_string()
             }),
             default_model: Some("deepseek-v4.1-flash:free".to_string()),
+            install_kind: None,
+            install_command: None,
         },
         ProviderCatalogEntry {
             id: "acp_opencode".to_string(),
@@ -222,6 +224,8 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
                 None => "opencode CLI not found on PATH".to_string(),
             }),
             default_model: Some("auto".to_string()),
+            install_kind: None,
+            install_command: None,
         },
         ProviderCatalogEntry {
             id: "acp_antigravity".to_string(),
@@ -238,6 +242,8 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
                 None => "agy CLI not found on PATH".to_string(),
             }),
             default_model: Some("auto".to_string()),
+            install_kind: None,
+            install_command: None,
         },
         ProviderCatalogEntry {
             id: "copilot_sdk".to_string(),
@@ -251,6 +257,8 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
             available: true,
             status_detail: copilot_detail,
             default_model: Some("auto".to_string()),
+            install_kind: None,
+            install_command: None,
         },
         ProviderCatalogEntry {
             id: "open_ai_compat".to_string(),
@@ -268,6 +276,8 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
                 "Set openai_api_key in Vault (or use localhost URL)".to_string()
             }),
             default_model: Some("gpt-4o".to_string()),
+            install_kind: None,
+            install_command: None,
         },
         ProviderCatalogEntry {
             id: "anthropic".to_string(),
@@ -285,6 +295,8 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
                 "Set anthropic_api_key in Vault".to_string()
             }),
             default_model: Some("claude-sonnet-4-20250514".to_string()),
+            install_kind: None,
+            install_command: None,
         },
         ProviderCatalogEntry {
             id: "mock".to_string(),
@@ -298,8 +310,28 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
             available: true,
             status_detail: Some("Deterministic offline test provider".to_string()),
             default_model: Some("mock-default".to_string()),
+            install_kind: None,
+            install_command: None,
         },
-    ]
+    ];
+
+    // A CLI-backed provider that is installed needs no install affordance; one
+    // that is missing advertises how it can be installed. Keeping this out of the
+    // literals above means the command strings live in a single place
+    // (`provider::install`) instead of drifting across seven entries.
+    entries
+        .into_iter()
+        .map(|mut entry| {
+            if entry.available {
+                return entry;
+            }
+            if let Some(spec) = super::install::install_spec(&entry.id) {
+                entry.install_kind = Some(spec.kind);
+                entry.install_command = Some(spec.command_display);
+            }
+            entry
+        })
+        .collect()
 }
 
 /// Resolve a `BotProfile` into a stateless `ModelProvider` if it uses HTTP/Mock inference.

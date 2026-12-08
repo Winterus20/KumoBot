@@ -233,6 +233,7 @@ export default function App() {
               primaryBot={primaryBot}
               onConnectProvider={store.connectProviderRail}
               onDisconnectProvider={store.disconnectProviderRail}
+              onInstallProvider={store.installProviderRail}
               onToggleModel={store.toggleModelSelection}
               onSetSelectedModels={store.setSelectedModelsForRail}
               onUpdateRailConfig={store.updateProviderRailConfig}

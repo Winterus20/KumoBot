@@ -538,6 +538,8 @@ export function createDemoSnapshot(): DemoSnapshot {
       available: false,
       status_detail: "Add tokenharbor_api_key (thk_live_...) in Vault",
       default_model: "deepseek-v4.1-flash:free",
+      install_kind: null,
+      install_command: null,
     },
     {
       id: "acp_opencode",
@@ -551,6 +553,8 @@ export function createDemoSnapshot(): DemoSnapshot {
       available: true,
       status_detail: "Demo mode: opencode acp",
       default_model: "auto",
+      install_kind: null,
+      install_command: null,
     },
     {
       id: "acp_antigravity",
@@ -564,6 +568,8 @@ export function createDemoSnapshot(): DemoSnapshot {
       available: true,
       status_detail: "Demo mode: agy acp",
       default_model: "auto",
+      install_kind: null,
+      install_command: null,
     },
     {
       id: "copilot_sdk",
@@ -577,6 +583,8 @@ export function createDemoSnapshot(): DemoSnapshot {
       available: true,
       status_detail: "Official Rust copilot-sdk",
       default_model: "auto",
+      install_kind: null,
+      install_command: null,
     },
     {
       id: "open_ai_compat",
@@ -590,6 +598,8 @@ export function createDemoSnapshot(): DemoSnapshot {
       available: false,
       status_detail: "Set openai_api_key in Vault (or use localhost URL)",
       default_model: "gpt-4o",
+      install_kind: null,
+      install_command: null,
     },
     {
       id: "anthropic",
@@ -603,6 +613,8 @@ export function createDemoSnapshot(): DemoSnapshot {
       available: true,
       status_detail: "Demo mode: anthropic_api_key configured",
       default_model: "claude-sonnet-4-20250514",
+      install_kind: null,
+      install_command: null,
     },
     {
       id: "mock",
@@ -616,6 +628,8 @@ export function createDemoSnapshot(): DemoSnapshot {
       available: true,
       status_detail: "Deterministic offline test provider",
       default_model: "mock-default",
+      install_kind: null,
+      install_command: null,
     },
   ];
 

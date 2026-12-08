@@ -13,6 +13,7 @@ import type {
   PluginLogEntry,
   PluginSummary,
   ProviderCatalogEntry,
+  ProviderInstallResponse,
   ProviderKind,
   ProviderModelInfo,
   ProviderTestRequest,
@@ -1284,6 +1285,37 @@ export function useKumoStore() {
     [deleteVaultKey]
   );
 
+  // Install a provider's missing CLI, then refresh the catalog so the card can
+  // switch from "not installed" to "connected" without a page reload.
+  const installProviderRail = useCallback(
+    async (railId: ProviderRailId): Promise<ProviderInstallResponse> => {
+      if (daemonMode !== "live") {
+        return {
+          ok: false,
+          installed: false,
+          command: null,
+          output: null,
+          detail: null,
+          error:
+            "Installing a CLI needs a running kumod daemon; the demo mode cannot install anything.",
+        };
+      }
+
+      const result = await apiRef.current.installProvider(railId);
+      if (result.installed) {
+        try {
+          const fresh = await apiRef.current.listProviders();
+          setProviders(fresh);
+        } catch {
+          // The install still succeeded even if the catalog refresh did not; the
+          // user can press Reload.
+        }
+      }
+      return result;
+    },
+    [daemonMode]
+  );
+
   const toggleModelSelection = useCallback(
     (railId: ProviderRailId, modelId: string) => {
       setProviderPrefs((prev) => {
@@ -1382,6 +1414,7 @@ export function useKumoStore() {
     deleteVaultKey,
     connectProviderRail,
     disconnectProviderRail,
+    installProviderRail,
     toggleModelSelection,
     setSelectedModelsForRail,
     updateProviderRailConfig,

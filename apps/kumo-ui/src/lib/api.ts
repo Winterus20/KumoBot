@@ -12,6 +12,7 @@ import type {
   MessageDto,
   PluginSummary,
   ProviderCatalogEntry,
+  ProviderInstallResponse,
   ProviderKind,
   ProviderModelInfo,
   ProviderTestRequest,
@@ -265,6 +266,19 @@ export class KumoApiClient {
 
   listProviders(): Promise<ProviderCatalogEntry[]> {
     return this.request<ProviderCatalogEntry[]>("/api/providers", { method: "GET" });
+  }
+
+  installProvider(railId: string): Promise<ProviderInstallResponse> {
+    return this.request<ProviderInstallResponse>(
+      "/api/providers/install",
+      {
+        method: "POST",
+        body: JSON.stringify({ rail_id: railId }),
+      },
+      // An npm install can legitimately take a while; the daemon bounds it at
+      // 150 s, so the client waits slightly longer than that.
+      180000
+    );
   }
 
   listProviderModels(params: {

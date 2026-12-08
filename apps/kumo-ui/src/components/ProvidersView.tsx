@@ -5,6 +5,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Download,
   Eye,
   EyeOff,
   KeyRound,
@@ -22,6 +23,7 @@ import type {
   AcpPreset,
   BotProfile,
   ProviderCatalogEntry,
+  ProviderInstallResponse,
   ProviderKind,
   ProviderModelInfo,
   ProviderTestRequest,
@@ -57,6 +59,7 @@ interface ProvidersViewProps {
     railId: ProviderRailId,
     opts?: { removeVaultKey?: boolean }
   ) => Promise<void>;
+  onInstallProvider: (railId: ProviderRailId) => Promise<ProviderInstallResponse>;
   onToggleModel: (railId: ProviderRailId, modelId: string) => void;
   onSetSelectedModels: (railId: ProviderRailId, modelIds: string[]) => void;
   onUpdateRailConfig: (
@@ -91,6 +94,7 @@ export function ProvidersView({
   primaryBot,
   onConnectProvider,
   onDisconnectProvider,
+  onInstallProvider,
   onToggleModel,
   onSetSelectedModels,
   onUpdateRailConfig,
@@ -129,6 +133,12 @@ export function ProvidersView({
     useState<ProviderRailId | null>(null);
   const [applyingModelKey, setApplyingModelKey] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [installingRail, setInstallingRail] = useState<ProviderRailId | null>(
+    null
+  );
+  const [installResultByRail, setInstallResultByRail] = useState<
+    Partial<Record<ProviderRailId, ProviderInstallResponse>>
+  >({});
 
   const catalogByRail = useMemo(() => {
     const map = new Map<ProviderRailId, ProviderCatalogEntry>();
@@ -225,11 +235,70 @@ export function ProvidersView({
     [providerPrefs.connectedRails]
   );
 
+  const handleInstall = async (railId: ProviderRailId) => {
+    setInstallingRail(railId);
+    setConnectError(null);
+    setStatusNotice(null);
+    setInstallResultByRail((prev) => {
+      const next = { ...prev };
+      delete next[railId];
+      return next;
+    });
+    try {
+      const result = await onInstallProvider(railId);
+      setInstallResultByRail((prev) => ({ ...prev, [railId]: result }));
+      if (result.installed) {
+        setStatusNotice(`${RAIL_DESCRIPTORS[railId].name} installed — connecting…`);
+        // The catalog refreshed inside the store; connect now that the binary
+        // resolves, and load its models in the same pass.
+        await onConnectProvider(railId);
+        clearProviderModelCache(railId);
+        setExpandedRails((prev) => ({ ...prev, [railId]: true }));
+        await fetchModelsForRail(railId);
+        // Replace the in-progress notice so it does not read as still working
+        // once the card is already connected.
+        setStatusNotice(
+          `${RAIL_DESCRIPTORS[railId].name} installed and connected.`
+        );
+      }
+    } catch (err) {
+      setInstallResultByRail((prev) => ({
+        ...prev,
+        [railId]: {
+          ok: false,
+          installed: false,
+          command: null,
+          output: null,
+          detail: null,
+          error:
+            err instanceof Error ? err.message : "Failed to install the CLI",
+        },
+      }));
+    } finally {
+      setInstallingRail((cur) => (cur === railId ? null : cur));
+    }
+  };
+
   const beginConnect = (railId: ProviderRailId) => {
     const desc = RAIL_DESCRIPTORS[railId];
     const cat = catalogByRail.get(railId);
     setConnectError(null);
     setStatusNotice(null);
+
+    // A CLI-backed provider whose runtime is missing cannot connect: the daemon
+    // would answer every model request with "not found on PATH". Offer install
+    // instead of a button that is guaranteed to fail — but only when an
+    // unattended installer exists.
+    if (cat && !cat.available && cat.install_kind === "automatic") {
+      void handleInstall(railId);
+      return;
+    }
+    if (cat && !cat.available && cat.install_kind === "manual_only") {
+      setConnectError(
+        `${desc.name} needs its CLI installed manually first: ${cat.install_command ?? "see the install note on this card"}`
+      );
+      return;
+    }
 
     // If CLI/SDK/Mock or already has a Vault key, connect right away and load models!
     if (desc.authKind !== "api_key" || cat?.has_vault_key) {
@@ -496,8 +565,16 @@ export function ProvidersView({
                           <span className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
                             {desc.name}
                           </span>
-                          <span className="rounded-full bg-emerald-500/12 px-2 py-0.5 text-[10px] font-medium text-emerald-700 dark:text-emerald-300">
-                            Connected
+                          <span
+                            className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                              cat && !cat.available && cat.install_kind
+                                ? "bg-amber-500/12 text-amber-700 dark:text-amber-300"
+                                : "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                            }`}
+                          >
+                            {cat && !cat.available && cat.install_kind
+                              ? "Not installed"
+                              : "Connected"}
                           </span>
                           <span className="rounded-full bg-zinc-100 dark:bg-zinc-800 px-2 py-0.5 text-[10px] font-medium text-zinc-600 dark:text-zinc-400">
                             {AUTH_LABELS[desc.authKind]}
@@ -535,6 +612,25 @@ export function ProvidersView({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5 @lg:shrink-0">
+                      {cat && !cat.available && cat.install_kind === "automatic" && (
+                        <button
+                          type="button"
+                          disabled={installingRail === railId}
+                          onClick={() => void handleInstall(railId)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-amber-500 disabled:opacity-50"
+                        >
+                          {installingRail === railId ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Download className="h-3.5 w-3.5" />
+                          )}
+                          <span>
+                            {installingRail === railId
+                              ? "Installing…"
+                              : "Install first"}
+                          </span>
+                        </button>
+                      )}
                       <button
                         type="button"
                         onClick={() =>
@@ -991,29 +1087,105 @@ export function ProvidersView({
                               Key saved
                             </span>
                           )}
+                          {cat && !cat.available && cat.install_kind && (
+                            <span className="rounded-full bg-amber-500/12 px-2 py-0.5 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                              Not installed
+                            </span>
+                          )}
                         </div>
                         <div className="mt-0.5 text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
                           {cat?.status_detail ?? desc.subtitle}
                         </div>
+                        {cat && !cat.available && cat.install_command && (
+                          <div className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400">
+                            {cat.install_kind === "automatic" ? (
+                              <>Install on this machine: </>
+                            ) : (
+                              <>Install manually, then reload: </>
+                            )}
+                            <code className="rounded bg-zinc-100 dark:bg-zinc-800 px-1 py-0.5 font-mono text-[10px] text-zinc-700 dark:text-zinc-300">
+                              {cat.install_command}
+                            </code>
+                          </div>
+                        )}
                       </div>
                     </div>
 
                     <div className="flex items-center gap-2 @lg:shrink-0">
-                      <button
-                        type="button"
-                        disabled={connectBusy}
-                        onClick={() =>
-                          isFormOpen
-                            ? setConnectingRail(null)
-                            : beginConnect(railId)
-                        }
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 transition-colors disabled:opacity-50"
-                      >
-                        <Sparkles className="h-3.5 w-3.5" />
-                        <span>{isFormOpen ? "Cancel" : "Connect"}</span>
-                      </button>
+                      {cat && !cat.available && cat.install_kind === "automatic" ? (
+                        <button
+                          type="button"
+                          disabled={connectBusy || installingRail === railId}
+                          onClick={() => void handleInstall(railId)}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-amber-500 transition-colors disabled:opacity-50"
+                        >
+                          {installingRail === railId ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Download className="h-3.5 w-3.5" />
+                          )}
+                          <span>
+                            {installingRail === railId
+                              ? "Installing…"
+                              : "Install first"}
+                          </span>
+                        </button>
+                      ) : cat && !cat.available && cat.install_kind === "manual_only" ? (
+                        // There is no unattended installer for this CLI, so a
+                        // Connect button could only fail. Disable it and point at
+                        // the command printed above instead.
+                        <button
+                          type="button"
+                          disabled
+                          title={cat.install_command ?? "Install the CLI manually first"}
+                          className="inline-flex cursor-not-allowed items-center gap-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-zinc-100 dark:bg-zinc-800 px-3 py-1.5 text-xs font-medium text-zinc-500 dark:text-zinc-400"
+                        >
+                          <AlertCircle className="h-3.5 w-3.5" />
+                          <span>Install manually first</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={connectBusy}
+                          onClick={() =>
+                            isFormOpen
+                              ? setConnectingRail(null)
+                              : beginConnect(railId)
+                          }
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 transition-colors disabled:opacity-50"
+                        >
+                          <Sparkles className="h-3.5 w-3.5" />
+                          <span>{isFormOpen ? "Cancel" : "Connect"}</span>
+                        </button>
+                      )}
                     </div>
                   </div>
+
+                  {installResultByRail[railId] && (
+                    <div
+                      className={`rounded-xl border px-3 py-2.5 text-[11px] whitespace-pre-wrap break-words ${
+                        installResultByRail[railId]!.ok
+                          ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                          : "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+                      }`}
+                    >
+                      {installResultByRail[railId]!.ok
+                        ? installResultByRail[railId]!.detail ??
+                          "CLI installed."
+                        : installResultByRail[railId]!.error ??
+                          "Install failed."}
+                      {installResultByRail[railId]!.output && (
+                        <details className="mt-1.5">
+                          <summary className="cursor-pointer text-[10px] opacity-80">
+                            Installer output
+                          </summary>
+                          <pre className="mt-1 max-h-40 overflow-auto rounded bg-black/20 p-2 font-mono text-[10px] whitespace-pre-wrap break-words">
+                            {installResultByRail[railId]!.output}
+                          </pre>
+                        </details>
+                      )}
+                    </div>
+                  )}
 
                   {/* Inline Connect Drawer for API Key Providers */}
                   {isFormOpen && (
