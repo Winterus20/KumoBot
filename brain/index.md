@@ -67,6 +67,7 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. Oturum başında [state.
 
 | Tarih | Başlık | Özet |
 | :--- | :--- | :--- |
+| [2026-12-08](log/2026-12-08-bot-appearance.md) | Bot Appearance (Open Bot Avatar) | MIT open-bot-avatar vendor + `BotAppearance` proto + migration v6 + editor/roster/chat/sidebar; UI build ve store testleri yeşil. |
 | [2026-12-08](log/2026-12-08-liquid-glass-ui.md) | bilalgursen/liquid-glass UI | WebGL Liquid Glass kit `kumo-ui`'ya kuruldu; `GlassButton`/`GlassActionButton`/`GlassCard`/`GlassBadge` kontrollere bağlandı, paneller düz kaldı; UI build yeşil. |
 | [2026-12-08](log/2026-12-08-openbot-liquid-glass-ux.md) | OpenBot ferah shell + ui-ux-pro-max | `ui-ux-pro-max` skill + `design-system/kumobot/`; OpenBot slab window, floating composer, density 3; Liquid Glass kontroller korundu. |
 | [2026-12-08](log/2026-12-08-pr4-merge-main.md) | PR #4 `main` Birleştirme | `origin/main` merge ile üç dosyada çakışma çözüldü (login/install importları + `QuotaSummary`, brain faz/lessons birleşimi); `cargo test --workspace` yeşil. |

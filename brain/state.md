@@ -7,6 +7,7 @@
 
 ## Mevcut Gerçeklik (Epistemik Sınır)
 
+- **Bot Appearance (`2026-12-08`, doğrulandı):** MIT Open Bot Avatar (`DominikScholz/open-bot-avatar` pin `e10afe49…`) `apps/kumo-ui/src/vendor/open-bot-avatar/` altına vendor edildi (`LICENSE`+`NOTICE`). `BotAppearance` (`body_id`/`hue`/`mood`/`image_data_url`) `kumo-proto` + `BotProfile`/Create/Update; SQLite migration **v6** `bots.appearance_json`; store allowlist/MIME/size doğrulaması. UI: `BotAvatar` + `BotAppearanceEditor` → roster/modal, chat bubble, sidebar. `cargo test -p kumo-proto`, `store::` appearance testleri ve `pnpm --dir apps/kumo-ui build` yeşil — [log/2026-12-08-bot-appearance.md](log/2026-12-08-bot-appearance.md).
 - **Liquid Glass + OpenBot ferah shell (`2026-12-08`, UI doğrulandı):** `bilalgursen/liquid-glass` WebGL kontrolleri + `ui-ux-pro-max` design system (`design-system/kumobot/`, density 3). Chat kabuğu OpenBot tarzı floating slab’ler (8px inset / 4px gap), `max-w-3xl` thread, floating composer; cam yalnız kontrollerde. `pnpm --dir apps/kumo-ui build` yeşil — [log/2026-12-08-liquid-glass-ui.md](log/2026-12-08-liquid-glass-ui.md), [log/2026-12-08-openbot-liquid-glass-ux.md](log/2026-12-08-openbot-liquid-glass-ux.md).
 - **Agent Loop Sağlamlaştırması (`2026-12-08`, doğrulandı):**
   - **Tur bütünlüğü:** `store::append_assistant_tool_turn` assistant mesajı + tüm tool sonuçlarını tek transaction'da yazar; eksik/eşleşmeyen `tool_call_id` reddedilir. İptal, ölümcül araç hatası ve loop breaker yolları eksik çağrılar için sentetik `tool_result` üretir → yetim `tool_calls` sınıfı yapısal olarak imkânsız.
@@ -54,6 +55,7 @@
 
 ## Son Oturum Bağlantısı
 
+- [2026-12-08 — Bot Appearance (Open Bot Avatar)](log/2026-12-08-bot-appearance.md): MIT open-bot-avatar vendor + `BotAppearance` + migration v6 + editor/roster/chat/sidebar; proto/store/UI build yeşil.
 - [2026-12-08 — OpenBot/Grok ferah shell + ui-ux-pro-max](log/2026-12-08-openbot-liquid-glass-ux.md): `nextlevelbuilder/ui-ux-pro-max-skill` kuruldu; OpenBot slab window + floating composer + Plus Jakarta / trust blue tokens; Liquid Glass Send droplet korundu; build + screenshot yeşil.
 - [2026-12-08 — bilalgursen/liquid-glass UI](log/2026-12-08-liquid-glass-ui.md): `shadcn@4.24.1` ile WebGL Liquid Glass kiti `apps/kumo-ui/src/components/liquid-glass/` altına kopyalandı (`@ui-sdk/*`); `GlassButton`/`GlassActionButton`/`GlassCard`/`GlassBadge` ana kontrollere bağlandı; atmosfer gerçek DOM diskleriyle çiziliyor; `pnpm --dir apps/kumo-ui build` yeşil.
 - [2026-12-08 — PR #4 `main` birleştirme](log/2026-12-08-pr4-merge-main.md): `origin/main` (PR #3 kullanım ölçeri + migration v5 onarımı) PR #4 dalına merge edildi; login/install/handlers import birleşimi; testler yeşil.
