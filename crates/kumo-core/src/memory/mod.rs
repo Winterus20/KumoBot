@@ -242,17 +242,47 @@ impl MemoryEngine {
 
     /// Scans active tool outputs in `session_id` and marks any exceeding `tool_output_prune_chars`
     /// as `is_pruned = 1` in SQLite while preserving raw `content_text` intact.
+    ///
+    /// Rows above `tool_output_max_tokens` are additionally offloaded to
+    /// `artifacts/tool_output/<msg_id>.txt` first and marked with that path, so the cap is
+    /// enforced when the tool runs rather than only on the next `build_context`.
     pub async fn prune_oversized_tool_outputs(
         &self,
         session_id: &str,
     ) -> MemoryResult<Vec<String>> {
         let active = self.db.list_active_messages(session_id).await?;
+        let max_tool_tokens = self.config.tool_output_max_tokens.max(1);
         let mut pruned_ids = Vec::new();
         for msg in active {
-            if msg.role == MessageRole::Tool
-                && !msg.is_pruned
-                && msg.content_text.chars().count() > self.config.tool_output_prune_chars
-                && self.db.mark_message_pruned(&msg.id, None).await?
+            if msg.role != MessageRole::Tool || msg.is_pruned {
+                continue;
+            }
+            let too_large_chars =
+                msg.content_text.chars().count() > self.config.tool_output_prune_chars;
+            let too_large_tokens = estimate_tokens(&msg.content_text) > max_tool_tokens;
+            if !too_large_chars && !too_large_tokens {
+                continue;
+            }
+
+            let mut artifact_path: Option<String> = None;
+            if too_large_tokens {
+                match self
+                    .offload_tool_output(&msg.session_id, &msg.id, &msg.content_text)
+                    .await
+                {
+                    Ok(path) => artifact_path = Some(path),
+                    Err(err) => tracing::warn!(
+                        msg_id = msg.id,
+                        error = %err,
+                        "tool-output offload failed; pruning in place without an artifact"
+                    ),
+                }
+            }
+
+            if self
+                .db
+                .mark_message_pruned(&msg.id, artifact_path.as_deref())
+                .await?
             {
                 pruned_ids.push(msg.id);
             }
@@ -543,19 +573,22 @@ impl MemoryEngine {
             };
             let mut elided = already_elided;
 
-            if msg.role == MessageRole::Tool
-                && !already_elided
-                && estimate_tokens(&msg.content_text) > max_tool_tokens
-            {
+            // The loop's cheap pruner may already have stubbed this row without an artifact path,
+            // so the offload decision keys off the raw text and whether we still have a file for
+            // it — not off `is_pruned`, which would silently skip every row the pruner touched.
+            let oversized = msg.role == MessageRole::Tool
+                && !msg.content_text.trim().is_empty()
+                && estimate_tokens(&msg.content_text) > max_tool_tokens;
+            if oversized && msg.raw_artifact_path.is_none() {
                 match self
                     .offload_tool_output(&msg.session_id, &msg.id, &msg.content_text)
                     .await
                 {
                     Ok(path) => {
-                        // TODO(orchestrator): store must persist raw_artifact_path so the offload
-                        // survives a restart without re-writing the file on every iteration.
-                        // `Db::mark_message_pruned` already accepts the path; the orchestration
-                        // path that creates the row must pass it through.
+                        // TODO(orchestrator): the loop's `append_message` path must persist
+                        // `raw_artifact_path` when it creates a Tool row, and the post-tool
+                        // pruner should pass the offload path instead of `None`, so oversized
+                        // output is offloaded at write time rather than on the first context build.
                         if let Err(err) = self.db.mark_message_pruned(&msg.id, Some(&path)).await {
                             tracing::warn!(
                                 msg_id = msg.id,

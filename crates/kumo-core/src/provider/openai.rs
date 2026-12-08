@@ -890,6 +890,29 @@ mod tests {
     }
 
     #[test]
+    fn done_sentinel_without_trailing_newline_still_completes() {
+        let mut parser = OpenAiSseParser::default();
+        let mut acc = StreamAccumulator::default();
+        for ev in parser
+            .push_bytes(b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n")
+            .unwrap()
+        {
+            acc.push(ev);
+        }
+        // EOF immediately after `[DONE]` with no final newline.
+        for ev in parser.push_bytes(b"data: [DONE]").unwrap() {
+            acc.push(ev);
+        }
+        assert!(!parser.saw_done(), "no newline yet, so the frame is still buffered");
+        for ev in parser.finish().unwrap() {
+            acc.push(ev);
+        }
+        assert_eq!(acc.text, "ok");
+        assert!(parser.saw_done());
+        assert!(parser.verify_complete().is_ok());
+    }
+
+    #[test]
     fn partial_usage_frames_accumulate_field_wise() {
         let mut parser = OpenAiSseParser::default();
         let mut acc = StreamAccumulator::default();

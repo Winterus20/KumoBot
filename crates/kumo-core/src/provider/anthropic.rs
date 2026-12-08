@@ -593,6 +593,34 @@ mod tests {
     }
 
     #[test]
+    fn message_stop_without_trailing_newline_still_completes() {
+        let mut parser = AnthropicSseParser::default();
+        let mut acc = StreamAccumulator::default();
+        for ev in parser
+            .push_bytes(
+                b"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+            )
+            .unwrap()
+        {
+            acc.push(ev);
+        }
+        // EOF immediately after `message_stop` with no final newline.
+        for ev in parser
+            .push_bytes(b"data: {\"type\":\"message_stop\"}")
+            .unwrap()
+        {
+            acc.push(ev);
+        }
+        assert!(!parser.saw_done(), "no newline yet, so the frame is still buffered");
+        for ev in parser.finish().unwrap() {
+            acc.push(ev);
+        }
+        assert_eq!(acc.text, "ok");
+        assert!(parser.saw_done());
+        assert!(parser.verify_complete().is_ok());
+    }
+
+    #[test]
     fn multibyte_text_split_across_reads_is_not_corrupted() {
         let stream = concat!(
             "event: content_block_delta\n",

@@ -34,7 +34,9 @@ use crate::provider::{
 use crate::security::{ApprovalGate, SecurityError, Vault};
 use crate::store::{Db, NewMessage, StoreError, UsageRecord};
 
-pub use tools::{builtin_tool_defs, resolve_workspace_path};
+pub use tools::{
+    builtin_tool_defs, resolve_workspace_path, validate_tool_args, validate_tool_args_for,
+};
 use tools::{ToolRegistry, ToolSource};
 
 /// Pluggable external tool provider (implemented by `mcp::McpManager` without circular imports).
@@ -1916,6 +1918,8 @@ impl AgentLoop {
         // which is what lets the provider's prompt cache hit on the prefix.
         if registry.is_empty() {
             tracing::warn!(bot_id = %bot.id, "bot has no tools registered");
+        } else {
+            tracing::debug!(bot_id = %bot.id, tools = registry.len(), "resolved tool set");
         }
         registry.into_sorted_vec()
     }

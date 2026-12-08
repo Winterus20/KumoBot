@@ -62,10 +62,10 @@ fn truncation_marker(kept_bytes: usize, total_bytes: Option<usize>) -> String {
 
 /// Returns the static definitions for KumoBot's built-in core tools.
 ///
-/// `fs_edit` is intentionally excluded until the dispatcher routes it; add
-/// [`fs_edit_tool_def`] once `execute_single_tool` handles `"fs_edit"` via
-/// [`exec_fs_edit`], otherwise the model would call a tool that answers
-/// `unknown tool 'fs_edit'`. [`builtin_tool_schema`] already resolves it.
+/// `fs_edit` is deliberately not included here: it is only usable once the
+/// dispatcher routes `"fs_edit"` to [`exec_fs_edit`], so it ships opt-in via
+/// [`builtin_tool_defs_including_fs_edit`] / [`fs_edit_tool_def`]. Advertising a
+/// tool the dispatcher rejects would cost the model a wasted turn.
 pub fn builtin_tool_defs() -> Vec<ChatToolDef> {
     builtin_tool_defs_internal(false)
 }
@@ -165,8 +165,7 @@ fn builtin_tool_defs_internal(include_fs_edit: bool) -> Vec<ChatToolDef> {
 /// Returns the `input_schema` for a builtin tool so dispatchers can validate
 /// arguments without re-deriving the schema from the definition list.
 ///
-/// Resolves `fs_edit` as well, even though it is not yet in
-/// [`builtin_tool_defs`].
+/// Resolves `fs_edit` too, so validation works before it is advertised.
 pub fn builtin_tool_schema(name: &str) -> Option<Value> {
     builtin_tool_defs_including_fs_edit()
         .into_iter()
@@ -296,8 +295,18 @@ fn validate_schema_value(
         }
         let properties = schema_obj.get("properties").and_then(Value::as_object);
         if let Some(properties) = properties {
+            let required_keys: Vec<&str> = schema_obj
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|keys| keys.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
             for (key, child_value) in obj {
                 if let Some(child_schema) = properties.get(key) {
+                    // Models routinely send an explicit null for an omitted
+                    // optional field; treat it as absent, like the executors do.
+                    if child_value.is_null() && !required_keys.contains(&key.as_str()) {
+                        continue;
+                    }
                     let child_path = join_path(path, key);
                     validate_schema_value(child_schema, child_value, &child_path, depth + 1)?;
                 }
@@ -745,6 +754,7 @@ async fn read_line_range(
     let mut line = Vec::new();
     let mut line_no = 0usize;
     let mut total_lines = 0usize;
+    let mut reached_eof = false;
     let mut last_shown = start.saturating_sub(1);
     let mut out = String::new();
     let mut truncated = false;
@@ -757,11 +767,16 @@ async fn read_line_range(
             .await
             .map_err(|e| format!("failed to read '{}': {e}", target.display()))?;
         if read == 0 {
+            reached_eof = true;
+            total_lines = line_no;
             break;
         }
         line_no += 1;
-        total_lines = line_no;
-        if line_no < start || line_no > end {
+        if line_no > end {
+            // Requested range is satisfied; no need to scan the rest of the file.
+            break;
+        }
+        if line_no < start {
             continue;
         }
         let mut raw: &[u8] = &line;
@@ -775,9 +790,6 @@ async fn read_line_range(
         // Splitting on '\n' guarantees a char boundary; lossy decoding per line
         // therefore never shreds a multi-byte character across lines.
         let text = String::from_utf8_lossy(raw).into_owned();
-        if truncated {
-            continue;
-        }
         let prefix_len = line_no.to_string().len() + 2; // "{line_no}: "
         let separator = if out.is_empty() { 0 } else { 1 };
         let remaining = max_output_bytes.saturating_sub(out.len() + separator);
@@ -789,6 +801,9 @@ async fn read_line_range(
             out.push_str(": ");
             out.push_str(&text);
             last_shown = line_no;
+            if line_no >= end {
+                break;
+            }
             continue;
         }
         truncated = true;
@@ -811,9 +826,21 @@ async fn read_line_range(
             last_shown = line_no;
             clipped_line = Some((line_no, cut, text.len()));
         }
+        break;
     }
 
-    if start > total_lines {
+    if !reached_eof {
+        if truncated {
+            // The marker reports the total line count, so finish counting.
+            total_lines = line_no + count_remaining_lines(&mut reader, target).await?;
+        } else {
+            // Range satisfied early and nothing was lost: the exact total is
+            // irrelevant, so skip scanning the rest of a potentially large file.
+            total_lines = line_no;
+        }
+    }
+
+    if start > total_lines && !truncated {
         return Err(format!(
             "fs_read: start_line {start} is beyond end of file: '{}' has {total_lines} lines",
             target.display()
@@ -837,6 +864,26 @@ async fn read_line_range(
     }
 
     Ok(out)
+}
+
+/// Counts the newline-terminated records left in `reader`, without buffering them.
+async fn count_remaining_lines(
+    reader: &mut BufReader<tokio::fs::File>,
+    target: &Path,
+) -> Result<usize, String> {
+    let mut scratch = Vec::new();
+    let mut count = 0usize;
+    loop {
+        scratch.clear();
+        let read = reader
+            .read_until(b'\n', &mut scratch)
+            .await
+            .map_err(|e| format!("failed to read '{}': {e}", target.display()))?;
+        if read == 0 {
+            return Ok(count);
+        }
+        count += 1;
+    }
 }
 
 pub async fn exec_fs_write(workspace_root: &Path, args: &Value) -> Result<String, String> {
@@ -2102,6 +2149,27 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn shell_exec_wrapper_json_stays_parseable_with_binary_output() {
+        let workspace = TempWorkspace::new("shell_json_nul");
+        // NULs expand 6x under JSON escaping, which is the worst case for the
+        // "shrink then serialize" path.
+        let out = exec_shell_exec(
+            &workspace.root,
+            &json!({ "command": "head -c 200000 /dev/zero" }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            out.len() <= DEFAULT_TOOL_OUTPUT_MAX_BYTES,
+            "leaked {} bytes",
+            out.len()
+        );
+        let parsed: Value = serde_json::from_str(&out).expect("result must stay valid JSON");
+        assert_eq!(parsed["truncated"], true);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn shell_exec_capped_survives_yes_style_unbounded_output() {
         let workspace = TempWorkspace::new("shell_yes");
         // `yes` never exits on its own; the timeout must stop it and the cap
@@ -2236,6 +2304,15 @@ mod tests {
         assert_eq!(with_edit.len(), names.len() + 1);
 
         assert!(builtin_tool_schema("nope").is_none());
+    }
+
+    #[test]
+    fn validate_tool_args_treats_null_optional_fields_as_absent() {
+        let schema = builtin_tool_schema("fs_read").unwrap();
+        validate_tool_args(&schema, &json!({ "path": "a.txt", "start_line": null })).unwrap();
+        // A required field must still be present; null is not a substitute.
+        let err = validate_tool_args(&schema, &json!({ "path": null })).unwrap_err();
+        assert!(err.contains("'path' must be of type string"), "got {err}");
     }
 
     #[test]
