@@ -29,4 +29,17 @@ Kullanıcı, projeyi kendi makinesinde başlatıp tarayıcıdan girebileceği bi
 ## Açık Kalanlar / Sıradaki Adım
 
 - Quick Tunnel adresi geçicidir ve VM durduğunda/`cloudflared` süreci öldüğünde kaybolur; kalıcı erişim için adlandırılmış Cloudflare Tunnel veya `deploy/docker-compose.yml` + VPS gerekir.
-- Tünel varsayılan olarak **kimlik doğrulamasız** açılıyor ve `--mock-llm` ile çalışıyor; gerçek kullanım için `KUMO_MASTER_KEY` verilip sağlayıcı anahtarları Vault'a eklenmeli, ayrıca erişim bir kimlik doğrulama katmanıyla sınırlanmalı.
+- İlk tünel adresi kimlik doğrulamasız açıldı (aşağıdaki "Ek" bölümünde kimlik doğrulamalı kapı ile düzeltildi); daemon `--mock-llm` ile çalışıyor, gerçek kullanım için `KUMO_MASTER_KEY` verilip sağlayıcı anahtarları Vault'a eklenmeli.
+
+---
+
+## Ek: Kimlik Doğrulamalı Kapı (aynı oturum, sonraki adım)
+
+`kumod` HTTP katmanında auth yapmadığı için ilk tünel adresi kimlik doğrulamasız açılmıştı. Aynı oturumda [scripts/kumo-auth-proxy.js](../../scripts/kumo-auth-proxy.js) eklendi: `8788` üzerinde dinleyen, oturum çerezi tabanlı bir ters proxy.
+
+- **Neden çerez:** Tarayıcı `WebSocket` el sıkışmasına `Authorization` başlığı ekleyemez; bu yüzden `HttpOnly` + `SameSite=Lax` `kumo_session` çerezi hem `/api` hem `wss://.../ws` için geçerli tek kimlik taşıyıcısı. CLI istemcileri için `-u kumo:<parola>` Basic auth fallback'i korunuyor.
+- **Doğrulama:** Giriş sayfası `200 text/html`; yanlış parola `401` + "Parola hatalı."; doğru parola `303` + çerez; çerezsiz `/api/health` `401`; çerezli `200`; tünel üzerinden `wss` el sıkışması çerezsiz `401`, çerezle `101` + canlı `event_id` 1–2.
+- **Tarayıcı (computer-use):** Giriş sayfası render edildi, yanlış parola reddedildi, doğru parola ile uygulama açıldı, "Live #7" yeşil bağlı, "Merhaba KumoBot" → `[mock] Merhaba KumoBot` canlı geldi, sayfa yenilendiğinde oturum korundu. Konsolda CORS hatası yok.
+- **Sertleştirme:** IP başına 10 başarısız deneme / 10 dakika; `/icon.svg`, `/favicon.ico`, `/manifest.webmanifest` giriş öncesi erişilebilir (yalnızca statik varlık).
+- **Kalan risk:** Quick Tunnel adresi geçicidir ve tünel kapandığında kaybolur; ayrıca daemon hâlâ `--mock-llm` ile çalışıyor, gerçek model için Vault'a sağlayıcı anahtarı gerekir.
+
