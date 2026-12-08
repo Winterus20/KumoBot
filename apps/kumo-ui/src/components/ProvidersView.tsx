@@ -152,7 +152,6 @@ export function ProvidersView({
   const [loginUrl, setLoginUrl] = useState<string | null>(null);
   const [loginUserCode, setLoginUserCode] = useState<string | null>(null);
   const [loginError, setLoginError] = useState<string | null>(null);
-  const [oauthCodeInput, setOauthCodeInput] = useState("");
 
   const catalogByRail = useMemo(() => {
     const map = new Map<ProviderRailId, ProviderCatalogEntry>();
@@ -250,7 +249,6 @@ export function ProvidersView({
       setLoginError(null);
       setLoginUrl(null);
       setLoginUserCode(null);
-      setOauthCodeInput("");
       setLoginSessionId(null);
       setStatusNotice(`${RAIL_DESCRIPTORS[railId].name} — starting sign-in…`);
       try {
@@ -280,41 +278,6 @@ export function ProvidersView({
     },
     [onProviderLogin, finishProviderSetup]
   );
-
-  const submitOAuthCode = useCallback(async () => {
-    if (!loginRail || !loginSessionId) return;
-    setLoginBusy(true);
-    setLoginError(null);
-    try {
-      const res = await onProviderLogin({
-        rail_id: loginRail,
-        action: "submit_code",
-        session_id: loginSessionId,
-        auth_code: oauthCodeInput.trim(),
-      });
-      if (res.error) setLoginError(res.error);
-      if (res.phase === "completed") {
-        await finishProviderSetup(
-          loginRail,
-          `${RAIL_DESCRIPTORS[loginRail].name} signed in`
-        );
-        setLoginRail(null);
-        setLoginSessionId(null);
-      }
-    } catch (err) {
-      setLoginError(
-        err instanceof Error ? err.message : "Failed to submit authorization code"
-      );
-    } finally {
-      setLoginBusy(false);
-    }
-  }, [
-    loginRail,
-    loginSessionId,
-    oauthCodeInput,
-    onProviderLogin,
-    finishProviderSetup,
-  ]);
 
   const continueAfterSetup = useCallback(
     async (railId: ProviderRailId, step: ProviderSetupStep) => {
@@ -1451,7 +1414,7 @@ export function ProvidersView({
                     <div className="rounded-xl border border-sky-500/30 bg-sky-500/5 px-3.5 py-3 space-y-2.5 text-xs">
                       <p className="text-[11px] text-zinc-600 dark:text-zinc-400">
                         {cat?.setup_step === "paste_o_auth_code"
-                          ? "Open the Google URL, authorize Antigravity, then paste the code below."
+                          ? "Open the Google URL and finish sign-in in the browser. The daemon polls until Antigravity is ready — piped code paste is not supported by this CLI."
                           : "Open the device URL, enter the code, then wait while the daemon finishes sign-in."}
                       </p>
                       {loginUrl && (
@@ -1479,20 +1442,6 @@ export function ProvidersView({
                           </code>
                         </div>
                       )}
-                      {cat?.setup_step === "paste_o_auth_code" && (
-                        <div>
-                          <label className="block text-[10px] font-medium text-zinc-500 dark:text-zinc-400 mb-0.5">
-                            Authorization code
-                          </label>
-                          <input
-                            type="text"
-                            value={oauthCodeInput}
-                            onChange={(e) => setOauthCodeInput(e.target.value)}
-                            placeholder="Paste code from Google…"
-                            className="w-full rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1.5 font-mono text-xs"
-                          />
-                        </div>
-                      )}
                       {loginError && (
                         <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-700 dark:text-rose-300">
                           {loginError}
@@ -1516,19 +1465,6 @@ export function ProvidersView({
                         >
                           Cancel
                         </button>
-                        {cat?.setup_step === "paste_o_auth_code" && (
-                          <button
-                            type="button"
-                            disabled={loginBusy || !oauthCodeInput.trim()}
-                            onClick={() => void submitOAuthCode()}
-                            className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50"
-                          >
-                            {loginBusy && (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            )}
-                            Submit code
-                          </button>
-                        )}
                       </div>
                     </div>
                   )}

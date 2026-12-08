@@ -10,7 +10,7 @@ use kumo_proto::{
     ProviderLoginAction, ProviderLoginPhase, ProviderLoginRequest, ProviderLoginResponse,
     ProviderSetupStep,
 };
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -260,11 +260,17 @@ impl ProviderLoginManager {
             };
         };
 
+        // `agy --print` writes the Google OAuth prompt to stderr. A *piped*
+        // stdin makes this CLI exit immediately with a short "sign in" error
+        // (verified against agy 1.5.x); `/dev/null` stdin shows the URL and
+        // waits ~60s for the browser OAuth to complete. Paste-via-stdin is
+        // therefore unavailable without a PTY — the UI must open the URL and
+        // we poll `agy usage` until signed in.
         let mut child = match Command::new(&binary)
             .arg("--print")
             .arg("hi")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
@@ -284,8 +290,6 @@ impl ProviderLoginManager {
             }
         };
 
-        let stdin = child.stdin.take();
-        let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let session_id = Uuid::new_v4().to_string();
 
@@ -296,8 +300,11 @@ impl ProviderLoginManager {
             user_code: None,
             started_at: Instant::now(),
             child: Some(child),
-            agy_stdin: stdin,
-            detail: Some("Visit the Google URL and paste the authorization code".to_string()),
+            agy_stdin: None,
+            detail: Some(
+                "Open the Google URL to finish sign-in. This CLI rejects piped stdin, so code paste is unavailable — complete the browser flow, then wait for Ready."
+                    .to_string(),
+            ),
             error: None,
         };
 
@@ -306,14 +313,17 @@ impl ProviderLoginManager {
             guard.insert(session_id.clone(), session);
         }
 
-        if let (Some(out), Some(err)) = (stdout, stderr) {
+        if let Some(err) = stderr {
             let mgr_sessions = Arc::clone(&self.sessions);
             let sid = session_id.clone();
             tokio::spawn(async move {
-                read_antigravity_prompts(mgr_sessions, sid, out, err).await;
+                read_antigravity_prompts(mgr_sessions, sid, err).await;
             });
         }
 
+        // Give the stderr reader a beat to catch the OAuth URL before the first
+        // status snapshot the UI sees.
+        tokio::time::sleep(Duration::from_millis(400)).await;
         self.status("acp_antigravity", Some(session_id)).await
     }
 
@@ -443,31 +453,23 @@ impl ProviderLoginManager {
             };
         }
 
-        if let Some(stdin) = session.agy_stdin.take() {
-            let mut stdin = stdin;
-            let write_code = code.clone();
-            tokio::spawn(async move {
-                let _ = stdin.write_all(write_code.as_bytes()).await;
-                let _ = stdin.write_all(b"\n").await;
-                let _ = stdin.shutdown().await;
-            });
-            session.detail = Some("Authorization code submitted — finishing sign-in…".to_string());
-        } else {
-            return ProviderLoginResponse {
-                ok: false,
-                session_id: Some(session_id),
-                phase: ProviderLoginPhase::Failed,
-                authorization_url: None,
-                user_code: None,
-                setup_step: ProviderSetupStep::PasteOAuthCode,
-                detail: None,
-                error: Some("login session is no longer accepting a code".to_string()),
-            };
+        let _ = code;
+        // Honest limitation: `agy` aborts when stdin is a pipe, so the daemon
+        // starts login with stdin=/dev/null and cannot feed a pasted code
+        // without a PTY. The browser OAuth URL + `agy usage` poll is the path.
+        ProviderLoginResponse {
+            ok: false,
+            session_id: Some(session_id),
+            phase: ProviderLoginPhase::Pending,
+            authorization_url: session.authorization_url.clone(),
+            user_code: None,
+            setup_step: ProviderSetupStep::PasteOAuthCode,
+            detail: session.detail.clone(),
+            error: Some(
+                "Antigravity rejects piped stdin for code paste. Open the authorization URL in a browser; this session polls until `agy usage` succeeds."
+                    .to_string(),
+            ),
         }
-
-        drop(guard);
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        self.status(rail_id, Some(session_id)).await
     }
 
     async fn cancel(&self, session_id: Option<String>) -> ProviderLoginResponse {
@@ -674,36 +676,75 @@ fn parse_opencode_device_line(line: &str) -> (Option<String>, Option<String>) {
 async fn read_antigravity_prompts(
     sessions: Arc<SessionMap>,
     session_id: String,
-    stdout: tokio::process::ChildStdout,
     stderr: tokio::process::ChildStderr,
 ) {
-    let mut out_lines = BufReader::new(stdout).lines();
     let mut err_lines = BufReader::new(stderr).lines();
     let deadline = Instant::now() + READ_IDLE_FAIL;
+    let mut saw_url = false;
 
+    // Keep the stderr pipe open for the whole login session. Dropping it early
+    // (once the URL is parsed) can SIGPIPE/`agy` into an immediate non-zero exit
+    // and the UI then loses the chance to paste an authorization code.
     loop {
         if Instant::now() > deadline {
             break;
         }
         tokio::select! {
-            line = out_lines.next_line() => {
-                if let Ok(Some(raw)) = line {
-                    ingest_antigravity_line(&sessions, &session_id, &raw).await;
-                } else {
-                    break;
-                }
-            }
             err_line = err_lines.next_line() => {
-                if let Ok(Some(raw)) = err_line {
-                    ingest_antigravity_line(&sessions, &session_id, &raw).await;
+                match err_line {
+                    Ok(Some(raw)) => {
+                        ingest_antigravity_line(&sessions, &session_id, &raw).await;
+                        let guard = sessions.lock().await;
+                        if guard
+                            .get(&session_id)
+                            .and_then(|s| s.authorization_url.as_ref())
+                            .is_some()
+                        {
+                            saw_url = true;
+                        }
+                    }
+                    Ok(None) | Err(_) => break,
                 }
             }
             () = tokio::time::sleep(Duration::from_millis(300)) => {
                 let mut guard = sessions.lock().await;
-                if let Some(s) = guard.get_mut(&session_id) {
-                    s.refresh_completion().await;
-                    if s.authorization_url.is_some() {
-                        break;
+                let Some(s) = guard.get_mut(&session_id) else {
+                    break;
+                };
+                s.refresh_completion().await;
+                if matches!(
+                    s.phase,
+                    ProviderLoginPhase::Completed
+                        | ProviderLoginPhase::Failed
+                        | ProviderLoginPhase::Cancelled
+                ) {
+                    break;
+                }
+                if s.authorization_url.is_some() {
+                    saw_url = true;
+                }
+                // Once we have the URL, stop actively parsing but keep this task
+                // (and thus the stderr pipe) alive until the session ends.
+                if saw_url {
+                    drop(guard);
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(500)).await;
+                        let mut guard = sessions.lock().await;
+                        let Some(s) = guard.get_mut(&session_id) else {
+                            return;
+                        };
+                        s.refresh_completion().await;
+                        if matches!(
+                            s.phase,
+                            ProviderLoginPhase::Completed
+                                | ProviderLoginPhase::Failed
+                                | ProviderLoginPhase::Cancelled
+                        ) {
+                            return;
+                        }
+                        if s.started_at.elapsed() > SESSION_TTL {
+                            return;
+                        }
                     }
                 }
             }
