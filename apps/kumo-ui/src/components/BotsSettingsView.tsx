@@ -1,6 +1,5 @@
 import { useState, type FormEvent } from "react";
 import {
-  Bot,
   CheckCircle2,
   Crown,
   Eye,
@@ -18,6 +17,7 @@ import {
 } from "lucide-react";
 import type {
   AcpPreset,
+  BotAppearance,
   BotProfile,
   BotRole,
   CreateBotRequest,
@@ -36,12 +36,15 @@ import type {
   VaultKeyEntry,
 } from "../generated";
 import type { DaemonMode } from "../hooks/useKumoStore";
+import { emptyAppearance } from "../lib/botAppearance";
 import {
   normalizeBaseUrl,
   type ConnectionSettings,
   type DaemonProfile,
   type ProviderPreferences,
 } from "../lib/storage";
+import { BotAppearanceEditor } from "./BotAppearanceEditor";
+import { BotAvatar } from "./BotAvatar";
 import { ProviderModelPicker } from "./ProviderModelPicker";
 import { buildSelectionPayload, RAIL_DESCRIPTORS } from "../lib/providerModels";
 
@@ -129,6 +132,7 @@ export function BotsSettingsView({
   const [botPrimary, setBotPrimary] = useState(false);
   const [botMaxDepth, setBotMaxDepth] = useState("1");
   const [botPlugins, setBotPlugins] = useState<string[]>([]);
+  const [botAppearance, setBotAppearance] = useState<BotAppearance>(emptyAppearance);
   const [savingBotModal, setSavingBotModal] = useState(false);
   const [promotingBotId, setPromotingBotId] = useState<string | null>(null);
   const [updatingBotModelId, setUpdatingBotModelId] = useState<string | null>(null);
@@ -184,6 +188,7 @@ export function BotsSettingsView({
         is_primary: true,
         enabled_plugins: null,
         max_delegation_depth: null,
+      appearance: null,
       });
     } finally {
       setPromotingBotId(null);
@@ -211,6 +216,7 @@ export function BotsSettingsView({
     setBotPrimary(false);
     setBotMaxDepth("1");
     setBotPlugins([]);
+    setBotAppearance(emptyAppearance());
     setShowBotModal(true);
   };
 
@@ -227,6 +233,7 @@ export function BotsSettingsView({
     setBotPrimary(bot.is_primary);
     setBotMaxDepth(String(bot.max_delegation_depth));
     setBotPlugins(bot.enabled_plugins);
+    setBotAppearance(bot.appearance ?? emptyAppearance());
     setShowBotModal(true);
   };
 
@@ -311,6 +318,7 @@ export function BotsSettingsView({
           is_primary: botPrimary,
           enabled_plugins: botPlugins,
           max_delegation_depth: Math.max(0, Number(botMaxDepth) || 1),
+          appearance: botAppearance,
         });
       } else {
         await onCreateBot({
@@ -324,6 +332,7 @@ export function BotsSettingsView({
           is_primary: botPrimary,
           enabled_plugins: botPlugins,
           max_delegation_depth: Math.max(0, Number(botMaxDepth) || 1),
+          appearance: botAppearance,
         });
       }
       setShowBotModal(false);
@@ -426,7 +435,12 @@ export function BotsSettingsView({
               <div className="flex items-start justify-between gap-2">
                 <div className="min-w-0">
                   <div className="flex flex-wrap items-center gap-2">
-                    <Bot className="h-4 w-4 text-sky-500 shrink-0" />
+                    <BotAvatar
+                      botId={bot.id}
+                      name={bot.name}
+                      appearance={bot.appearance}
+                      size={28}
+                    />
                     <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
                       {bot.name}
                     </h3>
@@ -473,6 +487,7 @@ export function BotsSettingsView({
                             is_primary: null,
                             enabled_plugins: null,
                             max_delegation_depth: null,
+                          appearance: null,
                           });
                         } catch (err) {
                           setBotCardError(
@@ -911,6 +926,13 @@ export function BotsSettingsView({
                   </select>
                 </div>
               </div>
+
+              <BotAppearanceEditor
+                botId={editingBotId ?? "draft"}
+                botName={botName.trim() || "New bot"}
+                value={botAppearance}
+                onChange={setBotAppearance}
+              />
 
               <div>
                 <label className="block text-[11px] font-medium text-zinc-600 dark:text-zinc-400 mb-1">

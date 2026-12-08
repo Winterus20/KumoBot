@@ -1036,6 +1036,12 @@ export function useKumoStore() {
         is_primary: Boolean(payload.is_primary),
         enabled_plugins: payload.enabled_plugins ?? [],
         max_delegation_depth: payload.max_delegation_depth ?? 1,
+        appearance: payload.appearance ?? {
+          body_id: "",
+          hue: null,
+          mood: null,
+          image_data_url: null,
+        },
         created_at: now,
         updated_at: now,
       };
@@ -1097,6 +1103,7 @@ export function useKumoStore() {
             enabled_plugins: payload.enabled_plugins ?? b.enabled_plugins,
             max_delegation_depth:
               payload.max_delegation_depth ?? b.max_delegation_depth,
+            appearance: payload.appearance ?? b.appearance,
             updated_at: now,
           };
           return updatedBot;

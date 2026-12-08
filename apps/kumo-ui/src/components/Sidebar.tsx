@@ -1,5 +1,4 @@
 import {
-  Bot,
   LayoutGrid,
   MessageSquarePlus,
   MessageSquareText,
@@ -11,6 +10,7 @@ import {
 } from "lucide-react";
 import type { BotProfile, SessionSummary } from "../generated";
 import type { DaemonMode } from "../hooks/useKumoStore";
+import { BotAvatar } from "./BotAvatar";
 import { GlassButton } from "./liquid-glass";
 
 export type NavTab =
@@ -123,9 +123,16 @@ export function Sidebar({
     <div className="kumo-slab flex h-full flex-col text-slate-800 dark:text-zinc-100 overflow-hidden">
       <div className="flex items-center justify-between px-5 py-5">
         <div className="flex items-center gap-3 min-w-0">
-          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl bg-sky-500/15 text-sky-600 dark:text-sky-400 border border-sky-500/20">
-            <Bot className="h-4 w-4" />
-          </div>
+          {primaryBot ? (
+            <BotAvatar
+              botId={primaryBot.id}
+              name={primaryBot.name}
+              appearance={primaryBot.appearance}
+              size={36}
+            />
+          ) : (
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl bg-sky-500/15 text-sky-600 dark:text-sky-400 border border-sky-500/20" />
+          )}
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <span className="text-[15px] font-semibold tracking-tight truncate">
@@ -234,8 +241,18 @@ export function Sidebar({
                   </span>
                 </div>
                 <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-zinc-400">
-                  <span className="truncate">
-                    {bot ? bot.name : session.bot_id}
+                  <span className="flex min-w-0 items-center gap-1.5 truncate">
+                    {bot && (
+                      <BotAvatar
+                        botId={bot.id}
+                        name={bot.name}
+                        appearance={bot.appearance}
+                        size={16}
+                      />
+                    )}
+                    <span className="truncate">
+                      {bot ? bot.name : session.bot_id}
+                    </span>
                   </span>
                   <span className="font-mono text-[10px] shrink-0">
                     {session.message_count} msgs

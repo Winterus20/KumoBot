@@ -620,6 +620,7 @@ export function ProvidersView({
         is_primary: null,
         enabled_plugins: null,
         max_delegation_depth: null,
+      appearance: null,
       });
       setStatusNotice(
         `Primary bot "${primaryBot.name}" switched to ${RAIL_DESCRIPTORS[railId].shortName} (${payload.model}).`

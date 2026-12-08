@@ -3,7 +3,6 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import {
   AlertTriangle,
-  Bot,
   Check,
   ChevronDown,
   ChevronRight,
@@ -39,6 +38,7 @@ import type {
 } from "../generated";
 import type { ActiveTurnState, LiveToolExecution } from "../hooks/useKumoStore";
 import type { ProviderPreferences } from "../lib/storage";
+import { BotAvatar } from "./BotAvatar";
 import {
   GlassActionButton,
   GlassButton,
@@ -165,9 +165,11 @@ function CollapsibleToolCard({
 function MessageBubble({
   msg,
   modelAttribution,
+  bot,
 }: {
   msg: MessageDto;
   modelAttribution?: { requested: string; resolved: string };
+  bot: BotProfile | null;
 }) {
   const [toolExpanded, setToolExpanded] = useState(false);
 
@@ -221,10 +223,14 @@ function MessageBubble({
 
   return (
     <div className={`flex gap-3 ${isUser ? "justify-end" : "justify-start"}`}>
-      {!isUser && (
-        <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-sky-500/15 text-sky-600 dark:text-sky-400 border border-sky-500/25">
-          <Bot className="h-4 w-4" />
-        </div>
+      {!isUser && bot && (
+        <BotAvatar
+          botId={bot.id}
+          name={bot.name}
+          appearance={bot.appearance}
+          size={28}
+          className="mt-0.5"
+        />
       )}
 
       <div
@@ -363,9 +369,18 @@ export function ChatView({
     return (
       <div className="flex-1 flex items-center justify-center p-8 sm:p-12">
         <GlassCard className="kumo-rise max-w-md w-full rounded-3xl p-8 text-center space-y-5">
-          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-sky-500/15 text-sky-600 dark:text-sky-400 border border-sky-500/25">
-            <Bot className="h-6 w-6" />
-          </div>
+          {primaryBot ? (
+            <div className="mx-auto w-fit">
+              <BotAvatar
+                botId={primaryBot.id}
+                name={primaryBot.name}
+                appearance={primaryBot.appearance}
+                size={56}
+              />
+            </div>
+          ) : (
+            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-sky-500/15 text-sky-600 dark:text-sky-400 border border-sky-500/25" />
+          )}
           <div>
             <h2 className="text-base font-semibold text-slate-900 dark:text-zinc-100">
               Start a KumoBot Session
@@ -440,6 +455,7 @@ export function ChatView({
                     is_primary: null,
                     enabled_plugins: null,
                     max_delegation_depth: null,
+                  appearance: null,
                   });
                 } catch (err) {
                   setSendError(
@@ -555,15 +571,28 @@ export function ChatView({
             key={msg.id}
             msg={msg}
             modelAttribution={messageModels[msg.id]}
+            bot={sessionBot}
           />
         ))}
 
         {/* Active streaming turn */}
         {activeTurn && (
           <div className="flex gap-3 justify-start">
-            <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-xl text-sky-600 dark:text-sky-400 ring-1 ring-sky-500/25">
-              <Loader2 className="h-4 w-4 animate-spin" />
-            </div>
+            {sessionBot ? (
+              <div className="relative mt-0.5">
+                <BotAvatar
+                  botId={sessionBot.id}
+                  name={sessionBot.name}
+                  appearance={sessionBot.appearance}
+                  size={28}
+                />
+                <Loader2 className="absolute -right-1 -bottom-1 h-3.5 w-3.5 animate-spin text-sky-500" />
+              </div>
+            ) : (
+              <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-xl text-sky-600 dark:text-sky-400 ring-1 ring-sky-500/25">
+                <Loader2 className="h-4 w-4 animate-spin" />
+              </div>
+            )}
             <div className="flex-1 min-w-0 max-w-3xl space-y-2">
               {activeTurn.tools.length > 0 && (
                 <div className="space-y-1.5">
