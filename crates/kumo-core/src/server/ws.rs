@@ -30,7 +30,7 @@ pub async fn ws_handler(
 /// them) but must never move the resume cursor:
 ///
 /// * a fresh client starts at `resume_from = 0`, so `0 <= 0` would silently drop every delta;
-/// * a lagged client would "catch up" from id 0 and replay the whole event table.
+/// * a lagged client must never be rewound to `0`, which would replay the whole event table.
 ///
 /// Any id `> 0` is a persisted event and only goes out once per cursor position.
 fn should_forward(event_id: i64, last_sent_id: i64) -> bool {
@@ -159,7 +159,10 @@ mod tests {
 
         let mut cursor = 7;
         advance_cursor(&mut cursor, 0);
-        assert_eq!(cursor, 7, "ephemeral event must not advance the resume cursor");
+        assert_eq!(
+            cursor, 7,
+            "ephemeral event must not advance the resume cursor"
+        );
     }
 
     #[test]

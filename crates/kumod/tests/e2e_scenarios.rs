@@ -59,6 +59,7 @@ async fn boot_e2e_daemon(
         mock_llm: true,
         auto_approve_builtin_plugins: auto_approve,
         master_key: Some("e2e-test-master-key".to_string()),
+        ..DaemonOptions::default()
     })
     .await
     .expect("start_daemon")

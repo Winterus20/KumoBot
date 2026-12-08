@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use kumo_luau::LuauChannelMessage;
@@ -10,6 +10,7 @@ use kumo_proto::{CreateSessionRequest, EventEnvelope};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio::time::Instant as TokioInstant;
 use tracing::{info, warn};
 
 use kumo_core::agent::{AgentConfig, AgentLoop};
@@ -20,8 +21,11 @@ use kumo_core::mcp::McpManager;
 use kumo_core::memory::{MemoryConfig, MemoryEngine};
 use kumo_core::provider::MockProvider;
 use kumo_core::security::{ApprovalGate, Vault};
-use kumo_core::server::{AppState, serve_with_shutdown};
+use kumo_core::server::{serve_with_shutdown, AppState, ServerLimits};
 use kumo_core::store::Db;
+
+/// Default grace period for in-flight turns during a graceful shutdown.
+pub const DEFAULT_SHUTDOWN_GRACE_SECS: u64 = 10;
 
 /// Configuration options for starting the `kumod` daemon.
 #[derive(Debug, Clone)]
@@ -35,6 +39,23 @@ pub struct DaemonOptions {
     pub mock_llm: bool,
     pub auto_approve_builtin_plugins: bool,
     pub master_key: Option<String>,
+    /// Maximum tool-call iterations the agent loop may take within one turn.
+    pub max_iterations: usize,
+    /// Trip the infinite-loop breaker after this many identical tool calls in a turn.
+    pub max_identical_tool_calls: usize,
+    /// How long a turn blocks on the Approval Gate before failing.
+    pub approval_timeout_secs: u64,
+    /// Per-response completion budget handed to the provider.
+    pub max_tokens: u32,
+    /// Wall-clock ceiling for one turn. Not yet honoured by `AgentLoop`; see
+    /// `TODO(orchestrator)` in `bootstrap_state`.
+    pub turn_wall_clock_secs: u64,
+    /// Maximum concurrent in-flight HTTP requests (`0` disables the limit).
+    pub concurrency_limit: usize,
+    /// Extra CORS origins allowed on top of loopback and the Tauri shell.
+    pub allowed_origins: Vec<String>,
+    /// Bounded grace period for in-flight turns during shutdown.
+    pub shutdown_grace_secs: u64,
 }
 
 impl Default for DaemonOptions {
@@ -49,7 +70,138 @@ impl Default for DaemonOptions {
             mock_llm: false,
             auto_approve_builtin_plugins: true,
             master_key: None,
+            max_iterations: 25,
+            max_identical_tool_calls: 3,
+            approval_timeout_secs: 300,
+            max_tokens: 4096,
+            turn_wall_clock_secs: 900,
+            concurrency_limit: 64,
+            allowed_origins: Vec::new(),
+            shutdown_grace_secs: DEFAULT_SHUTDOWN_GRACE_SECS,
         }
+    }
+}
+
+impl DaemonOptions {
+    /// Builds the loop configuration field-by-field.
+    ///
+    /// `AgentConfig` is owned by the agent-loop work, so this sets only the
+    /// fields that are already part of its public contract and falls back to
+    /// `AgentConfig::default()` for the rest (e.g. `turn_lock_timeout`).
+    fn agent_config(&self) -> AgentConfig {
+        AgentConfig {
+            max_iterations: self.max_iterations,
+            max_identical_tool_calls: self.max_identical_tool_calls,
+            approval_wait_timeout: Duration::from_secs(self.approval_timeout_secs),
+            enable_prompt_cache: true,
+            max_tokens: Some(self.max_tokens),
+            temperature: None,
+            ..AgentConfig::default()
+        }
+    }
+
+    fn server_limits(&self) -> ServerLimits {
+        ServerLimits {
+            concurrency_limit: self.concurrency_limit,
+            ..ServerLimits::default()
+        }
+    }
+
+    fn allowed_origins(&self) -> Vec<String> {
+        self.allowed_origins
+            .iter()
+            .flat_map(|o| o.split(','))
+            .map(str::trim)
+            .filter(|o| !o.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+/// Result of the bounded shutdown drain.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct DrainOutcome {
+    /// `true` when every in-flight turn finished inside the grace period.
+    drained: bool,
+    /// Turns still running when the grace period elapsed (0 when drained).
+    remaining: u32,
+    waited: Duration,
+}
+
+/// Waits up to `grace` for in-flight turns to finish, logging progress.
+///
+/// Individual turns cannot be cancelled portably here (`AgentLoop::cancel_session`
+/// needs a session id this layer does not track), so the correct scope is a
+/// bounded wait: give turns a chance to finish cleanly, log what is left, and
+/// never block process exit indefinitely.
+async fn drain_active_turns<F>(
+    active_turns: F,
+    grace: Duration,
+    poll_interval: Duration,
+) -> DrainOutcome
+where
+    F: Fn() -> u32,
+{
+    let started = TokioInstant::now();
+    let initial = active_turns();
+    if initial == 0 {
+        info!("shutdown: no in-flight turns to drain");
+        return DrainOutcome {
+            drained: true,
+            remaining: 0,
+            waited: Duration::ZERO,
+        };
+    }
+
+    info!(
+        active_turns = initial,
+        grace_secs = grace.as_secs_f64(),
+        "shutdown: draining in-flight turns before exit"
+    );
+
+    let deadline = started + grace;
+    let mut last_reported = initial;
+    loop {
+        let remaining = active_turns();
+        if remaining == 0 {
+            let waited = started.elapsed();
+            info!(
+                waited_ms = waited.as_millis() as u64,
+                "shutdown: all in-flight turns finished"
+            );
+            return DrainOutcome {
+                drained: true,
+                remaining: 0,
+                waited,
+            };
+        }
+
+        let now = TokioInstant::now();
+        if now >= deadline {
+            let waited = started.elapsed();
+            warn!(
+                remaining_turns = remaining,
+                waited_ms = waited.as_millis() as u64,
+                "shutdown: grace period elapsed with turns still in flight; proceeding \
+                 (their journal rows stay 'running' and are reconciled on next boot)"
+            );
+            return DrainOutcome {
+                drained: false,
+                remaining,
+                waited,
+            };
+        }
+
+        if remaining != last_reported {
+            info!(
+                remaining_turns = remaining,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "shutdown: still draining turns"
+            );
+            last_reported = remaining;
+        }
+
+        tokio::time::sleep(poll_interval.min(deadline - now)).await;
     }
 }
 
@@ -60,17 +212,44 @@ pub struct RunningDaemon {
     shutdown_tx: Option<oneshot::Sender<()>>,
     server_task: Option<JoinHandle<std::io::Result<()>>>,
     channel_task: Option<JoinHandle<()>>,
+    shutdown_grace: Duration,
 }
 
 impl RunningDaemon {
     pub async fn shutdown(mut self) -> Result<()> {
+        // 1. Stop accepting new requests; in-flight HTTP requests get axum's
+        //    graceful shutdown, which keeps the listener task alive until they finish.
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
+
+        // 2. Give in-flight turns a bounded chance to finish and persist their
+        //    messages/tool rows instead of being dropped with the runtime.
+        let outcome = drain_active_turns(
+            || self.state.agent_loop.active_session_count(),
+            self.shutdown_grace,
+            Duration::from_millis(250),
+        )
+        .await;
+        if !outcome.drained {
+            warn!(
+                remaining_turns = outcome.remaining,
+                "shutdown: proceeding with turns still active after grace period"
+            );
+        }
+
+        // 3. Tear down the server within the same bounded budget: a client holding a
+        //    hanging request must not be able to stretch process exit indefinitely.
+        //    On timeout the handle is dropped (detaching, not aborting, the task) and
+        //    the process exits anyway.
         if let Some(handle) = self.server_task.take() {
-            match handle.await {
-                Ok(res) => res.context("HTTP server exited with error")?,
-                Err(err) => warn!(error = %err, "HTTP server task join error"),
+            match tokio::time::timeout(self.shutdown_grace, handle).await {
+                Ok(Ok(res)) => res.context("HTTP server exited with error")?,
+                Ok(Err(err)) => warn!(error = %err, "HTTP server task join error"),
+                Err(_) => warn!(
+                    grace_secs = self.shutdown_grace.as_secs_f64(),
+                    "shutdown: HTTP server still serving in-flight requests after the grace period"
+                ),
             }
         }
         if let Some(handle) = self.channel_task.take() {
@@ -125,11 +304,22 @@ pub async fn bootstrap_state(
         .context("failed to bootstrap default Primary Bot")?;
 
     let mcp_manager = McpManager::new();
-    let external_agents = ExternalAgentManager::new(
-        vault.clone(),
-        approval_gate.clone(),
-        &opts.workspace_dir,
+    let external_agents =
+        ExternalAgentManager::new(vault.clone(), approval_gate.clone(), &opts.workspace_dir);
+
+    let agent_config = opts.agent_config();
+    // TODO(orchestrator): pass through to AgentConfig::max_turn_wall_clock once added.
+    // `turn_wall_clock_secs` is parsed and stored today, but `AgentConfig` (owned by the
+    // agent-loop work) has no field to carry it yet.
+    info!(
+        max_iterations = agent_config.max_iterations,
+        max_identical_tool_calls = agent_config.max_identical_tool_calls,
+        approval_wait_timeout_secs = agent_config.approval_wait_timeout.as_secs(),
+        max_tokens = ?agent_config.max_tokens,
+        turn_wall_clock_secs = opts.turn_wall_clock_secs,
+        "agent loop configuration"
     );
+
     let agent_loop = AgentLoop::new(
         db.clone(),
         vault.clone(),
@@ -139,7 +329,7 @@ pub async fn bootstrap_state(
         bot_manager.clone(),
         event_tx.clone(),
         &opts.workspace_dir,
-        AgentConfig::default(),
+        agent_config,
     );
     agent_loop.set_external_tools(Arc::new(mcp_manager.clone()));
     agent_loop.set_external_agents(external_agents.clone());
@@ -172,6 +362,9 @@ pub async fn bootstrap_state(
 
     let ui_dist_dir = opts.ui_dist.clone().filter(|p| p.is_dir());
 
+    let mut server_limits = opts.server_limits();
+    server_limits.allowed_origins = opts.allowed_origins();
+
     let state = AppState {
         db,
         vault,
@@ -185,6 +378,7 @@ pub async fn bootstrap_state(
         event_tx,
         started_at: Instant::now(),
         ui_dist_dir,
+        server_limits,
     };
 
     Ok((state, channel_rx))
@@ -219,6 +413,7 @@ pub async fn start_daemon(opts: DaemonOptions) -> Result<RunningDaemon> {
         shutdown_tx: Some(shutdown_tx),
         server_task: Some(server_task),
         channel_task: Some(channel_task),
+        shutdown_grace: Duration::from_secs(opts.shutdown_grace_secs),
     })
 }
 
@@ -328,15 +523,25 @@ async fn create_and_bind_channel_session(
 mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use kumo_core::provider::{MockProvider, MockTurn, ProviderStreamChunk};
+
     use super::*;
 
-    #[tokio::test]
-    async fn daemon_bootstraps_primary_bot_and_shuts_down_cleanly() {
+    fn temp_root(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("kumod_test_{}_{}", std::process::id(), nanos));
+        std::env::temp_dir().join(format!(
+            "kumod_test_{label}_{}_{}",
+            std::process::id(),
+            nanos
+        ))
+    }
+
+    #[tokio::test]
+    async fn daemon_bootstraps_primary_bot_and_shuts_down_cleanly() {
+        let root = temp_root("bootstrap");
         let data_dir = root.join("data");
         let plugins_dir = root.join("plugins");
         std::fs::create_dir_all(&plugins_dir).unwrap();
@@ -351,6 +556,7 @@ mod tests {
             mock_llm: true,
             auto_approve_builtin_plugins: true,
             master_key: Some("kumod-test-master-key".to_string()),
+            ..DaemonOptions::default()
         })
         .await
         .expect("start_daemon on ephemeral port");
@@ -361,6 +567,215 @@ mod tests {
         assert_ne!(daemon.addr.port(), 0);
 
         daemon.shutdown().await.expect("graceful shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn agent_config_is_built_from_daemon_options() {
+        let opts = DaemonOptions {
+            max_iterations: 7,
+            max_identical_tool_calls: 2,
+            approval_timeout_secs: 45,
+            max_tokens: 1234,
+            ..DaemonOptions::default()
+        };
+        let cfg = opts.agent_config();
+        assert_eq!(cfg.max_iterations, 7);
+        assert_eq!(cfg.max_identical_tool_calls, 2);
+        assert_eq!(cfg.approval_wait_timeout, Duration::from_secs(45));
+        assert_eq!(cfg.max_tokens, Some(1234));
+        assert!(cfg.enable_prompt_cache);
+        // Untouched knobs keep the loop's own defaults.
+        let default = AgentConfig::default();
+        assert_eq!(cfg.temperature, default.temperature);
+        assert_eq!(cfg.turn_lock_timeout, default.turn_lock_timeout);
+    }
+
+    #[test]
+    fn daemon_options_defaults_match_documented_values() {
+        let opts = DaemonOptions::default();
+        assert_eq!(opts.max_iterations, 25);
+        assert_eq!(opts.max_identical_tool_calls, 3);
+        assert_eq!(opts.approval_timeout_secs, 300);
+        assert_eq!(opts.max_tokens, 4096);
+        assert_eq!(opts.turn_wall_clock_secs, 900);
+        assert_eq!(opts.concurrency_limit, 64);
+        assert!(opts.allowed_origins.is_empty());
+        assert_eq!(opts.shutdown_grace_secs, DEFAULT_SHUTDOWN_GRACE_SECS);
+    }
+
+    #[test]
+    fn allowed_origins_accepts_repeated_and_comma_separated_values() {
+        let opts = DaemonOptions {
+            allowed_origins: vec![
+                "https://a.example".to_string(),
+                " https://b.example , https://c.example ".to_string(),
+                "  ".to_string(),
+            ],
+            ..DaemonOptions::default()
+        };
+        assert_eq!(
+            opts.allowed_origins(),
+            vec![
+                "https://a.example".to_string(),
+                "https://b.example".to_string(),
+                "https://c.example".to_string(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn drain_returns_immediately_when_no_turns_are_active() {
+        let outcome =
+            drain_active_turns(|| 0, Duration::from_secs(5), Duration::from_millis(20)).await;
+        assert!(outcome.drained);
+        assert_eq!(outcome.remaining, 0);
+        assert!(outcome.waited < Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn drain_returns_as_soon_as_turns_finish() {
+        let polls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let counter = polls.clone();
+        let outcome = drain_active_turns(
+            move || {
+                // Reports two active turns for the first three polls, then zero.
+                if counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst) < 3 {
+                    2
+                } else {
+                    0
+                }
+            },
+            Duration::from_secs(10),
+            Duration::from_millis(20),
+        )
+        .await;
+        assert!(outcome.drained, "drain must succeed once turns finish");
+        assert_eq!(outcome.remaining, 0);
+        assert!(
+            outcome.waited < Duration::from_secs(2),
+            "drain must not wait for the full grace period: {:?}",
+            outcome.waited
+        );
+    }
+
+    #[tokio::test]
+    async fn stub_active_turn_does_not_block_shutdown_past_grace() {
+        let grace = Duration::from_millis(300);
+        let started = std::time::Instant::now();
+        let outcome = drain_active_turns(|| 1, grace, Duration::from_millis(25)).await;
+        let elapsed = started.elapsed();
+
+        assert!(!outcome.drained);
+        assert_eq!(outcome.remaining, 1);
+        assert!(
+            elapsed >= grace,
+            "drain must actually wait out the grace period, only waited {elapsed:?}"
+        );
+        assert!(
+            elapsed < grace + Duration::from_secs(2),
+            "drain must not block past the grace period, waited {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_is_bounded_even_with_a_live_turn_blocked_on_approval() {
+        let root = temp_root("drain");
+        let data_dir = root.join("data");
+        let plugins_dir = root.join("plugins");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+
+        let daemon = start_daemon(DaemonOptions {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            data_dir,
+            plugins_dir,
+            ui_dist: None,
+            workspace_dir: root.clone(),
+            mock_llm: true,
+            auto_approve_builtin_plugins: true,
+            master_key: Some("kumod-test-master-key".to_string()),
+            // A `shell_exec` tool call parks the turn on the Approval Gate for this long,
+            // which is what keeps it "active" while shutdown runs.
+            approval_timeout_secs: 60,
+            shutdown_grace_secs: 1,
+            ..DaemonOptions::default()
+        })
+        .await
+        .expect("start_daemon");
+
+        daemon.state.agent_loop.register_provider(
+            "mock",
+            Arc::new(MockProvider::from_turns(vec![MockTurn {
+                // A `shell_exec` tool call parks the turn on the Approval Gate until the
+                // gate times out or is decided, so the turn stays active during shutdown.
+                chunks: vec![
+                    ProviderStreamChunk::ToolCallDelta {
+                        index: 0,
+                        id: Some("call_shutdown_drain".to_string()),
+                        name: Some("shell_exec".to_string()),
+                        arguments_delta: "{\"command\":\"echo should-not-run\"}".to_string(),
+                    },
+                    ProviderStreamChunk::Done {
+                        stop_reason: Some("tool_use".to_string()),
+                    },
+                ],
+                error: None,
+            }])),
+        );
+
+        let primary = daemon
+            .state
+            .bot_manager
+            .get_primary_bot()
+            .await
+            .unwrap()
+            .unwrap();
+        let session = daemon
+            .state
+            .db
+            .create_session(CreateSessionRequest {
+                bot_id: primary.id,
+                title: Some("Shutdown drain".into()),
+            })
+            .await
+            .unwrap();
+
+        let ack = daemon
+            .state
+            .agent_loop
+            .start_turn(&session.id, "Run the shell tool", None)
+            .await
+            .expect("turn starts");
+        assert!(ack.accepted);
+
+        // The cancel token is registered before the turn task is spawned, so the turn
+        // shows up as active immediately.
+        let mut active = daemon.state.agent_loop.active_session_count();
+        for _ in 0..100 {
+            if active > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            active = daemon.state.agent_loop.active_session_count();
+        }
+        assert!(active > 0, "expected an active turn before shutdown");
+
+        let started = std::time::Instant::now();
+        let shutdown = tokio::time::timeout(Duration::from_secs(20), daemon.shutdown())
+            .await
+            .expect("shutdown must not hang on a blocked turn");
+        let elapsed = started.elapsed();
+        shutdown.expect("shutdown returns cleanly after the grace period");
+
+        assert!(
+            elapsed >= Duration::from_secs(1),
+            "shutdown should have waited out the 1s grace period, took {elapsed:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "shutdown must stay bounded, took {elapsed:?}"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }
