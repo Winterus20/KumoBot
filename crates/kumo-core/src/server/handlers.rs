@@ -1,17 +1,16 @@
 use std::time::Instant;
 
-use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
+use axum::Json;
 use kumo_proto::{
-    AcpPreset, ApprovalRequest, ApprovalStatus, BotProfile, CreateBotRequest,
-    CreateSessionRequest, DecideApprovalRequest, DecideApprovalResponse, EventEnvelope,
-    HealthResponse, McpServerConfig, McpServerSummary, MessageDto, PluginLogEntry, PluginSummary,
-    ProviderCatalogEntry, ProviderKind, ProviderModelInfo, ProviderTestRequest,
-    ProviderTestResponse, SendMessageRequest, SendMessageResponse, SessionSummary,
-    SetVaultKeyRequest, TelemetrySummary, UiActionRequest, UiActionResponse, UiPanel,
-    UpdateBotRequest, VaultKeyEntry,
+    AcpPreset, ApprovalRequest, ApprovalStatus, BotProfile, CreateBotRequest, CreateSessionRequest,
+    DecideApprovalRequest, DecideApprovalResponse, EventEnvelope, McpServerConfig,
+    McpServerSummary, MessageDto, PluginLogEntry, PluginSummary, ProviderCatalogEntry,
+    ProviderKind, ProviderModelInfo, ProviderTestRequest, ProviderTestResponse, SendMessageRequest,
+    SendMessageResponse, SessionSummary, SetVaultKeyRequest, TelemetrySummary, UiActionRequest,
+    UiActionResponse, UiPanel, UpdateBotRequest, VaultKeyEntry,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -168,15 +167,45 @@ pub async fn api_not_found() -> ApiError {
     ApiError::not_found("API endpoint not found")
 }
 
-pub async fn get_health(State(state): State<AppState>) -> Result<Json<HealthResponse>, ApiError> {
+/// Explain what `active_sessions` actually counts, so operators do not read it as
+/// "HTTP sessions" or "turns currently executing".
+const ACTIVE_TURN_SEMANTICS: &str = "active_sessions/active_turns count turns holding a live \
+cancellation token: queued-but-not-yet-executing turns are included. journal_running_turns is the \
+durable count of turns whose journal row is still 'running'; queued_turns is the derived \
+difference (an upper bound) between the two.";
+
+/// Liveness probe plus turn/plugin telemetry.
+///
+/// The payload is built as JSON (not `HealthResponse`) because the clarifying
+/// counters are additive and `kumo-proto` is a frozen contract. Every field the
+/// UI reads (`status`, `version`, `uptime_secs`, `active_sessions`,
+/// `active_plugins`) keeps its name and type.
+pub async fn get_health(
+    State(state): State<AppState>,
+) -> Result<Json<serde_json::Value>, ApiError> {
     let active_plugins = state.plugin_manager.active_plugin_count().await;
-    Ok(Json(HealthResponse {
-        status: "ok".to_string(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        uptime_secs: state.started_at.elapsed().as_secs(),
-        active_sessions: state.agent_loop.active_session_count(),
-        active_plugins,
-    }))
+    let active_turns = state.agent_loop.active_session_count();
+    let journal_running_turns = match state.db.unfinished_turns().await {
+        Ok(turns) => turns.len() as u32,
+        Err(err) => {
+            // Health must stay available even if the journal table is unhappy.
+            tracing::warn!(error = %err, "health: failed to read turn journal counts");
+            0
+        }
+    };
+    let queued_turns = active_turns.saturating_sub(journal_running_turns);
+
+    Ok(Json(json!({
+        "status": "ok",
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptime_secs": state.started_at.elapsed().as_secs(),
+        "active_sessions": active_turns,
+        "active_plugins": active_plugins,
+        "active_turns": active_turns,
+        "queued_turns": queued_turns,
+        "journal_running_turns": journal_running_turns,
+        "active_turn_semantics": ACTIVE_TURN_SEMANTICS,
+    })))
 }
 
 pub async fn list_bots(State(state): State<AppState>) -> Result<Json<Vec<BotProfile>>, ApiError> {
@@ -310,7 +339,10 @@ pub async fn reload_plugin(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<PluginSummary>, ApiError> {
-    let summary = state.plugin_manager.load_or_reload_plugin(&id, false).await?;
+    let summary = state
+        .plugin_manager
+        .load_or_reload_plugin(&id, false)
+        .await?;
     Ok(Json(summary))
 }
 
@@ -331,9 +363,7 @@ pub async fn list_plugin_logs(
     ))
 }
 
-pub async fn list_ui_panels(
-    State(state): State<AppState>,
-) -> Result<Json<Vec<UiPanel>>, ApiError> {
+pub async fn list_ui_panels(State(state): State<AppState>) -> Result<Json<Vec<UiPanel>>, ApiError> {
     Ok(Json(state.plugin_manager.list_panels().await))
 }
 
@@ -416,8 +446,7 @@ pub async fn list_provider_models(
 ) -> Result<Json<Vec<ProviderModelInfo>>, ApiError> {
     match query.provider {
         ProviderKind::TokenHarbor | ProviderKind::OpenAiCompat => {
-            let candidates =
-                vault_candidates_for_provider(query.provider, query.bot_id.as_deref());
+            let candidates = vault_candidates_for_provider(query.provider, query.bot_id.as_deref());
             let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
             let base_url = resolve_models_base_url(query.provider, query.base_url.as_deref());
             let is_local = base_url.contains("localhost") || base_url.contains("127.0.0.1");
@@ -443,16 +472,11 @@ pub async fn list_provider_models(
         }
         ProviderKind::AcpExternal => {
             let preset = query.acp_preset.unwrap_or(AcpPreset::OpenCode);
-            if let Some(model_id) = query
-                .model
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| {
-                    !s.is_empty()
-                        && !s.eq_ignore_ascii_case("auto")
-                        && !s.eq_ignore_ascii_case("default")
-                })
-            {
+            if let Some(model_id) = query.model.as_deref().map(str::trim).filter(|s| {
+                !s.is_empty()
+                    && !s.eq_ignore_ascii_case("auto")
+                    && !s.eq_ignore_ascii_case("default")
+            }) {
                 let info = state
                     .external_agents
                     .probe_acp_model_efforts(preset, None, model_id)

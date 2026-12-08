@@ -2,13 +2,13 @@ use rusqlite::Connection;
 
 use super::StoreResult;
 
-struct Migration {
-    version: i64,
-    name: &'static str,
-    sql: &'static str,
+pub(crate) struct Migration {
+    pub(crate) version: i64,
+    pub(crate) name: &'static str,
+    pub(crate) sql: &'static str,
 }
 
-const MIGRATIONS: &[Migration] = &[
+pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
         name: "initial_v1_schema",
@@ -169,6 +169,49 @@ CREATE INDEX IF NOT EXISTS idx_usage_records_session_id ON usage_records(session
         name: "add_bot_provider_config",
         sql: r#"
 ALTER TABLE bots ADD COLUMN provider_config_json TEXT NOT NULL DEFAULT '{}';
+"#,
+    },
+    Migration {
+        version: 3,
+        name: "turn_journal_and_tool_policies",
+        sql: r#"
+CREATE TABLE IF NOT EXISTS turn_journal (
+    turn_id      TEXT NOT NULL,
+    session_id   TEXT NOT NULL,
+    step_index   INTEGER NOT NULL,
+    kind         TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    PRIMARY KEY (turn_id, step_index)
+);
+
+CREATE INDEX IF NOT EXISTS idx_turn_journal_session ON turn_journal(session_id, step_index);
+CREATE INDEX IF NOT EXISTS idx_turn_journal_open ON turn_journal(kind);
+
+CREATE TABLE IF NOT EXISTS turns (
+    turn_id     TEXT PRIMARY KEY,
+    session_id  TEXT NOT NULL,
+    status      TEXT NOT NULL,
+    stop_reason TEXT,
+    started_at  TEXT NOT NULL,
+    ended_at    TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_turns_status ON turns(status);
+
+CREATE TABLE IF NOT EXISTS tool_policies (
+    id         TEXT PRIMARY KEY,
+    bot_id     TEXT,
+    tool_name  TEXT NOT NULL,
+    scope      TEXT NOT NULL,
+    session_id TEXT,
+    pattern    TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tool_policies_lookup ON tool_policies(tool_name, bot_id);
+
+ALTER TABLE usage_records ADD COLUMN cache_creation_tokens INTEGER NOT NULL DEFAULT 0;
 "#,
     },
 ];

@@ -1322,6 +1322,7 @@ dependencies = [
  "kumo-luau",
  "kumo-proto",
  "rand 0.10.4",
+ "regex",
  "reqwest",
  "rusqlite",
  "serde",

@@ -22,6 +22,37 @@ pub async fn ws_handler(
     ws.on_upgrade(move |socket| handle_socket(socket, state, resume_from))
 }
 
+/// Decides whether a live broadcast frame is written to the socket.
+///
+/// `event_id == 0` is the **ephemeral/live-only sentinel**: the agent loop emits streaming
+/// `text_delta` / tool-activity frames that are never persisted to SQLite and therefore carry
+/// no resumable id. Those frames must reach the socket (the UI renders streaming text from
+/// them) but must never move the resume cursor:
+///
+/// * a fresh client starts at `resume_from = 0`, so `0 <= 0` would silently drop every delta;
+/// * a lagged client must never be rewound to `0`, which would replay the whole event table.
+///
+/// Any id `> 0` is a persisted event and only goes out once per cursor position.
+fn should_forward(event_id: i64, last_sent_id: i64) -> bool {
+    if event_id == 0 {
+        return true;
+    }
+    event_id > last_sent_id
+}
+
+/// Advanced the cursor for persisted events only; ephemeral (`0`) frames leave it untouched.
+fn advance_cursor(last_sent_id: &mut i64, event_id: i64) {
+    if event_id > 0 {
+        *last_sent_id = (*last_sent_id).max(event_id);
+    }
+}
+
+/// SQLite rows always carry `event_id > 0`; the guard keeps a malformed row from poisoning the
+/// cursor used by replay and lag recovery.
+fn is_persisted_event(event_id: i64) -> bool {
+    event_id > 0
+}
+
 async fn handle_socket(mut socket: WebSocket, state: AppState, resume_from: i64) {
     // Subscribe BEFORE querying SQLite so live events emitted concurrently are never lost.
     let mut rx = state.event_tx.subscribe();
@@ -30,13 +61,18 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, resume_from: i64)
     match state.db.events_since(resume_from, None).await {
         Ok(missed) => {
             for ev in missed {
+                // Defensive: replay is a SQLite path, so `0` never shows up here. Skipping it
+                // keeps an ephemeral frame from ever advancing the resume cursor.
+                if !is_persisted_event(ev.event_id) {
+                    continue;
+                }
                 let id = ev.event_id;
                 match serde_json::to_string(&ev) {
                     Ok(json_text) => {
                         if socket.send(Message::Text(json_text.into())).await.is_err() {
                             return;
                         }
-                        last_sent_id = last_sent_id.max(id);
+                        advance_cursor(&mut last_sent_id, id);
                     }
                     Err(err) => {
                         warn!(error = %err, "failed to serialize replay EventEnvelope");
@@ -54,7 +90,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, resume_from: i64)
             recv_res = rx.recv() => {
                 match recv_res {
                     Ok(ev) => {
-                        if ev.event_id <= last_sent_id {
+                        if !should_forward(ev.event_id, last_sent_id) {
                             continue;
                         }
                         match serde_json::to_string(&ev) {
@@ -62,7 +98,7 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, resume_from: i64)
                                 if socket.send(Message::Text(json_text.into())).await.is_err() {
                                     break;
                                 }
-                                last_sent_id = ev.event_id;
+                                advance_cursor(&mut last_sent_id, ev.event_id);
                             }
                             Err(err) => {
                                 warn!(error = %err, "failed to serialize live EventEnvelope");
@@ -74,14 +110,17 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, resume_from: i64)
                         match state.db.events_since(last_sent_id, None).await {
                             Ok(missed) => {
                                 for ev in missed {
-                                    if ev.event_id <= last_sent_id {
+                                    if !is_persisted_event(ev.event_id) {
+                                        continue;
+                                    }
+                                    if !should_forward(ev.event_id, last_sent_id) {
                                         continue;
                                     }
                                     if let Ok(json_text) = serde_json::to_string(&ev) {
                                         if socket.send(Message::Text(json_text.into())).await.is_err() {
                                             return;
                                         }
-                                        last_sent_id = ev.event_id;
+                                        advance_cursor(&mut last_sent_id, ev.event_id);
                                     }
                                 }
                             }
@@ -103,5 +142,50 @@ async fn handle_socket(mut socket: WebSocket, state: AppState, resume_from: i64)
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{advance_cursor, is_persisted_event, should_forward};
+
+    #[test]
+    fn ephemeral_events_are_forwarded_without_touching_the_cursor() {
+        // Fresh client at resume_from = 0: streaming deltas must still be delivered.
+        assert!(should_forward(0, 0));
+        // Reconnecting client at any cursor: deltas are live-only, always forwarded.
+        assert!(should_forward(0, 42));
+        assert!(should_forward(0, i64::MAX));
+
+        let mut cursor = 7;
+        advance_cursor(&mut cursor, 0);
+        assert_eq!(
+            cursor, 7,
+            "ephemeral event must not advance the resume cursor"
+        );
+    }
+
+    #[test]
+    fn persisted_events_are_delivered_exactly_once_per_cursor() {
+        assert!(should_forward(1, 0));
+        assert!(should_forward(5, 4));
+        assert!(!should_forward(4, 4));
+        assert!(!should_forward(3, 4));
+
+        let mut cursor = 4;
+        advance_cursor(&mut cursor, 5);
+        assert_eq!(cursor, 5);
+        // A late duplicate must not rewind the cursor.
+        advance_cursor(&mut cursor, 2);
+        assert_eq!(cursor, 5);
+        advance_cursor(&mut cursor, 0);
+        assert_eq!(cursor, 5);
+    }
+
+    #[test]
+    fn only_positive_ids_are_persisted() {
+        assert!(!is_persisted_event(0));
+        assert!(!is_persisted_event(-1));
+        assert!(is_persisted_event(1));
     }
 }

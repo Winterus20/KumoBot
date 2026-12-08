@@ -1,12 +1,21 @@
 # KumoBot — Aktif Durum (`state.md`)
 
-**Son Güncelleme:** 2026-12-07  
-**Aktif Faz:** v0.1 MVP çekirdeği (`9181464`) üzerine çoklu-provider kataloğu (**TokenHarbor API Key**, **OpenCode ACP**, **Antigravity ACP**, **Resmi Rust `copilot-sdk`**) uçtan uca entegre edildi.
+**Son Güncelleme:** 2026-12-08  
+**Aktif Faz:** v0.1 MVP çekirdeği üzerine çoklu-provider kataloğu ve **agent loop sağlamlaştırması** (tur bütünlüğü, tur jurnalı, provider dayanıklılığı, bağlam bütçesi) tamamlandı.
 
 ---
 
 ## Mevcut Gerçeklik (Epistemik Sınır)
 
+- **Agent Loop Sağlamlaştırması (`2026-12-08`, doğrulandı):**
+  - **Tur bütünlüğü:** `store::append_assistant_tool_turn` assistant mesajı + tüm tool sonuçlarını tek transaction'da yazar; eksik/eşleşmeyen `tool_call_id` reddedilir. İptal, ölümcül araç hatası ve loop breaker yolları eksik çağrılar için sentetik `tool_result` üretir → yetim `tool_calls` sınıfı yapısal olarak imkânsız.
+  - **Deadlock kaldırıldı:** `bot_delegate` kendi oturumuna delege edilemez (`AgentError::DelegationToSelf`) ve oturum kilidi `turn_lock_timeout` ile sınırlı (`AgentError::SessionBusy`).
+  - **Sonlanma semantiği:** `stop_reason` döngünün devam koşulu; `length`/`max_tokens` → `AgentError::Truncated`. Son iterasyonda `tool_choice: None` ile kapanış turu; `LoopBroken` hard-fail'i kaldırıldı.
+  - **Tur jurnalı (Migration v3):** `turn_journal` (append-only adım kaydı), `turns` (açık/kapalı durum), `tool_policies` (kalıcı izin). Her tur `begin_turn`/`finish_turn` ile sarılı; istek/yanıt adımları token muhasebesiyle kaydedilir.
+  - **Provider dayanıklılığı:** Paylaşılan `reqwest::Client` (connect/read/total timeout), `ProviderErrorClass` + `retry_after()`, `[DONE]` görülmeyen stream hata, bozuk SSE satırı atlanır, `truncate_err` char-boundary güvenli, `tool_choice` her iki tel formatında.
+  - **Bağlam bütçesi:** Modelin `context_window`'undan türetilen bütçe (`resolve_context_window`), üç kademeli eviction (tool-result elision → eski tur kesme → özet), araç grubunu asla bölmez, rolling cache breakpoint, tool çıktısı diske offload.
+  - **Araç katmanı:** Char-boundary güvenli çıktı cap'i, `fs_read` satır seçimi byte kesiminden önce, `shell_exec` artımlı okuma + byte cap + `kill_on_drop` + process-group kill + env sır temizliği, `fs_edit` (hedefli değişim), şema doğrulaması, `ToolRegistry` deterministik çakışma çözümü + sıralı çıktı.
+  - **Test durumu:** `cargo test --workspace` → **225 test geçti** (öncesi 125).
 - **Commit Edilmiş Temel (`9181464`):**
   - **5 Rust Crate'i (`Cargo.toml`):** `kumo-proto` (donmuş DTO + `ts-rs`), `kumo-luau` (`mlua` Luau sandbox + `kumo.*` Host API), `kumo-core` (mikro-çekirdek: `agent`, `hooks`, `memory`, `provider`, `external`, `mcp`, `security`, `bots`, `store`, `server`), `kumod` (7/24 daemon) ve `kumo-cli` (`kumo`).
   - **UI & Masaüstü:** `apps/kumo-ui` (React 19 + TypeScript + Vite 8 + Tailwind CSS v4 + PWA + `ts-rs` bağlamaları) ve `apps/kumo-desktop/src-tauri` (Tauri v2 kabuğu; kök `Cargo.toml` dışında).

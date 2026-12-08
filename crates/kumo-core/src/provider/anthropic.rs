@@ -8,8 +8,9 @@ use tokio::sync::mpsc;
 
 use super::types::{
     ModelProvider, ProviderError, ProviderRequest, ProviderResult, ProviderStreamChunk,
-    ProviderUsage,
+    ProviderUsage, ToolChoice, parse_retry_after, truncate_err,
 };
+use super::shared_client;
 
 const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com/v1";
 const ANTHROPIC_API_VERSION: &str = "2023-06-01";
@@ -47,8 +48,15 @@ impl AnthropicProvider {
             name: "anthropic".to_string(),
             base_url,
             api_key: api_key.into(),
-            client: reqwest::Client::new(),
+            // Cloning a `reqwest::Client` shares the underlying connection pool.
+            client: shared_client().clone(),
         }
+    }
+
+    /// Replace the HTTP client (primarily for tests that need a custom timeout).
+    pub fn with_client(mut self, client: reqwest::Client) -> Self {
+        self.client = client;
+        self
     }
 
     pub fn with_kind(mut self, kind: ProviderKind) -> Self {
@@ -91,11 +99,14 @@ impl ModelProvider for AnthropicProvider {
 
         let status = resp.status();
         if !status.is_success() {
+            // Read `Retry-After` before consuming the body: `text()` moves `resp`.
+            let retry_after = parse_retry_after(resp.headers());
             let err_text = resp.text().await.unwrap_or_default();
-            return Err(ProviderError::ApiStatus {
-                status: status.as_u16(),
-                message: truncate_err(&err_text),
-            });
+            return Err(ProviderError::from_http_status(
+                status.as_u16(),
+                truncate_err(&err_text),
+                retry_after,
+            ));
         }
 
         let mut parser = AnthropicSseParser::default();
@@ -113,6 +124,7 @@ impl ModelProvider for AnthropicProvider {
                 return Err(ProviderError::ChannelClosed);
             }
         }
+        parser.verify_complete()?;
         Ok(())
     }
 }
@@ -121,15 +133,27 @@ impl ModelProvider for AnthropicProvider {
 pub fn build_anthropic_request_body(req: &ProviderRequest) -> Value {
     let mut messages: Vec<Value> = Vec::new();
     let mut pending_tool_results: Vec<Value> = Vec::new();
+    // A tool-result batch is coalesced into one user turn, so the breakpoint belongs on
+    // the last block of that turn rather than on the block that asked for it.
+    let mut pending_breakpoint = false;
 
-    let flush_tool_results = |messages: &mut Vec<Value>, pending: &mut Vec<Value>| {
-        if !pending.is_empty() {
+    let flush_tool_results =
+        |messages: &mut Vec<Value>, pending: &mut Vec<Value>, breakpoint: &mut bool| {
+            if pending.is_empty() {
+                return;
+            }
+            let mut blocks = std::mem::take(pending);
+            if *breakpoint {
+                if let Some(last) = blocks.last_mut() {
+                    last["cache_control"] = json!({ "type": "ephemeral" });
+                }
+                *breakpoint = false;
+            }
             messages.push(json!({
                 "role": "user",
-                "content": std::mem::take(pending),
+                "content": blocks,
             }));
-        }
-    };
+        };
 
     for msg in &req.messages {
         match msg.role {
@@ -139,9 +163,16 @@ pub fn build_anthropic_request_body(req: &ProviderRequest) -> Value {
                     "tool_use_id": msg.tool_call_id.as_deref().unwrap_or(""),
                     "content": msg.content,
                 }));
+                if msg.cache_control && req.enable_prompt_cache {
+                    pending_breakpoint = true;
+                }
             }
             MessageRole::User | MessageRole::System => {
-                flush_tool_results(&mut messages, &mut pending_tool_results);
+                flush_tool_results(
+                    &mut messages,
+                    &mut pending_tool_results,
+                    &mut pending_breakpoint,
+                );
                 if msg.cache_control && req.enable_prompt_cache {
                     messages.push(json!({
                         "role": "user",
@@ -159,12 +190,27 @@ pub fn build_anthropic_request_body(req: &ProviderRequest) -> Value {
                 }
             }
             MessageRole::Assistant => {
-                flush_tool_results(&mut messages, &mut pending_tool_results);
+                flush_tool_results(
+                    &mut messages,
+                    &mut pending_tool_results,
+                    &mut pending_breakpoint,
+                );
                 if msg.tool_calls.is_empty() {
-                    messages.push(json!({
-                        "role": "assistant",
-                        "content": msg.content,
-                    }));
+                    if msg.cache_control && req.enable_prompt_cache {
+                        messages.push(json!({
+                            "role": "assistant",
+                            "content": [{
+                                "type": "text",
+                                "text": msg.content,
+                                "cache_control": { "type": "ephemeral" }
+                            }],
+                        }));
+                    } else {
+                        messages.push(json!({
+                            "role": "assistant",
+                            "content": msg.content,
+                        }));
+                    }
                 } else {
                     let mut blocks = Vec::new();
                     if !msg.content.is_empty() {
@@ -185,6 +231,13 @@ pub fn build_anthropic_request_body(req: &ProviderRequest) -> Value {
                             "input": input,
                         }));
                     }
+                    // Assistant turns carrying tool calls are the stable part of a tool
+                    // loop, so a breakpoint placed there must actually reach the wire.
+                    if msg.cache_control && req.enable_prompt_cache {
+                        if let Some(last) = blocks.last_mut() {
+                            last["cache_control"] = json!({ "type": "ephemeral" });
+                        }
+                    }
                     messages.push(json!({
                         "role": "assistant",
                         "content": blocks,
@@ -193,7 +246,11 @@ pub fn build_anthropic_request_body(req: &ProviderRequest) -> Value {
             }
         }
     }
-    flush_tool_results(&mut messages, &mut pending_tool_results);
+    flush_tool_results(
+        &mut messages,
+        &mut pending_tool_results,
+        &mut pending_breakpoint,
+    );
 
     let mut body = json!({
         "model": req.model,
@@ -248,13 +305,25 @@ pub fn build_anthropic_request_body(req: &ProviderRequest) -> Value {
         body["tools"] = Value::Array(tools);
     }
 
+    if let Some(choice) = &req.tool_choice {
+        body["tool_choice"] = match choice {
+            ToolChoice::Auto => json!({ "type": "auto" }),
+            ToolChoice::None => json!({ "type": "none" }),
+            ToolChoice::Required => json!({ "type": "any" }),
+            ToolChoice::Tool { name } => json!({ "type": "tool", "name": name }),
+        };
+    }
+
     body
 }
 
 /// Incremental SSE parser for Anthropic Messages API streaming responses.
 #[derive(Debug, Default)]
 pub struct AnthropicSseParser {
-    buffer: String,
+    /// Raw bytes: a complete line may span several TCP reads, and buffering
+    /// bytes (not decoded text) keeps multi-byte UTF-8 characters that are
+    /// split across reads from being corrupted.
+    buffer: Vec<u8>,
     current_event: Option<String>,
     usage: ProviderUsage,
     stop_reason: Option<String>,
@@ -263,34 +332,52 @@ pub struct AnthropicSseParser {
 
 impl AnthropicSseParser {
     pub fn push_bytes(&mut self, bytes: &[u8]) -> ProviderResult<Vec<ProviderStreamChunk>> {
-        let text = String::from_utf8_lossy(bytes);
-        self.buffer.push_str(&text);
+        self.buffer.extend_from_slice(bytes);
 
         let mut out = Vec::new();
-        while let Some(pos) = self.buffer.find('\n') {
-            let line = self.buffer[..pos].trim_end_matches('\r').to_string();
-            self.buffer.drain(..=pos);
-            self.process_line(&line, &mut out)?;
+        while let Some(pos) = self.buffer.iter().position(|b| *b == b'\n') {
+            let raw: Vec<u8> = self.buffer.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&raw);
+            self.process_line(line.trim_end_matches('\n').trim_end_matches('\r'), &mut out)?;
         }
         Ok(out)
     }
 
+    /// Flush any buffered final line. Never fabricates a `Done` chunk:
+    /// callers must check [`AnthropicSseParser::saw_done`] /
+    /// [`AnthropicSseParser::verify_complete`] to detect truncation.
+    ///
+    /// Accumulated usage is still emitted so a truncated turn keeps its
+    /// (already real) token accounting.
     pub fn finish(&mut self) -> ProviderResult<Vec<ProviderStreamChunk>> {
         let mut out = Vec::new();
-        if !self.buffer.trim().is_empty() {
-            let line = std::mem::take(&mut self.buffer);
-            self.process_line(line.trim_end_matches('\r'), &mut out)?;
+        let raw = std::mem::take(&mut self.buffer);
+        let line = String::from_utf8_lossy(&raw);
+        let line = line.trim_end_matches('\n').trim_end_matches('\r');
+        if !line.trim().is_empty() {
+            self.process_line(line, &mut out)?;
         }
-        if !self.done_emitted {
-            self.done_emitted = true;
-            if self.usage != ProviderUsage::default() {
-                out.push(ProviderStreamChunk::Usage(self.usage.clone()));
-            }
-            out.push(ProviderStreamChunk::Done {
-                stop_reason: self.stop_reason.take(),
-            });
+        if !self.done_emitted && self.usage != ProviderUsage::default() {
+            out.push(ProviderStreamChunk::Usage(self.usage.clone()));
         }
         Ok(out)
+    }
+
+    /// Whether the provider sent its `message_stop` sentinel.
+    pub fn saw_done(&self) -> bool {
+        self.done_emitted
+    }
+
+    /// Succeed only if the stream reached `message_stop`; a stream that merely EOFs
+    /// is a `TruncatedStream` error so the loop does not persist a half answer.
+    pub fn verify_complete(&self) -> ProviderResult<()> {
+        if self.done_emitted {
+            Ok(())
+        } else {
+            Err(ProviderError::truncated_stream(
+                "anthropic stream ended without message_stop",
+            ))
+        }
     }
 
     fn process_line(
@@ -315,8 +402,23 @@ impl AnthropicSseParser {
             return Ok(());
         };
         let data = data.trim();
-        let val: Value = serde_json::from_str(data)
-            .map_err(|e| ProviderError::SseParse(format!("invalid anthropic sse json: {e}")))?;
+        if data.is_empty() {
+            return Ok(());
+        }
+
+        // Tolerate keepalives and vendor garbage: log and skip, rather than
+        // aborting a turn that may still complete normally.
+        let val: Value = match serde_json::from_str(data) {
+            Ok(val) => val,
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    frame = %super::types::truncate_err(data),
+                    "skipping unparseable anthropic sse frame"
+                );
+                return Ok(());
+            }
+        };
 
         let ev_type = val
             .get("type")
@@ -412,16 +514,19 @@ impl AnthropicSseParser {
                 }
             }
             "error" => {
-                let msg = val
-                    .get("error")
+                let inner = val.get("error");
+                let msg = inner
                     .and_then(|e| e.get("message"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("anthropic stream error")
                     .to_string();
-                return Err(ProviderError::ApiStatus {
-                    status: 500,
-                    message: msg,
-                });
+                // Anthropic reports `{"type":"error","error":{"type":"overloaded_error",..}}`.
+                let vendor_type = inner
+                    .and_then(|e| e.get("type"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                return Err(ProviderError::stream_error(vendor_type, msg));
             }
             _ => {}
         }
@@ -430,11 +535,303 @@ impl AnthropicSseParser {
     }
 }
 
-fn truncate_err(s: &str) -> String {
-    const MAX: usize = 512;
-    if s.len() <= MAX {
-        s.to_string()
-    } else {
-        format!("{}...", &s[..MAX])
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::{ProviderErrorClass, StreamAccumulator};
+    use axum::Router;
+    use axum::routing::post;
+    use kumo_proto::ProviderKind;
+    use std::time::Duration;
+
+    fn request_with_tools() -> ProviderRequest {
+        ProviderRequest {
+            model: "claude-test".into(),
+            system_prompt: "Fixed".into(),
+            messages: vec![crate::provider::ChatMessage::user("hi")],
+            tools: vec![crate::provider::ChatToolDef {
+                name: "fs_read".into(),
+                description: "Read a file".into(),
+                input_schema: json!({"type": "object"}),
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// A breakpoint on the last tool result must reach the wire. This is the case that
+    /// matters during a tool loop, where the stable prefix ends on a tool result rather
+    /// than on user text.
+    #[test]
+    fn cache_breakpoint_on_tool_result_reaches_the_wire() {
+        let mut req = request_with_tools();
+        req.messages = vec![
+            crate::provider::ChatMessage::user("read it"),
+            crate::provider::ChatMessage::assistant(
+                "",
+                vec![kumo_proto::ToolCallDto {
+                    id: "call_1".into(),
+                    name: "fs_read".into(),
+                    arguments: json!({ "path": "a.txt" }),
+                }],
+            ),
+            crate::provider::ChatMessage {
+                cache_control: true,
+                ..crate::provider::ChatMessage::tool_result("call_1", "contents")
+            },
+        ];
+
+        let body = build_anthropic_request_body(&req);
+        let last = body["messages"].as_array().unwrap().last().unwrap();
+        let blocks = last["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["type"], "tool_result");
+        assert_eq!(
+            blocks[0]["cache_control"],
+            json!({ "type": "ephemeral" }),
+            "tool_result breakpoint was dropped: {last}"
+        );
+    }
+
+    /// The same for an assistant turn that carries tool calls.
+    #[test]
+    fn cache_breakpoint_on_assistant_tool_turn_reaches_the_wire() {
+        let mut req = request_with_tools();
+        req.messages = vec![
+            crate::provider::ChatMessage::user("read it"),
+            crate::provider::ChatMessage {
+                cache_control: true,
+                ..crate::provider::ChatMessage::assistant(
+                    "reading",
+                    vec![kumo_proto::ToolCallDto {
+                        id: "call_1".into(),
+                        name: "fs_read".into(),
+                        arguments: json!({ "path": "a.txt" }),
+                    }],
+                )
+            },
+        ];
+
+        let body = build_anthropic_request_body(&req);
+        let last = body["messages"].as_array().unwrap().last().unwrap();
+        let blocks = last["content"].as_array().unwrap();
+        assert_eq!(blocks.last().unwrap()["type"], "tool_use");
+        assert_eq!(
+            blocks.last().unwrap()["cache_control"],
+            json!({ "type": "ephemeral" }),
+            "assistant tool_use breakpoint was dropped: {last}"
+        );
+    }
+
+    #[test]
+    fn tool_choice_none_serializes_to_none_on_the_anthropic_wire() {        let mut req = request_with_tools();
+        req.tool_choice = Some(ToolChoice::None);
+        let body = build_anthropic_request_body(&req);
+        assert_eq!(body["tool_choice"], json!({ "type": "none" }));
+    }
+
+    #[test]
+    fn tool_choice_variants_serialize_to_anthropic_shapes() {
+        let mut req = request_with_tools();
+        for (choice, expected) in [
+            (ToolChoice::Auto, json!({"type":"auto"})),
+            (ToolChoice::Required, json!({"type":"any"})),
+            (
+                ToolChoice::Tool {
+                    name: "fs_read".into(),
+                },
+                json!({"type":"tool","name":"fs_read"}),
+            ),
+        ] {
+            req.tool_choice = Some(choice);
+            let body = build_anthropic_request_body(&req);
+            assert_eq!(body["tool_choice"], expected);
+        }
+
+        req.tool_choice = None;
+        let body = build_anthropic_request_body(&req);
+        assert!(body.get("tool_choice").is_none());
+    }
+
+    #[test]
+    fn stream_without_message_stop_is_reported_as_truncated() {
+        let mut parser = AnthropicSseParser::default();
+        let mut acc = StreamAccumulator::default();
+        let partial = concat!(
+            "event: message_start\n",
+            "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"half\"}}\n\n",
+        );
+        for ev in parser.push_bytes(partial.as_bytes()).unwrap() {
+            acc.push(ev);
+        }
+        for ev in parser.finish().unwrap() {
+            acc.push(ev);
+        }
+        assert!(!parser.saw_done());
+        assert_eq!(acc.text, "half", "already-emitted deltas stay valid");
+        assert_eq!(acc.usage.prompt_tokens, 7, "real usage survives truncation");
+
+        let err = parser.verify_complete().expect_err("must be truncated");
+        assert!(matches!(err, ProviderError::TruncatedStream { .. }));
+        assert_eq!(err.class(), ProviderErrorClass::Retryable);
+    }
+
+    #[test]
+    fn garbage_data_line_is_skipped_and_stream_still_completes() {
+        let mut parser = AnthropicSseParser::default();
+        let mut acc = StreamAccumulator::default();
+        let stream = concat!(
+            ": ping\n\n",
+            "event: message_start\n",
+            "data: {not json}\n\n",
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        for ev in parser.push_bytes(stream.as_bytes()).unwrap() {
+            acc.push(ev);
+        }
+        for ev in parser.finish().unwrap() {
+            acc.push(ev);
+        }
+        assert_eq!(acc.text, "ok");
+        assert!(parser.verify_complete().is_ok());
+    }
+
+    #[test]
+    fn message_stop_without_trailing_newline_still_completes() {
+        let mut parser = AnthropicSseParser::default();
+        let mut acc = StreamAccumulator::default();
+        for ev in parser
+            .push_bytes(
+                b"data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+            )
+            .unwrap()
+        {
+            acc.push(ev);
+        }
+        // EOF immediately after `message_stop` with no final newline.
+        for ev in parser
+            .push_bytes(b"data: {\"type\":\"message_stop\"}")
+            .unwrap()
+        {
+            acc.push(ev);
+        }
+        assert!(!parser.saw_done(), "no newline yet, so the frame is still buffered");
+        for ev in parser.finish().unwrap() {
+            acc.push(ev);
+        }
+        assert_eq!(acc.text, "ok");
+        assert!(parser.saw_done());
+        assert!(parser.verify_complete().is_ok());
+    }
+
+    #[test]
+    fn multibyte_text_split_across_reads_is_not_corrupted() {
+        let stream = concat!(
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"şeker ıığ🎉\"}}\n\n",
+            "event: message_stop\n",
+            "data: {\"type\":\"message_stop\"}\n\n",
+        );
+        let mut parser = AnthropicSseParser::default();
+        let mut acc = StreamAccumulator::default();
+        // Feed one byte at a time so every multi-byte char is split.
+        for b in stream.as_bytes() {
+            for ev in parser.push_bytes(std::slice::from_ref(b)).unwrap() {
+                acc.push(ev);
+            }
+        }
+        for ev in parser.finish().unwrap() {
+            acc.push(ev);
+        }
+        assert_eq!(acc.text, "şeker ıığ🎉");
+        assert!(parser.verify_complete().is_ok());
+    }
+
+    #[test]
+    fn overloaded_error_frame_is_retryable_not_a_blanket_500() {
+        let mut parser = AnthropicSseParser::default();
+        let err = parser
+            .push_bytes(
+                b"event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n",
+            )
+            .expect_err("error frames must fail the turn");
+        assert_eq!(err.class(), ProviderErrorClass::Retryable);
+        assert!(err.to_string().contains("Overloaded"));
+        assert_eq!(err.status(), None);
+
+        let mut parser = AnthropicSseParser::default();
+        let err = parser
+            .push_bytes(
+                b"data: {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"slow down\"}}\n\n",
+            )
+            .expect_err("error frames must fail the turn");
+        assert_eq!(err.class(), ProviderErrorClass::RateLimited);
+    }
+
+    #[tokio::test]
+    async fn http_429_with_retry_after_header_is_rate_limited_end_to_end() {
+        let app = Router::new().route(
+            "/v1/messages",
+            post(|| async {
+                (
+                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                    [("retry-after", "2")],
+                    r#"{"type":"error","error":{"type":"rate_limit_error","message":"Number of requests exceeded"}}"#,
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let provider = AnthropicProvider::new("sk-test", Some(format!("http://{addr}/v1")));
+        assert_eq!(provider.kind(), ProviderKind::Anthropic);
+        let (tx, _rx) = mpsc::channel(8);
+        let err = provider
+            .stream_chat(request_with_tools(), tx)
+            .await
+            .expect_err("429 must fail");
+
+        assert_eq!(err.class(), ProviderErrorClass::RateLimited);
+        assert_eq!(err.retry_after(), Some(Duration::from_secs(2)));
+        assert_eq!(err.status(), Some(429));
+        assert!(
+            err.to_string().contains("Number of requests exceeded"),
+            "message must be preserved, got: {err}"
+        );
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn http_400_with_context_length_body_is_context_overflow_end_to_end() {
+        let app = Router::new().route(
+            "/v1/messages",
+            post(|| async {
+                (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    r#"{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 250000 tokens > 200000 maximum"}}"#,
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let provider = AnthropicProvider::new("sk-test", Some(format!("http://{addr}/v1")));
+        let (tx, _rx) = mpsc::channel(8);
+        let err = provider
+            .stream_chat(request_with_tools(), tx)
+            .await
+            .expect_err("400 must fail");
+
+        assert_eq!(err.class(), ProviderErrorClass::ContextOverflow);
+        assert_eq!(err.status(), Some(400));
+        assert_eq!(err.retry_after(), None);
+
+        server_task.abort();
     }
 }

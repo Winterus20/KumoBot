@@ -8,8 +8,9 @@ use tokio::sync::mpsc;
 
 use super::types::{
     ModelProvider, ProviderError, ProviderRequest, ProviderResult, ProviderStreamChunk,
-    ProviderUsage,
+    ProviderUsage, ToolChoice, parse_retry_after, truncate_err,
 };
+use super::{MODELS_TIMEOUT, shared_client};
 
 const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 
@@ -51,8 +52,15 @@ impl OpenAiCompatProvider {
             api_key: api_key.into(),
             extra_headers: Vec::new(),
             send_stream_options: true,
-            client: reqwest::Client::new(),
+            // Cloning a `reqwest::Client` shares the underlying connection pool.
+            client: shared_client().clone(),
         }
+    }
+
+    /// Replace the HTTP client (primarily for tests that need a custom timeout).
+    pub fn with_client(mut self, client: reqwest::Client) -> Self {
+        self.client = client;
+        self
     }
 
     pub fn with_kind(mut self, kind: ProviderKind) -> Self {
@@ -105,11 +113,14 @@ impl ModelProvider for OpenAiCompatProvider {
         let resp = builder.send().await?;
         let status = resp.status();
         if !status.is_success() {
+            // Read `Retry-After` before consuming the body: `text()` moves `resp`.
+            let retry_after = parse_retry_after(resp.headers());
             let err_text = resp.text().await.unwrap_or_default();
-            return Err(ProviderError::ApiStatus {
-                status: status.as_u16(),
-                message: truncate_err(&err_text),
-            });
+            return Err(ProviderError::from_http_status(
+                status.as_u16(),
+                truncate_err(&err_text),
+                retry_after,
+            ));
         }
 
         let mut parser = OpenAiSseParser::default();
@@ -127,6 +138,7 @@ impl ModelProvider for OpenAiCompatProvider {
                 return Err(ProviderError::ChannelClosed);
             }
         }
+        parser.verify_complete()?;
         Ok(())
     }
 }
@@ -243,44 +255,75 @@ pub fn build_openai_request_body(req: &ProviderRequest, send_stream_options: boo
         body["tools"] = Value::Array(tools);
     }
 
+    if let Some(choice) = &req.tool_choice {
+        body["tool_choice"] = match choice {
+            ToolChoice::Auto => json!("auto"),
+            ToolChoice::None => json!("none"),
+            ToolChoice::Required => json!("required"),
+            ToolChoice::Tool { name } => json!({
+                "type": "function",
+                "function": { "name": name },
+            }),
+        };
+    }
+
     body
 }
 
 /// Incremental SSE parser for OpenAI-compatible streaming responses.
 #[derive(Debug, Default)]
 pub struct OpenAiSseParser {
-    buffer: String,
+    /// Raw bytes: a complete line may span several TCP reads, and buffering
+    /// bytes (not decoded text) keeps multi-byte UTF-8 characters that are
+    /// split across reads from being corrupted.
+    buffer: Vec<u8>,
     done_emitted: bool,
     last_stop_reason: Option<String>,
+    usage: ProviderUsage,
 }
 
 impl OpenAiSseParser {
     pub fn push_bytes(&mut self, bytes: &[u8]) -> ProviderResult<Vec<ProviderStreamChunk>> {
-        let text = String::from_utf8_lossy(bytes);
-        self.buffer.push_str(&text);
+        self.buffer.extend_from_slice(bytes);
 
         let mut out = Vec::new();
-        while let Some(pos) = self.buffer.find('\n') {
-            let line = self.buffer[..pos].trim_end_matches('\r').to_string();
-            self.buffer.drain(..=pos);
-            self.process_line(&line, &mut out)?;
+        while let Some(pos) = self.buffer.iter().position(|b| *b == b'\n') {
+            let raw: Vec<u8> = self.buffer.drain(..=pos).collect();
+            let line = String::from_utf8_lossy(&raw);
+            self.process_line(line.trim_end_matches('\n').trim_end_matches('\r'), &mut out)?;
         }
         Ok(out)
     }
 
+    /// Flush any buffered final line. Never fabricates a `Done` chunk:
+    /// callers must check [`OpenAiSseParser::saw_done`] /
+    /// [`OpenAiSseParser::verify_complete`] to detect truncation.
     pub fn finish(&mut self) -> ProviderResult<Vec<ProviderStreamChunk>> {
         let mut out = Vec::new();
-        if !self.buffer.trim().is_empty() {
-            let line = std::mem::take(&mut self.buffer);
-            self.process_line(line.trim_end_matches('\r'), &mut out)?;
-        }
-        if !self.done_emitted {
-            self.done_emitted = true;
-            out.push(ProviderStreamChunk::Done {
-                stop_reason: self.last_stop_reason.take(),
-            });
+        let raw = std::mem::take(&mut self.buffer);
+        let line = String::from_utf8_lossy(&raw);
+        let line = line.trim_end_matches('\n').trim_end_matches('\r');
+        if !line.trim().is_empty() {
+            self.process_line(line, &mut out)?;
         }
         Ok(out)
+    }
+
+    /// Whether the provider sent its `[DONE]` sentinel.
+    pub fn saw_done(&self) -> bool {
+        self.done_emitted
+    }
+
+    /// Succeed only if the stream reached `[DONE]`; a stream that merely EOFs
+    /// is a `TruncatedStream` error so the loop does not persist a half answer.
+    pub fn verify_complete(&self) -> ProviderResult<()> {
+        if self.done_emitted {
+            Ok(())
+        } else {
+            Err(ProviderError::truncated_stream(
+                "openai-compat stream ended without [DONE]",
+            ))
+        }
     }
 
     fn process_line(
@@ -297,6 +340,9 @@ impl OpenAiSseParser {
             return Ok(());
         };
         let data = data.trim();
+        if data.is_empty() {
+            return Ok(());
+        }
 
         if data == "[DONE]" {
             if !self.done_emitted {
@@ -308,42 +354,70 @@ impl OpenAiSseParser {
             return Ok(());
         }
 
-        let val: Value = serde_json::from_str(data)
-            .map_err(|e| ProviderError::SseParse(format!("invalid openai sse json: {e}")))?;
+        // Tolerate keepalives and vendor garbage: log and skip, rather than
+        // aborting a turn that may still complete normally.
+        let val: Value = match serde_json::from_str(data) {
+            Ok(val) => val,
+            Err(err) => {
+                tracing::debug!(
+                    error = %err,
+                    frame = %super::types::truncate_err(data),
+                    "skipping unparseable openai-compat sse frame"
+                );
+                return Ok(());
+            }
+        };
 
-        if let Some(err) = val.get("error") {
+        if let Some(err) = val.get("error").filter(|e| !e.is_null()) {
+            // Some compat servers send `{"error":"plain string"}`.
+            if let Some(msg) = err.as_str() {
+                return Err(ProviderError::stream_error(
+                    val.get("type")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    msg,
+                ));
+            }
             let msg = err
                 .get("message")
                 .and_then(|v| v.as_str())
                 .unwrap_or("stream error")
                 .to_string();
-            return Err(ProviderError::ApiStatus {
-                status: 500,
-                message: msg,
+            let vendor_type = err
+                .get("type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let vendor_code = err.get("code").and_then(|v| v.as_str());
+            let error = ProviderError::stream_error(vendor_type, msg);
+            return Err(match vendor_code {
+                Some(code) => error.with_vendor_code(code),
+                None => error,
             });
         }
 
         if let Some(usage_val) = val.get("usage").filter(|u| !u.is_null()) {
-            let prompt_tokens = usage_val
-                .get("prompt_tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let completion_tokens = usage_val
+            // Some compat servers stream partial usage objects; only overwrite the
+            // fields this frame actually reports, then emit a full snapshot.
+            if let Some(v) = usage_val.get("prompt_tokens").and_then(|v| v.as_u64()) {
+                self.usage.prompt_tokens = v;
+            }
+            if let Some(v) = usage_val
                 .get("completion_tokens")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let cached_tokens = usage_val
+            {
+                self.usage.completion_tokens = v;
+            }
+            if let Some(v) = usage_val
                 .get("prompt_tokens_details")
                 .and_then(|d| d.get("cached_tokens"))
                 .and_then(|v| v.as_u64())
                 .or_else(|| usage_val.get("cached_tokens").and_then(|v| v.as_u64()))
-                .unwrap_or(0);
-            out.push(ProviderStreamChunk::Usage(ProviderUsage {
-                prompt_tokens,
-                completion_tokens,
-                cached_tokens,
-                cache_creation_tokens: 0,
-            }));
+            {
+                self.usage.cached_tokens = v;
+            }
+            out.push(ProviderStreamChunk::Usage(self.usage.clone()));
         }
 
         if let Some(choice) = val.get("choices").and_then(|c| c.get(0)) {
@@ -384,15 +458,6 @@ impl OpenAiSseParser {
         }
 
         Ok(())
-    }
-}
-
-fn truncate_err(s: &str) -> String {
-    const MAX: usize = 512;
-    if s.len() <= MAX {
-        s.to_string()
-    } else {
-        format!("{}...", &s[..MAX])
     }
 }
 
@@ -648,21 +713,22 @@ pub async fn fetch_openai_models(
 ) -> ProviderResult<Vec<ProviderModelInfo>> {
     let trimmed_base = base_url.trim().trim_end_matches('/');
     let url = format!("{trimmed_base}/models");
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .build()?;
-    let mut builder = client.get(&url);
+    let mut builder = shared_client()
+        .get(&url)
+        .timeout(MODELS_TIMEOUT);
     if !api_key.trim().is_empty() {
         builder = builder.bearer_auth(api_key.trim());
     }
     let resp = builder.send().await?;
     let status = resp.status();
     if !status.is_success() {
+        let retry_after = parse_retry_after(resp.headers());
         let err_text = resp.text().await.unwrap_or_default();
-        return Err(ProviderError::ApiStatus {
-            status: status.as_u16(),
-            message: truncate_err(&err_text),
-        });
+        return Err(ProviderError::from_http_status(
+            status.as_u16(),
+            truncate_err(&err_text),
+            retry_after,
+        ));
     }
     let body: Value = resp.json().await?;
     let items = body
@@ -707,4 +773,341 @@ pub async fn fetch_openai_models(
         });
     }
     Ok(models)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::provider::{ProviderErrorClass, StreamAccumulator};
+    use serde_json::json;
+
+    fn request_with_tools() -> ProviderRequest {
+        ProviderRequest {
+            model: "gpt-test".into(),
+            system_prompt: "Fixed".into(),
+            messages: vec![crate::provider::ChatMessage::user("hi")],
+            tools: vec![crate::provider::ChatToolDef {
+                name: "fs_read".into(),
+                description: "Read a file".into(),
+                input_schema: json!({"type": "object"}),
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn tool_choice_none_serializes_to_none_on_the_openai_wire() {
+        let mut req = request_with_tools();
+        req.tool_choice = Some(ToolChoice::None);
+        let body = build_openai_request_body(&req, true);
+        assert_eq!(body["tool_choice"], json!("none"));
+    }
+
+    #[test]
+    fn tool_choice_variants_serialize_to_openai_shapes() {
+        let mut req = request_with_tools();
+        for (choice, expected) in [
+            (ToolChoice::Auto, json!("auto")),
+            (ToolChoice::Required, json!("required")),
+            (
+                ToolChoice::Tool {
+                    name: "fs_read".into(),
+                },
+                json!({"type":"function","function":{"name":"fs_read"}}),
+            ),
+        ] {
+            req.tool_choice = Some(choice);
+            let body = build_openai_request_body(&req, true);
+            assert_eq!(body["tool_choice"], expected);
+        }
+
+        // Absent when None so providers with a strict schema are unaffected.
+        req.tool_choice = None;
+        let body = build_openai_request_body(&req, true);
+        assert!(body.get("tool_choice").is_none());
+    }
+
+    #[test]
+    fn stream_without_done_sentinel_is_reported_as_truncated() {
+        let mut parser = OpenAiSseParser::default();
+        let mut acc = StreamAccumulator::default();
+        for ev in parser
+            .push_bytes(b"data: {\"choices\":[{\"delta\":{\"content\":\"Hel\"}}]}\n")
+            .unwrap()
+        {
+            acc.push(ev);
+        }
+        // EOF with no `[DONE]`: finish() must not fabricate a Done chunk.
+        for ev in parser.finish().unwrap() {
+            acc.push(ev);
+        }
+        assert!(!parser.saw_done());
+        assert_eq!(acc.text, "Hel", "already-emitted deltas stay valid");
+        assert_eq!(acc.stop_reason, None);
+
+        let err = parser.verify_complete().expect_err("must be truncated");
+        assert!(matches!(err, ProviderError::TruncatedStream { .. }));
+        assert_eq!(err.class(), ProviderErrorClass::Retryable);
+    }
+
+    #[test]
+    fn stream_with_done_sentinel_verifies_complete() {
+        let mut parser = OpenAiSseParser::default();
+        let chunks = parser
+            .push_bytes(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+            )
+            .unwrap();
+        assert_eq!(chunks.len(), 2);
+        assert!(matches!(
+            chunks[1],
+            ProviderStreamChunk::Done { ref stop_reason } if stop_reason.as_deref() == Some("stop")
+        ));
+        assert!(parser.saw_done());
+        assert!(parser.verify_complete().is_ok());
+    }
+
+    #[test]
+    fn garbage_data_line_is_skipped_and_stream_still_completes() {
+        let mut parser = OpenAiSseParser::default();
+        let mut acc = StreamAccumulator::default();
+        let stream = concat!(
+            ": keepalive\n\n",
+            "data: not-json-at-all\n\n",
+            "data: {\"unexpected\":true}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"still \"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"fine\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        for ev in parser.push_bytes(stream.as_bytes()).unwrap() {
+            acc.push(ev);
+        }
+        for ev in parser.finish().unwrap() {
+            acc.push(ev);
+        }
+        assert_eq!(acc.text, "still fine");
+        assert!(parser.verify_complete().is_ok());
+    }
+
+    #[test]
+    fn done_sentinel_without_trailing_newline_still_completes() {
+        let mut parser = OpenAiSseParser::default();
+        let mut acc = StreamAccumulator::default();
+        for ev in parser
+            .push_bytes(b"data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n")
+            .unwrap()
+        {
+            acc.push(ev);
+        }
+        // EOF immediately after `[DONE]` with no final newline.
+        for ev in parser.push_bytes(b"data: [DONE]").unwrap() {
+            acc.push(ev);
+        }
+        assert!(!parser.saw_done(), "no newline yet, so the frame is still buffered");
+        for ev in parser.finish().unwrap() {
+            acc.push(ev);
+        }
+        assert_eq!(acc.text, "ok");
+        assert!(parser.saw_done());
+        assert!(parser.verify_complete().is_ok());
+    }
+
+    #[test]
+    fn partial_usage_frames_accumulate_field_wise() {
+        let mut parser = OpenAiSseParser::default();
+        let mut acc = StreamAccumulator::default();
+        let stream = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":{\"prompt_tokens_details\":{\"cached_tokens\":64}}}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":25}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        for ev in parser.push_bytes(stream.as_bytes()).unwrap() {
+            acc.push(ev);
+        }
+        for ev in parser.finish().unwrap() {
+            acc.push(ev);
+        }
+        // The second (final) frame omits cache details; the first frame's value survives.
+        assert_eq!(
+            acc.usage,
+            ProviderUsage {
+                prompt_tokens: 100,
+                completion_tokens: 25,
+                cached_tokens: 64,
+                cache_creation_tokens: 0,
+            }
+        );
+    }
+
+    #[test]
+    fn multibyte_text_split_across_reads_is_not_corrupted() {
+        let stream = "data: {\"choices\":[{\"delta\":{\"content\":\"şeker ıığ🎉\"}}]}\n\ndata: [DONE]\n\n";
+        let bytes = stream.as_bytes();
+        let mut parser = OpenAiSseParser::default();
+        let mut acc = StreamAccumulator::default();
+        // Feed one byte at a time so every multi-byte char is split.
+        for b in bytes {
+            for ev in parser.push_bytes(std::slice::from_ref(b)).unwrap() {
+                acc.push(ev);
+            }
+        }
+        for ev in parser.finish().unwrap() {
+            acc.push(ev);
+        }
+        assert_eq!(acc.text, "şeker ıığ🎉");
+        assert!(parser.verify_complete().is_ok());
+    }
+
+    #[test]
+    fn in_band_error_frames_keep_their_vendor_class() {
+        let mut parser = OpenAiSseParser::default();
+        let err = parser
+            .push_bytes(
+                b"data: {\"error\":{\"message\":\"Rate limit reached\",\"type\":\"requests\",\"code\":\"rate_limit_exceeded\"}}\n\n",
+            )
+            .expect_err("error frames must fail the turn");
+        assert_eq!(err.class(), ProviderErrorClass::RateLimited);
+        assert!(err.to_string().contains("Rate limit reached"));
+        assert_eq!(err.status(), None);
+
+        let mut parser = OpenAiSseParser::default();
+        let err = parser
+            .push_bytes(
+                b"data: {\"error\":{\"message\":\"The server is overloaded\",\"type\":\"server_error\"}}\n\n",
+            )
+            .expect_err("error frames must fail the turn");
+        assert_eq!(err.class(), ProviderErrorClass::Retryable);
+    }
+
+    #[tokio::test]
+    async fn http_stream_that_closes_early_fails_with_truncated_stream() {
+        use axum::Router;
+        use axum::routing::post;
+
+        // A well-formed SSE prefix whose socket closes before `data: [DONE]`.
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                (
+                    [("content-type", "text/event-stream")],
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n",
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let provider = OpenAiCompatProvider::new("sk-test", Some(format!("http://{addr}/v1")));
+        let (tx, mut rx) = mpsc::channel(8);
+        let err = provider
+            .stream_chat(request_with_tools(), tx)
+            .await
+            .expect_err("missing [DONE] must fail the turn");
+        assert!(matches!(err, ProviderError::TruncatedStream { .. }));
+        assert_eq!(err.class(), ProviderErrorClass::Retryable);
+
+        // The deltas that arrived before EOF are still delivered to the consumer.
+        let mut acc = StreamAccumulator::default();
+        while let Ok(chunk) = rx.try_recv() {
+            acc.push(chunk);
+        }
+        assert_eq!(acc.text, "partial");
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn stalled_stream_errors_out_instead_of_hanging() {
+        use axum::Router;
+        use axum::routing::post;
+        use std::time::Duration;
+
+        // Emit one delta then never finish the body: with `read_timeout` the client
+        // must surface an error rather than blocking the turn indefinitely.
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                let first = futures_util::stream::once(async {
+                    Ok::<_, std::io::Error>(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"tick\"}}]}\n\n",
+                    )
+                });
+                let stalled = futures_util::stream::once(std::future::pending::<
+                    Result<&'static str, std::io::Error>,
+                >());
+                (
+                    [("content-type", "text/event-stream")],
+                    axum::body::Body::from_stream(futures_util::StreamExt::boxed(first.chain(stalled))),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = reqwest::Client::builder()
+            .read_timeout(Duration::from_millis(250))
+            .build()
+            .unwrap();
+        let provider = OpenAiCompatProvider::new("sk-test", Some(format!("http://{addr}/v1")))
+            .with_client(client);
+
+        let (tx, _rx) = mpsc::channel(8);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(15),
+            provider.stream_chat(request_with_tools(), tx),
+        )
+        .await
+        .expect("the call must not hang past its read timeout");
+
+        let err = outcome.expect_err("a stalled stream must fail");
+        match &err {
+            ProviderError::Http(http) => {
+                assert!(http.is_timeout(), "expected a timeout error, got {http:?}");
+            }
+            other => panic!("expected an http timeout error, got {other:?}"),
+        }
+        assert_eq!(err.class(), ProviderErrorClass::Retryable);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn http_429_with_retry_after_header_is_rate_limited_end_to_end() {
+        use axum::Router;
+        use axum::routing::post;
+        use std::time::Duration;
+
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                (
+                    axum::http::StatusCode::TOO_MANY_REQUESTS,
+                    [("retry-after", "2")],
+                    r#"{"error":{"message":"Rate limit reached for requests","type":"requests"}}"#,
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let provider = OpenAiCompatProvider::new("sk-test", Some(format!("http://{addr}/v1")));
+        let (tx, _rx) = mpsc::channel(8);
+        let err = provider
+            .stream_chat(request_with_tools(), tx)
+            .await
+            .expect_err("429 must fail");
+
+        assert_eq!(err.class(), ProviderErrorClass::RateLimited);
+        assert_eq!(err.retry_after(), Some(Duration::from_secs(2)));
+        assert_eq!(err.status(), Some(429));
+        assert!(
+            err.to_string().contains("Rate limit reached"),
+            "message must be preserved, got: {err}"
+        );
+
+        server_task.abort();
+    }
 }

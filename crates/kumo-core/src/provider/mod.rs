@@ -1,5 +1,8 @@
 //! Stateless `ModelProvider` trait and OpenAI-compat / Anthropic / Mock adapters.
 
+use std::sync::OnceLock;
+use std::time::Duration;
+
 mod anthropic;
 pub mod catalog;
 mod mock;
@@ -10,8 +13,8 @@ pub use anthropic::{AnthropicProvider, AnthropicSseParser, build_anthropic_reque
 pub use catalog::{
     DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_OPENAI_BASE_URL, TOKENHARBOR_ANTHROPIC_BASE_URL,
     TOKENHARBOR_OPENAI_BASE_URL, build_provider_catalog, build_tokenharbor_provider,
-    find_first_secret, is_external_provider, resolve_cli_binary, resolve_models_base_url,
-    vault_candidates_for_provider,
+    find_first_secret, is_external_provider, resolve_cli_binary, resolve_context_window,
+    resolve_models_base_url, vault_candidates_for_provider,
 };
 pub use mock::{MockProvider, MockTurn};
 pub use openai::{
@@ -19,9 +22,54 @@ pub use openai::{
     infer_api_model_efforts,
 };
 pub use types::{
-    ChatMessage, ChatToolDef, ModelProvider, ProviderError, ProviderRequest, ProviderResult,
-    ProviderStreamChunk, ProviderUsage, StreamAccumulator,
+    ChatMessage, ChatToolDef, ModelProvider, ProviderError, ProviderErrorClass, ProviderRequest,
+    ProviderResult, ProviderStreamChunk, ProviderUsage, StreamAccumulator, ToolChoice,
 };
+
+/// Timeout for establishing a TCP/TLS connection to a provider.
+pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Per-read timeout while consuming an SSE stream; resets on every successful read,
+/// so a stalled stream errors out instead of hanging the turn forever.
+pub const STREAM_READ_TIMEOUT: Duration = Duration::from_secs(90);
+/// Total deadline for one-shot (non-streaming) provider calls such as `/models`.
+/// Applied per-request, never to the shared client: a total deadline there would
+/// also cap the lifetime of legitimate long SSE streams.
+pub const NON_STREAMING_TIMEOUT: Duration = Duration::from_secs(120);
+/// Tighter deadline for the cheap `/models` catalogue listing so a hung provider
+/// does not stall the settings UI; preserves the pre-existing 15s behaviour.
+pub const MODELS_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long an idle keep-alive connection may stay in the pool.
+pub const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+
+static SHARED_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+/// Process-wide pooled HTTP client for all provider traffic.
+///
+/// Built once and cloned by adapters (`reqwest::Client` is reference-counted and
+/// shares its connection pool), so the agent loop's iterations reuse warm
+/// connections instead of constructing a new client each turn.
+///
+/// There is deliberately no total request timeout here; streaming calls are
+/// bounded by [`STREAM_READ_TIMEOUT`] and non-streaming calls must apply
+/// [`NON_STREAMING_TIMEOUT`] on the request builder.
+pub fn shared_client() -> &'static reqwest::Client {
+    SHARED_CLIENT.get_or_init(|| {
+        match reqwest::Client::builder()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .read_timeout(STREAM_READ_TIMEOUT)
+            .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+            .user_agent(concat!("kumobot/", env!("CARGO_PKG_VERSION")))
+            .build()
+        {
+            Ok(client) => client,
+            Err(err) => {
+                tracing::error!(%err, "failed to build configured provider HTTP client; using defaults");
+                reqwest::Client::new()
+            }
+        }
+    })
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -104,6 +152,7 @@ mod tests {
             temperature: Some(0.2),
             enable_prompt_cache: true,
             reasoning_effort: None,
+            tool_choice: None,
         };
 
         let body = build_anthropic_request_body(&req);
