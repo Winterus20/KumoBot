@@ -24,3 +24,5 @@ master.key
 !.env.example
 .DS_Store
 Thumbs.db
+
+.agents/**/__pycache__/
