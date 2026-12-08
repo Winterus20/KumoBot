@@ -97,7 +97,9 @@ pub struct UsageTotals {
     pub estimated_cost_usd: f64,
     /// Number of usage rows aggregated (one per model call), surfaced as `calls=N`.
     pub records: u64,
-    /// Rows whose price was unknown, so their cost is absent from `estimated_cost_usd`.
+    /// Rows whose price was unknown (including locally estimated rows). Their
+    /// contribution to `estimated_cost_usd` is zero, so that total is a lower bound
+    /// whenever this is non-zero.
     pub cost_unknown_records: u64,
     /// Rows whose token counts were locally estimated rather than provider-reported.
     pub estimated_records: u64,
@@ -2449,7 +2451,6 @@ fn get_shell_job_sync(conn: &mut Connection, job_id: &str) -> StoreResult<Option
 /// it is never inflated by guessed token counts. Unknown-price and estimated rows are
 /// counted separately instead: their cost is absent from the sum, which makes the total
 /// a documented lower bound whenever either counter is non-zero.
-///
 /// `cache_creation_tokens` is summed straight from the v3 column. Rows written before that
 /// column existed carry its `DEFAULT 0` because the value was never recorded, so this sum
 /// is also a lower bound on a migrated database.

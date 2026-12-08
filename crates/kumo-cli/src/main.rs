@@ -336,25 +336,7 @@ async fn handle_status(client: &KumoHttpClient, as_json: bool) -> Result<()> {
         );
     }
     if let Some(quota) = &telemetry.quota {
-        // Quota is a separate axis from token spend: never rendered as dollars.
-        let remaining = if quota.is_unlimited {
-            "unlimited".to_string()
-        } else if let Some(pct) = quota.remaining_percentage {
-            format!("{pct:.1}%")
-        } else {
-            "unknown".to_string()
-        };
-        let used = match (quota.used, quota.size) {
-            (Some(used), Some(size)) => format!(" | used={used}/{size}"),
-            (Some(used), None) => format!(" | used={used}"),
-            _ => String::new(),
-        };
-        let reset = quota
-            .reset_at
-            .as_deref()
-            .map(|r| format!(" | reset={}", r.split('T').next().unwrap_or(r)))
-            .unwrap_or_default();
-        println!("quota ({0}): remaining={remaining}{used}{reset}", quota.source);
+        println!("{}", format_quota_line(quota));
     }
     println!(
         "bots: {} | plugins: {} | mcp_servers: {}",
@@ -363,6 +345,32 @@ async fn handle_status(client: &KumoHttpClient, as_json: bool) -> Result<()> {
         mcp_servers.len()
     );
     Ok(())
+}
+
+/// Renders the subscription quota as its own line. Quota is a separate axis from token
+/// spend, so it is never rendered as a dollar amount.
+fn format_quota_line(quota: &kumo_proto::QuotaSummary) -> String {
+    let remaining = if quota.is_unlimited {
+        "unlimited".to_string()
+    } else if let Some(pct) = quota.remaining_percentage {
+        format!("{pct:.1}%")
+    } else {
+        "unknown".to_string()
+    };
+    let used = match (quota.used, quota.size) {
+        (Some(used), Some(size)) => format!(" | used={used}/{size}"),
+        (Some(used), None) => format!(" | used={used}"),
+        _ => String::new(),
+    };
+    let reset = quota
+        .reset_at
+        .as_deref()
+        .map(|r| format!(" | reset={}", r.split('T').next().unwrap_or(r)))
+        .unwrap_or_default();
+    format!(
+        "quota ({}): remaining={remaining}{used}{reset}",
+        quota.source
+    )
 }
 
 async fn handle_chat(client: &KumoHttpClient, as_json: bool, args: ChatArgs) -> Result<()> {
@@ -1000,5 +1008,46 @@ mod tests {
             ])
             .is_ok()
         );
+    }
+
+    #[test]
+    fn quota_line_renders_percentage_unlimited_and_reset_without_dollars() {
+        let quota = kumo_proto::QuotaSummary {
+            remaining_percentage: Some(62.5),
+            used: Some(37_500),
+            size: Some(100_000),
+            reset_at: Some("2027-01-01T00:00:00Z".into()),
+            is_unlimited: false,
+            source: "copilot".into(),
+        };
+        let line = format_quota_line(&quota);
+        assert_eq!(
+            line,
+            "quota (copilot): remaining=62.5% | used=37500/100000 | reset=2027-01-01"
+        );
+        assert!(!line.contains('$'));
+
+        let unlimited = kumo_proto::QuotaSummary {
+            remaining_percentage: Some(99.0),
+            used: Some(3),
+            size: None,
+            reset_at: None,
+            is_unlimited: true,
+            source: "copilot".into(),
+        };
+        assert_eq!(
+            format_quota_line(&unlimited),
+            "quota (copilot): remaining=unlimited | used=3"
+        );
+
+        let unknown = kumo_proto::QuotaSummary {
+            remaining_percentage: None,
+            used: None,
+            size: None,
+            reset_at: None,
+            is_unlimited: false,
+            source: "acp".into(),
+        };
+        assert_eq!(format_quota_line(&unknown), "quota (acp): remaining=unknown");
     }
 }

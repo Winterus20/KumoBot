@@ -513,6 +513,16 @@ export function createDemoSnapshot(): DemoSnapshot {
     total_completion_tokens: 4190,
     total_cached_tokens: 14200,
     estimated_cost_usd: 0.0418,
+    cost_unknown_records: 0,
+    estimated_usage_records: 0,
+    quota: {
+      remaining_percentage: 62.5,
+      used: 37500,
+      size: 100000,
+      reset_at: "2027-01-01T00:00:00Z",
+      is_unlimited: false,
+      source: "copilot",
+    },
     active_sessions: 2,
     active_plugins: 2,
   };

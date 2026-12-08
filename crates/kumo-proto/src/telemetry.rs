@@ -26,7 +26,7 @@ pub struct TelemetrySummary {
     pub total_completion_tokens: u64,
     pub total_cached_tokens: u64,
     pub estimated_cost_usd: f64,
-    /// Usage rows with no verified price; their cost is absent from `estimated_cost_usd`.
+    /// Usage rows with no verified price; the dollar total is a lower bound when non-zero.
     pub cost_unknown_records: u64,
     /// Usage rows whose token counts were locally estimated rather than provider-reported.
     pub estimated_usage_records: u64,
