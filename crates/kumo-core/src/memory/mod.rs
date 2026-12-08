@@ -1,10 +1,12 @@
 //! Default Rust memory, early tool-output pruning, compaction engine, and FTS5 recall.
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 use chrono::Utc;
 use kumo_proto::{
     EventEnvelope, EventKind, HookDecision, HookPoint, MemoryItemDto, MessageDto, MessageRole,
+    ToolCallDto,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -14,8 +16,34 @@ use crate::hooks::{HookError, PluginManager};
 use crate::provider::ChatMessage;
 use crate::store::{Db, NewMemory, StoreError};
 
+/// Prefix of every rendered pruned-tool stub, so an already stubbed payload is never re-stubbed.
+const PRUNED_STUB_PREFIX: &str = "[Tool output pruned";
+
+/// Number of most recent tool results that the in-context eviction ladder never elides.
+const PROTECTED_RECENT_TOOL_RESULTS: usize = 3;
+
+fn default_context_budget_ratio() -> f32 {
+    0.70
+}
+
+fn default_reserve_output_tokens() -> u32 {
+    8_192
+}
+
+fn default_tool_output_max_tokens() -> u32 {
+    25_000
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_recall_min_term_len() -> usize {
+    3
+}
+
 /// Configuration thresholds for pruning, compaction, and context assembly.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MemoryConfig {
     /// Tool outputs exceeding this character count are marked `is_pruned = 1` early.
     pub tool_output_prune_chars: usize,
@@ -24,11 +52,34 @@ pub struct MemoryConfig {
     /// Trigger compaction when active (uncompacted) messages exceed this count.
     pub compact_after_messages: usize,
     /// Trigger compaction when total tokens across active messages exceed this budget.
+    ///
+    /// Also serves as the input budget when the model context window is unknown.
     pub compact_after_tokens: u32,
     /// Number of most recent messages retained verbatim in the active window after compaction.
     pub keep_recent_messages: usize,
     /// Maximum number of long-term memories surfaced during `on_context_build`.
     pub recall_memory_limit: usize,
+    /// Model context window in tokens, resolved per model by the caller; `0` means unknown.
+    #[serde(default)]
+    pub context_window: u32,
+    /// Fraction of the context window usable for input; the rest absorbs output and cache churn.
+    #[serde(default = "default_context_budget_ratio")]
+    pub context_budget_ratio: f32,
+    /// Tokens reserved for the model's own completion when sizing the input budget.
+    #[serde(default = "default_reserve_output_tokens")]
+    pub reserve_output_tokens: u32,
+    /// Tool results estimated above this many tokens are stubbed in context and offloaded to disk.
+    #[serde(default = "default_tool_output_max_tokens")]
+    pub tool_output_max_tokens: u32,
+    /// Master switch for the single per-message prompt-cache breakpoint.
+    #[serde(default = "default_true")]
+    pub enable_message_cache_breakpoint: bool,
+    /// Minimum term length considered when building progressive recall fallback queries.
+    #[serde(default = "default_recall_min_term_len")]
+    pub recall_min_term_len: usize,
+    /// Workspace root used for `artifacts/tool_output` offloads; `None` uses the process cwd.
+    #[serde(default)]
+    pub workspace_root: Option<PathBuf>,
 }
 
 impl Default for MemoryConfig {
@@ -40,8 +91,71 @@ impl Default for MemoryConfig {
             compact_after_tokens: 12_000,
             keep_recent_messages: 6,
             recall_memory_limit: 6,
+            context_window: 0,
+            context_budget_ratio: default_context_budget_ratio(),
+            reserve_output_tokens: default_reserve_output_tokens(),
+            tool_output_max_tokens: default_tool_output_max_tokens(),
+            enable_message_cache_breakpoint: true,
+            recall_min_term_len: default_recall_min_term_len(),
+            workspace_root: None,
         }
     }
+}
+
+/// Token budget derived from a model context window.
+///
+/// `window == 0` means the window is unknown and `usable_input` falls back to the legacy
+/// `compact_after_tokens` threshold instead of inventing a window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextBudget {
+    pub window: u32,
+    pub reserve_output: u32,
+    pub usable_input: u32,
+}
+
+impl ContextBudget {
+    /// True when the budget was derived from a real model context window.
+    pub fn is_known(&self) -> bool {
+        self.window > 0
+    }
+}
+
+impl MemoryConfig {
+    /// Resolves the input-token budget for `window` (the caller-resolved, per-model context
+    /// window). When both `window` and `context_window` are unset/zero, the budget degrades to
+    /// the legacy `compact_after_tokens` threshold.
+    pub fn budget_for(&self, window: Option<u64>) -> ContextBudget {
+        let window = window
+            .filter(|w| *w > 0)
+            .or_else(|| (self.context_window > 0).then_some(u64::from(self.context_window)));
+        match window {
+            Some(raw) => {
+                let window = u32::try_from(raw).unwrap_or(u32::MAX).max(1);
+                let ratio = if self.context_budget_ratio > 0.0 && self.context_budget_ratio <= 1.0 {
+                    self.context_budget_ratio
+                } else {
+                    default_context_budget_ratio()
+                };
+                let gross_input = (f64::from(window) * f64::from(ratio)).round().max(1.0) as u32;
+                ContextBudget {
+                    window,
+                    reserve_output: self.reserve_output_tokens,
+                    usable_input: gross_input.saturating_sub(self.reserve_output_tokens).max(1),
+                }
+            }
+            None => ContextBudget {
+                window: 0,
+                reserve_output: self.reserve_output_tokens,
+                usable_input: self.compact_after_tokens.max(1),
+            },
+        }
+    }
+}
+
+/// Cheap chars/4 token estimate shared by the memory layer and the agent loop.
+pub fn estimate_tokens(text: &str) -> u32 {
+    let chars = text.chars().count();
+    chars.div_ceil(4).max(1) as u32
 }
 
 /// Errors returned by the memory and compaction subsystem.
@@ -55,6 +169,8 @@ pub enum MemoryError {
     Json(#[from] serde_json::Error),
     #[error("session '{0}' not found")]
     SessionNotFound(String),
+    #[error("failed to write artifact at '{path}': {message}")]
+    ArtifactWrite { path: String, message: String },
 }
 
 pub type MemoryResult<T> = Result<T, MemoryError>;
@@ -65,6 +181,14 @@ pub struct BuiltContext {
     pub messages: Vec<ChatMessage>,
     pub recalled_memories: Vec<MemoryItemDto>,
     pub summary_markdown: Option<String>,
+    /// Estimated prompt tokens of `messages` after all eviction tiers ran.
+    pub estimated_tokens: u32,
+    /// Number of tool results elided to a stub by tier 1.
+    pub evicted_tool_results: usize,
+    /// Number of whole turns dropped by tier 2.
+    pub evicted_turns: usize,
+    /// Tiers 1-2 could not get under budget; the caller should run `compact_session`.
+    pub needs_compaction: bool,
 }
 
 /// Summary report emitted when compaction runs.
@@ -136,6 +260,49 @@ impl MemoryEngine {
         Ok(pruned_ids)
     }
 
+    /// Writes a tool output too large for the context window to
+    /// `<workspace>/artifacts/tool_output/<msg_id>.txt` and returns the absolute path.
+    ///
+    /// The in-context copy is replaced by a stub; the raw text stays in SQLite and on disk so
+    /// `recall_history` and a human can still recover it.
+    pub async fn offload_tool_output(
+        &self,
+        session_id: &str,
+        msg_id: &str,
+        text: &str,
+    ) -> MemoryResult<String> {
+        let workspace = self
+            .config
+            .workspace_root
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let dir = workspace.join("artifacts").join("tool_output");
+        tokio::fs::create_dir_all(&dir)
+            .await
+            .map_err(|e| MemoryError::ArtifactWrite {
+                path: dir.display().to_string(),
+                message: e.to_string(),
+            })?;
+        let path = dir.join(format!("{}.txt", sanitize_artifact_name(msg_id)));
+        tokio::fs::write(&path, text)
+            .await
+            .map_err(|e| MemoryError::ArtifactWrite {
+                path: path.display().to_string(),
+                message: e.to_string(),
+            })?;
+        tracing::debug!(
+            session_id,
+            msg_id,
+            path = %path.display(),
+            "offloaded oversized tool output to artifact file"
+        );
+        Ok(std::fs::canonicalize(&path)
+            .unwrap_or(path)
+            .display()
+            .to_string())
+    }
+
     /// Builds the prompt-cache-safe message sequence for the current turn via `on_context_build`.
     ///
     /// Never mutates the fixed system prompt prefix; any session compaction summary, recalled
@@ -147,32 +314,101 @@ impl MemoryEngine {
         user_query: &str,
         queued_system_updates: &[String],
     ) -> MemoryResult<BuiltContext> {
+        self.build_context_with_window(
+            session_id,
+            bot_id,
+            user_query,
+            queued_system_updates,
+            None,
+        )
+        .await
+    }
+
+    /// Same as [`Self::build_context`] but sizes the input budget from a caller-resolved,
+    /// per-model context window. `None` falls back to `MemoryConfig::context_window`, and then to
+    /// the legacy `compact_after_tokens` threshold when no window is known at all.
+    pub async fn build_context_with_window(
+        &self,
+        session_id: &str,
+        bot_id: &str,
+        user_query: &str,
+        queued_system_updates: &[String],
+        context_window: Option<u64>,
+    ) -> MemoryResult<BuiltContext> {
         let session = self
             .db
             .get_session(session_id)
             .await?
             .ok_or_else(|| MemoryError::SessionNotFound(session_id.to_string()))?;
+        let budget = self.config.budget_for(context_window);
 
         let active_messages = self.db.list_active_messages(session_id).await?;
-        let preview_chars = self.config.tool_output_preview_chars;
+        let mut working = self.prepare_working_messages(&active_messages).await?;
+        let mut evicted = self.evict_to_budget(&mut working, budget.usable_input);
 
-        let mut base_messages: Vec<ChatMessage> = active_messages
-            .iter()
-            .map(|m| {
-                let content = if m.is_pruned && m.role == MessageRole::Tool {
-                    format_pruned_stub(m, preview_chars)
-                } else {
-                    m.content_text.clone()
-                };
-                ChatMessage {
-                    role: m.role,
-                    content,
-                    tool_calls: m.tool_calls.clone(),
-                    tool_call_id: m.tool_call_id.clone(),
-                    cache_control: false,
-                }
-            })
-            .collect();
+        // Tier 3: tiers 1-2 only elide and drop, they never summarize. When the window is *still*
+        // over budget the durable fix is compaction, so delegate once and rebuild from the
+        // surviving rows; the fresh summary then arrives as a `<system-update>` tail block.
+        //
+        // Turns dropped by tier 2 stay in SQLite: they are reachable through `recall_history`, and
+        // the next end-of-turn `maybe_compact` summarizes them since the rows are still active.
+        let mut compacted = false;
+        if evicted.needs_compaction {
+            if let Ok(Some(_)) = self.compact_session(session_id, bot_id, true).await {
+                let remaining = self.db.list_active_messages(session_id).await?;
+                working = self.prepare_working_messages(&remaining).await?;
+                let after = self.evict_to_budget(&mut working, budget.usable_input);
+                evicted.evicted_tool_results += after.evicted_tool_results;
+                evicted.evicted_turns += after.evicted_turns;
+                evicted.needs_compaction = after.needs_compaction;
+                compacted = true;
+            }
+        }
+        if compacted {
+            // Compaction rewrote `summary_markdown`; re-read so the tail block is fresh.
+            if let Some(refreshed) = self.db.get_session(session_id).await? {
+                return self
+                    .finish_context(
+                        session_id,
+                        refreshed.summary_markdown,
+                        working,
+                        bot_id,
+                        user_query,
+                        queued_system_updates,
+                        budget,
+                        evicted,
+                    )
+                    .await;
+            }
+        }
+
+        self.finish_context(
+            session_id,
+            session.summary_markdown,
+            working,
+            bot_id,
+            user_query,
+            queued_system_updates,
+            budget,
+            evicted,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn finish_context(
+        &self,
+        session_id: &str,
+        summary_markdown: Option<String>,
+        working: Vec<WorkingMessage>,
+        bot_id: &str,
+        user_query: &str,
+        queued_system_updates: &[String],
+        budget: ContextBudget,
+        evicted: EvictionReport,
+    ) -> MemoryResult<BuiltContext> {
+        let mut base_messages: Vec<ChatMessage> =
+            working.into_iter().map(WorkingMessage::into_chat_message).collect();
 
         let recalled = self
             .recall_relevant_memories(bot_id, user_query, self.config.recall_memory_limit)
@@ -182,14 +418,13 @@ impl MemoryEngine {
             "session_id": session_id,
             "bot_id": bot_id,
             "user_query": user_query,
-            "summary_markdown": session.summary_markdown,
+            "summary_markdown": summary_markdown,
             "messages": base_messages,
             "memories": recalled,
             "system_updates": queued_system_updates,
         });
 
-        let db = self.db.clone();
-        let summary_clone = session.summary_markdown.clone();
+        let summary_clone = summary_markdown.clone();
         let memories_clone = recalled.clone();
         let updates_clone = queued_system_updates.to_vec();
 
@@ -199,7 +434,6 @@ impl MemoryEngine {
                 // Default Rust handler (priority 0): append summary, recalled memories, and
                 // queued `<system-update>` notifications at the tail so the system prompt prefix
                 // and prior message prefix stay cache-stable.
-                let _ = &db;
                 let mut tail_updates: Vec<String> = Vec::new();
                 if let Some(summary) = summary_clone.as_deref().filter(|s| !s.trim().is_empty()) {
                     tail_updates.push(format!(
@@ -242,7 +476,7 @@ impl MemoryEngine {
             })
             .await?;
 
-        let final_messages = match decision {
+        let mut final_messages = match decision {
             HookDecision::Modify { payload } => {
                 if let Some(msgs_val) = payload.get("messages") {
                     serde_json::from_value::<Vec<ChatMessage>>(msgs_val.clone())?
@@ -266,13 +500,190 @@ impl MemoryEngine {
             }
         };
 
+        // The breakpoint must be the last message that stays byte-identical on the next request.
+        // `<system-update>` blocks are dynamic, so they are appended after it and never selected.
+        apply_cache_breakpoint(
+            &mut final_messages,
+            self.config.enable_message_cache_breakpoint,
+        );
+
+        let estimated_tokens = estimate_context_tokens(&final_messages);
         Ok(BuiltContext {
             messages: final_messages,
             recalled_memories: recalled,
-            summary_markdown: session.summary_markdown,
+            summary_markdown,
+            estimated_tokens,
+            evicted_tool_results: evicted.evicted_tool_results,
+            evicted_turns: evicted.evicted_turns,
+            needs_compaction: evicted.needs_compaction || estimated_tokens > budget.usable_input,
         })
     }
 
+    /// Loads the active window into an evictable working set, applying the hard per-tool-output
+    /// cap (offload to disk + stub) before any budget-driven tier runs.
+    async fn prepare_working_messages(
+        &self,
+        active: &[MessageDto],
+    ) -> MemoryResult<Vec<WorkingMessage>> {
+        let preview_chars = self.config.tool_output_preview_chars;
+        let max_tool_tokens = self.config.tool_output_max_tokens.max(1);
+        let mut working = Vec::with_capacity(active.len());
+
+        for msg in active {
+            let already_elided = msg.is_pruned && msg.role == MessageRole::Tool;
+            let mut content = if already_elided {
+                pruned_stub(
+                    &msg.id,
+                    &msg.content_text,
+                    preview_chars,
+                    msg.raw_artifact_path.as_deref(),
+                )
+            } else {
+                msg.content_text.clone()
+            };
+            let mut elided = already_elided;
+
+            if msg.role == MessageRole::Tool
+                && !already_elided
+                && estimate_tokens(&msg.content_text) > max_tool_tokens
+            {
+                match self
+                    .offload_tool_output(&msg.session_id, &msg.id, &msg.content_text)
+                    .await
+                {
+                    Ok(path) => {
+                        // TODO(orchestrator): store must persist raw_artifact_path so the offload
+                        // survives a restart without re-writing the file on every iteration.
+                        // `Db::mark_message_pruned` already accepts the path; the orchestration
+                        // path that creates the row must pass it through.
+                        if let Err(err) = self.db.mark_message_pruned(&msg.id, Some(&path)).await {
+                            tracing::warn!(
+                                msg_id = msg.id,
+                                error = %err,
+                                "failed to persist tool-output offload path"
+                            );
+                        }
+                        content = pruned_stub(
+                            &msg.id,
+                            &msg.content_text,
+                            preview_chars,
+                            Some(&path),
+                        );
+                        elided = true;
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            msg_id = msg.id,
+                            error = %err,
+                            "tool-output offload failed; keeping raw output in context"
+                        );
+                    }
+                }
+            }
+
+            let tokens = message_tokens(&content, &msg.tool_calls);
+            working.push(WorkingMessage {
+                id: msg.id.clone(),
+                role: msg.role,
+                content,
+                tool_calls: msg.tool_calls.clone(),
+                tool_call_id: msg.tool_call_id.clone(),
+                tokens,
+                elided,
+            });
+        }
+
+        Ok(working)
+    }
+
+    /// Runs the eviction ladder: tier 1 (tool-result elision), then tier 2 (drop whole old
+    /// turns). Returns how much was evicted and whether the window is still over budget.
+    fn evict_to_budget(&self, working: &mut Vec<WorkingMessage>, budget: u32) -> EvictionReport {
+        let mut evicted_tool_results = 0usize;
+        let mut evicted_turns = 0usize;
+        let preview_chars = self.config.tool_output_preview_chars;
+        let mut total: u32 = working.iter().map(|m| m.tokens).sum();
+
+        // Tier 1: elide the oldest tool results, keeping the assistant `tool_calls` visible and
+        // never touching the most recent `PROTECTED_RECENT_TOOL_RESULTS` results.
+        let tool_positions: Vec<usize> = working
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.role == MessageRole::Tool)
+            .map(|(i, _)| i)
+            .collect();
+        let protected_from = tool_positions
+            .len()
+            .saturating_sub(PROTECTED_RECENT_TOOL_RESULTS);
+
+        let candidates: Vec<usize> = tool_positions[..protected_from]
+            .iter()
+            .copied()
+            .filter(|i| !working[*i].elided)
+            .collect();
+        for idx in candidates {
+            if total <= budget {
+                break;
+            }
+            let original = working[idx].content.clone();
+            let stub = pruned_stub(&working[idx].id, &original, preview_chars, None);
+            let stub_tokens = message_tokens(&stub, &working[idx].tool_calls);
+            total = total.saturating_sub(working[idx].tokens).saturating_add(stub_tokens);
+            working[idx].content = stub;
+            working[idx].tokens = stub_tokens;
+            working[idx].elided = true;
+            evicted_tool_results += 1;
+        }
+
+        // Tier 2: drop whole old turns. Groups are delimited at `User` boundaries, so a group can
+        // never split an assistant-with-`tool_calls` and its `Tool` rows. Only a contiguous prefix
+        // may be dropped, and at least one group (the current turn) always survives.
+        if total > budget && working.len() > 1 {
+            let groups = turn_groups(working);
+            let mut drop_upto = 0usize;
+            let mut remaining_turns = groups.len();
+            for (_, end) in &groups {
+                if remaining_turns <= 1 || total <= budget {
+                    break;
+                }
+                for msg in &working[drop_upto..*end] {
+                    total = total.saturating_sub(msg.tokens);
+                }
+                drop_upto = *end;
+                remaining_turns -= 1;
+                evicted_turns += 1;
+            }
+            if drop_upto > 0 {
+                working.drain(..drop_upto);
+            }
+            // Defensive: a window must never begin with an orphaned tool result.
+            while working
+                .first()
+                .map(|m| m.role == MessageRole::Tool)
+                .unwrap_or(false)
+            {
+                if let Some(dropped) = working.first() {
+                    total = total.saturating_sub(dropped.tokens);
+                }
+                working.remove(0);
+            }
+        }
+
+        let total = working.iter().map(|m| m.tokens).fold(0u32, u32::saturating_add);
+
+        EvictionReport {
+            evicted_tool_results,
+            evicted_turns,
+            needs_compaction: total > budget,
+        }
+    }
+
+    /// Recalls durable memories relevant to `query` with a progressive fallback ladder.
+    ///
+    /// The store's FTS5 query joins terms with a space, i.e. implicit AND, so a natural-language
+    /// query almost never matches. Rather than collapsing straight to recency, we retry with the
+    /// query's longest terms: full query, then the longest 3, then the longest 2, and only then
+    /// the most-recent list.
     async fn recall_relevant_memories(
         &self,
         bot_id: &str,
@@ -282,29 +693,42 @@ impl MemoryEngine {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let mut items = if query.trim().is_empty() {
-            Vec::new()
-        } else {
-            self.db.search_memories(bot_id, query, limit).await?
-        };
-        if items.is_empty() {
-            items = self.db.list_memories(bot_id, None, limit).await?;
+
+        for attempt in recall_query_ladder(query, self.config.recall_min_term_len) {
+            let items = self.db.search_memories(bot_id, &attempt, limit).await?;
+            if !items.is_empty() {
+                return Ok(items);
+            }
         }
-        Ok(items)
+
+        Ok(self.db.list_memories(bot_id, None, limit).await?)
     }
 
-    /// Checks whether active messages exceed `compact_after_messages` or `compact_after_tokens`,
+    /// Checks whether active messages exceed the token budget (`compact_after_tokens`, or the
+    /// window-derived budget when `context_window` is configured) or `compact_after_messages`,
     /// and if so performs compaction.
     pub async fn maybe_compact(
         &self,
         session_id: &str,
         bot_id: &str,
     ) -> MemoryResult<Option<CompactionReport>> {
+        self.maybe_compact_with_window(session_id, bot_id, None)
+            .await
+    }
+
+    /// [`Self::maybe_compact`] with an explicit, caller-resolved model context window.
+    pub async fn maybe_compact_with_window(
+        &self,
+        session_id: &str,
+        bot_id: &str,
+        context_window: Option<u64>,
+    ) -> MemoryResult<Option<CompactionReport>> {
         let active = self.db.list_active_messages(session_id).await?;
         let total_tokens: u32 = active.iter().map(|m| m.token_count).sum();
+        let budget = self.config.budget_for(context_window);
 
         let needs_compact = active.len() > self.config.compact_after_messages
-            || total_tokens > self.config.compact_after_tokens;
+            || total_tokens > budget.usable_input;
         if !needs_compact {
             return Ok(None);
         }
@@ -328,8 +752,9 @@ impl MemoryEngine {
             .ok_or_else(|| MemoryError::SessionNotFound(session_id.to_string()))?;
 
         let active = self.db.list_active_messages(session_id).await?;
-        let keep = self.config.keep_recent_messages.min(active.len().saturating_sub(1));
-        let compact_count = active.len().saturating_sub(keep);
+        // Tool-group-safe cut: the first message that stays active must be a user message or a
+        // plain assistant reply, never an orphaned `Tool` row whose `tool_calls` were summarized.
+        let compact_count = safe_compact_boundary(&active, self.config.keep_recent_messages, true);
 
         if compact_count == 0 || (!force && compact_count < 2) {
             return Ok(None);
@@ -498,13 +923,212 @@ impl MemoryEngine {
 
 /// Formats a compact stub for a pruned tool message without modifying raw SQLite `content_text`.
 pub fn format_pruned_stub(msg: &MessageDto, preview_chars: usize) -> String {
-    let total_chars = msg.content_text.chars().count();
-    let preview: String = msg.content_text.chars().take(preview_chars).collect();
-    let ellipsis = if total_chars > preview_chars { "..." } else { "" };
-    format!(
-        "[Tool output pruned ({total_chars} chars, msg_id={}). Preview: {preview}{ellipsis} — Use `recall_history` with query or message_id '{}' to inspect raw output.]",
-        msg.id, msg.id
+    pruned_stub(
+        &msg.id,
+        &msg.content_text,
+        preview_chars,
+        msg.raw_artifact_path.as_deref(),
     )
+}
+
+/// Renders the compact stub shown to the model in place of a pruned/elided tool result.
+fn pruned_stub(msg_id: &str, raw: &str, preview_chars: usize, artifact_path: Option<&str>) -> String {
+    let total_chars = raw.chars().count();
+    let preview: String = raw.chars().take(preview_chars).collect();
+    let ellipsis = if total_chars > preview_chars { "..." } else { "" };
+    let artifact = match artifact_path {
+        Some(path) => format!(" Full output offloaded to `{path}`."),
+        None => String::new(),
+    };
+    format!(
+        "{PRUNED_STUB_PREFIX} ({total_chars} chars, msg_id={msg_id}). Preview: {preview}{ellipsis} — Use `recall_history` with query or message_id '{msg_id}' to inspect raw output.{artifact}]"
+    )
+}
+
+/// A message in the eviction working set: its rendered content plus the running token estimate.
+#[derive(Debug, Clone)]
+struct WorkingMessage {
+    id: String,
+    role: MessageRole,
+    content: String,
+    tool_calls: Vec<ToolCallDto>,
+    tool_call_id: Option<String>,
+    tokens: u32,
+    /// True once this row's content is a stub rather than the raw payload.
+    elided: bool,
+}
+
+impl WorkingMessage {
+    fn into_chat_message(self) -> ChatMessage {
+        ChatMessage {
+            role: self.role,
+            content: self.content,
+            tool_calls: self.tool_calls,
+            tool_call_id: self.tool_call_id,
+            cache_control: false,
+        }
+    }
+}
+
+/// What the eviction ladder removed, journaled by the caller.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct EvictionReport {
+    evicted_tool_results: usize,
+    evicted_turns: usize,
+    needs_compaction: bool,
+}
+
+/// Token estimate for one rendered message, including its tool-call arguments.
+fn message_tokens(content: &str, tool_calls: &[ToolCallDto]) -> u32 {
+    let mut tokens = estimate_tokens(content);
+    for tc in tool_calls {
+        tokens = tokens.saturating_add(estimate_tokens(&tc.name));
+        tokens = tokens.saturating_add(estimate_tokens(&tc.arguments.to_string()));
+    }
+    tokens
+}
+
+/// Whole-turn spans `[start, end)`: a `User` message up to (but excluding) the next `User`
+/// message. An assistant-with-`tool_calls` and all of its `Tool` rows always land in one span,
+/// so dropping a span can never orphan a tool result.
+fn turn_groups(messages: &[WorkingMessage]) -> Vec<(usize, usize)> {
+    if messages.is_empty() {
+        return Vec::new();
+    }
+    let mut bounds: Vec<usize> = messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == MessageRole::User)
+        .map(|(i, _)| i)
+        .collect();
+    if bounds.first().copied() != Some(0) {
+        bounds.insert(0, 0);
+    }
+    let mut groups = Vec::with_capacity(bounds.len());
+    for (i, start) in bounds.iter().copied().enumerate() {
+        let end = bounds.get(i + 1).copied().unwrap_or(messages.len());
+        if end > start {
+            groups.push((start, end));
+        }
+    }
+    groups
+}
+
+/// Marks exactly one message (the last cache-stable one) as the prompt-cache breakpoint.
+///
+/// The chosen message is the last assistant/tool row of the current turn — or, on the turn's
+/// first iteration, the user message that opened it. `<system-update>` tails are appended after
+/// the breakpoint and are never selected, so a changing roster/memory block cannot invalidate
+/// the cached prefix.
+///
+/// Note for the provider adapters: this sets the hint on assistant and tool rows too. An adapter
+/// that only renders `cache_control` on user/system text blocks (as `build_anthropic_request_body`
+/// does today) will silently drop the breakpoint during a tool loop; it should emit
+/// `cache_control` on the assistant text block and on the `tool_result` block to honor this.
+fn apply_cache_breakpoint(messages: &mut [ChatMessage], enabled: bool) {
+    for msg in messages.iter_mut() {
+        msg.cache_control = false;
+    }
+    if !enabled {
+        return;
+    }
+    let is_stable = |m: &ChatMessage| {
+        m.role != MessageRole::System && !m.content.trim_start().starts_with("<system-update")
+    };
+    let target = messages.iter().rposition(is_stable);
+    if let Some(idx) = target {
+        messages[idx].cache_control = true;
+    }
+}
+
+/// Estimated prompt tokens for a fully assembled context.
+fn estimate_context_tokens(messages: &[ChatMessage]) -> u32 {
+    messages
+        .iter()
+        .fold(0u32, |acc, m| {
+            acc.saturating_add(message_tokens(&m.content, &m.tool_calls))
+        })
+        .max(1)
+}
+
+/// Keeps artifact filenames filesystem-safe for arbitrary message ids / tool call ids.
+fn sanitize_artifact_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+        .collect();
+    if cleaned.trim_matches('_').is_empty() {
+        "tool_output".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Builds the progressive recall queries for `raw`: the full query, then its longest 3 terms,
+/// then its longest 2 terms. Terms shorter than `min_term_len` are dropped because they match
+/// almost everything in FTS5. The result is ordered from most to least specific and deduplicated.
+fn recall_query_ladder(raw: &str, min_term_len: usize) -> Vec<String> {
+    let min_len = min_term_len.max(1);
+    let mut terms: Vec<&str> = raw
+        .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+        .map(str::trim)
+        .filter(|t| t.chars().count() >= min_len)
+        .collect();
+    terms.sort_unstable();
+    terms.dedup();
+
+    let mut ladder: Vec<String> = Vec::new();
+    let full = raw.trim();
+    if !full.is_empty() {
+        ladder.push(full.to_string());
+    }
+
+    for take in [3usize, 2] {
+        if terms.len() <= take {
+            continue;
+        }
+        let mut best = terms.clone();
+        best.sort_by_key(|t| std::cmp::Reverse(t.chars().count()));
+        let candidate = best[..take].join(" ");
+        if !ladder.iter().any(|q| q.eq_ignore_ascii_case(&candidate)) {
+            ladder.push(candidate);
+        }
+    }
+
+    ladder
+}
+
+/// Chooses the compaction cut index so the first surviving message is a `User` message or an
+/// assistant without `tool_calls`, never an orphaned `Tool` row.
+///
+/// `keep` is the requested number of trailing messages to retain, so the requested cut is
+/// `len - keep`. The boundary is walked *backwards* whenever it would land inside a tool group,
+/// so the cut only ever moves earlier than requested. When no clean boundary exists at or before
+/// the requested cut, `fallback_from_end` decides the failure mode: `true` scans forward for the
+/// next clean boundary (compacting more), `false` returns `0`, which callers read as "nothing to
+/// compact" — a malformed window is never split.
+fn safe_compact_boundary(active: &[MessageDto], keep: usize, fallback_from_end: bool) -> usize {
+    if active.is_empty() {
+        return 0;
+    }
+    let is_clean = |msg: &MessageDto| match msg.role {
+        MessageRole::User => true,
+        MessageRole::Assistant => msg.tool_calls.is_empty(),
+        MessageRole::Tool | MessageRole::System => false,
+    };
+
+    let keep = keep.min(active.len().saturating_sub(1));
+    let mut requested = active.len().saturating_sub(keep);
+    requested = requested.clamp(1, active.len() - 1);
+    if let Some(idx) = (1..=requested).rev().find(|idx| is_clean(&active[*idx])) {
+        return idx;
+    }
+    if !fallback_from_end {
+        return 0;
+    }
+    ((requested + 1)..active.len())
+        .find(|idx| is_clean(&active[*idx]))
+        .unwrap_or(0)
 }
 
 fn extract_default_facts(messages: &[MessageDto]) -> Vec<String> {
@@ -919,5 +1543,425 @@ end)
         let memories = env.db.list_memories(&env.bot_id, None, 10).await.unwrap();
         assert_eq!(memories.len(), 1);
         assert_eq!(memories[0].content, "custom-luau-fact-only");
+    }
+
+    // ---------------------------------------------------------------- context budget
+
+    #[test]
+    fn budget_for_known_window_applies_ratio_then_reserve() {
+        let cfg = MemoryConfig {
+            context_budget_ratio: 0.70,
+            reserve_output_tokens: 8_192,
+            ..Default::default()
+        };
+        let budget = cfg.budget_for(Some(200_000));
+        assert_eq!(budget.window, 200_000);
+        assert_eq!(budget.reserve_output, 8_192);
+        assert_eq!(budget.usable_input, 200_000u32 * 70 / 100 - 8_192);
+        assert!(budget.is_known());
+    }
+
+    #[test]
+    fn budget_for_unknown_window_falls_back_to_legacy_token_threshold() {
+        let cfg = MemoryConfig {
+            compact_after_tokens: 9_000,
+            ..Default::default()
+        };
+        let budget = cfg.budget_for(None);
+        assert_eq!(budget.window, 0);
+        assert_eq!(budget.usable_input, 9_000);
+        assert!(!budget.is_known());
+
+        // An explicit zero is "unknown" too, and the configured window wins over the fallback.
+        assert_eq!(cfg.budget_for(Some(0)).usable_input, 9_000);
+        let with_window = MemoryConfig {
+            context_window: 1_000_000,
+            ..cfg.clone()
+        };
+        assert_eq!(with_window.budget_for(None).window, 1_000_000);
+    }
+
+    #[test]
+    fn estimate_tokens_matches_chars_over_four() {
+        assert_eq!(estimate_tokens(""), 1);
+        assert_eq!(estimate_tokens("abcd"), 1);
+        assert_eq!(estimate_tokens("abcde"), 2);
+        assert_eq!(estimate_tokens(&"x".repeat(4_000)), 1_000);
+    }
+
+    // ------------------------------------------------------------- eviction boundaries
+
+    fn dto(id: &str, role: MessageRole, tool_calls: Vec<ToolCallDto>) -> MessageDto {
+        MessageDto {
+            id: id.to_string(),
+            session_id: "s".into(),
+            role,
+            content_text: format!("content {id}"),
+            tool_calls,
+            tool_call_id: None,
+            token_count: 10,
+            is_pruned: false,
+            raw_artifact_path: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
+    fn call(id: &str) -> ToolCallDto {
+        ToolCallDto {
+            id: id.to_string(),
+            name: "shell_exec".into(),
+            arguments: serde_json::json!({ "cmd": "ls" }),
+        }
+    }
+
+    #[test]
+    fn safe_compact_boundary_never_leaves_an_orphaned_tool_row_first() {
+        // u0 a1 u2 a3(tool_calls: c3a,c3b) t3a t3b u4 a5 u6 a7
+        //      0  1  2   3                    4   5   6  7  8  9
+        let active = vec![
+            dto("u0", MessageRole::User, vec![]),
+            dto("a1", MessageRole::Assistant, vec![]),
+            dto("u2", MessageRole::User, vec![]),
+            dto("a3", MessageRole::Assistant, vec![call("c3a"), call("c3b")]),
+            dto("t3a", MessageRole::Tool, vec![]),
+            dto("t3b", MessageRole::Tool, vec![]),
+            dto("u4", MessageRole::User, vec![]),
+            dto("a5", MessageRole::Assistant, vec![]),
+            dto("u6", MessageRole::User, vec![]),
+            dto("a7", MessageRole::Assistant, vec![]),
+        ];
+
+        // keep = 6 requests a cut at index 4, which is inside the a3 tool group (4 = t3a).
+        // The walk steps back past the tool rows and their owning assistant to the user turn
+        // that opens the group, so no group is ever split.
+        let cut = safe_compact_boundary(&active, 6, true);
+        assert_eq!(cut, 2);
+        assert_eq!(active[cut].role, MessageRole::User);
+        assert_ne!(active[cut].role, MessageRole::Tool);
+
+        // Every keep value must keep the surviving window free of an orphaned Tool row, and the
+        // cut never moves forward past the requested boundary (it only ever compacts less).
+        for keep in 0..active.len() {
+            let cut = safe_compact_boundary(&active, keep, true);
+            if cut == 0 {
+                continue;
+            }
+            let requested = active
+                .len()
+                .saturating_sub(keep.min(active.len() - 1))
+                .clamp(1, active.len() - 1);
+            assert!(
+                cut <= requested,
+                "keep={keep}: cut {cut} must not compact more than the requested {requested}"
+            );
+            assert_ne!(
+                active[cut].role,
+                MessageRole::Tool,
+                "keep={keep} cut={cut} left an orphaned Tool row first"
+            );
+        }
+
+        // Requesting a cut that only leaves trailing tool rows has no clean boundary at or before
+        // it, so the backward walk lands on the owning assistant.
+        let cut = safe_compact_boundary(&active[..6], 1, true);
+        assert_eq!(cut, 2);
+        assert_ne!(active[cut].role, MessageRole::Tool);
+    }
+
+    #[test]
+    fn safe_compact_boundary_compacts_nothing_when_no_clean_boundary_exists() {
+        let active = vec![
+            dto("t0", MessageRole::Tool, vec![]),
+            dto("t1", MessageRole::Tool, vec![]),
+            dto("t2", MessageRole::Tool, vec![]),
+        ];
+        assert_eq!(safe_compact_boundary(&active, 0, false), 0);
+        assert_eq!(safe_compact_boundary(&[], 3, true), 0);
+        // Force-only path may scan forward and still finds nothing clean.
+        assert_eq!(safe_compact_boundary(&active, 1, true), 0);
+    }
+
+    fn working(id: &str, role: MessageRole, chars: usize, tool_calls: Vec<ToolCallDto>) -> WorkingMessage {
+        let content = "x".repeat(chars);
+        let tokens = message_tokens(&content, &tool_calls);
+        WorkingMessage {
+            id: id.to_string(),
+            role,
+            content,
+            tool_calls,
+            tool_call_id: None,
+            tokens,
+            elided: false,
+        }
+    }
+
+    async fn engine_for_eviction(label: &str) -> MemoryTestEnv {
+        MemoryTestEnv::new(label, MemoryConfig::default()).await
+    }
+
+    #[tokio::test]
+    async fn tier1_elision_keeps_most_recent_three_tool_results() {
+        let env = engine_for_eviction("tier1").await;
+        // One user turn with an assistant calling 6 tools, results of 4_000 chars each (~1_000
+        // tokens). A 3_500-token budget forces tier 1 but not tier 2.
+        let mut messages = vec![
+            working("u0", MessageRole::User, 40, vec![]),
+            working(
+                "a0",
+                MessageRole::Assistant,
+                40,
+                (0..6).map(|i| call(&format!("c{i}"))).collect(),
+            ),
+        ];
+        for i in 0..6 {
+            messages.push(working(&format!("t{i}"), MessageRole::Tool, 4_000, vec![]));
+        }
+
+        let report = env.engine.evict_to_budget(&mut messages, 3_500);
+
+        assert!(report.evicted_tool_results > 0);
+        assert_eq!(report.evicted_turns, 0, "tier 1 alone must satisfy the budget");
+        assert!(!report.needs_compaction);
+
+        // The three most recent tool results stay byte-identical.
+        for i in 3..6 {
+            assert_eq!(
+                messages[i + 2].content,
+                "x".repeat(4_000),
+                "tool result t{i} must not be elided"
+            );
+            assert!(!messages[i + 2].elided);
+        }
+        // Older ones become stubs, and the assistant's tool_calls stay visible.
+        for i in 0..3 {
+            assert!(messages[i + 2].content.starts_with(PRUNED_STUB_PREFIX));
+            assert!(messages[i + 2].elided);
+        }
+        assert_eq!(messages[1].tool_calls.len(), 6);
+    }
+
+    #[tokio::test]
+    async fn tier2_drops_whole_turns_without_splitting_tool_groups() {
+        let env = engine_for_eviction("tier2").await;
+        // 4 turns. Turn 1 has a 2-call tool group; turns 2-4 are plain exchanges. A tiny budget
+        // forces tier 2 after tier 1 has nothing left to elide.
+        let mut messages = vec![working("u0", MessageRole::User, 400, vec![])];
+        messages.push(working(
+            "a0",
+            MessageRole::Assistant,
+            400,
+            vec![call("c0a"), call("c0b")],
+        ));
+        messages.push(working("t0a", MessageRole::Tool, 400, vec![]));
+        messages.push(working("t0b", MessageRole::Tool, 400, vec![]));
+        for turn in 1..4 {
+            messages.push(working(&format!("u{turn}"), MessageRole::User, 400, vec![]));
+            messages.push(working(
+                &format!("a{turn}"),
+                MessageRole::Assistant,
+                400,
+                vec![],
+            ));
+        }
+
+        let report = env.engine.evict_to_budget(&mut messages, 100);
+
+        assert!(report.evicted_turns > 0);
+        assert_ne!(
+            messages.first().map(|m| m.role),
+            Some(MessageRole::Tool),
+            "the surviving window must not start with an orphaned Tool row"
+        );
+        // The assistant that owns the group and both of its tool rows survive or vanish together.
+        let owns_group = messages.iter().any(|m| m.id == "a0");
+        let has_first = messages.iter().any(|m| m.id == "t0a");
+        let has_second = messages.iter().any(|m| m.id == "t0b");
+        assert_eq!(
+            owns_group, has_first,
+            "tool group was split: assistant dropped but tool rows remained"
+        );
+        assert_eq!(has_first, has_second, "tool group lost one of its results");
+        // Every remaining Tool row still belongs to a visible assistant call.
+        for (idx, msg) in messages.iter().enumerate() {
+            if msg.role == MessageRole::Tool {
+                let owner = messages[..idx]
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == MessageRole::Assistant && !m.tool_calls.is_empty());
+                assert!(
+                    owner.is_some(),
+                    "Tool row {} survived without its owning assistant",
+                    msg.id
+                );
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- cache breakpoints
+
+    #[tokio::test]
+    async fn cache_breakpoint_is_single_and_never_on_a_system_update() {
+        let env = MemoryTestEnv::new("cache_bp", MemoryConfig::default()).await;
+        for (role, text) in [
+            (MessageRole::User, "hello there"),
+            (MessageRole::Assistant, "hi, how can I help?"),
+            (MessageRole::User, "check the deploy"),
+        ] {
+            env.db
+                .append_message(NewMessage {
+                    id: None,
+                    session_id: env.session_id.clone(),
+                    role,
+                    content_text: text.into(),
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                    token_count: 8,
+                    raw_artifact_path: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        let ctx = env
+            .engine
+            .build_context(
+                &env.session_id,
+                &env.bot_id,
+                "deploy status",
+                &["bot-worker joined the roster".to_string()],
+            )
+            .await
+            .unwrap();
+
+        let marked: Vec<usize> = ctx
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.cache_control)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(marked.len(), 1, "exactly one message may carry the breakpoint");
+
+        let idx = marked[0];
+        assert_eq!(ctx.messages[idx].role, MessageRole::User);
+        assert_eq!(ctx.messages[idx].content, "check the deploy");
+        // The breakpoint sits *before* every `<system-update>` tail block.
+        for (i, msg) in ctx.messages.iter().enumerate() {
+            if msg.content.trim_start().starts_with("<system-update") {
+                assert!(i > idx, "system-update at {i} must come after the breakpoint");
+                assert!(!msg.cache_control);
+            }
+        }
+        assert!(ctx.messages.last().unwrap().content.contains("bot-worker"));
+        assert!(ctx.estimated_tokens > 0);
+        assert_eq!(ctx.evicted_tool_results, 0);
+        assert_eq!(ctx.evicted_turns, 0);
+    }
+
+    #[tokio::test]
+    async fn cache_breakpoint_can_be_disabled() {
+        let env = MemoryTestEnv::new(
+            "cache_bp_off",
+            MemoryConfig {
+                enable_message_cache_breakpoint: false,
+                ..Default::default()
+            },
+        )
+        .await;
+        env.db
+            .append_message(NewMessage {
+                id: None,
+                session_id: env.session_id.clone(),
+                role: MessageRole::User,
+                content_text: "hello".into(),
+                tool_calls: vec![],
+                tool_call_id: None,
+                token_count: 2,
+                raw_artifact_path: None,
+            })
+            .await
+            .unwrap();
+
+        let ctx = env
+            .engine
+            .build_context(&env.session_id, &env.bot_id, "hello", &[])
+            .await
+            .unwrap();
+        assert!(ctx.messages.iter().all(|m| !m.cache_control));
+    }
+
+    // ------------------------------------------------------------ tool output offload
+
+    #[tokio::test]
+    async fn oversized_tool_output_is_offloaded_to_disk_and_stubbed_in_context() {
+        let dir = std::env::temp_dir().join(format!(
+            "kumo_mem_offload_{}",
+            Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let env = MemoryTestEnv::new(
+            "offload",
+            MemoryConfig {
+                tool_output_max_tokens: 10,
+                workspace_root: Some(dir.clone()),
+                ..Default::default()
+            },
+        )
+        .await;
+
+        let raw = "T".repeat(4_000);
+        let tool_msg = env
+            .db
+            .append_message(NewMessage {
+                id: None,
+                session_id: env.session_id.clone(),
+                role: MessageRole::Tool,
+                content_text: raw.clone(),
+                tool_calls: vec![],
+                tool_call_id: Some("call_big".into()),
+                token_count: 1_000,
+                raw_artifact_path: None,
+            })
+            .await
+            .unwrap();
+
+        let path = env
+            .engine
+            .offload_tool_output(&env.session_id, &tool_msg.id, &raw)
+            .await
+            .unwrap();
+        assert!(path.ends_with(&format!("{}.txt", tool_msg.id)));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), raw);
+
+        let ctx = env
+            .engine
+            .build_context(&env.session_id, &env.bot_id, "status", &[])
+            .await
+            .unwrap();
+        assert_eq!(ctx.messages.len(), 1);
+        assert!(ctx.messages[0].content.starts_with(PRUNED_STUB_PREFIX));
+        assert!(ctx.messages[0].content.contains(&path));
+
+        // Raw text stays recoverable in SQLite, and the offload path is persisted.
+        let stored = env.db.get_message(&tool_msg.id).await.unwrap().unwrap();
+        assert_eq!(stored.content_text, raw);
+        assert_eq!(stored.raw_artifact_path.as_deref(), Some(path.as_str()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ------------------------------------------------------------------ recall ladder
+
+    #[test]
+    fn recall_ladder_prefers_full_query_then_longest_terms() {
+        let ladder = recall_query_ladder("what did we deploy to production yesterday", 3);
+        assert_eq!(ladder[0], "what did we deploy to production yesterday");
+        assert_eq!(ladder[1], "production yesterday deploy");
+        assert_eq!(ladder[2], "production yesterday");
+        assert_eq!(ladder.len(), 3);
+
+        // Short/noisy queries produce no narrower variants, and blanks produce nothing at all.
+        assert_eq!(recall_query_ladder("deploy prod", 3), vec!["deploy prod"]);
+        assert!(recall_query_ladder("   ", 3).is_empty());
     }
 }

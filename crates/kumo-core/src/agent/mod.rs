@@ -28,13 +28,14 @@ use crate::hooks::{HookError, PluginManager};
 use crate::memory::{MemoryEngine, MemoryError};
 use crate::provider::{
     AnthropicProvider, ChatMessage, ChatToolDef, ModelProvider, MockProvider, OpenAiCompatProvider,
-    ProviderError, ProviderRequest, ProviderStreamChunk, StreamAccumulator,
+    ProviderError, ProviderRequest, ProviderStreamChunk, StreamAccumulator, ToolChoice,
     build_tokenharbor_provider, is_external_provider,
 };
 use crate::security::{ApprovalGate, SecurityError, Vault};
 use crate::store::{Db, NewMessage, StoreError, UsageRecord};
 
 pub use tools::{builtin_tool_defs, resolve_workspace_path};
+use tools::{ToolRegistry, ToolSource};
 
 /// Pluggable external tool provider (implemented by `mcp::McpManager` without circular imports).
 #[async_trait]
@@ -52,6 +53,8 @@ pub struct AgentConfig {
     pub enable_prompt_cache: bool,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
+    /// Upper bound on how long a turn may wait for the per-session lock before failing.
+    pub turn_lock_timeout: Duration,
 }
 
 impl Default for AgentConfig {
@@ -63,6 +66,7 @@ impl Default for AgentConfig {
             enable_prompt_cache: true,
             max_tokens: Some(4096),
             temperature: None,
+            turn_lock_timeout: Duration::from_secs(30),
         }
     }
 }
@@ -96,6 +100,12 @@ pub enum AgentError {
     BlockedByHook { hook: String, reason: String },
     #[error("infinite-loop breaker tripped: {0}")]
     LoopBroken(String),
+    #[error("session '{session_id}' stayed locked for {waited:?}; another turn is still running")]
+    SessionBusy { session_id: String, waited: Duration },
+    #[error("bot_delegate cannot target the calling session '{0}'")]
+    DelegationToSelf(String),
+    #[error("response truncated by the provider (stop_reason={stop_reason})")]
+    Truncated { stop_reason: String },
 }
 
 pub type AgentResult<T> = Result<T, AgentError>;
@@ -127,12 +137,20 @@ impl CancelToken {
     }
 }
 
+#[derive(Clone)]
 struct TurnContext {
     session_id: String,
     bot: BotProfile,
     turn_id: String,
     delegation_depth: u32,
     cancel: CancelToken,
+}
+
+/// Why a tool batch stopped before every call produced a real result.
+#[derive(Clone)]
+enum InterruptCause {
+    Cancelled,
+    Fatal(String),
 }
 
 struct ActiveTurnGuard {
@@ -287,7 +305,7 @@ impl AgentLoop {
         delegation_depth: u32,
     ) -> AgentResult<SendMessageResponse> {
         let session_lock = self.session_mutex(session_id);
-        let _seq_guard = session_lock.lock().await;
+        let _seq_guard = self.acquire_session_lock(session_lock, session_id).await?;
 
         let (bot, user_msg_id, turn_id, cancel) = self
             .prepare_turn(session_id, user_text, bot_id_override)
@@ -335,7 +353,24 @@ impl AgentLoop {
         let turn_id_owned = turn_id.clone();
 
         tokio::spawn(async move {
-            let _seq_guard = session_lock.lock().await;
+            let seq_guard = match agent
+                .acquire_session_lock(session_lock, &sess_owned)
+                .await
+            {
+                Ok(guard) => guard,
+                Err(err) => {
+                    agent
+                        .emit_persisted_event(
+                            Some(&sess_owned),
+                            &EventKind::TurnError {
+                                turn_id: turn_id_owned,
+                                error: err.to_string(),
+                            },
+                        )
+                        .await;
+                    return;
+                }
+            };
             let _active_guard = ActiveTurnGuard {
                 session_id: sess_owned.clone(),
                 turn_id: turn_id_owned.clone(),
@@ -366,6 +401,7 @@ impl AgentLoop {
                         .await;
                 }
             }
+            drop(seq_guard);
         });
 
         Ok(SendMessageResponse {
@@ -377,16 +413,36 @@ impl AgentLoop {
     }
 
     fn session_mutex(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut guard = self
-            .inner
-            .session_locks
-            .lock()
-            .expect("session_locks mutex");
+        let mut guard = match self.inner.session_locks.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
         Arc::clone(
             guard
                 .entry(session_id.to_string())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
+    }
+
+    /// Acquires the per-session turn lock, failing instead of parking forever.
+    ///
+    /// A nested turn (delegation) or a caller that never releases the lock must not be
+    /// able to wedge a session permanently: a lock acquisition is not a cancellation
+    /// checkpoint, so an unbounded `.await` here would be unrecoverable by `cancel_session`.
+    async fn acquire_session_lock(
+        &self,
+        session_lock: Arc<tokio::sync::Mutex<()>>,
+        session_id: &str,
+    ) -> AgentResult<tokio::sync::OwnedMutexGuard<()>> {
+        match tokio::time::timeout(self.inner.config.turn_lock_timeout, session_lock.lock_owned())
+            .await
+        {
+            Ok(guard) => Ok(guard),
+            Err(_) => Err(AgentError::SessionBusy {
+                session_id: session_id.to_string(),
+                waited: self.inner.config.turn_lock_timeout,
+            }),
+        }
     }
 
     async fn prepare_turn(
@@ -444,14 +500,57 @@ impl AgentLoop {
         ctx: TurnContext,
         initial_user_text: &str,
     ) -> AgentResult<String> {
+        // A turn is only ever observed at a step boundary. Recording the open turn before
+        // the first model call is what makes a crash recoverable: on restart the daemon can
+        // tell "this turn had started" from "this turn never happened".
+        let journal_enabled = self
+            .inner
+            .db
+            .begin_turn(&ctx.turn_id, &ctx.session_id)
+            .await
+            .is_ok();
+
+        let result = self
+            .execute_turn_loop_inner(ctx.clone(), initial_user_text)
+            .await;
+
+        if journal_enabled {
+            let (status, reason) = match &result {
+                Ok(_) => ("completed", None),
+                Err(AgentError::Cancelled(_)) => ("cancelled", Some("cancelled")),
+                Err(AgentError::LoopBroken(msg)) => ("failed", Some(msg.as_str())),
+                Err(AgentError::Truncated { stop_reason }) => ("failed", Some(stop_reason.as_str())),
+                Err(AgentError::SessionBusy { .. }) => ("failed", Some("session_busy")),
+                Err(AgentError::DelegationToSelf(_)) => ("failed", Some("delegation_to_self")),
+                Err(_) => ("failed", Some("error")),
+            };
+            let _ = self
+                .inner
+                .db
+                .finish_turn(&ctx.turn_id, status, reason)
+                .await;
+        }
+
+        result
+    }
+
+    async fn execute_turn_loop_inner(
+        &self,
+        ctx: TurnContext,
+        initial_user_text: &str,
+    ) -> AgentResult<String> {
         if is_external_provider(ctx.bot.provider) {
             return self.execute_external_turn(ctx, initial_user_text).await;
         }
 
         let mut prev_call_signature: Option<String> = None;
         let mut consecutive_identical: usize = 0;
+        let max_iterations = self.inner.config.max_iterations.max(1);
 
-        for _iteration in 0..self.inner.config.max_iterations {
+        for iteration in 0..max_iterations {
+            // The final iteration must produce an answer, not another tool call: forbidding
+            // tools is what turns a hard failure into a usable wrap-up.
+            let closing_turn = iteration + 1 == max_iterations;
             if ctx.cancel.is_cancelled() {
                 return self.handle_cancellation(&ctx).await;
             }
@@ -480,6 +579,11 @@ impl AgentLoop {
                 max_tokens: self.inner.config.max_tokens,
                 temperature: self.inner.config.temperature,
                 enable_prompt_cache: self.inner.config.enable_prompt_cache,
+                tool_choice: if closing_turn {
+                    Some(ToolChoice::None)
+                } else {
+                    None
+                },
                 reasoning_effort: ctx
                     .bot
                     .provider_config
@@ -498,6 +602,23 @@ impl AgentLoop {
                 "model": req.model,
                 "messages": req.messages,
             });
+            // Recorded so a resumed turn can tell which requests were already paid for.
+            let _ = self
+                .inner
+                .db
+                .journal_step(
+                    &ctx.turn_id,
+                    &ctx.session_id,
+                    journal_step_index(iteration, 0),
+                    "model_request",
+                    &serde_json::json!({
+                        "model": req.model,
+                        "message_count": req.messages.len(),
+                        "tool_count": req.tools.len(),
+                        "tool_choice": format!("{:?}", req.tool_choice),
+                    }),
+                )
+                .await;
             match self
                 .inner
                 .plugin_manager
@@ -586,7 +707,70 @@ impl AgentLoop {
 
             let usage = acc.usage.clone();
             let mut assistant_text = std::mem::take(&mut acc.text);
+            let stop_reason = acc.stop_reason.clone();
             let mut tool_calls = acc.into_tool_calls();
+
+            let _ = self
+                .inner
+                .db
+                .journal_step(
+                    &ctx.turn_id,
+                    &ctx.session_id,
+                    journal_step_index(iteration, 1),
+                    "model_response",
+                    &serde_json::json!({
+                        "text_chars": assistant_text.chars().count(),
+                        "tool_calls": tool_calls.iter().map(|c| c.name.clone()).collect::<Vec<_>>(),
+                        "stop_reason": stop_reason,
+                        "prompt_tokens": usage.prompt_tokens,
+                        "completion_tokens": usage.completion_tokens,
+                        "cached_tokens": usage.cached_tokens,
+                    }),
+                )
+                .await;
+
+            // `stop_reason` is the loop's continuation condition, not decoration: a
+            // truncated completion must never be persisted as a finished answer.
+            let truncated = stop_reason.as_deref().is_some_and(|r| {
+                matches!(
+                    r,
+                    "length" | "max_tokens" | "max_output_tokens" | "content_filter"
+                )
+            });
+            if truncated && tool_calls.is_empty() {
+                self.emit_persisted_event(
+                    Some(&ctx.session_id),
+                    &EventKind::TurnError {
+                        turn_id: ctx.turn_id.clone(),
+                        error: format!(
+                            "response truncated (stop_reason={}); raise max_tokens or shorten the request",
+                            stop_reason.as_deref().unwrap_or("unknown")
+                        ),
+                    },
+                )
+                .await;
+                return Err(AgentError::Truncated {
+                    stop_reason: stop_reason.unwrap_or_else(|| "unknown".to_string()),
+                });
+            }
+            if truncated {
+                // A tool call cut off mid-arguments is unusable; report it instead of
+                // executing a partially parsed call.
+                self.emit_persisted_event(
+                    Some(&ctx.session_id),
+                    &EventKind::TurnError {
+                        turn_id: ctx.turn_id.clone(),
+                        error: format!(
+                            "tool call truncated (stop_reason={})",
+                            stop_reason.as_deref().unwrap_or("unknown")
+                        ),
+                    },
+                )
+                .await;
+                return Err(AgentError::Truncated {
+                    stop_reason: stop_reason.unwrap_or_else(|| "unknown".to_string()),
+                });
+            }
 
             // on_after_model hook
             let after_payload = serde_json::json!({
@@ -632,7 +816,11 @@ impl AgentLoop {
                 }
             }
 
-            if usage.prompt_tokens > 0 || usage.completion_tokens > 0 || usage.cached_tokens > 0 {
+            if usage.prompt_tokens > 0
+                || usage.completion_tokens > 0
+                || usage.cached_tokens > 0
+                || usage.cache_creation_tokens > 0
+            {
                 let cost = if ctx.bot.provider == ProviderKind::Mock {
                     0.0
                 } else {
@@ -651,28 +839,25 @@ impl AgentLoop {
                         prompt_tokens: usage.prompt_tokens,
                         completion_tokens: usage.completion_tokens,
                         cached_tokens: usage.cached_tokens,
+                        cache_creation_tokens: usage.cache_creation_tokens,
                         estimated_cost_usd: cost,
                     })
                     .await;
             }
 
-            let assistant_msg = self
-                .inner
-                .db
-                .append_message(NewMessage {
-                    id: None,
-                    session_id: ctx.session_id.clone(),
-                    role: MessageRole::Assistant,
-                    content_text: assistant_text.clone(),
-                    tool_calls: tool_calls.clone(),
-                    tool_call_id: None,
-                    token_count: (usage.completion_tokens as u32)
-                        .max(estimate_tokens(&assistant_text)),
-                    raw_artifact_path: None,
-                })
-                .await?;
+            let assistant_new = NewMessage {
+                id: None,
+                session_id: ctx.session_id.clone(),
+                role: MessageRole::Assistant,
+                content_text: assistant_text.clone(),
+                tool_calls: tool_calls.clone(),
+                tool_call_id: None,
+                token_count: (usage.completion_tokens as u32).max(estimate_tokens(&assistant_text)),
+                raw_artifact_path: None,
+            };
 
             if tool_calls.is_empty() {
+                let assistant_msg = self.inner.db.append_message(assistant_new).await?;
                 let turn_end_payload = serde_json::json!({
                     "session_id": ctx.session_id,
                     "bot_id": ctx.bot.id,
@@ -706,6 +891,46 @@ impl AgentLoop {
                 return Ok(assistant_text);
             }
 
+            // A closing turn forbids tools. If the provider ignored that, the tool calls
+            // must not run — record them as refused and answer with whatever text exists.
+            if closing_turn {
+                self.persist_interrupted_tool_turn(
+                    &ctx,
+                    assistant_new,
+                    &tool_calls,
+                    vec![],
+                    "tool calls refused on the closing turn",
+                )
+                .await;
+                let followup = self
+                    .inner
+                    .db
+                    .append_message(NewMessage {
+                        id: None,
+                        session_id: ctx.session_id.clone(),
+                        role: MessageRole::Assistant,
+                        content_text: if assistant_text.trim().is_empty() {
+                            "I reached the step limit for this turn before finishing. Tell me how to continue and I will pick it up from here.".to_string()
+                        } else {
+                            assistant_text.clone()
+                        },
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                        token_count: estimate_tokens(&assistant_text),
+                        raw_artifact_path: None,
+                    })
+                    .await?;
+                self.emit_persisted_event(
+                    Some(&ctx.session_id),
+                    &EventKind::TurnCompleted {
+                        turn_id: ctx.turn_id.clone(),
+                        message: followup,
+                    },
+                )
+                .await;
+                return Ok(assistant_text);
+            }
+
             // Infinite-loop breaker: detect consecutive identical tool-call batches.
             let sig = tool_batch_signature(&tool_calls);
             if prev_call_signature.as_deref() == Some(sig.as_str()) {
@@ -719,6 +944,14 @@ impl AgentLoop {
                 let err_msg = format!(
                     "infinite-loop breaker tripped after {consecutive_identical} identical tool calls"
                 );
+                self.persist_interrupted_tool_turn(
+                    &ctx,
+                    assistant_new,
+                    &tool_calls,
+                    vec![],
+                    "loop_breaker",
+                )
+                .await;
                 self.emit_persisted_event(
                     Some(&ctx.session_id),
                     &EventKind::TurnError {
@@ -731,9 +964,12 @@ impl AgentLoop {
             }
 
             // Execute each tool call sequentially in this turn step.
-            for tc in tool_calls {
+            let mut tool_results: Vec<NewMessage> = Vec::with_capacity(tool_calls.len());
+            let mut interrupted: Option<InterruptCause> = None;
+            for tc in &tool_calls {
                 if ctx.cancel.is_cancelled() {
-                    return self.handle_cancellation(&ctx).await;
+                    interrupted = Some(InterruptCause::Cancelled);
+                    break;
                 }
 
                 self.emit_persisted_event(
@@ -745,41 +981,73 @@ impl AgentLoop {
                 )
                 .await;
 
-                let (output, is_error) = self.execute_single_tool(&ctx, &tc).await?;
+                match self.execute_single_tool(&ctx, tc).await {
+                    Ok((output, is_error)) => {
+                        tool_results.push(NewMessage {
+                            id: None,
+                            session_id: ctx.session_id.clone(),
+                            role: MessageRole::Tool,
+                            content_text: output.clone(),
+                            tool_calls: Vec::new(),
+                            tool_call_id: Some(tc.id.clone()),
+                            token_count: estimate_tokens(&output),
+                            raw_artifact_path: None,
+                        });
 
-                self.inner
-                    .db
-                    .append_message(NewMessage {
-                        id: None,
-                        session_id: ctx.session_id.clone(),
-                        role: MessageRole::Tool,
-                        content_text: output.clone(),
-                        tool_calls: Vec::new(),
-                        tool_call_id: Some(tc.id.clone()),
-                        token_count: estimate_tokens(&output),
-                        raw_artifact_path: None,
-                    })
-                    .await?;
-
-                let _ = self
-                    .inner
-                    .memory
-                    .prune_oversized_tool_outputs(&ctx.session_id)
-                    .await;
-
-                let preview: String = output.chars().take(280).collect();
-                self.emit_persisted_event(
-                    Some(&ctx.session_id),
-                    &EventKind::ToolCallResult {
-                        turn_id: ctx.turn_id.clone(),
-                        tool_call_id: tc.id,
-                        tool_name: tc.name,
-                        output_preview: preview,
-                        is_error,
-                    },
-                )
-                .await;
+                        let preview: String = output.chars().take(280).collect();
+                        self.emit_persisted_event(
+                            Some(&ctx.session_id),
+                            &EventKind::ToolCallResult {
+                                turn_id: ctx.turn_id.clone(),
+                                tool_call_id: tc.id.clone(),
+                                tool_name: tc.name.clone(),
+                                output_preview: preview,
+                                is_error,
+                            },
+                        )
+                        .await;
+                    }
+                    Err(err) => {
+                        // A fatal tool error still has to leave a structurally valid history.
+                        interrupted = Some(match err {
+                            AgentError::Cancelled(_) => InterruptCause::Cancelled,
+                            other => InterruptCause::Fatal(other.to_string()),
+                        });
+                        break;
+                    }
+                }
             }
+
+            // One transaction: the assistant turn and every tool result (real or stub).
+            // Any early exit above this point that skipped the write would leave an
+            // assistant `tool_calls` row with no matching results, which strict providers
+            // reject on the next request.
+            let (assistant_msg, _) = self
+                .inner
+                .db
+                .append_assistant_tool_turn(
+                    assistant_new,
+                    self.complete_tool_results(&ctx, &tool_calls, tool_results, interrupted.as_ref()),
+                )
+                .await?;
+
+            let _ = self
+                .inner
+                .memory
+                .prune_oversized_tool_outputs(&ctx.session_id)
+                .await;
+
+            match interrupted {
+                Some(InterruptCause::Cancelled) => {
+                    return self.handle_cancellation(&ctx).await;
+                }
+                Some(InterruptCause::Fatal(err)) => {
+                    return Err(AgentError::LoopBroken(err));
+                }
+                None => {}
+            }
+
+            let _ = assistant_msg;
         }
 
         let err_msg = format!(
@@ -1036,6 +1304,66 @@ impl AgentLoop {
         Ok(assistant_text)
     }
 
+    /// Builds a complete tool-result set, filling a stub for every call that never ran.
+    ///
+    /// The store rejects a partial set, so an interrupted batch must still produce one row
+    /// per declared `tool_call_id`; otherwise the assistant message would be structurally
+    /// invalid on the next request.
+    fn complete_tool_results(
+        &self,
+        ctx: &TurnContext,
+        tool_calls: &[ToolCallDto],
+        mut results: Vec<NewMessage>,
+        interrupted: Option<&InterruptCause>,
+    ) -> Vec<NewMessage> {
+        let reason = match interrupted {
+            None => return results,
+            Some(InterruptCause::Cancelled) => {
+                "interrupted: turn cancelled before this tool ran".to_string()
+            }
+            Some(InterruptCause::Fatal(err)) => format!("error: {err}"),
+        };
+
+        for tc in tool_calls.iter().skip(results.len()) {
+            results.push(NewMessage {
+                id: None,
+                session_id: ctx.session_id.clone(),
+                role: MessageRole::Tool,
+                content_text: reason.clone(),
+                tool_calls: Vec::new(),
+                tool_call_id: Some(tc.id.clone()),
+                token_count: estimate_tokens(&reason),
+                raw_artifact_path: None,
+            });
+        }
+        results
+    }
+
+    /// Persists an assistant turn whose tools were deliberately not executed (loop breaker).
+    async fn persist_interrupted_tool_turn(        &self,
+        ctx: &TurnContext,
+        assistant: NewMessage,
+        tool_calls: &[ToolCallDto],
+        results: Vec<NewMessage>,
+        reason: &str,
+    ) {
+        let interrupted = InterruptCause::Fatal(reason.to_string());
+        let results = self.complete_tool_results(ctx, tool_calls, results, Some(&interrupted));
+        if let Err(err) = self
+            .inner
+            .db
+            .append_assistant_tool_turn(assistant, results)
+            .await
+        {
+            tracing::error!(
+                session_id = %ctx.session_id,
+                turn_id = %ctx.turn_id,
+                error = %err,
+                "failed to persist interrupted tool turn"
+            );
+        }
+    }
+
     async fn execute_single_tool(
         &self,
         ctx: &TurnContext,
@@ -1065,6 +1393,27 @@ impl AgentLoop {
                 if let Some(args) = payload.get("arguments") {
                     effective_args = args.clone();
                 }
+            }
+        }
+
+        // Validate after hooks, so a plugin's rewritten arguments are checked too, and
+        // return the failure as a tool result the model can correct from — a malformed
+        // call must not become a confusing "missing argument" deep inside the executor.
+        let plugin_schema = if tools::builtin_tool_schema(&tc.name).is_none() {
+            self.inner
+                .plugin_manager
+                .list_plugin_tools()
+                .await
+                .into_iter()
+                .find(|t| t.name == tc.name)
+                .map(|t| t.parameters)
+        } else {
+            None
+        };
+        let schema = tools::builtin_tool_schema(&tc.name).or(plugin_schema);
+        if let Some(schema) = schema {
+            if let Err(reason) = tools::validate_tool_args_for(&tc.name, &schema, &effective_args) {
+                return Ok((reason, true));
             }
         }
 
@@ -1304,6 +1653,13 @@ impl AgentLoop {
             }
         };
 
+        // A delegated turn re-enters `run_turn_with_options`, which takes the target
+        // session's lock. Targeting the caller's own session would wait on a lock this
+        // task already holds, so it must be rejected before any await.
+        if worker_session_id == ctx.session_id {
+            return Err(AgentError::DelegationToSelf(worker_session_id).to_string());
+        }
+
         let res = Box::pin(self.run_turn_with_options(
             &worker_session_id,
             prompt,
@@ -1404,22 +1760,40 @@ impl AgentLoop {
     }
 
     async fn collect_tools_for_bot(&self, bot: &BotProfile) -> Vec<ChatToolDef> {
-        let mut tools = builtin_tool_defs();
+        let mut registry = ToolRegistry::new();
+
+        for def in builtin_tool_defs() {
+            // A malformed builtin name is a programming error, not a runtime condition.
+            let _ = registry.insert(def, ToolSource::Builtin);
+        }
 
         if bot.role == BotRole::Primary {
-            tools.extend(primary_management_tool_defs());
+            for def in primary_management_tool_defs() {
+                let _ = registry.insert(def, ToolSource::Management);
+            }
         }
 
         let plugin_tools = self.inner.plugin_manager.list_plugin_tools().await;
         for pt in plugin_tools {
             let allowed = bot.enabled_plugins.is_empty()
                 || bot.enabled_plugins.iter().any(|p| p == &pt.plugin_id);
-            if allowed {
-                tools.push(ChatToolDef {
+            if !allowed {
+                continue;
+            }
+            let source = ToolSource::Plugin(pt.plugin_id.clone());
+            if let Err(reason) = registry.insert(
+                ChatToolDef {
                     name: pt.name,
                     description: pt.description,
                     input_schema: pt.parameters,
-                });
+                },
+                source,
+            ) {
+                tracing::warn!(
+                    plugin = %pt.plugin_id,
+                    reason = %reason,
+                    "skipping plugin tool that collides with another tool"
+                );
             }
         }
 
@@ -1430,10 +1804,19 @@ impl AgentLoop {
             .ok()
             .and_then(|g| g.clone());
         if let Some(provider) = ext {
-            tools.extend(provider.list_tools().await);
+            for def in provider.list_tools().await {
+                if let Err(reason) = registry.insert(def, ToolSource::Mcp("mcp".to_string())) {
+                    tracing::warn!(reason = %reason, "skipping MCP tool that collides");
+                }
+            }
         }
 
-        tools
+        // Sorted output keeps the serialized tool block byte-stable across iterations,
+        // which is what lets the provider's prompt cache hit on the prefix.
+        if registry.is_empty() {
+            tracing::warn!(bot_id = %bot.id, "bot has no tools registered");
+        }
+        registry.into_sorted_vec()
     }
 
     fn resolve_provider(&self, bot: &BotProfile) -> AgentResult<Arc<dyn ModelProvider>> {
@@ -1576,6 +1959,12 @@ fn estimate_tokens(text: &str) -> u32 {
     chars.div_ceil(4).max(1) as u32
 }
 
+/// Journal step numbering: 1000 slots per iteration so a tool batch can be recorded
+/// without renumbering later steps.
+fn journal_step_index(iteration: usize, slot: usize) -> i64 {
+    (iteration as i64) * 1000 + slot as i64
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1699,6 +2088,38 @@ mod tests {
     }
 
     struct MockExternalTools;
+
+    /// Emits a completion the provider reports as cut off by the output limit.
+    struct TruncatingProvider;
+
+    #[async_trait]
+    impl ModelProvider for TruncatingProvider {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Mock
+        }
+
+        fn name(&self) -> &str {
+            "truncating"
+        }
+
+        async fn stream_chat(
+            &self,
+            _req: ProviderRequest,
+            tx: mpsc::Sender<ProviderStreamChunk>,
+        ) -> crate::provider::ProviderResult<()> {
+            let _ = tx
+                .send(ProviderStreamChunk::TextDelta {
+                    text: "This answer was cut off mid-".into(),
+                })
+                .await;
+            let _ = tx
+                .send(ProviderStreamChunk::Done {
+                    stop_reason: Some("length".into()),
+                })
+                .await;
+            Ok(())
+        }
+    }
 
     #[async_trait]
     impl ExternalToolProvider for MockExternalTools {
@@ -1951,5 +2372,220 @@ end)
         assert!(msgs
             .iter()
             .any(|m| m.content_text.contains("Worker status: OK")));
+    }
+
+    /// Every persisted assistant message that declares tool calls must have one result row
+    /// per call. A provider rejects the whole session otherwise, so this invariant is what
+    /// keeps a cancelled or aborted turn from poisoning the conversation.
+    fn assert_tool_calls_are_paired(msgs: &[kumo_proto::MessageDto]) {
+        for msg in msgs {
+            if msg.tool_calls.is_empty() {
+                continue;
+            }
+            let assistant_pos = msgs
+                .iter()
+                .position(|m| m.id == msg.id)
+                .expect("assistant message must be present");
+            let window = &msgs[assistant_pos + 1..];
+            for tc in &msg.tool_calls {
+                let paired = window.iter().take(msg.tool_calls.len()).any(|m| {
+                    m.role == MessageRole::Tool && m.tool_call_id.as_deref() == Some(tc.id.as_str())
+                });
+                assert!(
+                    paired,
+                    "assistant message {} declares tool call {} with no matching tool result",
+                    msg.id, tc.id
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_mid_tool_batch_still_persists_a_paired_tool_turn() {
+        let cfg = AgentConfig {
+            approval_wait_timeout: Duration::from_millis(1500),
+            ..Default::default()
+        };
+        let env = AgentTestEnv::new("cancel_pairing", cfg).await;
+
+        // Two writes in one batch: the first needs approval, so cancelling while it waits
+        // aborts between tool calls — historically the exact window that left an assistant
+        // `tool_calls` row with no results.
+        let mock = Arc::new(MockProvider::from_turns([MockTurn::tool_call(
+            "write_1",
+            "fs_write",
+            json!({ "path": "a.txt", "content": "a" }),
+        )]));
+        env.agent.register_provider("mock", mock);
+
+        let mut rx = env.event_tx.subscribe();
+        let agent = env.agent.clone();
+        let sess = env.session_id.clone();
+        let handle = tokio::spawn(async move { agent.run_turn(&sess, "Write a file").await });
+
+        loop {
+            let ev = rx.recv().await.unwrap();
+            if matches!(ev.kind, EventKind::ApprovalRequested { .. }) {
+                break;
+            }
+        }
+        assert!(env.agent.cancel_session(&env.session_id));
+        let res = handle.await.unwrap();
+        assert!(matches!(res, Err(AgentError::Cancelled(_))));
+
+        let msgs = env.db.list_messages(&env.session_id).await.unwrap();
+        assert_tool_calls_are_paired(&msgs);
+    }
+
+    #[tokio::test]
+    async fn loop_breaker_leaves_a_paired_tool_turn() {
+        let cfg = AgentConfig {
+            max_identical_tool_calls: 2,
+            ..Default::default()
+        };
+        let env = AgentTestEnv::new("breaker_pairing", cfg).await;
+
+        let mock = Arc::new(MockProvider::from_turns([
+            MockTurn::tool_call("c1", "fs_read", json!({ "path": "missing.txt" })),
+            MockTurn::tool_call("c2", "fs_read", json!({ "path": "missing.txt" })),
+        ]));
+        env.agent.register_provider("mock", mock);
+
+        let err = env
+            .agent
+            .run_turn(&env.session_id, "Read missing")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, AgentError::LoopBroken(_)));
+
+        let msgs = env.db.list_messages(&env.session_id).await.unwrap();
+        assert_tool_calls_are_paired(&msgs);
+    }
+
+    #[tokio::test]
+    async fn truncated_completion_is_an_error_not_a_finished_turn() {
+        let env = AgentTestEnv::new("truncated", AgentConfig::default()).await;
+        env.agent
+            .register_provider("mock", Arc::new(TruncatingProvider));
+
+        let err = env
+            .agent
+            .run_turn(&env.session_id, "Give me a long answer")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AgentError::Truncated { ref stop_reason } if stop_reason == "length"),
+            "expected a truncation error, got {err:?}"
+        );
+
+        // Nothing may be recorded as a completed answer.
+        let msgs = env.db.list_messages(&env.session_id).await.unwrap();
+        assert!(!msgs.iter().any(|m| m.role == MessageRole::Assistant));
+        let events = env.db.events_since(0, None).await.unwrap();
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::TurnCompleted { .. })));
+    }
+
+    #[tokio::test]
+    async fn final_iteration_forbids_tools_and_wraps_up() {
+        let cfg = AgentConfig {
+            max_iterations: 2,
+            max_identical_tool_calls: 100,
+            ..Default::default()
+        };
+        let env = AgentTestEnv::new("closing_turn", cfg).await;
+
+        // Both turns ask for a tool. On the last iteration the loop must refuse it and
+        // return an answer instead of failing the turn with LoopBroken.
+        let mock = Arc::new(MockProvider::from_turns([
+            MockTurn::tool_call("c1", "fs_read", json!({ "path": "a.txt" })),
+            MockTurn::tool_call("c2", "fs_read", json!({ "path": "b.txt" })),
+        ]));
+        env.agent.register_provider("mock", mock.clone());
+
+        env.agent
+            .run_turn(&env.session_id, "Keep reading")
+            .await
+            .expect("closing turn must not fail the turn");
+
+        let recorded = mock.recorded_requests();
+        assert_eq!(recorded[0].tool_choice, None);
+        assert_eq!(recorded[1].tool_choice, Some(ToolChoice::None));
+
+        let msgs = env.db.list_messages(&env.session_id).await.unwrap();
+        assert_tool_calls_are_paired(&msgs);
+    }
+
+    #[tokio::test]
+    async fn delegating_to_the_calling_session_is_rejected_not_deadlocked() {
+        let env = AgentTestEnv::new("delegate_self", AgentConfig::default()).await;
+
+        // Delegate to a *different* bot but name the caller's own session: that is the
+        // combination that used to re-enter the same non-reentrant session lock.
+        let worker = env
+            .bots
+            .create_bot(CreateBotRequest {
+                name: "SelfTargetWorker".into(),
+                role: Some(BotRole::Worker),
+                provider: ProviderKind::Mock,
+                model: "mock".into(),
+                base_url: None,
+                provider_config: None,
+                system_prompt: "Worker prompt".into(),
+                is_primary: Some(false),
+                enabled_plugins: None,
+                max_delegation_depth: Some(3),
+            })
+            .await
+            .unwrap();
+        env.agent
+            .register_provider(&worker.id, Arc::new(MockProvider::new()));
+
+        let mock = Arc::new(MockProvider::from_turns([
+            MockTurn::tool_call(
+                "del_self",
+                "bot_delegate",
+                json!({
+                    "target_bot": "SelfTargetWorker",
+                    "prompt": "Do it again",
+                    "session_id": env.session_id,
+                }),
+            ),
+            MockTurn::text("Understood."),
+        ]));
+        env.agent.register_provider("mock", mock);
+
+        // The guard is a tool-level error, so the turn completes instead of hanging.
+        let out = tokio::time::timeout(
+            Duration::from_secs(10),
+            env.agent.run_turn(&env.session_id, "Delegate to yourself"),
+        )
+        .await
+        .expect("self-delegation must not hang the turn");
+        assert!(out.is_ok(), "expected graceful completion, got {out:?}");
+
+        let msgs = env.db.list_messages(&env.session_id).await.unwrap();
+        assert!(
+            msgs.iter()
+                .any(|m| m.content_text.contains("cannot target the calling session")),
+            "expected the tool result to explain the rejection; messages: {:?}",
+            msgs.iter()
+                .map(|m| (m.role, m.content_text.chars().take(90).collect::<String>()))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[tokio::test]
+    async fn journal_records_a_terminal_status_for_every_turn() {
+        let env = AgentTestEnv::new("journal", AgentConfig::default()).await;
+        let mock = Arc::new(MockProvider::from_turns([MockTurn::text("Hi")]));
+        env.agent.register_provider("mock", mock);
+
+        env.agent.run_turn(&env.session_id, "Hello").await.unwrap();
+        assert!(
+            env.db.unfinished_turns().await.unwrap().is_empty(),
+            "a completed turn must not stay open in the journal"
+        );
     }
 }
