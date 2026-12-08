@@ -121,6 +121,18 @@ pub enum ProviderLoginPhase {
     Cancelled,
 }
 
+/// Action for `POST /api/providers/install`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ProviderInstallAction {
+    /// Install a missing CLI dependency.
+    #[default]
+    Install,
+    /// Update an installed CLI to the newest upstream release.
+    Update,
+}
+
 /// How the daemon can install a provider's missing CLI dependency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -158,6 +170,19 @@ pub struct ProviderCatalogEntry {
     /// Human-readable install command, shown verbatim in the UI.
     #[serde(default)]
     pub install_command: Option<String>,
+    /// Installed CLI version as reported by the binary itself (e.g. `2.4.5`);
+    /// `None` when the CLI is missing or its version could not be read.
+    #[serde(default)]
+    pub cli_version: Option<String>,
+    /// Newest upstream CLI version, when the daemon could determine it.
+    #[serde(default)]
+    pub latest_cli_version: Option<String>,
+    /// `true` when [Self::cli_version] is behind [Self::latest_cli_version].
+    #[serde(default)]
+    pub update_available: bool,
+    /// Human-readable update command, shown verbatim in the UI.
+    #[serde(default)]
+    pub update_command: Option<String>,
 }
 
 /// Model metadata discovered from a provider's live endpoint or CLI handshake.
@@ -208,6 +233,9 @@ pub struct ProviderTestResponse {
 pub struct ProviderInstallRequest {
     /// Catalog rail id, e.g. `acp_opencode` or `copilot_sdk`.
     pub rail_id: String,
+    /// Install a missing CLI or update the installed one (default: install).
+    #[serde(default)]
+    pub action: ProviderInstallAction,
 }
 
 /// Result of an attempted CLI/SDK installation.

@@ -7,12 +7,17 @@
 //! selects a rail id, and every command string comes from this module, never from
 //! the caller.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::sync::{Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant};
 
-use kumo_proto::{ProviderInstallKind, ProviderInstallResponse, ProviderSetupStep};
+use kumo_proto::{
+    ProviderInstallAction, ProviderInstallKind, ProviderInstallResponse, ProviderSetupStep,
+};
 
+use super::auth_probe::cli_version;
 use super::login::setup_step_after_install;
 use tokio::process::Command;
 
@@ -49,6 +54,11 @@ pub struct InstallSpec {
     pub binary: &'static str,
     /// Command shown verbatim in the UI, whether or not the daemon runs it.
     pub command_display: String,
+    /// Human-readable self-update command for an installed CLI (e.g.
+    /// `opencode upgrade`, which auto-detects the install method). `None`
+    /// means an update reruns the install recipe instead (official-script
+    /// rails) and the install command doubles as the update display.
+    pub upgrade_command: Option<String>,
     /// Recipe the daemon runs itself; `None` means manual-only.
     pub recipe: Option<InstallRecipe>,
 }
@@ -68,15 +78,17 @@ impl InstallSpec {
 /// Copilot SDK all need nothing installed).
 pub fn install_spec(rail_id: &str) -> Option<InstallSpec> {
     match rail_id {
-        // `opencode-ai` is the package whose binary exposes both `opencode acp`
-        // and `opencode models`, which is what the ACP adapter drives.
+        // `@opencode/cli` is the v2 npm package whose `opencode` binary
+        // exposes both `opencode acp` and `opencode models`, which is what
+        // the ACP adapter drives. (The v1 `opencode-ai` package is stale.)
         "acp_opencode" => Some(InstallSpec {
             rail_id: "acp_opencode",
             kind: ProviderInstallKind::Automatic,
             binary: "opencode",
-            command_display: "npm install -g opencode-ai".to_string(),
+            command_display: "npm install -g @opencode/cli".to_string(),
+            upgrade_command: Some("opencode upgrade".to_string()),
             recipe: Some(InstallRecipe::Npm {
-                package: "opencode-ai",
+                package: "@opencode/cli",
             }),
         }),
         // Google ships an official installer that verifies the release checksum
@@ -88,6 +100,9 @@ pub fn install_spec(rail_id: &str) -> Option<InstallSpec> {
             kind: ProviderInstallKind::Automatic,
             binary: "agy",
             command_display: "curl -fsSL https://antigravity.google/cli/install.sh | bash".to_string(),
+            // No separate upgrade command: updating Antigravity reruns the
+            // official installer, which replaces the binary in place.
+            upgrade_command: None,
             recipe: Some(InstallRecipe::OfficialScript {
                 url: "https://antigravity.google/cli/install.sh",
                 dir_flag: "--dir",
@@ -98,8 +113,27 @@ pub fn install_spec(rail_id: &str) -> Option<InstallSpec> {
 }
 
 /// Install a provider's CLI dependency and report whether it became usable.
-pub async fn install_cli(spec: &InstallSpec) -> ProviderInstallResponse {
-    if let Some(existing) = spec.detect() {
+///
+/// Install keeps the original behaviour (no-op when the binary already
+/// resolves). Update runs the CLI's own self-update command when the spec
+/// declares one (opencode upgrade), otherwise it reruns the install recipe
+/// (npm rails reinstall package@latest; official-script rails rerun the
+/// vendor installer). An update against a missing binary falls through to
+/// the plain install path, so the endpoint is safe to call in either state.
+pub async fn install_cli(
+    spec: &InstallSpec,
+    action: ProviderInstallAction,
+) -> ProviderInstallResponse {
+    let is_update = action == ProviderInstallAction::Update;
+    let existing = spec.detect();
+    let use_upgrade = is_update && existing.is_some() && spec.upgrade_command.is_some();
+    let before_version = if existing.is_some() {
+        cli_version(spec.binary)
+    } else {
+        None
+    };
+    if !is_update {
+        if let Some(existing) = &existing {
         return ProviderInstallResponse {
             ok: true,
             installed: true,
@@ -107,71 +141,139 @@ pub async fn install_cli(spec: &InstallSpec) -> ProviderInstallResponse {
             output: None,
             detail: Some(format!("Already installed at {}", existing.display())),
             error: None,
-            next_step: setup_step_after_install(&spec.rail_id),
+            next_step: setup_step_after_install(spec.rail_id),
         };
+        }
     }
 
-    let Some(recipe) = spec.recipe.clone() else {
+    let recipe = spec.recipe.clone();
+    if !use_upgrade && recipe.is_none() {
         return ProviderInstallResponse {
             ok: false,
-            installed: false,
-            command: Some(spec.command_display.clone()),
+            installed: existing.is_some(),
+            command: Some(
+                spec.upgrade_command
+                    .clone()
+                    .unwrap_or_else(|| spec.command_display.clone()),
+            ),
             output: None,
             detail: None,
             error: Some(
                 "This provider has no unattended installer; install it manually and reload."
                     .to_string(),
             ),
-            next_step: ProviderSetupStep::InstallCli,
+            next_step: if is_update && existing.is_some() {
+                setup_step_after_install(spec.rail_id)
+            } else {
+                ProviderSetupStep::InstallCli
+            },
         };
-    };
+    }
 
-    let outcome = match recipe {
-        InstallRecipe::Npm { package } => install_via_npm(package).await,
-        InstallRecipe::OfficialScript { url, dir_flag } => {
-            install_via_official_script(url, dir_flag).await
+    let outcome = if use_upgrade {
+        match &existing {
+            Some(binary) => run_binary_upgrade(binary).await,
+            None => Err(RunFailure {
+                command: None,
+                message: "Cannot update a CLI that is not installed.".to_string(),
+            }),
+        }
+    } else {
+        match recipe {
+            Some(InstallRecipe::Npm { package }) => {
+                let effective_package = if is_update {
+                    format!("{package}@latest")
+                } else {
+                    package.to_string()
+                };
+                install_via_npm(&effective_package)
+                    .await
+                    .map(|(command, output)| (command, output, true))
+            }
+            Some(InstallRecipe::OfficialScript { url, dir_flag }) => {
+                install_via_official_script(url, dir_flag)
+                    .await
+                    .map(|(command, output)| (command, output, true))
+            }
+            None => Err(RunFailure {
+                command: spec.upgrade_command.clone(),
+                message: "This provider has no unattended update path.".to_string(),
+            }),
         }
     };
 
-    let (command_display, combined_output) = match outcome {
+    let (command_display, combined_output, exited_ok) = match outcome {
         Ok(pair) => pair,
         Err(RunFailure { command, message }) => {
+            let still_installed = spec.is_installed();
             return ProviderInstallResponse {
                 ok: false,
-                installed: false,
+                installed: still_installed,
                 command: Some(command.unwrap_or(spec.command_display.clone())),
                 output: None,
                 detail: None,
                 error: Some(message),
-                next_step: ProviderSetupStep::InstallCli,
+                next_step: if is_update && still_installed {
+                    setup_step_after_install(spec.rail_id)
+                } else {
+                    ProviderSetupStep::InstallCli
+                },
             };
         }
     };
 
     let tail = tail_chars(combined_output.trim(), OUTPUT_TAIL_LIMIT);
 
-    // The exit code is not authoritative: installers exit non-zero on benign
-    // warnings, and a stale shell hash can hide a successful install. Success is
-    // defined by the binary resolving.
+    // The exit code is not authoritative for installs: installers exit
+    // non-zero on benign warnings, and a stale shell hash can hide a
+    // successful install. Success is defined by the binary resolving. For
+    // a self-upgrade the exit code counts again -- or the version moving --
+    // because the binary resolved before the attempt too.
     let detected = spec.detect();
     let installed = detected.is_some();
+    let after_version = if installed {
+        cli_version(spec.binary)
+    } else {
+        None
+    };
+    let version_increased = matches!(
+        (&before_version, &after_version),
+        (Some(before), Some(after)) if version_is_newer(before, after)
+    );
+    let ok = if use_upgrade {
+        installed && (exited_ok || version_increased)
+    } else {
+        installed
+    };
 
     ProviderInstallResponse {
-        ok: installed,
+        ok,
         installed,
         command: Some(command_display),
         output: if tail.is_empty() { None } else { Some(tail) },
-        detail: detected.map(|path| format!("Installed at {}", path.display())),
-        error: if installed {
+        detail: detected.as_ref().map(|path| {
+            let version_note = after_version
+                .as_ref()
+                .map(|version| format!(" (version {version})"))
+                .unwrap_or_default();
+            let verb = if is_update { "Updated" } else { "Installed" };
+            format!("{verb} at {}{}", path.display(), version_note)
+        }),
+        error: if ok {
             None
+        } else if is_update {
+            Some(format!(
+                "The update finished but `{}` did not reach a confirmed updated state. Check the installer output.",
+                spec.binary
+            ))
         } else {
             Some(format!(
                 "The installer finished but `{}` is still not resolvable. Check the installer output.",
                 spec.binary
             ))
         },
-        next_step: if installed {
-            setup_step_after_install(&spec.rail_id)
+        next_step: if ok || (is_update && installed) {
+            setup_step_after_install(spec.rail_id)
         } else {
             ProviderSetupStep::InstallCli
         },
@@ -190,6 +292,149 @@ fn join_output(output: &std::process::Output) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     )
+}
+
+/// Run a CLI self-upgrade ([binary, upgrade]) and report whether it exited
+/// successfully. The binary auto-detects its own install method, so no
+/// package-manager knowledge is needed here.
+async fn run_binary_upgrade(binary: &Path) -> Result<(String, String, bool), RunFailure> {
+    let command_display = format!("{} upgrade", binary.display());
+    let mut cmd = Command::new(binary);
+    cmd.arg("upgrade")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    match tokio::time::timeout(INSTALL_TIMEOUT, cmd.output()).await {
+        Err(_) => Err(RunFailure {
+            command: Some(command_display),
+            message: format!("Update timed out after {}s.", INSTALL_TIMEOUT.as_secs()),
+        }),
+        Ok(Err(err)) => Err(RunFailure {
+            command: Some(command_display),
+            message: format!("Failed to run the upgrade: {err}"),
+        }),
+        Ok(Ok(output)) => Ok((command_display, join_output(&output), output.status.success())),
+    }
+}
+
+/// How long a resolved latest-version answer is trusted before re-checking.
+const LATEST_VERSION_CACHE_TTL: Duration = Duration::from_secs(60 * 60);
+
+static LATEST_VERSION_CACHE: OnceLock<StdMutex<HashMap<String, (Instant, String)>>> =
+    OnceLock::new();
+
+fn latest_version_cache() -> &'static StdMutex<HashMap<String, (Instant, String)>> {
+    LATEST_VERSION_CACHE.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+/// Newest upstream CLI version for a rail, when one can be determined
+/// cheaply. Results are cached for one hour so listing the catalog does
+/// not hit the network on every request; failures are not cached.
+pub async fn latest_cli_version(rail_id: &str) -> Option<String> {
+    let rail_id = rail_id.trim();
+    if let Ok(cache) = latest_version_cache().lock() {
+        if let Some((checked_at, version)) = cache.get(rail_id) {
+            if checked_at.elapsed() < LATEST_VERSION_CACHE_TTL {
+                return Some(version.clone());
+            }
+        }
+    }
+
+    let latest = match rail_id {
+        "acp_opencode" => fetch_opencode_latest_version().await,
+        // Antigravity has no reliable machine-readable latest-version
+        // source (the installer script carries no queryable version
+        // manifest), so the catalog leaves latest_cli_version as None and
+        // update_available stays false. The update action still works by
+        // rerunning the official installer.
+        _ => None,
+    };
+
+    if let Some(version) = &latest {
+        if let Ok(mut cache) = latest_version_cache().lock() {
+            cache.insert(rail_id.to_string(), (Instant::now(), version.clone()));
+        }
+    }
+    latest
+}
+
+/// Latest OpenCode release from the GitHub releases API (tag_name like
+/// v2.4.6), with a short 3s timeout so a slow network cannot stall the
+/// catalog listing.
+async fn fetch_opencode_latest_version() -> Option<String> {
+    let url = "https://api.github.com/repos/anomalyco/opencode/releases/latest";
+    let response = super::shared_client()
+        .get(url)
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let value: serde_json::Value = response.json().await.ok()?;
+    parse_latest_cli_tag(value.get("tag_name")?.as_str()?)
+}
+
+/// Parse a release tag (v2.4.6 or 2.4.6) into a bare dotted-numeric
+/// version, rejecting anything else so a surprise tag shape can never
+/// poison the comparison.
+pub fn parse_latest_cli_tag(tag: &str) -> Option<String> {
+    let trimmed = tag.trim();
+    let candidate = if (trimmed.starts_with('v') || trimmed.starts_with('V'))
+        && trimmed.len() > 1
+        && trimmed[1..].chars().next().is_some_and(|c| c.is_ascii_digit())
+    {
+        &trimmed[1..]
+    } else {
+        trimmed
+    };
+    let mut parts = candidate.split('.');
+    if parts.clone().count() >= 2
+        && parts.all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+    {
+        Some(candidate.to_string())
+    } else {
+        None
+    }
+}
+
+/// Numeric dotted-version comparison: latest is newer than installed when
+/// its tuple (missing components count as 0, non-numeric suffixes after
+/// the leading digits of a component are ignored) sorts strictly after.
+pub fn version_is_newer(installed: &str, latest: &str) -> bool {
+    let installed_parts = version_tuple(installed);
+    let latest_parts = version_tuple(latest);
+    let len = installed_parts.len().max(latest_parts.len());
+    for index in 0..len {
+        let installed_component = installed_parts.get(index).copied().unwrap_or(0);
+        let latest_component = latest_parts.get(index).copied().unwrap_or(0);
+        if latest_component != installed_component {
+            return latest_component > installed_component;
+        }
+    }
+    false
+}
+
+fn version_tuple(version: &str) -> Vec<u64> {
+    let trimmed = version.trim();
+    let candidate = if (trimmed.starts_with('v') || trimmed.starts_with('V'))
+        && trimmed.len() > 1
+        && trimmed[1..].chars().next().is_some_and(|c| c.is_ascii_digit())
+    {
+        &trimmed[1..]
+    } else {
+        trimmed
+    };
+    candidate
+        .split('.')
+        .map(|part| {
+            let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+            digits.parse::<u64>().unwrap_or(0)
+        })
+        .collect()
 }
 
 async fn install_via_npm(package: &str) -> Result<(String, String), RunFailure> {
@@ -390,9 +635,14 @@ mod tests {
         assert!(matches!(
             opencode.recipe,
             Some(InstallRecipe::Npm {
-                package: "opencode-ai"
+                package: "@opencode/cli"
             })
         ));
+        assert_eq!(opencode.command_display, "npm install -g @opencode/cli");
+        assert_eq!(
+            opencode.upgrade_command.as_deref(),
+            Some("opencode upgrade")
+        );
         assert_eq!(opencode.binary, "opencode");
 
         let agy = install_spec("acp_antigravity").unwrap();
@@ -402,6 +652,32 @@ mod tests {
             Some(InstallRecipe::OfficialScript { .. })
         ));
         assert_eq!(agy.binary, "agy");
+        // Antigravity updates by rerunning its installer script.
+        assert_eq!(agy.upgrade_command, None);
+    }
+
+    #[test]
+    fn version_is_newer_compares_numeric_components() {
+        assert!(version_is_newer("2.4.5", "2.4.6"));
+        assert!(!version_is_newer("2.4.6", "2.4.6"));
+        assert!(!version_is_newer("2.4.6", "2.4.5"));
+        assert!(version_is_newer("2.9.9", "2.10.0"));
+        assert!(!version_is_newer("2.10.0", "2.9.9"));
+        // Missing components count as zero; suffixes are ignored.
+        assert!(version_is_newer("2.4", "2.4.1"));
+        assert!(!version_is_newer("2.4.5-beta", "2.4.5"));
+        assert!(version_is_newer("v2.4.5", "2.4.6"));
+    }
+
+    #[test]
+    fn parse_latest_cli_tag_strips_v_and_validates() {
+        assert_eq!(parse_latest_cli_tag("v2.4.6").as_deref(), Some("2.4.6"));
+        assert_eq!(parse_latest_cli_tag("2.4.6").as_deref(), Some("2.4.6"));
+        assert_eq!(parse_latest_cli_tag("  v1.0.0  ").as_deref(), Some("1.0.0"));
+        assert_eq!(parse_latest_cli_tag("latest"), None);
+        assert_eq!(parse_latest_cli_tag("v2"), None);
+        assert_eq!(parse_latest_cli_tag("v2.4.x"), None);
+        assert_eq!(parse_latest_cli_tag(""), None);
     }
 
     #[test]

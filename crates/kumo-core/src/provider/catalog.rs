@@ -8,7 +8,10 @@ use kumo_proto::{
     ProviderSetupStep, WireProtocol,
 };
 
-use super::auth_probe::{antigravity_signed_in, opencode_lists_models};
+use super::auth_probe::{
+    antigravity_signed_in, cli_version, github_cli_signed_in_user, opencode_lists_models,
+};
+use super::install::{latest_cli_version, version_is_newer};
 
 use crate::security::Vault;
 
@@ -189,7 +192,10 @@ pub fn vault_candidates_for_provider(
 }
 
 /// Build the live provider catalog summarizing Vault keys and locally installed CLIs.
-pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
+///
+/// Async because enriching installed CLIs with their newest upstream
+/// version may check the network (cached for an hour in the install module).
+pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
     let has_key = |candidates: &[&str]| -> bool {
         find_first_secret(vault, candidates)
             .ok()
@@ -210,37 +216,59 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
     let opencode_bin = resolve_cli_binary("opencode");
     let agy_bin = resolve_cli_binary("agy");
     let gh_bin = resolve_cli_binary("gh");
+    // Zen and Go share one OpenCode console API key; it lives in the Vault
+    // and is injected as OPENCODE_API_KEY into opencode processes.
+    let opencode_has_vault_key = has_key(&["opencode_api_key"]);
+    let opencode_cli_version = cli_version("opencode");
+    let opencode_detail = match (&opencode_bin, &opencode_cli_version) {
+        (Some(path), Some(version)) => format!(
+            "Detected: {} (opencode {version}) - ready on the free tier, no sign-in required",
+            path.display()
+        ),
+        (Some(path), None) => format!(
+            "Detected: {} - ready on the free tier, no sign-in required",
+            path.display()
+        ),
+        (None, _) => "opencode CLI not found on PATH".to_string(),
+    };
 
     // Copilot's runtime is compiled into the daemon, so there is nothing to
-    // install; what it needs is a credential. Detect the cases we can see
-    // without a subprocess: a Vault token, or a GitHub token in the environment.
-    // When only the `gh` CLI is visible we cannot cheaply ask it, so the runtime
-    // test is left to answer and the catalog stays optimistic.
-    let copilot_env_token = ["GITHUB_TOKEN", "GH_TOKEN"]
+    // install; what it needs is a credential. Detect every case we can see
+    // without a network call, most automatic first: a Vault token, a GitHub
+    // token in the environment (the SDK checks COPILOT_GITHUB_TOKEN, then
+    // GH_TOKEN, then GITHUB_TOKEN), or an existing gh CLI sign-in whose
+    // token is not an installation token. The login flow re-validates any
+    // of these against the Copilot token exchange before trusting it.
+    let copilot_env_token = ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"]
         .iter()
         .any(|k| std::env::var(k).map(|v| !v.trim().is_empty()).unwrap_or(false));
+    let copilot_gh_user = github_cli_signed_in_user();
 
     let copilot_detail = if copilot_has_key {
         Some("Official Rust copilot-sdk (Vault token configured)".to_string())
     } else if copilot_env_token {
         Some("Official Rust copilot-sdk (GitHub token in environment)".to_string())
+    } else if let Some(user) = copilot_gh_user.as_ref() {
+        Some(format!(
+            "Official Rust copilot-sdk (GitHub CLI signed in as {user}; Copilot reuses that sign-in)"
+        ))
     } else if let Some(gh) = gh_bin.as_ref() {
         Some(format!(
-            "Official Rust copilot-sdk — add github_copilot_token in Vault or sign in with `gh auth login` (gh: {})",
+            "Official Rust copilot-sdk — sign in with GitHub in one click, no token to copy (gh: {})",
             gh.display()
         ))
     } else {
         Some(
-            "Official Rust copilot-sdk — add github_copilot_token in Vault".to_string(),
+            "Official Rust copilot-sdk — sign in with GitHub in one click, no token to copy".to_string(),
         )
     };
 
     // Copilot's runtime needs a credential, not a download: it is linked into the
-    // daemon. A resolvable `gh` binary is *not* proof of a usable credential —
-    // `gh` may hold an installation token Copilot rejects — so only an explicit
-    // Vault token or an environment token marks the provider ready. Otherwise the
-    // UI asks for a token instead of offering an install that does not exist.
-    let copilot_needs_auth = !copilot_has_key && !copilot_env_token;
+    // daemon. A resolvable gh binary alone is *not* proof of a usable credential
+    // (it may hold an installation token Copilot rejects), but a signed-in gh
+    // account with a user token is: github_cli_signed_in_user rejects ghs_ tokens.
+    // Otherwise the UI offers GitHub device sign-in instead of a token paste.
+    let copilot_needs_auth = !copilot_has_key && !copilot_env_token && copilot_gh_user.is_none();
 
     let entries = vec![
         ProviderCatalogEntry {
@@ -262,6 +290,10 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
             default_model: Some("deepseek-v4.1-flash:free".to_string()),
             install_kind: None,
             install_command: None,
+            cli_version: None,
+            latest_cli_version: None,
+            update_available: false,
+            update_command: None,
         },
         ProviderCatalogEntry {
             setup_step: ProviderSetupStep::default(),
@@ -272,16 +304,17 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
             acp_preset: Some(AcpPreset::OpenCode),
             auth_kind: ProviderAuthKind::AcpCli,
             default_base_url: None,
-            vault_key_name: None,
-            has_vault_key: false,
+            vault_key_name: Some("opencode_api_key".to_string()),
+            has_vault_key: opencode_has_vault_key,
             available: opencode_bin.is_some(),
-            status_detail: Some(match opencode_bin {
-                Some(p) => format!("Detected: {}", p.display()),
-                None => "opencode CLI not found on PATH".to_string(),
-            }),
+            status_detail: Some(opencode_detail),
             default_model: Some("auto".to_string()),
             install_kind: None,
             install_command: None,
+            cli_version: opencode_cli_version.clone(),
+            latest_cli_version: None,
+            update_available: false,
+            update_command: None,
         },
         ProviderCatalogEntry {
             setup_step: ProviderSetupStep::default(),
@@ -302,6 +335,10 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
             default_model: Some("auto".to_string()),
             install_kind: None,
             install_command: None,
+            cli_version: None,
+            latest_cli_version: None,
+            update_available: false,
+            update_command: None,
         },
         ProviderCatalogEntry {
             setup_step: ProviderSetupStep::default(),
@@ -319,6 +356,10 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
             default_model: Some("auto".to_string()),
             install_kind: None,
             install_command: None,
+            cli_version: None,
+            latest_cli_version: None,
+            update_available: false,
+            update_command: None,
         },
         ProviderCatalogEntry {
             setup_step: ProviderSetupStep::default(),
@@ -340,6 +381,10 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
             default_model: Some("gpt-4o".to_string()),
             install_kind: None,
             install_command: None,
+            cli_version: None,
+            latest_cli_version: None,
+            update_available: false,
+            update_command: None,
         },
         ProviderCatalogEntry {
             setup_step: ProviderSetupStep::default(),
@@ -361,6 +406,10 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
             default_model: Some("claude-sonnet-4-20250514".to_string()),
             install_kind: None,
             install_command: None,
+            cli_version: None,
+            latest_cli_version: None,
+            update_available: false,
+            update_command: None,
         },
         ProviderCatalogEntry {
             setup_step: ProviderSetupStep::default(),
@@ -378,33 +427,75 @@ pub fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
             default_model: Some("mock-default".to_string()),
             install_kind: None,
             install_command: None,
+            cli_version: None,
+            latest_cli_version: None,
+            update_available: false,
+            update_command: None,
         },
     ];
 
+    let mut entries: Vec<ProviderCatalogEntry> =
+        entries.into_iter().map(apply_setup_state).collect();
+
+    // Generic CLI update enrichment: every rail with an install spec whose
+    // binary is present gets its installed version, the newest upstream
+    // version, and -- when behind -- an actionable update. The update is
+    // advertised through the existing install fields (kind/command) so the
+    // UI can reuse its Install button for Update, plus the dedicated
+    // update_command. Rails without a spec (API-key/SDK/mock) are skipped.
+    for entry in &mut entries {
+        let Some(spec) = super::install::install_spec(&entry.id) else {
+            continue;
+        };
+        if !spec.is_installed() {
+            continue;
+        }
+        if entry.cli_version.is_none() {
+            entry.cli_version = cli_version(spec.binary);
+        }
+        entry.latest_cli_version = latest_cli_version(&entry.id).await;
+        let installed_version = entry.cli_version.clone();
+        let latest_version = entry.latest_cli_version.clone();
+        if let (Some(installed), Some(latest)) = (installed_version, latest_version) {
+            if version_is_newer(&installed, &latest) {
+                let update_command = spec
+                    .upgrade_command
+                    .clone()
+                    .unwrap_or_else(|| spec.command_display.clone());
+                entry.update_available = true;
+                entry.install_kind = Some(spec.kind);
+                entry.install_command = Some(update_command.clone());
+                entry.update_command = Some(update_command);
+            }
+        }
+    }
+
     entries
-        .into_iter()
-        .map(apply_setup_state)
-        .collect()
 }
 
 fn apply_setup_state(mut entry: ProviderCatalogEntry) -> ProviderCatalogEntry {
     match entry.id.as_str() {
         "acp_opencode" => {
+            // A freshly installed opencode is Ready on the free tier with
+            // no sign-in: free models are listed without auth. Presence of
+            // the binary is enough; the models probe only appends a warning.
             let has_bin = resolve_cli_binary("opencode").is_some();
-            entry.device_sign_in_available = has_bin;
+            entry.device_sign_in_available = false;
             if !has_bin {
                 entry.available = false;
                 entry.setup_step = ProviderSetupStep::InstallCli;
-            } else if opencode_lists_models() {
+            } else {
                 entry.available = true;
                 entry.setup_step = ProviderSetupStep::Ready;
-            } else {
-                entry.available = false;
-                entry.setup_step = ProviderSetupStep::DeviceSignIn;
-                entry.status_detail = Some(
-                    "opencode detected but no models are reachable yet — sign in or retry"
-                        .to_string(),
-                );
+                if !opencode_lists_models() {
+                    let warning = "warning: opencode models returned no models yet (the free tier may still be provisioning)";
+                    let detail = entry.status_detail.take().unwrap_or_default();
+                    entry.status_detail = Some(if detail.is_empty() {
+                        warning.to_string()
+                    } else {
+                        format!("{detail} - {warning}")
+                    });
+                }
             }
         }
         "acp_antigravity" => {
@@ -428,11 +519,13 @@ fn apply_setup_state(mut entry: ProviderCatalogEntry) -> ProviderCatalogEntry {
             }
         }
         "copilot_sdk" => {
-            entry.device_sign_in_available = false;
+            // The daemon can run the GitHub device flow itself, so sign-in is
+            // always available; pasting a Vault token stays as the fallback.
+            entry.device_sign_in_available = !entry.available;
             entry.setup_step = if entry.available {
                 ProviderSetupStep::Ready
             } else {
-                ProviderSetupStep::VaultToken
+                ProviderSetupStep::DeviceSignIn
             };
         }
         _ => {

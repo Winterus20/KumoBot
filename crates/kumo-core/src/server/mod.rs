@@ -501,7 +501,7 @@ use crate::provider::{MockProvider, MockTurn};
 
         let state = AppState {
             db,
-            vault,
+            vault: vault.clone(),
             approval_gate,
             plugin_manager,
             memory,
@@ -509,7 +509,7 @@ use crate::provider::{MockProvider, MockTurn};
             agent_loop,
             mcp_manager,
             external_agents,
-            provider_login: ProviderLoginManager::new(),
+            provider_login: ProviderLoginManager::new(vault),
             event_tx,
             started_at: Instant::now(),
             ui_dist_dir,
@@ -992,7 +992,7 @@ use crate::provider::{MockProvider, MockTurn};
                     .uri("/api/providers/login")
                     .header("content-type", "application/json")
                     .body(Body::from(
-                        serde_json::to_vec(&json!({ "rail_id": "copilot_sdk" })).unwrap(),
+                        serde_json::to_vec(&json!({ "rail_id": "token_harbor" })).unwrap(),
                     ))
                     .unwrap(),
             )
@@ -1024,7 +1024,7 @@ use crate::provider::{MockProvider, MockTurn};
                 assert_eq!(entry.install_kind, Some(ProviderInstallKind::Automatic));
                 assert_eq!(
                     entry.install_command.as_deref(),
-                    Some("npm install -g opencode-ai")
+                    Some("npm install -g @opencode/cli")
                 );
             }
             if entry.id == "acp_antigravity" && entry.setup_step == ProviderSetupStep::InstallCli
@@ -1045,7 +1045,17 @@ use crate::provider::{MockProvider, MockTurn};
                 );
                 assert!(entry.install_kind.is_none());
             }
-            if entry.available || entry.setup_step != ProviderSetupStep::InstallCli {
+            if entry.id == "acp_opencode" {
+                assert!(
+                    !entry.device_sign_in_available,
+                    "opencode must not advertise device sign-in (the free tier needs no auth)"
+                );
+            }
+            // A ready entry may still carry install fields when an update is
+            // available: the UI reuses them for its Update button.
+            if !entry.update_available
+                && (entry.available || entry.setup_step != ProviderSetupStep::InstallCli)
+            {
                 assert!(
                     entry.install_kind.is_none(),
                     "{} should not advertise an install when setup_step is {:?}",

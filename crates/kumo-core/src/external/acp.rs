@@ -649,16 +649,16 @@ pub async fn probe_acp_models(
     preset: AcpPreset,
     cfg: Option<&ProviderConfig>,
     cwd: &Path,
+    env: &BTreeMap<String, String>,
 ) -> ExternalResult<Vec<ProviderModelInfo>> {
     let abs_cwd = normalize_absolute_cwd(cwd);
     let (binary, args) = build_acp_command(preset, cfg)?;
-    let env = BTreeMap::new();
     let client = AcpClient::spawn(
         format!("probe-{preset:?}"),
         &binary,
         &args,
         Some(&abs_cwd),
-        &env,
+        env,
         None,
         None,
     )
@@ -673,7 +673,7 @@ pub async fn probe_acp_models(
     }
 
     if preset == AcpPreset::OpenCode {
-        if let Ok(cli_models) = probe_opencode_cli_models(&binary, &abs_cwd).await {
+        if let Ok(cli_models) = probe_opencode_cli_models(&binary, &abs_cwd, env).await {
             if !cli_models.is_empty() {
                 return Ok(cli_models);
             }
@@ -688,18 +688,18 @@ pub async fn probe_acp_model_efforts(
     preset: AcpPreset,
     cfg: Option<&ProviderConfig>,
     cwd: &Path,
+    env: &BTreeMap<String, String>,
     model_id: &str,
 ) -> ExternalResult<ProviderModelInfo> {
     let abs_cwd = normalize_absolute_cwd(cwd);
     let model_trimmed = model_id.trim();
     let (binary, args) = build_acp_command(preset, cfg)?;
-    let env = BTreeMap::new();
     let client = AcpClient::spawn(
         format!("probe-effort-{preset:?}"),
         &binary,
         &args,
         Some(&abs_cwd),
-        &env,
+        env,
         None,
         None,
     )
@@ -769,9 +769,11 @@ pub async fn probe_acp_model_efforts(
 async fn probe_opencode_cli_models(
     binary: &Path,
     cwd: &Path,
+    env: &BTreeMap<String, String>,
 ) -> ExternalResult<Vec<ProviderModelInfo>> {
     let args = vec!["models".to_string()];
     let mut cmd = build_os_command(binary, &args);
+    cmd.envs(env);
     cmd.current_dir(cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

@@ -347,6 +347,11 @@ impl CopilotSdkManager {
         let mut opts = ClientOptions::new(ClientMode::CodingAgent);
         if let Some(tok) = token {
             opts = opts.with_github(|g| g.with_token(tok));
+        } else {
+            // No Vault token: fall back to the signed-in user, matching the
+            // SDK default (stored copilot CLI credentials, then env tokens
+            // COPILOT_GITHUB_TOKEN / GH_TOKEN / GITHUB_TOKEN, then gh auth).
+            opts = opts.with_github(|g| g.with_use_logged_in_user(true));
         }
 
         let started = Client::start(opts).await.map_err(|e| {
@@ -678,7 +683,7 @@ impl CopilotSdkManager {
             }
         }
 
-        for env_key in ["GITHUB_TOKEN", "GH_TOKEN"] {
+        for env_key in ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"] {
             if let Ok(val) = std::env::var(env_key) {
                 let trimmed = val.trim().to_string();
                 if !trimmed.is_empty() {
@@ -834,7 +839,7 @@ impl CopilotSdkManager {
                 } else {
                     status
                         .status_message
-                        .or_else(|| Some("Copilot SDK is not authenticated; run `gh auth login` or store `github_copilot_token` in Vault".to_string()))
+                        .or_else(|| Some("Copilot SDK is not authenticated: use Sign in with GitHub on the Providers page, install/sign in to the GitHub CLI (gh auth login), or store github_copilot_token in the Vault".to_string()))
                 };
                 ProviderTestResponse {
                     ok: status.is_authenticated,

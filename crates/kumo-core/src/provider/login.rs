@@ -1,5 +1,5 @@
 //! Whitelisted interactive login sessions for provider CLIs (OpenCode device
-//! flow, Antigravity OAuth code paste).
+//! flow, Antigravity OAuth code paste, Muse device flow).
 
 use std::collections::HashMap;
 use std::process::Stdio;
@@ -8,33 +8,61 @@ use std::time::{Duration, Instant};
 
 use kumo_proto::{
     ProviderLoginAction, ProviderLoginPhase, ProviderLoginRequest, ProviderLoginResponse,
-    ProviderSetupStep,
+    ProviderSetupStep, SetVaultKeyRequest,
 };
+use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use super::auth_probe::{antigravity_signed_in, opencode_has_auth_file, opencode_lists_models};
+use crate::security::Vault;
+
+use super::auth_probe::{antigravity_signed_in, opencode_has_auth_file};
+use super::catalog::find_first_secret;
 use super::resolve_cli_binary;
 
 const SESSION_TTL: Duration = Duration::from_secs(15 * 60);
 const READ_IDLE_FAIL: Duration = Duration::from_secs(90);
 
+// Muse device flow (RFC 8628 against github.com). The daemon polls
+// the token endpoint itself, so no CLI binary and no PTY are involved; on
+// approval the long-lived OAuth token is validated against the Copilot token
+// exchange and stored in the Vault as github_copilot_token.
+const COPILOT_DEVICE_CODE_URL: &str = "https://github.com/login/device/code";
+const COPILOT_ACCESS_TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
+const COPILOT_TOKEN_EXCHANGE_URL: &str = "https://api.github.com/copilot_internal/v2/token";
+const GITHUB_USER_URL: &str = "https://api.github.com/user";
+/// OAuth client id used when the deployment has not registered its own
+/// GitHub OAuth App. This is the well-known Copilot integration client id
+/// (the VS Code Copilot app) that Copilot token fetchers use with the
+/// read:user scope; KUMOBOT_COPILOT_OAUTH_CLIENT_ID overrides it so a
+/// deployment can use its own registered OAuth App instead.
+const COPILOT_DEFAULT_OAUTH_CLIENT_ID: &str = "Iv1.b507a08c87ecfe98";
+const COPILOT_OAUTH_CLIENT_ID_ENV: &str = "KUMOBOT_COPILOT_OAUTH_CLIENT_ID";
+
+fn copilot_oauth_client_id() -> String {
+    match std::env::var(COPILOT_OAUTH_CLIENT_ID_ENV) {
+        Ok(v) if !v.trim().is_empty() => v.trim().to_string(),
+        _ => COPILOT_DEFAULT_OAUTH_CLIENT_ID.to_string(),
+    }
+}
+
 /// Rails the login endpoint may manage. Everything else must use Vault/manual steps.
 pub fn login_rail_allowed(rail_id: &str) -> bool {
-    matches!(rail_id.trim(), "acp_opencode" | "acp_antigravity")
+    matches!(
+        rail_id.trim(),
+        "acp_opencode" | "acp_antigravity" | "copilot_sdk"
+    )
 }
 
 /// Setup step to surface right after a successful CLI install.
 pub fn setup_step_after_install(rail_id: &str) -> ProviderSetupStep {
     match rail_id.trim() {
         "acp_opencode" => {
-            if opencode_lists_models() {
-                ProviderSetupStep::Ready
-            } else {
-                ProviderSetupStep::DeviceSignIn
-            }
+            // A fresh opencode install lists free-tier models without any
+            // auth, so it is Ready immediately; no device sign-in follows.
+            ProviderSetupStep::Ready
         }
         "acp_antigravity" => {
             if antigravity_signed_in() {
@@ -43,7 +71,9 @@ pub fn setup_step_after_install(rail_id: &str) -> ProviderSetupStep {
                 ProviderSetupStep::PasteOAuthCode
             }
         }
-        "copilot_sdk" => ProviderSetupStep::VaultToken,
+        // Copilot has no CLI to install; the primary path is GitHub device
+        // sign-in. Pasting a token into the Vault stays as a fallback.
+        "copilot_sdk" => ProviderSetupStep::DeviceSignIn,
         _ => ProviderSetupStep::Ready,
     }
 }
@@ -51,18 +81,17 @@ pub fn setup_step_after_install(rail_id: &str) -> ProviderSetupStep {
 #[derive(Clone)]
 pub struct ProviderLoginManager {
     sessions: Arc<Mutex<HashMap<String, LoginSession>>>,
-}
-
-impl Default for ProviderLoginManager {
-    fn default() -> Self {
-        Self::new()
-    }
+    // Copilot device sign-in completes inside the daemon, so the manager
+    // must be able to persist the issued token into the same Vault the
+    // catalog and the SDK client read from.
+    vault: Vault,
 }
 
 impl ProviderLoginManager {
-    pub fn new() -> Self {
+    pub fn new(vault: Vault) -> Self {
         Self {
             sessions: Arc::new(Mutex::new(HashMap::new())),
+            vault,
         }
     }
 
@@ -142,6 +171,7 @@ impl ProviderLoginManager {
         match rail_id {
             "acp_opencode" => self.start_opencode().await,
             "acp_antigravity" => self.start_antigravity().await,
+            "copilot_sdk" => self.start_copilot().await,
             _ => ProviderLoginResponse {
                 ok: false,
                 session_id: None,
@@ -167,6 +197,195 @@ impl ProviderLoginManager {
                 session.kill_child().await;
             }
         }
+    }
+
+    /// Copilot sign-in, most automatic first: an existing Vault token, then
+    /// a validated environment token, then a validated gh CLI token (copied
+    /// into the Vault), and only then the GitHub device flow in the browser.
+    /// A token that fails validation never blocks the flow; it falls through
+    /// to the next option instead of producing a dead-end error.
+    async fn start_copilot(&self) -> ProviderLoginResponse {
+        if let Ok(Some(existing)) =
+            find_first_secret(&self.vault, &["github_copilot_token", "github_token"])
+        {
+            if !existing.trim().is_empty() {
+                return copilot_completed(
+                    "GitHub Copilot token is already configured in the Vault".to_string(),
+                );
+            }
+        }
+
+        // Official SDK env priority: COPILOT_GITHUB_TOKEN, then GH_TOKEN,
+        // then GITHUB_TOKEN. Env tokens stay in the environment; the SDK
+        // runtime picks them up automatically, so nothing is copied.
+        for env_key in ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"] {
+            if let Ok(val) = std::env::var(env_key) {
+                let token = val.trim();
+                if !token.is_empty() && validate_copilot_token(token).await.is_some() {
+                    return copilot_completed(format!(
+                        "GitHub token found in the {env_key} environment variable; the Copilot SDK will use it automatically"
+                    ));
+                }
+            }
+        }
+
+        // A gh sign-in on this host is the closest thing to zero-click:
+        // validate the token gh holds, then persist a copy in the Vault so
+        // the SDK client uses it deterministically. Installation tokens
+        // (ghs_) are rejected by the Copilot API and fall through.
+        if let Some(token) = gh_auth_token().await {
+            if !token.starts_with("ghs_") {
+                if let Some(login) = validate_copilot_token(&token).await {
+                    let _ = self.vault.set_secret(SetVaultKeyRequest {
+                        key_name: "github_copilot_token".to_string(),
+                        secret_value: token,
+                        provider_hint: Some("copilot_sdk".to_string()),
+                    });
+                    return copilot_completed(format!(
+                        "Signed in as {login} via the GitHub CLI (gh); token saved to the Vault"
+                    ));
+                }
+            }
+        }
+
+        self.start_copilot_device_flow().await
+    }
+
+    async fn start_copilot_device_flow(&self) -> ProviderLoginResponse {
+        let client_id = copilot_oauth_client_id();
+        let client = match reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+        {
+            Ok(c) => c,
+            Err(err) => {
+                return ProviderLoginResponse {
+                    ok: false,
+                    session_id: None,
+                    phase: ProviderLoginPhase::Failed,
+                    authorization_url: None,
+                    user_code: None,
+                    setup_step: ProviderSetupStep::DeviceSignIn,
+                    detail: None,
+                    error: Some(format!("failed to build GitHub HTTP client: {err}")),
+                };
+            }
+        };
+
+        let send = client
+            .post(COPILOT_DEVICE_CODE_URL)
+            .header("Accept", "application/json")
+            .header("User-Agent", "GitHubCopilotChat/0.26.7")
+            .json(&serde_json::json!({
+                "client_id": client_id,
+                "scope": "read:user"
+            }))
+            .send()
+            .await;
+        let resp = match send {
+            Ok(r) => r,
+            Err(err) => {
+                return ProviderLoginResponse {
+                    ok: false,
+                    session_id: None,
+                    phase: ProviderLoginPhase::Failed,
+                    authorization_url: None,
+                    user_code: None,
+                    setup_step: ProviderSetupStep::DeviceSignIn,
+                    detail: None,
+                    error: Some(format!(
+                        "Could not reach GitHub to start sign-in: {err}. Check the daemon network connection and try again."
+                    )),
+                };
+            }
+        };
+        let status = resp.status();
+        if !status.is_success() {
+            return ProviderLoginResponse {
+                ok: false,
+                session_id: None,
+                phase: ProviderLoginPhase::Failed,
+                authorization_url: None,
+                user_code: None,
+                setup_step: ProviderSetupStep::DeviceSignIn,
+                detail: None,
+                error: Some(format!(
+                    "GitHub device-code endpoint returned HTTP {}; try again in a moment.",
+                    status.as_u16()
+                )),
+            };
+        }
+        let body: Value = match resp.json().await {
+            Ok(b) => b,
+            Err(err) => {
+                return ProviderLoginResponse {
+                    ok: false,
+                    session_id: None,
+                    phase: ProviderLoginPhase::Failed,
+                    authorization_url: None,
+                    user_code: None,
+                    setup_step: ProviderSetupStep::DeviceSignIn,
+                    detail: None,
+                    error: Some(format!("GitHub returned an unreadable device-code response: {err}")),
+                };
+            }
+        };
+
+        let device_code = body.get("device_code").and_then(Value::as_str).unwrap_or_default().to_string();
+        let user_code = body.get("user_code").and_then(Value::as_str).unwrap_or_default().to_string();
+        let verification_url = body
+            .get("verification_uri_complete")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .or_else(|| body.get("verification_uri").and_then(Value::as_str))
+            .unwrap_or_default()
+            .to_string();
+        if device_code.is_empty() || user_code.is_empty() || verification_url.is_empty() {
+            return ProviderLoginResponse {
+                ok: false,
+                session_id: None,
+                phase: ProviderLoginPhase::Failed,
+                authorization_url: None,
+                user_code: None,
+                setup_step: ProviderSetupStep::DeviceSignIn,
+                detail: None,
+                error: Some(
+                    "GitHub did not return a usable device code. Try again in a moment.".to_string(),
+                ),
+            };
+        }
+        let interval = body.get("interval").and_then(Value::as_u64).unwrap_or(5).max(1);
+
+        let session_id = Uuid::new_v4().to_string();
+        let session = LoginSession {
+            rail_id: "copilot_sdk".to_string(),
+            phase: ProviderLoginPhase::Pending,
+            authorization_url: Some(verification_url),
+            user_code: Some(user_code),
+            device_code: Some(device_code),
+            started_at: Instant::now(),
+            child: None,
+            agy_stdin: None,
+            detail: Some(
+                "Open the GitHub URL, enter the device code, and approve access. KumoBot detects completion automatically; there is no token to copy or paste."
+                    .to_string(),
+            ),
+            error: None,
+        };
+        {
+            let mut guard = self.sessions.lock().await;
+            guard.insert(session_id.clone(), session);
+        }
+
+        tokio::spawn(poll_copilot_device_flow(
+            Arc::clone(&self.sessions),
+            self.vault.clone(),
+            session_id.clone(),
+            client_id,
+            interval,
+        ));
+
+        self.status("copilot_sdk", Some(session_id)).await
     }
 
     async fn start_opencode(&self) -> ProviderLoginResponse {
@@ -222,6 +441,7 @@ impl ProviderLoginManager {
             phase: ProviderLoginPhase::Pending,
             authorization_url: None,
             user_code: None,
+            device_code: None,
             started_at: Instant::now(),
             child: Some(child),
             agy_stdin: None,
@@ -298,6 +518,7 @@ impl ProviderLoginManager {
             phase: ProviderLoginPhase::Pending,
             authorization_url: None,
             user_code: None,
+            device_code: None,
             started_at: Instant::now(),
             child: Some(child),
             agy_stdin: None,
@@ -386,6 +607,7 @@ impl ProviderLoginManager {
                 match rail_id {
                     "acp_opencode" => ProviderSetupStep::DeviceSignIn,
                     "acp_antigravity" => ProviderSetupStep::PasteOAuthCode,
+                    "copilot_sdk" => ProviderSetupStep::DeviceSignIn,
                     _ => ProviderSetupStep::Ready,
                 }
             },
@@ -449,7 +671,10 @@ impl ProviderLoginManager {
                 user_code: None,
                 setup_step: ProviderSetupStep::PasteOAuthCode,
                 detail: None,
-                error: Some("code submission is only supported for Antigravity".to_string()),
+                error: Some(
+                    "No code paste is needed for this provider: finish the browser sign-in and the daemon polls until it completes."
+                        .to_string(),
+                ),
             };
         }
 
@@ -527,6 +752,8 @@ struct LoginSession {
     phase: ProviderLoginPhase,
     authorization_url: Option<String>,
     user_code: Option<String>,
+    // GitHub device flow only: polled by a background task, never exposed.
+    device_code: Option<String>,
     started_at: Instant,
     child: Option<Child>,
     agy_stdin: Option<tokio::process::ChildStdin>,
@@ -586,6 +813,263 @@ impl LoginSession {
             self.phase = ProviderLoginPhase::Failed;
             self.error = Some("Login timed out".to_string());
             self.kill_child().await;
+        }
+    }
+}
+
+fn copilot_completed(detail: String) -> ProviderLoginResponse {
+    ProviderLoginResponse {
+        ok: true,
+        session_id: None,
+        phase: ProviderLoginPhase::Completed,
+        authorization_url: None,
+        user_code: None,
+        setup_step: ProviderSetupStep::Ready,
+        detail: Some(detail),
+        error: None,
+    }
+}
+
+/// The token the GitHub CLI holds for its signed-in account, if any.
+async fn gh_auth_token() -> Option<String> {
+    let binary = resolve_cli_binary("gh")?;
+    let output = Command::new(binary).args(["auth", "token"]).output().await.ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (!token.is_empty()).then_some(token)
+}
+
+/// Proves a GitHub token is usable for Copilot: the short-lived Copilot
+/// token exchange must succeed (HTTP 200), which also implies the account
+/// has an active Copilot entitlement. Returns the account login when GitHub
+/// reports it, for display in the completion detail.
+async fn validate_copilot_token(token: &str) -> Option<String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .ok()?;
+    let exchanged = client
+        .get(COPILOT_TOKEN_EXCHANGE_URL)
+        .bearer_auth(token.trim())
+        .header("Accept", "application/json")
+        .header("User-Agent", "GitHubCopilotChat/0.26.7")
+        .header("Editor-Version", "vscode/1.99.3")
+        .header("Editor-Plugin-Version", "copilot-chat/0.26.7")
+        .header("Copilot-Integration-Id", "vscode-chat")
+        .send()
+        .await
+        .ok()?;
+    if !exchanged.status().is_success() {
+        return None;
+    }
+    let _: Value = exchanged.json().await.ok()?;
+
+    let login = match client
+        .get(GITHUB_USER_URL)
+        .bearer_auth(token.trim())
+        .header("Accept", "application/vnd.github+json")
+        .header("User-Agent", "KumoBot")
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => resp
+            .json::<Value>()
+            .await
+            .ok()
+            .and_then(|b| b.get("login").and_then(Value::as_str).map(str::to_string)),
+        _ => None,
+    };
+    Some(login.unwrap_or_else(|| "your GitHub account".to_string()))
+}
+
+#[derive(Debug, PartialEq)]
+enum CopilotPoll {
+    Token(String),
+    Pending,
+    SlowDown,
+    Failed(String),
+}
+
+/// Maps one GitHub token-endpoint response onto the poll loop outcomes.
+/// GitHub answers authorization_pending while the user is in the browser and
+/// access_denied / expired_token when the flow can never succeed.
+fn classify_copilot_token_poll(body: &Value) -> CopilotPoll {
+    if let Some(token) = body
+        .get("access_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        return CopilotPoll::Token(token.to_string());
+    }
+    match body.get("error").and_then(Value::as_str) {
+        Some("authorization_pending") | None => CopilotPoll::Pending,
+        Some("slow_down") => CopilotPoll::SlowDown,
+        Some("access_denied") => CopilotPoll::Failed(
+            "GitHub sign-in was denied. Start sign-in again and approve access to continue."
+                .to_string(),
+        ),
+        Some("expired_token") => CopilotPoll::Failed(
+            "The GitHub device code expired before it was approved. Start sign-in again."
+                .to_string(),
+        ),
+        Some(other) => CopilotPoll::Failed(format!(
+            "GitHub sign-in failed ({other}). Start sign-in again."
+        )),
+    }
+}
+
+async fn set_copilot_session_phase(
+    sessions: &Arc<SessionMap>,
+    session_id: &str,
+    phase: ProviderLoginPhase,
+    detail: Option<String>,
+    error: Option<String>,
+) {
+    let mut guard = sessions.lock().await;
+    if let Some(session) = guard.get_mut(session_id) {
+        // A cancel removes the session, so a still-pending phase here means
+        // nobody owns the session anymore; never resurrect a finished one.
+        if session.phase == ProviderLoginPhase::Pending {
+            session.phase = phase;
+            session.detail = detail;
+            session.error = error;
+        }
+    }
+}
+
+/// Background poller for one Copilot device-flow session. Runs until GitHub
+/// issues a token, the user denies or lets the code expire, or the session
+/// TTL passes; the UI only polls status and never holds this loop open.
+async fn poll_copilot_device_flow(
+    sessions: Arc<SessionMap>,
+    vault: Vault,
+    session_id: String,
+    client_id: String,
+    initial_interval: u64,
+) {
+    let client = match reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => return,
+    };
+    let mut interval = initial_interval.max(1);
+    let deadline = Instant::now() + SESSION_TTL;
+
+    loop {
+        let device_code = {
+            let guard = sessions.lock().await;
+            match guard.get(&session_id) {
+                Some(s) if s.phase == ProviderLoginPhase::Pending => s.device_code.clone(),
+                _ => return,
+            }
+        };
+        let Some(device_code) = device_code else {
+            return;
+        };
+        if Instant::now() >= deadline {
+            set_copilot_session_phase(
+                &sessions,
+                &session_id,
+                ProviderLoginPhase::Failed,
+                None,
+                Some(
+                    "Timed out waiting for GitHub approval. Start sign-in again."
+                        .to_string(),
+                ),
+            )
+            .await;
+            return;
+        }
+        tokio::time::sleep(Duration::from_secs(interval)).await;
+
+        let send = client
+            .post(COPILOT_ACCESS_TOKEN_URL)
+            .header("Accept", "application/json")
+            .header("User-Agent", "GitHubCopilotChat/0.26.7")
+            .json(&serde_json::json!({
+                "client_id": client_id,
+                "device_code": device_code,
+                "grant_type": "urn:ietf:params:oauth:grant-type:device_code"
+            }))
+            .send()
+            .await;
+        let body: Value = match send {
+            Ok(resp) if resp.status().is_success() => match resp.json().await {
+                Ok(b) => b,
+                Err(_) => continue,
+            },
+            // Transient network failure: the deadline above bounds the loop.
+            _ => continue,
+        };
+
+        match classify_copilot_token_poll(&body) {
+            CopilotPoll::Pending => continue,
+            CopilotPoll::SlowDown => interval += 5,
+            CopilotPoll::Failed(message) => {
+                set_copilot_session_phase(
+                    &sessions,
+                    &session_id,
+                    ProviderLoginPhase::Failed,
+                    None,
+                    Some(message),
+                )
+                .await;
+                return;
+            }
+            CopilotPoll::Token(token) => {
+                match validate_copilot_token(&token).await {
+                    Some(login) => {
+                        match vault.set_secret(SetVaultKeyRequest {
+                            key_name: "github_copilot_token".to_string(),
+                            secret_value: token,
+                            provider_hint: Some("copilot_sdk".to_string()),
+                        }) {
+                            Ok(_) => {
+                                set_copilot_session_phase(
+                                    &sessions,
+                                    &session_id,
+                                    ProviderLoginPhase::Completed,
+                                    Some(format!(
+                                        "Signed in as {login} with GitHub; Copilot token saved to the Vault."
+                                    )),
+                                    None,
+                                )
+                                .await;
+                            }
+                            Err(err) => {
+                                set_copilot_session_phase(
+                                    &sessions,
+                                    &session_id,
+                                    ProviderLoginPhase::Failed,
+                                    None,
+                                    Some(format!(
+                                        "GitHub sign-in succeeded but the token could not be saved to the Vault: {err}"
+                                    )),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                    None => {
+                        set_copilot_session_phase(
+                            &sessions,
+                            &session_id,
+                            ProviderLoginPhase::Failed,
+                            None,
+                            Some(
+                                "GitHub sign-in was approved, but the issued token was rejected: this GitHub account has no active Muse subscription, or Copilot is disabled for it by organization policy. Visit https://github.com/settings/copilot, enable Copilot, then sign in again."
+                                    .to_string(),
+                            ),
+                        )
+                        .await;
+                    }
+                }
+                return;
+            }
         }
     }
 }
@@ -846,10 +1330,16 @@ mod tests {
 
     #[test]
     fn setup_step_after_install_matches_rail_auth_shape() {
-        // Copilot never installs a CLI — install response still points at Vault.
+        // Copilot never installs a CLI; the next step is GitHub device sign-in
+        // (pasting a Vault token remains a fallback in the UI).
         assert_eq!(
             setup_step_after_install("copilot_sdk"),
-            ProviderSetupStep::VaultToken
+            ProviderSetupStep::DeviceSignIn
+        );
+        // opencode needs no sign-in after install: the free tier is ready.
+        assert_eq!(
+            setup_step_after_install("acp_opencode"),
+            ProviderSetupStep::Ready
         );
         assert_eq!(
             setup_step_after_install("token_harbor"),
@@ -858,10 +1348,45 @@ mod tests {
     }
 
     #[test]
+    fn classify_copilot_token_poll_maps_github_responses() {
+        use serde_json::json;
+        assert_eq!(
+            classify_copilot_token_poll(&json!({"access_token": "gho_x"})),
+            CopilotPoll::Token("gho_x".to_string())
+        );
+        assert_eq!(
+            classify_copilot_token_poll(&json!({"error": "authorization_pending"})),
+            CopilotPoll::Pending
+        );
+        assert_eq!(classify_copilot_token_poll(&json!({})), CopilotPoll::Pending);
+        assert_eq!(
+            classify_copilot_token_poll(&json!({"error": "slow_down"})),
+            CopilotPoll::SlowDown
+        );
+        assert!(matches!(
+            classify_copilot_token_poll(&json!({"error": "access_denied"})),
+            CopilotPoll::Failed(_)
+        ));
+        assert!(matches!(
+            classify_copilot_token_poll(&json!({"error": "expired_token"})),
+            CopilotPoll::Failed(_)
+        ));
+    }
+
+    #[test]
+    fn copilot_oauth_client_id_prefers_env_override() {
+        // The default is the well-known Copilot integration client id; the
+        // env override path is exercised by setting a real value here.
+        std::env::set_var(COPILOT_OAUTH_CLIENT_ID_ENV, "Ov-test-client");
+        assert_eq!(copilot_oauth_client_id(), "Ov-test-client");
+        std::env::remove_var(COPILOT_OAUTH_CLIENT_ID_ENV);
+        assert_eq!(copilot_oauth_client_id(), COPILOT_DEFAULT_OAUTH_CLIENT_ID);
+    }
+    #[test]
     fn login_whitelist_is_closed() {
         assert!(login_rail_allowed("acp_opencode"));
         assert!(login_rail_allowed("acp_antigravity"));
-        assert!(!login_rail_allowed("copilot_sdk"));
+        assert!(login_rail_allowed("copilot_sdk"));
         assert!(!login_rail_allowed("token_harbor"));
     }
 }

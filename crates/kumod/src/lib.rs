@@ -429,7 +429,7 @@ pub async fn bootstrap_state(
 
     let state = AppState {
         db,
-        vault,
+        vault: vault.clone(),
         approval_gate,
         plugin_manager,
         memory,
@@ -437,7 +437,7 @@ pub async fn bootstrap_state(
         agent_loop,
         mcp_manager,
         external_agents,
-        provider_login: kumo_core::provider::ProviderLoginManager::new(),
+        provider_login: kumo_core::provider::ProviderLoginManager::new(vault),
         event_tx,
         started_at: Instant::now(),
         ui_dist_dir,

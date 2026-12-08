@@ -17,4 +17,21 @@ install_kind: ProviderInstallKind | null,
 /**
  * Human-readable install command, shown verbatim in the UI.
  */
-install_command: string | null, };
+install_command: string | null, 
+/**
+ * Installed CLI version as reported by the binary itself (e.g. `2.4.5`);
+ * `None` when the CLI is missing or its version could not be read.
+ */
+cli_version: string | null, 
+/**
+ * Newest upstream CLI version, when the daemon could determine it.
+ */
+latest_cli_version: string | null, 
+/**
+ * `true` when [Self::cli_version] is behind [Self::latest_cli_version].
+ */
+update_available: boolean, 
+/**
+ * Human-readable update command, shown verbatim in the UI.
+ */
+update_command: string | null, };

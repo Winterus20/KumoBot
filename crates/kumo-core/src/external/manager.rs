@@ -26,6 +26,7 @@ const ACP_PERMISSION_TIMEOUT: Duration = Duration::from_secs(300);
 /// Coordinates all external agent runtimes (ACP stdio CLIs and GitHub Copilot SDK).
 #[derive(Clone)]
 pub struct ExternalAgentManager {
+    vault: Vault,
     approval_gate: ApprovalGate,
     workspace_root: PathBuf,
     copilot: CopilotSdkManager,
@@ -60,8 +61,9 @@ impl ExternalAgentManager {
         approval_gate: ApprovalGate,
         workspace_root: impl Into<PathBuf>,
     ) -> Self {
-        let copilot = CopilotSdkManager::new(vault, approval_gate.clone());
+        let copilot = CopilotSdkManager::new(vault.clone(), approval_gate.clone());
         Self {
+            vault,
             approval_gate,
             workspace_root: normalize_absolute_cwd(&workspace_root.into()),
             copilot,
@@ -72,6 +74,23 @@ impl ExternalAgentManager {
 
     pub fn copilot(&self) -> &CopilotSdkManager {
         &self.copilot
+    }
+
+    /// Extra environment for an ACP child process. OpenCode's Zen and Go
+    /// share one console API key, and opencode v2 ignores auth.json edits
+    /// after its one-time DB import, so the Vault copy is injected as
+    /// OPENCODE_API_KEY for OpenCode turns instead of writing files.
+    fn acp_env(&self, preset: AcpPreset) -> BTreeMap<String, String> {
+        let mut env = BTreeMap::new();
+        if preset == AcpPreset::OpenCode {
+            if let Ok(Some(secret)) = self.vault.get_secret("opencode_api_key") {
+                let key = secret.trim();
+                if !key.is_empty() {
+                    env.insert("OPENCODE_API_KEY".to_string(), key.to_string());
+                }
+            }
+        }
+        env
     }
 
     fn resolve_working_dir(&self, cfg: Option<&ProviderConfig>) -> PathBuf {
@@ -128,7 +147,7 @@ impl ExternalAgentManager {
                     timeout: ACP_PERMISSION_TIMEOUT,
                 };
 
-                let env = BTreeMap::new();
+                let env = self.acp_env(preset);
                 let client = AcpClient::spawn(
                     format!("acp-{preset:?}"),
                     &binary,
@@ -211,7 +230,8 @@ impl ExternalAgentManager {
         cfg: Option<&ProviderConfig>,
     ) -> ExternalResult<Vec<ProviderModelInfo>> {
         let cwd = self.resolve_working_dir(cfg);
-        probe_acp_models(preset, cfg, &cwd).await
+        let env = self.acp_env(preset);
+        probe_acp_models(preset, cfg, &cwd, &env).await
     }
 
     pub async fn probe_acp_model_efforts(
@@ -221,7 +241,8 @@ impl ExternalAgentManager {
         model_id: &str,
     ) -> ExternalResult<ProviderModelInfo> {
         let cwd = self.resolve_working_dir(cfg);
-        probe_acp_model_efforts(preset, cfg, &cwd, model_id).await
+        let env = self.acp_env(preset);
+        probe_acp_model_efforts(preset, cfg, &cwd, &env, model_id).await
     }
 
     pub async fn list_copilot_models(&self) -> ExternalResult<Vec<ProviderModelInfo>> {
@@ -235,7 +256,8 @@ impl ExternalAgentManager {
     ) -> ProviderTestResponse {
         let started = Instant::now();
         let cwd = self.resolve_working_dir(cfg);
-        match probe_acp_models(preset, cfg, &cwd).await {
+        let env = self.acp_env(preset);
+        match probe_acp_models(preset, cfg, &cwd, &env).await {
             Ok(models) => ProviderTestResponse {
                 ok: true,
                 latency_ms: started.elapsed().as_millis() as u64,

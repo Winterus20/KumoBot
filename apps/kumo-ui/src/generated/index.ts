@@ -36,6 +36,7 @@ export type { PluginSummary } from "./PluginSummary";
 export type { ProviderAuthKind } from "./ProviderAuthKind";
 export type { ProviderCatalogEntry } from "./ProviderCatalogEntry";
 export type { ProviderConfig } from "./ProviderConfig";
+export type { ProviderInstallAction } from "./ProviderInstallAction";
 export type { ProviderInstallKind } from "./ProviderInstallKind";
 export type { ProviderInstallRequest } from "./ProviderInstallRequest";
 export type { ProviderInstallResponse } from "./ProviderInstallResponse";

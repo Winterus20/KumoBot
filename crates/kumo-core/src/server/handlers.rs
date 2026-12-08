@@ -8,8 +8,9 @@ use kumo_proto::{
     AcpPreset, ApprovalRequest, ApprovalStatus, BotProfile, CreateBotRequest, CreateSessionRequest,
     DecideApprovalRequest, DecideApprovalResponse, EventEnvelope, McpServerConfig,
     McpServerSummary, MessageDto, PluginLogEntry, PluginSummary, ProviderCatalogEntry,
-    ProviderInstallRequest, ProviderInstallResponse, ProviderKind, ProviderLoginRequest,
-    ProviderLoginResponse, ProviderModelInfo, ProviderTestRequest, ProviderTestResponse,
+    ProviderInstallRequest, ProviderInstallResponse, ProviderKind, ProviderLoginPhase,
+    ProviderLoginRequest, ProviderLoginResponse, ProviderModelInfo, ProviderTestRequest,
+    ProviderTestResponse,
     QuotaSummary, SendMessageRequest, SendMessageResponse, SessionSummary, SetVaultKeyRequest,
     TelemetrySummary, UiActionRequest, UiActionResponse, UiPanel, UpdateBotRequest, VaultKeyEntry,
 };
@@ -477,7 +478,7 @@ fn provider_setup_error(message: impl Into<String>) -> ApiError {
 pub async fn list_providers(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<ProviderCatalogEntry>>, ApiError> {
-    Ok(Json(build_provider_catalog(&state.vault)))
+    Ok(Json(build_provider_catalog(&state.vault).await))
 }
 
 /// Install the CLI dependency a provider needs, then report the new state.
@@ -494,7 +495,7 @@ pub async fn install_provider(
             req.rail_id
         )));
     };
-    Ok(Json(crate::provider::install::install_cli(&spec).await))
+    Ok(Json(crate::provider::install::install_cli(&spec, req.action).await))
 }
 
 /// Start, poll, submit, or cancel a whitelisted provider login session.
@@ -508,7 +509,16 @@ pub async fn provider_login(
             req.rail_id
         )));
     }
-    Ok(Json(state.provider_login.handle(req).await))
+    let rail_id = req.rail_id.trim().to_string();
+    let resp = state.provider_login.handle(req).await;
+    // A completed Copilot sign-in may have just written a Vault token (or
+    // confirmed an env/gh credential). The SDK client captures its
+    // credential at startup, so drop it like set_vault_key does and let the
+    // next request restart it with the new sign-in.
+    if rail_id == "copilot_sdk" && resp.phase == ProviderLoginPhase::Completed {
+        state.external_agents.shutdown().await;
+    }
+    Ok(Json(resp))
 }
 
 pub async fn list_provider_models(
