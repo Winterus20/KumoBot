@@ -1509,6 +1509,30 @@ impl AgentLoop {
         }
 
         let (mut output, mut is_error) = match tc.name.as_str() {
+            "fs_grep" => {
+                let root = self.inner.workspace_root.clone();
+                let args = effective_args.clone();
+                let out = tokio::task::spawn_blocking(move || {
+                    tools::exec_fs_grep(&root, &args)
+                })
+                .await;
+                split_result(match out {
+                    Ok(r) => r,
+                    Err(join) => Err(format!("fs_grep task failed: {join}")),
+                })
+            }
+            "fs_glob" => {
+                let root = self.inner.workspace_root.clone();
+                let args = effective_args.clone();
+                let out = tokio::task::spawn_blocking(move || {
+                    tools::exec_fs_glob(&root, &args)
+                })
+                .await;
+                split_result(match out {
+                    Ok(r) => r,
+                    Err(join) => Err(format!("fs_glob task failed: {join}")),
+                })
+            }
             "fs_read" => {
                 let root = self.inner.workspace_root.clone();
                 let args = effective_args.clone();

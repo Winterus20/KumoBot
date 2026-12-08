@@ -182,7 +182,51 @@ fn builtin_tool_defs_internal(include_fs_edit: bool) -> Vec<ChatToolDef> {
     if include_fs_edit {
         defs.push(fs_edit_tool_def());
     }
+    defs.push(fs_glob_tool_def());
+    defs.push(fs_grep_tool_def());
     defs
+}
+
+/// Lists files matching a glob, so the agent can discover paths instead of guessing.
+pub fn fs_glob_tool_def() -> ChatToolDef {
+    ChatToolDef {
+        name: "fs_glob".to_string(),
+        description:
+            "List files inside the workspace matching a glob pattern such as `**/*.rs` or `src/**/*.ts`. Read-only and never requires approval. Use this to discover paths before reading them."
+                .to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "pattern": { "type": "string", "description": "Glob pattern relative to the workspace, e.g. `**/*.rs`" },
+                "path": { "type": "string", "description": "Optional subdirectory to search from (default: workspace root)" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 1000, "description": "Maximum paths to return (default 200)" }
+            },
+            "required": ["pattern"],
+            "additionalProperties": false
+        }),
+    }
+}
+
+/// Searches file contents, returning `path:line: text` matches.
+pub fn fs_grep_tool_def() -> ChatToolDef {
+    ChatToolDef {
+        name: "fs_grep".to_string(),
+        description:
+            "Search file contents inside the workspace with a regular expression, returning `path:line: text` matches. Read-only and never requires approval. Prefer this over `shell_exec` with grep: it is bounded and needs no confirmation."
+                .to_string(),
+        input_schema: json!({
+            "type": "object",
+            "properties": {
+                "pattern": { "type": "string", "description": "Rust `regex` pattern to search for" },
+                "path": { "type": "string", "description": "Optional subdirectory to search from (default: workspace root)" },
+                "include": { "type": "string", "description": "Optional glob limiting which files are searched, e.g. `*.rs`" },
+                "ignore_case": { "type": "boolean", "description": "Case-insensitive match (default false)" },
+                "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "Maximum matches to return (default 100)" }
+            },
+            "required": ["pattern"],
+            "additionalProperties": false
+        }),
+    }
 }
 
 /// Returns the `input_schema` for a builtin tool so dispatchers can validate
@@ -194,6 +238,291 @@ pub fn builtin_tool_schema(name: &str) -> Option<Value> {
         .into_iter()
         .find(|def| def.name == name)
         .map(|def| def.input_schema)
+}
+
+/// Executes `fs_glob`: walks the workspace and returns paths matching the pattern.
+///
+/// Both reads are read-only, so neither requires the approval gate. The walk is bounded
+/// by `limit` and skips `.git` and `target`, which would otherwise dominate results.
+pub fn exec_fs_glob(workspace_root: &Path, args: &Value) -> Result<String, String> {
+    let pattern = args
+        .get("pattern")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "fs_glob requires string 'pattern'".to_string())?;
+    let pattern = pattern.trim();
+    if pattern.is_empty() {
+        return Err("fs_glob requires a non-empty 'pattern'".to_string());
+    }
+
+    let base = match args.get("path").and_then(|v| v.as_str()) {
+        Some(p) if !p.trim().is_empty() => resolve_workspace_path(workspace_root, p)?,
+        _ => workspace_root.to_path_buf(),
+    };
+    if !base.is_dir() {
+        return Err(format!(
+            "fs_glob: '{}' is not a directory",
+            base.display()
+        ));
+    }
+
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(200)
+        .clamp(1, 1000) as usize;
+
+    let matcher = SimplePattern::new(pattern)?;
+    let mut matches = Vec::new();
+    let mut truncated = false;
+
+    // Bound the walk itself, not just the result: the pattern may match only a few
+    // files while the tree still holds hundreds of thousands.
+    for path in collect_files(&base, 200_000) {
+        let rel = path.strip_prefix(workspace_root).unwrap_or(&path);
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if !matcher.matches(&rel_str) {
+            continue;
+        }
+        if matches.len() >= limit {
+            truncated = true;
+            break;
+        }
+        matches.push(rel_str);
+    }
+
+    matches.sort();
+    if matches.is_empty() {
+        return Ok(format!("no files match '{pattern}'"));
+    }
+
+    let mut out = format!("{} file(s) matching '{pattern}':\n", matches.len());
+    for m in &matches {
+        out.push_str(m);
+        out.push('\n');
+    }
+    if truncated {
+        out.push_str(&format!(
+            "\n[truncated at {limit} paths; narrow the pattern or raise 'limit']"
+        ));
+    }
+    Ok(out)
+}
+
+/// Executes `fs_grep`: regex-searches file contents and returns `path:line: text`.
+pub fn exec_fs_grep(workspace_root: &Path, args: &Value) -> Result<String, String> {
+    let pattern = args
+        .get("pattern")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| "fs_grep requires string 'pattern'".to_string())?;
+
+    let base = match args.get("path").and_then(|v| v.as_str()) {
+        Some(p) if !p.trim().is_empty() => resolve_workspace_path(workspace_root, p)?,
+        _ => workspace_root.to_path_buf(),
+    };
+    if !base.exists() {
+        return Err(format!("fs_grep: '{}' does not exist", base.display()));
+    }
+
+    let ignore_case = args
+        .get("ignore_case")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let re = regex::RegexBuilder::new(pattern)
+        .case_insensitive(ignore_case)
+        .build()
+        .map_err(|e| format!("fs_grep: invalid pattern '{pattern}': {e}"))?;
+
+    let limit = args
+        .get("limit")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(100)
+        .clamp(1, 500) as usize;
+
+    let include = match args.get("include").and_then(|v| v.as_str()) {
+        Some(p) if !p.trim().is_empty() => Some(SimplePattern::new(p.trim())?),
+        _ => None,
+    };
+
+    let mut out = String::new();
+    let mut hits = 0usize;
+    let mut truncated = false;
+
+    let files = if base.is_file() {
+        vec![base.clone()]
+    } else {
+        collect_files(&base, 200_000)
+    };
+
+    for path in files {
+        let rel = path.strip_prefix(workspace_root).unwrap_or(&path);
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if let Some(pat) = &include {
+            if !pat.matches_path_or_name(&rel_str) {
+                continue;
+            }
+        }
+
+        // Skip anything that is clearly not text; a match inside a binary is noise.
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(_) => continue,
+        };
+        if bytes.iter().take(8192).any(|b| *b == 0) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+
+        for (idx, line) in text.lines().enumerate() {
+            if !re.is_match(line) {
+                continue;
+            }
+            if hits >= limit {
+                truncated = true;
+                break;
+            }
+            let trimmed: String = line.trim().chars().take(400).collect();
+            out.push_str(&format!("{rel_str}:{}: {trimmed}\n", idx + 1));
+            hits += 1;
+        }
+        if truncated {
+            break;
+        }
+    }
+
+    if hits == 0 {
+        return Ok(format!("no matches for '{pattern}'"));
+    }
+    if truncated {
+        out.push_str(&format!(
+            "\n[truncated at {limit} matches; narrow the pattern or raise 'limit']"
+        ));
+    }
+    Ok(out)
+}
+
+/// Collects regular files under `root`, skipping noise directories and never following
+/// symlinks. Bounded by `max_files` so a pathological tree cannot exhaust memory.
+fn collect_files(root: &Path, max_files: usize) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        if out.len() >= max_files {
+            break;
+        }
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            // A single unreadable directory must not abort the whole search.
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(meta) = entry.metadata() else { continue };
+            if meta.is_dir() {
+                if !is_skipped_dir(&path) {
+                    stack.push(path);
+                }
+            } else if meta.is_file() {
+                out.push(path);
+                if out.len() >= max_files {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Directories that never carry useful source and would swamp a walk.
+fn is_skipped_dir(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| matches!(n, ".git" | "target" | "node_modules" | ".kumo-data"))
+}
+
+/// Minimal glob supporting `*`, `?`, `**` and character classes.
+///
+/// Deliberately not a full glob crate: the workspace patterns that matter are the
+/// `**/*.ext` and `dir/*.ext` forms, and this keeps the dependency surface flat.
+struct SimplePattern {
+    regex: regex::Regex,
+}
+
+impl SimplePattern {
+    fn new(pattern: &str) -> Result<Self, String> {
+        let mut out = String::from("^");
+        let chars: Vec<char> = pattern.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            match chars[i] {
+                '*' => {
+                    if chars.get(i + 1) == Some(&'*') {
+                        // `**/` spans directories, `**` alone matches anything.
+                        if chars.get(i + 2) == Some(&'/') {
+                            out.push_str("(?:[^/]+/)*");
+                            i += 3;
+                        } else {
+                            out.push_str(".*");
+                            i += 2;
+                        }
+                    } else {
+                        out.push_str("[^/]*");
+                        i += 1;
+                    }
+                }
+                '?' => {
+                    out.push_str("[^/]");
+                    i += 1;
+                }
+                '[' => {
+                    // Copy a character class through, closing on the first `]`.
+                    let start = i;
+                    i += 1;
+                    if chars.get(i) == Some(&'!') {
+                        i += 1;
+                    }
+                    while i < chars.len() && chars[i] != ']' {
+                        i += 1;
+                    }
+                    if i >= chars.len() {
+                        return Err(format!("fs pattern '{pattern}': unclosed '['"));
+                    }
+                    let mut class: String = chars[start + 1..i].iter().collect();
+                    if let Some(rest) = class.strip_prefix('!') {
+                        class = format!("^{rest}");
+                    }
+                    out.push('[');
+                    out.push_str(&class);
+                    out.push(']');
+                    i += 1;
+                }
+                c => {
+                    out.push_str(&regex::escape(&c.to_string()));
+                    i += 1;
+                }
+            }
+        }
+        out.push('$');
+        let regex = regex::Regex::new(&out)
+            .map_err(|e| format!("fs pattern '{pattern}': {e}"))?;
+        Ok(Self { regex })
+    }
+
+    fn matches(&self, path: &str) -> bool {
+        self.regex.is_match(path)
+    }
+
+    /// Include filters are conventionally written against the file name (`*.rs`), not the
+    /// full relative path, so match either. Without this `include: "*.rs"` would silently
+    /// skip every file in a subdirectory.
+    fn matches_path_or_name(&self, path: &str) -> bool {
+        if self.regex.is_match(path) {
+            return true;
+        }
+        match path.rsplit_once('/') {
+            Some((_, name)) => self.regex.is_match(name),
+            None => false,
+        }
+    }
 }
 
 /// Tool definition for `fs_edit`, exposed separately so the dispatcher can
@@ -1920,6 +2249,117 @@ mod tests {
         assert!(err.contains("must be >= 1"), "got {err}");
     }
 
+    // ---- fs_glob / fs_grep ----
+
+    #[test]
+    fn fs_glob_finds_matching_files_and_skips_noise_dirs() {
+        let workspace = TempWorkspace::new("fs_glob");
+        workspace.write("src/main.rs", "fn main() {}");
+        workspace.write("src/nested/deep.rs", "// deep");
+        workspace.write("src/notes.txt", "hello");
+        workspace.write("target/debug/junk.rs", "// build output");
+        workspace.write(".git/config.rs", "// not source");
+
+        let out = exec_fs_glob(&workspace.root, &json!({ "pattern": "**/*.rs" })).unwrap();
+        assert!(out.contains("src/main.rs"), "got {out}");
+        assert!(out.contains("src/nested/deep.rs"), "got {out}");
+        assert!(!out.contains("notes.txt"), "non-matching file leaked: {out}");
+        assert!(!out.contains("target/"), "target must be skipped: {out}");
+        assert!(!out.contains(".git/"), ".git must be skipped: {out}");
+    }
+
+    #[test]
+    fn fs_glob_reports_no_match_and_respects_limit() {
+        let workspace = TempWorkspace::new("fs_glob_limit");
+        for i in 0..5 {
+            workspace.write(&format!("f{i}.txt"), "x");
+        }
+        let none = exec_fs_glob(&workspace.root, &json!({ "pattern": "**/*.rs" })).unwrap();
+        assert!(none.contains("no files match"), "got {none}");
+
+        let limited = exec_fs_glob(&workspace.root, &json!({ "pattern": "*.txt", "limit": 2 }))
+            .unwrap();
+        assert!(limited.contains("truncated at 2"), "got {limited}");
+    }
+
+    #[test]
+    fn fs_glob_rejects_an_escaping_path() {
+        let workspace = TempWorkspace::new("fs_glob_escape");
+        let err = exec_fs_glob(&workspace.root, &json!({ "pattern": "*", "path": "../.." }))
+            .unwrap_err();
+        assert!(err.contains("escapes workspace"), "got {err}");
+    }
+
+    #[test]
+    fn fs_grep_returns_path_and_line_matches() {
+        let workspace = TempWorkspace::new("fs_grep");
+        workspace.write("src/a.rs", "fn alpha() {}\nfn beta() {}\n");
+        workspace.write("src/b.txt", "alpha in text\n");
+        workspace.write("target/c.rs", "// alpha build artifact");
+
+        let out = exec_fs_grep(&workspace.root, &json!({ "pattern": "alpha" })).unwrap();
+        assert!(out.contains("src/a.rs:1:"), "got {out}");
+        assert!(out.contains("src/b.txt:1:"), "got {out}");
+        assert!(!out.contains("target/"), "target must be skipped: {out}");
+    }
+
+    #[test]
+    fn fs_grep_honours_include_ignore_case_and_limit() {
+        let workspace = TempWorkspace::new("fs_grep_opts");
+        workspace.write("src/a.rs", "Hello\nhello\nHELLO\n");
+        workspace.write("src/a.txt", "hello\n");
+
+        let rs_only = exec_fs_grep(
+            &workspace.root,
+            &json!({ "pattern": "hello", "include": "*.rs", "ignore_case": true }),
+        )
+        .unwrap();
+        assert!(rs_only.contains("src/a.rs:1:"), "got {rs_only}");
+        assert!(!rs_only.contains("a.txt"), "include filter failed: {rs_only}");
+
+        let limited = exec_fs_grep(
+            &workspace.root,
+            &json!({ "pattern": "hello", "ignore_case": true, "limit": 1 }),
+        )
+        .unwrap();
+        assert!(limited.contains("truncated at 1"), "got {limited}");
+    }
+
+    #[test]
+    fn fs_grep_rejects_an_invalid_pattern() {
+        let workspace = TempWorkspace::new("fs_grep_bad");
+        let err = exec_fs_grep(&workspace.root, &json!({ "pattern": "[unclosed" })).unwrap_err();
+        assert!(err.contains("invalid pattern"), "got {err}");
+    }
+
+    #[test]
+    fn fs_grep_skips_binary_files() {
+        let workspace = TempWorkspace::new("fs_grep_binary");
+        let path = workspace.root.join("blob.bin");
+        std::fs::write(&path, [0u8, 1, 2, b'n', b'e', b'e', b'd', b'l', b'e']).unwrap();
+        workspace.write("src/a.rs", "needle here");
+
+        let out = exec_fs_grep(&workspace.root, &json!({ "pattern": "needle" })).unwrap();
+        assert!(out.contains("src/a.rs:1:"), "got {out}");
+        assert!(!out.contains("blob.bin"), "binary file leaked: {out}");
+    }
+
+    #[test]
+    fn simple_pattern_handles_star_star_and_question_mark() {
+        let deep = SimplePattern::new("**/*.rs").unwrap();
+        assert!(deep.matches("src/main.rs"));
+        assert!(deep.matches("src/a/b/c.rs"));
+        assert!(!deep.matches("src/main.ts"));
+
+        let flat = SimplePattern::new("src/*.rs").unwrap();
+        assert!(flat.matches("src/main.rs"));
+        assert!(!flat.matches("src/a/main.rs"), "* must not cross directories");
+
+        let single = SimplePattern::new("src/?.rs").unwrap();
+        assert!(single.matches("src/a.rs"));
+        assert!(!single.matches("src/ab.rs"));
+    }
+
     // ---- fs_edit ----
 
     #[test]
@@ -2343,7 +2783,15 @@ mod tests {
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
         assert_eq!(
             names,
-            vec!["fs_read", "fs_write", "shell_exec", "recall_history", "create_luau_plugin"],
+            vec![
+                "fs_read",
+                "fs_write",
+                "shell_exec",
+                "recall_history",
+                "create_luau_plugin",
+                "fs_glob",
+                "fs_grep"
+            ],
             "builtin list changed; update the dispatcher alongside it"
         );
         for def in &defs {
@@ -2363,7 +2811,8 @@ mod tests {
             }
         }
 
-        // `fs_edit` ships as an opt-in definition until the dispatcher routes it.
+        // `fs_edit` ships as an opt-in definition so a host that has not wired the
+        // dispatcher arm can omit it.
         assert!(!names.contains(&"fs_edit"), "fs_edit is opt-in via fs_edit_tool_def()");
         let fs_edit_schema = builtin_tool_schema("fs_edit").expect("fs_edit schema must resolve");
         assert_eq!(fs_edit_schema, fs_edit_tool_def().input_schema);
