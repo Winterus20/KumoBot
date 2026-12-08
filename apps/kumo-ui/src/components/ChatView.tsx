@@ -233,10 +233,10 @@ function MessageBubble({
         }`}
       >
         <div
-          className={`rounded-2xl px-4 py-3 text-sm leading-relaxed ${
+          className={`rounded-[1.25rem] px-4 py-3.5 text-[15px] leading-relaxed ${
             isUser
               ? "bg-sky-600 text-white shadow-sm"
-              : "border border-zinc-200/80 dark:border-zinc-800 bg-white/70 dark:bg-zinc-900/70 text-zinc-900 dark:text-zinc-100 shadow-xs backdrop-blur-sm"
+              : "border border-slate-200/70 dark:border-zinc-800 bg-white/75 dark:bg-zinc-900/70 text-slate-900 dark:text-zinc-100 shadow-xs backdrop-blur-sm"
           }`}
         >
           {isUser ? (
@@ -361,16 +361,16 @@ export function ChatView({
 
   if (!session) {
     return (
-      <div className="flex-1 flex items-center justify-center p-6">
-        <GlassCard className="max-w-md w-full rounded-3xl p-6 text-center space-y-4">
-          <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-2xl bg-sky-500/15 text-sky-600 dark:text-sky-400 border border-sky-500/25">
+      <div className="flex-1 flex items-center justify-center p-8 sm:p-12">
+        <GlassCard className="kumo-rise max-w-md w-full rounded-3xl p-8 text-center space-y-5">
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-2xl bg-sky-500/15 text-sky-600 dark:text-sky-400 border border-sky-500/25">
             <Bot className="h-6 w-6" />
           </div>
           <div>
-            <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+            <h2 className="text-base font-semibold text-slate-900 dark:text-zinc-100">
               Start a KumoBot Session
             </h2>
-            <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
+            <p className="text-[13px] leading-relaxed text-slate-500 dark:text-zinc-400 mt-2">
               Select or create a session to chat with streaming Markdown, tool
               calls, and synchronized approval gates.
             </p>
@@ -394,10 +394,10 @@ export function ChatView({
 
   return (
     <div className="flex-1 min-h-0 flex flex-col">
-      {/* Chat subheader */}
-      <div className="shrink-0 border-b border-white/35 dark:border-white/10 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+      {/* Quiet session chrome — airy, no heavy divider */}
+      <div className="shrink-0 px-5 sm:px-8 pt-1 pb-3 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0">
-          <span className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+          <span className="text-[15px] font-semibold text-slate-900 dark:text-zinc-100 truncate">
             {session.title}
           </span>
           {activeTargetBot && (
@@ -529,20 +529,21 @@ export function ChatView({
 
       {/* Compaction summary banner */}
       {session.summary_markdown && (
-        <div className="shrink-0 border-b border-white/30 dark:border-white/10 px-4 py-2 text-xs text-zinc-600 dark:text-zinc-400 flex items-start gap-2">
-          <span className="rounded-md px-1.5 py-0.5 text-[10px] font-mono font-semibold text-zinc-700 dark:text-zinc-300 shrink-0">
+        <div className="shrink-0 mx-5 sm:mx-8 mb-2 rounded-xl bg-white/35 dark:bg-white/5 px-4 py-2.5 text-xs text-slate-600 dark:text-zinc-400 flex items-start gap-2">
+          <span className="rounded-md px-1.5 py-0.5 text-[10px] font-mono font-semibold text-slate-700 dark:text-zinc-300 shrink-0">
             Compacted
           </span>
           <span className="line-clamp-2">{session.summary_markdown}</span>
         </div>
       )}
 
-      {/* Message feed */}
-      <div className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-6 py-4 space-y-4">
+      {/* Centered conversation column (OpenBot / Grok airy thread) */}
+      <div className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-8 py-6">
+        <div className="mx-auto max-w-3xl space-y-6">
         {messages.length === 0 && !activeTurn && (
-          <div className="max-w-xl mx-auto mt-8 rounded-2xl border border-dashed border-zinc-300/70 dark:border-zinc-700/70 bg-white/40 dark:bg-zinc-900/40 backdrop-blur-sm p-6 text-center text-xs text-zinc-500 dark:text-zinc-400">
+          <div className="kumo-rise mt-10 rounded-2xl border border-dashed border-slate-300/60 dark:border-zinc-700/60 bg-white/35 dark:bg-zinc-900/35 backdrop-blur-sm p-8 text-center text-[13px] leading-relaxed text-slate-500 dark:text-zinc-400">
             Session ready. Send a prompt below to start streaming from{" "}
-            <span className="font-mono text-zinc-700 dark:text-zinc-200">
+            <span className="font-mono text-slate-700 dark:text-zinc-200">
               {sessionBot?.name ?? "primary bot"}
             </span>
             .
@@ -615,18 +616,19 @@ export function ChatView({
         )}
 
         <div ref={bottomRef} />
+        </div>
       </div>
 
       {/* Inline Approval Gate Action Bar */}
       {pendingApprovals.length > 0 && (
-        <div className="shrink-0 border-t border-amber-500/30 bg-amber-500/10 px-3 sm:px-5 py-2.5 space-y-2">
+        <div className="shrink-0 mx-4 sm:mx-8 mb-2 rounded-2xl border border-amber-500/25 bg-amber-500/10 px-4 py-3 space-y-2">
           {pendingApprovals.map((apr) => {
             const optimistic = optimisticApprovalIds[apr.id];
             const busy = Boolean(optimistic);
             return (
               <div
                 key={apr.id}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-xl ring-1 ring-amber-500/25 px-3 py-2"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl px-2 py-1.5"
               >
                 <div className="flex items-start gap-2 min-w-0 flex-1">
                   <ShieldAlert className="h-4 w-4 text-amber-500 shrink-0 mt-0.5" />
@@ -674,64 +676,66 @@ export function ChatView({
         </div>
       )}
 
-      {/* Composer */}
-      <div className="shrink-0 border-t border-white/40 dark:border-white/10 bg-white/40 dark:bg-zinc-950/40 backdrop-blur-md p-3 sm:p-4">
-        {sendError && (
-          <div className="mb-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-700 dark:text-rose-300">
-            {sendError}
-          </div>
-        )}
-        <div className="max-w-4xl mx-auto rounded-3xl border border-white/50 dark:border-white/10 bg-white/60 dark:bg-zinc-900/55 backdrop-blur-md p-2 focus-within:ring-2 focus-within:ring-sky-500/25 transition-shadow">
-          <textarea
-            rows={2}
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={handleKeyDown}
-            placeholder="Message KumoBot... (Enter to send, Shift+Enter for newline)"
-            className="w-full resize-none bg-transparent px-2 py-1 text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none"
-          />
-          <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-white/40 dark:border-white/10 px-1">
-            <div className="flex items-center gap-2 min-w-0">
-              <select
-                value={selectedBotOverride || session.bot_id}
-                onChange={(e) => setSelectedBotOverride(e.target.value)}
-                aria-label="Target bot"
-                className="rounded-lg border border-zinc-200/80 dark:border-zinc-700 bg-white/80 dark:bg-zinc-950/80 px-2 py-1 text-[11px] font-medium text-zinc-700 dark:text-zinc-300 focus:outline-none max-w-[170px] truncate"
-              >
-                {bots.map((b) => (
-                  <option key={b.id} value={b.id}>
-                    {b.name} ({b.role})
-                  </option>
-                ))}
-              </select>
+      {/* Floating composer — inset from slab edges, Liquid Glass Send */}
+      <div className="shrink-0 px-4 sm:px-8 pb-5 pt-2">
+        <div className="kumo-rise mx-auto max-w-3xl">
+          {sendError && (
+            <div className="mb-3 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-700 dark:text-rose-300">
+              {sendError}
             </div>
+          )}
+          <div className="rounded-[1.35rem] border border-white/55 dark:border-white/10 bg-white/70 dark:bg-zinc-900/60 backdrop-blur-xl shadow-[0_10px_40px_rgb(15_23_42_/_0.08)] p-3 focus-within:ring-2 focus-within:ring-sky-500/20 transition-shadow">
+            <textarea
+              rows={2}
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              onKeyDown={handleKeyDown}
+              placeholder="Message KumoBot… Enter to send"
+              className="w-full resize-none bg-transparent px-2.5 py-2 text-[15px] leading-relaxed text-slate-900 dark:text-zinc-100 placeholder:text-slate-400 focus:outline-none"
+            />
+            <div className="flex items-center justify-between gap-2 pt-2 px-1">
+              <div className="flex items-center gap-2 min-w-0">
+                <select
+                  value={selectedBotOverride || session.bot_id}
+                  onChange={(e) => setSelectedBotOverride(e.target.value)}
+                  aria-label="Target bot"
+                  className="rounded-lg border border-slate-200/70 dark:border-zinc-700 bg-white/80 dark:bg-zinc-950/80 px-2.5 py-1.5 text-[11px] font-medium text-slate-700 dark:text-zinc-300 focus:outline-none max-w-[180px] truncate"
+                >
+                  {bots.map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.name} ({b.role})
+                    </option>
+                  ))}
+                </select>
+              </div>
 
-            <div className="flex items-center gap-2">
-              {activeTurn && (
-                <GlassButton
+              <div className="flex items-center gap-2">
+                {activeTurn && (
+                  <GlassButton
+                    size="md"
+                    material="tinted"
+                    className="bg-rose-600 text-white"
+                    onClick={() => void onCancelTurn(session.id)}
+                  >
+                    Cancel
+                  </GlassButton>
+                )}
+                {/* One GlassActionButton per screen: the chat's primary async action */}
+                <GlassActionButton
                   size="md"
                   material="tinted"
-                  className="bg-rose-600 text-white"
-                  onClick={() => void onCancelTurn(session.id)}
+                  className="bg-sky-600 text-white"
+                  disabled={sending || !input.trim() || Boolean(activeTurn)}
+                  pendingLabel="Sending"
+                  successLabel="Sent"
+                  resetAfter={900}
+                  onAction={async () => {
+                    await handleSubmit();
+                  }}
                 >
-                  Cancel
-                </GlassButton>
-              )}
-              {/* One GlassActionButton per screen: the chat's primary async action */}
-              <GlassActionButton
-                size="md"
-                material="tinted"
-                className="bg-sky-600 text-white"
-                disabled={sending || !input.trim() || Boolean(activeTurn)}
-                pendingLabel="Sending"
-                successLabel="Sent"
-                resetAfter={900}
-                onAction={async () => {
-                  await handleSubmit();
-                }}
-              >
-                Send
-              </GlassActionButton>
+                  Send
+                </GlassActionButton>
+              </div>
             </div>
           </div>
         </div>

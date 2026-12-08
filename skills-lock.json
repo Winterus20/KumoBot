@@ -6,6 +6,13 @@
       "skillPath": "skills/liquid-glass/SKILL.md",
       "source": "bilalgursen/liquid-glass",
       "sourceType": "github"
+    },
+    "ui-ux-pro-max": {
+      "commit": "a3cceff753ff78e86908584bf1c36e4fbfb4365b",
+      "computedHash": "82b779f86d5d74d1158d3c4e5ea202878a0941957a70a73a5e8f0296207b0b37",
+      "skillPath": ".claude/skills/ui-ux-pro-max/SKILL.md",
+      "source": "nextlevelbuilder/ui-ux-pro-max-skill",
+      "sourceType": "github"
     }
   },
   "version": 2

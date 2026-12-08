@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@import "../../../design-system/kumobot/tokens.css";
 @custom-variant dark (&:where(.dark, .dark *));
 
 @layer base {
@@ -7,29 +8,41 @@
   #root {
     height: 100%;
   }
+
+  body {
+    font-family: var(--font-body);
+    letter-spacing: -0.011em;
+  }
+
+  h1,
+  h2,
+  h3 {
+    font-family: var(--font-heading);
+    letter-spacing: -0.02em;
+  }
 }
 
-/* Atmospheric field: real DOM colour discs are painted in App so Liquid Glass can bend them.
-   Keep panels plain; put glass only on controls (bilalgursen/liquid-glass layout rules). */
+/* OpenBot-like window field + real DOM orbs for Liquid Glass refraction.
+   Panels stay plain slabs; glass only on controls. */
 .kumo-atmosphere {
   position: relative;
   isolation: isolate;
   overflow: hidden;
-  background-color: #eef4fb;
+  background-color: #f1f5f9;
   background-image:
-    radial-gradient(ellipse 90% 70% at 8% 12%, rgb(56 189 248 / 0.28), transparent 55%),
-    radial-gradient(ellipse 70% 60% at 92% 8%, rgb(14 165 233 / 0.18), transparent 50%),
-    radial-gradient(ellipse 80% 55% at 78% 92%, rgb(125 211 252 / 0.22), transparent 55%),
-    linear-gradient(180deg, #f8fbff 0%, #e8f1fa 100%);
+    radial-gradient(ellipse 95% 75% at 6% 8%, rgb(56 189 248 / 0.22), transparent 58%),
+    radial-gradient(ellipse 70% 55% at 94% 6%, rgb(37 99 235 / 0.14), transparent 52%),
+    radial-gradient(ellipse 85% 60% at 72% 96%, rgb(125 211 252 / 0.2), transparent 55%),
+    linear-gradient(180deg, #f8fafc 0%, #e8eef7 100%);
 }
 
 .dark .kumo-atmosphere {
-  background-color: #09090b;
+  background-color: #0b121a;
   background-image:
-    radial-gradient(ellipse 90% 70% at 10% 15%, rgb(14 165 233 / 0.22), transparent 55%),
-    radial-gradient(ellipse 70% 55% at 90% 10%, rgb(56 189 248 / 0.12), transparent 50%),
-    radial-gradient(ellipse 75% 50% at 70% 90%, rgb(2 132 199 / 0.16), transparent 55%),
-    linear-gradient(180deg, #0b1220 0%, #09090b 100%);
+    radial-gradient(ellipse 95% 75% at 8% 10%, rgb(37 99 235 / 0.22), transparent 58%),
+    radial-gradient(ellipse 70% 55% at 92% 8%, rgb(56 189 248 / 0.12), transparent 52%),
+    radial-gradient(ellipse 80% 55% at 70% 94%, rgb(14 165 233 / 0.14), transparent 55%),
+    linear-gradient(180deg, #121826 0%, #0b121a 100%);
 }
 
 .kumo-atmosphere-orb {
@@ -37,11 +50,74 @@
   position: absolute;
   border-radius: 9999px;
   z-index: 0;
+  filter: blur(2px);
+  animation: kumo-orb-drift 18s ease-in-out infinite alternate;
+}
+
+.kumo-atmosphere-orb:nth-child(2) {
+  animation-duration: 22s;
+  animation-delay: -4s;
+}
+
+.kumo-atmosphere-orb:nth-child(3) {
+  animation-duration: 26s;
+  animation-delay: -9s;
 }
 
 .kumo-atmosphere > .kumo-atmosphere-content {
   position: relative;
   z-index: 1;
+}
+
+/* Floating window slabs (OpenBot: 8px inset, 4px gap). */
+.kumo-slab {
+  border-radius: 1rem;
+  border: 1px solid rgb(255 255 255 / 0.55);
+  background: rgb(255 255 255 / 0.62);
+  box-shadow:
+    0 1px 2px rgb(15 23 42 / 0.04),
+    0 12px 32px rgb(15 23 42 / 0.05);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+}
+
+.dark .kumo-slab {
+  border-color: rgb(255 255 255 / 0.08);
+  background: rgb(15 23 42 / 0.55);
+  box-shadow:
+    0 1px 2px rgb(0 0 0 / 0.25),
+    0 16px 40px rgb(0 0 0 / 0.28);
+}
+
+@keyframes kumo-orb-drift {
+  from {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  to {
+    transform: translate3d(12px, -18px, 0) scale(1.04);
+  }
+}
+
+@keyframes kumo-rise {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.kumo-rise {
+  animation: kumo-rise 420ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .kumo-atmosphere-orb,
+  .kumo-rise {
+    animation: none;
+  }
 }
 
 .kumo-markdown h1,

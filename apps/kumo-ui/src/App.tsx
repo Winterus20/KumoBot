@@ -109,8 +109,9 @@ export default function App() {
       : "Demo";
 
   const workspaceShell = (
-    <Atmosphere className="relative flex-1 min-h-0 h-full text-zinc-900 dark:text-zinc-100">
-      <div className="relative flex flex-1 min-h-0 h-full">
+    <Atmosphere className="relative flex-1 min-h-0 h-full text-slate-800 dark:text-zinc-100">
+      {/* OpenBot window: 8px inset, 4px slab gap */}
+      <div className="relative flex flex-1 min-h-0 h-full gap-1 p-2">
         <Sidebar
           activeTab={activeTab}
           onSelectTab={setActiveTab}
@@ -129,10 +130,10 @@ export default function App() {
           forceCompactLayout={mobilePreview}
         />
 
-        <div className="flex-1 min-w-0 min-h-0 flex flex-col">
-          {/* 40px glass row inside a 56px plain bar — one size (md) for every glass control */}
-          <header className="shrink-0 h-14 border-b border-white/40 dark:border-white/10 bg-white/40 dark:bg-zinc-950/40 backdrop-blur-md px-3 sm:px-4 flex items-center gap-2">
-            <div className="flex items-center gap-2 min-w-0">
+        <div className="kumo-slab flex-1 min-w-0 min-h-0 flex flex-col overflow-hidden">
+          {/* 40px glass controls in a quiet 56px bar — glass only on controls */}
+          <header className="shrink-0 h-14 px-4 sm:px-6 flex items-center gap-3">
+            <div className="flex items-center gap-3 min-w-0">
               <GlassButton
                 size="md"
                 tint={0.35}
@@ -141,9 +142,14 @@ export default function App() {
                 icon={<Menu />}
                 onClick={() => setMobileDrawerOpen(true)}
               />
-              <h1 className="text-sm font-semibold tracking-tight text-zinc-900 dark:text-zinc-100 truncate">
-                {TAB_TITLES[activeTab]}
-              </h1>
+              <div className="min-w-0">
+                <p className="text-[11px] font-medium uppercase tracking-[0.14em] text-slate-500 dark:text-zinc-500">
+                  KumoBot
+                </p>
+                <h1 className="text-[15px] font-semibold tracking-tight text-slate-900 dark:text-zinc-50 truncate">
+                  {TAB_TITLES[activeTab]}
+                </h1>
+              </div>
             </div>
 
             <div className="ml-auto flex items-center gap-2 shrink-0">
@@ -156,7 +162,7 @@ export default function App() {
                     ? ""
                     : connecting
                       ? "bg-amber-500 text-white"
-                      : "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900"
+                      : "bg-slate-900 text-white dark:bg-zinc-100 dark:text-zinc-900"
                 }
                 icon={
                   liveConnected ? (

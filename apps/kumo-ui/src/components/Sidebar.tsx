@@ -120,23 +120,23 @@ export function Sidebar({
   };
 
   const sidebarContent = (
-    <div className="flex h-full flex-col rounded-2xl border border-white/50 dark:border-white/10 bg-white/55 dark:bg-zinc-950/55 backdrop-blur-md text-zinc-900 dark:text-zinc-100 shadow-sm">
-      <div className="flex items-center justify-between px-4 py-3.5 border-b border-white/40 dark:border-white/10">
-        <div className="flex items-center gap-2.5 min-w-0">
-          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-xl bg-sky-500/15 text-sky-600 dark:text-sky-400 border border-sky-500/25">
+    <div className="kumo-slab flex h-full flex-col text-slate-800 dark:text-zinc-100 overflow-hidden">
+      <div className="flex items-center justify-between px-5 py-5">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-2xl bg-sky-500/15 text-sky-600 dark:text-sky-400 border border-sky-500/20">
             <Bot className="h-4 w-4" />
           </div>
           <div className="min-w-0">
-            <div className="flex items-center gap-1.5">
-              <span className="text-sm font-semibold tracking-tight truncate">
+            <div className="flex items-center gap-2">
+              <span className="text-[15px] font-semibold tracking-tight truncate">
                 KumoBot
               </span>
-              <span className="rounded-md bg-zinc-900/8 dark:bg-white/10 px-1.5 py-0.5 text-[10px] font-mono text-zinc-600 dark:text-zinc-400">
+              <span className="rounded-md bg-slate-900/6 dark:bg-white/10 px-1.5 py-0.5 text-[10px] font-mono text-slate-500 dark:text-zinc-400">
                 v0.1
               </span>
             </div>
-            <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
-              {primaryBot ? `Primary: ${primaryBot.name}` : "No bot configured"}
+            <p className="text-[12px] text-slate-500 dark:text-zinc-400 truncate mt-0.5">
+              {primaryBot ? `Primary · ${primaryBot.name}` : "No bot configured"}
             </p>
           </div>
         </div>
@@ -150,7 +150,7 @@ export function Sidebar({
         />
       </div>
 
-      <nav className="p-2.5 space-y-1 border-b border-white/40 dark:border-white/10">
+      <nav className="px-3 space-y-1">
         {navItems.map((item) => {
           const Icon = item.icon;
           const active = activeTab === item.id;
@@ -159,22 +159,22 @@ export function Sidebar({
               key={item.id}
               type="button"
               onClick={() => handleNavClick(item.id)}
-              className={`w-full flex items-center justify-between rounded-xl px-3 py-2 text-xs font-medium transition-colors ${
+              className={`w-full flex items-center justify-between rounded-xl px-3 py-2.5 text-[13px] font-medium transition-colors ${
                 active
-                  ? "bg-sky-500/15 text-sky-700 dark:bg-sky-500/20 dark:text-sky-300 border border-sky-500/30"
-                  : "text-zinc-600 dark:text-zinc-400 hover:bg-white/50 dark:hover:bg-white/5 hover:text-zinc-900 dark:hover:text-zinc-100 border border-transparent"
+                  ? "bg-sky-500/12 text-sky-700 dark:bg-sky-500/18 dark:text-sky-300"
+                  : "text-slate-600 dark:text-zinc-400 hover:bg-white/55 dark:hover:bg-white/5 hover:text-slate-900 dark:hover:text-zinc-100"
               }`}
             >
               <span className="flex items-center gap-2.5 truncate">
-                <Icon className="h-4 w-4 shrink-0" />
+                <Icon className="h-4 w-4 shrink-0 opacity-80" />
                 <span className="truncate">{item.label}</span>
               </span>
               {typeof item.badge === "number" && item.badge > 0 && (
                 <span
-                  className={`ml-2 inline-flex min-w-[20px] items-center justify-center rounded-full px-1.5 py-0.5 text-[10px] font-semibold ${
+                  className={`ml-2 inline-flex min-w-[20px] items-center justify-center rounded-md px-1.5 py-0.5 text-[10px] font-semibold ${
                     item.badgeTone === "amber"
-                      ? "bg-amber-500/20 text-amber-700 dark:text-amber-300"
-                      : "bg-sky-500/20 text-sky-700 dark:text-sky-300"
+                      ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                      : "bg-sky-500/15 text-sky-700 dark:text-sky-300"
                   }`}
                 >
                   {item.badge}
@@ -185,14 +185,14 @@ export function Sidebar({
         })}
       </nav>
 
-      <div className="flex items-center justify-between px-3.5 pt-3 pb-2 gap-2">
-        <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-500">
-          Sessions ({sessions.length})
+      <div className="flex items-center justify-between px-5 pt-6 pb-2 gap-2">
+        <span className="text-[11px] font-semibold uppercase tracking-[0.12em] text-slate-500 dark:text-zinc-500">
+          Sessions · {sessions.length}
         </span>
         <GlassButton
           size="md"
           material="tinted"
-          className="bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900"
+          className="bg-slate-900 text-white dark:bg-zinc-100 dark:text-zinc-900"
           icon={<MessageSquarePlus />}
           iconPosition="start"
           onClick={() => {
@@ -205,9 +205,9 @@ export function Sidebar({
         </GlassButton>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-2.5 pb-3 space-y-1">
+      <div className="flex-1 overflow-y-auto px-3 pb-4 space-y-1.5">
         {sessions.length === 0 ? (
-          <div className="rounded-xl border border-dashed border-zinc-300/80 dark:border-zinc-700/80 bg-white/30 dark:bg-white/5 p-3 text-center text-xs text-zinc-500">
+          <div className="rounded-xl border border-dashed border-slate-300/70 dark:border-zinc-700/70 bg-white/25 dark:bg-white/5 p-4 text-center text-[12px] leading-relaxed text-slate-500">
             No sessions yet. Start a new conversation.
           </div>
         ) : (
@@ -219,21 +219,21 @@ export function Sidebar({
                 key={session.id}
                 type="button"
                 onClick={() => handleSessionClick(session.id)}
-                className={`w-full text-left rounded-xl px-3 py-2 transition-colors ${
+                className={`w-full text-left rounded-xl px-3 py-2.5 transition-colors ${
                   selected
-                    ? "bg-white/80 dark:bg-zinc-900/80 border border-zinc-300/70 dark:border-white/15 shadow-xs"
-                    : "border border-transparent hover:bg-white/45 dark:hover:bg-white/5"
+                    ? "bg-white/75 dark:bg-zinc-900/75 shadow-sm"
+                    : "hover:bg-white/45 dark:hover:bg-white/5"
                 }`}
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-medium text-zinc-900 dark:text-zinc-100 truncate">
+                  <span className="text-[13px] font-medium text-slate-900 dark:text-zinc-100 truncate">
                     {session.title || "Untitled session"}
                   </span>
-                  <span className="text-[10px] font-mono text-zinc-400 shrink-0">
+                  <span className="text-[10px] font-mono text-slate-400 shrink-0">
                     {formatRelativeTime(session.updated_at)}
                   </span>
                 </div>
-                <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
+                <div className="mt-1 flex items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-zinc-400">
                   <span className="truncate">
                     {bot ? bot.name : session.bot_id}
                   </span>
@@ -247,7 +247,7 @@ export function Sidebar({
         )}
       </div>
 
-      <div className="px-3.5 py-2.5 border-t border-white/40 dark:border-white/10 flex items-center justify-between text-[11px] text-zinc-500 dark:text-zinc-400">
+      <div className="px-5 py-3.5 flex items-center justify-between text-[11px] text-slate-500 dark:text-zinc-400">
         <span className="flex items-center gap-1.5">
           <span
             className={`h-2 w-2 rounded-full ${
@@ -255,7 +255,7 @@ export function Sidebar({
                 ? "bg-emerald-500"
                 : daemonMode === "connecting"
                   ? "bg-amber-500 animate-pulse"
-                  : "bg-zinc-400"
+                  : "bg-slate-400"
             }`}
           />
           {daemonMode === "live"
@@ -274,7 +274,7 @@ export function Sidebar({
   return (
     <>
       {!forceCompactLayout && (
-        <aside className="hidden lg:block w-68 shrink-0 h-full p-2.5 pr-0">
+        <aside className="hidden lg:block w-[17.5rem] shrink-0 h-full">
           {sidebarContent}
         </aside>
       )}
@@ -284,10 +284,10 @@ export function Sidebar({
           className={`${forceCompactLayout ? "absolute" : "fixed lg:hidden"} inset-0 z-50 flex`}
         >
           <div
-            className="fixed inset-0 bg-zinc-950/45 backdrop-blur-md"
+            className="fixed inset-0 bg-slate-950/40 backdrop-blur-md"
             onClick={onCloseMobileDrawer}
           />
-          <aside className="relative z-10 m-2.5 w-72 max-w-[85%] h-[calc(100%-1.25rem)]">
+          <aside className="relative z-10 m-2 w-[17.5rem] max-w-[85%] h-[calc(100%-1rem)]">
             {sidebarContent}
           </aside>
         </div>
