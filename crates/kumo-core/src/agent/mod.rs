@@ -1505,6 +1505,62 @@ impl AgentLoop {
         }
     }
 
+    /// Reconciles background jobs left `running` by a previous process.
+    ///
+    /// A job's fate is decided from evidence, never assumed: the exit sentinel is
+    /// authoritative, and a live pid alone is not enough — the boot id and the process
+    /// start time must both still match, or a recycled pid would make a dead job look
+    /// alive forever.
+    pub async fn reconcile_background_jobs(&self) -> AgentResult<(usize, usize)> {
+        let jobs = self.inner.db.running_shell_jobs().await?;
+        let current_boot = tools::current_boot_id();
+        let mut finished = 0usize;
+        let mut lost = 0usize;
+
+        for job in jobs {
+            let probe = tools::probe_shell_job(
+                std::path::Path::new(&job.output_path),
+                std::path::Path::new(&job.sentinel_path),
+                job.pid,
+                job.proc_starttime,
+                0,
+            );
+
+            // A pid from a previous boot cannot identify the same process even if the
+            // number is now in use, so the boot id gates the whole liveness check.
+            let trust_pid = match (&job.boot_id, &current_boot) {
+                (Some(recorded), Some(current)) => recorded == current,
+                _ => true,
+            };
+
+            match probe.status {
+                tools::JobProbeStatus::Exited(code) => {
+                    let _ = self
+                        .inner
+                        .db
+                        .finish_shell_job(&job.job_id, crate::store::ShellJobStatus::Exited, Some(code))
+                        .await;
+                    finished += 1;
+                }
+                tools::JobProbeStatus::Running if trust_pid => {
+                    // Genuinely still alive across the restart: leave it running and let
+                    // the turn-start notification pick it up.
+                    tracing::info!(job_id = %job.job_id, "background job survived the restart");
+                }
+                _ => {
+                    let _ = self
+                        .inner
+                        .db
+                        .finish_shell_job(&job.job_id, crate::store::ShellJobStatus::Lost, None)
+                        .await;
+                    lost += 1;
+                }
+            }
+        }
+
+        Ok((finished, lost))
+    }
+
     /// Runs `shell_exec`, honouring the model's `on_timeout` choice.
     async fn run_shell_exec(
         &self,

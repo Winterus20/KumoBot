@@ -352,6 +352,18 @@ pub async fn bootstrap_state(
     agent_loop.set_external_tools(Arc::new(mcp_manager.clone()));
     agent_loop.set_external_agents(external_agents.clone());
 
+    // Reconcile background jobs left behind by a previous process: report the ones that
+    // finished while we were down and mark the ones that vanished, so a stale `running`
+    // row never masquerades as live work.
+    match agent_loop.reconcile_background_jobs().await {
+        Ok((0, 0)) => {}
+        Ok((finished, lost)) => info!(
+            finished,
+            lost, "reconciled background jobs from the previous run"
+        ),
+        Err(err) => warn!(error = %err, "failed to reconcile background jobs"),
+    }
+
     if opts.mock_llm {
         let mock = Arc::new(MockProvider::new());
         agent_loop.register_provider("mock", mock);
