@@ -71,12 +71,25 @@ pub struct UsageRecord {
     pub bot_id: Option<String>,
     pub provider: String,
     pub model: String,
+    /// Uncached input tokens (prompt cache reads and writes excluded).
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
+    /// Prompt-cache read tokens, billed at the cache-read rate.
     pub cached_tokens: u64,
+    /// Prompt-cache write tokens, billed above the base input rate (1.25x for the 5m TTL).
+    ///
+    /// Recorded separately because a cache write is usually more expensive than the
+    /// uncached input it replaces: dropping the column silently undercounts every
+    /// Anthropic session that warms a cache.
     #[serde(default)]
     pub cache_creation_tokens: u64,
     pub estimated_cost_usd: f64,
+    /// `false` when no verified price existed, so `estimated_cost_usd` carries no meaning.
+    pub cost_known: bool,
+    /// `true` when the token counts were derived locally because the provider reported none.
+    pub usage_estimated: bool,
+    /// Where the numbers came from: `api_priced`, `agent_reported` or `unpriced`.
+    pub meter_source: String,
 }
 
 /// Aggregated token/cost totals returned from `usage_records`.
@@ -85,8 +98,34 @@ pub struct UsageTotals {
     pub total_prompt_tokens: u64,
     pub total_completion_tokens: u64,
     pub total_cached_tokens: u64,
+    /// Sum of recorded cache-write tokens. Pre-v3 rows contribute 0 because the value was
+    /// never stored, so this total is a lower bound across a migrated database.
     pub total_cache_creation_tokens: u64,
     pub estimated_cost_usd: f64,
+    /// Number of usage rows aggregated (one per model call), surfaced as `calls=N`.
+    pub records: u64,
+    /// Rows whose price was unknown (including locally estimated rows). Their
+    /// contribution to `estimated_cost_usd` is zero, so that total is a lower bound
+    /// whenever this is non-zero.
+    pub cost_unknown_records: u64,
+    /// Rows whose token counts were locally estimated rather than provider-reported.
+    pub estimated_records: u64,
+}
+
+/// One observed subscription-quota snapshot (never a charge, never converted to USD).
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct QuotaObservation {
+    pub session_id: String,
+    pub provider: String,
+    /// Who reported it: `copilot` or `acp`.
+    pub source: String,
+    pub remaining_percentage: Option<f64>,
+    pub used: Option<u64>,
+    pub size: Option<u64>,
+    pub reset_at: Option<String>,
+    pub is_unlimited: bool,
+    pub raw_json: String,
+    pub observed_at: String,
 }
 
 /// One append-only step in a turn journal.
@@ -680,9 +719,9 @@ impl Db {
                 r#"
                 INSERT INTO usage_records (
                     session_id, bot_id, provider, model,
-                    prompt_tokens, completion_tokens, cached_tokens,
-                    cache_creation_tokens, estimated_cost_usd, created_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                    prompt_tokens, completion_tokens, cached_tokens, cache_creation_tokens,
+                    estimated_cost_usd, cost_known, usage_estimated, meter_source, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
                 "#,
                 params![
                     usage.session_id,
@@ -694,6 +733,9 @@ impl Db {
                     usage.cached_tokens as i64,
                     usage.cache_creation_tokens as i64,
                     usage.estimated_cost_usd,
+                    if usage.cost_known { 1 } else { 0 },
+                    if usage.usage_estimated { 1 } else { 0 },
+                    usage.meter_source,
                     now
                 ],
             )?;
@@ -703,33 +745,110 @@ impl Db {
     }
 
     pub async fn get_usage_totals(&self) -> StoreResult<UsageTotals> {
+        self.call(|conn| usage_totals_for(conn, None)).await
+    }
+
+    /// Totals for one session (served by `idx_usage_records_session_id`), used by the
+    /// per-turn usage meter so the model sees only its own conversation's spend.
+    pub async fn get_usage_totals_for_session(
+        &self,
+        session_id: &str,
+    ) -> StoreResult<UsageTotals> {
+        let session_id = session_id.to_string();
+        self.call(move |conn| usage_totals_for(conn, Some(&session_id)))
+            .await
+    }
+
+    /// Appends a subscription-quota observation. Observations are append-only history:
+    /// they are never summed with token charges and never converted into dollars.
+    pub async fn record_quota_observation(
+        &self,
+        obs: QuotaObservation,
+    ) -> StoreResult<()> {
+        self.call(move |conn| {
+            let observed_at = if obs.observed_at.trim().is_empty() {
+                Utc::now().to_rfc3339()
+            } else {
+                obs.observed_at
+            };
+            conn.execute(
+                r#"
+                INSERT INTO usage_quota_observations (
+                    session_id, provider, source, remaining_percentage, used, size,
+                    reset_at, is_unlimited, raw_json, observed_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                "#,
+                params![
+                    obs.session_id,
+                    obs.provider,
+                    obs.source,
+                    obs.remaining_percentage,
+                    obs.used.map(|v| v as i64),
+                    obs.size.map(|v| v as i64),
+                    obs.reset_at,
+                    if obs.is_unlimited { 1 } else { 0 },
+                    obs.raw_json,
+                    observed_at
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+    }
+
+    pub async fn latest_quota_observation(
+        &self,
+        session_id: &str,
+    ) -> StoreResult<Option<QuotaObservation>> {
+        let session_id = session_id.to_string();
+        self.call(move |conn| latest_quota_observation_sync(conn, &session_id))
+            .await
+    }
+
+    /// Most recent quota observation across every session for `provider`, so telemetry
+    /// can show the quota axis even when no session is actively streaming.
+    pub async fn latest_quota_observation_for_provider(
+        &self,
+        provider: &str,
+    ) -> StoreResult<Option<QuotaObservation>> {
+        let provider = provider.to_string();
+        self.call(move |conn| {
+            conn.query_row(
+                r#"
+                SELECT session_id, provider, source, remaining_percentage, used, size,
+                       reset_at, is_unlimited, raw_json, observed_at
+                FROM usage_quota_observations
+                WHERE provider = ?1
+                ORDER BY observed_at DESC, id DESC
+                LIMIT 1
+                "#,
+                params![provider],
+                row_to_quota_observation,
+            )
+            .optional()
+            .map_err(StoreError::from)
+        })
+        .await
+    }
+
+    /// Most recent quota observation in the whole database (any session, any provider).
+    ///
+    /// Telemetry is a global dashboard rather than a session view, so it shows the newest
+    /// snapshot there is; the per-session meter uses [`Self::latest_quota_observation`].
+    pub async fn latest_quota_observation_any(&self) -> StoreResult<Option<QuotaObservation>> {
         self.call(|conn| {
             conn.query_row(
                 r#"
-                SELECT
-                    COALESCE(SUM(prompt_tokens), 0),
-                    COALESCE(SUM(completion_tokens), 0),
-                    COALESCE(SUM(cached_tokens), 0),
-                    COALESCE(SUM(cache_creation_tokens), 0),
-                    COALESCE(SUM(estimated_cost_usd), 0.0)
-                FROM usage_records
+                SELECT session_id, provider, source, remaining_percentage, used, size,
+                       reset_at, is_unlimited, raw_json, observed_at
+                FROM usage_quota_observations
+                ORDER BY observed_at DESC, id DESC
+                LIMIT 1
                 "#,
                 [],
-                |row| {
-                    let p: i64 = row.get(0)?;
-                    let c: i64 = row.get(1)?;
-                    let cached: i64 = row.get(2)?;
-                    let cache_creation: i64 = row.get(3)?;
-                    let cost: f64 = row.get(4)?;
-                    Ok(UsageTotals {
-                        total_prompt_tokens: p.max(0) as u64,
-                        total_completion_tokens: c.max(0) as u64,
-                        total_cached_tokens: cached.max(0) as u64,
-                        total_cache_creation_tokens: cache_creation.max(0) as u64,
-                        estimated_cost_usd: cost,
-                    })
-                },
+                row_to_quota_observation,
             )
+            .optional()
             .map_err(StoreError::from)
         })
         .await
@@ -2333,6 +2452,93 @@ fn get_shell_job_sync(conn: &mut Connection, job_id: &str) -> StoreResult<Option
     .map_err(StoreError::from)
 }
 
+/// Aggregates `usage_records`, optionally restricted to one session.
+///
+/// `estimated_cost_usd` sums only rows whose price was verified (`cost_known = 1`), so
+/// it is never inflated by guessed token counts. Unknown-price and estimated rows are
+/// counted separately instead: their cost is absent from the sum, which makes the total
+/// a documented lower bound whenever either counter is non-zero.
+///
+/// `cache_creation_tokens` is summed straight from the v3 column. Rows written before v3
+/// carry the column's `DEFAULT 0` because the value was never recorded, so this sum is
+/// also a lower bound on a migrated database.
+fn usage_totals_for(conn: &Connection, session_id: Option<&str>) -> StoreResult<UsageTotals> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT
+            COALESCE(SUM(prompt_tokens), 0),
+            COALESCE(SUM(completion_tokens), 0),
+            COALESCE(SUM(cached_tokens), 0),
+            COALESCE(SUM(cache_creation_tokens), 0),
+            COALESCE(SUM(CASE WHEN cost_known = 1 THEN estimated_cost_usd ELSE 0.0 END), 0.0),
+            COUNT(*),
+            COALESCE(SUM(CASE WHEN cost_known = 0 THEN 1 ELSE 0 END), 0),
+            COALESCE(SUM(CASE WHEN usage_estimated = 1 THEN 1 ELSE 0 END), 0)
+        FROM usage_records
+        WHERE (?1 IS NULL OR session_id = ?1)
+        "#,
+    )?;
+    let totals = stmt.query_row(params![session_id], |row| {
+        let p: i64 = row.get(0)?;
+        let c: i64 = row.get(1)?;
+        let cached: i64 = row.get(2)?;
+        let created: i64 = row.get(3)?;
+        let cost: f64 = row.get(4)?;
+        let records: i64 = row.get(5)?;
+        let unknown: i64 = row.get(6)?;
+        let estimated: i64 = row.get(7)?;
+        Ok(UsageTotals {
+            total_prompt_tokens: p.max(0) as u64,
+            total_completion_tokens: c.max(0) as u64,
+            total_cached_tokens: cached.max(0) as u64,
+            total_cache_creation_tokens: created.max(0) as u64,
+            estimated_cost_usd: cost,
+            records: records.max(0) as u64,
+            cost_unknown_records: unknown.max(0) as u64,
+            estimated_records: estimated.max(0) as u64,
+        })
+    })?;
+    Ok(totals)
+}
+
+fn row_to_quota_observation(row: &rusqlite::Row<'_>) -> rusqlite::Result<QuotaObservation> {
+    let used: Option<i64> = row.get(4)?;
+    let size: Option<i64> = row.get(5)?;
+    let is_unlimited: i64 = row.get(7)?;
+    Ok(QuotaObservation {
+        session_id: row.get(0)?,
+        provider: row.get(1)?,
+        source: row.get(2)?,
+        remaining_percentage: row.get(3)?,
+        used: used.map(|v| v.max(0) as u64),
+        size: size.map(|v| v.max(0) as u64),
+        reset_at: row.get(6)?,
+        is_unlimited: is_unlimited != 0,
+        raw_json: row.get(8)?,
+        observed_at: row.get(9)?,
+    })
+}
+
+fn latest_quota_observation_sync(
+    conn: &mut Connection,
+    session_id: &str,
+) -> StoreResult<Option<QuotaObservation>> {
+    conn.query_row(
+        r#"
+        SELECT session_id, provider, source, remaining_percentage, used, size,
+               reset_at, is_unlimited, raw_json, observed_at
+        FROM usage_quota_observations
+        WHERE session_id = ?1
+        ORDER BY observed_at DESC, id DESC
+        LIMIT 1
+        "#,
+        params![session_id],
+        row_to_quota_observation,
+    )
+    .optional()
+    .map_err(StoreError::from)
+}
+
 fn list_shell_jobs_sync(
     conn: &mut Connection,
     status: Option<ShellJobStatus>,
@@ -2420,6 +2626,251 @@ mod tests {
             .unwrap();
 
         (bot, session)
+    }
+
+    #[tokio::test]
+    async fn usage_records_are_session_isolated_and_track_unknown_and_estimated_rows() {
+        let db = Db::open_in_memory().unwrap();
+        let (bot, session_a) = setup_bot_and_session(&db).await;
+        let session_b = db
+            .create_session(CreateSessionRequest {
+                bot_id: bot.id.clone(),
+                title: Some("Second".into()),
+            })
+            .await
+            .unwrap();
+
+        let mk = |session: &str, prompt: u64, cost: f64, known: bool, estimated: bool| UsageRecord {
+            session_id: Some(session.to_string()),
+            bot_id: Some("bot_x".into()),
+            provider: "Anthropic".into(),
+            model: "claude-sonnet-4-6".into(),
+            prompt_tokens: prompt,
+            completion_tokens: 10,
+            cached_tokens: 5,
+            cache_creation_tokens: 2,
+            estimated_cost_usd: cost,
+            cost_known: known,
+            usage_estimated: estimated,
+            meter_source: if known { "api_priced" } else { "unpriced" }.into(),
+        };
+
+        db.record_usage(mk(&session_a.id, 100, 0.5, true, false))
+            .await
+            .unwrap();
+        db.record_usage(mk(&session_a.id, 40, 0.0, false, false))
+            .await
+            .unwrap();
+        db.record_usage(mk(&session_a.id, 7, 0.0, false, true))
+            .await
+            .unwrap();
+        db.record_usage(mk(&session_b.id, 900, 2.0, true, false))
+            .await
+            .unwrap();
+
+        let a = db.get_usage_totals_for_session(&session_a.id).await.unwrap();
+        assert_eq!(a.total_prompt_tokens, 147);
+        assert_eq!(a.total_completion_tokens, 30);
+        assert_eq!(a.total_cached_tokens, 15);
+        // Each of the three rows records 2 cache-write tokens.
+        assert_eq!(a.total_cache_creation_tokens, 6);
+        assert_eq!(a.records, 3);
+        assert_eq!(a.cost_unknown_records, 2);
+        assert_eq!(a.estimated_records, 1);
+        // Unknown-price rows contribute no dollars, so only the priced row is summed.
+        assert!((a.estimated_cost_usd - 0.5).abs() < 1e-9);
+
+        let b = db.get_usage_totals_for_session(&session_b.id).await.unwrap();
+        assert_eq!(b.total_prompt_tokens, 900);
+        assert_eq!(b.total_cache_creation_tokens, 2);
+        assert_eq!(b.records, 1);
+        assert_eq!(b.cost_unknown_records, 0);
+
+        let all = db.get_usage_totals().await.unwrap();
+        assert_eq!(all.total_prompt_tokens, 1047);
+        assert_eq!(all.total_cache_creation_tokens, 8);
+        assert_eq!(all.records, 4);
+        assert_eq!(all.cost_unknown_records, 2);
+        assert_eq!(all.estimated_records, 1);
+        assert!((all.estimated_cost_usd - 2.5).abs() < 1e-9);
+
+        // A session with no usage yet reports zeros rather than failing.
+        let empty = db.get_usage_totals_for_session("sess_missing").await.unwrap();
+        assert_eq!(empty, UsageTotals::default());
+    }
+
+    #[tokio::test]
+    async fn cache_creation_tokens_round_trip_through_session_and_global_totals() {
+        let db = Db::open_in_memory().unwrap();
+        let (_bot, session) = setup_bot_and_session(&db).await;
+        let other = db
+            .create_session(CreateSessionRequest {
+                bot_id: _bot.id.clone(),
+                title: Some("Other".into()),
+            })
+            .await
+            .unwrap();
+
+        let mk = |session: &str, cache_write: u64| UsageRecord {
+            session_id: Some(session.to_string()),
+            bot_id: Some("bot_x".into()),
+            provider: "Anthropic".into(),
+            model: "claude-sonnet-4-6".into(),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            cached_tokens: 0,
+            cache_creation_tokens: cache_write,
+            estimated_cost_usd: 0.001,
+            cost_known: true,
+            usage_estimated: false,
+            meter_source: "api_priced".into(),
+        };
+
+        db.record_usage(mk(&session.id, 500)).await.unwrap();
+
+        let session_totals = db.get_usage_totals_for_session(&session.id).await.unwrap();
+        assert_eq!(session_totals.total_cache_creation_tokens, 500);
+        let global = db.get_usage_totals().await.unwrap();
+        assert_eq!(global.total_cache_creation_tokens, 500);
+
+        // A second session's writes stay isolated from the first session's total...
+        db.record_usage(mk(&other.id, 40)).await.unwrap();
+        assert_eq!(
+            db.get_usage_totals_for_session(&session.id)
+                .await
+                .unwrap()
+                .total_cache_creation_tokens,
+            500
+        );
+        // ...but both are visible in the global aggregate.
+        assert_eq!(db.get_usage_totals().await.unwrap().total_cache_creation_tokens, 540);
+
+        // The stored column itself must hold the value, not just the derived sum.
+        let stored: i64 = db
+            .call(move |conn| {
+                conn.query_row(
+                    "SELECT cache_creation_tokens FROM usage_records WHERE session_id = ?1",
+                    params![session.id.clone()],
+                    |r| r.get(0),
+                )
+                .map_err(StoreError::from)
+            })
+            .await
+            .unwrap();
+        assert_eq!(stored, 500);
+    }
+
+    #[tokio::test]
+    async fn quota_observations_are_latest_per_session_and_never_mix_into_usage_totals() {
+        let db = Db::open_in_memory().unwrap();
+        let (_bot, session) = setup_bot_and_session(&db).await;
+
+        assert!(db
+            .latest_quota_observation(&session.id)
+            .await
+            .unwrap()
+            .is_none());
+
+        let obs = |pct: f64, used: u64, at: &str| QuotaObservation {
+            session_id: session.id.clone(),
+            provider: "CopilotSdk".into(),
+            source: "copilot".into(),
+            remaining_percentage: Some(pct),
+            used: Some(used),
+            size: Some(100_000),
+            reset_at: Some("2027-01-01T00:00:00Z".into()),
+            is_unlimited: false,
+            raw_json: "{}".into(),
+            observed_at: at.to_string(),
+        };
+
+        db.record_quota_observation(obs(80.0, 100, "2026-12-01T00:00:00Z"))
+            .await
+            .unwrap();
+        db.record_quota_observation(obs(62.5, 375, "2026-12-02T00:00:00Z"))
+            .await
+            .unwrap();
+
+        let latest = db
+            .latest_quota_observation(&session.id)
+            .await
+            .unwrap()
+            .expect("latest quota observation");
+        assert_eq!(latest.remaining_percentage, Some(62.5));
+        assert_eq!(latest.used, Some(375));
+        assert_eq!(latest.size, Some(100_000));
+        assert!(!latest.is_unlimited);
+
+        // Observations are a separate table: they must not appear as token spend.
+        let totals = db.get_usage_totals_for_session(&session.id).await.unwrap();
+        assert_eq!(totals, UsageTotals::default());
+        assert_eq!(db.get_usage_totals().await.unwrap().records, 0);
+
+        // A different session has no observation of its own.
+        assert!(db
+            .latest_quota_observation("sess_other")
+            .await
+            .unwrap()
+            .is_none());
+
+        // Unlimited entitlements carry no meaningful percentage.
+        db.record_quota_observation(QuotaObservation {
+            session_id: session.id.clone(),
+            provider: "CopilotSdk".into(),
+            source: "copilot".into(),
+            remaining_percentage: None,
+            used: Some(1),
+            size: None,
+            reset_at: None,
+            is_unlimited: true,
+            raw_json: "{}".into(),
+            observed_at: "2026-12-03T00:00:00Z".into(),
+        })
+        .await
+        .unwrap();
+        let unlimited = db.latest_quota_observation(&session.id).await.unwrap().unwrap();
+        assert!(unlimited.is_unlimited);
+        assert_eq!(unlimited.remaining_percentage, None);
+
+        // Provider/global lookups share the same newest row.
+        let by_provider = db
+            .latest_quota_observation_for_provider("CopilotSdk")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(by_provider.is_unlimited);
+        assert!(db
+            .latest_quota_observation_for_provider("Anthropic")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db.latest_quota_observation_any().await.unwrap().is_some());
+
+        // Rows written before migration v3 keep `cost_known = 1` by default.
+        db.call(|conn| {
+            conn.execute(
+                "INSERT INTO usage_records (session_id, bot_id, provider, model, prompt_tokens, completion_tokens, cached_tokens, estimated_cost_usd, created_at)
+                 VALUES ('sess_legacy', 'bot_legacy', 'OpenAiCompat', 'legacy', 10, 5, 0, 0.001, '2026-01-01T00:00:00Z')",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        let (legacy_flag, legacy_cache_write): (i64, i64) = db
+            .call(|conn| {
+                conn.query_row(
+                    "SELECT cost_known, cache_creation_tokens FROM usage_records WHERE session_id = 'sess_legacy'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .map_err(StoreError::from)
+            })
+            .await
+            .unwrap();
+        assert_eq!(legacy_flag, 1);
+        // Pre-v3 rows never recorded a cache write, so the column's DEFAULT 0 applies.
+        assert_eq!(legacy_cache_write, 0);
     }
 
     #[tokio::test]
@@ -3184,6 +3635,9 @@ mod tests {
             cached_tokens: 30,
             cache_creation_tokens: 70,
             estimated_cost_usd: 0.25,
+            cost_known: true,
+            usage_estimated: false,
+            meter_source: "api_priced".into(),
         })
         .await
         .unwrap();

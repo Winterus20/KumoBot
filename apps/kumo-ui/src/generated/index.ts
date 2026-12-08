@@ -39,6 +39,7 @@ export type { ProviderKind } from "./ProviderKind";
 export type { ProviderModelInfo } from "./ProviderModelInfo";
 export type { ProviderTestRequest } from "./ProviderTestRequest";
 export type { ProviderTestResponse } from "./ProviderTestResponse";
+export type { QuotaSummary } from "./QuotaSummary";
 export type { SendMessageRequest } from "./SendMessageRequest";
 export type { SendMessageResponse } from "./SendMessageResponse";
 export type { SessionSummary } from "./SessionSummary";

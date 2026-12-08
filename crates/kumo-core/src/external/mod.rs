@@ -20,6 +20,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::mpsc;
 
+use crate::provider::NormalizedUsage;
+
 /// Errors emitted by external ACP/CLI agent adapters.
 #[derive(Debug, Error)]
 pub enum ExternalError {
@@ -99,6 +101,32 @@ pub enum ExternalAgentEvent {
     /// and disclose the result, which a pinned model id never needs.
     ModelResolved {
         model: String,
+    },
+    /// Token/context/quota usage reported by the external runtime itself.
+    ///
+    /// External agents own their billing: an ACP session update reports context fill and
+    /// optionally a cost in its own currency, while the Copilot SDK reports per-call
+    /// token counts plus a subscription quota snapshot. Nothing here is priced by us, and
+    /// a non-USD cost must never be rendered as dollars.
+    Usage {
+        /// Provider-reported token buckets, normalized by the adapter that parsed them.
+        normalized: Option<NormalizedUsage>,
+        /// Context-window tokens in use, when the runtime reports an ACP `used` value.
+        used_context: Option<u64>,
+        /// Context-window capacity, when the runtime reports an ACP `size` value.
+        context_size: Option<u64>,
+        /// Self-reported cost; only meaningful together with `currency`.
+        cost: Option<f64>,
+        /// ISO 4217 code (or `credits`) for `cost`.
+        currency: Option<String>,
+        /// Subscription quota remaining, 0-100.
+        remaining_pct: Option<f64>,
+        /// Quota reset timestamp as reported by the runtime.
+        reset_at: Option<String>,
+        /// Whether the entitlement is unlimited (quota percentage is then meaningless).
+        unlimited: Option<bool>,
+        /// Reporting adapter: `acp` or `copilot`.
+        source: String,
     },
     ApprovalNeeded {
         summary: String,

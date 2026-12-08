@@ -1078,10 +1078,69 @@ fn parse_session_update_events(params: &Value) -> Vec<ExternalAgentEvent> {
                 summary: truncate_summary(&summary, 240),
             });
         }
+        "usage_update" => {
+            // ACP v1 `usage_update`: `used`/`size` are required uint64 context counters;
+            // `cost` is optional and carries its own currency, which may be `credits`
+            // rather than an ISO 4217 code. We forward both verbatim and let the meter
+            // decide that a non-USD cost must not be rendered as dollars.
+            let used_context = update
+                .get("used")
+                .or_else(|| update.get("usedTokens"))
+                .and_then(json_u64);
+            let context_size = update
+                .get("size")
+                .or_else(|| update.get("sizeTokens"))
+                .and_then(json_u64);
+            let cost_block = update.get("cost");
+            let cost = cost_block
+                .and_then(|c| c.get("amount").or(Some(c)))
+                .and_then(json_f64);
+            let currency = cost_block
+                .and_then(|c| c.get("currency"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            if used_context.is_some()
+                || context_size.is_some()
+                || cost.is_some()
+                || currency.is_some()
+            {
+                out.push(ExternalAgentEvent::Usage {
+                    normalized: None,
+                    used_context,
+                    context_size,
+                    cost,
+                    currency,
+                    remaining_pct: None,
+                    reset_at: None,
+                    unlimited: None,
+                    source: "acp".to_string(),
+                });
+            }
+        }
         _ => {}
     }
 
     out
+}
+
+/// Reads a JSON number (or numeric string) as `u64`.
+fn json_u64(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| {
+        v.as_f64()
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .map(|f| f as u64)
+    })
+}
+
+/// Reads a JSON number (or numeric string) as `f64`.
+fn json_f64(v: &Value) -> Option<f64> {
+    v.as_f64().or_else(|| {
+        v.as_str()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|f| f.is_finite())
+    })
 }
 
 fn extract_text_from_update(update: &Value) -> Option<String> {
@@ -1361,6 +1420,19 @@ rl.on("line", (line) => {
       params: {
         sessionId: "acp_sess_1",
         update: {
+          sessionUpdate: "usage_update",
+          used: 4210,
+          size: 200000,
+          cost: { amount: 0.0134, currency: "USD" }
+        }
+      }
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "acp_sess_1",
+        update: {
           sessionUpdate: "tool_call",
           toolCallId: "tc_1",
           kind: "execute",
@@ -1451,17 +1523,35 @@ rl.on("line", (line) => {
         let mut chunks = String::new();
         let mut saw_tool = false;
         let mut saw_approval = false;
+        let mut saw_usage = None;
         while let Ok(ev) = rx.try_recv() {
             match ev {
                 ExternalAgentEvent::OutputChunk { text, .. } => chunks.push_str(&text),
                 ExternalAgentEvent::ToolActivity { .. } => saw_tool = true,
                 ExternalAgentEvent::ApprovalNeeded { .. } => saw_approval = true,
+                ExternalAgentEvent::Usage {
+                    used_context,
+                    context_size,
+                    cost,
+                    currency,
+                    source,
+                    ..
+                } => saw_usage = Some((used_context, context_size, cost, currency, source)),
                 _ => {}
             }
         }
         assert!(saw_tool);
         assert!(saw_approval);
         assert!(chunks.contains("perm=allow_once"));
+
+        // ACP v1 `usage_update` must surface as ExternalAgentEvent::Usage with the
+        // context counters and the agent-reported cost plus its currency.
+        let (used, size, cost, currency, source) = saw_usage.expect("usage_update event");
+        assert_eq!(used, Some(4210));
+        assert_eq!(size, Some(200_000));
+        assert_eq!(cost, Some(0.0134));
+        assert_eq!(currency.as_deref(), Some("USD"));
+        assert_eq!(source, "acp");
 
         // Verify cancel path on slow prompt
         let client2 = AcpClient::spawn(
@@ -1596,5 +1686,82 @@ rl.on("line", (line) => {
 
         let qwen = models.iter().find(|m| m.id == "commandcode/qwen3").unwrap();
         assert!(qwen.supported_efforts.is_empty());
+    }
+
+    #[test]
+    fn usage_update_reports_context_and_cost_in_its_own_currency() {
+        let usd = serde_json::json!({
+            "sessionId": "acp_sess_1",
+            "update": {
+                "sessionUpdate": "usage_update",
+                "used": 4210,
+                "size": 200000,
+                "cost": { "amount": 0.0134, "currency": "USD" }
+            }
+        });
+        let events = parse_session_update_events(&usd);
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            ExternalAgentEvent::Usage {
+                normalized,
+                used_context,
+                context_size,
+                cost,
+                currency,
+                remaining_pct,
+                reset_at,
+                unlimited,
+                source,
+            } => {
+                assert!(normalized.is_none(), "ACP reports context, not token buckets");
+                assert_eq!(*used_context, Some(4210));
+                assert_eq!(*context_size, Some(200_000));
+                assert_eq!(*cost, Some(0.0134));
+                assert_eq!(currency.as_deref(), Some("USD"));
+                assert!(remaining_pct.is_none());
+                assert!(reset_at.is_none());
+                assert!(unlimited.is_none());
+                assert_eq!(source, "acp");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // A non-USD currency is carried verbatim so the meter knows not to print dollars.
+        let credits = serde_json::json!({
+            "update": {
+                "sessionUpdate": "usage_update",
+                "used": 100,
+                "size": 1000,
+                "cost": { "amount": 12.5, "currency": "credits" }
+            }
+        });
+        let events = parse_session_update_events(&credits);
+        match &events[0] {
+            ExternalAgentEvent::Usage { cost, currency, .. } => {
+                assert_eq!(*cost, Some(12.5));
+                assert_eq!(currency.as_deref(), Some("credits"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // No cost block: context fill only, and cost stays absent rather than zero.
+        let no_cost = serde_json::json!({
+            "update": { "sessionUpdate": "usage_update", "used": 10, "size": 20 }
+        });
+        match &parse_session_update_events(&no_cost)[0] {
+            ExternalAgentEvent::Usage {
+                cost,
+                currency,
+                used_context,
+                context_size,
+                ..
+            } => {
+                assert_eq!(*cost, None);
+                assert_eq!(*currency, None);
+                assert_eq!(*used_context, Some(10));
+                assert_eq!(*context_size, Some(20));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

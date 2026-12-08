@@ -13,6 +13,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant as TokioInstant;
 use tracing::{info, warn};
 
+use kumo_core::agent::usage_meter::UsageMeterConfig;
 use kumo_core::agent::{AgentConfig, AgentLoop};
 use kumo_core::bots::BotManager;
 use kumo_core::external::ExternalAgentManager;
@@ -56,6 +57,14 @@ pub struct DaemonOptions {
     pub allowed_origins: Vec<String>,
     /// Bounded grace period for in-flight turns during shutdown.
     pub shutdown_grace_secs: u64,
+    /// Advisory per-session USD budget printed in the usage meter (never enforced).
+    pub usage_budget_usd: Option<f64>,
+    /// Advisory per-session token budget printed in the usage meter (never enforced).
+    pub usage_budget_tokens: Option<u64>,
+    /// Disable the per-turn usage meter entirely.
+    pub no_usage_meter: bool,
+    /// Skip the experimental Copilot subscription-quota probe.
+    pub no_quota_probe: bool,
 }
 
 impl Default for DaemonOptions {
@@ -78,6 +87,10 @@ impl Default for DaemonOptions {
             concurrency_limit: 64,
             allowed_origins: Vec::new(),
             shutdown_grace_secs: DEFAULT_SHUTDOWN_GRACE_SECS,
+            usage_budget_usd: None,
+            usage_budget_tokens: None,
+            no_usage_meter: false,
+            no_quota_probe: false,
         }
     }
 }
@@ -98,6 +111,12 @@ impl DaemonOptions {
             temperature: None,
             max_turn_wall_clock: (self.turn_wall_clock_secs > 0)
                 .then(|| Duration::from_secs(self.turn_wall_clock_secs)),
+            usage_meter: UsageMeterConfig {
+                enabled: !self.no_usage_meter,
+                session_budget_usd: self.usage_budget_usd,
+                session_budget_tokens: self.usage_budget_tokens,
+            },
+            probe_subscription_quota: !self.no_quota_probe,
             ..AgentConfig::default()
         }
     }

@@ -527,6 +527,16 @@ impl StreamAccumulator {
 pub trait ModelProvider: Send + Sync {
     fn kind(&self) -> ProviderKind;
     fn name(&self) -> &str;
+
+    /// How this provider's wire protocol counts `prompt_tokens` relative to prompt cache.
+    ///
+    /// Defaults to the OpenAI-compatible convention (`prompt_tokens` includes cache reads);
+    /// [`AnthropicProvider`](crate::provider::AnthropicProvider) overrides it because the
+    /// Messages API reports `input_tokens` with cache excluded.
+    fn usage_accounting(&self) -> super::pricing::UsageAccounting {
+        super::pricing::UsageAccounting::InclusiveCached
+    }
+
     async fn stream_chat(
         &self,
         req: ProviderRequest,
