@@ -133,15 +133,27 @@ impl ModelProvider for AnthropicProvider {
 pub fn build_anthropic_request_body(req: &ProviderRequest) -> Value {
     let mut messages: Vec<Value> = Vec::new();
     let mut pending_tool_results: Vec<Value> = Vec::new();
+    // A tool-result batch is coalesced into one user turn, so the breakpoint belongs on
+    // the last block of that turn rather than on the block that asked for it.
+    let mut pending_breakpoint = false;
 
-    let flush_tool_results = |messages: &mut Vec<Value>, pending: &mut Vec<Value>| {
-        if !pending.is_empty() {
+    let flush_tool_results =
+        |messages: &mut Vec<Value>, pending: &mut Vec<Value>, breakpoint: &mut bool| {
+            if pending.is_empty() {
+                return;
+            }
+            let mut blocks = std::mem::take(pending);
+            if *breakpoint {
+                if let Some(last) = blocks.last_mut() {
+                    last["cache_control"] = json!({ "type": "ephemeral" });
+                }
+                *breakpoint = false;
+            }
             messages.push(json!({
                 "role": "user",
-                "content": std::mem::take(pending),
+                "content": blocks,
             }));
-        }
-    };
+        };
 
     for msg in &req.messages {
         match msg.role {
@@ -151,9 +163,16 @@ pub fn build_anthropic_request_body(req: &ProviderRequest) -> Value {
                     "tool_use_id": msg.tool_call_id.as_deref().unwrap_or(""),
                     "content": msg.content,
                 }));
+                if msg.cache_control && req.enable_prompt_cache {
+                    pending_breakpoint = true;
+                }
             }
             MessageRole::User | MessageRole::System => {
-                flush_tool_results(&mut messages, &mut pending_tool_results);
+                flush_tool_results(
+                    &mut messages,
+                    &mut pending_tool_results,
+                    &mut pending_breakpoint,
+                );
                 if msg.cache_control && req.enable_prompt_cache {
                     messages.push(json!({
                         "role": "user",
@@ -171,12 +190,27 @@ pub fn build_anthropic_request_body(req: &ProviderRequest) -> Value {
                 }
             }
             MessageRole::Assistant => {
-                flush_tool_results(&mut messages, &mut pending_tool_results);
+                flush_tool_results(
+                    &mut messages,
+                    &mut pending_tool_results,
+                    &mut pending_breakpoint,
+                );
                 if msg.tool_calls.is_empty() {
-                    messages.push(json!({
-                        "role": "assistant",
-                        "content": msg.content,
-                    }));
+                    if msg.cache_control && req.enable_prompt_cache {
+                        messages.push(json!({
+                            "role": "assistant",
+                            "content": [{
+                                "type": "text",
+                                "text": msg.content,
+                                "cache_control": { "type": "ephemeral" }
+                            }],
+                        }));
+                    } else {
+                        messages.push(json!({
+                            "role": "assistant",
+                            "content": msg.content,
+                        }));
+                    }
                 } else {
                     let mut blocks = Vec::new();
                     if !msg.content.is_empty() {
@@ -197,6 +231,13 @@ pub fn build_anthropic_request_body(req: &ProviderRequest) -> Value {
                             "input": input,
                         }));
                     }
+                    // Assistant turns carrying tool calls are the stable part of a tool
+                    // loop, so a breakpoint placed there must actually reach the wire.
+                    if msg.cache_control && req.enable_prompt_cache {
+                        if let Some(last) = blocks.last_mut() {
+                            last["cache_control"] = json!({ "type": "ephemeral" });
+                        }
+                    }
                     messages.push(json!({
                         "role": "assistant",
                         "content": blocks,
@@ -205,7 +246,11 @@ pub fn build_anthropic_request_body(req: &ProviderRequest) -> Value {
             }
         }
     }
-    flush_tool_results(&mut messages, &mut pending_tool_results);
+    flush_tool_results(
+        &mut messages,
+        &mut pending_tool_results,
+        &mut pending_breakpoint,
+    );
 
     let mut body = json!({
         "model": req.model,
@@ -513,9 +558,71 @@ mod tests {
         }
     }
 
+    /// A breakpoint on the last tool result must reach the wire. This is the case that
+    /// matters during a tool loop, where the stable prefix ends on a tool result rather
+    /// than on user text.
     #[test]
-    fn tool_choice_none_serializes_to_none_on_the_anthropic_wire() {
+    fn cache_breakpoint_on_tool_result_reaches_the_wire() {
         let mut req = request_with_tools();
+        req.messages = vec![
+            crate::provider::ChatMessage::user("read it"),
+            crate::provider::ChatMessage::assistant(
+                "",
+                vec![kumo_proto::ToolCallDto {
+                    id: "call_1".into(),
+                    name: "fs_read".into(),
+                    arguments: json!({ "path": "a.txt" }),
+                }],
+            ),
+            crate::provider::ChatMessage {
+                cache_control: true,
+                ..crate::provider::ChatMessage::tool_result("call_1", "contents")
+            },
+        ];
+
+        let body = build_anthropic_request_body(&req);
+        let last = body["messages"].as_array().unwrap().last().unwrap();
+        let blocks = last["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["type"], "tool_result");
+        assert_eq!(
+            blocks[0]["cache_control"],
+            json!({ "type": "ephemeral" }),
+            "tool_result breakpoint was dropped: {last}"
+        );
+    }
+
+    /// The same for an assistant turn that carries tool calls.
+    #[test]
+    fn cache_breakpoint_on_assistant_tool_turn_reaches_the_wire() {
+        let mut req = request_with_tools();
+        req.messages = vec![
+            crate::provider::ChatMessage::user("read it"),
+            crate::provider::ChatMessage {
+                cache_control: true,
+                ..crate::provider::ChatMessage::assistant(
+                    "reading",
+                    vec![kumo_proto::ToolCallDto {
+                        id: "call_1".into(),
+                        name: "fs_read".into(),
+                        arguments: json!({ "path": "a.txt" }),
+                    }],
+                )
+            },
+        ];
+
+        let body = build_anthropic_request_body(&req);
+        let last = body["messages"].as_array().unwrap().last().unwrap();
+        let blocks = last["content"].as_array().unwrap();
+        assert_eq!(blocks.last().unwrap()["type"], "tool_use");
+        assert_eq!(
+            blocks.last().unwrap()["cache_control"],
+            json!({ "type": "ephemeral" }),
+            "assistant tool_use breakpoint was dropped: {last}"
+        );
+    }
+
+    #[test]
+    fn tool_choice_none_serializes_to_none_on_the_anthropic_wire() {        let mut req = request_with_tools();
         req.tool_choice = Some(ToolChoice::None);
         let body = build_anthropic_request_body(&req);
         assert_eq!(body["tool_choice"], json!({ "type": "none" }));
