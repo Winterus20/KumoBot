@@ -60,6 +60,7 @@ mod tests {
         ProviderInstallKind::export_all(&cfg).unwrap();
         ProviderInstallRequest::export_all(&cfg).unwrap();
         ProviderInstallResponse::export_all(&cfg).unwrap();
+        BotAppearance::export_all(&cfg).unwrap();
         BotProfile::export_all(&cfg).unwrap();
         CreateBotRequest::export_all(&cfg).unwrap();
         UpdateBotRequest::export_all(&cfg).unwrap();
@@ -228,6 +229,7 @@ mod tests {
             is_primary: true,
             enabled_plugins: vec!["channel-telegram".into()],
             max_delegation_depth: 3,
+            appearance: BotAppearance::default(),
             created_at: "2026-12-07T00:00:00Z".into(),
             updated_at: "2026-12-07T00:00:00Z".into(),
         };

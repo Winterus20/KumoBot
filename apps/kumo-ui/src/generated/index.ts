@@ -5,6 +5,7 @@ export type { ApprovalDecision } from "./ApprovalDecision";
 export type { ApprovalKind } from "./ApprovalKind";
 export type { ApprovalRequest } from "./ApprovalRequest";
 export type { ApprovalStatus } from "./ApprovalStatus";
+export type { BotAppearance } from "./BotAppearance";
 export type { BotProfile } from "./BotProfile";
 export type { BotRole } from "./BotRole";
 export type { CreateBotRequest } from "./CreateBotRequest";

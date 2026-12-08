@@ -257,6 +257,61 @@ pub struct ProviderLoginResponse {
     pub error: Option<String>,
 }
 
+/// Visual appearance for a bot (Open Bot Avatar gallery body + optional photo).
+///
+/// Empty/`{}` means UI automatic: fallback body `cloud`, hue from bot id hash, mood neutral.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct BotAppearance {
+    /// Gallery body id. Unknown or empty → UI falls back to `cloud`.
+    #[serde(default)]
+    pub body_id: String,
+    /// Preset hue in degrees. `None` = automatic from bot id hash.
+    #[serde(default)]
+    pub hue: Option<u16>,
+    /// `neutral` | `happy`. `None` = neutral.
+    #[serde(default)]
+    pub mood: Option<String>,
+    /// Optional photo as a data URL (≤512 KiB). When set, UI shows the photo
+    /// instead of the generated body (hue tint may still apply to chrome).
+    #[serde(default)]
+    pub image_data_url: Option<String>,
+}
+
+/// Whitelisted OKLCH hue presets for bot appearance swatches (degrees).
+pub const APPEARANCE_HUE_PRESETS: &[u16] =
+    &[15, 35, 55, 95, 145, 175, 205, 255, 290, 320];
+
+/// Allowed Open Bot Avatar gallery / starter body ids.
+pub const APPEARANCE_BODY_IDS: &[&str] = &[
+    "barbell",
+    "book",
+    "brain",
+    "bull",
+    "bunny",
+    "camera",
+    "cat",
+    "chat",
+    "cloud",
+    "controller",
+    "egg",
+    "ghost",
+    "lightbulb",
+    "magnifier",
+    "mug",
+    "paint-brush",
+    "palette",
+    "rocket",
+    "shield",
+    "sprout",
+    "star",
+    "watering-can",
+    "witch-hat",
+];
+
+/// Maximum accepted length of `image_data_url` (≈512 KiB of payload).
+pub const APPEARANCE_IMAGE_MAX_CHARS: usize = 512 * 1024;
+
 /// Persisted bot profile configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -273,6 +328,8 @@ pub struct BotProfile {
     pub is_primary: bool,
     pub enabled_plugins: Vec<String>,
     pub max_delegation_depth: u32,
+    #[serde(default)]
+    pub appearance: BotAppearance,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -292,6 +349,8 @@ pub struct CreateBotRequest {
     pub is_primary: Option<bool>,
     pub enabled_plugins: Option<Vec<String>>,
     pub max_delegation_depth: Option<u32>,
+    #[serde(default)]
+    pub appearance: Option<BotAppearance>,
 }
 
 /// Payload for partially updating an existing bot profile.
@@ -309,4 +368,6 @@ pub struct UpdateBotRequest {
     pub is_primary: Option<bool>,
     pub enabled_plugins: Option<Vec<String>>,
     pub max_delegation_depth: Option<u32>,
+    #[serde(default)]
+    pub appearance: Option<BotAppearance>,
 }
