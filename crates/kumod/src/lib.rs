@@ -47,8 +47,8 @@ pub struct DaemonOptions {
     pub approval_timeout_secs: u64,
     /// Per-response completion budget handed to the provider.
     pub max_tokens: u32,
-    /// Wall-clock ceiling for one turn. Not yet honoured by `AgentLoop`; see
-    /// `TODO(orchestrator)` in `bootstrap_state`.
+    /// Wall-clock ceiling for one turn, enforced per iteration by `AgentLoop` and surfaced
+    /// as `AgentError::TurnTimeout`.
     pub turn_wall_clock_secs: u64,
     /// Maximum concurrent in-flight HTTP requests (`0` disables the limit).
     pub concurrency_limit: usize,
