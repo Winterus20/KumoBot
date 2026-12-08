@@ -771,6 +771,7 @@ async fn handle_bots(client: &KumoHttpClient, as_json: bool, action: BotsCmd) ->
                 is_primary: Some(primary),
                 enabled_plugins: None,
                 max_delegation_depth: Some(max_delegation_depth),
+                appearance: None,
             };
             let created = client.create_bot(&req).await?;
             if as_json {

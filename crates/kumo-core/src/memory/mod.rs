@@ -1355,6 +1355,7 @@ mod tests {
                     is_primary: Some(true),
                     enabled_plugins: None,
                     max_delegation_depth: None,
+                    appearance: None,
                 })
                 .await
                 .unwrap();

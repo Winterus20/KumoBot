@@ -579,6 +579,7 @@ use crate::provider::{MockProvider, MockTurn};
             is_primary: Some(false),
             enabled_plugins: None,
             max_delegation_depth: Some(2),
+            appearance: None,
         };
         let resp = h
             .router
@@ -843,6 +844,7 @@ use crate::provider::{MockProvider, MockTurn};
             is_primary: Some(false),
             enabled_plugins: None,
             max_delegation_depth: Some(2),
+            appearance: None,
         };
         let resp = h
             .router

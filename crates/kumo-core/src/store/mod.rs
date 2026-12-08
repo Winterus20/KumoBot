@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use kumo_proto::{
-    ApprovalKind, ApprovalRequest, ApprovalStatus, BotProfile, BotRole, CreateBotRequest,
+    APPEARANCE_BODY_IDS, APPEARANCE_HUE_PRESETS, APPEARANCE_IMAGE_MAX_CHARS, ApprovalKind,
+    ApprovalRequest, ApprovalStatus, BotAppearance, BotProfile, BotRole, CreateBotRequest,
     CreateSessionRequest, EventEnvelope, EventKind, MemoryItemDto, MessageDto, MessageRole,
     ProviderConfig, ProviderKind, SessionSummary, ToolCallDto, UpdateBotRequest,
 };
@@ -1146,6 +1147,80 @@ fn deserialize_provider_config(raw: &str) -> Result<Option<ProviderConfig>, serd
     }
 }
 
+fn serialize_appearance(appearance: &BotAppearance) -> StoreResult<String> {
+    Ok(serde_json::to_string(appearance)?)
+}
+
+fn deserialize_appearance(raw: &str) -> Result<BotAppearance, serde_json::Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "{}" || trimmed == "null" {
+        return Ok(BotAppearance::default());
+    }
+    serde_json::from_str(trimmed)
+}
+
+/// Validate and normalize a bot appearance payload before persistence.
+fn validate_appearance(mut appearance: BotAppearance) -> StoreResult<BotAppearance> {
+    let body = appearance.body_id.trim().to_string();
+    if body.is_empty() {
+        appearance.body_id = String::new();
+    } else if APPEARANCE_BODY_IDS.contains(&body.as_str()) {
+        appearance.body_id = body;
+    } else {
+        return Err(StoreError::Validation(format!(
+            "unknown appearance body_id '{body}'"
+        )));
+    }
+
+    if let Some(hue) = appearance.hue {
+        if !APPEARANCE_HUE_PRESETS.contains(&hue) {
+            return Err(StoreError::Validation(format!(
+                "appearance hue {hue} is not in the preset whitelist"
+            )));
+        }
+    }
+
+    if let Some(mood) = appearance.mood.as_mut() {
+        let normalized = mood.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "" => appearance.mood = None,
+            "neutral" | "happy" => *mood = normalized,
+            other => {
+                return Err(StoreError::Validation(format!(
+                    "appearance mood must be 'neutral' or 'happy', got '{other}'"
+                )));
+            }
+        }
+    }
+
+    if let Some(url) = appearance.image_data_url.as_mut() {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            appearance.image_data_url = None;
+        } else {
+            if trimmed.len() > APPEARANCE_IMAGE_MAX_CHARS {
+                return Err(StoreError::Validation(format!(
+                    "appearance image_data_url exceeds {APPEARANCE_IMAGE_MAX_CHARS} characters"
+                )));
+            }
+            let ok_mime = trimmed.starts_with("data:image/png;base64,")
+                || trimmed.starts_with("data:image/jpeg;base64,")
+                || trimmed.starts_with("data:image/jpg;base64,")
+                || trimmed.starts_with("data:image/webp;base64,")
+                || trimmed.starts_with("data:image/gif;base64,");
+            if !ok_mime {
+                return Err(StoreError::Validation(
+                    "appearance image_data_url must be a raster data URL (png/jpeg/webp/gif)"
+                        .into(),
+                ));
+            }
+            *url = trimmed.to_string();
+        }
+    }
+
+    Ok(appearance)
+}
+
 fn create_bot_sync(conn: &mut Connection, req: CreateBotRequest) -> StoreResult<BotProfile> {
     let tx = conn.transaction()?;
     let id = format!("bot_{}", Uuid::new_v4().simple());
@@ -1163,13 +1238,16 @@ fn create_bot_sync(conn: &mut Connection, req: CreateBotRequest) -> StoreResult<
     let provider_str = enum_to_str(&req.provider)?;
     let plugins_json = serde_json::to_string(&enabled_plugins)?;
     let provider_config_json = serialize_provider_config(&req.provider_config)?;
+    let appearance = validate_appearance(req.appearance.unwrap_or_default())?;
+    let appearance_json = serialize_appearance(&appearance)?;
 
     tx.execute(
         r#"
         INSERT INTO bots (
             id, name, role, provider, model, base_url, provider_config_json, system_prompt,
-            is_primary, enabled_plugins_json, max_delegation_depth, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+            is_primary, enabled_plugins_json, max_delegation_depth, appearance_json,
+            created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
         "#,
         params![
             id,
@@ -1183,6 +1261,7 @@ fn create_bot_sync(conn: &mut Connection, req: CreateBotRequest) -> StoreResult<
             if is_primary { 1 } else { 0 },
             plugins_json,
             max_delegation_depth as i64,
+            appearance_json,
             now,
             now
         ],
@@ -1200,6 +1279,7 @@ fn row_to_bot(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotProfile> {
     let is_primary_int: i64 = row.get(8)?;
     let plugins_json: String = row.get(9)?;
     let max_depth: i64 = row.get(10)?;
+    let appearance_json: String = row.get(11)?;
 
     let role: BotRole = serde_json::from_value(serde_json::Value::String(role_str))
         .map_err(|e| rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e)))?;
@@ -1209,6 +1289,8 @@ fn row_to_bot(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotProfile> {
         .map_err(|e| rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e)))?;
     let enabled_plugins: Vec<String> = serde_json::from_str(&plugins_json)
         .map_err(|e| rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, Box::new(e)))?;
+    let appearance = deserialize_appearance(&appearance_json)
+        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, Box::new(e)))?;
 
     Ok(BotProfile {
         id: row.get(0)?,
@@ -1222,18 +1304,21 @@ fn row_to_bot(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotProfile> {
         is_primary: is_primary_int != 0,
         enabled_plugins,
         max_delegation_depth: max_depth.max(0) as u32,
-        created_at: row.get(11)?,
-        updated_at: row.get(12)?,
+        appearance,
+        created_at: row.get(12)?,
+        updated_at: row.get(13)?,
     })
 }
 
+const BOT_SELECT_COLUMNS: &str = r#"
+    id, name, role, provider, model, base_url, provider_config_json, system_prompt,
+    is_primary, enabled_plugins_json, max_delegation_depth, appearance_json,
+    created_at, updated_at
+"#;
+
 fn get_bot_sync(conn: &mut Connection, id: &str) -> StoreResult<Option<BotProfile>> {
     conn.query_row(
-        r#"
-        SELECT id, name, role, provider, model, base_url, provider_config_json, system_prompt,
-               is_primary, enabled_plugins_json, max_delegation_depth, created_at, updated_at
-        FROM bots WHERE id = ?1
-        "#,
+        &format!("SELECT {BOT_SELECT_COLUMNS} FROM bots WHERE id = ?1"),
         params![id],
         row_to_bot,
     )
@@ -1243,13 +1328,10 @@ fn get_bot_sync(conn: &mut Connection, id: &str) -> StoreResult<Option<BotProfil
 
 fn get_primary_bot_sync(conn: &mut Connection) -> StoreResult<Option<BotProfile>> {
     conn.query_row(
-        r#"
-        SELECT id, name, role, provider, model, base_url, provider_config_json, system_prompt,
-               is_primary, enabled_plugins_json, max_delegation_depth, created_at, updated_at
-        FROM bots WHERE is_primary = 1
-        ORDER BY created_at ASC
-        LIMIT 1
-        "#,
+        &format!(
+            "SELECT {BOT_SELECT_COLUMNS} FROM bots WHERE is_primary = 1
+             ORDER BY created_at ASC LIMIT 1"
+        ),
         [],
         row_to_bot,
     )
@@ -1258,14 +1340,10 @@ fn get_primary_bot_sync(conn: &mut Connection) -> StoreResult<Option<BotProfile>
 }
 
 fn list_bots_sync(conn: &mut Connection) -> StoreResult<Vec<BotProfile>> {
-    let mut stmt = conn.prepare(
-        r#"
-        SELECT id, name, role, provider, model, base_url, provider_config_json, system_prompt,
-               is_primary, enabled_plugins_json, max_delegation_depth, created_at, updated_at
-        FROM bots
-        ORDER BY is_primary DESC, created_at ASC
-        "#,
-    )?;
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {BOT_SELECT_COLUMNS} FROM bots
+         ORDER BY is_primary DESC, created_at ASC"
+    ))?;
     let rows = stmt.query_map([], row_to_bot)?;
     let mut out = Vec::new();
     for r in rows {
@@ -1332,12 +1410,16 @@ fn update_bot_sync(
     if let Some(max_depth) = req.max_delegation_depth {
         bot.max_delegation_depth = max_depth;
     }
+    if let Some(appearance) = req.appearance {
+        bot.appearance = validate_appearance(appearance)?;
+    }
     bot.updated_at = Utc::now().to_rfc3339();
 
     let role_str = enum_to_str(&bot.role)?;
     let provider_str = enum_to_str(&bot.provider)?;
     let plugins_json = serde_json::to_string(&bot.enabled_plugins)?;
     let provider_config_json = serialize_provider_config(&bot.provider_config)?;
+    let appearance_json = serialize_appearance(&bot.appearance)?;
 
     let tx = conn.transaction()?;
     if bot.is_primary {
@@ -1359,8 +1441,9 @@ fn update_bot_sync(
             is_primary = ?8,
             enabled_plugins_json = ?9,
             max_delegation_depth = ?10,
-            updated_at = ?11
-        WHERE id = ?12
+            appearance_json = ?11,
+            updated_at = ?12
+        WHERE id = ?13
         "#,
         params![
             bot.name,
@@ -1373,6 +1456,7 @@ fn update_bot_sync(
             if bot.is_primary { 1 } else { 0 },
             plugins_json,
             bot.max_delegation_depth as i64,
+            appearance_json,
             bot.updated_at,
             id
         ],
@@ -2613,6 +2697,7 @@ mod tests {
                 is_primary: Some(true),
                 enabled_plugins: Some(vec!["channel-telegram".into()]),
                 max_delegation_depth: Some(3),
+                appearance: None,
             })
             .await
             .unwrap();
@@ -2910,6 +2995,7 @@ mod tests {
                 is_primary: Some(true),
                 enabled_plugins: None,
                 max_delegation_depth: None,
+                appearance: None,
             })
             .await
             .unwrap();
@@ -2926,6 +3012,7 @@ mod tests {
                 is_primary: Some(true),
                 enabled_plugins: None,
                 max_delegation_depth: Some(2),
+                appearance: None,
             })
             .await
             .unwrap();
@@ -3170,6 +3257,7 @@ mod tests {
                 is_primary: Some(false),
                 enabled_plugins: None,
                 max_delegation_depth: Some(1),
+                appearance: None,
             })
             .await
             .unwrap();
@@ -3192,6 +3280,7 @@ mod tests {
                     is_primary: None,
                     enabled_plugins: None,
                     max_delegation_depth: None,
+                    appearance: None,
                 },
             )
             .await
@@ -3220,6 +3309,7 @@ mod tests {
                     is_primary: None,
                     enabled_plugins: None,
                     max_delegation_depth: None,
+                    appearance: None,
                 },
             )
             .await
@@ -3991,6 +4081,155 @@ mod tests {
 
         drop(db);
         let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[tokio::test]
+    async fn bot_appearance_defaults_to_empty_and_round_trips() {
+        let db = Db::open_in_memory().unwrap();
+        let created = db
+            .create_bot(CreateBotRequest {
+                name: "Looker".into(),
+                role: Some(BotRole::Worker),
+                provider: ProviderKind::Mock,
+                model: "mock".into(),
+                base_url: None,
+                provider_config: None,
+                system_prompt: "hi".into(),
+                is_primary: Some(false),
+                enabled_plugins: None,
+                max_delegation_depth: Some(1),
+                appearance: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(created.appearance, BotAppearance::default());
+
+        let updated = db
+            .update_bot(
+                &created.id,
+                UpdateBotRequest {
+                    appearance: Some(BotAppearance {
+                        body_id: "cloud".into(),
+                        hue: Some(145),
+                        mood: Some("happy".into()),
+                        image_data_url: None,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.appearance.body_id, "cloud");
+        assert_eq!(updated.appearance.hue, Some(145));
+        assert_eq!(updated.appearance.mood.as_deref(), Some("happy"));
+
+        let fetched = db.get_bot(&created.id).await.unwrap().unwrap();
+        assert_eq!(fetched.appearance, updated.appearance);
+    }
+
+    #[tokio::test]
+    async fn bot_appearance_rejects_unknown_body_hue_mood_and_oversized_image() {
+        let db = Db::open_in_memory().unwrap();
+        let created = db
+            .create_bot(CreateBotRequest {
+                name: "Guard".into(),
+                role: Some(BotRole::Worker),
+                provider: ProviderKind::Mock,
+                model: "mock".into(),
+                base_url: None,
+                provider_config: None,
+                system_prompt: "hi".into(),
+                is_primary: Some(false),
+                enabled_plugins: None,
+                max_delegation_depth: Some(1),
+                appearance: None,
+            })
+            .await
+            .unwrap();
+
+        let err = db
+            .update_bot(
+                &created.id,
+                UpdateBotRequest {
+                    appearance: Some(BotAppearance {
+                        body_id: "not-a-body".into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Validation(_)), "got {err:?}");
+
+        let err = db
+            .update_bot(
+                &created.id,
+                UpdateBotRequest {
+                    appearance: Some(BotAppearance {
+                        body_id: "cloud".into(),
+                        hue: Some(7),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Validation(_)), "got {err:?}");
+
+        let err = db
+            .update_bot(
+                &created.id,
+                UpdateBotRequest {
+                    appearance: Some(BotAppearance {
+                        body_id: "cloud".into(),
+                        mood: Some("angry".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Validation(_)), "got {err:?}");
+
+        let huge = format!("data:image/png;base64,{}", "A".repeat(APPEARANCE_IMAGE_MAX_CHARS));
+        let err = db
+            .update_bot(
+                &created.id,
+                UpdateBotRequest {
+                    appearance: Some(BotAppearance {
+                        body_id: "cloud".into(),
+                        image_data_url: Some(huge),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, StoreError::Validation(_)), "got {err:?}");
+
+        let ok = db
+            .update_bot(
+                &created.id,
+                UpdateBotRequest {
+                    appearance: Some(BotAppearance {
+                        body_id: "rocket".into(),
+                        hue: Some(15),
+                        mood: Some("neutral".into()),
+                        image_data_url: Some("data:image/png;base64,aaa".into()),
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok.appearance.body_id, "rocket");
+        assert_eq!(ok.appearance.image_data_url.as_deref(), Some("data:image/png;base64,aaa"));
     }
 
     #[tokio::test]

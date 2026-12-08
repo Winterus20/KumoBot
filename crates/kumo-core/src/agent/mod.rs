@@ -4017,6 +4017,7 @@ rl.on("line", (line) => {
                 is_primary: Some(false),
                 enabled_plugins: None,
                 max_delegation_depth: Some(1),
+                appearance: None,
             })
             .await
             .unwrap();
@@ -4215,6 +4216,7 @@ end)
                 is_primary: Some(false),
                 enabled_plugins: None,
                 max_delegation_depth: Some(3),
+                appearance: None,
             })
             .await
             .unwrap();
@@ -4416,6 +4418,7 @@ end)
                 is_primary: Some(false),
                 enabled_plugins: None,
                 max_delegation_depth: Some(3),
+                appearance: None,
             })
             .await
             .unwrap();

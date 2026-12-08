@@ -71,6 +71,7 @@ impl BotManager {
             is_primary: Some(true),
             enabled_plugins: Some(Vec::new()),
             max_delegation_depth: Some(DEFAULT_MAX_DELEGATION_DEPTH),
+            appearance: None,
         })
         .await
     }
@@ -363,6 +364,7 @@ mod tests {
                 is_primary: Some(false),
                 enabled_plugins: None,
                 max_delegation_depth: Some(3),
+                appearance: None,
             })
             .await
             .unwrap();
@@ -407,6 +409,7 @@ mod tests {
                 is_primary: Some(false),
                 enabled_plugins: None,
                 max_delegation_depth: Some(3),
+                appearance: None,
             })
             .await
             .unwrap();

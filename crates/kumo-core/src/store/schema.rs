@@ -321,6 +321,19 @@ CREATE INDEX IF NOT EXISTS idx_usage_quota_observations_session_id
             ),
         ],
     },
+    Migration {
+        version: 6,
+        name: "bot_appearance_json",
+        // Empty `{}` keeps existing bots on UI-automatic appearance (cloud body +
+        // hue from bot id hash). Validation of body_id / hue / image lives in the
+        // store CRUD path, not in SQL.
+        sql: "",
+        add_columns: &[(
+            "bots",
+            "appearance_json",
+            "TEXT NOT NULL DEFAULT '{}'",
+        )],
+    },
 ];
 
 pub(crate) fn configure_pragmas(conn: &Connection, is_in_memory: bool) -> StoreResult<()> {
@@ -520,7 +533,7 @@ mod tests {
         let latest: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(latest, 5);
+        assert_eq!(latest, 6);
 
         // A second boot must not re-apply anything or duplicate a column.
         run_migrations(&mut conn).unwrap();
@@ -580,7 +593,13 @@ mod tests {
             )
             .unwrap();
         assert_eq!(v3_name, "turn_journal_and_tool_policies");
-        assert_eq!(latest, 5);
+        assert_eq!(latest, 6);
+        assert!(
+            column_names(&conn, "bots")
+                .iter()
+                .any(|c| c == "appearance_json"),
+            "migration v6 must add bots.appearance_json"
+        );
     }
 
     #[test]

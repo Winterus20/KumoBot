@@ -1441,6 +1441,7 @@ mod tests {
             is_primary: false,
             enabled_plugins: Vec::new(),
             max_delegation_depth: 3,
+            appearance: kumo_proto::BotAppearance::default(),
             created_at: "2026-12-07T00:00:00Z".into(),
             updated_at: "2026-12-07T00:00:00Z".into(),
         }
