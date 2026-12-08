@@ -1319,6 +1319,69 @@ mod tests {
     }
 
     #[test]
+    fn sdk_quota_result_serializes_into_the_shape_we_parse() {
+        // `quota_snapshot()` round-trips the typed SDK result through `serde_json` before
+        // parsing it, so the wire key names must match our reader exactly.
+        use std::collections::HashMap;
+
+        let mut snapshots = HashMap::new();
+        snapshots.insert(
+            "premium_interactions".to_string(),
+            copilot_sdk::rpc::AccountQuotaSnapshot {
+                entitlement_requests: 300,
+                used_requests: 150,
+                remaining_percentage: 50.0,
+                reset_date: Some("2027-02-01T00:00:00Z".into()),
+                is_unlimited_entitlement: false,
+                ..Default::default()
+            },
+        );
+        let result = copilot_sdk::rpc::AccountGetQuotaResult {
+            quota_snapshots: snapshots,
+        };
+        let raw = serde_json::to_value(&result).unwrap();
+
+        let view = parse_copilot_quota_snapshots(&raw).expect("quota view from SDK types");
+        assert_eq!(view.remaining_pct, Some(50.0));
+        assert_eq!(view.used, Some(150));
+        assert_eq!(view.size, Some(300));
+        assert_eq!(view.reset_at.as_deref(), Some("2027-02-01T00:00:00Z"));
+        assert!(!view.unlimited);
+
+        // An empty snapshot map (a valid response for some account types) is no observation.
+        let empty = copilot_sdk::rpc::AccountGetQuotaResult {
+            quota_snapshots: HashMap::new(),
+        };
+        assert!(parse_copilot_quota_snapshots(&serde_json::to_value(&empty).unwrap()).is_none());
+    }
+
+    #[test]
+    fn sdk_assistant_usage_struct_serializes_into_the_keys_we_read() {
+        // The forwarding loop reads `event.data` as raw JSON; these are the exact keys the
+        // SDK's own `AssistantUsageData` uses on the wire (camelCase, inputTokens includes
+        // cache). Deserializing into the SDK type and back proves the key names we read.
+        let wire = json!({
+            "inputTokens": 12000,
+            "outputTokens": 340,
+            "cacheReadTokens": 9000,
+            "cacheWriteTokens": 500,
+            "maxPromptTokens": 200000,
+            "model": "claude-sonnet-4-6"
+        });
+        let typed: copilot_sdk::session_events::AssistantUsageData =
+            serde_json::from_value(wire.clone()).expect("SDK accepts the payload shape");
+        let raw = serde_json::to_value(&typed).unwrap();
+        assert_eq!(raw["inputTokens"], json!(12_000));
+        assert_eq!(raw["cacheReadTokens"], json!(9_000));
+        assert_eq!(raw["cacheWriteTokens"], json!(500));
+
+        let report = parse_copilot_assistant_usage(&wire).expect("usage report");
+        assert_eq!(report.normalized.uncached_input, 2_500);
+        assert_eq!(report.normalized.total_input(), 12_000);
+        assert_eq!(report.context_size, Some(200_000));
+    }
+
+    #[test]
     fn with_auto_model_leads_the_list_and_dedupes() {
         let given = vec![
             ProviderModelInfo {
