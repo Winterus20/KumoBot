@@ -443,32 +443,24 @@ pub(crate) fn run_migrations(conn: &mut Connection) -> StoreResult<()> {
         verify_and_apply_migration(conn, migration)?;
     }
 
-    repair_pre_release_v3_usage_columns(conn)?;
-
-    Ok(())
-}
-
-/// Brings a database that applied an **earlier, unreleased draft of v3** up to the final
-/// v3 shape without inventing a v4.
-///
-/// v3 shipped inside one unmerged branch, so a developer database can legitimately hold
-/// `schema_migrations.version = 3` from a draft that lacked `cache_creation_tokens`. The
-/// version check above would then skip v3 forever and every totals query would fail with
-/// "no such column". Adding the column here is idempotent and harmless on a fresh v3; it
-/// is a repair of an in-flight schema, not a schema change.
-fn repair_pre_release_v3_usage_columns(conn: &Connection) -> StoreResult<()> {
-    let has_cache_creation = conn
-        .prepare("PRAGMA table_info(usage_records)")?
-        .query_map([], |row| row.get::<_, String>(1))?
-        .collect::<rusqlite::Result<Vec<String>>>()?
-        .iter()
-        .any(|name| name == "cache_creation_tokens");
-
-    if !has_cache_creation {
-        conn.execute_batch(
-            "ALTER TABLE usage_records ADD COLUMN cache_creation_tokens INTEGER NOT NULL DEFAULT 0;",
-        )?;
+    // Final structural pass: converge every declared column regardless of what the version
+    // or name rows claim. A recorded version can match this build's name and still lack a
+    // column (a hand-edited or restored database, or a draft that shipped the name before
+    // the column). Guarding on `PRAGMA table_info` makes this safe to run on every open and
+    // turns a partial schema into a self-healing condition instead of a silent one.
+    for migration in MIGRATIONS {
+        if migration.add_columns.is_empty() {
+            continue;
+        }
+        for (table, column, definition) in migration.add_columns {
+            if !column_exists(conn, table, column)? {
+                conn.execute_batch(&format!(
+                    "ALTER TABLE {table} ADD COLUMN {column} {definition};"
+                ))?;
+            }
+        }
     }
+
     Ok(())
 }
 
@@ -487,7 +479,7 @@ mod tests {
     }
 
     #[test]
-    fn migration_v3_records_cache_creation_tokens_and_stays_the_latest_version() {
+    fn fresh_database_reaches_the_newest_version_with_every_table() {
         let mut conn = Connection::open_in_memory().unwrap();
         run_migrations(&mut conn).unwrap();
 
@@ -504,9 +496,17 @@ mod tests {
             );
         }
 
-        // The cache-write column carries DEFAULT 0, so pre-v3 rows read back as zero rather
-        // than NULL (the value was never recorded, and a session total spanning them is a
-        // lower bound).
+        // Both branches' tables must exist side by side.
+        for table in ["turn_journal", "shell_jobs", "usage_quota_observations"] {
+            assert!(
+                !column_names(&conn, table).is_empty(),
+                "{table} was not created"
+            );
+        }
+
+        // The cache-write column carries DEFAULT 0, so rows written before it existed read
+        // back as zero rather than NULL (the value was never recorded, and a session total
+        // spanning them is a lower bound).
         let default_value: i64 = conn
             .query_row(
                 "SELECT CAST(dflt_value AS INTEGER) FROM pragma_table_info('usage_records')
@@ -517,18 +517,77 @@ mod tests {
             .unwrap();
         assert_eq!(default_value, 0);
 
-        // v3 is still the newest migration: the column ships with it, not a v4.
         let latest: i64 = conn
             .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(latest, 3);
+        assert_eq!(latest, 5);
+
+        // A second boot must not re-apply anything or duplicate a column.
+        run_migrations(&mut conn).unwrap();
+        assert_eq!(
+            column_names(&conn, "usage_records")
+                .iter()
+                .filter(|c| *c == "cache_creation_tokens")
+                .count(),
+            1
+        );
+    }
+
+    /// The hazard this rebase introduced: our branch shipped a v3 named
+    /// `usage_meter_truthfulness_and_quota_observations`, and `main` shipped a *different*
+    /// v3 named `turn_journal_and_tool_policies`. A developer database that ran our branch
+    /// records version 3 with OUR name, so a purely numeric `version > max(version)` gate
+    /// would skip `main`'s v3 forever - leaving `turn_journal` missing and breaking the
+    /// agent loop at runtime, with no error at migration time.
+    #[test]
+    fn database_from_the_diverged_v3_branch_gains_both_schemas() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        run_migrations(&mut conn).unwrap();
+
+        // Rewind to the state our pre-rebase draft left behind: version 3 recorded under
+        // our old name, `main`'s v3 tables absent, and no v4/v5.
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS turn_journal;
+             DROP TABLE IF EXISTS turns;
+             DROP TABLE IF EXISTS tool_policies;
+             DROP TABLE IF EXISTS shell_jobs;
+             DROP TABLE IF EXISTS usage_quota_observations;
+             DELETE FROM schema_migrations WHERE version >= 3;
+             INSERT INTO schema_migrations (version, name, applied_at)
+             VALUES (3, 'usage_meter_truthfulness_and_quota_observations', '2026-12-01T00:00:00Z');",
+        )
+        .unwrap();
+
+        assert!(column_names(&conn, "turn_journal").is_empty());
+
+        run_migrations(&mut conn).unwrap();
+
+        // `main`'s v3 must now exist again...
+        assert!(
+            !column_names(&conn, "turn_journal").is_empty(),
+            "turn_journal is missing: the diverged version 3 skipped main's migration"
+        );
+        // ...and so must the later migrations and our quota table.
+        assert!(!column_names(&conn, "shell_jobs").is_empty());
+        assert!(!column_names(&conn, "usage_quota_observations").is_empty());
+        // The recorded name is corrected to what this build declares.
+        let (v3_name, latest): (String, i64) = conn
+            .query_row(
+                "SELECT (SELECT name FROM schema_migrations WHERE version = 3),
+                        (SELECT MAX(version) FROM schema_migrations)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(v3_name, "turn_journal_and_tool_policies");
+        assert_eq!(latest, 5);
     }
 
     #[test]
     fn earlier_v3_draft_without_the_cache_write_column_is_repaired_in_place() {
-        // A developer DB that ran the pre-release v3 draft records version 3 but has no
-        // `cache_creation_tokens`. Migration is skipped by version, so the repair must add
-        // the column; otherwise every totals query fails with "no such column".
+        // Same diverged-draft database, but the column was never added at all. The name
+        // check re-applies v3 and v5, and every ALTER is guarded, so the column appears
+        // exactly once without a "duplicate column" failure.
         let mut conn = Connection::open_in_memory().unwrap();
         run_migrations(&mut conn).unwrap();
         conn.execute_batch(
