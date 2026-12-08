@@ -1,0 +1,529 @@
+//! Advisory per-turn usage meter rendered as a `<system-update>` block.
+//!
+//! Two product decisions are locked here:
+//!
+//! 1. **Advisory only.** The block never blocks or truncates a turn; the note line says so
+//!    explicitly. Budgets are reported, never enforced.
+//! 2. **Honest unknowns.** A model without a verified price prints `est_cost=unknown`,
+//!    never `$0.0`. Subscription quota percentages are a separate axis and are never
+//!    converted into dollars.
+//!
+//! The block is deterministic: fixed section order, fixed key order inside each line, so
+//! the model (and prompt cache) sees byte-identical text for identical numbers.
+
+use crate::provider::NormalizedUsage;
+use crate::store::{QuotaObservation, UsageTotals};
+
+const ADVISORY_NOTE: &str =
+    "note: advisory only - do not finish early or shrink scope because of this meter.";
+
+/// Where this turn's numbers came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MeterSource {
+    /// A native API provider whose usage we priced from the verified price table.
+    #[default]
+    ApiPriced,
+    /// An external agent (ACP / Copilot) that reported its own usage.
+    AgentReported,
+    /// A native API provider for which no verified price exists.
+    Unpriced,
+}
+
+impl MeterSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            MeterSource::ApiPriced => "api_priced",
+            MeterSource::AgentReported => "agent_reported",
+            MeterSource::Unpriced => "unpriced",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<MeterSource> {
+        match raw {
+            "api_priced" => Some(MeterSource::ApiPriced),
+            "agent_reported" => Some(MeterSource::AgentReported),
+            "unpriced" => Some(MeterSource::Unpriced),
+            _ => None,
+        }
+    }
+}
+
+/// Usage observed for one turn (which may span several model calls).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TurnUsage {
+    pub normalized: NormalizedUsage,
+    /// `None` when no verified price was available for the model.
+    pub est_cost_usd: Option<f64>,
+    /// `true` when the token counts were derived locally instead of provider-reported.
+    pub estimated: bool,
+    /// Number of model calls this turn made.
+    pub calls: u32,
+    pub source: MeterSource,
+}
+
+/// Subscription quota as a separate axis from token spend.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct QuotaView {
+    pub remaining_pct: Option<f64>,
+    pub used: Option<u64>,
+    pub size: Option<u64>,
+    pub reset_at: Option<String>,
+    pub unlimited: bool,
+}
+
+impl From<&QuotaObservation> for QuotaView {
+    fn from(obs: &QuotaObservation) -> Self {
+        Self {
+            remaining_pct: obs.remaining_percentage,
+            used: obs.used,
+            size: obs.size,
+            reset_at: obs.reset_at.clone(),
+            unlimited: obs.is_unlimited,
+        }
+    }
+}
+
+/// Meter behavior configured on [`AgentConfig`](crate::agent::AgentConfig).
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageMeterConfig {
+    pub enabled: bool,
+    /// Advisory USD budget for the session; never enforced.
+    pub session_budget_usd: Option<f64>,
+    /// Advisory token budget for the session; never enforced.
+    pub session_budget_tokens: Option<u64>,
+}
+
+impl Default for UsageMeterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            session_budget_usd: None,
+            session_budget_tokens: None,
+        }
+    }
+}
+
+/// Renders the meter block. Returns an empty string when the meter is disabled.
+pub fn build_usage_meter_update(
+    turn: &TurnUsage,
+    session: &UsageTotals,
+    quota: Option<&QuotaView>,
+    cfg: &UsageMeterConfig,
+) -> String {
+    if !cfg.enabled {
+        return String::new();
+    }
+
+    let mut lines: Vec<String> = Vec::with_capacity(5);
+    lines.push("<system-update type=\"usage_meter\">".to_string());
+    lines.push(render_turn_line(turn));
+    if let Some(q) = quota {
+        if let Some(line) = render_quota_line(q) {
+            lines.push(line);
+        }
+    }
+    lines.push(render_session_line(session));
+    if let Some(line) = render_budget_line(session, cfg) {
+        lines.push(line);
+    }
+    lines.push(ADVISORY_NOTE.to_string());
+    lines.push("</system-update>".to_string());
+    lines.join("\n")
+}
+
+fn render_turn_line(turn: &TurnUsage) -> String {
+    let n = &turn.normalized;
+    match turn.source {
+        MeterSource::AgentReported => {
+            // Subscription runtimes report tokens, not USD. Quota is the cost axis.
+            format!(
+                "turn: source=agent_reported in={} out={}",
+                n.total_input(),
+                n.output
+            )
+        }
+        MeterSource::ApiPriced | MeterSource::Unpriced => {
+            let est = match turn.est_cost_usd {
+                Some(cost) => {
+                    let suffix = if turn.estimated { "(~est)" } else { "" };
+                    format!("${cost:.4}{suffix}")
+                }
+                None => {
+                    let suffix = if turn.estimated { "(~est)" } else { "" };
+                    format!("unknown{suffix}")
+                }
+            };
+            format!(
+                "turn: calls={} in={} cache_read={} cache_write={} out={} est_cost={}",
+                turn.calls, n.uncached_input, n.cache_read, n.cache_write, n.output, est
+            )
+        }
+    }
+}
+
+fn render_session_line(session: &UsageTotals) -> String {
+    let est = if session.cost_unknown_records > 0 {
+        "unknown".to_string()
+    } else {
+        let suffix = if session.estimated_records > 0 {
+            "(~est)"
+        } else {
+            ""
+        };
+        format!("${:.4}{suffix}", session.estimated_cost_usd)
+    };
+    format!(
+        "session: calls={} in={} cache_read={} out={} est_cost={}",
+        session.records,
+        session.total_prompt_tokens,
+        session.total_cached_tokens,
+        session.total_completion_tokens,
+        est
+    )
+}
+
+fn render_quota_line(quota: &QuotaView) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if quota.unlimited {
+        parts.push("remaining=unlimited".to_string());
+    } else if let Some(pct) = quota.remaining_pct {
+        parts.push(format!("remaining={}%", format_percentage(pct)));
+    }
+    match (quota.used, quota.size) {
+        (Some(used), Some(size)) => parts.push(format!("used={used}/{size}")),
+        (Some(used), None) => parts.push(format!("used={used}")),
+        (None, Some(size)) => parts.push(format!("size={size}")),
+        (None, None) => {}
+    }
+    if let Some(reset) = quota.reset_at.as_deref().and_then(format_reset_date) {
+        parts.push(format!("reset={reset}"));
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!("quota: {}", parts.join(" ")))
+}
+
+fn render_budget_line(session: &UsageTotals, cfg: &UsageMeterConfig) -> Option<String> {
+    if cfg.session_budget_usd.is_none() && cfg.session_budget_tokens.is_none() {
+        return None;
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    let mut fractions: Vec<f64> = Vec::new();
+
+    if let Some(budget_tokens) = cfg.session_budget_tokens {
+        let used = session.total_prompt_tokens
+            + session.total_cached_tokens
+            + session.total_completion_tokens;
+        parts.push(format!("tokens={used}/{budget_tokens}"));
+        if budget_tokens > 0 {
+            fractions.push(used as f64 / budget_tokens as f64);
+        }
+    }
+    if let Some(budget_usd) = cfg.session_budget_usd {
+        let cost_known = session.cost_unknown_records == 0;
+        let shown = if cost_known {
+            format!(
+                "${:.4}/{:.4}",
+                session.estimated_cost_usd, budget_usd
+            )
+        } else {
+            format!("unknown/{budget_usd:.4}")
+        };
+        parts.push(format!("usd={shown}"));
+        if cost_known && budget_usd > 0.0 {
+            fractions.push(session.estimated_cost_usd / budget_usd);
+        }
+    }
+
+    parts.push(format!(
+        "status={}",
+        budget_status(session, cfg, &fractions)
+    ));
+    Some(format!("budget: {}", parts.join(" ")))
+}
+
+fn budget_status(
+    session: &UsageTotals,
+    cfg: &UsageMeterConfig,
+    fractions: &[f64],
+) -> &'static str {
+    if session.records == 0 {
+        // A budget was configured but the session has not spent anything measurable yet.
+        return "none";
+    }
+    let worst = fractions.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if worst >= 1.0 {
+        "over"
+    } else if cfg.session_budget_usd.is_some() && session.cost_unknown_records > 0 {
+        // The USD axis cannot be evaluated at all: say so instead of pretending it is fine.
+        "paused(price_unknown)"
+    } else if worst >= 0.8 {
+        "approaching"
+    } else if worst.is_finite() {
+        "ok"
+    } else {
+        "none"
+    }
+}
+
+fn format_percentage(pct: f64) -> String {
+    let clamped = pct.clamp(0.0, 100.0);
+    if (clamped - clamped.round()).abs() < 1e-9 {
+        format!("{clamped:.0}")
+    } else {
+        format!("{clamped:.1}")
+    }
+}
+
+/// Renders a reset timestamp as a stable `YYYY-MM-DD` date.
+fn format_reset_date(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let date = trimmed.split(['T', ' ']).next().unwrap_or(trimmed);
+    if date.len() >= 10 {
+        Some(date[..10].to_string())
+    } else {
+        Some(date.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn session_totals(
+        prompt: u64,
+        cached: u64,
+        completion: u64,
+        cost: f64,
+        records: u64,
+        unknown: u64,
+        estimated: u64,
+    ) -> UsageTotals {
+        UsageTotals {
+            total_prompt_tokens: prompt,
+            total_completion_tokens: completion,
+            total_cached_tokens: cached,
+            total_cache_creation_tokens: 0,
+            estimated_cost_usd: cost,
+            cost_unknown_records: unknown,
+            estimated_records: estimated,
+            records,
+        }
+    }
+
+    fn api_turn() -> TurnUsage {
+        TurnUsage {
+            normalized: NormalizedUsage {
+                uncached_input: 1200,
+                cache_read: 8000,
+                cache_write: 200,
+                output: 340,
+            },
+            est_cost_usd: Some(0.0121),
+            estimated: false,
+            calls: 2,
+            source: MeterSource::ApiPriced,
+        }
+    }
+
+    #[test]
+    fn api_priced_shape_is_byte_stable() {
+        let cfg = UsageMeterConfig {
+            enabled: true,
+            session_budget_usd: Some(2.0),
+            session_budget_tokens: Some(1_000_000),
+        };
+        let session = session_totals(48_000, 21_000, 1_900, 0.0512, 5, 0, 0);
+        let block = build_usage_meter_update(&api_turn(), &session, None, &cfg);
+        assert_eq!(
+            block,
+            concat!(
+                "<system-update type=\"usage_meter\">\n",
+                "turn: calls=2 in=1200 cache_read=8000 cache_write=200 out=340 est_cost=$0.0121\n",
+                "session: calls=5 in=48000 cache_read=21000 out=1900 est_cost=$0.0512\n",
+                "budget: tokens=70900/1000000 usd=$0.0512/2.0000 status=ok\n",
+                "note: advisory only - do not finish early or shrink scope because of this meter.\n",
+                "</system-update>"
+            )
+        );
+        assert!(block.starts_with("<system-update type=\"usage_meter\">"));
+        assert!(block.ends_with("</system-update>"));
+    }
+
+    #[test]
+    fn agent_reported_shape_has_quota_and_no_dollar_line() {
+        let cfg = UsageMeterConfig::default();
+        let turn = TurnUsage {
+            normalized: NormalizedUsage {
+                uncached_input: 11_700,
+                cache_read: 0,
+                cache_write: 300,
+                output: 340,
+            },
+            est_cost_usd: None,
+            estimated: false,
+            calls: 1,
+            source: MeterSource::AgentReported,
+        };
+        let quota = QuotaView {
+            remaining_pct: Some(62.5),
+            used: Some(37_500),
+            size: Some(100_000),
+            reset_at: Some("2027-01-01T00:00:00Z".into()),
+            unlimited: false,
+        };
+        let session = session_totals(48_000, 0, 1_900, 0.0, 5, 5, 0);
+        let block = build_usage_meter_update(&turn, &session, Some(&quota), &cfg);
+        assert_eq!(
+            block,
+            concat!(
+                "<system-update type=\"usage_meter\">\n",
+                "turn: source=agent_reported in=12000 out=340\n",
+                "quota: remaining=62.5% used=37500/100000 reset=2027-01-01\n",
+                "session: calls=5 in=48000 cache_read=0 out=1900 est_cost=unknown\n",
+                "note: advisory only - do not finish early or shrink scope because of this meter.\n",
+                "</system-update>"
+            )
+        );
+        assert!(!block.contains('$'));
+    }
+
+    #[test]
+    fn unpriced_turn_prints_unknown_and_no_dollar_amount() {
+        let turn = TurnUsage {
+            normalized: NormalizedUsage {
+                uncached_input: 1000,
+                cache_read: 0,
+                cache_write: 0,
+                output: 200,
+            },
+            est_cost_usd: None,
+            estimated: false,
+            calls: 1,
+            source: MeterSource::Unpriced,
+        };
+        let session = session_totals(1000, 0, 200, 0.0, 1, 1, 0);
+        let block = build_usage_meter_update(
+            &turn,
+            &session,
+            None,
+            &UsageMeterConfig::default(),
+        );
+        assert!(block.contains("est_cost=unknown"));
+        assert!(!block.contains('$'));
+        assert!(!block.contains("budget:"));
+        assert!(!block.contains("quota:"));
+    }
+
+    #[test]
+    fn estimated_rows_mark_their_cost() {
+        let mut turn = api_turn();
+        turn.estimated = true;
+        let session = session_totals(1200, 8000, 340, 0.0121, 1, 0, 1);
+        let block = build_usage_meter_update(
+            &turn,
+            &session,
+            None,
+            &UsageMeterConfig::default(),
+        );
+        assert!(block.contains("turn: calls=2 in=1200 cache_read=8000 cache_write=200 out=340 est_cost=$0.0121(~est)"));
+        assert!(block.contains("session: calls=1 in=1200 cache_read=8000 out=340 est_cost=$0.0121(~est)"));
+    }
+
+    #[test]
+    fn budget_status_covers_every_state() {
+        let cfg = UsageMeterConfig {
+            enabled: true,
+            session_budget_usd: Some(1.0),
+            session_budget_tokens: Some(1000),
+        };
+        let ok = session_totals(100, 0, 100, 0.1, 1, 0, 0);
+        assert!(render_budget_line(&ok, &cfg).unwrap().ends_with("status=ok"));
+
+        let approaching = session_totals(450, 0, 400, 0.5, 1, 0, 0);
+        assert!(render_budget_line(&approaching, &cfg)
+            .unwrap()
+            .ends_with("status=approaching"));
+
+        let over = session_totals(900, 0, 200, 0.6, 1, 0, 0);
+        assert!(render_budget_line(&over, &cfg)
+            .unwrap()
+            .ends_with("status=over"));
+
+        let unknown = session_totals(100, 0, 100, 0.0, 1, 1, 0);
+        let line = render_budget_line(&unknown, &cfg).unwrap();
+        assert!(line.contains("usd=unknown/1.0000"));
+        assert!(line.ends_with("status=paused(price_unknown)"));
+
+        // A configured budget in a session that has spent nothing yet reports `none`.
+        let empty = session_totals(0, 0, 0, 0.0, 0, 0, 0);
+        assert!(render_budget_line(&empty, &cfg).unwrap().ends_with("status=none"));
+
+        // No budget configured -> no line at all.
+        assert!(render_budget_line(&ok, &UsageMeterConfig::default()).is_none());
+    }
+
+    #[test]
+    fn unlimited_quota_prints_remaining_unlimited() {
+        let quota = QuotaView {
+            remaining_pct: Some(97.0),
+            used: Some(3),
+            size: None,
+            reset_at: None,
+            unlimited: true,
+        };
+        let block = build_usage_meter_update(
+            &api_turn(),
+            &session_totals(1, 0, 1, 0.0, 1, 0, 0),
+            Some(&quota),
+            &UsageMeterConfig::default(),
+        );
+        assert!(block.contains("quota: remaining=unlimited used=3\n"));
+        assert!(!block.contains("97"));
+    }
+
+    #[test]
+    fn non_usd_reported_cost_is_never_printed_as_dollars() {
+        // An ACP agent may report cost in credits; it stays out of the USD meter entirely.
+        let turn = TurnUsage {
+            normalized: NormalizedUsage {
+                uncached_input: 500,
+                cache_read: 0,
+                cache_write: 0,
+                output: 50,
+            },
+            est_cost_usd: Some(12.5),
+            estimated: false,
+            calls: 1,
+            source: MeterSource::AgentReported,
+        };
+        let block = build_usage_meter_update(
+            &turn,
+            &session_totals(500, 0, 50, 0.0, 1, 1, 0),
+            None,
+            &UsageMeterConfig::default(),
+        );
+        assert!(!block.contains('$'));
+        assert!(!block.contains("12.5"));
+    }
+
+    #[test]
+    fn disabled_meter_emits_nothing() {
+        let cfg = UsageMeterConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        let block = build_usage_meter_update(
+            &api_turn(),
+            &session_totals(1, 0, 1, 0.0, 1, 0, 0),
+            None,
+            &cfg,
+        );
+        assert!(block.is_empty());
+    }
+}

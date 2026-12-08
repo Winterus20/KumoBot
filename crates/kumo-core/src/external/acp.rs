@@ -1078,10 +1078,69 @@ fn parse_session_update_events(params: &Value) -> Vec<ExternalAgentEvent> {
                 summary: truncate_summary(&summary, 240),
             });
         }
+        "usage_update" => {
+            // ACP v1 `usage_update`: `used`/`size` are required uint64 context counters;
+            // `cost` is optional and carries its own currency, which may be `credits`
+            // rather than an ISO 4217 code. We forward both verbatim and let the meter
+            // decide that a non-USD cost must not be rendered as dollars.
+            let used_context = update
+                .get("used")
+                .or_else(|| update.get("usedTokens"))
+                .and_then(json_u64);
+            let context_size = update
+                .get("size")
+                .or_else(|| update.get("sizeTokens"))
+                .and_then(json_u64);
+            let cost_block = update.get("cost");
+            let cost = cost_block
+                .and_then(|c| c.get("amount").or(Some(c)))
+                .and_then(json_f64);
+            let currency = cost_block
+                .and_then(|c| c.get("currency"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+
+            if used_context.is_some()
+                || context_size.is_some()
+                || cost.is_some()
+                || currency.is_some()
+            {
+                out.push(ExternalAgentEvent::Usage {
+                    normalized: None,
+                    used_context,
+                    context_size,
+                    cost,
+                    currency,
+                    remaining_pct: None,
+                    reset_at: None,
+                    unlimited: None,
+                    source: "acp".to_string(),
+                });
+            }
+        }
         _ => {}
     }
 
     out
+}
+
+/// Reads a JSON number (or numeric string) as `u64`.
+fn json_u64(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| {
+        v.as_f64()
+            .filter(|f| f.is_finite() && *f >= 0.0)
+            .map(|f| f as u64)
+    })
+}
+
+/// Reads a JSON number (or numeric string) as `f64`.
+fn json_f64(v: &Value) -> Option<f64> {
+    v.as_f64().or_else(|| {
+        v.as_str()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|f| f.is_finite())
+    })
 }
 
 fn extract_text_from_update(update: &Value) -> Option<String> {

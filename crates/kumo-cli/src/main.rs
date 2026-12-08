@@ -329,6 +329,33 @@ async fn handle_status(client: &KumoHttpClient, as_json: bool) -> Result<()> {
         telemetry.total_cached_tokens,
         telemetry.estimated_cost_usd
     );
+    if telemetry.cost_unknown_records > 0 || telemetry.estimated_usage_records > 0 {
+        println!(
+            "usage_quality: unpriced_records={} estimated_records={}",
+            telemetry.cost_unknown_records, telemetry.estimated_usage_records
+        );
+    }
+    if let Some(quota) = &telemetry.quota {
+        // Quota is a separate axis from token spend: never rendered as dollars.
+        let remaining = if quota.is_unlimited {
+            "unlimited".to_string()
+        } else if let Some(pct) = quota.remaining_percentage {
+            format!("{pct:.1}%")
+        } else {
+            "unknown".to_string()
+        };
+        let used = match (quota.used, quota.size) {
+            (Some(used), Some(size)) => format!(" | used={used}/{size}"),
+            (Some(used), None) => format!(" | used={used}"),
+            _ => String::new(),
+        };
+        let reset = quota
+            .reset_at
+            .as_deref()
+            .map(|r| format!(" | reset={}", r.split('T').next().unwrap_or(r)))
+            .unwrap_or_default();
+        println!("quota ({0}): remaining={remaining}{used}{reset}", quota.source);
+    }
     println!(
         "bots: {} | plugins: {} | mcp_servers: {}",
         bots.len(),

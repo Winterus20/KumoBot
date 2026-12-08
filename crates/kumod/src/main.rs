@@ -82,6 +82,22 @@ struct KumodArgs {
     /// Seconds to wait for in-flight turns to finish while shutting down.
     #[arg(long, env = "KUMO_SHUTDOWN_GRACE_SECS", default_value_t = 10)]
     shutdown_grace_secs: u64,
+
+    /// Advisory USD budget for the per-session usage meter (never enforced or blocking).
+    #[arg(long, env = "KUMO_USAGE_BUDGET_USD")]
+    usage_budget_usd: Option<f64>,
+
+    /// Advisory token budget for the per-session usage meter (never enforced or blocking).
+    #[arg(long, env = "KUMO_USAGE_BUDGET_TOKENS")]
+    usage_budget_tokens: Option<u64>,
+
+    /// Disable the advisory per-turn usage meter entirely.
+    #[arg(long, env = "KUMO_NO_USAGE_METER")]
+    no_usage_meter: bool,
+
+    /// Skip the experimental Copilot subscription-quota probe.
+    #[arg(long, env = "KUMO_NO_QUOTA_PROBE")]
+    no_quota_probe: bool,
 }
 
 #[tokio::main]
@@ -108,6 +124,10 @@ async fn main() -> Result<()> {
         concurrency_limit: args.concurrency_limit,
         allowed_origins: args.allowed_origin,
         shutdown_grace_secs: args.shutdown_grace_secs,
+        usage_budget_usd: args.usage_budget_usd,
+        usage_budget_tokens: args.usage_budget_tokens,
+        no_usage_meter: args.no_usage_meter,
+        no_quota_probe: args.no_quota_probe,
     };
 
     let daemon = start_daemon(opts).await?;
@@ -154,6 +174,28 @@ mod tests {
         assert_eq!(custom.plugins_dir, PathBuf::from("./var/plugins"));
         assert_eq!(custom.ui_dist, PathBuf::from("./var/dist"));
         assert!(custom.mock_llm);
+        // Usage-meter flags default to on/off as documented.
+        assert!(default_args.usage_budget_usd.is_none());
+        assert!(default_args.usage_budget_tokens.is_none());
+        assert!(!default_args.no_usage_meter);
+        assert!(!default_args.no_quota_probe);
+
+        let metered = KumodArgs::try_parse_from([
+            "kumod",
+            "--usage-budget-usd",
+            "2.5",
+            "--usage-budget-tokens",
+            "1000000",
+            "--no-quota-probe",
+        ])
+        .unwrap();
+        assert_eq!(metered.usage_budget_usd, Some(2.5));
+        assert_eq!(metered.usage_budget_tokens, Some(1_000_000));
+        assert!(!metered.no_usage_meter);
+        assert!(metered.no_quota_probe);
+
+        let disabled = KumodArgs::try_parse_from(["kumod", "--no-usage-meter"]).unwrap();
+        assert!(disabled.no_usage_meter);
     }
 
     #[test]
@@ -292,6 +334,10 @@ mod tests {
             concurrency_limit: args.concurrency_limit,
             allowed_origins: args.allowed_origin,
             shutdown_grace_secs: args.shutdown_grace_secs,
+            usage_budget_usd: args.usage_budget_usd,
+            usage_budget_tokens: args.usage_budget_tokens,
+            no_usage_meter: args.no_usage_meter,
+            no_quota_probe: args.no_quota_probe,
         };
 
         assert_eq!(opts.max_iterations, 9);

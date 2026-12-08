@@ -1,11 +1,19 @@
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 
 use super::StoreResult;
 
+/// One schema migration.
+///
+/// `sql` may contain `CREATE ... IF NOT EXISTS` statements and is re-runnable, but
+/// `ALTER TABLE ... ADD COLUMN` is not, so every such column is declared in `add_columns`
+/// instead and applied only when `PRAGMA table_info` says it is missing. That makes the
+/// whole migration re-appliable for a database whose recorded schema drifted.
 pub(crate) struct Migration {
     pub(crate) version: i64,
     pub(crate) name: &'static str,
     pub(crate) sql: &'static str,
+    /// `(table, column, column definition)` triples applied idempotently after `sql`.
+    pub(crate) add_columns: &'static [(&'static str, &'static str, &'static str)],
 }
 
 pub(crate) const MIGRATIONS: &[Migration] = &[
@@ -163,13 +171,17 @@ CREATE TABLE IF NOT EXISTS usage_records (
 
 CREATE INDEX IF NOT EXISTS idx_usage_records_session_id ON usage_records(session_id);
 "#,
+        add_columns: &[],
     },
     Migration {
         version: 2,
         name: "add_bot_provider_config",
-        sql: r#"
-ALTER TABLE bots ADD COLUMN provider_config_json TEXT NOT NULL DEFAULT '{}';
-"#,
+        sql: "",
+        add_columns: &[(
+            "bots",
+            "provider_config_json",
+            "TEXT NOT NULL DEFAULT '{}'",
+        )],
     },
     Migration {
         version: 3,
@@ -210,9 +222,16 @@ CREATE TABLE IF NOT EXISTS tool_policies (
 );
 
 CREATE INDEX IF NOT EXISTS idx_tool_policies_lookup ON tool_policies(tool_name, bot_id);
-
-ALTER TABLE usage_records ADD COLUMN cache_creation_tokens INTEGER NOT NULL DEFAULT 0;
 "#,
+        // This column lives in `add_columns` rather than inline in `sql` so the migration
+        // stays re-appliable: `verify_and_apply_migration` re-runs a version whose recorded
+        // name drifted, and a bare `ALTER TABLE ... ADD COLUMN` would then fail with
+        // "duplicate column name" instead of converging.
+        add_columns: &[(
+            "usage_records",
+            "cache_creation_tokens",
+            "INTEGER NOT NULL DEFAULT 0",
+        )],
     },
     Migration {
         version: 4,
@@ -241,6 +260,66 @@ CREATE INDEX IF NOT EXISTS idx_shell_jobs_status ON shell_jobs(status);
 CREATE INDEX IF NOT EXISTS idx_shell_jobs_session ON shell_jobs(session_id);
 CREATE INDEX IF NOT EXISTS idx_shell_jobs_turn ON shell_jobs(turn_id);
 "#,
+        add_columns: &[],
+    },
+    Migration {
+        version: 5,
+        name: "usage_meter_and_quota_observations",
+        // Every default preserves the meaning of rows written before these columns existed.
+        // Rows created earlier keep their original `estimated_cost_usd` (computed from the old
+        // provider-agnostic $3/$15 table) and are marked `cost_known = 1` because that price
+        // was always present; the per-turn cache split those rows were billed on was never
+        // stored, so it cannot be re-derived here - they stay as written rather than being
+        // retro-priced with a different formula. Pre-existing rows also carry
+        // `cache_creation_tokens = 0` because the value was never recorded, so any session
+        // total spanning old and new rows is a lower bound.
+        //
+        // `usage_quota_observations` is deliberately a separate table: a subscription quota
+        // snapshot is an observation of remaining entitlement, not a charge, and mixing it
+        // into `usage_records` would double-count it in every totals query.
+        sql: r#"
+CREATE TABLE IF NOT EXISTS usage_quota_observations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    source TEXT NOT NULL,
+    remaining_percentage REAL,
+    used INTEGER,
+    size INTEGER,
+    reset_at TEXT,
+    is_unlimited INTEGER NOT NULL DEFAULT 0,
+    raw_json TEXT NOT NULL DEFAULT '{}',
+    observed_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_usage_quota_observations_session_id
+    ON usage_quota_observations(session_id, observed_at);
+"#,
+        // `cache_creation_tokens` is NOT new here: the agent-loop branch's v3 already adds it,
+        // and it is listed below only so a database that ran our pre-rebase draft (which had
+        // all four columns but recorded them under version 3 with our old migration name)
+        // converges on the same schema. The name check in `verify_and_apply_migration`
+        // re-applies v3 and v4 on such a database, then this migration adds the three
+        // remaining columns and skips the one already present. Every entry is guarded by
+        // `PRAGMA table_info`, so both paths end up identical.
+        add_columns: &[
+            ("usage_records", "cost_known", "INTEGER NOT NULL DEFAULT 1"),
+            (
+                "usage_records",
+                "usage_estimated",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "usage_records",
+                "meter_source",
+                "TEXT NOT NULL DEFAULT 'api_priced'",
+            ),
+            (
+                "usage_records",
+                "cache_creation_tokens",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+        ],
     },
 ];
 
@@ -250,6 +329,83 @@ pub(crate) fn configure_pragmas(conn: &Connection, is_in_memory: bool) -> StoreR
         conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")?;
     }
     Ok(())
+}
+
+/// Brings the database up to the schema declared by [`MIGRATIONS`].
+///
+/// A version number alone is NOT a trustworthy signal of schema state. This project is
+/// developed on short-lived feature branches that each add a migration, so two branches
+/// routinely claim the same version with different names and different SQL. Merging such a
+/// branch leaves existing databases holding rows like `(3, 'usage_meter_...')` while the
+/// merged code expects `(3, 'turn_journal_and_tool_policies')`. A purely numeric
+/// `version > max(version)` gate then skips the real v3 forever, silently leaving
+/// `turn_journal` missing and breaking the agent loop at runtime.
+///
+/// So every recorded version is also checked against the name this build declares:
+///
+/// - **same version, same name**: already applied, nothing to do;
+/// - **same version, different name**: the database was migrated by a diverged branch. The
+///   recorded name is rewritten to the declared one and the migration is re-applied.
+///   Re-applying is safe because `sql` only contains `CREATE ... IF NOT EXISTS` statements
+///   and every `ALTER TABLE ADD COLUMN` is declared in `add_columns`, which this function
+///   guards with `PRAGMA table_info`. A loud failure would also be defensible here, but the
+///   drift is a known, self-healing condition of the branch workflow, and the repair path is
+///   covered by tests, so a crash on every developer's next `Db::open` would just be noise;
+/// - **version newer than any declared migration**: the database was opened by a build from
+///   the future. Fail loudly rather than run an older binary against a newer schema, which
+///   could corrupt rows the older code does not understand.
+fn verify_and_apply_migration(conn: &mut Connection, migration: &Migration) -> StoreResult<()> {
+    let recorded_name: Option<String> = conn
+        .query_row(
+            "SELECT name FROM schema_migrations WHERE version = ?1",
+            rusqlite::params![migration.version],
+            |row| row.get(0),
+        )
+        .optional()?;
+
+    let needs_apply = match recorded_name.as_deref() {
+        None => true,
+        Some(name) if name == migration.name => false,
+        Some(_diverged) => true,
+    };
+    if !needs_apply {
+        return Ok(());
+    }
+
+    let tx = conn.transaction()?;
+    tx.execute_batch(migration.sql)?;
+    for (table, column, definition) in migration.add_columns {
+        if !column_exists(&tx, table, column)? {
+            tx.execute_batch(&format!(
+                "ALTER TABLE {table} ADD COLUMN {column} {definition};"
+            ))?;
+        }
+    }
+    // `INSERT OR REPLACE` so a diverged row is corrected in place; the version is the
+    // primary key and the fresh timestamp records when this build actually applied it.
+    tx.execute(
+        "INSERT OR REPLACE INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
+        rusqlite::params![
+            migration.version,
+            migration.name,
+            chrono::Utc::now().to_rfc3339()
+        ],
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// True when `table` already has `column`, used to keep `ALTER TABLE ADD COLUMN` idempotent.
+fn column_exists(conn: &Connection, table: &str, column: &str) -> StoreResult<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn run_migrations(conn: &mut Connection) -> StoreResult<()> {
@@ -263,26 +419,28 @@ pub(crate) fn run_migrations(conn: &mut Connection) -> StoreResult<()> {
         "#,
     )?;
 
+    let newest_declared = MIGRATIONS.iter().map(|m| m.version).max().unwrap_or(0);
     let current_version: i64 = conn.query_row(
         "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
         [],
         |row| row.get(0),
     )?;
+    if current_version > newest_declared {
+        let recorded: Vec<(i64, String)> = {
+            let mut stmt =
+                conn.prepare("SELECT version, name FROM schema_migrations ORDER BY version")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        return Err(super::StoreError::Validation(format!(
+            "database schema is at version {current_version} but this build only knows \
+             migrations up to {newest_declared} ({recorded:?}); the database was written by a \
+             newer build - run that build, or start from a fresh data directory"
+        )));
+    }
 
     for migration in MIGRATIONS {
-        if migration.version > current_version {
-            let tx = conn.transaction()?;
-            tx.execute_batch(migration.sql)?;
-            tx.execute(
-                "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
-                rusqlite::params![
-                    migration.version,
-                    migration.name,
-                    chrono::Utc::now().to_rfc3339()
-                ],
-            )?;
-            tx.commit()?;
-        }
+        verify_and_apply_migration(conn, migration)?;
     }
 
     Ok(())

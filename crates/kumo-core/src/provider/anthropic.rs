@@ -80,6 +80,12 @@ impl ModelProvider for AnthropicProvider {
         &self.name
     }
 
+    /// The Messages API reports `input_tokens` with prompt cache EXCLUDED
+    /// (`input + cache_read + cache_creation` is the real prompt total).
+    fn usage_accounting(&self) -> super::pricing::UsageAccounting {
+        super::pricing::UsageAccounting::ExclusiveCached
+    }
+
     async fn stream_chat(
         &self,
         req: ProviderRequest,
