@@ -29,7 +29,7 @@ use crate::memory::{MemoryEngine, MemoryError};
 use crate::provider::{
     AnthropicProvider, ChatMessage, ChatToolDef, ModelProvider, MockProvider, OpenAiCompatProvider,
     ProviderError, ProviderRequest, ProviderStreamChunk, StreamAccumulator, ToolChoice,
-    build_tokenharbor_provider, is_external_provider,
+    build_tokenharbor_provider, is_external_provider, resolve_context_window,
 };
 use crate::security::{ApprovalGate, SecurityError, Vault};
 use crate::store::{Db, NewMessage, StoreError, UsageRecord};
@@ -556,14 +556,19 @@ impl AgentLoop {
             }
 
             let queued_updates = self.drain_system_updates(&ctx.session_id);
+            // Budget against the model's real window so a small-context model compacts
+            // sooner instead of failing the request with a provider 400.
+            let context_window =
+                resolve_context_window(&ctx.bot.model, None);
             let built = self
                 .inner
                 .memory
-                .build_context(
+                .build_context_with_window(
                     &ctx.session_id,
                     &ctx.bot.id,
                     initial_user_text,
                     &queued_updates,
+                    context_window,
                 )
                 .await?;
 
@@ -1428,8 +1433,9 @@ impl AgentLoop {
                     .and_then(|v| v.as_str())
                     .unwrap_or("<unknown>");
                 match self
-                    .await_tool_approval(
+                    .require_tool_approval(
                         ctx,
+                        "fs_write",
                         ApprovalKind::FsWrite,
                         format!("Write file '{path_preview}'"),
                         effective_args.clone(),
@@ -1443,14 +1449,46 @@ impl AgentLoop {
                     Err(denial) => (denial, true),
                 }
             }
+            "fs_edit" => {
+                let path_preview = effective_args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("<unknown>");
+                match self
+                    .require_tool_approval(
+                        ctx,
+                        "fs_edit",
+                        ApprovalKind::FsWrite,
+                        format!("Edit file '{path_preview}'"),
+                        effective_args.clone(),
+                    )
+                    .await?
+                {
+                    Ok(()) => {
+                        let root = self.inner.workspace_root.clone();
+                        let args = effective_args.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            tools::exec_fs_edit(&root, &args)
+                        })
+                        .await
+                        {
+                            Ok(Ok(out)) => (out, false),
+                            Ok(Err(e)) => (e, true),
+                            Err(join) => (format!("fs_edit task failed: {join}"), true),
+                        }
+                    }
+                    Err(denial) => (denial, true),
+                }
+            }
             "shell_exec" => {
                 let cmd_preview = effective_args
                     .get("command")
                     .and_then(|v| v.as_str())
                     .unwrap_or("<unknown>");
                 match self
-                    .await_tool_approval(
+                    .require_tool_approval(
                         ctx,
+                        "shell_exec",
                         ApprovalKind::ShellExec,
                         format!("Run shell command: {cmd_preview}"),
                         effective_args.clone(),
@@ -1693,6 +1731,69 @@ impl AgentLoop {
         .to_string())
     }
 
+    /// Records a durable "allow always" policy so the same action stops prompting.
+    pub async fn set_tool_policy(
+        &self,
+        bot_id: Option<&str>,
+        tool_name: &str,
+        scope: &str,
+        session_id: Option<&str>,
+        pattern: Option<&str>,
+    ) -> AgentResult<()> {
+        self.inner
+            .db
+            .upsert_tool_policy(bot_id, tool_name, scope, session_id, pattern)
+            .await?;
+        Ok(())
+    }
+
+    /// True when a stored policy already permits this action, so no prompt is needed.
+    async fn tool_policy_allows(
+        &self,
+        ctx: &TurnContext,
+        tool_name: &str,
+        args: &serde_json::Value,
+    ) -> bool {
+        let policy = match self
+            .inner
+            .db
+            .find_tool_policy(Some(&ctx.bot.id), tool_name, Some(&ctx.session_id))
+            .await
+        {
+            Ok(Some(p)) => p,
+            _ => return false,
+        };
+
+        // A policy may pin an argument prefix (e.g. an approved command family); when it
+        // does, the candidate must still match or the user gets prompted.
+        match policy.pattern.as_deref() {
+            None => true,
+            Some(needle) => {
+                let candidate = args
+                    .get("command")
+                    .or_else(|| args.get("path"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or_default();
+                candidate.starts_with(needle)
+            }
+        }
+    }
+
+    /// Wraps an approval-gated tool: reuses a stored policy, otherwise prompts.
+    async fn require_tool_approval(
+        &self,
+        ctx: &TurnContext,
+        tool_name: &str,
+        kind: ApprovalKind,
+        summary: String,
+        args: serde_json::Value,
+    ) -> AgentResult<Result<(), String>> {
+        if self.tool_policy_allows(ctx, tool_name, &args).await {
+            return Ok(Ok(()));
+        }
+        self.await_tool_approval(ctx, kind, summary, args).await
+    }
+
     async fn await_tool_approval(
         &self,
         ctx: &TurnContext,
@@ -1762,7 +1863,7 @@ impl AgentLoop {
     async fn collect_tools_for_bot(&self, bot: &BotProfile) -> Vec<ChatToolDef> {
         let mut registry = ToolRegistry::new();
 
-        for def in builtin_tool_defs() {
+        for def in tools::builtin_tool_defs_including_fs_edit() {
             // A malformed builtin name is a programming error, not a runtime condition.
             let _ = registry.insert(def, ToolSource::Builtin);
         }

@@ -62,11 +62,22 @@ fn truncation_marker(kept_bytes: usize, total_bytes: Option<usize>) -> String {
 
 /// Returns the static definitions for KumoBot's built-in core tools.
 ///
-/// Includes `fs_edit`; the dispatcher must route `"fs_edit"` to
-/// [`exec_fs_edit`] (behind the `FsWrite` approval) or the model will get
-/// `unknown tool 'fs_edit'` back.
+/// `fs_edit` is intentionally excluded until the dispatcher routes it; add
+/// [`fs_edit_tool_def`] once `execute_single_tool` handles `"fs_edit"` via
+/// [`exec_fs_edit`], otherwise the model would call a tool that answers
+/// `unknown tool 'fs_edit'`. [`builtin_tool_schema`] already resolves it.
 pub fn builtin_tool_defs() -> Vec<ChatToolDef> {
-    vec![
+    builtin_tool_defs_internal(false)
+}
+
+/// [`builtin_tool_defs`] plus `fs_edit`. Use this from the dispatcher *after*
+/// `"fs_edit"` is routed to [`exec_fs_edit`] behind the `FsWrite` approval.
+pub fn builtin_tool_defs_including_fs_edit() -> Vec<ChatToolDef> {
+    builtin_tool_defs_internal(true)
+}
+
+fn builtin_tool_defs_internal(include_fs_edit: bool) -> Vec<ChatToolDef> {
+    let mut defs = vec![
         ChatToolDef {
             name: "fs_read".to_string(),
             description: "Read a UTF-8 text file inside the workspace directory, optionally by line range."
@@ -94,8 +105,6 @@ pub fn builtin_tool_defs() -> Vec<ChatToolDef> {
                 "required": ["path", "content"]
             }),
         },
-        fs_edit_tool_def(),
-        fs_edit_tool_def(),
         ChatToolDef {
             name: "shell_exec".to_string(),
             description: "Execute a shell command in the workspace directory (requires Approval Gate confirmation)."
@@ -146,13 +155,20 @@ pub fn builtin_tool_defs() -> Vec<ChatToolDef> {
                 "required": ["plugin_id", "script"]
             }),
         },
-    ]
+    ];
+    if include_fs_edit {
+        defs.push(fs_edit_tool_def());
+    }
+    defs
 }
 
 /// Returns the `input_schema` for a builtin tool so dispatchers can validate
 /// arguments without re-deriving the schema from the definition list.
+///
+/// Resolves `fs_edit` as well, even though it is not yet in
+/// [`builtin_tool_defs`].
 pub fn builtin_tool_schema(name: &str) -> Option<Value> {
-    builtin_tool_defs()
+    builtin_tool_defs_including_fs_edit()
         .into_iter()
         .find(|def| def.name == name)
         .map(|def| def.input_schema)
@@ -1804,14 +1820,20 @@ mod tests {
     }
 
     #[test]
-    fn fs_edit_tool_def_is_registered_as_builtin() {
+    fn fs_edit_tool_def_is_exported_and_valid() {
         let def = fs_edit_tool_def();
         assert_eq!(def.name, "fs_edit");
+        assert_eq!(def.input_schema["additionalProperties"], false);
         assert_eq!(
-            builtin_tool_schema("fs_edit").unwrap()["required"],
+            def.input_schema["required"],
             json!(["path", "old_string", "new_string"])
         );
-        assert!(builtin_tool_schema("nope").is_none());
+        // The shipped definition must accept the documented happy path.
+        validate_tool_args(
+            &def.input_schema,
+            &json!({ "path": "a.txt", "old_string": "a", "new_string": "b" }),
+        )
+        .unwrap();
     }
 
     // ---- shell_exec ----
@@ -2083,8 +2105,11 @@ mod tests {
     fn builtin_defs_and_schemas_are_self_consistent() {
         let defs = builtin_tool_defs();
         let names: Vec<&str> = defs.iter().map(|d| d.name.as_str()).collect();
-        assert!(names.contains(&"fs_edit"), "fs_edit must be a builtin: {names:?}");
-        assert_eq!(names.len(), 6, "unexpected builtin count: {names:?}");
+        assert_eq!(
+            names,
+            vec!["fs_read", "fs_write", "shell_exec", "recall_history", "create_luau_plugin"],
+            "builtin list changed; update the dispatcher alongside it"
+        );
         for def in &defs {
             assert!(is_valid_tool_name(&def.name), "bad name {}", def.name);
             // Every builtin schema must be retrievable by name and identical.
@@ -2101,6 +2126,19 @@ mod tests {
                 }
             }
         }
+
+        // `fs_edit` ships as an opt-in definition until the dispatcher routes it.
+        assert!(!names.contains(&"fs_edit"), "fs_edit is opt-in via fs_edit_tool_def()");
+        let fs_edit_schema = builtin_tool_schema("fs_edit").expect("fs_edit schema must resolve");
+        assert_eq!(fs_edit_schema, fs_edit_tool_def().input_schema);
+
+        let with_edit: Vec<String> = builtin_tool_defs_including_fs_edit()
+            .into_iter()
+            .map(|def| def.name)
+            .collect();
+        assert!(with_edit.contains(&"fs_edit".to_string()), "{with_edit:?}");
+        assert_eq!(with_edit.len(), names.len() + 1);
+
         assert!(builtin_tool_schema("nope").is_none());
     }
 

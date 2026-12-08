@@ -279,6 +279,7 @@ pub struct OpenAiSseParser {
     buffer: Vec<u8>,
     done_emitted: bool,
     last_stop_reason: Option<String>,
+    usage: ProviderUsage,
 }
 
 impl OpenAiSseParser {
@@ -397,26 +398,26 @@ impl OpenAiSseParser {
         }
 
         if let Some(usage_val) = val.get("usage").filter(|u| !u.is_null()) {
-            let prompt_tokens = usage_val
-                .get("prompt_tokens")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let completion_tokens = usage_val
+            // Some compat servers stream partial usage objects; only overwrite the
+            // fields this frame actually reports, then emit a full snapshot.
+            if let Some(v) = usage_val.get("prompt_tokens").and_then(|v| v.as_u64()) {
+                self.usage.prompt_tokens = v;
+            }
+            if let Some(v) = usage_val
                 .get("completion_tokens")
                 .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            let cached_tokens = usage_val
+            {
+                self.usage.completion_tokens = v;
+            }
+            if let Some(v) = usage_val
                 .get("prompt_tokens_details")
                 .and_then(|d| d.get("cached_tokens"))
                 .and_then(|v| v.as_u64())
                 .or_else(|| usage_val.get("cached_tokens").and_then(|v| v.as_u64()))
-                .unwrap_or(0);
-            out.push(ProviderStreamChunk::Usage(ProviderUsage {
-                prompt_tokens,
-                completion_tokens,
-                cached_tokens,
-                cache_creation_tokens: 0,
-            }));
+            {
+                self.usage.cached_tokens = v;
+            }
+            out.push(ProviderStreamChunk::Usage(self.usage.clone()));
         }
 
         if let Some(choice) = val.get("choices").and_then(|c| c.get(0)) {
@@ -962,6 +963,62 @@ mod tests {
             acc.push(chunk);
         }
         assert_eq!(acc.text, "partial");
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn stalled_stream_errors_out_instead_of_hanging() {
+        use axum::Router;
+        use axum::routing::post;
+        use std::time::Duration;
+
+        // Emit one delta then never finish the body: with `read_timeout` the client
+        // must surface an error rather than blocking the turn indefinitely.
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(|| async {
+                let first = futures_util::stream::once(async {
+                    Ok::<_, std::io::Error>(
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"tick\"}}]}\n\n",
+                    )
+                });
+                let stalled = futures_util::stream::once(std::future::pending::<
+                    Result<&'static str, std::io::Error>,
+                >());
+                (
+                    [("content-type", "text/event-stream")],
+                    axum::body::Body::from_stream(futures_util::StreamExt::boxed(first.chain(stalled))),
+                )
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = reqwest::Client::builder()
+            .read_timeout(Duration::from_millis(250))
+            .build()
+            .unwrap();
+        let provider = OpenAiCompatProvider::new("sk-test", Some(format!("http://{addr}/v1")))
+            .with_client(client);
+
+        let (tx, _rx) = mpsc::channel(8);
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(15),
+            provider.stream_chat(request_with_tools(), tx),
+        )
+        .await
+        .expect("the call must not hang past its read timeout");
+
+        let err = outcome.expect_err("a stalled stream must fail");
+        match &err {
+            ProviderError::Http(http) => {
+                assert!(http.is_timeout(), "expected a timeout error, got {http:?}");
+            }
+            other => panic!("expected an http timeout error, got {other:?}"),
+        }
+        assert_eq!(err.class(), ProviderErrorClass::Retryable);
 
         server_task.abort();
     }

@@ -13,8 +13,8 @@ pub use anthropic::{AnthropicProvider, AnthropicSseParser, build_anthropic_reque
 pub use catalog::{
     DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_OPENAI_BASE_URL, TOKENHARBOR_ANTHROPIC_BASE_URL,
     TOKENHARBOR_OPENAI_BASE_URL, build_provider_catalog, build_tokenharbor_provider,
-    find_first_secret, is_external_provider, resolve_cli_binary, resolve_models_base_url,
-    vault_candidates_for_provider,
+    find_first_secret, is_external_provider, resolve_cli_binary, resolve_context_window,
+    resolve_models_base_url, vault_candidates_for_provider,
 };
 pub use mock::{MockProvider, MockTurn};
 pub use openai::{
