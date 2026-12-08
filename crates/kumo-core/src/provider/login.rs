@@ -633,25 +633,42 @@ async fn ingest_opencode_line(sessions: &Arc<SessionMap>,
     raw: &str,
 ) {
     let line = strip_ansi(raw);
-    let trimmed = line.trim();
-    if let Some(rest) = trimmed.strip_prefix("Go to:").or_else(|| trimmed.strip_prefix("●  Go to:")) {
-        let url = rest.trim().to_string();
-        let mut guard = sessions.lock().await;
-        if let Some(s) = guard.get_mut(session_id) {
-            s.authorization_url = Some(url);
-        }
+    let (url, code) = parse_opencode_device_line(&line);
+    if url.is_none() && code.is_none() {
         return;
     }
-    if let Some(rest) = trimmed
-        .strip_prefix("Enter code:")
-        .or_else(|| trimmed.strip_prefix("●  Enter code:"))
-    {
-        let code = rest.trim().to_string();
-        let mut guard = sessions.lock().await;
-        if let Some(s) = guard.get_mut(session_id) {
+    let mut guard = sessions.lock().await;
+    if let Some(s) = guard.get_mut(session_id) {
+        if let Some(url) = url {
+            s.authorization_url = Some(url);
+        }
+        if let Some(code) = code {
             s.user_code = Some(code);
         }
     }
+}
+
+/// Parse an OpenCode headless device-auth line into `(login_url, user_code)`.
+fn parse_opencode_device_line(line: &str) -> (Option<String>, Option<String>) {
+    let trimmed = line.trim();
+    // OpenCode prints either plain `Go to:` / `Enter code:` or a bullet prefix.
+    for prefix in ["●  Go to:", "Go to:"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let url = rest.trim();
+            if !url.is_empty() {
+                return (Some(url.to_string()), None);
+            }
+        }
+    }
+    for prefix in ["●  Enter code:", "Enter code:"] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let code = rest.trim();
+            if !code.is_empty() {
+                return (None, Some(code.to_string()));
+            }
+        }
+    }
+    (None, None)
 }
 
 async fn read_antigravity_prompts(
@@ -748,7 +765,55 @@ mod tests {
     #[test]
     fn extract_url_finds_https_segment() {
         let line = "visit https://accounts.google.com/o/oauth2/auth?x=1 now";
-        assert!(extract_url(line).unwrap().starts_with("https://accounts.google.com"));
+        assert!(extract_url(line)
+            .unwrap()
+            .starts_with("https://accounts.google.com"));
+    }
+
+    #[test]
+    fn parse_opencode_device_lines_from_real_cli_output() {
+        let colored = "\u{1b}[0m\n●  Go to: https://auth.openai.com/codex/device\n";
+        let cleaned = strip_ansi(colored);
+        let (url, code) = parse_opencode_device_line(
+            cleaned
+                .lines()
+                .find(|l| l.contains("Go to:"))
+                .unwrap(),
+        );
+        assert_eq!(url.as_deref(), Some("https://auth.openai.com/codex/device"));
+        assert_eq!(code, None);
+
+        let (url, code) = parse_opencode_device_line("●  Enter code: Q42T-WT5LD");
+        assert_eq!(url, None);
+        assert_eq!(code.as_deref(), Some("Q42T-WT5LD"));
+
+        let (url, code) = parse_opencode_device_line("Go to: https://auth.openai.com/codex/device");
+        assert_eq!(url.as_deref(), Some("https://auth.openai.com/codex/device"));
+        assert_eq!(code, None);
+    }
+
+    #[test]
+    fn parse_antigravity_oauth_url_from_prompt() {
+        let line = "  https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=abc";
+        assert_eq!(
+            extract_url(line).as_deref(),
+            Some(
+                "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=abc"
+            )
+        );
+    }
+
+    #[test]
+    fn setup_step_after_install_matches_rail_auth_shape() {
+        // Copilot never installs a CLI — install response still points at Vault.
+        assert_eq!(
+            setup_step_after_install("copilot_sdk"),
+            ProviderSetupStep::VaultToken
+        );
+        assert_eq!(
+            setup_step_after_install("token_harbor"),
+            ProviderSetupStep::Ready
+        );
     }
 
     #[test]
