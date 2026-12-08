@@ -58,6 +58,13 @@ pub struct TurnUsage {
     pub estimated: bool,
     /// Number of model calls this turn made.
     pub calls: u32,
+    /// Context-window tokens in use, when the runtime reports an ACP `used` value.
+    ///
+    /// External agents that report context fill but no token buckets (ACP) surface it
+    /// here instead of a fabricated `in=0 out=0`.
+    pub used_context: Option<u64>,
+    /// Context-window capacity, when the runtime reports an ACP `size` value.
+    pub context_size: Option<u64>,
     pub source: MeterSource,
 }
 
@@ -136,22 +143,27 @@ fn render_turn_line(turn: &TurnUsage) -> String {
     match turn.source {
         MeterSource::AgentReported => {
             // Subscription runtimes report tokens, not USD. Quota is the cost axis.
-            format!(
-                "turn: source=agent_reported in={} out={}",
-                n.total_input(),
-                n.output
-            )
+            if n.total_tokens() > 0 {
+                format!(
+                    "turn: source=agent_reported in={} out={}",
+                    n.total_input(),
+                    n.output
+                )
+            } else if let Some(used) = turn.used_context {
+                // ACP reports context fill only; saying `in=0 out=0` would be a lie.
+                match turn.context_size {
+                    Some(size) => format!("turn: source=agent_reported context={used}/{size}"),
+                    None => format!("turn: source=agent_reported context={used}"),
+                }
+            } else {
+                "turn: source=agent_reported".to_string()
+            }
         }
         MeterSource::ApiPriced | MeterSource::Unpriced => {
+            let suffix = if turn.estimated { "(~est)" } else { "" };
             let est = match turn.est_cost_usd {
-                Some(cost) => {
-                    let suffix = if turn.estimated { "(~est)" } else { "" };
-                    format!("${cost:.4}{suffix}")
-                }
-                None => {
-                    let suffix = if turn.estimated { "(~est)" } else { "" };
-                    format!("unknown{suffix}")
-                }
+                Some(cost) => format!("${cost:.4}{suffix}"),
+                None => format!("unknown{suffix}"),
             };
             format!(
                 "turn: calls={} in={} cache_read={} cache_write={} out={} est_cost={}",
@@ -224,10 +236,7 @@ fn render_budget_line(session: &UsageTotals, cfg: &UsageMeterConfig) -> Option<S
     if let Some(budget_usd) = cfg.session_budget_usd {
         let cost_known = session.cost_unknown_records == 0;
         let shown = if cost_known {
-            format!(
-                "${:.4}/{:.4}",
-                session.estimated_cost_usd, budget_usd
-            )
+            format!("${:.4}/{:.4}", session.estimated_cost_usd, budget_usd)
         } else {
             format!("unknown/{budget_usd:.4}")
         };
@@ -244,11 +253,7 @@ fn render_budget_line(session: &UsageTotals, cfg: &UsageMeterConfig) -> Option<S
     Some(format!("budget: {}", parts.join(" ")))
 }
 
-fn budget_status(
-    session: &UsageTotals,
-    cfg: &UsageMeterConfig,
-    fractions: &[f64],
-) -> &'static str {
+fn budget_status(session: &UsageTotals, cfg: &UsageMeterConfig, fractions: &[f64]) -> &'static str {
     if session.records == 0 {
         // A budget was configured but the session has not spent anything measurable yet.
         return "none";
@@ -328,7 +333,21 @@ mod tests {
             estimated: false,
             calls: 2,
             source: MeterSource::ApiPriced,
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn meter_source_strings_round_trip_for_persisted_rows() {
+        for source in [
+            MeterSource::ApiPriced,
+            MeterSource::AgentReported,
+            MeterSource::Unpriced,
+        ] {
+            assert_eq!(MeterSource::parse(source.as_str()), Some(source));
+        }
+        assert_eq!(MeterSource::parse("bogus"), None);
+        assert_eq!(MeterSource::default(), MeterSource::ApiPriced);
     }
 
     #[test]
@@ -369,6 +388,7 @@ mod tests {
             estimated: false,
             calls: 1,
             source: MeterSource::AgentReported,
+            ..Default::default()
         };
         let quota = QuotaView {
             remaining_pct: Some(62.5),
@@ -405,15 +425,10 @@ mod tests {
             est_cost_usd: None,
             estimated: false,
             calls: 1,
-            source: MeterSource::Unpriced,
+            ..Default::default()
         };
         let session = session_totals(1000, 0, 200, 0.0, 1, 1, 0);
-        let block = build_usage_meter_update(
-            &turn,
-            &session,
-            None,
-            &UsageMeterConfig::default(),
-        );
+        let block = build_usage_meter_update(&turn, &session, None, &UsageMeterConfig::default());
         assert!(block.contains("est_cost=unknown"));
         assert!(!block.contains('$'));
         assert!(!block.contains("budget:"));
@@ -425,14 +440,12 @@ mod tests {
         let mut turn = api_turn();
         turn.estimated = true;
         let session = session_totals(1200, 8000, 340, 0.0121, 1, 0, 1);
-        let block = build_usage_meter_update(
-            &turn,
-            &session,
-            None,
-            &UsageMeterConfig::default(),
-        );
-        assert!(block.contains("turn: calls=2 in=1200 cache_read=8000 cache_write=200 out=340 est_cost=$0.0121(~est)"));
-        assert!(block.contains("session: calls=1 in=1200 cache_read=8000 out=340 est_cost=$0.0121(~est)"));
+        let block = build_usage_meter_update(&turn, &session, None, &UsageMeterConfig::default());
+        assert!(block.contains(
+            "turn: calls=2 in=1200 cache_read=8000 cache_write=200 out=340 est_cost=$0.0121(~est)"
+        ));
+        assert!(block
+            .contains("session: calls=1 in=1200 cache_read=8000 out=340 est_cost=$0.0121(~est)"));
     }
 
     #[test]
@@ -443,7 +456,9 @@ mod tests {
             session_budget_tokens: Some(1000),
         };
         let ok = session_totals(100, 0, 100, 0.1, 1, 0, 0);
-        assert!(render_budget_line(&ok, &cfg).unwrap().ends_with("status=ok"));
+        assert!(render_budget_line(&ok, &cfg)
+            .unwrap()
+            .ends_with("status=ok"));
 
         let approaching = session_totals(450, 0, 400, 0.5, 1, 0, 0);
         assert!(render_budget_line(&approaching, &cfg)
@@ -462,7 +477,9 @@ mod tests {
 
         // A configured budget in a session that has spent nothing yet reports `none`.
         let empty = session_totals(0, 0, 0, 0.0, 0, 0, 0);
-        assert!(render_budget_line(&empty, &cfg).unwrap().ends_with("status=none"));
+        assert!(render_budget_line(&empty, &cfg)
+            .unwrap()
+            .ends_with("status=none"));
 
         // No budget configured -> no line at all.
         assert!(render_budget_line(&ok, &UsageMeterConfig::default()).is_none());
@@ -489,7 +506,8 @@ mod tests {
 
     #[test]
     fn non_usd_reported_cost_is_never_printed_as_dollars() {
-        // An ACP agent may report cost in credits; it stays out of the USD meter entirely.
+        // An ACP agent may report cost in `credits` (or any non-USD currency). The meter
+        // never renders a self-reported amount as dollars, even if one is present.
         let turn = TurnUsage {
             normalized: NormalizedUsage {
                 uncached_input: 500,
@@ -501,6 +519,7 @@ mod tests {
             estimated: false,
             calls: 1,
             source: MeterSource::AgentReported,
+            ..Default::default()
         };
         let block = build_usage_meter_update(
             &turn,
@@ -510,6 +529,28 @@ mod tests {
         );
         assert!(!block.contains('$'));
         assert!(!block.contains("12.5"));
+        assert!(block.contains("turn: source=agent_reported in=500 out=50"));
+        assert!(block.contains("session: calls=1 in=500 cache_read=0 out=50 est_cost=unknown"));
+    }
+
+    #[test]
+    fn acp_context_only_turn_reports_context_instead_of_fake_zero_tokens() {
+        let turn = TurnUsage {
+            source: MeterSource::AgentReported,
+            used_context: Some(4210),
+            context_size: Some(200_000),
+            ..Default::default()
+        };
+        let block = build_usage_meter_update(
+            &turn,
+            &session_totals(0, 0, 0, 0.0, 1, 1, 0),
+            None,
+            &UsageMeterConfig::default(),
+        );
+        assert!(block.contains("turn: source=agent_reported context=4210/200000\n"));
+        assert!(block.contains("session: calls=1 in=0 cache_read=0 out=0 est_cost=unknown"));
+        assert!(!block.contains("in=0 out=0"));
+        assert!(!block.contains('$'));
     }
 
     #[test]

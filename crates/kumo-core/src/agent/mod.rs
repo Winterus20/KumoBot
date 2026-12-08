@@ -309,7 +309,11 @@ impl AgentLoop {
     /// Only blocks tagged `type="usage_meter"` are touched; every other queued update
     /// keeps its order and is untouched. `push_system_update` keeps its append-only
     /// semantics for all other callers.
-    pub fn replace_usage_meter_update(&self, session_id: &str, block: impl Into<String>) {
+    pub(crate) fn replace_usage_meter_update(
+        &self,
+        session_id: &str,
+        block: impl Into<String>,
+    ) {
         let block = block.into();
         let Ok(mut guard) = self.inner.system_updates.lock() else {
             return;
@@ -958,8 +962,11 @@ impl AgentLoop {
                     completion_tokens: normalized.output,
                     cached_tokens: normalized.cache_read,
                     cache_creation_tokens: normalized.cache_write,
+                    // A locally derived row still gets a dollar figure (the tokens are
+                    // plausible), but `cost_known = false` keeps it out of any total
+                    // presented as verified and the meter tags it `(~est)`.
                     estimated_cost_usd: cost.unwrap_or(0.0),
-                    cost_known: cost.is_some(),
+                    cost_known: cost.is_some() && !estimated,
                     usage_estimated: estimated,
                     meter_source: source.as_str().to_string(),
                 })
@@ -1296,6 +1303,18 @@ impl AgentLoop {
             initial_user_text.to_string()
         };
 
+        // External runtimes never call `MemoryEngine::build_context`, so the only place
+        // queued `<system-update>` blocks can reach them is the prompt itself. Drain and
+        // append at the tail, exactly like the native path does with message tails (the
+        // previous turn's usage meter is what the agent sees here, so it stays one turn
+        // behind and never accumulates).
+        let queued_updates = self.drain_system_updates(&ctx.session_id);
+        let effective_prompt = if queued_updates.is_empty() {
+            effective_prompt
+        } else {
+            format!("{effective_prompt}\n\n{}", queued_updates.join("\n"))
+        };
+
         let (ext_tx, mut ext_rx) = mpsc::channel::<ExternalAgentEvent>(64);
         let bot_clone = ctx.bot.clone();
         let sid_clone = ctx.session_id.clone();
@@ -1392,10 +1411,12 @@ impl AgentLoop {
                             }
                             if ctx_used.is_some() {
                                 used_context = ctx_used;
+                                turn_usage.used_context = ctx_used;
                                 received_usage = true;
                             }
                             if ctx_size.is_some() {
                                 context_size = ctx_size;
+                                turn_usage.context_size = ctx_size;
                             }
                             if remaining_pct.is_some() || reset_at.is_some() || unlimited.is_some() {
                                 let previous = quota.take().unwrap_or_default();
@@ -1451,12 +1472,22 @@ impl AgentLoop {
         // The Copilot runtime exposes a subscription quota snapshot over an
         // experimental RPC; a native ACP agent has none. A probe failure is logged
         // inside the adapter and simply yields no observation - it never fails a turn.
+        // The RPC snapshot is preferred over the per-event one because it also carries
+        // used/size, which the event payload does not surface here.
         if self.inner.config.probe_subscription_quota
             && ctx.bot.provider == ProviderKind::CopilotSdk
-            && quota.is_none()
         {
             if let Some(view) = mgr.copilot().quota_snapshot().await {
-                quota = Some(view);
+                quota = Some(match quota.take() {
+                    Some(prev) => QuotaView {
+                        remaining_pct: view.remaining_pct.or(prev.remaining_pct),
+                        used: view.used.or(prev.used),
+                        size: view.size.or(prev.size),
+                        reset_at: view.reset_at.or(prev.reset_at),
+                        unlimited: view.unlimited || prev.unlimited,
+                    },
+                    None => view,
+                });
                 quota_source = Some("copilot".to_string());
             }
         }
@@ -1491,7 +1522,9 @@ impl AgentLoop {
 
         turn_usage.est_cost_usd = None;
         turn_usage.source = MeterSource::AgentReported;
-        if received_usage || quota.is_some() {
+        if received_usage {
+            // One row per external turn, even when the runtime reported only context fill
+            // (ACP), so `calls=` still counts the model call that actually happened.
             let _ = self
                 .inner
                 .db
@@ -1512,6 +1545,9 @@ impl AgentLoop {
                     meter_source: MeterSource::AgentReported.as_str().to_string(),
                 })
                 .await;
+        }
+
+        if received_usage || quota.is_some() {
             self.push_usage_meter(&ctx.session_id, &turn_usage, quota.as_ref())
                 .await;
             return self
@@ -3149,7 +3185,7 @@ fn journal_step_index(iteration: usize, slot: usize) -> i64 {
 mod tests {
     use super::*;
     use crate::memory::MemoryConfig;
-    use crate::provider::MockTurn;
+    use crate::provider::{MockTurn, NormalizedUsage};
     use kumo_proto::{ApprovalDecision, CreateBotRequest, DecideApprovalRequest};
 
     struct AgentTestEnv {
@@ -3162,6 +3198,8 @@ mod tests {
         event_tx: broadcast::Sender<EventEnvelope>,
         primary_bot: BotProfile,
         session_id: String,
+        vault: Vault,
+        workspace: PathBuf,
     }
 
     impl AgentTestEnv {
@@ -3205,13 +3243,13 @@ mod tests {
 
             let agent = AgentLoop::new(
                 db.clone(),
-                vault,
+                vault.clone(),
                 gate.clone(),
                 plugins.clone(),
                 memory,
                 bots.clone(),
                 event_tx.clone(),
-                workspace,
+                workspace.clone(),
                 config,
             );
 
@@ -3225,6 +3263,8 @@ mod tests {
                 event_tx,
                 primary_bot,
                 session_id: sess.id,
+                vault,
+                workspace,
             }
         }
     }
@@ -3232,6 +3272,41 @@ mod tests {
     impl Drop for AgentTestEnv {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    struct ZeroUsageProvider;
+
+    #[async_trait]
+    impl ModelProvider for ZeroUsageProvider {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::Mock
+        }
+
+        fn name(&self) -> &str {
+            "zero-usage"
+        }
+
+        async fn stream_chat(
+            &self,
+            _req: ProviderRequest,
+            tx: mpsc::Sender<ProviderStreamChunk>,
+        ) -> crate::provider::ProviderResult<()> {
+            let _ = tx
+                .send(ProviderStreamChunk::TextDelta {
+                    text: "Reply without telemetry.".into(),
+                })
+                .await;
+            // A provider that reports nothing at all: all four counters stay zero.
+            let _ = tx
+                .send(ProviderStreamChunk::Usage(crate::provider::ProviderUsage::default()))
+                .await;
+            let _ = tx
+                .send(ProviderStreamChunk::Done {
+                    stop_reason: Some("end_turn".into()),
+                })
+                .await;
+            Ok(())
         }
     }
 
@@ -3563,6 +3638,104 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn zero_usage_provider_records_an_estimate_instead_of_a_silent_zero() {
+        let env = AgentTestEnv::new("zero_usage", AgentConfig::default()).await;
+        env.agent
+            .register_provider("mock", Arc::new(ZeroUsageProvider));
+
+        env.agent.run_turn(&env.session_id, "Hi").await.unwrap();
+        env.agent.run_turn(&env.session_id, "Again").await.unwrap();
+
+        let totals = env
+            .db
+            .get_usage_totals_for_session(&env.session_id)
+            .await
+            .unwrap();
+        // The counter still moves, but every row is flagged as a local estimate.
+        assert_eq!(totals.records, 2);
+        assert_eq!(totals.estimated_records, 2);
+        assert!(totals.total_prompt_tokens > 0);
+        assert!(totals.total_completion_tokens > 0);
+        assert!(totals.cost_unknown_records > 0);
+        assert_eq!(totals.estimated_cost_usd, 0.0);
+    }
+
+    #[test]
+    fn turn_usage_json_exposes_documented_hook_payload_keys() {
+        // OnTurnEnd payloads are plain JSON so Luau meters need no `kumo-proto` change;
+        // these keys are the contract plugin authors read.
+        let turn = TurnUsage {
+            normalized: NormalizedUsage {
+                uncached_input: 1200,
+                cache_read: 8000,
+                cache_write: 200,
+                output: 340,
+            },
+            est_cost_usd: Some(0.0121),
+            estimated: false,
+            calls: 2,
+            source: MeterSource::ApiPriced,
+            ..Default::default()
+        };
+        let payload = turn_usage_json(&turn);
+        for key in [
+            "prompt",
+            "completion",
+            "cached",
+            "cache_creation",
+            "normalized",
+            "est_cost_usd",
+            "estimated",
+            "calls",
+            "source",
+        ] {
+            assert!(payload.get(key).is_some(), "missing key {key}");
+        }
+        assert_eq!(payload["prompt"], json!(1200));
+        assert_eq!(payload["completion"], json!(340));
+        assert_eq!(payload["cached"], json!(8000));
+        assert_eq!(payload["cache_creation"], json!(200));
+        assert_eq!(payload["normalized"]["uncached_input"], json!(1200));
+        assert_eq!(payload["estimated"], json!(false));
+        assert_eq!(payload["calls"], json!(2));
+        assert_eq!(payload["source"], json!("api_priced"));
+
+        // Unknown price serializes as JSON null, never as 0.0.
+        let unpriced = TurnUsage {
+            est_cost_usd: None,
+            source: MeterSource::Unpriced,
+            ..turn
+        };
+        assert_eq!(turn_usage_json(&unpriced)["est_cost_usd"], json!(null));
+    }
+
+    #[tokio::test]
+    async fn usage_meter_update_replaces_previous_meter_and_keeps_other_updates() {
+        let env = AgentTestEnv::new("meter_replace", AgentConfig::default()).await;
+
+        env.agent
+            .push_system_update(&env.session_id, "<system-update type=\"bot_roster\">a</system-update>");
+        env.agent
+            .replace_usage_meter_update(&env.session_id, "<system-update type=\"usage_meter\">v1</system-update>");
+        env.agent
+            .push_system_update(&env.session_id, "<system-update type=\"session_summary\">b</system-update>");
+        // A second meter refresh for the same turn must replace, not stack.
+        env.agent
+            .replace_usage_meter_update(&env.session_id, "<system-update type=\"usage_meter\">v2</system-update>");
+
+        let drained = env.agent.drain_system_updates(&env.session_id);
+        assert_eq!(drained.len(), 3, "one meter only: {drained:?}");
+        assert!(drained[0].contains("bot_roster"));
+        assert!(drained[1].contains("session_summary"));
+        assert_eq!(
+            drained[2],
+            "<system-update type=\"usage_meter\">v2</system-update>"
+        );
+        // Draining is destructive: the queue is empty for the next request.
+        assert!(env.agent.drain_system_updates(&env.session_id).is_empty());
+    }
+
+    #[tokio::test]
     async fn usage_meter_disabled_emits_nothing() {
         let cfg = AgentConfig {
             usage_meter: UsageMeterConfig {
@@ -3629,6 +3802,163 @@ mod tests {
             .unwrap();
         assert!(totals.cost_unknown_records > 0);
         assert_eq!(totals.estimated_cost_usd, 0.0);
+    }
+
+    #[tokio::test]
+    async fn external_acp_turn_records_agent_reported_usage_and_meters_the_next_prompt() {
+        let Some(node_bin) = crate::provider::resolve_cli_binary("node") else {
+            return;
+        };
+        let env = AgentTestEnv::new("acp_usage", AgentConfig::default()).await;
+
+        let script_path = env.dir.join("fake_acp.mjs");
+        let prompt_log = env.dir.join("acp_prompts.log");
+        let script = r#"
+import readline from "node:readline";
+import { appendFileSync } from "node:fs";
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+function send(obj) { process.stdout.write(JSON.stringify(obj) + "\n"); }
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  const msg = JSON.parse(line);
+  if (msg.id === undefined || !msg.method) return;
+  if (msg.method === "initialize") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1 } });
+  } else if (msg.method === "session/new") {
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "acp_usage_sess" } });
+  } else if (msg.method === "session/prompt") {
+    const promptText = (msg.params?.prompt ?? []).map((b) => b.text ?? "").join("");
+    appendFileSync("__PROMPT_LOG__", "\n=====PROMPT=====\n" + promptText + "\n");
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "acp_usage_sess",
+        update: { sessionUpdate: "usage_update", used: 4210, size: 200000, cost: { amount: 0.0134, currency: "USD" } }
+      }
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "acp_usage_sess",
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "external reply" } }
+      }
+    });
+    send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+  } else {
+    send({ jsonrpc: "2.0", id: msg.id, error: { code: -32601, message: "Method not found" } });
+  }
+});
+"#;
+        std::fs::write(
+            &script_path,
+            script.replace("__PROMPT_LOG__", &prompt_log.to_string_lossy()),
+        )
+        .unwrap();
+
+        let agent_bot = env
+            .bots
+            .create_bot(CreateBotRequest {
+                name: "ACP Coder".into(),
+                role: Some(BotRole::Worker),
+                provider: ProviderKind::AcpExternal,
+                model: "auto".into(),
+                base_url: None,
+                provider_config: Some(kumo_proto::ProviderConfig {
+                    acp_preset: Some(kumo_proto::AcpPreset::Custom),
+                    acp_command: Some(node_bin.to_string_lossy().to_string()),
+                    acp_args: Some(vec![script_path.to_string_lossy().to_string()]),
+                    ..Default::default()
+                }),
+                system_prompt: "External agent prompt".into(),
+                is_primary: Some(false),
+                enabled_plugins: None,
+                max_delegation_depth: Some(1),
+            })
+            .await
+            .unwrap();
+        let session = env
+            .db
+            .create_session(CreateSessionRequest {
+                bot_id: agent_bot.id.clone(),
+                title: Some("ACP Usage".into()),
+            })
+            .await
+            .unwrap();
+        env.agent.set_external_agents(crate::external::ExternalAgentManager::new(
+            env.vault.clone(),
+            env.gate.clone(),
+            &env.workspace,
+        ));
+
+        env.agent
+            .run_turn(&session.id, "Run the check")
+            .await
+            .unwrap();
+        env.agent
+            .run_turn(&session.id, "Run it again")
+            .await
+            .unwrap();
+
+        // Real numbers from the runtime are recorded as agent_reported with an unknown
+        // price: a subscription/CLI runtime never gets a fabricated dollar figure.
+        let totals = env
+            .db
+            .get_usage_totals_for_session(&session.id)
+            .await
+            .unwrap();
+        assert_eq!(totals.records, 2);
+        assert_eq!(totals.cost_unknown_records, 2);
+        assert_eq!(totals.estimated_records, 0);
+        assert_eq!(totals.estimated_cost_usd, 0.0);
+        let session_id = session.id.clone();
+        let sources: Vec<String> = env
+            .db
+            .call(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT meter_source FROM usage_records WHERE session_id = ?1 ORDER BY id ASC",
+                )?;
+                let rows = stmt.query_map(rusqlite::params![session_id], |r| r.get(0))?;
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r?);
+                }
+                Ok(out)
+            })
+            .await
+            .unwrap();
+        assert_eq!(sources, vec!["agent_reported", "agent_reported"]);
+
+        // The second prompt carries the first turn's meter block at its tail: ACP has no
+        // message list, so the prompt is where the meter reaches an external agent.
+        let prompts = std::fs::read_to_string(&prompt_log).unwrap();
+        let second = prompts
+            .rsplit("\n=====PROMPT=====\n")
+            .next()
+            .expect("second prompt");
+        assert!(second.contains("<system-update type=\"usage_meter\">"), "got: {second}");
+        assert!(second.contains("turn: source=agent_reported context=4210/200000"));
+        assert!(second.ends_with("</system-update>\n"));
+        assert!(!second.contains('$'), "ACP cost is never printed as dollars: {second}");
+        assert_eq!(prompts.matches("type=\"usage_meter\"").count(), 1);
+
+        // Nothing about the meter is persisted as chat content.
+        let msgs = env.db.list_messages(&session.id).await.unwrap();
+        assert_eq!(
+            msgs.iter()
+                .filter(|m| m.content_text.contains("usage_meter"))
+                .count(),
+            0
+        );
+        assert!(msgs
+            .iter()
+            .any(|m| m.content_text.contains("external reply")));
+
+        let events = env.db.events_since(0, None).await.unwrap();
+        assert!(events
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::TurnCompleted { .. })));
     }
 
     #[tokio::test]
