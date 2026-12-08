@@ -108,10 +108,13 @@ struct PriceRow {
 }
 
 /// Anthropic list prices in USD per MTok, standard tier, from
-/// `platform.claude.com/docs/en/about-claude/pricing` (verified 2026-12-07).
+/// `platform.claude.com/docs/en/about-claude/pricing` (verified 2026-12-08,
+/// cross-checked against the 2026-10-22 list-price PDF).
 ///
 /// Only the rows that were actually verified live here. A model that is not in this
 /// table has no known price, and the meter must say `est_cost=unknown` for it.
+/// This is a dated snapshot, not a price service: it drifts when Anthropic changes
+/// a rate, and a stale row silently produces a wrong dollar figure.
 const ANTHROPIC_PRICES: &[PriceRow] = &[
     // Opus 5.5: $4 in / $20 out / $5 5m cache write / $0.20 cache read
     PriceRow {
