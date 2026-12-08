@@ -15,6 +15,10 @@ use crate::provider::ChatToolDef;
 /// Default byte budget for any single tool result that reaches the model.
 pub const DEFAULT_TOOL_OUTPUT_MAX_BYTES: usize = 64 * 1024;
 /// Default wall-clock limit for `shell_exec`.
+///
+/// Kept as the documented default even though the dispatcher now takes the timeout from
+/// `AgentConfig`; tests and embedders use it as the reference value.
+#[allow(dead_code)]
 pub const DEFAULT_SHELL_TIMEOUT_SECS: u64 = 30;
 /// Upper bound on how much of a file `fs_read` will scan while selecting lines.
 /// Ranged reads of larger files get an explicit error pointing at
@@ -860,6 +864,9 @@ impl ToolRegistry {
         self.entries.is_empty()
     }
 
+    /// Looks up a winning definition. Used by tests and by callers that validate before
+    /// advertising the tool list.
+    #[allow(dead_code)]
     pub fn get(&self, name: &str) -> Option<&ChatToolDef> {
         self.entries.get(name).map(|entry| &entry.def)
     }
@@ -939,6 +946,9 @@ pub fn resolve_workspace_path(workspace_root: &Path, raw_path: &str) -> Result<P
 // fs_read
 // ---------------------------------------------------------------------------
 
+/// Unbounded-budget variant kept for tests and embedders; the dispatcher calls the capped
+/// form directly so a single tool result can never exceed the model's budget.
+#[allow(dead_code)]
 pub async fn exec_fs_read(workspace_root: &Path, args: &Value) -> Result<String, String> {
     exec_fs_read_capped(workspace_root, args, DEFAULT_TOOL_OUTPUT_MAX_BYTES).await
 }
@@ -1555,6 +1565,9 @@ pub fn sanitized_shell_env() -> Vec<(String, String)> {
 /// Both streams are capped at half the budget so the serialized result (which
 /// carries `stdout` and `stderr` plus JSON framing and markers) still fits in
 /// [`DEFAULT_TOOL_OUTPUT_MAX_BYTES`].
+/// Fixed-budget wrapper used by tests and embedders; the dispatcher calls the capped form
+/// with the timeout from `AgentConfig`.
+#[allow(dead_code)]
 pub async fn exec_shell_exec(workspace_root: &Path, args: &Value) -> Result<String, String> {
     let budget = DEFAULT_TOOL_OUTPUT_MAX_BYTES;
     // Reserve room for JSON framing and one marker per stream.
