@@ -1505,8 +1505,22 @@ impl AgentLoop {
         }
     }
 
-    /// Reconciles background jobs left `running` by a previous process.
+    /// Deletes background-job rows and journal steps older than `retention`.
     ///
+    /// Both tables are append-only by design, so a long-lived daemon would otherwise
+    /// accumulate rows nobody reads. Running jobs are never pruned, and neither is a
+    /// terminal job whose *end* is recent — a job that ran for months and finished
+    /// yesterday is exactly the output an operator wants.
+    pub async fn prune_history(&self, retention: Duration) -> AgentResult<(usize, usize)> {
+        let cutoff = (Utc::now()
+            - chrono::Duration::from_std(retention).unwrap_or_else(|_| chrono::Duration::days(7)))
+        .to_rfc3339();
+        let jobs = self.inner.db.prune_shell_jobs_before(&cutoff).await?;
+        let steps = self.inner.db.prune_journal_before(&cutoff).await?;
+        Ok((jobs, steps))
+    }
+
+    /// Reconciles background jobs left `running` by a previous process.    ///
     /// A job's fate is decided from evidence, never assumed: the exit sentinel is
     /// authoritative, and a live pid alone is not enough — the boot id and the process
     /// start time must both still match, or a recycled pid would make a dead job look
@@ -1579,7 +1593,7 @@ impl AgentLoop {
 
         let root = self.inner.workspace_root.clone();
         let owned = args.clone();
-        let out = tools::with_tool_timeout(
+        let json = tools::with_tool_timeout(
             "shell_exec",
             // The executor enforces its own deadline and returns partial output; this
             // outer bound only catches a wedged supervisor.
@@ -1591,12 +1605,13 @@ impl AgentLoop {
                 Ok(tools::shell_output_to_json_capped(
                     &out,
                     tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES,
+                    Some(deadline),
                 ))
             },
         )
         .await?;
 
-        Ok(out)
+        Ok(json)
     }
 
     /// Starts a job that is allowed to outlive the call, waiting `deadline` before handing

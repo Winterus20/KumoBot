@@ -1619,12 +1619,21 @@ pub async fn exec_shell_exec(workspace_root: &Path, args: &Value) -> Result<Stri
         per_stream,
     )
     .await?;
-    Ok(shell_output_to_json_capped(&output, budget))
+    Ok(shell_output_to_json_capped(
+        &output,
+        budget,
+        Some(Duration::from_secs(DEFAULT_SHELL_TIMEOUT_SECS)),
+    ))
 }
 
-/// Serializes a [`ShellOutput`] into the JSON tool result shape.
-pub fn shell_output_to_json(output: &ShellOutput) -> String {
-    json!({
+/// Serializes a [`ShellOutput`] into the JSON tool result shape, echoing the deadline that
+/// actually applied.
+///
+/// A request above the ceiling is clamped, so without this field the model would reason
+/// about a timeout value that never took effect — the failure mode observed in Claude Code,
+/// where clamping is silent and only a telemetry event records it.
+pub fn shell_output_to_json(output: &ShellOutput, applied: Option<Duration>) -> String {
+    let mut value = json!({
         "exit_code": output.exit_code,
         "success": output.exit_code == 0 && !output.timed_out,
         "stdout": output.stdout,
@@ -1632,15 +1641,41 @@ pub fn shell_output_to_json(output: &ShellOutput) -> String {
         "truncated": output.truncated,
         "timed_out": output.timed_out,
         "duration_ms": output.duration_ms,
-    })
-    .to_string()
+    });
+
+    if let Some(obj) = value.as_object_mut() {
+        if let Some(applied) = applied {
+            obj.insert(
+                "timeout_applied_seconds".to_string(),
+                json!(applied.as_secs()),
+            );
+        }
+        // Steer the next action: a timeout is a deadline the caller chose, not evidence
+        // that the command is broken.
+        obj.insert(
+            "next".to_string(),
+            json!(if output.timed_out {
+                "The command was killed at its deadline. If it needed longer, call again with a larger timeout_seconds (a ceiling applies) or on_timeout=\"background\". Before re-running, check whether the killed command left a partial file, a held lock, or a half-written build directory."
+            } else if output.exit_code == 0 {
+                "Finished within its deadline."
+            } else {
+                "Finished with a non-zero exit code. Read stderr before changing anything."
+            }),
+        );
+    }
+
+    value.to_string()
 }
 
 /// Like [`shell_output_to_json`] but guarantees the result fits `budget` by
 /// shrinking the streams *before* serialization, so the returned string stays
 /// parseable JSON (and each shrunk stream carries its own truncation marker).
-pub fn shell_output_to_json_capped(output: &ShellOutput, budget: usize) -> String {
-    let full = shell_output_to_json(output);
+pub fn shell_output_to_json_capped(
+    output: &ShellOutput,
+    budget: usize,
+    applied: Option<Duration>,
+) -> String {
+    let full = shell_output_to_json(output, applied);
     if full.len() <= budget {
         return full;
     }
@@ -1655,21 +1690,24 @@ pub fn shell_output_to_json_capped(output: &ShellOutput, budget: usize) -> Strin
                 || output.stderr.len() > limit,
             ..output.clone()
         };
-        let text = shell_output_to_json(&shrunk);
+        let text = shell_output_to_json(&shrunk, applied);
         if text.len() <= budget {
             return text;
         }
         if limit < 512 {
             // JSON escaping (e.g. NUL -> "\\u0000") can outgrow the raw bytes,
             // so fall back to a marker-only result that is certainly parseable.
-            return shell_output_to_json(&ShellOutput {
-                stdout: String::new(),
-                stderr: format!(
-                    "[output omitted: stdout and stderr exceeded the {budget}-byte tool budget even after truncation. Redirect output to a file (e.g. `cmd > out.log 2>&1`) and read it with fs_read using a line range.]"
-                ),
-                truncated: true,
-                ..output.clone()
-            });
+            return shell_output_to_json(
+                &ShellOutput {
+                    stdout: String::new(),
+                    stderr: format!(
+                        "[output omitted: stdout and stderr exceeded the {budget}-byte tool budget even after truncation. Redirect output to a file (e.g. `cmd > out.log 2>&1`) and read it with fs_read using a line range.]"
+                    ),
+                    truncated: true,
+                    ..output.clone()
+                },
+                applied,
+            );
         }
     }
 }
@@ -3135,6 +3173,59 @@ mod tests {
         assert!(!is_sensitive_env_name("PATH"));
         assert!(!is_sensitive_env_name("HOME"));
         assert!(!is_sensitive_env_name("TMPDIR"));
+    }
+
+    /// The applied deadline must be echoed back. Without it a request above the ceiling is
+    /// silently clamped and the model reasons about a timeout value that never applied.
+    #[test]
+    fn shell_result_echoes_the_applied_deadline() {
+        let output = ShellOutput {
+            exit_code: 0,
+            stdout: "ok".into(),
+            stderr: String::new(),
+            truncated: false,
+            timed_out: false,
+            duration_ms: 12,
+        };
+        let json: Value =
+            serde_json::from_str(&shell_output_to_json(&output, Some(Duration::from_secs(600))))
+                .unwrap();
+        assert_eq!(json["timeout_applied_seconds"], 600);
+        assert_eq!(json["next"], "Finished within its deadline.");
+
+        // Omitted when the caller did not supply a deadline (e.g. the legacy wrapper path).
+        let no_deadline: Value = serde_json::from_str(&shell_output_to_json(&output, None)).unwrap();
+        assert!(no_deadline.get("timeout_applied_seconds").is_none());
+    }
+
+    /// A timeout must not read as a broken command — the next action differs sharply.
+    #[test]
+    fn timed_out_result_steers_the_next_action() {
+        let output = ShellOutput {
+            exit_code: -1,
+            stdout: "partial".into(),
+            stderr: String::new(),
+            truncated: false,
+            timed_out: true,
+            duration_ms: 30_000,
+        };
+        let json: Value =
+            serde_json::from_str(&shell_output_to_json(&output, Some(Duration::from_secs(30))))
+                .unwrap();
+        assert_eq!(json["success"], false);
+        let next = json["next"].as_str().unwrap();
+        assert!(
+            next.contains("deadline"),
+            "must frame the timeout as a chosen deadline, got: {next}"
+        );
+        assert!(
+            next.contains("background"),
+            "must point at the escape hatch, got: {next}"
+        );
+        assert!(
+            next.contains("partial file") || next.contains("held lock"),
+            "must warn about side effects of a kill, got: {next}"
+        );
     }
 
     #[cfg(unix)]
