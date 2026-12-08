@@ -96,7 +96,8 @@ impl DaemonOptions {
             enable_prompt_cache: true,
             max_tokens: Some(self.max_tokens),
             temperature: None,
-            max_turn_wall_clock: Duration::from_secs(self.turn_wall_clock_secs.max(1)),
+            max_turn_wall_clock: (self.turn_wall_clock_secs > 0)
+                .then(|| Duration::from_secs(self.turn_wall_clock_secs)),
             ..AgentConfig::default()
         }
     }
@@ -329,7 +330,10 @@ pub async fn bootstrap_state(
         max_identical_tool_calls = agent_config.max_identical_tool_calls,
         approval_wait_timeout_secs = agent_config.approval_wait_timeout.as_secs(),
         max_tokens = ?agent_config.max_tokens,
-        turn_wall_clock_secs = agent_config.max_turn_wall_clock.as_secs(),
+        turn_wall_clock_secs = agent_config
+            .max_turn_wall_clock
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
         tool_timeout_secs = agent_config.tool_timeout.as_secs(),
         "agent loop configuration"
     );
@@ -347,6 +351,31 @@ pub async fn bootstrap_state(
     );
     agent_loop.set_external_tools(Arc::new(mcp_manager.clone()));
     agent_loop.set_external_agents(external_agents.clone());
+
+    // Reconcile background jobs left behind by a previous process: report the ones that
+    // finished while we were down and mark the ones that vanished, so a stale `running`
+    // row never masquerades as live work.
+    match agent_loop.reconcile_background_jobs().await {
+        Ok((0, 0)) => {}
+        Ok((finished, lost)) => info!(
+            finished,
+            lost, "reconciled background jobs from the previous run"
+        ),
+        Err(err) => warn!(error = %err, "failed to reconcile background jobs"),
+    }
+
+    // Retain a bounded history. Both tables are append-only by design, so without a sweep
+    // a daemon that runs for months accumulates rows nobody will ever read. Terminal jobs
+    // and finished turns older than the retention window go; running work never does.
+    const RETENTION_DAYS: i64 = 7;
+    match agent_loop.prune_history(Duration::from_secs(RETENTION_DAYS as u64 * 24 * 3600)).await {
+        Ok((0, 0)) => {}
+        Ok((jobs, steps)) => info!(
+            jobs,
+            steps, "pruned old background job rows and journal steps"
+        ),
+        Err(err) => warn!(error = %err, "failed to prune history"),
+    }
 
     if opts.mock_llm {
         let mock = Arc::new(MockProvider::new());

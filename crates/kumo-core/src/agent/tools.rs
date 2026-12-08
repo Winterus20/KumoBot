@@ -134,15 +134,55 @@ fn builtin_tool_defs_internal(include_fs_edit: bool) -> Vec<ChatToolDef> {
         },
         ChatToolDef {
             name: "shell_exec".to_string(),
-            description: "Execute a shell command in the workspace directory (requires Approval Gate confirmation)."
+            description: "Run a shell command in its own process group (requires Approval Gate confirmation). Blocks until it exits or until `timeout_seconds` elapses. On the deadline, `on_timeout` decides what happens: \"cancel\" kills the whole process group and returns the output so far; \"background\" leaves it running and returns a job id. Prefer a short timeout plus on_timeout=\"background\" for long work: a backgrounded job does not hold the turn open."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "command": { "type": "string", "description": "Shell command to execute" },
-                    "cwd": { "type": "string", "description": "Optional relative working directory" }
+                    "cwd": { "type": "string", "description": "Optional relative working directory" },
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "Deadline in seconds (default 30, ceiling enforced by the server). Values above the ceiling are clamped and the applied value is echoed back as timeout_applied_seconds."
+                    },
+                    "on_timeout": {
+                        "type": "string",
+                        "enum": ["cancel", "background"],
+                        "description": "\"cancel\" (default) kills the process group at the deadline. \"background\" is for work you expect to outlive the call: builds, test suites, servers, downloads. It returns a job id you can inspect or stop with shell_job."
+                    }
                 },
                 "required": ["command"]
+            }),
+        },
+        ChatToolDef {
+            name: "shell_job".to_string(),
+            description: "Inspect or stop a job started by shell_exec with on_timeout=\"background\". Call action=\"status\" to collect output; pass wait_seconds>0 to block until there is new output or the job exits, which is much cheaper than calling this repeatedly."
+                .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "job_id": { "type": "string", "description": "Job id returned by shell_exec, e.g. \"sh-7f3a2c\"" },
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "kill"],
+                        "description": "\"status\" (default) reports state and recent output; \"kill\" stops the whole process group"
+                    },
+                    "wait_seconds": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 300,
+                        "description": "Only for action=\"status\": block up to this long for new output or exit before returning. Default 0. Use 30-60 for a build; do not poll at 1s."
+                    },
+                    "tail_bytes": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 65536,
+                        "description": "How much of the end of the log to return (default 8192). The full log stays on disk at output_path and is readable with fs_read."
+                    }
+                },
+                "required": ["job_id"],
+                "additionalProperties": false
             }),
         },
         ChatToolDef {
@@ -1579,12 +1619,21 @@ pub async fn exec_shell_exec(workspace_root: &Path, args: &Value) -> Result<Stri
         per_stream,
     )
     .await?;
-    Ok(shell_output_to_json_capped(&output, budget))
+    Ok(shell_output_to_json_capped(
+        &output,
+        budget,
+        Some(Duration::from_secs(DEFAULT_SHELL_TIMEOUT_SECS)),
+    ))
 }
 
-/// Serializes a [`ShellOutput`] into the JSON tool result shape.
-pub fn shell_output_to_json(output: &ShellOutput) -> String {
-    json!({
+/// Serializes a [`ShellOutput`] into the JSON tool result shape, echoing the deadline that
+/// actually applied.
+///
+/// A request above the ceiling is clamped, so without this field the model would reason
+/// about a timeout value that never took effect — the failure mode observed in Claude Code,
+/// where clamping is silent and only a telemetry event records it.
+pub fn shell_output_to_json(output: &ShellOutput, applied: Option<Duration>) -> String {
+    let mut value = json!({
         "exit_code": output.exit_code,
         "success": output.exit_code == 0 && !output.timed_out,
         "stdout": output.stdout,
@@ -1592,15 +1641,41 @@ pub fn shell_output_to_json(output: &ShellOutput) -> String {
         "truncated": output.truncated,
         "timed_out": output.timed_out,
         "duration_ms": output.duration_ms,
-    })
-    .to_string()
+    });
+
+    if let Some(obj) = value.as_object_mut() {
+        if let Some(applied) = applied {
+            obj.insert(
+                "timeout_applied_seconds".to_string(),
+                json!(applied.as_secs()),
+            );
+        }
+        // Steer the next action: a timeout is a deadline the caller chose, not evidence
+        // that the command is broken.
+        obj.insert(
+            "next".to_string(),
+            json!(if output.timed_out {
+                "The command was killed at its deadline. If it needed longer, call again with a larger timeout_seconds (a ceiling applies) or on_timeout=\"background\". Before re-running, check whether the killed command left a partial file, a held lock, or a half-written build directory."
+            } else if output.exit_code == 0 {
+                "Finished within its deadline."
+            } else {
+                "Finished with a non-zero exit code. Read stderr before changing anything."
+            }),
+        );
+    }
+
+    value.to_string()
 }
 
 /// Like [`shell_output_to_json`] but guarantees the result fits `budget` by
 /// shrinking the streams *before* serialization, so the returned string stays
 /// parseable JSON (and each shrunk stream carries its own truncation marker).
-pub fn shell_output_to_json_capped(output: &ShellOutput, budget: usize) -> String {
-    let full = shell_output_to_json(output);
+pub fn shell_output_to_json_capped(
+    output: &ShellOutput,
+    budget: usize,
+    applied: Option<Duration>,
+) -> String {
+    let full = shell_output_to_json(output, applied);
     if full.len() <= budget {
         return full;
     }
@@ -1615,21 +1690,24 @@ pub fn shell_output_to_json_capped(output: &ShellOutput, budget: usize) -> Strin
                 || output.stderr.len() > limit,
             ..output.clone()
         };
-        let text = shell_output_to_json(&shrunk);
+        let text = shell_output_to_json(&shrunk, applied);
         if text.len() <= budget {
             return text;
         }
         if limit < 512 {
             // JSON escaping (e.g. NUL -> "\\u0000") can outgrow the raw bytes,
             // so fall back to a marker-only result that is certainly parseable.
-            return shell_output_to_json(&ShellOutput {
-                stdout: String::new(),
-                stderr: format!(
-                    "[output omitted: stdout and stderr exceeded the {budget}-byte tool budget even after truncation. Redirect output to a file (e.g. `cmd > out.log 2>&1`) and read it with fs_read using a line range.]"
-                ),
-                truncated: true,
-                ..output.clone()
-            });
+            return shell_output_to_json(
+                &ShellOutput {
+                    stdout: String::new(),
+                    stderr: format!(
+                        "[output omitted: stdout and stderr exceeded the {budget}-byte tool budget even after truncation. Redirect output to a file (e.g. `cmd > out.log 2>&1`) and read it with fs_read using a line range.]"
+                    ),
+                    truncated: true,
+                    ..output.clone()
+                },
+                applied,
+            );
         }
     }
 }
@@ -1750,6 +1828,318 @@ pub async fn exec_shell_exec_capped(
         timed_out,
         duration_ms,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Background shell jobs
+// ---------------------------------------------------------------------------
+
+/// Generates a job id. Short enough to type, unique enough that a collision is not a
+/// practical concern for a single daemon's job table.
+pub fn new_job_id() -> String {
+    format!("sh-{}", &uuid::Uuid::new_v4().simple().to_string()[..8])
+}
+
+/// Returns `(output_log_path, exit_sentinel_path)` for a job.
+///
+/// Both live under `artifacts/jobs` in the workspace so the model can read the full log
+/// with `fs_read` instead of pulling it through a tool result.
+pub fn job_paths(workspace_root: &Path, job_id: &str) -> (PathBuf, PathBuf) {
+    let dir = workspace_root.join("artifacts").join("jobs");
+    (
+        dir.join(format!("{job_id}.log")),
+        dir.join(format!("{job_id}.exit")),
+    )
+}
+
+/// Handle returned when a command is detached instead of waited on.
+pub struct JobSpawn {
+    pub pid: Option<u32>,
+    pub pgid: Option<i64>,
+}
+
+/// Launches a command that must outlive the tool call.
+///
+/// Differences from [`exec_shell_exec_capped`], each load-bearing:
+/// - `kill_on_drop(false)`: the child must not die when this function returns.
+/// - stdout/stderr go to a **file the child owns**, not a pipe the daemon holds. A pipe
+///   dies with the daemon and takes buffered bytes with it; a file does not.
+/// - The command is wrapped so the shell writes its exit code to a sentinel file. That
+///   file is the authoritative completion signal, and it survives a daemon restart because
+///   the shell that writes it is the child's own process.
+///
+/// A detached task reaps the child while this daemon lives. If the daemon dies first the
+/// child is reparented and reaped by init, and the sentinel still carries the exit code.
+pub async fn spawn_background_shell(
+    workspace_root: &Path,
+    args: &Value,
+    job_id: &str,
+    output_path: &Path,
+    sentinel_path: &Path,
+) -> Result<JobSpawn, String> {
+    let command = args
+        .get("command")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "shell_exec requires non-empty string 'command'".to_string())?;
+
+    let cwd = match args.get("cwd").and_then(|v| v.as_str()) {
+        Some(rel) if !rel.trim().is_empty() => resolve_workspace_path(workspace_root, rel)?,
+        _ => workspace_root.to_path_buf(),
+    };
+
+    if let Some(parent) = output_path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed to create job dir {}: {e}", parent.display()))?;
+    }
+    // Remove a stale sentinel so a recycled id cannot report a previous run's exit code.
+    let _ = std::fs::remove_file(sentinel_path);
+
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(output_path)
+        .map_err(|e| format!("failed to open job log {}: {e}", output_path.display()))?;
+    let log_err = log
+        .try_clone()
+        .map_err(|e| format!("failed to duplicate job log handle: {e}"))?;
+
+    // The wrapper records the exit code even when the command itself fails to parse: `sh`
+    // exits non-zero and still reaches the sentinel write.
+    //
+    // The command runs in a *subshell* on purpose. Without it, a command containing `exit`
+    // would terminate this shell before the sentinel was written, and the job would look
+    // permanently "running" to every later probe. The subshell scopes that `exit`.
+    let wrapped = format!(
+        "(\n{command}\n)\n__kumo_rc=$?\nprintf '%s\\n' \"$__kumo_rc\" > \"$KUMO_JOB_SENTINEL\"\nexit $__kumo_rc"
+    );
+
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("powershell");
+        c.args(["-NoProfile", "-Command", &wrapped]);
+        c
+    } else {
+        let mut c = Command::new("sh");
+        c.args(["-c", &wrapped]);
+        c
+    };
+    cmd.current_dir(&cwd);
+    cmd.stdin(Stdio::null());
+    cmd.stdout(Stdio::from(log));
+    cmd.stderr(Stdio::from(log_err));
+    // The whole point: this child must survive the tool call returning.
+    cmd.kill_on_drop(false);
+    cmd.env_clear();
+    for (key, value) in sanitized_shell_env() {
+        cmd.env(key, value);
+    }
+    cmd.env("KUMO_JOB_SENTINEL", sentinel_path);
+    cmd.env("KUMO_JOB_ID", job_id);
+    #[cfg(unix)]
+    {
+        // New process group so the job can be killed as a unit later.
+        cmd.process_group(0);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn background command: {e}"))?;
+    let pid = child.id();
+
+    // Reap while we are alive so the child does not become a zombie. Detached on purpose:
+    // the tool call must not wait for it.
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+    });
+
+    Ok(JobSpawn {
+        pid,
+        // `process_group(0)` makes the child its own group leader, so pgid == pid.
+        pgid: pid.map(|p| p as i64),
+    })
+}
+
+/// Outcome of inspecting a job without waiting on it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JobProbeStatus {
+    /// Still alive; the sentinel has not been written.
+    Running,
+    /// Finished with this exit code.
+    Exited(i32),
+    /// No sentinel and no live process: it died without reporting, or the pid was reused.
+    Lost,
+}
+
+/// A snapshot of a job's state, cheap enough to take on every poll.
+#[derive(Debug, Clone)]
+pub struct JobProbe {
+    pub status: JobProbeStatus,
+    pub tail: String,
+    pub output_bytes: u64,
+    /// How long since the log last grew. Distinguishes "working" from "hung", which are
+    /// otherwise byte-identical from the outside.
+    pub last_output_age: Option<Duration>,
+}
+
+/// Reads the current boot id, used to detect that a recorded pid belongs to a previous
+/// boot and therefore cannot be trusted to identify the same process.
+pub fn current_boot_id() -> Option<String> {
+    std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Field 22 (`starttime`) of `/proc/<pid>/stat`: the process's start time in clock ticks
+/// since boot. Together with the boot id this distinguishes a live job from a recycled pid.
+pub fn proc_starttime(pid: i64) -> Option<i64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // `comm` (field 2) may contain spaces and parentheses, so count from the last ')'.
+    // Fields after comm begin at field 3, so starttime (22) is index 19.
+    let close = stat.rfind(')')?;
+    stat.get(close + 2..)?
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+/// Returns true when `pid` is alive and, if a start time was recorded, is the same process.
+pub fn pid_is_live(pid: i64, expected_starttime: Option<i64>) -> bool {
+    match proc_starttime(pid) {
+        // Live and, when we have a record, provably the same process.
+        Some(actual) => expected_starttime.is_none_or(|expected| expected == actual),
+        None => false,
+    }
+}
+
+/// Reads the last `max_bytes` of a file on a char boundary.
+fn read_tail(path: &Path, max_bytes: usize) -> (String, u64) {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return (String::new(), 0);
+    };
+    let total = file.metadata().map(|m| m.len()).unwrap_or(0);
+    if total == 0 {
+        return (String::new(), 0);
+    }
+    let max_bytes = max_bytes.max(1) as u64;
+    let start = total.saturating_sub(max_bytes);
+    if file.seek(SeekFrom::Start(start)).is_err() {
+        return (String::new(), total);
+    }
+    let mut buf = Vec::with_capacity(max_bytes as usize);
+    if file.read_to_end(&mut buf).is_err() {
+        return (String::new(), total);
+    }
+    // A tail cut mid-sequence would render as U+FFFD; skip leading continuation bytes so
+    // the output starts on a char boundary.
+    if start > 0 {
+        let skip = buf
+            .iter()
+            .position(|b| (*b & 0xC0) != 0x80)
+            .unwrap_or(buf.len());
+        buf.drain(..skip);
+    }
+    (String::from_utf8_lossy(&buf).into_owned(), total)
+}
+
+/// Inspects a job from its files and process identity, without needing the database.
+pub fn probe_shell_job(
+    output_path: &Path,
+    sentinel_path: &Path,
+    pid: Option<i64>,
+    expected_starttime: Option<i64>,
+    tail_bytes: usize,
+) -> JobProbe {
+    let (tail, output_bytes) = read_tail(output_path, tail_bytes);
+    let last_output_age = std::fs::metadata(output_path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|m| std::time::SystemTime::now().duration_since(m).ok());
+
+    // The sentinel is authoritative: the shell writes it whatever happens to the command,
+    // and it survives a daemon restart because the child owns it.
+    if let Some(code) = std::fs::read_to_string(sentinel_path)
+        .ok()
+        .and_then(|text| text.trim().parse::<i32>().ok())
+    {
+        return JobProbe {
+            status: JobProbeStatus::Exited(code),
+            tail,
+            output_bytes,
+            last_output_age,
+        };
+    }
+
+    if let Some(pid) = pid {
+        if pid_is_live(pid, expected_starttime) {
+            return JobProbe {
+                status: JobProbeStatus::Running,
+                tail,
+                output_bytes,
+                last_output_age,
+            };
+        }
+    }
+
+    JobProbe {
+        status: JobProbeStatus::Lost,
+        tail,
+        output_bytes,
+        last_output_age,
+    }
+}
+
+/// Sends a signal to a whole process group.
+#[cfg(unix)]
+async fn signal_group(pgid: i64, signal: &str) -> bool {
+    let target = format!("-{pgid}");
+    for kill_bin in ["/bin/kill", "/usr/bin/kill", "kill"] {
+        if Command::new(kill_bin)
+            .args([signal, "--", target.as_str()])
+            .stderr(Stdio::null())
+            .status()
+            .await
+            .is_ok_and(|status| status.success())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Stops a background job: SIGTERM to the group, a grace period, then SIGKILL.
+///
+/// The grace period matters because a build tool flushing artifacts needs a chance to
+/// finish; a bare SIGKILL leaves half-written output that the model then reasons about.
+pub async fn kill_shell_job(pid: i64, grace: Duration) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let pgid = pid;
+        if signal_group(pgid, "-TERM").await {
+            let deadline = Instant::now() + grace;
+            while Instant::now() < deadline {
+                if proc_starttime(pid).is_none() {
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        if signal_group(pgid, "-KILL").await {
+            return Ok(());
+        }
+        Err(format!(
+            "failed to signal process group {pgid}; the job may still be running"
+        ))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = grace;
+        Err(format!("killing a background job is not supported on this platform (pid {pid})"))
+    }
 }
 
 async fn join_drain(
@@ -2357,6 +2747,155 @@ mod tests {
         assert!(!out.contains("blob.bin"), "binary file leaked: {out}");
     }
 
+    // ---- background jobs ----
+
+    #[test]
+    fn read_tail_returns_the_end_of_a_file_on_a_char_boundary() {
+        let workspace = TempWorkspace::new("job_tail");
+        let path = workspace.write("out.log", "héllo wörld à la fin");
+        let (tail, total) = read_tail(&path, 8);
+        assert_eq!(total as usize, path.metadata().unwrap().len() as usize);
+        assert!(tail.len() <= 8, "got {tail:?}");
+        assert!(
+            !tail.starts_with('\u{fffd}'),
+            "tail must not start mid-character: {tail:?}"
+        );
+    }
+
+    #[test]
+    fn read_tail_of_a_missing_file_is_empty() {
+        let workspace = TempWorkspace::new("job_tail_missing");
+        let (tail, total) = read_tail(&workspace.root.join("nope.log"), 64);
+        assert!(tail.is_empty());
+        assert_eq!(total, 0);
+    }
+
+    #[test]
+    fn job_paths_live_under_the_workspace() {
+        let root = Path::new("/workspace");
+        let (log, sentinel) = job_paths(root, "sh-abc123");
+        assert!(log.starts_with("/workspace/artifacts/jobs"));
+        assert_eq!(sentinel.extension().and_then(|e| e.to_str()), Some("exit"));
+        assert!(log.to_string_lossy().contains("sh-abc123"));
+    }
+
+    #[test]
+    fn probe_reports_exited_from_the_sentinel_even_without_a_pid() {
+        let workspace = TempWorkspace::new("job_probe");
+        let log = workspace.write("job.log", "build output");
+        let sentinel = workspace.write("job.exit", "0\n");
+
+        let probe = probe_shell_job(&log, &sentinel, None, None, 1024);
+        assert_eq!(probe.status, JobProbeStatus::Exited(0));
+        assert!(probe.tail.contains("build output"));
+        assert!(probe.output_bytes > 0);
+    }
+
+    #[test]
+    fn probe_reports_a_nonzero_exit_code() {
+        let workspace = TempWorkspace::new("job_probe_fail");
+        let log = workspace.write("job.log", "error: nope");
+        let sentinel = workspace.write("job.exit", "101");
+
+        let probe = probe_shell_job(&log, &sentinel, None, None, 1024);
+        assert_eq!(probe.status, JobProbeStatus::Exited(101));
+    }
+
+    #[test]
+    fn probe_reports_lost_when_there_is_no_sentinel_and_no_live_process() {
+        let workspace = TempWorkspace::new("job_probe_lost");
+        let log = workspace.write("job.log", "partial");
+
+        // A pid that cannot be running: start time will not match, or /proc has no entry.
+        let probe = probe_shell_job(&log, &workspace.root.join("job.exit"), Some(999_999), Some(1), 1024);
+        assert_eq!(probe.status, JobProbeStatus::Lost);
+        assert!(probe.tail.contains("partial"));
+    }
+
+    #[test]
+    fn probe_reports_running_for_our_own_process() {
+        let workspace = TempWorkspace::new("job_probe_running");
+        let log = workspace.write("job.log", "working");
+        let pid = std::process::id() as i64;
+        let starttime = proc_starttime(pid);
+
+        let probe = probe_shell_job(&log, &workspace.root.join("job.exit"), Some(pid), starttime, 1024);
+        assert_eq!(
+            probe.status,
+            JobProbeStatus::Running,
+            "the test process itself is alive and its starttime matches"
+        );
+    }
+
+    #[test]
+    fn pid_is_live_rejects_a_mismatched_starttime() {
+        let pid = std::process::id() as i64;
+        assert!(pid_is_live(pid, proc_starttime(pid)));
+        // A wrong starttime means the pid was recycled: not the same process.
+        assert!(!pid_is_live(pid, Some(1)));
+    }
+
+    #[tokio::test]
+    async fn spawn_background_records_the_exit_code_in_the_sentinel() {
+        let workspace = TempWorkspace::new("job_spawn");
+        let job_id = new_job_id();
+        let (log, sentinel) = job_paths(&workspace.root, &job_id);
+
+        let spawned = spawn_background_shell(
+            &workspace.root,
+            &json!({ "command": "echo hello-from-job; exit 3" }),
+            &job_id,
+            &log,
+            &sentinel,
+        )
+        .await
+        .unwrap();
+        assert!(spawned.pid.is_some());
+
+        // Wait for the sentinel: the shell writes it whatever the command does.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut observed = None;
+        while Instant::now() < deadline {
+            let probe = probe_shell_job(&log, &sentinel, spawned.pid.map(|p| p as i64), None, 4096);
+            if let JobProbeStatus::Exited(code) = probe.status {
+                observed = Some((code, probe.tail));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let (code, tail) = observed.expect("job should have written its exit sentinel");
+        assert_eq!(code, 3, "the command's own exit code must survive the wrapper");
+        assert!(tail.contains("hello-from-job"), "got {tail:?}");
+    }
+
+    #[tokio::test]
+    async fn spawn_background_writes_output_to_the_log_file_not_a_pipe() {
+        let workspace = TempWorkspace::new("job_spawn_log");
+        let job_id = new_job_id();
+        let (log, sentinel) = job_paths(&workspace.root, &job_id);
+
+        spawn_background_shell(
+            &workspace.root,
+            &json!({ "command": "printf 'line-a\\nline-b\\n'" }),
+            &job_id,
+            &log,
+            &sentinel,
+        )
+        .await
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if sentinel.exists() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let content = std::fs::read_to_string(&log).unwrap();
+        assert!(content.contains("line-a"), "got {content:?}");
+        assert!(content.contains("line-b"), "got {content:?}");
+    }
+
     #[test]
     fn simple_pattern_handles_star_star_and_question_mark() {
         let deep = SimplePattern::new("**/*.rs").unwrap();
@@ -2636,6 +3175,59 @@ mod tests {
         assert!(!is_sensitive_env_name("TMPDIR"));
     }
 
+    /// The applied deadline must be echoed back. Without it a request above the ceiling is
+    /// silently clamped and the model reasons about a timeout value that never applied.
+    #[test]
+    fn shell_result_echoes_the_applied_deadline() {
+        let output = ShellOutput {
+            exit_code: 0,
+            stdout: "ok".into(),
+            stderr: String::new(),
+            truncated: false,
+            timed_out: false,
+            duration_ms: 12,
+        };
+        let json: Value =
+            serde_json::from_str(&shell_output_to_json(&output, Some(Duration::from_secs(600))))
+                .unwrap();
+        assert_eq!(json["timeout_applied_seconds"], 600);
+        assert_eq!(json["next"], "Finished within its deadline.");
+
+        // Omitted when the caller did not supply a deadline (e.g. the legacy wrapper path).
+        let no_deadline: Value = serde_json::from_str(&shell_output_to_json(&output, None)).unwrap();
+        assert!(no_deadline.get("timeout_applied_seconds").is_none());
+    }
+
+    /// A timeout must not read as a broken command — the next action differs sharply.
+    #[test]
+    fn timed_out_result_steers_the_next_action() {
+        let output = ShellOutput {
+            exit_code: -1,
+            stdout: "partial".into(),
+            stderr: String::new(),
+            truncated: false,
+            timed_out: true,
+            duration_ms: 30_000,
+        };
+        let json: Value =
+            serde_json::from_str(&shell_output_to_json(&output, Some(Duration::from_secs(30))))
+                .unwrap();
+        assert_eq!(json["success"], false);
+        let next = json["next"].as_str().unwrap();
+        assert!(
+            next.contains("deadline"),
+            "must frame the timeout as a chosen deadline, got: {next}"
+        );
+        assert!(
+            next.contains("background"),
+            "must point at the escape hatch, got: {next}"
+        );
+        assert!(
+            next.contains("partial file") || next.contains("held lock"),
+            "must warn about side effects of a kill, got: {next}"
+        );
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn shell_exec_wrapper_returns_structured_json() {
@@ -2800,6 +3392,7 @@ mod tests {
                 "fs_read",
                 "fs_write",
                 "shell_exec",
+                "shell_job",
                 "recall_history",
                 "create_luau_plugin",
                 "fs_glob",
