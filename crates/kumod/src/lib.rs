@@ -274,6 +274,18 @@ pub async fn bootstrap_state(
     let db = Db::open(&db_path)
         .with_context(|| format!("failed to open SQLite database {}", db_path.display()))?;
 
+    // A turn in flight when the previous process died can never resume — its state lived in
+    // memory. Close those rows now so health stops reporting phantom turns and a stale
+    // `running` row never masquerades as live work.
+    match db.reconcile_interrupted_turns().await {
+        Ok(0) => {}
+        Ok(closed) => info!(
+            closed,
+            "closed turns interrupted by the previous shutdown"
+        ),
+        Err(err) => warn!(error = %err, "failed to reconcile interrupted turns"),
+    }
+
     let vault_path = opts.data_dir.join("vault.json");
     let vault = Vault::open(&vault_path, opts.master_key.as_deref())
         .with_context(|| format!("failed to open Vault {}", vault_path.display()))?;
@@ -296,7 +308,10 @@ pub async fn bootstrap_state(
         plugin_manager.clone(),
         event_tx.clone(),
         MemoryConfig::default(),
-    );
+    )
+    // Tool-output offloads are written under `artifacts/tool_output`; without an explicit
+    // root they would land in whatever directory the daemon happened to be started from.
+    .with_workspace_root(&opts.workspace_dir);
 
     let bot_manager = BotManager::new(db.clone(), event_tx.clone());
     let _primary_bot = bot_manager

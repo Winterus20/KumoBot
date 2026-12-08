@@ -731,9 +731,47 @@ impl Db {
         .await
     }
 
+    /// Returns the recorded status for a turn, or `None` if it was never begun.
+    pub async fn get_turn_status(&self, turn_id: &str) -> StoreResult<Option<String>> {
+        let turn_id = turn_id.to_string();
+        self.call(move |conn| {
+            conn.query_row(
+                "SELECT status FROM turns WHERE turn_id = ?1",
+                params![turn_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(StoreError::from)
+        })
+        .await
+    }
+
     /// Returns `(turn_id, session_id)` for every turn still marked `running`.
     pub async fn unfinished_turns(&self) -> StoreResult<Vec<(String, String)>> {
         self.call(unfinished_turns_sync).await
+    }
+
+    /// Closes every turn left `running` by a previous process, returning how many were closed.
+    ///
+    /// A turn that was in flight when the daemon stopped can never resume: its `TurnContext`
+    /// died with the process. Leaving the row `running` would make `/api/health` report a
+    /// phantom turn forever and make "did this turn ever finish?" unanswerable, so boot marks
+    /// them failed with an explicit reason instead of inventing a completion.
+    pub async fn reconcile_interrupted_turns(&self) -> StoreResult<usize> {
+        self.call(|conn| {
+            let closed = conn.execute(
+                r#"
+                UPDATE turns
+                SET status = 'failed',
+                    stop_reason = 'interrupted_by_restart',
+                    ended_at = ?1
+                WHERE status = 'running'
+                "#,
+                params![Utc::now().to_rfc3339()],
+            )?;
+            Ok(closed)
+        })
+        .await
     }
 
     /// Deletes journal rows created strictly before `created_at` (RFC 3339). Returns rows deleted.
@@ -2689,6 +2727,39 @@ mod tests {
 
         let open = db.unfinished_turns().await.unwrap();
         assert_eq!(open, vec![("turn_open".to_string(), session.id.clone())]);
+    }
+
+    /// A turn that was in flight when the process died can never resume, so boot must close
+    /// it rather than leave `/api/health` reporting a phantom turn forever.
+    #[tokio::test]
+    async fn boot_reconciliation_closes_turns_interrupted_by_a_restart() {
+        let db = Db::open_in_memory().unwrap();
+        let (_bot, session) = setup_bot_and_session(&db).await;
+
+        db.begin_turn("turn_killed", &session.id).await.unwrap();
+        db.begin_turn("turn_finished", &session.id).await.unwrap();
+        db.finish_turn("turn_finished", "completed", None)
+            .await
+            .unwrap();
+
+        let closed = db.reconcile_interrupted_turns().await.unwrap();
+        assert_eq!(closed, 1, "only the running turn should be closed");
+        assert!(
+            db.unfinished_turns().await.unwrap().is_empty(),
+            "no turn may stay running after reconciliation"
+        );
+        assert_eq!(
+            db.get_turn_status("turn_killed").await.unwrap().as_deref(),
+            Some("failed")
+        );
+        assert_eq!(
+            db.get_turn_status("turn_finished").await.unwrap().as_deref(),
+            Some("completed"),
+            "a finished turn must not be rewritten"
+        );
+
+        // Idempotent: a second boot has nothing left to close.
+        assert_eq!(db.reconcile_interrupted_turns().await.unwrap(), 0);
     }
 
     #[tokio::test]
