@@ -65,6 +65,10 @@ pub struct AgentConfig {
     pub max_provider_retries: u32,
     /// Base delay for exponential backoff when the provider sends no `Retry-After`.
     pub retry_base_delay: Duration,
+    /// Hard wall-clock bound on one whole turn. Per-tool and per-request timeouts do not
+    /// compose into a bound: 25 iterations of slow tools can run for the better part of an
+    /// hour without one iteration ever timing out.
+    pub max_turn_wall_clock: Duration,
 }
 
 impl Default for AgentConfig {
@@ -82,6 +86,7 @@ impl Default for AgentConfig {
             shell_timeout: Duration::from_secs(30),
             max_provider_retries: 4,
             retry_base_delay: Duration::from_millis(500),
+            max_turn_wall_clock: Duration::from_secs(900),
         }
     }
 }
@@ -121,6 +126,8 @@ pub enum AgentError {
     DelegationToSelf(String),
     #[error("response truncated by the provider (stop_reason={stop_reason})")]
     Truncated { stop_reason: String },
+    #[error("turn exceeded its wall-clock budget: {0}")]
+    TurnTimeout(String),
 }
 
 pub type AgentResult<T> = Result<T, AgentError>;
@@ -535,6 +542,7 @@ impl AgentLoop {
                 Err(AgentError::Cancelled(_)) => ("cancelled", Some("cancelled")),
                 Err(AgentError::LoopBroken(msg)) => ("failed", Some(msg.as_str())),
                 Err(AgentError::Truncated { stop_reason }) => ("failed", Some(stop_reason.as_str())),
+                Err(AgentError::TurnTimeout(_)) => ("failed", Some("turn_timeout")),
                 Err(AgentError::SessionBusy { .. }) => ("failed", Some("session_busy")),
                 Err(AgentError::DelegationToSelf(_)) => ("failed", Some("delegation_to_self")),
                 Err(_) => ("failed", Some("error")),
@@ -561,6 +569,9 @@ impl AgentLoop {
         let mut prev_call_signature: Option<String> = None;
         let mut consecutive_identical: usize = 0;
         let max_iterations = self.inner.config.max_iterations.max(1);
+        // A turn budget independent of the iteration count: each iteration is bounded, but
+        // their sum is not.
+        let deadline = tokio::time::Instant::now() + self.inner.config.max_turn_wall_clock;
 
         for iteration in 0..max_iterations {
             // The final iteration must produce an answer, not another tool call: forbidding
@@ -568,6 +579,21 @@ impl AgentLoop {
             let closing_turn = iteration + 1 == max_iterations;
             if ctx.cancel.is_cancelled() {
                 return self.handle_cancellation(&ctx).await;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let err_msg = format!(
+                    "turn exceeded its wall-clock budget ({}s) after {iteration} iteration(s)",
+                    self.inner.config.max_turn_wall_clock.as_secs()
+                );
+                self.emit_persisted_event(
+                    Some(&ctx.session_id),
+                    &EventKind::TurnError {
+                        turn_id: ctx.turn_id.clone(),
+                        error: err_msg.clone(),
+                    },
+                )
+                .await;
+                return Err(AgentError::TurnTimeout(err_msg));
             }
 
             let queued_updates = self.drain_system_updates(&ctx.session_id);
