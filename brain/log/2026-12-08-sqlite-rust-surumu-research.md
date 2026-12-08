@@ -1,0 +1,8 @@
+# 2026-12-08 — SQLite Rust Sürümü Araştırması
+
+- **Kullanıcı soruları zinciri:** "SQLite hangi dille yazıldı?" (C) → "Rust versiyonu var mı?" → "Araştırsana." Adaylar isim listesiyle değil, tanım eksenleri + web keşfiyle bulundu (anchor bias düzeltmesi uygulandı).
+- **Yöntem:** Birincil kaynaklar (sqlite.org whyc/features, her adayın README/COMPAT/lisans dosyası, rusqlite/sqlx dokümanları). Hiçbir aday bu makinede derlenmedi/koşturulmadı; uyumluluk iddiaları satıcı beyanı işaretli. Tam rapor: [research/2026-12-08-sqlite-rust-surumu.md](../research/2026-12-08-sqlite-rust-surumu.md).
+- **Hüküm:** Resmi anlamda hayır — SQLite projesi motoru ANSI-C sürdürüyor, başka dilde yeniden kodlama planı yok (whyc.html; Rust şartlı gelecek notu). Bağımsız yeniden yazım anlamında evet ama olgun aday yok: Turso (FTS5 ❌ tantivy, 1.0 değil, async API drop-in değil), graphitesql 0.1.x + mimari geçişte (FTS5 iddiası var, ölçülmedi), FrankenSQLite (hibrit fallback + nightly + rider lisans), cursor/minisqlite (`CREATE VIRTUAL TABLE` reddi → FTS5 yapısal imkânsız + lisans yok), prsqlite (hobi/WIP), rsqlite-wasm (WAL stub, tarayıcı odaklı), slate-sqlite (transpile çıktısı, Linux/glibc).
+- **Binding ayrımı:** rusqlite/sqlx "Rust sürümü" değildir; `bundled` bile C kaynağını derler. libSQL C fork'udur; sqlite-wasm resmi C derlemesidir.
+- **KumoBot sonucu:** `rusqlite bundled` yerine geçecek düzeyde aday yok — FTS5 trigger+MATCH+bm25, v1–v6 migration, tek Mutex deseni ve transaction değişmezlerini 1.0-olgunluğunda + bilinen lisansla birlikte koruyabilen aday bulunamadı. Tetikleyiciler raporda §8 (Turso 1.0+FTS5 ✅, graphitesql 1.0, resmi port duyurusu vb.).
+- **Kapsam notu:** Belge işi; kod değişikliği yok, test koşulmadı.
