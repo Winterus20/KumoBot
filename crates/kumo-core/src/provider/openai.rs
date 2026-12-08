@@ -890,6 +890,33 @@ mod tests {
     }
 
     #[test]
+    fn partial_usage_frames_accumulate_field_wise() {
+        let mut parser = OpenAiSseParser::default();
+        let mut acc = StreamAccumulator::default();
+        let stream = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}],\"usage\":{\"prompt_tokens_details\":{\"cached_tokens\":64}}}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":25}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        for ev in parser.push_bytes(stream.as_bytes()).unwrap() {
+            acc.push(ev);
+        }
+        for ev in parser.finish().unwrap() {
+            acc.push(ev);
+        }
+        // The second (final) frame omits cache details; the first frame's value survives.
+        assert_eq!(
+            acc.usage,
+            ProviderUsage {
+                prompt_tokens: 100,
+                completion_tokens: 25,
+                cached_tokens: 64,
+                cache_creation_tokens: 0,
+            }
+        );
+    }
+
+    #[test]
     fn multibyte_text_split_across_reads_is_not_corrupted() {
         let stream = "data: {\"choices\":[{\"delta\":{\"content\":\"şeker ıığ🎉\"}}]}\n\ndata: [DONE]\n\n";
         let bytes = stream.as_bytes();

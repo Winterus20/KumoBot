@@ -470,6 +470,16 @@ impl ToolRegistry {
             Ok(())
         } else if incoming_rank < existing_rank {
             Ok(())
+        } else if existing.source == source {
+            // Same source claiming a name twice (e.g. one plugin shipping two
+            // tools with the same name): keep the first registration so the
+            // result is deterministic, but surface the authoring bug.
+            tracing::warn!(
+                tool = %def.name,
+                source = %source.describe(),
+                "tool name registered twice by the same source; keeping the first definition"
+            );
+            Ok(())
         } else {
             Err(format!(
                 "tool name collision for '{}': {} and {} have the same precedence; keeping the first registration ({}). Rename one of them.",
@@ -1127,15 +1137,22 @@ pub fn sanitized_shell_env() -> Vec<(String, String)> {
 
 /// Backwards-compatible wrapper around [`exec_shell_exec_capped`] using the
 /// default timeout and output budget.
+///
+/// Both streams are capped at half the budget so the serialized result (which
+/// carries `stdout` and `stderr` plus JSON framing and markers) still fits in
+/// [`DEFAULT_TOOL_OUTPUT_MAX_BYTES`].
 pub async fn exec_shell_exec(workspace_root: &Path, args: &Value) -> Result<String, String> {
+    let budget = DEFAULT_TOOL_OUTPUT_MAX_BYTES;
+    // Reserve room for JSON framing and one marker per stream.
+    let per_stream = budget.saturating_sub(1024).max(2) / 2;
     let output = exec_shell_exec_capped(
         workspace_root,
         args,
         Duration::from_secs(DEFAULT_SHELL_TIMEOUT_SECS),
-        DEFAULT_TOOL_OUTPUT_MAX_BYTES,
+        per_stream,
     )
     .await?;
-    Ok(shell_output_to_json(&output))
+    Ok(shell_output_to_json_capped(&output, budget))
 }
 
 /// Serializes a [`ShellOutput`] into the JSON tool result shape.
@@ -1150,6 +1167,44 @@ pub fn shell_output_to_json(output: &ShellOutput) -> String {
         "duration_ms": output.duration_ms,
     })
     .to_string()
+}
+
+/// Like [`shell_output_to_json`] but guarantees the result fits `budget` by
+/// shrinking the streams *before* serialization, so the returned string stays
+/// parseable JSON (and each shrunk stream carries its own truncation marker).
+pub fn shell_output_to_json_capped(output: &ShellOutput, budget: usize) -> String {
+    let full = shell_output_to_json(output);
+    if full.len() <= budget {
+        return full;
+    }
+    let mut limit = output.stdout.len().max(output.stderr.len());
+    loop {
+        limit /= 2;
+        let shrunk = ShellOutput {
+            stdout: cap_tool_output(output.stdout.clone(), limit),
+            stderr: cap_tool_output(output.stderr.clone(), limit),
+            truncated: output.truncated
+                || output.stdout.len() > limit
+                || output.stderr.len() > limit,
+            ..output.clone()
+        };
+        let text = shell_output_to_json(&shrunk);
+        if text.len() <= budget {
+            return text;
+        }
+        if limit < 512 {
+            // JSON escaping (e.g. NUL -> "\\u0000") can outgrow the raw bytes,
+            // so fall back to a marker-only result that is certainly parseable.
+            return shell_output_to_json(&ShellOutput {
+                stdout: String::new(),
+                stderr: format!(
+                    "[output omitted: stdout and stderr exceeded the {budget}-byte tool budget even after truncation. Redirect output to a file (e.g. `cmd > out.log 2>&1`) and read it with fs_read using a line range.]"
+                ),
+                truncated: true,
+                ..output.clone()
+            });
+        }
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -2023,6 +2078,47 @@ mod tests {
         assert_eq!(parsed["timed_out"], false);
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_exec_wrapper_respects_global_output_budget() {
+        let workspace = TempWorkspace::new("shell_json_budget");
+        // ~1 MB of output through the backwards-compatible wrapper.
+        let out = exec_shell_exec(
+            &workspace.root,
+            &json!({ "command": "head -c 1000000 /dev/zero | tr '\\0' 'x'" }),
+        )
+        .await
+        .unwrap();
+        assert!(
+            out.len() <= DEFAULT_TOOL_OUTPUT_MAX_BYTES,
+            "wrapper leaked {} bytes past the {DEFAULT_TOOL_OUTPUT_MAX_BYTES}-byte budget",
+            out.len()
+        );
+        assert!(out.contains("[truncated:"), "must say output was lost");
+        let parsed: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["truncated"], true);
+        assert_eq!(parsed["exit_code"], 0);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_exec_capped_survives_yes_style_unbounded_output() {
+        let workspace = TempWorkspace::new("shell_yes");
+        // `yes` never exits on its own; the timeout must stop it and the cap
+        // must keep memory bounded even while it streams.
+        let out = exec_shell_exec_capped(
+            &workspace.root,
+            &json!({ "command": "yes kumo" }),
+            Duration::from_secs(1),
+            8192,
+        )
+        .await
+        .unwrap();
+        assert!(out.timed_out, "{out:?}");
+        assert!(out.truncated, "stdout must report truncation");
+        assert_eq!(out.stdout.len(), 8192 + stream_truncation_marker("stdout", 8192).len());
+    }
+
     // ---- validate_tool_args ----
 
     #[test]
@@ -2233,6 +2329,82 @@ mod tests {
         };
         assert_eq!(build(), vec!["alpha", "mike", "zeta"]);
         assert_eq!(build(), build());
+    }
+
+    #[test]
+    fn tool_registry_precedence_chain_and_shadowing() {
+        let mut registry = ToolRegistry::new();
+        registry.insert(tool("t"), ToolSource::Mcp("srv".into())).unwrap();
+        assert_eq!(registry.get("t").unwrap().description, "t description");
+        registry
+            .insert(
+                ChatToolDef {
+                    name: "t".into(),
+                    description: "plugin".into(),
+                    input_schema: json!({}),
+                },
+                ToolSource::Plugin("p".into()),
+            )
+            .unwrap();
+        assert_eq!(registry.get("t").unwrap().description, "plugin");
+        registry
+            .insert(
+                ChatToolDef {
+                    name: "t".into(),
+                    description: "management".into(),
+                    input_schema: json!({}),
+                },
+                ToolSource::Management,
+            )
+            .unwrap();
+        assert_eq!(registry.get("t").unwrap().description, "management");
+        registry
+            .insert(
+                ChatToolDef {
+                    name: "t".into(),
+                    description: "builtin".into(),
+                    input_schema: json!({}),
+                },
+                ToolSource::Builtin,
+            )
+            .unwrap();
+        // A late, lower-precedence claim must not displace the builtin.
+        registry.insert(tool("t"), ToolSource::Mcp("other".into())).unwrap();
+        let defs = registry.into_sorted_vec();
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].description, "builtin");
+    }
+
+    #[test]
+    fn tool_registry_same_source_duplicate_keeps_first_without_error() {
+        let mut registry = ToolRegistry::new();
+        registry
+            .insert(
+                ChatToolDef {
+                    name: "dup".into(),
+                    description: "first".into(),
+                    input_schema: json!({}),
+                },
+                ToolSource::Plugin("one".into()),
+            )
+            .unwrap();
+        // Not two *different* sources, so this is a warning, not a hard error.
+        registry
+            .insert(
+                ChatToolDef {
+                    name: "dup".into(),
+                    description: "second".into(),
+                    input_schema: json!({}),
+                },
+                ToolSource::Plugin("one".into()),
+            )
+            .unwrap();
+        assert_eq!(registry.len(), 1);
+        assert_eq!(registry.get("dup").unwrap().description, "first");
+        // Identical re-registration is a no-op.
+        let same = registry.get("dup").unwrap().clone();
+        registry.insert(same, ToolSource::Plugin("one".into())).unwrap();
+        assert_eq!(registry.len(), 1);
     }
 
     #[test]

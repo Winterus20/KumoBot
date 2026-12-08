@@ -1890,6 +1890,149 @@ end)
         assert!(ctx.messages.iter().all(|m| !m.cache_control));
     }
 
+    #[tokio::test]
+    async fn cache_breakpoint_follows_the_tool_loop_and_skips_the_dynamic_tail() {
+        let env = MemoryTestEnv::new("cache_bp_tools", MemoryConfig::default()).await;
+        env.db
+            .append_message(NewMessage {
+                id: None,
+                session_id: env.session_id.clone(),
+                role: MessageRole::User,
+                content_text: "read two files".into(),
+                tool_calls: vec![],
+                tool_call_id: None,
+                token_count: 5,
+                raw_artifact_path: None,
+            })
+            .await
+            .unwrap();
+        env.db
+            .append_message(NewMessage {
+                id: None,
+                session_id: env.session_id.clone(),
+                role: MessageRole::Assistant,
+                content_text: String::new(),
+                tool_calls: vec![call("call_a"), call("call_b")],
+                tool_call_id: None,
+                token_count: 5,
+                raw_artifact_path: None,
+            })
+            .await
+            .unwrap();
+        for (idx, call_id) in ["call_a", "call_b"].iter().enumerate() {
+            env.db
+                .append_message(NewMessage {
+                    id: None,
+                    session_id: env.session_id.clone(),
+                    role: MessageRole::Tool,
+                    content_text: format!("result {idx}"),
+                    tool_calls: vec![],
+                    tool_call_id: Some((*call_id).into()),
+                    token_count: 5,
+                    raw_artifact_path: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        let ctx = env
+            .engine
+            .build_context(&env.session_id, &env.bot_id, "read two files", &[])
+            .await
+            .unwrap();
+
+        let marked: Vec<usize> = ctx
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.cache_control)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(marked.len(), 1);
+        // Mid tool-loop the stable tail is the last tool result, not the assistant call.
+        assert_eq!(marked[0], ctx.messages.len() - 1);
+        assert_eq!(ctx.messages[marked[0]].role, MessageRole::Tool);
+        assert_eq!(ctx.messages[marked[0]].content, "result 1");
+    }
+
+    // ---------------------------------------------------------- tier 3: compaction
+
+    #[tokio::test]
+    async fn tier3_compacts_when_elision_and_dropping_cannot_fit_the_window() {
+        let env = MemoryTestEnv::new(
+            "tier3",
+            MemoryConfig {
+                keep_recent_messages: 2,
+                tool_output_preview_chars: 20,
+                ..Default::default()
+            },
+        )
+        .await;
+
+        // Four turns of plain dialogue where every message is far larger than the whole window.
+        for turn in 0..4 {
+            env.db
+                .append_message(NewMessage {
+                    id: None,
+                    session_id: env.session_id.clone(),
+                    role: MessageRole::User,
+                    content_text: format!("Remember goal {turn}: {}", "z".repeat(2_000)),
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                    token_count: 600,
+                    raw_artifact_path: None,
+                })
+                .await
+                .unwrap();
+            env.db
+                .append_message(NewMessage {
+                    id: None,
+                    session_id: env.session_id.clone(),
+                    role: MessageRole::Assistant,
+                    content_text: "y".repeat(2_000),
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                    token_count: 600,
+                    raw_artifact_path: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        // A 4k window with an 8k reserve yields a 1-token usable input: nothing can fit.
+        let ctx = env
+            .engine
+            .build_context_with_window(&env.session_id, &env.bot_id, "goal 3", &[], Some(4_000))
+            .await
+            .unwrap();
+
+        let summary = ctx
+            .summary_markdown
+            .as_deref()
+            .expect("tier 3 must have compacted and produced a summary");
+        assert!(summary.contains("# Session Summary"));
+
+        // The summary is delivered as a tail block, after the cache-stable prefix.
+        let tail = ctx.messages.last().unwrap();
+        assert_eq!(tail.role, MessageRole::System);
+        assert!(tail.content.starts_with("<system-update"));
+        assert!(!tail.cache_control);
+        assert!(
+            ctx.messages
+                .iter()
+                .any(|m| m.content.contains("type=\"session_summary\"")),
+            "the fresh summary must reach the model as a tail block"
+        );
+
+        // Compaction happened, so the surviving window is a safe tail rather than a split group.
+        assert_ne!(
+            ctx.messages.first().map(|m| m.role),
+            Some(MessageRole::Tool)
+        );
+        // The window is still over the (pathologically small) budget, and says so.
+        assert!(ctx.needs_compaction);
+    }
+
     // ------------------------------------------------------------ tool output offload
 
     #[tokio::test]

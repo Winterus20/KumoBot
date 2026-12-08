@@ -738,7 +738,7 @@ mod tests {
             description: "Read a file".into(),
             input_schema: serde_json::json!({"type":"object"}),
         });
-        assert_eq!(req.clone(), req);
+        assert_ne!(req, ProviderRequest::default(), "PartialEq must see tool_choice");
         let wire = serde_json::to_string(&req).unwrap();
         assert!(wire.contains("\"tool_choice\":\"none\""), "{wire}");
         let back: ProviderRequest = serde_json::from_str(&wire).unwrap();
