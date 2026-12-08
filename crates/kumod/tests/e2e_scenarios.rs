@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use kumo_core::provider::{MockProvider, MockTurn, ProviderStreamChunk, ProviderUsage};
-use kumo_proto::{ApprovalKind, ApprovalStatus, EventEnvelope, EventKind, PluginStatus};
+use kumo_proto::{ApprovalKind, ApprovalStatus, EventEnvelope, EventKind, MessageRole, PluginStatus};
 use kumod::{DaemonOptions, RunningDaemon, start_daemon};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -899,6 +899,95 @@ rl.on("line", (line) => {
     let t3 = extract_json_string(&m3, "turn_id").unwrap();
     let ev3 = wait_for_turn_event(&daemon, &wsess_id, &t3).await;
     assert!(matches!(ev3.kind, EventKind::TurnCompleted { .. }));
+
+    daemon.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn scenario_e_usage_meter_rides_the_message_tail_without_touching_the_system_prompt() {
+    let dir = TempDirGuard::new("scenario_e");
+    let daemon = boot_e2e_daemon(&dir, dir.plugins_dir(), true).await;
+
+    let mock = Arc::new(MockProvider::from_turns(vec![
+        MockTurn::text("First metered reply."),
+        MockTurn::text("Second metered reply."),
+    ]));
+    daemon.state.agent_loop.register_provider("mock", mock.clone());
+
+    let primary = daemon
+        .state
+        .bot_manager
+        .get_primary_bot()
+        .await
+        .unwrap()
+        .unwrap();
+    let (status, sess_json) = http_request(
+        daemon.addr,
+        "POST",
+        "/api/sessions",
+        Some(&format!(
+            "{{\"bot_id\":\"{}\",\"title\":\"Scenario E\"}}",
+            primary.id
+        )),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let session_id = extract_json_string(&sess_json, "id").unwrap();
+
+    for content in ["First request", "Second request"] {
+        let (status, msg_resp) = http_request(
+            daemon.addr,
+            "POST",
+            &format!("/api/sessions/{session_id}/messages"),
+            Some(&format!("{{\"content\":\"{content}\"}}")),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let turn_id = extract_json_string(&msg_resp, "turn_id").unwrap();
+        let ev = wait_for_turn_event(&daemon, &session_id, &turn_id).await;
+        assert!(matches!(ev.kind, EventKind::TurnCompleted { .. }));
+    }
+
+    let recorded = mock.recorded_requests();
+    assert_eq!(recorded.len(), 2);
+
+    // The fixed system prompt is byte-identical: the meter never touches the cache prefix.
+    assert_eq!(recorded[0].system_prompt, primary.system_prompt);
+    assert_eq!(recorded[1].system_prompt, recorded[0].system_prompt);
+    assert!(!recorded[1].system_prompt.contains("usage_meter"));
+
+    // The second request's tail is the advisory meter for the first turn's spend.
+    let tail = recorded[1].messages.last().expect("tail message");
+    assert_eq!(tail.role, MessageRole::System);
+    assert!(tail.content.starts_with("<system-update type=\"usage_meter\">"));
+    assert!(tail.content.contains("turn: calls=1 in=10 cache_read=0 cache_write=0 out=20 est_cost=$0.0000"));
+    assert!(tail
+        .content
+        .contains("session: calls=1 in=10 cache_read=0 cache_write=0 out=20 est_cost=$0.0000"));
+    assert!(tail
+        .content
+        .contains("note: advisory only - do not finish early or shrink scope because of this meter."));
+    assert!(tail.content.ends_with("</system-update>"));
+    assert_eq!(recorded[1].tools.len(), recorded[0].tools.len());
+
+    // Telemetry exposes the priced totals plus the new truthfulness counters.
+    let (status, tel_json) = http_request(daemon.addr, "GET", "/api/telemetry", None).await;
+    assert_eq!(status, 200);
+    assert!(tel_json.contains("\"cost_unknown_records\":0"));
+    assert!(tel_json.contains("\"estimated_usage_records\":0"));
+    assert!(tel_json.contains("\"quota\":null"));
+    assert!(tel_json.contains("\"total_prompt_tokens\":20"));
+
+    // The meter is never persisted as a message, so a reload of the session sees only chat.
+    let (status, msgs_json) = http_request(
+        daemon.addr,
+        "GET",
+        &format!("/api/sessions/{session_id}/messages"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(!msgs_json.contains("usage_meter"));
 
     daemon.shutdown().await.unwrap();
 }

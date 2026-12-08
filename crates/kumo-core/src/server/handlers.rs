@@ -9,10 +9,9 @@ use kumo_proto::{
     DecideApprovalRequest, DecideApprovalResponse, EventEnvelope, McpServerConfig,
     McpServerSummary, MessageDto, PluginLogEntry, PluginSummary, ProviderCatalogEntry,
     ProviderInstallRequest, ProviderInstallResponse, ProviderKind, ProviderLoginRequest,
-    ProviderLoginResponse, ProviderModelInfo,
-    ProviderTestRequest, ProviderTestResponse, SendMessageRequest, SendMessageResponse,
-    SessionSummary, SetVaultKeyRequest, TelemetrySummary, UiActionRequest, UiActionResponse,
-    UiPanel, UpdateBotRequest, VaultKeyEntry,
+    ProviderLoginResponse, ProviderModelInfo, ProviderTestRequest, ProviderTestResponse,
+    QuotaSummary, SendMessageRequest, SendMessageResponse, SessionSummary, SetVaultKeyRequest,
+    TelemetrySummary, UiActionRequest, UiActionResponse, UiPanel, UpdateBotRequest, VaultKeyEntry,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -436,12 +435,29 @@ pub async fn get_telemetry(
     State(state): State<AppState>,
 ) -> Result<Json<TelemetrySummary>, ApiError> {
     let totals = state.db.get_usage_totals().await?;
+    // Quota is a separate axis from token spend: telemetry reports the newest observation
+    // in the database (telemetry is global, not per-session) and never folds it into USD.
+    let quota = state
+        .db
+        .latest_quota_observation_any()
+        .await?
+        .map(|obs| QuotaSummary {
+            remaining_percentage: obs.remaining_percentage,
+            used: obs.used,
+            size: obs.size,
+            reset_at: obs.reset_at,
+            is_unlimited: obs.is_unlimited,
+            source: obs.source,
+        });
     let active_plugins = state.plugin_manager.active_plugin_count().await;
     Ok(Json(TelemetrySummary {
         total_prompt_tokens: totals.total_prompt_tokens,
         total_completion_tokens: totals.total_completion_tokens,
         total_cached_tokens: totals.total_cached_tokens,
         estimated_cost_usd: totals.estimated_cost_usd,
+        cost_unknown_records: totals.cost_unknown_records,
+        estimated_usage_records: totals.estimated_records,
+        quota,
         active_sessions: state.agent_loop.active_session_count(),
         active_plugins,
     }))

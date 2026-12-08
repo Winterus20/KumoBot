@@ -22,7 +22,8 @@ use serde_json::Value;
 use tokio::sync::{Mutex, Notify, mpsc};
 use tracing::{debug, warn};
 
-use crate::provider::{find_first_secret, resolve_cli_binary};
+use crate::agent::usage_meter::QuotaView;
+use crate::provider::{NormalizedUsage, find_first_secret, normalize_inclusive_both, resolve_cli_binary};
 use crate::security::{ApprovalGate, Vault};
 
 use super::{ExternalAgentEvent, ExternalError, ExternalResult, OutputStream};
@@ -84,6 +85,118 @@ pub struct KumoCopilotPermissionHandler {
     pub timeout: Duration,
     pub event_tx: Option<mpsc::Sender<ExternalAgentEvent>>,
     pub cancel_notify: Arc<Notify>,
+}
+
+/// Token and quota numbers parsed out of one Copilot `assistant.usage` event.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct CopilotUsageReport {
+    /// `inputTokens` minus cache reads and writes: the uncached remainder.
+    pub normalized: NormalizedUsage,
+    pub used_context: Option<u64>,
+    pub context_size: Option<u64>,
+    pub remaining_pct: Option<f64>,
+    pub used: Option<u64>,
+    pub size: Option<u64>,
+    pub reset_at: Option<String>,
+    pub unlimited: Option<bool>,
+}
+
+/// Parses a Copilot `assistant.usage` payload.
+///
+/// `inputTokens` INCLUDES `cacheReadTokens` and `cacheWriteTokens`
+/// (see `AssistantUsageData`), so both are subtracted before pricing. `quotaSnapshots`
+/// is an undocumented-extra (`#[doc(hidden)]`) map keyed by quota type; the
+/// `premium_interactions` entry is preferred, else the first entry is used so a renamed
+/// key still surfaces something.
+pub fn parse_copilot_assistant_usage(data: &Value) -> Option<CopilotUsageReport> {
+    let read_u64 = |key: &str| data.get(key).and_then(|v| v.as_u64());
+    let input = read_u64("inputTokens");
+    let output = read_u64("outputTokens");
+    let cache_read = read_u64("cacheReadTokens").unwrap_or(0);
+    let cache_write = read_u64("cacheWriteTokens").unwrap_or(0);
+
+    if input.is_none() && output.is_none() {
+        return None;
+    }
+
+    let normalized = normalize_inclusive_both(
+        input.unwrap_or(0),
+        cache_read,
+        cache_write,
+        output.unwrap_or(0),
+    );
+
+    let mut report = CopilotUsageReport {
+        normalized,
+        // The prompt that was actually sent is the context in use, and the runtime
+        // reports the effective prompt cap alongside it.
+        used_context: input.filter(|v| *v > 0),
+        context_size: read_u64("maxPromptTokens"),
+        ..Default::default()
+    };
+
+    if let Some(snapshots) = data.get("quotaSnapshots").and_then(|v| v.as_object()) {
+        let chosen = snapshots
+            .get("premium_interactions")
+            .or_else(|| snapshots.values().next());
+        if let Some(snapshot) = chosen {
+            report.remaining_pct = snapshot.get("remainingPercentage").and_then(|v| v.as_f64());
+            report.used = snapshot.get("usedRequests").and_then(|v| v.as_u64());
+            report.size = snapshot
+                .get("entitlementRequests")
+                .and_then(|v| v.as_u64());
+            report.reset_at = snapshot
+                .get("resetDate")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            report.unlimited = snapshot
+                .get("isUnlimitedEntitlement")
+                .and_then(|v| v.as_bool());
+        }
+    }
+
+    Some(report)
+}
+
+/// Maps an `account.getQuota` JSON payload onto the meter's quota axis.
+///
+/// Prefers the `premium_interactions` snapshot and falls back to the first one. A
+/// negative/absent `entitlementRequests` means an unlimited entitlement, matching the
+/// SDK docs. An error payload, an empty snapshot map, or a malformed body yields `None`
+/// so the caller records no observation and the turn proceeds untouched.
+pub fn parse_copilot_quota_snapshots(raw: &Value) -> Option<QuotaView> {
+    let snapshots = raw.get("quotaSnapshots")?.as_object()?;
+    let snapshot = snapshots
+        .get("premium_interactions")
+        .or_else(|| snapshots.values().next())?;
+
+    let unlimited = snapshot
+        .get("isUnlimitedEntitlement")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let size = snapshot
+        .get("entitlementRequests")
+        .and_then(|v| v.as_i64())
+        .and_then(|v| u64::try_from(v).ok());
+    let used = snapshot
+        .get("usedRequests")
+        .and_then(|v| v.as_i64())
+        .and_then(|v| u64::try_from(v).ok());
+    let remaining = snapshot
+        .get("remainingPercentage")
+        .and_then(|v| v.as_f64())
+        .filter(|p| p.is_finite());
+
+    Some(QuotaView {
+        remaining_pct: if unlimited { None } else { remaining },
+        used,
+        size,
+        reset_at: snapshot
+            .get("resetDate")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+        unlimited,
+    })
 }
 
 /// Maps Copilot `PermissionRequestKind` to KumoBot `ApprovalKind`.
@@ -477,6 +590,26 @@ impl CopilotSdkManager {
                             }
                         }
                     }
+                    "assistant.usage" => {
+                        // Per-call token counts plus a subscription quota snapshot. These
+                        // are the runtime's own numbers: we forward them untouched and never
+                        // price them ourselves, because Copilot bills in requests/credits.
+                        if let Some(report) = parse_copilot_assistant_usage(&event.data) {
+                            let _ = ev_tx
+                                .send(ExternalAgentEvent::Usage {
+                                    normalized: Some(report.normalized),
+                                    used_context: report.used_context,
+                                    context_size: report.context_size,
+                                    cost: None,
+                                    currency: None,
+                                    remaining_pct: report.remaining_pct,
+                                    reset_at: report.reset_at,
+                                    unlimited: report.unlimited,
+                                    source: "copilot".to_string(),
+                                })
+                                .await;
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -637,6 +770,34 @@ impl CopilotSdkManager {
         match sdk_result {
             Ok(_) => Ok(Vec::new()),
             Err(err) => Err(err),
+        }
+    }
+
+    /// Reads the subscription quota snapshot from the Copilot runtime.
+    ///
+    /// `client.account().get_quota()` is marked **Experimental** in the SDK, so any
+    /// failure is logged and reported as "no observation" - a quota probe must never
+    /// fail a turn.
+    pub async fn quota_snapshot(&self) -> Option<QuotaView> {
+        let client = match self.ensure_client().await {
+            Ok(c) => c,
+            Err(err) => {
+                debug!(error = %err, "Copilot quota probe skipped: runtime unavailable");
+                return None;
+            }
+        };
+        match client.rpc().account().get_quota().await {
+            Ok(result) => match serde_json::to_value(&result) {
+                Ok(raw) => parse_copilot_quota_snapshots(&raw),
+                Err(err) => {
+                    warn!(error = %err, "Copilot quota payload could not be decoded");
+                    None
+                }
+            },
+            Err(err) => {
+                warn!(error = %err, "Copilot quota probe failed (experimental API)");
+                None
+            }
         }
     }
 
@@ -1028,6 +1189,196 @@ mod tests {
         assert_eq!(parsed[1].context_window, Some(128_000));
         assert!(parsed[1].supported_efforts.is_empty());
         assert_eq!(parsed[1].default_effort, None);
+    }
+
+    #[test]
+    fn parse_copilot_assistant_usage_normalizes_tokens_and_quota() {
+        // Fixture mirrors a real `assistant.usage` payload: inputTokens INCLUDES both
+        // cache-read and cache-write tokens.
+        let payload = json!({
+            "inputTokens": 12000,
+            "outputTokens": 340,
+            "cacheReadTokens": 9000,
+            "cacheWriteTokens": 500,
+            "maxPromptTokens": 200000,
+            "quotaSnapshots": {
+                "premium_interactions": {
+                    "entitlementRequests": 100000,
+                    "usedRequests": 37500,
+                    "remainingPercentage": 62.5,
+                    "resetDate": "2027-01-01T00:00:00Z",
+                    "isUnlimitedEntitlement": false
+                }
+            }
+        });
+
+        let report = parse_copilot_assistant_usage(&payload).expect("usage report");
+        assert_eq!(report.normalized.uncached_input, 2_500);
+        assert_eq!(report.normalized.cache_read, 9_000);
+        assert_eq!(report.normalized.cache_write, 500);
+        assert_eq!(report.normalized.output, 340);
+        // Uncached + reads + writes must reconstruct the provider's inputTokens exactly.
+        assert_eq!(report.normalized.total_input(), 12_000);
+
+        assert_eq!(report.used_context, Some(12_000));
+        assert_eq!(report.context_size, Some(200_000));
+        assert_eq!(report.remaining_pct, Some(62.5));
+        assert_eq!(report.used, Some(37_500));
+        assert_eq!(report.size, Some(100_000));
+        assert_eq!(report.reset_at.as_deref(), Some("2027-01-01T00:00:00Z"));
+        assert_eq!(report.unlimited, Some(false));
+
+        // A payload without token counts is not a usage event at all.
+        assert!(parse_copilot_assistant_usage(&json!({ "model": "gpt-5.6-luna" })).is_none());
+
+        // Missing cache fields still work (they are optional in the wire record).
+        let simple = json!({ "inputTokens": 100, "outputTokens": 10 });
+        let report = parse_copilot_assistant_usage(&simple).unwrap();
+        assert_eq!(report.normalized.uncached_input, 100);
+        assert_eq!(report.normalized.cache_read, 0);
+        assert_eq!(report.remaining_pct, None);
+    }
+
+    #[test]
+    fn parse_copilot_assistant_usage_falls_back_to_the_first_quota_snapshot() {
+        let payload = json!({
+            "inputTokens": 10,
+            "outputTokens": 2,
+            "quotaSnapshots": {
+                "chat": {
+                    "entitlementRequests": -1,
+                    "usedRequests": 7,
+                    "remainingPercentage": 99.0,
+                    "isUnlimitedEntitlement": true
+                }
+            }
+        });
+        let report = parse_copilot_assistant_usage(&payload).unwrap();
+        assert_eq!(report.used, Some(7));
+        assert_eq!(report.size, None);
+        assert_eq!(report.unlimited, Some(true));
+    }
+
+    #[test]
+    fn parse_copilot_quota_snapshots_prefers_premium_interactions() {
+        let raw = json!({
+            "quotaSnapshots": {
+                "chat": {
+                    "entitlementRequests": 1000,
+                    "usedRequests": 10,
+                    "remainingPercentage": 99.0,
+                    "isUnlimitedEntitlement": false
+                },
+                "premium_interactions": {
+                    "entitlementRequests": 300,
+                    "usedRequests": 150,
+                    "remainingPercentage": 50.0,
+                    "resetDate": "2027-02-01T00:00:00Z",
+                    "isUnlimitedEntitlement": false
+                }
+            }
+        });
+        let view = parse_copilot_quota_snapshots(&raw).expect("quota view");
+        assert_eq!(view.remaining_pct, Some(50.0));
+        assert_eq!(view.used, Some(150));
+        assert_eq!(view.size, Some(300));
+        assert_eq!(view.reset_at.as_deref(), Some("2027-02-01T00:00:00Z"));
+        assert!(!view.unlimited);
+
+        // Unlimited entitlements carry no meaningful percentage.
+        let unlimited = json!({
+            "quotaSnapshots": {
+                "premium_interactions": {
+                    "entitlementRequests": -1,
+                    "usedRequests": 4,
+                    "remainingPercentage": 100.0,
+                    "isUnlimitedEntitlement": true
+                }
+            }
+        });
+        let view = parse_copilot_quota_snapshots(&unlimited).unwrap();
+        assert!(view.unlimited);
+        assert_eq!(view.remaining_pct, None);
+        assert_eq!(view.size, None);
+        assert_eq!(view.used, Some(4));
+
+        // A quota error / malformed body yields no observation instead of failing a turn.
+        assert!(parse_copilot_quota_snapshots(&json!({ "error": { "code": -32601 } })).is_none());
+        assert!(parse_copilot_quota_snapshots(&json!({ "quotaSnapshots": {} })).is_none());
+    }
+
+    #[test]
+    fn quota_error_never_fails_the_turn() {
+        // The probe is best-effort: a malformed quota payload maps to `None` rather than an
+        // error, so `execute_external_turn` proceeds and simply records no observation.
+        assert!(parse_copilot_quota_snapshots(&json!([
+            { "jsonrpc": "2.0", "id": 1, "error": { "code": -32601, "message": "Method not found" } }
+        ]))
+        .is_none());
+        assert!(parse_copilot_quota_snapshots(&json!(null)).is_none());
+    }
+
+    #[test]
+    fn sdk_quota_result_serializes_into_the_shape_we_parse() {
+        // `quota_snapshot()` round-trips the typed SDK result through `serde_json` before
+        // parsing it, so the wire key names must match our reader exactly.
+        use std::collections::HashMap;
+
+        let mut snapshots = HashMap::new();
+        snapshots.insert(
+            "premium_interactions".to_string(),
+            copilot_sdk::rpc::AccountQuotaSnapshot {
+                entitlement_requests: 300,
+                used_requests: 150,
+                remaining_percentage: 50.0,
+                reset_date: Some("2027-02-01T00:00:00Z".into()),
+                is_unlimited_entitlement: false,
+                ..Default::default()
+            },
+        );
+        let result = copilot_sdk::rpc::AccountGetQuotaResult {
+            quota_snapshots: snapshots,
+        };
+        let raw = serde_json::to_value(&result).unwrap();
+
+        let view = parse_copilot_quota_snapshots(&raw).expect("quota view from SDK types");
+        assert_eq!(view.remaining_pct, Some(50.0));
+        assert_eq!(view.used, Some(150));
+        assert_eq!(view.size, Some(300));
+        assert_eq!(view.reset_at.as_deref(), Some("2027-02-01T00:00:00Z"));
+        assert!(!view.unlimited);
+
+        // An empty snapshot map (a valid response for some account types) is no observation.
+        let empty = copilot_sdk::rpc::AccountGetQuotaResult {
+            quota_snapshots: HashMap::new(),
+        };
+        assert!(parse_copilot_quota_snapshots(&serde_json::to_value(&empty).unwrap()).is_none());
+    }
+
+    #[test]
+    fn sdk_assistant_usage_struct_serializes_into_the_keys_we_read() {
+        // The forwarding loop reads `event.data` as raw JSON; these are the exact keys the
+        // SDK's own `AssistantUsageData` uses on the wire (camelCase, inputTokens includes
+        // cache). Deserializing into the SDK type and back proves the key names we read.
+        let wire = json!({
+            "inputTokens": 12000,
+            "outputTokens": 340,
+            "cacheReadTokens": 9000,
+            "cacheWriteTokens": 500,
+            "maxPromptTokens": 200000,
+            "model": "claude-sonnet-4-6"
+        });
+        let typed: copilot_sdk::session_events::AssistantUsageData =
+            serde_json::from_value(wire.clone()).expect("SDK accepts the payload shape");
+        let raw = serde_json::to_value(&typed).unwrap();
+        assert_eq!(raw["inputTokens"], json!(12_000));
+        assert_eq!(raw["cacheReadTokens"], json!(9_000));
+        assert_eq!(raw["cacheWriteTokens"], json!(500));
+
+        let report = parse_copilot_assistant_usage(&wire).expect("usage report");
+        assert_eq!(report.normalized.uncached_input, 2_500);
+        assert_eq!(report.normalized.total_input(), 12_000);
+        assert_eq!(report.context_size, Some(200_000));
     }
 
     #[test]

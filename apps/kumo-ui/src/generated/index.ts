@@ -47,6 +47,7 @@ export type { ProviderModelInfo } from "./ProviderModelInfo";
 export type { ProviderSetupStep } from "./ProviderSetupStep";
 export type { ProviderTestRequest } from "./ProviderTestRequest";
 export type { ProviderTestResponse } from "./ProviderTestResponse";
+export type { QuotaSummary } from "./QuotaSummary";
 export type { SendMessageRequest } from "./SendMessageRequest";
 export type { SendMessageResponse } from "./SendMessageResponse";
 export type { SessionSummary } from "./SessionSummary";

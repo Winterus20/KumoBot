@@ -10,6 +10,7 @@ pub mod install;
 pub mod login;
 mod mock;
 mod openai;
+pub mod pricing;
 mod types;
 
 pub use anthropic::{AnthropicProvider, AnthropicSseParser, build_anthropic_request_body};
@@ -25,6 +26,10 @@ pub use mock::{MockProvider, MockTurn};
 pub use openai::{
     OpenAiCompatProvider, OpenAiSseParser, build_openai_request_body, fetch_openai_models,
     infer_api_model_efforts,
+};
+pub use pricing::{
+    ModelPrice, NormalizedUsage, UsageAccounting, estimate_cost, normalize_inclusive_both,
+    normalize_usage, price_for,
 };
 pub use types::{
     ChatMessage, ChatToolDef, ModelProvider, ProviderError, ProviderErrorClass, ProviderRequest,

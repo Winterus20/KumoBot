@@ -9,6 +9,7 @@ import {
   ChevronRight,
   Coins,
   Cpu,
+  Gauge,
   Loader2,
   MessageSquarePlus,
   SendHorizontal,
@@ -450,16 +451,63 @@ export function ChatView({
         </div>
 
         <div className="flex items-center gap-2">
-          {/* Token & cost telemetry badge */}
+          {/* Token & cost telemetry badge (the USD axis only) */}
           <div
-            title={`Prompt: ${telemetry.total_prompt_tokens.toLocaleString()} | Completion: ${telemetry.total_completion_tokens.toLocaleString()} | Cached: ${telemetry.total_cached_tokens.toLocaleString()}`}
+            title={`Prompt: ${telemetry.total_prompt_tokens.toLocaleString()} | Completion: ${telemetry.total_completion_tokens.toLocaleString()} | Cached: ${telemetry.total_cached_tokens.toLocaleString()}${
+              telemetry.cost_unknown_records > 0
+                ? `\n${telemetry.cost_unknown_records.toLocaleString()} record(s) have no verified price, so the dollar total is a lower bound.`
+                : ""
+            }${
+              telemetry.estimated_usage_records > 0
+                ? `\n${telemetry.estimated_usage_records.toLocaleString()} record(s) use locally estimated token counts (~est).`
+                : ""
+            }`}
             className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-100/80 dark:bg-zinc-900 px-2.5 py-1 text-[11px] font-mono text-zinc-700 dark:text-zinc-300"
           >
             <Coins className="h-3.5 w-3.5 text-amber-500" />
             <span>{totalTokens.toLocaleString()} tok</span>
             <span className="text-zinc-400">·</span>
             <span>${telemetry.estimated_cost_usd.toFixed(4)}</span>
+            {telemetry.cost_unknown_records > 0 && (
+              <span
+                className="rounded bg-amber-500/15 px-1 py-0.5 text-[9px] font-semibold uppercase tracking-wide text-amber-600 dark:text-amber-400"
+                title="Some usage has no verified price, so the dollar total is incomplete."
+              >
+                unpriced
+              </span>
+            )}
           </div>
+
+          {/* Subscription quota is a separate axis: never merged into the dollar badge. */}
+          {telemetry.quota && (
+            <div
+              title={`Subscription quota (${telemetry.quota.source}), reported by the agent runtime and never converted to dollars.${
+                telemetry.quota.reset_at
+                  ? `\nResets: ${telemetry.quota.reset_at.slice(0, 10)}`
+                  : ""
+              }${
+                telemetry.quota.used !== null
+                  ? `\nUsed: ${telemetry.quota.used.toLocaleString()}${
+                      telemetry.quota.size !== null
+                        ? ` / ${telemetry.quota.size.toLocaleString()}`
+                        : ""
+                    }`
+                  : ""
+              }`}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 dark:border-sky-900 bg-sky-50/80 dark:bg-sky-950/60 px-2.5 py-1 text-[11px] font-mono text-sky-800 dark:text-sky-300"
+            >
+              <Gauge className="h-3.5 w-3.5 text-sky-500" />
+              {telemetry.quota.is_unlimited ? (
+                <span>unlimited kota</span>
+              ) : telemetry.quota.remaining_percentage !== null ? (
+                <span>
+                  {telemetry.quota.remaining_percentage.toFixed(0)}% kota
+                </span>
+              ) : (
+                <span>kota bilinmiyor</span>
+              )}
+            </div>
+          )}
 
           {activeTurn && (
             <button
