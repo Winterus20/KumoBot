@@ -96,6 +96,7 @@ impl DaemonOptions {
             enable_prompt_cache: true,
             max_tokens: Some(self.max_tokens),
             temperature: None,
+            max_turn_wall_clock: Duration::from_secs(self.turn_wall_clock_secs.max(1)),
             ..AgentConfig::default()
         }
     }
@@ -308,15 +309,13 @@ pub async fn bootstrap_state(
         ExternalAgentManager::new(vault.clone(), approval_gate.clone(), &opts.workspace_dir);
 
     let agent_config = opts.agent_config();
-    // TODO(orchestrator): pass through to AgentConfig::max_turn_wall_clock once added.
-    // `turn_wall_clock_secs` is parsed and stored today, but `AgentConfig` (owned by the
-    // agent-loop work) has no field to carry it yet.
     info!(
         max_iterations = agent_config.max_iterations,
         max_identical_tool_calls = agent_config.max_identical_tool_calls,
         approval_wait_timeout_secs = agent_config.approval_wait_timeout.as_secs(),
         max_tokens = ?agent_config.max_tokens,
-        turn_wall_clock_secs = opts.turn_wall_clock_secs,
+        turn_wall_clock_secs = agent_config.max_turn_wall_clock.as_secs(),
+        tool_timeout_secs = agent_config.tool_timeout.as_secs(),
         "agent loop configuration"
     );
 
