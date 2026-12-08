@@ -129,7 +129,7 @@ pub fn build_usage_meter_update(
             lines.push(line);
         }
     }
-    lines.push(render_session_line(session));
+    lines.push(render_session_line(session, turn.source));
     if let Some(line) = render_budget_line(session, cfg) {
         lines.push(line);
     }
@@ -173,7 +173,7 @@ fn render_turn_line(turn: &TurnUsage) -> String {
     }
 }
 
-fn render_session_line(session: &UsageTotals) -> String {
+fn render_session_line(session: &UsageTotals, source: MeterSource) -> String {
     let est = if session.cost_unknown_records > 0 {
         "unknown".to_string()
     } else {
@@ -184,13 +184,17 @@ fn render_session_line(session: &UsageTotals) -> String {
         };
         format!("${:.4}{suffix}", session.estimated_cost_usd)
     };
+    // Agent-reported sessions carry no priced cache axis (subscription runtimes bill in
+    // requests/credits), so the key is omitted rather than printed as a meaningless zero.
+    let cache = match source {
+        MeterSource::AgentReported => String::new(),
+        MeterSource::ApiPriced | MeterSource::Unpriced => {
+            format!(" cache_read={}", session.total_cached_tokens)
+        }
+    };
     format!(
-        "session: calls={} in={} cache_read={} out={} est_cost={}",
-        session.records,
-        session.total_prompt_tokens,
-        session.total_cached_tokens,
-        session.total_completion_tokens,
-        est
+        "session: calls={} in={}{cache} out={} est_cost={est}",
+        session.records, session.total_prompt_tokens, session.total_completion_tokens,
     )
 }
 
@@ -405,7 +409,7 @@ mod tests {
                 "<system-update type=\"usage_meter\">\n",
                 "turn: source=agent_reported in=12000 out=340\n",
                 "quota: remaining=62.5% used=37500/100000 reset=2027-01-01\n",
-                "session: calls=5 in=48000 cache_read=0 out=1900 est_cost=unknown\n",
+                "session: calls=5 in=48000 out=1900 est_cost=unknown\n",
                 "note: advisory only - do not finish early or shrink scope because of this meter.\n",
                 "</system-update>"
             )
@@ -530,7 +534,7 @@ mod tests {
         assert!(!block.contains('$'));
         assert!(!block.contains("12.5"));
         assert!(block.contains("turn: source=agent_reported in=500 out=50"));
-        assert!(block.contains("session: calls=1 in=500 cache_read=0 out=50 est_cost=unknown"));
+        assert!(block.contains("session: calls=1 in=500 out=50 est_cost=unknown"));
     }
 
     #[test]
@@ -548,8 +552,11 @@ mod tests {
             &UsageMeterConfig::default(),
         );
         assert!(block.contains("turn: source=agent_reported context=4210/200000\n"));
-        assert!(block.contains("session: calls=1 in=0 cache_read=0 out=0 est_cost=unknown"));
-        assert!(!block.contains("in=0 out=0"));
+        assert!(block.contains("session: calls=1 in=0 out=0 est_cost=unknown"));
+        // The turn line reports context fill rather than a fabricated `in=0 out=0`.
+        let turn_line = block.lines().find(|l| l.starts_with("turn: ")).unwrap();
+        assert_eq!(turn_line, "turn: source=agent_reported context=4210/200000");
+        assert!(!turn_line.contains("in=0 out=0"));
         assert!(!block.contains('$'));
     }
 
