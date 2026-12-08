@@ -1420,6 +1420,19 @@ rl.on("line", (line) => {
       params: {
         sessionId: "acp_sess_1",
         update: {
+          sessionUpdate: "usage_update",
+          used: 4210,
+          size: 200000,
+          cost: { amount: 0.0134, currency: "USD" }
+        }
+      }
+    });
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "acp_sess_1",
+        update: {
           sessionUpdate: "tool_call",
           toolCallId: "tc_1",
           kind: "execute",
@@ -1510,17 +1523,35 @@ rl.on("line", (line) => {
         let mut chunks = String::new();
         let mut saw_tool = false;
         let mut saw_approval = false;
+        let mut saw_usage = None;
         while let Ok(ev) = rx.try_recv() {
             match ev {
                 ExternalAgentEvent::OutputChunk { text, .. } => chunks.push_str(&text),
                 ExternalAgentEvent::ToolActivity { .. } => saw_tool = true,
                 ExternalAgentEvent::ApprovalNeeded { .. } => saw_approval = true,
+                ExternalAgentEvent::Usage {
+                    used_context,
+                    context_size,
+                    cost,
+                    currency,
+                    source,
+                    ..
+                } => saw_usage = Some((used_context, context_size, cost, currency, source)),
                 _ => {}
             }
         }
         assert!(saw_tool);
         assert!(saw_approval);
         assert!(chunks.contains("perm=allow_once"));
+
+        // ACP v1 `usage_update` must surface as ExternalAgentEvent::Usage with the
+        // context counters and the agent-reported cost plus its currency.
+        let (used, size, cost, currency, source) = saw_usage.expect("usage_update event");
+        assert_eq!(used, Some(4210));
+        assert_eq!(size, Some(200_000));
+        assert_eq!(cost, Some(0.0134));
+        assert_eq!(currency.as_deref(), Some("USD"));
+        assert_eq!(source, "acp");
 
         // Verify cancel path on slow prompt
         let client2 = AcpClient::spawn(
@@ -1655,5 +1686,82 @@ rl.on("line", (line) => {
 
         let qwen = models.iter().find(|m| m.id == "commandcode/qwen3").unwrap();
         assert!(qwen.supported_efforts.is_empty());
+    }
+
+    #[test]
+    fn usage_update_reports_context_and_cost_in_its_own_currency() {
+        let usd = serde_json::json!({
+            "sessionId": "acp_sess_1",
+            "update": {
+                "sessionUpdate": "usage_update",
+                "used": 4210,
+                "size": 200000,
+                "cost": { "amount": 0.0134, "currency": "USD" }
+            }
+        });
+        let events = parse_session_update_events(&usd);
+        assert_eq!(events.len(), 1);
+        match &events[0] {
+            ExternalAgentEvent::Usage {
+                normalized,
+                used_context,
+                context_size,
+                cost,
+                currency,
+                remaining_pct,
+                reset_at,
+                unlimited,
+                source,
+            } => {
+                assert!(normalized.is_none(), "ACP reports context, not token buckets");
+                assert_eq!(*used_context, Some(4210));
+                assert_eq!(*context_size, Some(200_000));
+                assert_eq!(*cost, Some(0.0134));
+                assert_eq!(currency.as_deref(), Some("USD"));
+                assert!(remaining_pct.is_none());
+                assert!(reset_at.is_none());
+                assert!(unlimited.is_none());
+                assert_eq!(source, "acp");
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // A non-USD currency is carried verbatim so the meter knows not to print dollars.
+        let credits = serde_json::json!({
+            "update": {
+                "sessionUpdate": "usage_update",
+                "used": 100,
+                "size": 1000,
+                "cost": { "amount": 12.5, "currency": "credits" }
+            }
+        });
+        let events = parse_session_update_events(&credits);
+        match &events[0] {
+            ExternalAgentEvent::Usage { cost, currency, .. } => {
+                assert_eq!(*cost, Some(12.5));
+                assert_eq!(currency.as_deref(), Some("credits"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // No cost block: context fill only, and cost stays absent rather than zero.
+        let no_cost = serde_json::json!({
+            "update": { "sessionUpdate": "usage_update", "used": 10, "size": 20 }
+        });
+        match &parse_session_update_events(&no_cost)[0] {
+            ExternalAgentEvent::Usage {
+                cost,
+                currency,
+                used_context,
+                context_size,
+                ..
+            } => {
+                assert_eq!(*cost, None);
+                assert_eq!(*currency, None);
+                assert_eq!(*used_context, Some(10));
+                assert_eq!(*context_size, Some(20));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

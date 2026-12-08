@@ -130,7 +130,7 @@ pub fn parse_copilot_assistant_usage(data: &Value) -> Option<CopilotUsageReport>
         normalized,
         // The prompt that was actually sent is the context in use, and the runtime
         // reports the effective prompt cap alongside it.
-        used_context: input.filter(|v| *v > 0).map(|v| v),
+        used_context: input.filter(|v| *v > 0),
         context_size: read_u64("maxPromptTokens"),
         ..Default::default()
     };
@@ -158,28 +158,43 @@ pub fn parse_copilot_assistant_usage(data: &Value) -> Option<CopilotUsageReport>
     Some(report)
 }
 
-/// Maps the experimental `account.getQuota` result onto the meter's quota axis.
+/// Maps an `account.getQuota` JSON payload onto the meter's quota axis.
 ///
 /// Prefers the `premium_interactions` snapshot and falls back to the first one. A
-/// negative `entitlementRequests` means an unlimited entitlement, matching the SDK docs.
-pub fn map_copilot_quota(result: &copilot_sdk::rpc::AccountGetQuotaResult) -> Option<QuotaView> {
-    let snapshot = result
-        .quota_snapshots
+/// negative/absent `entitlementRequests` means an unlimited entitlement, matching the
+/// SDK docs. An error payload, an empty snapshot map, or a malformed body yields `None`
+/// so the caller records no observation and the turn proceeds untouched.
+pub fn parse_copilot_quota_snapshots(raw: &Value) -> Option<QuotaView> {
+    let snapshots = raw.get("quotaSnapshots")?.as_object()?;
+    let snapshot = snapshots
         .get("premium_interactions")
-        .or_else(|| result.quota_snapshots.values().next())?;
+        .or_else(|| snapshots.values().next())?;
 
-    let unlimited = snapshot.is_unlimited_entitlement;
-    let size = u64::try_from(snapshot.entitlement_requests).ok();
-    let used = u64::try_from(snapshot.used_requests).ok();
+    let unlimited = snapshot
+        .get("isUnlimitedEntitlement")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let size = snapshot
+        .get("entitlementRequests")
+        .and_then(|v| v.as_i64())
+        .and_then(|v| u64::try_from(v).ok());
+    let used = snapshot
+        .get("usedRequests")
+        .and_then(|v| v.as_i64())
+        .and_then(|v| u64::try_from(v).ok());
+    let remaining = snapshot
+        .get("remainingPercentage")
+        .and_then(|v| v.as_f64())
+        .filter(|p| p.is_finite());
+
     Some(QuotaView {
-        remaining_pct: if unlimited {
-            None
-        } else {
-            Some(snapshot.remaining_percentage)
-        },
+        remaining_pct: if unlimited { None } else { remaining },
         used,
         size,
-        reset_at: snapshot.reset_date.clone(),
+        reset_at: snapshot
+            .get("resetDate")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
         unlimited,
     })
 }
@@ -772,7 +787,13 @@ impl CopilotSdkManager {
             }
         };
         match client.rpc().account().get_quota().await {
-            Ok(result) => map_copilot_quota(&result),
+            Ok(result) => match serde_json::to_value(&result) {
+                Ok(raw) => parse_copilot_quota_snapshots(&raw),
+                Err(err) => {
+                    warn!(error = %err, "Copilot quota payload could not be decoded");
+                    None
+                }
+            },
             Err(err) => {
                 warn!(error = %err, "Copilot quota probe failed (experimental API)");
                 None
@@ -1168,6 +1189,133 @@ mod tests {
         assert_eq!(parsed[1].context_window, Some(128_000));
         assert!(parsed[1].supported_efforts.is_empty());
         assert_eq!(parsed[1].default_effort, None);
+    }
+
+    #[test]
+    fn parse_copilot_assistant_usage_normalizes_tokens_and_quota() {
+        // Fixture mirrors a real `assistant.usage` payload: inputTokens INCLUDES both
+        // cache-read and cache-write tokens.
+        let payload = json!({
+            "inputTokens": 12000,
+            "outputTokens": 340,
+            "cacheReadTokens": 9000,
+            "cacheWriteTokens": 500,
+            "maxPromptTokens": 200000,
+            "quotaSnapshots": {
+                "premium_interactions": {
+                    "entitlementRequests": 100000,
+                    "usedRequests": 37500,
+                    "remainingPercentage": 62.5,
+                    "resetDate": "2027-01-01T00:00:00Z",
+                    "isUnlimitedEntitlement": false
+                }
+            }
+        });
+
+        let report = parse_copilot_assistant_usage(&payload).expect("usage report");
+        assert_eq!(report.normalized.uncached_input, 2_500);
+        assert_eq!(report.normalized.cache_read, 9_000);
+        assert_eq!(report.normalized.cache_write, 500);
+        assert_eq!(report.normalized.output, 340);
+        // Uncached + reads + writes must reconstruct the provider's inputTokens exactly.
+        assert_eq!(report.normalized.total_input(), 12_000);
+
+        assert_eq!(report.used_context, Some(12_000));
+        assert_eq!(report.context_size, Some(200_000));
+        assert_eq!(report.remaining_pct, Some(62.5));
+        assert_eq!(report.used, Some(37_500));
+        assert_eq!(report.size, Some(100_000));
+        assert_eq!(report.reset_at.as_deref(), Some("2027-01-01T00:00:00Z"));
+        assert_eq!(report.unlimited, Some(false));
+
+        // A payload without token counts is not a usage event at all.
+        assert!(parse_copilot_assistant_usage(&json!({ "model": "gpt-5.6-luna" })).is_none());
+
+        // Missing cache fields still work (they are optional in the wire record).
+        let simple = json!({ "inputTokens": 100, "outputTokens": 10 });
+        let report = parse_copilot_assistant_usage(&simple).unwrap();
+        assert_eq!(report.normalized.uncached_input, 100);
+        assert_eq!(report.normalized.cache_read, 0);
+        assert_eq!(report.remaining_pct, None);
+    }
+
+    #[test]
+    fn parse_copilot_assistant_usage_falls_back_to_the_first_quota_snapshot() {
+        let payload = json!({
+            "inputTokens": 10,
+            "outputTokens": 2,
+            "quotaSnapshots": {
+                "chat": {
+                    "entitlementRequests": -1,
+                    "usedRequests": 7,
+                    "remainingPercentage": 99.0,
+                    "isUnlimitedEntitlement": true
+                }
+            }
+        });
+        let report = parse_copilot_assistant_usage(&payload).unwrap();
+        assert_eq!(report.used, Some(7));
+        assert_eq!(report.size, None);
+        assert_eq!(report.unlimited, Some(true));
+    }
+
+    #[test]
+    fn parse_copilot_quota_snapshots_prefers_premium_interactions() {
+        let raw = json!({
+            "quotaSnapshots": {
+                "chat": {
+                    "entitlementRequests": 1000,
+                    "usedRequests": 10,
+                    "remainingPercentage": 99.0,
+                    "isUnlimitedEntitlement": false
+                },
+                "premium_interactions": {
+                    "entitlementRequests": 300,
+                    "usedRequests": 150,
+                    "remainingPercentage": 50.0,
+                    "resetDate": "2027-02-01T00:00:00Z",
+                    "isUnlimitedEntitlement": false
+                }
+            }
+        });
+        let view = parse_copilot_quota_snapshots(&raw).expect("quota view");
+        assert_eq!(view.remaining_pct, Some(50.0));
+        assert_eq!(view.used, Some(150));
+        assert_eq!(view.size, Some(300));
+        assert_eq!(view.reset_at.as_deref(), Some("2027-02-01T00:00:00Z"));
+        assert!(!view.unlimited);
+
+        // Unlimited entitlements carry no meaningful percentage.
+        let unlimited = json!({
+            "quotaSnapshots": {
+                "premium_interactions": {
+                    "entitlementRequests": -1,
+                    "usedRequests": 4,
+                    "remainingPercentage": 100.0,
+                    "isUnlimitedEntitlement": true
+                }
+            }
+        });
+        let view = parse_copilot_quota_snapshots(&unlimited).unwrap();
+        assert!(view.unlimited);
+        assert_eq!(view.remaining_pct, None);
+        assert_eq!(view.size, None);
+        assert_eq!(view.used, Some(4));
+
+        // A quota error / malformed body yields no observation instead of failing a turn.
+        assert!(parse_copilot_quota_snapshots(&json!({ "error": { "code": -32601 } })).is_none());
+        assert!(parse_copilot_quota_snapshots(&json!({ "quotaSnapshots": {} })).is_none());
+    }
+
+    #[test]
+    fn quota_error_never_fails_the_turn() {
+        // The probe is best-effort: a malformed quota payload maps to `None` rather than an
+        // error, so `execute_external_turn` proceeds and simply records no observation.
+        assert!(parse_copilot_quota_snapshots(&json!([
+            { "jsonrpc": "2.0", "id": 1, "error": { "code": -32601, "message": "Method not found" } }
+        ]))
+        .is_none());
+        assert!(parse_copilot_quota_snapshots(&json!(null)).is_none());
     }
 
     #[test]
