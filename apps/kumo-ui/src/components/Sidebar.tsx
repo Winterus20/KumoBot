@@ -11,7 +11,7 @@ import {
 } from "lucide-react";
 import type { BotProfile, SessionSummary } from "../generated";
 import type { DaemonMode } from "../hooks/useKumoStore";
-import { GlassBadge, GlassButton } from "./liquid-glass";
+import { GlassButton } from "./liquid-glass";
 
 export type NavTab =
   | "chat"
@@ -131,7 +131,9 @@ export function Sidebar({
               <span className="text-sm font-semibold tracking-tight truncate">
                 KumoBot
               </span>
-              <GlassBadge>v0.1</GlassBadge>
+              <span className="rounded-md bg-zinc-900/8 dark:bg-white/10 px-1.5 py-0.5 text-[10px] font-mono text-zinc-600 dark:text-zinc-400">
+                v0.1
+              </span>
             </div>
             <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
               {primaryBot ? `Primary: ${primaryBot.name}` : "No bot configured"}
@@ -139,10 +141,10 @@ export function Sidebar({
           </div>
         </div>
         <GlassButton
-          size="sm"
+          size="md"
           tint={0.35}
           aria-label="Close navigation"
-          className={`${forceCompactLayout ? "" : "lg:hidden"} w-8 !px-0`}
+          className={`${forceCompactLayout ? "" : "lg:hidden"} w-10 !px-0`}
           icon={<X />}
           onClick={onCloseMobileDrawer}
         />
@@ -188,7 +190,7 @@ export function Sidebar({
           Sessions ({sessions.length})
         </span>
         <GlassButton
-          size="sm"
+          size="md"
           material="tinted"
           className="bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900"
           icon={<MessageSquarePlus />}

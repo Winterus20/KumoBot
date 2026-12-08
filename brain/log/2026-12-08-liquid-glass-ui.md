@@ -28,7 +28,12 @@
 
 ---
 
+## Skill hizalaması (aynı gün)
+
+- En doğru UI/UX skill: resmi `npx skills add bilalgursen/liquid-glass` → `.agents/skills/liquid-glass/SKILL.md`.
+- Checklist uygulandı: tek satır yüksekliği (`md`/`40px`), `GlassButtonGroup` toolbar, `GlassBadge` yalnızca tek kelime (versiyon düz elemente indi), ekranda tek `GlassActionButton` (Send), onay düğmeleri `gap-2` + aynı `size`.
+
 ## Açık Kalanlar / Sıradaki Adım
 
-- İsteğe bağlı: Providers Connect/Install düğmeleri ve model picker tetikleyicisini de `GlassButton`/`GlassSelect` ile değiştirmek.
-- `three` gerektiren `controls/` (Switch/Checkbox/Slider) henüz bağlanmadı.
+- İsteğe bağlı: Providers Connect/Install ve bot seçiciyi `GlassSelect` ile değiştirmek (select satırı 48px kuralı).
+- `three` gerektiren `controls/` henüz bağlanmadı.

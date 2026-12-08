@@ -17,7 +17,6 @@ import {
   Terminal,
   User,
   Wrench,
-  X,
 } from "lucide-react";
 import type {
   AcpPreset,
@@ -644,17 +643,15 @@ export function ChatView({
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
                   <GlassButton
-                    size="sm"
+                    size="md"
                     tint={0.4}
                     disabled={busy}
-                    icon={<X />}
-                    iconPosition="start"
                     onClick={() => void onDecideApproval(apr.id, "deny")}
                   >
                     {optimistic === "deny" ? "Denying" : "Deny"}
                   </GlassButton>
                   <GlassButton
-                    size="sm"
+                    size="md"
                     material="tinted"
                     className="bg-emerald-600 text-white"
                     disabled={busy}
@@ -712,21 +709,20 @@ export function ChatView({
             <div className="flex items-center gap-2">
               {activeTurn && (
                 <GlassButton
-                  size="sm"
+                  size="md"
                   material="tinted"
                   className="bg-rose-600 text-white"
-                  icon={<Square className="fill-current" />}
-                  iconPosition="start"
                   onClick={() => void onCancelTurn(session.id)}
                 >
                   Cancel
                 </GlassButton>
               )}
+              {/* One GlassActionButton per screen: the chat's primary async action */}
               <GlassActionButton
-                size="sm"
+                size="md"
                 material="tinted"
                 className="bg-sky-600 text-white"
-                disabled={sending || !input.trim()}
+                disabled={sending || !input.trim() || Boolean(activeTurn)}
                 pendingLabel="Sending"
                 successLabel="Sent"
                 resetAfter={900}

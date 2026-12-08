@@ -18,7 +18,12 @@ import { PluginManager } from "./components/PluginManager";
 import { ProvidersView } from "./components/ProvidersView";
 import { SduiRenderer } from "./components/SduiRenderer";
 import { Sidebar, type NavTab } from "./components/Sidebar";
-import { GlassButton } from "./components/liquid-glass";
+import {
+  GlassButton,
+  GlassButtonGroup,
+  GlassButtonGroupItem,
+  GlassButtonGroupSeparator,
+} from "./components/liquid-glass";
 import { useKumoStore } from "./hooks/useKumoStore";
 import {
   loadMobilePreview,
@@ -97,6 +102,12 @@ export default function App() {
   const connecting =
     store.daemonMode === "connecting" || store.wsStatus === "reconnecting";
 
+  const statusLabel = liveConnected
+    ? "Live"
+    : connecting
+      ? "Wait"
+      : "Demo";
+
   const workspaceShell = (
     <Atmosphere className="relative flex-1 min-h-0 h-full text-zinc-900 dark:text-zinc-100">
       <div className="relative flex flex-1 min-h-0 h-full">
@@ -119,33 +130,33 @@ export default function App() {
         />
 
         <div className="flex-1 min-w-0 min-h-0 flex flex-col">
-          <header className="shrink-0 h-14 border-b border-white/40 dark:border-white/10 bg-white/45 dark:bg-zinc-950/45 backdrop-blur-md px-3 sm:px-4 flex items-center justify-between gap-2">
+          {/* 40px glass row inside a 56px plain bar — one size (md) for every glass control */}
+          <header className="shrink-0 h-14 border-b border-white/40 dark:border-white/10 bg-white/40 dark:bg-zinc-950/40 backdrop-blur-md px-3 sm:px-4 flex items-center gap-2">
             <div className="flex items-center gap-2 min-w-0">
               <GlassButton
-                size="sm"
+                size="md"
                 tint={0.35}
-                aria-label="Open navigation drawer"
+                aria-label="Open navigation"
                 className={`${mobilePreview ? "" : "lg:hidden"} w-10 !px-0`}
                 icon={<Menu />}
                 onClick={() => setMobileDrawerOpen(true)}
               />
-
-              <h1 className="text-xs sm:text-sm font-semibold tracking-tight text-zinc-900 dark:text-zinc-100 truncate">
+              <h1 className="text-sm font-semibold tracking-tight text-zinc-900 dark:text-zinc-100 truncate">
                 {TAB_TITLES[activeTab]}
               </h1>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="ml-auto flex items-center gap-2 shrink-0">
               <GlassButton
-                size="sm"
-                tint={liveConnected ? 0.25 : connecting ? 0.3 : 0.45}
+                size="md"
+                tint={0.3}
                 material={liveConnected ? "clear" : "tinted"}
                 className={
                   liveConnected
-                    ? "text-emerald-800 dark:text-emerald-200"
+                    ? ""
                     : connecting
-                      ? "bg-amber-500/90 text-white"
-                      : "bg-zinc-900/80 text-white dark:bg-zinc-100 dark:text-zinc-900"
+                      ? "bg-amber-500 text-white"
+                      : "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900"
                 }
                 icon={
                   liveConnected ? (
@@ -163,40 +174,38 @@ export default function App() {
                 }
                 onClick={store.reconnectDaemon}
               >
-                <span className="hidden sm:inline">
-                  {store.daemonMode === "live"
-                    ? store.wsStatus === "connected"
-                      ? `Live #${store.eventCursor}`
-                      : `WS ${store.wsStatus}`
-                    : store.daemonMode === "connecting"
-                      ? "Connecting..."
-                      : "Demo"}
-                </span>
+                {statusLabel}
               </GlassButton>
 
-              <GlassButton
-                size="sm"
-                tint={0.35}
-                material={mobilePreview ? "tinted" : "clear"}
-                className={`hidden md:inline-flex ${
-                  mobilePreview
-                    ? "bg-sky-600 text-white"
-                    : ""
-                }`}
-                icon={mobilePreview ? <Monitor /> : <Smartphone />}
-                iconPosition="start"
-                aria-pressed={mobilePreview}
-                title="Toggle Mobile Preview (390px)"
-                onClick={toggleMobilePreview}
+              <GlassButtonGroup
+                aria-label="Workspace controls"
+                size="md"
+                material="clear"
+                className="hidden md:inline-flex"
               >
-                {mobilePreview ? "Desktop" : "390px"}
-              </GlassButton>
+                <GlassButtonGroupItem
+                  aria-label={
+                    mobilePreview ? "Exit mobile preview" : "Open 390px preview"
+                  }
+                  aria-pressed={mobilePreview}
+                  onClick={toggleMobilePreview}
+                >
+                  {mobilePreview ? <Monitor /> : <Smartphone />}
+                </GlassButtonGroupItem>
+                <GlassButtonGroupSeparator />
+                <GlassButtonGroupItem
+                  aria-label="Toggle color theme"
+                  onClick={toggleTheme}
+                >
+                  {theme === "dark" ? <Sun /> : <Moon />}
+                </GlassButtonGroupItem>
+              </GlassButtonGroup>
 
               <GlassButton
-                size="sm"
+                size="md"
                 tint={0.3}
                 aria-label="Toggle color theme"
-                className="w-10 !px-0"
+                className="md:hidden w-10 !px-0"
                 icon={theme === "dark" ? <Sun /> : <Moon />}
                 onClick={toggleTheme}
               />
@@ -301,7 +310,11 @@ export default function App() {
   );
 
   return (
-    <div className={theme === "dark" ? "dark h-full flex flex-col" : "h-full flex flex-col"}>
+    <div
+      className={
+        theme === "dark" ? "dark h-full flex flex-col" : "h-full flex flex-col"
+      }
+    >
       <MobilePreviewFrame enabled={mobilePreview}>
         {workspaceShell}
       </MobilePreviewFrame>
