@@ -174,15 +174,20 @@ fn render_turn_line(turn: &TurnUsage) -> String {
 }
 
 fn render_session_line(session: &UsageTotals, source: MeterSource) -> String {
-    let est = if session.cost_unknown_records > 0 {
+    // Two independent markers, matching the two rules in the contract:
+    //   * the price is absent for any unknown-price row (`cost_known = 0`), so the summed
+    //     dollar figure is only a lower bound and must read `unknown`;
+    //   * at least one row came from the local fallback estimator, which is flagged
+    //     separately with `(~est)`.
+    let base = if session.cost_unknown_records > 0 {
         "unknown".to_string()
     } else {
-        let suffix = if session.estimated_records > 0 {
-            "(~est)"
-        } else {
-            ""
-        };
-        format!("${:.4}{suffix}", session.estimated_cost_usd)
+        format!("${:.4}", session.estimated_cost_usd)
+    };
+    let est = if session.estimated_records > 0 {
+        format!("{base}(~est)")
+    } else {
+        base
     };
     // Agent-reported sessions carry no priced cache axis (subscription runtimes bill in
     // requests/credits), so the key is omitted rather than printed as a meaningless zero.
@@ -443,13 +448,25 @@ mod tests {
     fn estimated_rows_mark_their_cost() {
         let mut turn = api_turn();
         turn.estimated = true;
-        let session = session_totals(1200, 8000, 340, 0.0121, 1, 0, 1);
-        let block = build_usage_meter_update(&turn, &session, None, &UsageMeterConfig::default());
+        // The turn line marks the fallback estimator with `(~est)`.
+        let priced = session_totals(1200, 8000, 340, 0.0121, 1, 0, 0);
+        let block = build_usage_meter_update(&turn, &priced, None, &UsageMeterConfig::default());
         assert!(block.contains(
             "turn: calls=2 in=1200 cache_read=8000 cache_write=200 out=340 est_cost=$0.0121(~est)"
         ));
-        assert!(block
-            .contains("session: calls=1 in=1200 cache_read=8000 out=340 est_cost=$0.0121(~est)"));
+        assert!(block.contains("session: calls=1 in=1200 cache_read=8000 out=340 est_cost=$0.0121"));
+
+        // An all-zero-usage turn is recorded with BOTH `usage_estimated = true` and
+        // `cost_known = false` (per the contract), so its session total is a lower bound and
+        // carries both markers: unknown price, estimated source.
+        let fallback = session_totals(1200, 8000, 340, 0.0121, 1, 1, 1);
+        let block = build_usage_meter_update(&turn, &fallback, None, &UsageMeterConfig::default());
+        assert!(
+            block.contains(
+                "session: calls=1 in=1200 cache_read=8000 out=340 est_cost=unknown(~est)"
+            ),
+            "got: {block}"
+        );
     }
 
     #[test]
