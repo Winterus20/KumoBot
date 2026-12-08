@@ -822,7 +822,7 @@ export function ProviderModelPicker({
               maxHeight: popoverCoords.maxHeight,
               zIndex: 80,
             }}
-            className="kumo-picker-popover flex overflow-hidden rounded-2xl border border-zinc-200/90 dark:border-zinc-800 bg-white/95 dark:bg-zinc-950/95 backdrop-blur-xl text-zinc-900 dark:text-zinc-100 shadow-2xl ring-1 ring-black/5 dark:ring-white/5"
+            className="kumo-picker-popover flex overflow-hidden rounded-3xl border border-zinc-200/90 dark:border-zinc-800 bg-white/90 dark:bg-zinc-950/90 backdrop-blur-xl text-zinc-900 dark:text-zinc-100 shadow-2xl ring-1 ring-black/5 dark:ring-white/5"
           >
             {/* Left Vertical Provider Rail (OpenBot style) */}
             <div className="flex w-[54px] shrink-0 flex-col items-center justify-between border-r border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50/90 dark:bg-zinc-900/75 py-2 px-1.5">
@@ -1444,7 +1444,7 @@ export function ProviderModelPicker({
             : `inline-flex h-7 max-w-[250px] items-center gap-1.5 rounded-full border px-2.5 text-xs transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500/50 disabled:opacity-50 ${
                 open
                   ? "border-zinc-400/70 dark:border-zinc-600 bg-zinc-100 dark:bg-zinc-800 text-zinc-950 dark:text-zinc-50"
-                  : "border-zinc-200/90 dark:border-zinc-800 bg-white/90 dark:bg-zinc-900/90 text-zinc-900 dark:text-zinc-100 hover:border-zinc-300 dark:hover:border-zinc-700 hover:bg-zinc-50 dark:hover:bg-zinc-800/80"
+                  : "border-zinc-200/90 dark:border-zinc-800 bg-white/90 dark:bg-zinc-900/90 text-zinc-900 dark:text-zinc-100 hover:border-zinc-300 dark:hover:border-zinc-700"
               }`
         }
       >

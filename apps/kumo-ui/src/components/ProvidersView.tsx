@@ -641,7 +641,7 @@ export function ProvidersView({
             choose which models appear in your picker.
           </p>
         </div>
-        <div className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 px-3 py-1 text-[11px] font-medium text-zinc-600 dark:text-zinc-300">
+        <div className="inline-flex items-center gap-1.5 rounded-full border border-white/50 dark:border-white/10 bg-white/55 dark:bg-zinc-900/55 backdrop-blur-sm px-3 py-1 text-[11px] font-medium text-zinc-600 dark:text-zinc-300">
           <Plug className="h-3.5 w-3.5 text-sky-500" />
           <span>{connectedList.length} connected</span>
         </div>
@@ -721,7 +721,7 @@ export function ProvidersView({
               return (
                 <div
                   key={railId}
-                  className="@container rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 overflow-hidden shadow-xs"
+                  className="@container rounded-2xl border border-white/50 dark:border-white/10 bg-white/60 dark:bg-zinc-900/55 backdrop-blur-md overflow-hidden shadow-xs"
                 >
                   {/* Header Row */}
                   <div className="flex flex-col gap-3 px-4 py-3.5 @lg:flex-row @lg:items-center @lg:justify-between">

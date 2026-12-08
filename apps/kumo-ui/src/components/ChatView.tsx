@@ -12,7 +12,6 @@ import {
   Gauge,
   Loader2,
   MessageSquarePlus,
-  SendHorizontal,
   ShieldAlert,
   Square,
   Terminal,
@@ -41,6 +40,11 @@ import type {
 } from "../generated";
 import type { ActiveTurnState, LiveToolExecution } from "../hooks/useKumoStore";
 import type { ProviderPreferences } from "../lib/storage";
+import {
+  GlassActionButton,
+  GlassButton,
+  GlassCard,
+} from "./liquid-glass";
 import { ProviderModelPicker } from "./ProviderModelPicker";
 
 interface ChatViewProps {
@@ -97,8 +101,8 @@ function CollapsibleToolCard({
     <div
       className={`rounded-xl border text-xs overflow-hidden ${
         isError
-          ? "border-rose-500/35 bg-rose-500/5"
-          : "border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70"
+          ? "border-rose-500/35 bg-rose-500/10"
+          : "border-zinc-200/80 dark:border-zinc-800 bg-white/55 dark:bg-zinc-900/55 backdrop-blur-sm"
       }`}
     >
       <button
@@ -171,7 +175,7 @@ function MessageBubble({
   if (msg.role === "system") {
     return (
       <div className="flex justify-center">
-        <div className="max-w-2xl rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-100/70 dark:bg-zinc-900/60 px-3 py-1.5 text-[11px] font-mono text-zinc-600 dark:text-zinc-400">
+        <div className="max-w-2xl rounded-xl border border-zinc-200/70 dark:border-zinc-800 bg-white/50 dark:bg-zinc-900/50 px-3 py-1.5 text-[11px] font-mono text-zinc-600 dark:text-zinc-400">
           {msg.content_text}
         </div>
       </div>
@@ -181,11 +185,11 @@ function MessageBubble({
   if (msg.role === "tool") {
     return (
       <div className="max-w-3xl">
-        <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/50 text-xs overflow-hidden">
+        <div className="rounded-xl border border-zinc-200/80 dark:border-zinc-800 bg-white/55 dark:bg-zinc-900/55 text-xs overflow-hidden">
           <button
             type="button"
             onClick={() => setToolExpanded((v) => !v)}
-            className="w-full flex items-center justify-between gap-2 px-3 py-2 text-left hover:bg-zinc-100/70 dark:hover:bg-zinc-800/50"
+            className="w-full flex items-center justify-between gap-2 px-3 py-2 text-left hover:bg-white/40 dark:hover:bg-white/5"
           >
             <span className="flex items-center gap-2 min-w-0">
               {toolExpanded ? (
@@ -219,7 +223,7 @@ function MessageBubble({
   return (
     <div className={`flex gap-3 ${isUser ? "justify-end" : "justify-start"}`}>
       {!isUser && (
-        <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-sky-500/15 text-sky-600 dark:text-sky-400 border border-sky-500/25">
+        <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-sky-500/15 text-sky-600 dark:text-sky-400 border border-sky-500/25">
           <Bot className="h-4 w-4" />
         </div>
       )}
@@ -232,8 +236,8 @@ function MessageBubble({
         <div
           className={`rounded-2xl px-4 py-3 text-sm leading-relaxed ${
             isUser
-              ? "bg-sky-600 text-white shadow-xs"
-              : "border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/75 text-zinc-900 dark:text-zinc-100 shadow-xs"
+              ? "bg-sky-600 text-white shadow-sm"
+              : "border border-zinc-200/80 dark:border-zinc-800 bg-white/70 dark:bg-zinc-900/70 text-zinc-900 dark:text-zinc-100 shadow-xs backdrop-blur-sm"
           }`}
         >
           {isUser ? (
@@ -268,7 +272,7 @@ function MessageBubble({
       </div>
 
       {isUser && (
-        <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-zinc-200 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300">
+        <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-xl bg-zinc-200/80 dark:bg-zinc-800 text-zinc-700 dark:text-zinc-300">
           <User className="h-4 w-4" />
         </div>
       )}
@@ -359,8 +363,8 @@ export function ChatView({
   if (!session) {
     return (
       <div className="flex-1 flex items-center justify-center p-6">
-        <div className="max-w-md w-full rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900/70 p-6 text-center space-y-4">
-          <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl bg-sky-500/15 text-sky-600 dark:text-sky-400">
+        <GlassCard className="max-w-md w-full rounded-3xl p-6 text-center space-y-4">
+          <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-2xl bg-sky-500/15 text-sky-600 dark:text-sky-400 border border-sky-500/25">
             <Bot className="h-6 w-6" />
           </div>
           <div>
@@ -373,16 +377,18 @@ export function ChatView({
             </p>
           </div>
           {primaryBot && (
-            <button
-              type="button"
+            <GlassButton
+              size="md"
+              material="tinted"
+              className="bg-sky-600 text-white"
+              icon={<MessageSquarePlus />}
+              iconPosition="start"
               onClick={() => onCreateSession(primaryBot.id)}
-              className="inline-flex items-center gap-2 rounded-lg bg-sky-600 px-4 py-2 text-xs font-medium text-white hover:bg-sky-500 transition-colors"
             >
-              <MessageSquarePlus className="h-4 w-4" />
-              <span>New Session with {primaryBot.name}</span>
-            </button>
+              New session
+            </GlassButton>
           )}
-        </div>
+        </GlassCard>
       </div>
     );
   }
@@ -390,13 +396,13 @@ export function ChatView({
   return (
     <div className="flex-1 min-h-0 flex flex-col">
       {/* Chat subheader */}
-      <div className="shrink-0 border-b border-zinc-200 dark:border-zinc-800/80 bg-white/80 dark:bg-zinc-950/80 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+      <div className="shrink-0 border-b border-white/35 dark:border-white/10 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2.5 min-w-0">
           <span className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 truncate">
             {session.title}
           </span>
           {activeTargetBot && (
-            <span className="hidden md:inline-flex items-center gap-1 rounded-full border border-zinc-200 dark:border-zinc-800 bg-zinc-100/80 dark:bg-zinc-900 px-2 py-0.5 text-[11px] font-medium text-zinc-600 dark:text-zinc-300 shrink-0">
+            <span className="hidden md:inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium text-zinc-600 dark:text-zinc-300 shrink-0">
               <Cpu className="h-3 w-3 text-sky-500" />
               <span>{activeTargetBot.name}</span>
             </span>
@@ -462,7 +468,7 @@ export function ChatView({
                 ? `\n${telemetry.estimated_usage_records.toLocaleString()} record(s) use locally estimated token counts (~est).`
                 : ""
             }`}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-100/80 dark:bg-zinc-900 px-2.5 py-1 text-[11px] font-mono text-zinc-700 dark:text-zinc-300"
+            className="inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1 text-[11px] font-mono text-zinc-700 dark:text-zinc-300"
           >
             <Coins className="h-3.5 w-3.5 text-amber-500" />
             <span>{totalTokens.toLocaleString()} tok</span>
@@ -494,7 +500,7 @@ export function ChatView({
                     }`
                   : ""
               }`}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-sky-200 dark:border-sky-900 bg-sky-50/80 dark:bg-sky-950/60 px-2.5 py-1 text-[11px] font-mono text-sky-800 dark:text-sky-300"
+              className="inline-flex items-center gap-1.5 rounded-xl px-2.5 py-1 text-[11px] font-mono text-sky-800 dark:text-sky-300 ring-1 ring-sky-500/20"
             >
               <Gauge className="h-3.5 w-3.5 text-sky-500" />
               {telemetry.quota.is_unlimited ? (
@@ -524,8 +530,8 @@ export function ChatView({
 
       {/* Compaction summary banner */}
       {session.summary_markdown && (
-        <div className="shrink-0 border-b border-zinc-200 dark:border-zinc-800/80 bg-zinc-50 dark:bg-zinc-900/50 px-4 py-2 text-xs text-zinc-600 dark:text-zinc-400 flex items-start gap-2">
-          <span className="rounded bg-zinc-200 dark:bg-zinc-800 px-1.5 py-0.5 text-[10px] font-mono font-semibold text-zinc-700 dark:text-zinc-300 shrink-0">
+        <div className="shrink-0 border-b border-white/30 dark:border-white/10 px-4 py-2 text-xs text-zinc-600 dark:text-zinc-400 flex items-start gap-2">
+          <span className="rounded-md px-1.5 py-0.5 text-[10px] font-mono font-semibold text-zinc-700 dark:text-zinc-300 shrink-0">
             Compacted
           </span>
           <span className="line-clamp-2">{session.summary_markdown}</span>
@@ -535,7 +541,7 @@ export function ChatView({
       {/* Message feed */}
       <div className="flex-1 min-h-0 overflow-y-auto px-3 sm:px-6 py-4 space-y-4">
         {messages.length === 0 && !activeTurn && (
-          <div className="max-w-xl mx-auto mt-8 rounded-2xl border border-dashed border-zinc-300 dark:border-zinc-800 p-6 text-center text-xs text-zinc-500 dark:text-zinc-400">
+          <div className="max-w-xl mx-auto mt-8 rounded-2xl border border-dashed border-zinc-300/70 dark:border-zinc-700/70 bg-white/40 dark:bg-zinc-900/40 backdrop-blur-sm p-6 text-center text-xs text-zinc-500 dark:text-zinc-400">
             Session ready. Send a prompt below to start streaming from{" "}
             <span className="font-mono text-zinc-700 dark:text-zinc-200">
               {sessionBot?.name ?? "primary bot"}
@@ -555,7 +561,7 @@ export function ChatView({
         {/* Active streaming turn */}
         {activeTurn && (
           <div className="flex gap-3 justify-start">
-            <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-sky-500/15 text-sky-600 dark:text-sky-400 border border-sky-500/25">
+            <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-xl text-sky-600 dark:text-sky-400 ring-1 ring-sky-500/25">
               <Loader2 className="h-4 w-4 animate-spin" />
             </div>
             <div className="flex-1 min-w-0 max-w-3xl space-y-2">
@@ -573,7 +579,7 @@ export function ChatView({
                 </div>
               )}
 
-              <div className="rounded-2xl border border-sky-500/30 bg-white dark:bg-zinc-900/80 px-4 py-3 text-sm text-zinc-900 dark:text-zinc-100 shadow-xs">
+              <div className="rounded-2xl border border-sky-500/30 bg-white/70 dark:bg-zinc-900/70 backdrop-blur-sm px-4 py-3 text-sm text-zinc-900 dark:text-zinc-100 shadow-xs">
                 {activeTurn.resolvedModel && (
                   <div className="mb-2 flex items-center gap-1.5 text-[10px] font-medium text-sky-600 dark:text-sky-400">
                     <Cpu className="h-3 w-3 shrink-0" />
@@ -621,7 +627,7 @@ export function ChatView({
             return (
               <div
                 key={apr.id}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/30 bg-white/90 dark:bg-zinc-950/90 px-3 py-2"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl ring-1 ring-amber-500/25 px-3 py-2"
               >
                 <div className="flex items-start gap-2 min-w-0 flex-1">
                   <ShieldAlert className="h-4 w-4 text-amber-500 shrink-0 mt-0.5" />
@@ -636,31 +642,34 @@ export function ChatView({
                     </div>
                   </div>
                 </div>
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
+                <div className="flex items-center gap-2 shrink-0">
+                  <GlassButton
+                    size="sm"
+                    tint={0.4}
                     disabled={busy}
+                    icon={<X />}
+                    iconPosition="start"
                     onClick={() => void onDecideApproval(apr.id, "deny")}
-                    className="inline-flex items-center gap-1 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 px-2.5 py-1 text-xs font-medium text-zinc-700 dark:text-zinc-200 hover:bg-rose-500/10 hover:text-rose-600 dark:hover:text-rose-300 disabled:opacity-50"
                   >
-                    <X className="h-3.5 w-3.5" />
-                    <span>{optimistic === "deny" ? "Denying..." : "Deny"}</span>
-                  </button>
-                  <button
-                    type="button"
+                    {optimistic === "deny" ? "Denying" : "Deny"}
+                  </GlassButton>
+                  <GlassButton
+                    size="sm"
+                    material="tinted"
+                    className="bg-emerald-600 text-white"
                     disabled={busy}
+                    icon={
+                      optimistic === "approve" ? (
+                        <Loader2 className="animate-spin" />
+                      ) : (
+                        <Check />
+                      )
+                    }
+                    iconPosition="start"
                     onClick={() => void onDecideApproval(apr.id, "approve")}
-                    className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50"
                   >
-                    {optimistic === "approve" ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    ) : (
-                      <Check className="h-3.5 w-3.5" />
-                    )}
-                    <span>
-                      {optimistic === "approve" ? "Approving..." : "Approve"}
-                    </span>
-                  </button>
+                    {optimistic === "approve" ? "Approving" : "Approve"}
+                  </GlassButton>
                 </div>
               </div>
             );
@@ -669,13 +678,13 @@ export function ChatView({
       )}
 
       {/* Composer */}
-      <div className="shrink-0 border-t border-zinc-200 dark:border-zinc-800/80 bg-white dark:bg-zinc-950 p-3 sm:p-4">
+      <div className="shrink-0 border-t border-white/40 dark:border-white/10 bg-white/40 dark:bg-zinc-950/40 backdrop-blur-md p-3 sm:p-4">
         {sendError && (
-          <div className="mb-2 rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-700 dark:text-rose-300">
+          <div className="mb-2 rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-1.5 text-xs text-rose-700 dark:text-rose-300">
             {sendError}
           </div>
         )}
-        <div className="max-w-4xl mx-auto rounded-2xl border border-zinc-300 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 p-2 focus-within:border-sky-500/60 focus-within:ring-2 focus-within:ring-sky-500/20 transition-all">
+        <div className="max-w-4xl mx-auto rounded-3xl border border-white/50 dark:border-white/10 bg-white/60 dark:bg-zinc-900/55 backdrop-blur-md p-2 focus-within:ring-2 focus-within:ring-sky-500/25 transition-shadow">
           <textarea
             rows={2}
             value={input}
@@ -684,13 +693,13 @@ export function ChatView({
             placeholder="Message KumoBot... (Enter to send, Shift+Enter for newline)"
             className="w-full resize-none bg-transparent px-2 py-1 text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none"
           />
-          <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-zinc-200/80 dark:border-zinc-800/80 px-1">
+          <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-white/40 dark:border-white/10 px-1">
             <div className="flex items-center gap-2 min-w-0">
               <select
                 value={selectedBotOverride || session.bot_id}
                 onChange={(e) => setSelectedBotOverride(e.target.value)}
                 aria-label="Target bot"
-                className="rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-950 px-2 py-1 text-[11px] font-medium text-zinc-700 dark:text-zinc-300 focus:outline-none max-w-[170px] truncate"
+                className="rounded-lg border border-zinc-200/80 dark:border-zinc-700 bg-white/80 dark:bg-zinc-950/80 px-2 py-1 text-[11px] font-medium text-zinc-700 dark:text-zinc-300 focus:outline-none max-w-[170px] truncate"
               >
                 {bots.map((b) => (
                   <option key={b.id} value={b.id}>
@@ -702,28 +711,31 @@ export function ChatView({
 
             <div className="flex items-center gap-2">
               {activeTurn && (
-                <button
-                  type="button"
+                <GlassButton
+                  size="sm"
+                  material="tinted"
+                  className="bg-rose-600 text-white"
+                  icon={<Square className="fill-current" />}
+                  iconPosition="start"
                   onClick={() => void onCancelTurn(session.id)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/10 px-2.5 py-1.5 text-xs font-medium text-rose-700 dark:text-rose-300 hover:bg-rose-500/20"
                 >
-                  <Square className="h-3 w-3 fill-current" />
-                  <span>Cancel</span>
-                </button>
+                  Cancel
+                </GlassButton>
               )}
-              <button
-                type="button"
+              <GlassActionButton
+                size="sm"
+                material="tinted"
+                className="bg-sky-600 text-white"
                 disabled={sending || !input.trim()}
-                onClick={() => void handleSubmit()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-sky-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-500 disabled:opacity-40 transition-colors"
+                pendingLabel="Sending"
+                successLabel="Sent"
+                resetAfter={900}
+                onAction={async () => {
+                  await handleSubmit();
+                }}
               >
-                {sending ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <SendHorizontal className="h-3.5 w-3.5" />
-                )}
-                <span>Send</span>
-              </button>
+                Send
+              </GlassActionButton>
             </div>
           </div>
         </div>

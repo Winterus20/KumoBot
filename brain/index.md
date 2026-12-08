@@ -67,6 +67,7 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. Oturum başında [state.
 
 | Tarih | Başlık | Özet |
 | :--- | :--- | :--- |
+| [2026-12-08](log/2026-12-08-liquid-glass-ui.md) | bilalgursen/liquid-glass UI | WebGL Liquid Glass kit `kumo-ui`'ya kuruldu; `GlassButton`/`GlassActionButton`/`GlassCard`/`GlassBadge` kontrollere bağlandı, paneller düz kaldı; UI build yeşil. |
 | [2026-12-08](log/2026-12-08-pr4-merge-main.md) | PR #4 `main` Birleştirme | `origin/main` merge ile üç dosyada çakışma çözüldü (login/install importları + `QuotaSummary`, brain faz/lessons birleşimi); `cargo test --workspace` yeşil. |
 | [2026-12-08](log/2026-12-08-usage-meter.md) | Kullanım Ölçeri: Dürüst Maliyet ve Kota Ekseni | Sabit `$3/$15` fiyatı ve çift faturalama tel protokolü bazlı normalizasyonla kapatıldı; danışmanlık niteliğindeki `<system-update type="usage_meter">` bloğu her model çağrısından sonra kuyruğa bırakılıp `messages[]`'in sonuna ekleniyor, kalıcılaşmıyor; ACP `usage_update` ve Copilot kota probe'u ayrı eksen olarak eklendi ve Migration v5 (`cost_known`/`usage_estimated`/`meter_source`/`cache_creation_tokens`) ile geldi. |
 | [2026-12-07](log/2026-12-07-brain-ve-agents-kurulumu.md) | `brain/` ve `AGENTS.md` Kurulumu | FrameShift modeliyle 3 katmanlı kalıcı hafıza sistemi, 4 kurucu ADR, 5 ders ve `< 80` satırlık `AGENTS.md` + `CLAUDE.md` oluşturuldu. |

@@ -24,7 +24,6 @@ export function MobilePreviewFrame({
         </div>
 
         <div className="relative w-[390px] h-[min(844px,calc(100vh-8.5rem))] rounded-[40px] border-[8px] border-zinc-800 dark:border-zinc-700 bg-white dark:bg-zinc-950 shadow-2xl overflow-hidden flex flex-col">
-          {/* Simulated phone status bar */}
           <div className="h-7 shrink-0 px-5 flex items-center justify-between bg-zinc-100 dark:bg-zinc-950 border-b border-zinc-200 dark:border-zinc-800/80 text-[11px] font-semibold text-zinc-700 dark:text-zinc-300 select-none">
             <span>09:41</span>
             <div className="h-3.5 w-20 rounded-full bg-zinc-900 dark:bg-zinc-800" />
@@ -35,12 +34,10 @@ export function MobilePreviewFrame({
             </div>
           </div>
 
-          {/* App viewport constrained to 390px */}
           <div className="relative flex-1 min-h-0 flex flex-col overflow-hidden">
             {children}
           </div>
 
-          {/* Home indicator */}
           <div className="h-4 shrink-0 flex items-center justify-center bg-zinc-50 dark:bg-zinc-950 border-t border-zinc-200/60 dark:border-zinc-900">
             <div className="h-1 w-28 rounded-full bg-zinc-400/70 dark:bg-zinc-700" />
           </div>

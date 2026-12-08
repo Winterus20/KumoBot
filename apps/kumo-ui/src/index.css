@@ -9,6 +9,41 @@
   }
 }
 
+/* Atmospheric field: real DOM colour discs are painted in App so Liquid Glass can bend them.
+   Keep panels plain; put glass only on controls (bilalgursen/liquid-glass layout rules). */
+.kumo-atmosphere {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  background-color: #eef4fb;
+  background-image:
+    radial-gradient(ellipse 90% 70% at 8% 12%, rgb(56 189 248 / 0.28), transparent 55%),
+    radial-gradient(ellipse 70% 60% at 92% 8%, rgb(14 165 233 / 0.18), transparent 50%),
+    radial-gradient(ellipse 80% 55% at 78% 92%, rgb(125 211 252 / 0.22), transparent 55%),
+    linear-gradient(180deg, #f8fbff 0%, #e8f1fa 100%);
+}
+
+.dark .kumo-atmosphere {
+  background-color: #09090b;
+  background-image:
+    radial-gradient(ellipse 90% 70% at 10% 15%, rgb(14 165 233 / 0.22), transparent 55%),
+    radial-gradient(ellipse 70% 55% at 90% 10%, rgb(56 189 248 / 0.12), transparent 50%),
+    radial-gradient(ellipse 75% 50% at 70% 90%, rgb(2 132 199 / 0.16), transparent 55%),
+    linear-gradient(180deg, #0b1220 0%, #09090b 100%);
+}
+
+.kumo-atmosphere-orb {
+  pointer-events: none;
+  position: absolute;
+  border-radius: 9999px;
+  z-index: 0;
+}
+
+.kumo-atmosphere > .kumo-atmosphere-content {
+  position: relative;
+  z-index: 1;
+}
+
 .kumo-markdown h1,
 .kumo-markdown h2,
 .kumo-markdown h3,
