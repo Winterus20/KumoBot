@@ -1,49 +1,87 @@
-/* KumoBot Liquid Glass foundation - design tokens.
-   Source of truth: brain/research/2026-12-08 premium glass plan ("Token seti").
-   Values are copied verbatim from the plan: light on :root, dark on .dark /
-   [data-theme="dark"]. The inline bootstrap script in index.html sets the
-   class on <html> before first paint, so both selectors stay consistent. */
+/* KumoBot Executive Design System — Design Tokens
+   Window Chrome: Age of Empires navbar gradient (#181C29 -> #394766 -> #181C29)
+                  with metallic antique gold hairline border (#b8862d / #FFDF91).
+   Panels & Bots: Binance institutional dark surfaces (#181A20 / #1E2329 / #29313D).
+   Typography:    LinkedIn corporate sans-serif scale & contrast discipline.
+   Depth:         Physical top-down key + ambient shadow hierarchy, zero neon. */
 
 :root {
-  /* Surfaces & text - light */
-  --canvas: #eef0f3;
+  /* Surfaces & ink — crisp corporate light mode fallback */
+  --canvas: #eef1f5;
   --surface: #ffffff;
-  --surface-raised: #f7f8fa;
-  --border: rgba(15, 23, 42, 0.08);
-  --text-primary: #111827;
-  --text-secondary: #4b5563;
-  --text-muted: #6b7280;
+  --surface-raised: #f4f6f9;
+  --surface-recessed: #e6eaf0;
+  --surface-hover: #edf0f5;
 
-  /* Single accent (status colors stay reserved for status) */
-  --accent: #2563eb;
-  --accent-strong: #1d4ed8;
-  --accent-soft: rgba(37, 99, 235, 0.10);
+  --border: #d8dee6;
+  --border-strong: #c2cbd6;
+  --border-gold: rgba(184, 134, 45, 0.45);
 
-  /* Glass material */
-  --glass-tint: rgba(255, 255, 255, 0.66);
-  --glass-border: rgba(255, 255, 255, 0.55);
-  --glass-highlight: rgba(255, 255, 255, 0.75);
-  --glass-blur: 20px;
+  --text-primary: #191919;
+  --text-secondary: #434c59;
+  --text-muted: #667080;
 
-  /* Neutral desktop backdrop gradient behind the window (no colored orbs) */
-  --backdrop-from: #f7f8fa;
-  --backdrop-to: #e9ebef;
+  /* Restrained antique gold accent (AoE gold-30 / Binance corporate gold) */
+  --accent: #9c7426;
+  --accent-strong: #84611d;
+  --accent-ink: #ffffff;
+  --accent-soft: rgba(156, 116, 38, 0.12);
 
-  /* Typography: one sans family + one mono stack; weights 400/500/600 only */
-  --font-body: -apple-system, BlinkMacSystemFont, "Segoe UI Variable", "Segoe UI",
-    Inter, sans-serif;
+  /* Window shell — Age of Empires navbar palette */
+  --window-bg: linear-gradient(90deg, #181c29, #394766 40%, #181c29);
+  --window-chrome: rgba(20, 25, 38, 0.72);
+  --window-border-gradient: linear-gradient(
+    90deg,
+    rgba(184, 134, 45, 0.18),
+    #b8862d 18%,
+    #ffdf91 50%,
+    #b8862d 82%,
+    rgba(184, 134, 45, 0.18)
+  );
+  --aoe-divider-gradient: linear-gradient(
+    90deg,
+    rgba(184, 134, 45, 0),
+    #b8862d 22%,
+    #ffdf91 50%,
+    #b8862d 78%,
+    rgba(184, 134, 45, 0)
+  );
+
+  --backdrop-from: #dce2ea;
+  --backdrop-to: #cdd5e0;
+
+  /* Elevation shadows — light mode */
+  --shadow-recessed: inset 0 1px 2px rgba(15, 23, 42, 0.08);
+  --shadow-card:
+    inset 0 1px 0 rgba(255, 255, 255, 0.9),
+    0 1px 2px rgba(15, 23, 42, 0.06),
+    0 6px 16px rgba(15, 23, 42, 0.05);
+  --shadow-raised:
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    0 4px 12px rgba(15, 23, 42, 0.08),
+    0 12px 24px rgba(15, 23, 42, 0.06);
+  --shadow-floating:
+    0 14px 36px rgba(15, 23, 42, 0.16),
+    0 4px 12px rgba(15, 23, 42, 0.08);
+  --shadow-window:
+    0 20px 52px rgba(15, 23, 42, 0.24),
+    0 4px 14px rgba(15, 23, 42, 0.12);
+
+  /* Typography — LinkedIn corporate system stack */
+  --font-body: -apple-system, system-ui, BlinkMacSystemFont, "Segoe UI", Roboto,
+    "Helvetica Neue", "Fira Sans", Ubuntu, Oxygen, "Oxygen Sans", Cantarell,
+    "Droid Sans", Arial, sans-serif;
   --font-heading: var(--font-body);
-  --font-code: ui-monospace, "Cascadia Code", "SF Mono", Menlo, monospace;
+  --font-code: ui-monospace, "Cascadia Code", "SF Mono", Menlo, Consolas, monospace;
 
-  /* Type scale px / line-height px: 12 meta - 13 UI - 14 body - 15 chat -
-     16 section - 20 heading - 24 hero. Nothing below 12px outside badges. */
+  /* Type scale */
   --text-meta: 12px;
   --text-meta-lh: 16px;
   --text-ui: 13px;
   --text-ui-lh: 18px;
   --text-body: 14px;
   --text-body-lh: 20px;
-  --text-chat: 15px;
+  --text-chat: 14.5px;
   --text-chat-lh: 22px;
   --text-section: 16px;
   --text-section-lh: 24px;
@@ -60,33 +98,60 @@
   --space-5: 24px;
   --space-6: 32px;
 
-  /* Radius scale: 6 input - 10 button - 14 card/panel - 20 floating - 22 composer */
+  /* Architectural radius scale — crisp, corporate */
   --radius-input: 6px;
-  --radius-button: 10px;
-  --radius-card: 14px;
-  --radius-floating: 20px;
-  --radius-composer: 22px;
+  --radius-button: 8px;
+  --radius-card: 10px;
+  --radius-floating: 12px;
+  --radius-composer: 12px;
 }
 
 .dark,
 [data-theme="dark"] {
-  --canvas: #0e0f11;
-  --surface: #141518;
-  --surface-raised: #1a1c20;
-  --border: rgba(255, 255, 255, 0.07);
-  --text-primary: #f4f5f7;
-  --text-secondary: #b6bac2;
-  --text-muted: #7e838d;
+  /* Binance institutional dark hierarchy */
+  --canvas: #181a20;
+  --surface: #1e2329;
+  --surface-raised: #29313d;
+  --surface-recessed: #12151b;
+  --surface-hover: #2d3644;
 
-  --accent: #4c8dff;
-  --accent-strong: #2f7cf6;
-  --accent-soft: rgba(76, 141, 255, 0.14);
+  --border: #2b3139;
+  --border-strong: #394352;
+  --border-gold: rgba(205, 163, 81, 0.34);
 
-  --glass-tint: rgba(22, 24, 28, 0.62);
-  --glass-border: rgba(255, 255, 255, 0.14);
-  --glass-highlight: rgba(255, 255, 255, 0.28);
-  --glass-blur: 20px;
+  /* LinkedIn-calibrated high-legibility dark ink */
+  --text-primary: #eaecef;
+  --text-secondary: #b7bdc6;
+  --text-muted: #848e9c;
 
-  --backdrop-from: #17181b;
-  --backdrop-to: #0b0c0e;
+  /* Metallic antique gold (bridges AoE #CDA351 & Binance #FCD535 without neon) */
+  --accent: #cda351;
+  --accent-strong: #dfb766;
+  --accent-ink: #11141a;
+  --accent-soft: rgba(205, 163, 81, 0.14);
+
+  /* Outer desktop backdrop behind the AoE window */
+  --backdrop-from: #0d111a;
+  --backdrop-to: #080a0f;
+
+  /* Physical top-down elevation shadows — dark mode */
+  --shadow-recessed:
+    inset 0 1px 3px rgba(0, 0, 0, 0.52),
+    inset 0 1px 0 rgba(0, 0, 0, 0.36);
+  --shadow-card:
+    inset 0 1px 0 rgba(255, 255, 255, 0.045),
+    0 1px 2px rgba(0, 0, 0, 0.42),
+    0 8px 20px rgba(0, 0, 0, 0.26);
+  --shadow-raised:
+    inset 0 1px 0 rgba(255, 255, 255, 0.065),
+    0 4px 10px rgba(0, 0, 0, 0.44),
+    0 12px 28px rgba(0, 0, 0, 0.32);
+  --shadow-floating:
+    inset 0 1px 0 rgba(255, 255, 255, 0.075),
+    0 18px 44px rgba(0, 0, 0, 0.62),
+    0 4px 12px rgba(0, 0, 0, 0.44);
+  --shadow-window:
+    0 24px 64px rgba(0, 0, 0, 0.68),
+    0 6px 20px rgba(0, 0, 0, 0.46),
+    inset 0 1px 0 rgba(255, 223, 145, 0.14);
 }

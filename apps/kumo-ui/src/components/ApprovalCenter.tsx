@@ -105,66 +105,68 @@ export function ApprovalCenter({
 
   return (
     <div className="p-4 sm:p-6 max-w-5xl mx-auto space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-base font-semibold tracking-tight text-ink">
-            Approval Center
-          </h2>
-          <p className="text-ui text-ink-muted mt-0.5">
-            Idempotent action gates synchronized across Web UI, Desktop, and
-            Telegram.
-          </p>
+      <div className="kumo-card overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-4 sm:px-5">
+          <div className="flex items-center gap-5" role="tablist">
+            {(
+              [
+                { id: "all", label: "All", count: approvals.length },
+                { id: "pending", label: "Pending", count: pendingCount },
+                { id: "resolved", label: "Resolved", count: resolvedCount },
+              ] as const
+            ).map((tab) => {
+              const active = filter === tab.id;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={active}
+                  onClick={() => setFilter(tab.id)}
+                  className={
+                    "relative flex h-12 items-center gap-1.5 text-ui font-semibold transition-colors " +
+                    (active
+                      ? "text-ink"
+                      : "text-ink-muted hover:text-ink-secondary")
+                  }
+                >
+                  <span>{tab.label}</span>
+                  <span className="text-meta font-normal tabular-nums text-ink-muted">
+                    {tab.count}
+                  </span>
+                  {active && (
+                    <span
+                      aria-hidden
+                      className="absolute bottom-0 left-0 right-0 h-[2px] rounded-t bg-accent"
+                    />
+                  )}
+                </button>
+              );
+            })}
+          </div>
         </div>
-
-        <div className="inline-flex rounded-xl border border-line bg-surface-raised p-1 text-ui">
-          {(
-            [
-              { id: "all", label: `All (${approvals.length})` },
-              { id: "pending", label: `Pending (${pendingCount})` },
-              { id: "resolved", label: `Resolved (${resolvedCount})` },
-            ] as const
-          ).map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setFilter(tab.id)}
-              className={`rounded-lg px-3 py-1 font-medium transition-colors ${
-                filter === tab.id
-                  ? "bg-surface-raised text-ink"
-                  : "text-ink-muted hover:text-ink"
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
-        </div>
-      </div>
 
       {replayNotice && (
-        <div className="rounded-xl border border-accent/30 bg-accent-soft px-3.5 py-2.5 text-ui text-accent">
+        <div className="mx-4 mt-4 rounded-button border border-accent/30 bg-accent-soft px-3.5 py-2.5 text-ui text-accent">
           {replayNotice}
         </div>
       )}
 
       {errorMsg && (
-        <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-ui text-rose-700 dark:text-rose-300">
+        <div className="mx-4 mt-4 rounded-button border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-ui text-rose-300">
           {errorMsg}
         </div>
       )}
 
       {filtered.length === 0 ? (
-        <div className="rounded-card border border-dashed border-line p-10 text-center">
-          <ShieldCheck className="h-8 w-8 mx-auto text-emerald-500 mb-2.5" />
-          <p className="text-sm font-medium text-ink">
-            No approvals in this view
-          </p>
-          <p className="text-ui text-ink-muted mt-1">
-            Risky tool calls and new plugin permissions will appear here for
-            explicit authorization.
+        <div className="p-10 text-center">
+          <ShieldCheck className="h-7 w-7 mx-auto text-[#0ECB81] mb-2" strokeWidth={1.6} />
+          <p className="text-body font-medium text-ink">
+            No pending approvals
           </p>
         </div>
       ) : (
-        <div className="rounded-card border border-line bg-surface divide-y divide-line overflow-hidden">
+        <div className="divide-y divide-line">
           {filtered.map((apr) => {
             const kindMeta = KIND_META[apr.kind];
             const KindIcon = kindMeta.icon;
@@ -261,6 +263,7 @@ export function ApprovalCenter({
           })}
         </div>
       )}
+      </div>
     </div>
   );
 }

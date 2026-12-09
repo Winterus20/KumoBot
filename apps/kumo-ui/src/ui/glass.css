@@ -1,168 +1,167 @@
-/* KumoBot premium glass - CSS glass surface recipe + shell chrome.
-   Source: brain/research/2026-12-08 premium glass plan
-   ("Teknik Reçete", "Cam haritası", "Erişilebilirlik ve performans").
+/* KumoBot Window Shell, Depth Elevation & Corporate Surfaces
+   - .kumo-window implements the exact Age of Empires navbar gradient & gold hairline border.
+   - .kumo-card / .kumo-card-raised / .kumo-input enforce physical lighting & shadow depth.
+   - .glass-surface is preserved for component compatibility as a solid Elevation 3 panel
+     (no AI-slop blur, specular sheen, or SVG refraction). */
 
-   Glass rules:
-   - Glass only on chrome/overlay surfaces; content stays opaque.
-   - Max 3 glass surfaces at once, never glass on glass.
-   - No glass inside scroll areas. Blur stays between 12-20px.
+.kumo-backdrop {
+  background-color: var(--backdrop-to);
+  background-image: linear-gradient(180deg, var(--backdrop-from), var(--backdrop-to));
+}
 
-   Variants:
-   - chrome   rail / window frame: high tint, inset highlights only.
-   - floating composer / palette / modal: full recipe incl. outer shadow.
-   - control  send / badge: accent tint from --accent-soft. */
-
-.glass-surface {
+/* Application window frame — Age of Empires navbar palette + gold metallic hairline border */
+.kumo-window {
   position: relative;
-  isolation: isolate;
-  contain: paint;
-  background:
-    linear-gradient(180deg, rgb(255 255 255 / 0.08), transparent 42%),
-    var(--glass-tint);
-  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(160%) brightness(1.04);
-  backdrop-filter: blur(var(--glass-blur)) saturate(160%) brightness(1.04);
-  border: 1px solid var(--glass-border);
-  box-shadow:
-    inset 0 1px 0 var(--glass-highlight),
-    inset 0 -1px 0 rgb(0 0 0 / 0.18),
-    0 16px 40px rgb(0 0 0 / 0.24);
-  border-radius: var(--radius, 14px);
+  background: var(--window-bg);
+  border-radius: var(--radius-floating, 12px);
+  box-shadow: var(--shadow-window);
 }
 
-/* Rail / window chrome: same recipe with a higher tint (the tint layer is
-   stacked twice - no extra token values), no outer drop shadow. */
-.glass-surface--chrome {
-  background:
-    linear-gradient(180deg, rgb(255 255 255 / 0.06), transparent 42%),
-    var(--glass-tint),
-    var(--glass-tint);
-  box-shadow:
-    inset 0 1px 0 var(--glass-highlight),
-    inset 0 -1px 0 rgb(0 0 0 / 0.18);
-}
-
-/* Small tinted controls (send, badge): accent tint, no outer shadow. */
-.glass-surface--control {
-  background:
-    linear-gradient(180deg, rgb(255 255 255 / 0.08), transparent 42%),
-    var(--accent-soft);
-  box-shadow:
-    inset 0 1px 0 var(--glass-highlight),
-    inset 0 -1px 0 rgb(0 0 0 / 0.18);
-}
-
-/* Pointer specular (Faz 4, composer hero): a subtle radial highlight that
-   follows the pointer. GlassSurface feeds --pointer-x/--pointer-y and
-   --specular-on from pointer events; the sheen paints under the content
-   (z-index: -1) so text contrast is untouched. No hover scale, no motion
-   beyond the opacity ramp; the fallbacks below disable it entirely. */
-.glass-surface--specular::before {
+/* Crisp metallic gold perimeter border matching AoE .navbar border-image-source,
+   rendered via CSS mask so it follows rounded corners seamlessly. */
+.kumo-window::before {
   content: "";
   position: absolute;
   inset: 0;
   border-radius: inherit;
+  padding: 1px;
+  background: var(--window-border-gradient);
+  -webkit-mask:
+    linear-gradient(#fff 0 0) content-box,
+    linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
   pointer-events: none;
-  background: radial-gradient(
-    220px circle at var(--pointer-x, 50%) var(--pointer-y, 50%),
-    rgb(255 255 255 / 0.14),
-    transparent 70%
+  z-index: 30;
+}
+
+/* Literal Age of Empires .navbar gold horizontal divider */
+.kumo-aoe-divider {
+  border-width: 0 0 1px;
+  border-style: solid;
+  border-image-slice: 1;
+  border-image-source: var(--aoe-divider-gradient);
+}
+
+/* Age of Empires top bar chrome inside window */
+.kumo-aoe-header {
+  background: linear-gradient(
+    90deg,
+    rgba(24, 28, 41, 0.94),
+    rgba(57, 71, 102, 0.78) 40%,
+    rgba(24, 28, 41, 0.94)
   );
-  opacity: var(--specular-on, 0);
-  transition: opacity 160ms ease-out;
-  z-index: -1;
+  border-width: 0 0 1px;
+  border-style: solid;
+  border-image-slice: 1;
+  border-image-source: var(--aoe-divider-gradient);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.28);
 }
 
-/* SVG edge refraction (Faz 4): the single global filter def is rendered by
-   the composer's GlassSurface; the class is gated behind
-   supportsBackdropRefraction() in ui/glassRefraction.ts because url() filter
-   references parse everywhere but only paint in Chromium - Safari/Firefox
-   must keep the base CSS glass. The chain keeps the blur and bends the
-   already-blurred backdrop at the rim. */
-@supports (backdrop-filter: url(#kumo-glass-refraction)) {
-  .glass-refraction {
-    -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(160%) brightness(1.04)
-      url(#kumo-glass-refraction);
-    backdrop-filter: blur(var(--glass-blur)) saturate(160%) brightness(1.04)
-      url(#kumo-glass-refraction);
-  }
+/* Age of Empires left navigation rail */
+.kumo-aoe-rail {
+  background: linear-gradient(180deg, rgba(20, 24, 36, 0.92), rgba(16, 20, 30, 0.96));
+  border-right: 1px solid rgba(205, 163, 81, 0.16);
+  box-shadow: inset -1px 0 0 rgba(0, 0, 0, 0.35);
 }
 
-/* Window shell is solid chrome, not glass: the rail is the single shell glass
-   layer and glass-on-glass is forbidden. The backdrop behind it is the one
-   neutral desktop gradient the glass bends. */
-.kumo-backdrop {
-  background-color: var(--canvas);
-  background-image:
-    radial-gradient(120% 60% at 50% 0%, rgb(255 255 255 / 0.05), transparent 70%),
-    linear-gradient(180deg, var(--backdrop-from), var(--backdrop-to));
-}
-
-.kumo-window {
+/* Workspace inner stage — reveals the AoE window gradient beneath floating Binance cards
+   while preserving calm, high-contrast depth separation. */
+.kumo-workspace-stage {
   background: var(--canvas);
+  box-shadow: inset 0 1px 0 rgba(0, 0, 0, 0.08);
+}
+
+.dark .kumo-workspace-stage {
+  background: linear-gradient(
+    180deg,
+    rgba(16, 20, 31, 0.36) 0%,
+    rgba(13, 17, 26, 0.56) 100%
+  );
+  box-shadow: inset 0 1px 0 rgba(0, 0, 0, 0.32);
+}
+
+/* Elevation 1 — Binance institutional card surface floating over AoE window */
+.kumo-card {
+  background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: var(--radius-floating, 20px);
-  box-shadow: 0 10px 24px rgb(0 0 0 / 0.28);
+  border-radius: var(--radius-card);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.055),
+    0 2px 4px rgba(0, 0, 0, 0.44),
+    0 12px 28px rgba(0, 0, 0, 0.34);
 }
 
-/* Accessibility fallbacks: every glass surface turns fully opaque and the
-   pointer sheen switches off. Source order matters: these blocks come after
-   the @supports refraction block, so backdrop-filter: none wins. */
-@media (prefers-reduced-motion: reduce) {
-  .glass-surface--specular::before {
-    content: none;
-  }
+/* Elevation 2 — Raised interactive deck (composer, active panel) */
+.kumo-card-raised {
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-composer);
+  box-shadow: var(--shadow-raised);
 }
 
-@media (prefers-reduced-transparency: reduce) {
-  .glass-surface,
-  .glass-surface--chrome,
-  .glass-refraction {
-    background: var(--surface-raised);
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
-  }
+/* Elevation 0 — Recessed input & code surfaces */
+.kumo-input {
+  background: var(--surface-recessed);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-recessed);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
 
-  .glass-surface--control {
-    background: var(--accent-soft);
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
-  }
+.kumo-input:focus {
+  border-color: var(--accent);
+  box-shadow: var(--shadow-recessed), 0 0 0 2px var(--accent-soft);
+}
 
-  .glass-surface--specular::before {
-    content: none;
-  }
+/* Solid floating overlay surface (replaces Liquid Glass with grounded depth) */
+.glass-surface {
+  position: relative;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-floating);
+  border-radius: var(--radius, 12px);
+}
+
+.glass-surface--chrome {
+  background: var(--window-chrome);
+  border: none;
+  border-right: 1px solid rgba(205, 163, 81, 0.16);
+  box-shadow: none;
+}
+
+.glass-surface--control {
+  background: var(--surface-raised);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-card);
+}
+
+/* Binance-style tabular row hover */
+.kumo-row {
+  transition: background-color 120ms ease;
+}
+
+.kumo-row:hover {
+  background-color: var(--surface-raised);
 }
 
 @media (prefers-contrast: more) {
-  .glass-surface,
-  .glass-surface--chrome,
-  .glass-surface--control,
-  .glass-refraction {
-    background: var(--surface);
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
+  .kumo-window::before {
+    background: var(--accent);
+  }
+  .kumo-card,
+  .kumo-card-raised,
+  .glass-surface {
     border-color: var(--text-muted);
     box-shadow: none;
-  }
-
-  .glass-surface--specular::before {
-    content: none;
   }
 }
 
 @media (forced-colors: active) {
-  .glass-surface,
-  .glass-surface--chrome,
-  .glass-surface--control,
-  .glass-refraction {
+  .kumo-window,
+  .kumo-card,
+  .glass-surface {
     background: Canvas;
-    -webkit-backdrop-filter: none;
-    backdrop-filter: none;
     border: 1px solid ButtonText;
     box-shadow: none;
-  }
-
-  .glass-surface--specular::before {
-    content: none;
   }
 }

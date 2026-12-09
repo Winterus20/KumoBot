@@ -39,7 +39,7 @@ const TONE_BADGE_CLASSES: Record<UiBadgeTone, string> = {
 const TONE_BUTTON_CLASSES: Record<UiBadgeTone, string> = {
   neutral:
     "bg-ink text-canvas hover:opacity-90 border-line",
-  info: "bg-accent text-white hover:bg-accent-strong border-accent",
+  info: "bg-accent text-accent-ink hover:bg-accent-strong border-accent",
   success: "bg-emerald-600 text-white hover:bg-emerald-500 border-emerald-500",
   warning: "bg-amber-600 text-white hover:bg-amber-500 border-amber-500",
   danger: "bg-rose-600 text-white hover:bg-rose-500 border-rose-500",
@@ -185,7 +185,7 @@ function SduiFormBlock({
         <button
           type="submit"
           disabled={disabled}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3.5 py-1.5 text-ui font-medium text-white hover:bg-accent-strong disabled:opacity-50 transition-colors"
+          className="inline-flex items-center gap-1.5 rounded-button bg-accent px-3.5 py-1.5 text-ui font-semibold text-accent-ink hover:bg-accent-strong disabled:opacity-50 transition-colors"
         >
           {disabled && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
           <span>{submitLabel}</span>
@@ -393,14 +393,13 @@ export function SduiRenderer({ panels, onDispatchAction }: SduiRendererProps) {
   if (panels.length === 0) {
     return (
       <div className="p-6 max-w-4xl mx-auto">
-        <div className="rounded-card border border-dashed border-line p-10 text-center">
-          <LayoutGrid className="h-8 w-8 mx-auto text-ink-muted mb-3" />
-          <h2 className="text-sm font-semibold text-ink">
-            No Server-Driven UI panels registered
+        <div className="kumo-card p-10 text-center">
+          <LayoutGrid className="h-7 w-7 mx-auto text-ink-muted mb-2.5" strokeWidth={1.6} />
+          <h2 className="text-body font-semibold text-ink">
+            No panels registered
           </h2>
           <p className="text-ui text-ink-muted mt-1">
-            Luau plugins that call <code>kumo.ui.register_panel(...)</code> will
-            appear here automatically across desktop, web, and mobile.
+            Panels from active plugins appear here automatically.
           </p>
         </div>
       </div>
@@ -409,16 +408,9 @@ export function SduiRenderer({ panels, onDispatchAction }: SduiRendererProps) {
 
   return (
     <div className="p-4 sm:p-6 max-w-6xl mx-auto space-y-5">
-      <div>
-        <h2 className="text-base font-semibold tracking-tight text-ink">
-          Plugin UI Panels (Server-Driven UI)
-        </h2>
-        <p className="text-ui text-ink-muted mt-0.5">
-          Declarative <code>kumo.ui</code> panels synchronized from <code>kumod</code>.
-        </p>
-      </div>
+      <h2 className="text-section font-semibold text-ink">Panels</h2>
 
-      <div className="rounded-card border border-line bg-surface divide-y divide-line overflow-hidden">
+      <div className="kumo-card divide-y divide-line overflow-hidden">
         {panels.map((panel) => {
           const feedback = feedbackByPanel[panel.id];
           const busyActionId =

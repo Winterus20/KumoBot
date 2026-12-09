@@ -14,7 +14,6 @@ import {
   Plug,
   RefreshCw,
   Search,
-  Sparkles,
   Trash2,
   Unplug,
   X,
@@ -813,22 +812,7 @@ export function ProvidersView({
   };
 
   return (
-    <div className="@container p-3 @lg:p-6 max-w-5xl mx-auto space-y-6 w-full">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-base font-semibold tracking-tight text-ink">
-            Providers &amp; Model Selection
-          </h2>
-          <p className="text-ui text-ink-muted mt-0.5">
-            Connect or disconnect providers, load their live model catalog, and
-            choose which models appear in your picker.
-          </p>
-        </div>
-        <div className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface-raised px-3 py-1 text-meta font-medium text-ink-secondary">
-          <Plug className="h-3.5 w-3.5 text-accent" />
-          <span>{connectedList.length} connected</span>
-        </div>
-      </div>
+    <div className="@container p-4 @lg:p-6 max-w-5xl mx-auto space-y-5 w-full">
 
       {usageProviders.length > 0 && (
         <section aria-label="Kullanım ve limitler" className="space-y-3">
@@ -864,7 +848,7 @@ export function ProvidersView({
             </button>
           </div>
 
-          <div className="rounded-card border border-line bg-surface divide-y divide-line overflow-hidden">
+          <div className="kumo-card divide-y divide-line overflow-hidden">
             {usageProviders.map((usage) => {
               const railId = usage.rail_id as ProviderRailId;
               const desc = RAIL_DESCRIPTORS[railId];
@@ -1016,7 +1000,7 @@ export function ProvidersView({
             its models.
           </div>
         ) : (
-          <div className="rounded-card border border-line bg-surface divide-y divide-line overflow-hidden">
+          <div className="kumo-card divide-y divide-line overflow-hidden">
             {connectedList.map((railId) => {
               const desc = RAIL_DESCRIPTORS[railId];
               const cat = catalogByRail.get(railId);
@@ -1121,7 +1105,7 @@ export function ProvidersView({
                           type="button"
                           disabled={installingRail === railId}
                           onClick={() => void handleInstall(railId)}
-                          className="inline-flex items-center gap-1 rounded-lg bg-amber-600 px-2.5 py-1.5 text-ui font-medium text-white hover:bg-amber-500 disabled:opacity-50"
+                          className="inline-flex items-center gap-1 rounded-button border border-accent/40 bg-accent-soft px-2.5 py-1.5 text-ui font-medium text-[#E8C97E] hover:bg-accent hover:text-accent-ink transition-colors disabled:opacity-50"
                         >
                           {installingRail === railId ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1280,7 +1264,7 @@ export function ProvidersView({
                                 opencodeKeyBusy || !opencodeKeyInput.trim()
                               }
                               onClick={() => void handleSaveOpencodeKey()}
-                              className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-ui font-medium text-white hover:bg-accent-strong transition-colors disabled:opacity-50"
+                              className="inline-flex items-center gap-1.5 rounded-button bg-accent px-3 py-1.5 text-ui font-semibold text-accent-ink shadow-[inset_0_1px_0_rgba(255,255,255,0.28),0_1px_2px_rgba(0,0,0,0.35)] hover:bg-accent-strong transition-colors disabled:opacity-50"
                             >
                               {opencodeKeyBusy ? (
                                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1655,7 +1639,7 @@ export function ProvidersView({
             All supported providers are currently connected.
           </div>
         ) : (
-          <div className="rounded-card border border-line bg-surface divide-y divide-line overflow-hidden">
+          <div className="kumo-card divide-y divide-line overflow-hidden">
             {availableList.map((railId) => {
               const desc = RAIL_DESCRIPTORS[railId];
               const cat = catalogByRail.get(railId);
@@ -1730,7 +1714,7 @@ export function ProvidersView({
                           type="button"
                           disabled={connectBusy || installingRail === railId}
                           onClick={() => void handleInstall(railId)}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-ui font-medium text-white hover:bg-amber-500 transition-colors disabled:opacity-50"
+                          className="inline-flex items-center gap-1.5 rounded-button border border-accent/40 bg-accent-soft px-3 py-1.5 text-ui font-medium text-[#E8C97E] hover:bg-accent hover:text-accent-ink transition-colors disabled:opacity-50"
                         >
                           {installingRail === railId ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1775,7 +1759,7 @@ export function ProvidersView({
                           type="button"
                           disabled={connectBusy || loginBusy}
                           onClick={() => void startLoginFlow(railId)}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-ui font-medium text-white hover:bg-amber-500 transition-colors disabled:opacity-50"
+                          className="inline-flex items-center gap-1.5 rounded-button border border-accent/40 bg-accent-soft px-3 py-1.5 text-ui font-medium text-[#E8C97E] hover:bg-accent hover:text-accent-ink transition-colors disabled:opacity-50"
                         >
                           {loginBusy && loginRail === railId ? (
                             <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -1809,7 +1793,7 @@ export function ProvidersView({
                           type="button"
                           disabled={connectBusy}
                           onClick={() => beginConnect(railId)}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3 py-1.5 text-ui font-medium text-white hover:bg-amber-500 transition-colors disabled:opacity-50"
+                          className="inline-flex items-center gap-1.5 rounded-button border border-accent/40 bg-accent-soft px-3 py-1.5 text-ui font-medium text-[#E8C97E] hover:bg-accent hover:text-accent-ink transition-colors disabled:opacity-50"
                         >
                           <KeyRound className="h-3.5 w-3.5" />
                           <span>{isFormOpen ? "Cancel" : "Add token"}</span>
@@ -1833,9 +1817,9 @@ export function ProvidersView({
                               ? setConnectingRail(null)
                               : beginConnect(railId)
                           }
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-ui font-medium text-white hover:bg-accent-strong transition-colors disabled:opacity-50"
+                          className="inline-flex items-center gap-1.5 rounded-button bg-accent px-3 py-1.5 text-ui font-semibold text-accent-ink shadow-[inset_0_1px_0_rgba(255,255,255,0.28),0_1px_2px_rgba(0,0,0,0.35)] hover:bg-accent-strong transition-colors disabled:opacity-50"
                         >
-                          <Sparkles className="h-3.5 w-3.5" />
+                          <Plug className="h-3.5 w-3.5" />
                           <span>{isFormOpen ? "Cancel" : "Connect"}</span>
                         </button>
                       )}

@@ -28,15 +28,14 @@ import { InstallBanner } from "./components/InstallBanner";
 const TAB_TITLES: Record<NavTab, string> = {
   chat: "Chat",
   providers: "Providers",
-  approvals: "Approval Center",
-  plugins: "Plugin Manager",
-  panels: "SDUI Panels",
+  approvals: "Approvals",
+  plugins: "Plugins",
+  panels: "Panels",
   settings: "Bots & Settings",
 };
 
-/* Theme choice: "system" follows prefers-color-scheme. Persisted under the
-   key the index.html bootstrap script reads ("kumo_ui_theme_choice_v1"); the
-   legacy "kumo_ui_theme_v1" value is honored as a fallback on first run. */
+/* Theme choice: defaults to "dark" to preserve the AoE + Binance palette.
+   Persisted under the key index.html reads ("kumo_ui_theme_choice_v1"). */
 const THEME_CHOICE_KEY = "kumo_ui_theme_choice_v1";
 const LEGACY_THEME_KEY = "kumo_ui_theme_v1";
 
@@ -49,7 +48,7 @@ function loadThemeChoice(): ThemeChoice {
   } catch {
     // Ignore storage errors
   }
-  return "system";
+  return "dark";
 }
 
 function saveThemeChoice(choice: ThemeChoice): void {
@@ -153,10 +152,11 @@ export default function App() {
     ? store.bots.find((b) => b.id === activeSession.bot_id) ?? null
     : null;
 
-  const handleCreateSession = () => {
-    if (!primaryBot) return;
+  const handleCreateSession = (botId?: string) => {
+    const targetId = botId ?? primaryBot?.id;
+    if (!targetId) return;
     navTouchedRef.current = true;
-    void store.createSession(primaryBot.id);
+    void store.createSession(targetId);
     switchToTab("chat");
     setMobileDrawerOpen(false);
   };
@@ -271,24 +271,27 @@ export default function App() {
       botId={primaryBot.id}
       name={primaryBot.name}
       appearance={primaryBot.appearance}
-      size={28}
+      size={26}
     />
-  ) : null;
+  ) : (
+    <span className="select-none font-semibold text-[15px] tracking-tight text-[#FFDF91]">
+      K
+    </span>
+  );
 
   // While the daemon is still connecting, show a neutral splash instead of
   // rendering the shell with empty data that flashes placeholder content.
   if (store.daemonMode === "connecting") {
     return (
-      <div className="flex h-full flex-col items-center justify-center gap-4 bg-canvas p-8 text-center">
-        <Loader2 className="h-8 w-8 animate-spin text-accent" strokeWidth={1.5} />
-        <div>
-          <p className="text-section font-semibold text-ink">Connecting to KumoBot…</p>
-          <p className="mt-1 text-ui text-ink-secondary">
-            Waiting for the local daemon (kumod)…
-          </p>
-          {store.connectStage ? (
-            <p className="mt-1 text-ui text-ink-secondary">{store.connectStage}</p>
-          ) : null}
+      <div className="kumo-backdrop flex h-full flex-col items-center justify-center p-6 text-center">
+        <div className="kumo-card flex flex-col items-center gap-3 px-8 py-6">
+          <Loader2 className="h-6 w-6 animate-spin text-accent" strokeWidth={1.6} />
+          <div>
+            <p className="text-body font-semibold text-ink">Connecting to daemon</p>
+            <p className="mt-1 text-meta text-ink-muted">
+              {store.connectStage || "Waiting for kumod..."}
+            </p>
+          </div>
         </div>
       </div>
     );
@@ -328,6 +331,7 @@ export default function App() {
           highlightSelection={activeTab === "chat"}
           onSelectSession={handleSelectSession}
           onCreateSession={handleCreateSession}
+          onManageBots={() => handleSelectTab("settings")}
         />
       }
       title={headerTitle}

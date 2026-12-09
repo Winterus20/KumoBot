@@ -43,7 +43,7 @@ export function InstallBanner({ mode, onInstall, onDismiss }: InstallBannerProps
         <button
           type="button"
           onClick={onInstall}
-          className="h-7 shrink-0 rounded-md bg-accent px-3 text-ui font-medium text-white transition-colors duration-[160ms] hover:bg-accent-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+          className="h-7 shrink-0 rounded-button bg-accent px-3 text-ui font-semibold text-accent-ink transition-colors duration-[140ms] hover:bg-accent-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
         >
           Install
         </button>

@@ -779,7 +779,7 @@ export function ProviderModelPicker({
               maxHeight: popoverCoords.maxHeight,
               zIndex: 80,
             }}
-            className="kumo-picker-popover glass-surface [--radius:20px] flex overflow-hidden"
+            className="kumo-picker-popover glass-surface [--radius:12px] flex overflow-hidden border-line-gold"
           >
             {/* Left Vertical Provider Rail (OpenBot style) */}
             <div className="flex w-[54px] shrink-0 flex-col items-center justify-between border-r border-line bg-surface-raised py-2 px-1.5">
@@ -1328,13 +1328,13 @@ export function ProviderModelPicker({
         onClick={() => setOpen((prev) => !prev)}
         className={
           isField
-            ? `flex h-11 w-full items-center justify-between gap-2 rounded-xl border border-line bg-surface-raised/70 dark:bg-surface-raised px-3 text-ui text-ink hover:bg-surface-raised dark:hover:bg-surface-raised focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50 transition-colors disabled:opacity-50 ${
-                open ? "border-line bg-surface-raised" : ""
+            ? `flex h-10 w-full items-center justify-between gap-2 rounded-button border border-line bg-surface-recessed px-3 text-ui text-ink hover:border-line-strong focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50 transition-colors disabled:opacity-50 ${
+                open ? "border-accent/60 bg-surface-raised" : ""
               }`
-            : `inline-flex h-7 max-w-[250px] items-center gap-1.5 rounded-full border px-2.5 text-ui transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50 disabled:opacity-50 ${
+            : `inline-flex h-7 max-w-[250px] items-center gap-1.5 rounded-button border px-2.5 text-meta font-medium transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50 disabled:opacity-50 ${
                 open
-                  ? "border-line bg-surface-raised text-ink"
-                  : "border-line bg-surface text-ink hover:border-line"
+                  ? "border-accent/60 bg-surface-raised text-ink"
+                  : "border-line bg-surface-recessed text-ink-secondary hover:border-line-strong hover:text-ink"
               }`
         }
       >

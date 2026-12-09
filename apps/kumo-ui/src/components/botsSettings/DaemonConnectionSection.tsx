@@ -2,10 +2,7 @@ import type { Dispatch, FormEvent, SetStateAction } from "react";
 import { RefreshCw, Server } from "lucide-react";
 import type { HealthResponse } from "../../generated";
 import type { DaemonMode } from "../../hooks/useKumoStore";
-import type {
-  ConnectionSettings,
-  DaemonProfile,
-} from "../../lib/storage";
+import type { ConnectionSettings, DaemonProfile } from "../../lib/storage";
 
 export function DaemonConnectionSection(props: {
   connectionSettings: ConnectionSettings;
@@ -33,16 +30,15 @@ export function DaemonConnectionSection(props: {
     onResetSyncCursor,
     onReconnectDaemon,
   } = props;
+
   return (
-    <section className="rounded-card border border-line bg-surface p-4 sm:p-5 space-y-4">
-      <div className="flex items-center justify-between gap-2">
+    <section className="kumo-card p-4 sm:p-5 space-y-4">
+      <div className="flex items-center justify-between gap-2 border-b border-line pb-3">
         <div className="flex items-center gap-2">
-          <Server className="h-4 w-4 text-accent" />
-          <h3 className="text-sm font-semibold text-ink">
-            kumod Daemon Connection
-          </h3>
+          <Server className="h-4 w-4 text-accent" strokeWidth={1.7} />
+          <h3 className="text-body font-semibold text-ink">Daemon</h3>
         </div>
-        <span className="text-meta font-mono text-ink-muted">
+        <span className="text-meta font-mono tabular-nums text-ink-muted">
           cursor #{eventCursor}
         </span>
       </div>
@@ -55,63 +51,62 @@ export function DaemonConnectionSection(props: {
               key={profile.id}
               type="button"
               onClick={() => handleSelectProfile(profile)}
-              className={`rounded-xl border p-2.5 text-left transition-colors ${
+              className={`rounded-button border p-2.5 text-left transition-colors ${
                 selected
                   ? "border-accent/50 bg-accent-soft"
-                  : "border-line hover:bg-surface-raised"
+                  : "border-line bg-surface-recessed/50 hover:bg-surface-raised"
               }`}
             >
               <div className="text-ui font-semibold text-ink">
                 {profile.label}
               </div>
               <div className="text-meta font-mono text-ink-muted truncate mt-0.5">
-                {profile.baseUrl || "same-origin (/api, /ws)"}
+                {profile.baseUrl || "same-origin"}
               </div>
             </button>
           );
         })}
       </div>
 
-      <form onSubmit={handleSaveProfileUrl} className="space-y-2">
+      <form onSubmit={handleSaveProfileUrl} className="space-y-1.5">
         <label className="block text-meta font-medium text-ink-secondary">
-          Active Base URL ({activeProfile.label}) — leave blank for Vite/Axum
-          same-origin
+          Base URL ({activeProfile.label})
         </label>
         <div className="flex gap-2">
           <input
             type="text"
             value={profileUrlInput}
             onChange={(e) => setProfileUrlInput(e.target.value)}
-            placeholder="http://127.0.0.1:7700 or https://vps.ts.net"
-            className="flex-1 rounded-lg border border-line bg-surface-raised px-3 py-1.5 text-ui font-mono text-ink focus:outline-none focus:ring-2 focus:ring-accent/40"
+            placeholder="http://127.0.0.1:8787"
+            className="kumo-input flex-1 rounded-input px-3 py-1.5 text-ui font-mono text-ink focus:outline-none"
           />
           <button
             type="submit"
-            className="rounded-lg bg-accent px-3 py-1.5 text-ui font-medium text-white hover:bg-accent-strong"
+            className="rounded-button bg-accent px-3 py-1.5 text-ui font-semibold text-accent-ink shadow-[inset_0_1px_0_rgba(255,255,255,0.28),0_1px_2px_rgba(0,0,0,0.35)] hover:bg-accent-strong"
           >
             Apply
           </button>
         </div>
       </form>
 
-      <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-line text-ui">
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-line text-ui">
         <div className="text-ink-muted font-mono text-meta">
           {daemonMode === "live" && health
-            ? `Connected v${health.version} (${health.status})`
-            : "Offline — daemon unreachable"}
+            ? `v${health.version} (${health.status})`
+            : "Offline"}
         </div>
         <div className="flex items-center gap-2">
           <button
             type="button"
             onClick={onResetSyncCursor}
-            className="rounded-lg border border-line px-2.5 py-1 text-meta font-medium text-ink-secondary hover:bg-surface-raised"
+            className="rounded-button border border-line bg-surface-raised px-2.5 py-1 text-meta font-medium text-ink-secondary hover:text-ink"
           >
             Reset Cursor
           </button>
           <button
             type="button"
             onClick={onReconnectDaemon}
-            className="inline-flex items-center gap-1 rounded-lg border border-line px-2.5 py-1 text-meta font-medium text-ink-secondary hover:bg-surface-raised"
+            className="inline-flex items-center gap-1 rounded-button border border-line bg-surface-raised px-2.5 py-1 text-meta font-medium text-ink-secondary hover:text-ink"
           >
             <RefreshCw className="h-3 w-3" />
             <span>Reconnect</span>

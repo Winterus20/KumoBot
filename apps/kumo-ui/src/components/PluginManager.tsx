@@ -109,18 +109,10 @@ export function PluginManager({
     .reverse();
 
   return (
-    <div className="p-4 sm:p-6 max-w-6xl mx-auto space-y-6">
+    <div className="p-4 sm:p-6 max-w-6xl mx-auto space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-base font-semibold tracking-tight text-ink">
-            Luau Plugin Manager
-          </h2>
-          <p className="text-ui text-ink-muted mt-0.5">
-            Sandboxed <code>mlua</code> plugins with <code>kumo.toml</code>{" "}
-            capability manifests and instant hot-reload.
-          </p>
-        </div>
-        <span className="rounded-lg border border-line bg-surface-raised px-3 py-1 text-ui font-mono text-ink-secondary">
+        <h2 className="text-section font-semibold text-ink">Plugins</h2>
+        <span className="rounded-button border border-line bg-surface px-3 py-1 text-meta font-mono tabular-nums text-ink-secondary">
           {plugins.filter((p) => p.status === "active").length} / {plugins.length}{" "}
           active
         </span>
@@ -128,10 +120,10 @@ export function PluginManager({
 
       {actionMsg && (
         <div
-          className={`flex items-center gap-2 rounded-xl border px-3.5 py-2.5 text-ui ${
+          className={`flex items-center gap-2 rounded-button border px-3.5 py-2.5 text-ui ${
             actionMsg.ok
-              ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-              : "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+              ? "border-[#0ECB81]/30 bg-[#0ECB81]/10 text-[#0ECB81]"
+              : "border-rose-500/30 bg-rose-500/10 text-rose-300"
           }`}
         >
           {actionMsg.ok ? (
@@ -144,7 +136,7 @@ export function PluginManager({
       )}
 
       {/* Plugin rows */}
-      <div className="rounded-card border border-line bg-surface divide-y divide-line overflow-hidden">
+      <div className="kumo-card divide-y divide-line overflow-hidden">
         {plugins.map((plugin) => {
           const statusMeta = STATUS_STYLES[plugin.status];
           const busy = busyPluginId === plugin.id;
@@ -327,14 +319,14 @@ export function PluginManager({
       </div>
 
       {/* Live plugin log stream */}
-      <section className="rounded-card border border-line bg-surface overflow-hidden">
+      <section className="kumo-card overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-2 border-b border-line px-4 py-3">
           <div className="flex items-center gap-2">
             <Terminal className="h-4 w-4 text-accent" />
-            <h3 className="text-sm font-semibold text-ink">
-              Live Plugin Log Stream
+            <h3 className="text-body font-semibold text-ink">
+              Plugin Logs
             </h3>
-            <span className="rounded bg-surface-raised px-1.5 py-0.5 text-meta font-mono text-ink-muted">
+            <span className="rounded bg-surface-raised px-1.5 py-0.5 text-meta font-mono tabular-nums text-ink-muted">
               {filteredLogs.length}
             </span>
           </div>
@@ -343,7 +335,7 @@ export function PluginManager({
             value={logPluginFilter}
             onChange={(e) => setLogPluginFilter(e.target.value)}
             aria-label="Filter logs by plugin"
-            className="rounded-lg border border-line bg-surface-raised px-2.5 py-1 text-ui text-ink-secondary focus:outline-none"
+            className="kumo-input rounded-input px-2.5 py-1 text-ui text-ink-secondary focus:outline-none"
           >
             <option value="all">All Plugins</option>
             {plugins.map((p) => (
@@ -354,7 +346,7 @@ export function PluginManager({
           </select>
         </div>
 
-        <div className="max-h-72 overflow-y-auto divide-y divide-line bg-surface-raised font-mono text-ui">
+        <div className="max-h-72 overflow-y-auto divide-y divide-line bg-surface-recessed font-mono text-ui">
           {filteredLogs.length === 0 ? (
             <div className="p-6 text-center text-ink-muted">
               No plugin log entries yet.

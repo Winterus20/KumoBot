@@ -8,7 +8,6 @@ import {
   ShieldAlert,
 } from "lucide-react";
 import type { ReactNode } from "react";
-import { GlassSurface } from "./GlassSurface";
 import type { NavTab } from "../lib/navTab";
 
 export interface RailBadge {
@@ -28,8 +27,6 @@ interface RailProps {
   badges?: Partial<Record<NavTab, RailBadge>>;
   /** Optional brand mark (bot avatar) shown at the top of the rail. */
   logo?: ReactNode;
-  /** Shows the PWA install action above Settings (hidden when running
-      installed or when the browser offers no install prompt). */
   installVisible?: boolean;
   onInstall?: () => void;
 }
@@ -44,12 +41,12 @@ const NAV_ITEMS: RailItem[] = [
 
 const SETTINGS_ITEM: RailItem = {
   id: "settings",
-  label: "Settings",
+  label: "Bots & Settings",
   icon: Settings,
 };
 
 const RAIL_BUTTON_BASE =
-  "relative flex h-9 w-9 shrink-0 items-center justify-center rounded-button transition-colors duration-[160ms] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent";
+  "relative flex h-9 w-9 shrink-0 items-center justify-center rounded-button transition-all duration-[140ms] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent";
 
 function RailButton({
   item,
@@ -66,8 +63,8 @@ function RailButton({
   const classes = [
     RAIL_BUTTON_BASE,
     active
-      ? "bg-accent-soft text-accent"
-      : "text-ink-muted hover:bg-ink/5 hover:text-ink",
+      ? "bg-[#29313D]/90 text-[#FFDF91] shadow-[inset_0_1px_0_rgba(255,223,145,0.16),0_1px_3px_rgba(0,0,0,0.4)] ring-1 ring-[#CDA351]/35"
+      : "text-[#9AA4B5] hover:bg-white/[0.06] hover:text-[#EAECEF]",
   ].join(" ");
 
   return (
@@ -79,14 +76,20 @@ function RailButton({
       onClick={() => onSelect(item.id)}
       className={classes}
     >
-      <Icon className="h-5 w-5" strokeWidth={1.5} aria-hidden />
+      {active && (
+        <span
+          aria-hidden
+          className="absolute -left-[9px] top-2 bottom-2 w-[2px] rounded-r bg-[#CDA351]"
+        />
+      )}
+      <Icon className="h-[18px] w-[18px]" strokeWidth={1.6} aria-hidden />
       {badge && badge.count > 0 && (
         <span
           className={
-            "absolute -right-1 -top-1 min-w-4 rounded-md px-1 text-center text-meta font-medium " +
+            "absolute -right-1 -top-1 min-w-4 rounded px-1 text-center text-[10px] leading-4 font-semibold tabular-nums shadow-sm " +
             (badge.tone === "amber"
-              ? "bg-amber-400/90 text-zinc-950"
-              : "bg-accent text-white")
+              ? "bg-[#CDA351] text-[#11141A]"
+              : "bg-[#29313D] text-[#EAECEF] border border-[#3A4352]")
           }
         >
           {badge.count > 99 ? "99+" : badge.count}
@@ -96,7 +99,7 @@ function RailButton({
   );
 }
 
-/** 52px icon rail - the single glass chrome surface of the shell. */
+/** 56px navigation rail anchored inside the Age of Empires window chrome. */
 export function Rail({
   activeTab,
   onSelectTab,
@@ -106,16 +109,18 @@ export function Rail({
   onInstall,
 }: RailProps) {
   return (
-    <GlassSurface
-      variant="chrome"
-      radius={0}
-      className="flex w-[52px] shrink-0 flex-col items-center gap-1 py-2"
-    >
-      <div className="flex h-9 w-9 items-center justify-center" title="KumoBot">
+    <div className="kumo-aoe-rail flex h-full w-[56px] shrink-0 flex-col items-center gap-1.5 py-2.5">
+      <div
+        className="flex h-9 w-9 items-center justify-center rounded-button border border-[#CDA351]/25 bg-[#181C29] shadow-[inset_0_1px_0_rgba(255,223,145,0.12),0_2px_6px_rgba(0,0,0,0.45)]"
+        title="KumoBot"
+      >
         {logo}
       </div>
+
+      <div className="my-1 h-px w-6 bg-white/10" aria-hidden />
+
       <nav
-        className="mt-1 flex flex-col items-center gap-1"
+        className="flex flex-col items-center gap-1.5"
         aria-label="Primary navigation"
       >
         {NAV_ITEMS.map((item) => (
@@ -128,7 +133,8 @@ export function Rail({
           />
         ))}
       </nav>
-      <div className="mt-auto flex flex-col items-center gap-1">
+
+      <div className="mt-auto flex flex-col items-center gap-1.5">
         {installVisible && onInstall && (
           <button
             type="button"
@@ -137,10 +143,10 @@ export function Rail({
             onClick={onInstall}
             className={
               RAIL_BUTTON_BASE +
-              " text-ink-muted hover:bg-ink/5 hover:text-ink"
+              " text-[#9AA4B5] hover:bg-white/[0.06] hover:text-[#EAECEF]"
             }
           >
-            <Download className="h-5 w-5" strokeWidth={1.5} aria-hidden />
+            <Download className="h-[18px] w-[18px]" strokeWidth={1.6} aria-hidden />
           </button>
         )}
         <RailButton
@@ -149,6 +155,6 @@ export function Rail({
           onSelect={onSelectTab}
         />
       </div>
-    </GlassSurface>
+    </div>
   );
 }

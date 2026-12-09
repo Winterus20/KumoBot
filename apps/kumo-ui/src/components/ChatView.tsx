@@ -314,7 +314,7 @@ function MessageBubble({
         }`}
       >
         {isUser ? (
-          <div className="rounded-card bg-accent px-4 py-3 text-chat text-white">
+          <div className="rounded-card border border-[#394A6B]/70 bg-[#242E42] px-4 py-2.5 text-chat text-[#EAECEF] shadow-[inset_0_1px_0_rgba(255,255,255,0.06),0_2px_6px_rgba(0,0,0,0.3)]">
             <div className="whitespace-pre-wrap break-words">{msg.content_text}</div>
           </div>
         ) : (
@@ -550,26 +550,27 @@ export function ChatView({
   if (!session) {
     return (
       <div className="flex-1 flex items-center justify-center p-8 sm:p-12">
-        <div className="max-w-md w-full rounded-card border border-line bg-surface p-8 text-center space-y-5">
+        <div className="kumo-card max-w-sm w-full p-7 text-center space-y-4">
           {primaryBot ? (
             <div className="mx-auto w-fit">
               <BotAvatar
                 botId={primaryBot.id}
                 name={primaryBot.name}
                 appearance={primaryBot.appearance}
-                size={56}
+                size={48}
               />
             </div>
           ) : (
-            <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-card border border-line bg-accent-soft" />
+            <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-card border border-accent/30 bg-accent-soft text-accent shadow-[inset_0_1px_0_rgba(255,223,145,0.14)]">
+              <MessageSquarePlus className="h-5 w-5" strokeWidth={1.6} aria-hidden />
+            </div>
           )}
           <div>
             <h2 className="text-section font-semibold text-ink">
-              Start a KumoBot Session
+              {primaryBot ? primaryBot.name : "New Session"}
             </h2>
-            <p className="text-ui leading-relaxed text-ink-secondary mt-2">
-              Select or create a session to chat with streaming Markdown, tool
-              calls, and synchronized approval gates.
+            <p className="text-ui text-ink-muted mt-1">
+              Select a session from the sidebar or start a new thread.
             </p>
           </div>
           {primaryBot && (
@@ -578,7 +579,7 @@ export function ChatView({
               size={36}
               onClick={() => onCreateSession(primaryBot.id)}
             >
-              <MessageSquarePlus className="h-4 w-4" strokeWidth={1.5} />
+              <MessageSquarePlus className="h-4 w-4" strokeWidth={1.7} />
               New session
             </Button>
           )}
@@ -589,15 +590,15 @@ export function ChatView({
 
   return (
     <div className="flex-1 min-h-0 flex flex-col">
-      {/* Quiet session chrome — airy, no heavy divider */}
-      <div className="shrink-0 px-5 sm:px-8 pt-1 pb-3 flex flex-wrap items-center justify-between gap-3">
+      {/* Structured session toolbar */}
+      <div className="shrink-0 border-b border-line bg-surface/55 px-4 sm:px-6 py-2.5 flex flex-wrap items-center justify-between gap-3">
         <div className="flex items-center gap-2.5 min-w-0">
-          <span className="text-chat font-semibold text-ink truncate">
+          <span className="text-body font-semibold text-ink truncate">
             {session.title}
           </span>
           {activeTargetBot && (
-            <span className="hidden md:inline-flex items-center gap-1.5 text-meta text-ink-secondary shrink-0">
-              <Cpu className="h-3.5 w-3.5 text-ink-muted" strokeWidth={1.5} />
+            <span className="hidden md:inline-flex items-center gap-1.5 rounded border border-line bg-surface-recessed px-2 py-0.5 text-meta text-ink-secondary shrink-0">
+              <Cpu className="h-3 w-3 text-accent" strokeWidth={1.6} />
               <span>{activeTargetBot.name}</span>
             </span>
           )}
@@ -749,11 +750,11 @@ export function ChatView({
         ref={threadRef}
         className="flex-1 min-h-0 overflow-y-auto px-4 sm:px-8 py-6"
       >
-        <div className="mx-auto w-full max-w-[680px] space-y-4">
+        <div className="mx-auto w-full max-w-[720px] space-y-4">
         {messages.length === 0 && !activeTurn && (
-          <div className="mt-10 rounded-card border border-dashed border-line bg-surface p-8 text-center text-ui leading-relaxed text-ink-muted">
-            Session ready. Send a prompt below to start streaming from{" "}
-            <span className="font-mono text-ink">
+          <div className="kumo-card mt-10 p-6 text-center text-ui text-ink-muted">
+            Ready — send a message to{" "}
+            <span className="font-medium text-ink">
               {sessionBot?.name ?? "primary bot"}
             </span>
             .
@@ -889,23 +890,21 @@ export function ChatView({
         </div>
       </div>
 
-      {/* Floating composer — the chat's single Liquid Glass surface (hero chrome) */}
+      {/* Grounded Elevation 2 composer deck */}
       <div
         className="shrink-0 px-4 pt-2 sm:px-8"
         style={{ paddingBottom: "max(1.25rem, env(safe-area-inset-bottom))" }}
       >
-        <div className="kumo-rise mx-auto w-full max-w-[680px]">
+        <div className="kumo-rise mx-auto w-full max-w-[720px]">
           {sendError && (
-            <div className="mb-3 rounded-card border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-ui text-rose-700 dark:text-rose-300">
+            <div className="mb-3 rounded-card border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-ui text-rose-300">
               {sendError}
             </div>
           )}
           <GlassSurface
             variant="floating"
-            radius={22}
-            specular
-            refraction
-            className="focus-within:ring-2 focus-within:ring-accent/40"
+            radius={12}
+            className="kumo-card-raised focus-within:border-accent/65 transition-colors"
           >
             <form
               className="p-3"
@@ -926,16 +925,16 @@ export function ChatView({
                 onKeyDown={handleKeyDown}
                 enterKeyHint="send"
                 aria-describedby="kumo-composer-hint"
-                placeholder="Message KumoBot…"
-                className="max-h-[168px] w-full resize-none overflow-hidden bg-transparent px-2.5 py-2 text-chat text-ink placeholder:text-ink-muted focus:outline-none max-sm:text-base"
+                placeholder="Write a message..."
+                className="max-h-[168px] w-full resize-none overflow-hidden bg-transparent px-2 py-1.5 text-chat text-ink placeholder:text-ink-muted focus:outline-none max-sm:text-base"
               />
-              <div className="flex items-center justify-between gap-2 pt-2 px-1">
+              <div className="mt-1.5 flex items-center justify-between gap-2 border-t border-line/70 pt-2.5 px-1">
                 <div className="flex items-center gap-2 min-w-0">
                   <select
                     value={selectedBotOverride || session.bot_id}
                     onChange={(e) => setSelectedBotOverride(e.target.value)}
                     aria-label="Target bot"
-                    className="h-9 max-w-[160px] truncate rounded-input border border-line bg-surface px-2.5 text-ui font-medium text-ink-secondary focus:outline-none focus-visible:ring-2 focus-visible:ring-accent sm:h-8 sm:max-w-[180px]"
+                    className="kumo-input h-8 max-w-[180px] truncate rounded-input px-2.5 text-meta font-medium text-ink-secondary focus:outline-none"
                   >
                     {bots.map((b) => (
                       <option key={b.id} value={b.id}>
@@ -949,7 +948,7 @@ export function ChatView({
                   id="kumo-composer-hint"
                   className="hidden min-w-0 truncate text-meta text-ink-muted lg:inline"
                 >
-                  Enter send · Shift+Enter newline · ↑ recall sent
+                  Enter to send · Shift+Enter newline
                 </span>
 
                 <div className="flex items-center gap-2">
@@ -970,12 +969,12 @@ export function ChatView({
                   )}
                   <Button
                     type="submit"
-                    variant="tonal"
-                    size={40}
+                    variant="primary"
+                    size={32}
                     disabled={sending || !input.trim() || Boolean(activeTurn)}
                   >
                     {sending ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.5} />
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" strokeWidth={1.8} />
                     ) : null}
                     {sending ? "Sending" : "Send"}
                   </Button>

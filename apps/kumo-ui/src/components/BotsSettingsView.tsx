@@ -1,5 +1,6 @@
 import { useState, type FormEvent } from "react";
 import {
+  ChevronRight,
   Crown,
   Loader2,
   Pencil,
@@ -122,6 +123,7 @@ export function BotsSettingsView({
   const [promotingBotId, setPromotingBotId] = useState<string | null>(null);
   const [updatingBotModelId, setUpdatingBotModelId] = useState<string | null>(null);
   const [botCardError, setBotCardError] = useState<string | null>(null);
+  const [botFilter, setBotFilter] = useState<"all" | "primary" | "worker">("all");
 
   // Write-only Vault key setter state (never stores or renders persisted raw secrets)
   const [vaultKeyName, setVaultKeyName] = useState("");
@@ -350,93 +352,153 @@ export function BotsSettingsView({
     }
   };
 
+  const primaryCount = bots.filter((b) => b.is_primary).length;
+  const workerCount = bots.length - primaryCount;
+  const filteredBots = bots.filter((b) => {
+    if (botFilter === "primary") return b.is_primary;
+    if (botFilter === "worker") return !b.is_primary;
+    return true;
+  });
+
   return (
-    <div className="p-4 sm:p-6 max-w-6xl mx-auto space-y-6">
-      {/* Section 1: Multi-Bot Roster */}
+    <div className="p-4 sm:p-6 max-w-6xl mx-auto space-y-5">
+      {/* Section 1: Binance-style Institutional Bot Roster */}
       <section className="space-y-3">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="text-base font-semibold tracking-tight text-ink">
-              Bot Roster & Primary Orchestrator
-            </h2>
-            <p className="text-ui text-ink-muted mt-0.5">
-              Configure Primary and Worker bot profiles with isolated models and
-              plugin allowlists.
-            </p>
-          </div>
-          <button
-            type="button"
-            onClick={openCreateModal}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3 py-1.5 text-ui font-medium text-white hover:bg-accent-strong transition-colors"
-          >
-            <Plus className="h-3.5 w-3.5" />
-            <span>Create Bot</span>
-          </button>
-        </div>
-
-        {/* Compact link to dedicated Providers tab */}
-        <div className="flex flex-wrap items-center justify-between gap-3 rounded-card border border-line bg-surface px-4 py-3 text-ui">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <Plug className="h-4 w-4 text-accent shrink-0" />
-            <div className="min-w-0">
-              <span className="font-semibold text-ink">
-                Connected Providers ({providerPrefs.connectedRails.length}):
-              </span>{" "}
-              <span className="text-ink-muted">
-                {providerPrefs.connectedRails.length > 0
-                  ? providerPrefs.connectedRails
-                      .map((id) => RAIL_DESCRIPTORS[id].shortName)
-                      .join(", ")
-                  : "None connected yet"}
-              </span>
-            </div>
-          </div>
-          <button
-            type="button"
-            onClick={onOpenProviders}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface-raised px-3 py-1.5 text-ui font-medium text-ink-secondary hover:border-accent/50 hover:text-accent shrink-0"
-          >
-            <Plug className="h-3.5 w-3.5" />
-            <span>Manage Providers &amp; Models</span>
-          </button>
-        </div>
-
         {botCardError && (
-          <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-ui text-rose-700 dark:text-rose-300">
+          <div className="rounded-card border border-rose-500/30 bg-rose-500/10 px-3.5 py-2 text-ui text-rose-300">
             {botCardError}
           </div>
         )}
 
-        <div className="rounded-card border border-line bg-surface divide-y divide-line overflow-hidden">
-          {bots.map((bot) => (
-            <article
-              key={bot.id}
-              className={`p-4 space-y-3 ${bot.is_primary ? "bg-accent-soft" : ""}`}
+        <div className="kumo-card overflow-hidden">
+          {/* Top bar: Binance underline tabs + right-aligned Providers link & New Bot action */}
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-line px-4 sm:px-5">
+            <div
+              role="tablist"
+              aria-label="Filter bots"
+              className="flex items-center gap-5"
             >
-              <div className="flex items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <BotAvatar
-                      botId={bot.id}
-                      name={bot.name}
-                      appearance={bot.appearance}
-                      size={28}
-                    />
-                    <h3 className="text-sm font-semibold text-ink">
-                      {bot.name}
-                    </h3>
-                    {bot.is_primary ? (
-                      <span className="inline-flex items-center gap-1 rounded-full bg-accent-soft text-accent border border-accent/30 px-2 py-0.5 text-meta font-semibold">
-                        <Crown className="h-3 w-3" />
-                        Primary Bot
-                      </span>
-                    ) : (
-                      <span className="rounded-full bg-surface-raised text-ink-secondary px-2 py-0.5 text-meta font-medium">
-                        {bot.role}
-                      </span>
+              {(
+                [
+                  { id: "all", label: "Bots", count: bots.length },
+                  { id: "primary", label: "Primary", count: primaryCount },
+                  { id: "worker", label: "Workers", count: workerCount },
+                ] as const
+              ).map((tab) => {
+                const active = botFilter === tab.id;
+                return (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setBotFilter(tab.id)}
+                    className={
+                      "relative flex h-12 items-center gap-1.5 text-ui font-semibold transition-colors " +
+                      (active
+                        ? "text-ink"
+                        : "text-ink-muted hover:text-ink-secondary")
+                    }
+                  >
+                    <span>{tab.label}</span>
+                    <span className="text-meta font-normal tabular-nums text-ink-muted">
+                      {tab.count}
+                    </span>
+                    {active && (
+                      <span
+                        aria-hidden
+                        className="absolute bottom-0 left-0 right-0 h-[2px] rounded-t bg-accent"
+                      />
                     )}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center gap-3 py-2">
+              <button
+                type="button"
+                onClick={onOpenProviders}
+                className="inline-flex items-center gap-1 text-meta font-medium text-ink-muted transition-colors hover:text-ink"
+              >
+                <Plug className="h-3.5 w-3.5 text-accent" />
+                <span>
+                  {providerPrefs.connectedRails.length > 0
+                    ? `${providerPrefs.connectedRails.length} Providers`
+                    : "Providers"}
+                </span>
+                <ChevronRight className="h-3.5 w-3.5" />
+              </button>
+
+              <button
+                type="button"
+                onClick={openCreateModal}
+                className="inline-flex h-8 items-center gap-1.5 rounded-button bg-accent px-3 text-ui font-semibold text-accent-ink shadow-[inset_0_1px_0_rgba(255,255,255,0.28),0_1px_2px_rgba(0,0,0,0.35)] transition-colors hover:bg-accent-strong"
+              >
+                <Plus className="h-3.5 w-3.5" strokeWidth={2.2} />
+                <span>New Bot</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Table column labels (desktop) */}
+          <div className="hidden md:grid md:grid-cols-[minmax(0,1.4fr)_minmax(0,1.15fr)_90px_minmax(0,0.9fr)_140px] items-center gap-3 border-b border-line bg-surface-recessed/55 px-4 sm:px-5 py-2 text-[11.5px] font-medium text-ink-muted">
+            <span>Name</span>
+            <span>Model</span>
+            <span>Depth</span>
+            <span>Plugins</span>
+            <span className="text-right">Action</span>
+          </div>
+
+          {/* Bot rows */}
+          <div className="divide-y divide-line">
+            {filteredBots.length === 0 ? (
+              <div className="px-5 py-8 text-center text-ui text-ink-muted">
+                No bots in this category.
+              </div>
+            ) : (
+              filteredBots.map((bot) => (
+                <article
+                  key={bot.id}
+                  className={
+                    "kumo-row grid grid-cols-1 md:grid-cols-[minmax(0,1.4fr)_minmax(0,1.15fr)_90px_minmax(0,0.9fr)_140px] items-start md:items-center gap-3 px-4 sm:px-5 py-3.5 " +
+                    (bot.is_primary ? "border-l-2 border-l-accent bg-accent-soft/35" : "")
+                  }
+                >
+                  {/* Identity */}
+                  <div className="flex items-start gap-3 min-w-0">
+                    <div className="mt-0.5 shrink-0">
+                      <BotAvatar
+                        botId={bot.id}
+                        name={bot.name}
+                        appearance={bot.appearance}
+                        size={32}
+                      />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <h3 className="truncate text-body font-semibold text-ink">
+                          {bot.name}
+                        </h3>
+                        {bot.is_primary ? (
+                          <span className="inline-flex items-center gap-1 rounded border border-accent/30 bg-accent-soft px-1.5 py-0.5 text-[11px] font-semibold text-accent">
+                            <Crown className="h-2.5 w-2.5" />
+                            Primary
+                          </span>
+                        ) : (
+                          <span className="rounded bg-surface-raised px-1.5 py-0.5 text-[11px] font-medium text-ink-secondary">
+                            {bot.role}
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-0.5 truncate text-meta text-ink-muted">
+                        {bot.system_prompt}
+                      </p>
+                    </div>
                   </div>
-                  <div className="mt-2 flex flex-wrap items-center gap-2">
+
+                  {/* Provider / Model */}
+                  <div className="min-w-0">
                     <ProviderModelPicker
                       variant="pill"
                       provider={bot.provider}
@@ -468,7 +530,7 @@ export function BotsSettingsView({
                             is_primary: null,
                             enabled_plugins: null,
                             max_delegation_depth: null,
-                          appearance: null,
+                            appearance: null,
                           });
                         } catch (err) {
                           setBotCardError(
@@ -481,61 +543,61 @@ export function BotsSettingsView({
                         }
                       }}
                     />
-                    <span className="text-meta font-mono text-ink-muted">
-                      depth {bot.max_delegation_depth}
-                    </span>
                   </div>
-                </div>
 
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => openEditModal(bot)}
-                    title="Edit bot settings"
-                    className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface px-2 py-1 text-meta font-medium text-ink-secondary hover:bg-surface-raised"
-                  >
-                    <Pencil className="h-3 w-3" />
-                    <span>Edit</span>
-                  </button>
-                  {!bot.is_primary && (
+                  {/* Delegation Depth */}
+                  <div className="text-meta font-mono tabular-nums text-ink-secondary">
+                    <span className="md:hidden text-ink-muted mr-1">depth:</span>
+                    L{bot.max_delegation_depth}
+                  </div>
+
+                  {/* Plugins */}
+                  <div className="flex flex-wrap items-center gap-1 min-w-0">
+                    {bot.enabled_plugins.length > 0 ? (
+                      bot.enabled_plugins.map((pid) => (
+                        <span
+                          key={pid}
+                          className="truncate max-w-full rounded border border-line bg-surface-recessed px-1.5 py-0.5 font-mono text-[11px] text-ink-secondary"
+                        >
+                          {pid}
+                        </span>
+                      ))
+                    ) : (
+                      <span className="text-meta text-ink-muted">—</span>
+                    )}
+                  </div>
+
+                  {/* Actions */}
+                  <div className="flex items-center md:justify-end gap-1.5 shrink-0">
                     <button
                       type="button"
-                      disabled={promotingBotId === bot.id}
-                      onClick={() => void handlePromotePrimary(bot.id)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-line bg-surface px-2.5 py-1 text-meta font-medium text-ink-secondary hover:border-accent/50 hover:text-accent"
+                      onClick={() => openEditModal(bot)}
+                      title="Edit bot"
+                      className="inline-flex h-7 items-center gap-1 rounded-button border border-line bg-surface-raised px-2.5 text-meta font-medium text-ink-secondary transition-colors hover:border-line-strong hover:text-ink"
                     >
-                      {promotingBotId === bot.id ? (
-                        <Loader2 className="h-3 w-3 animate-spin" />
-                      ) : (
-                        <Crown className="h-3 w-3" />
-                      )}
-                      <span>Primary</span>
+                      <Pencil className="h-3 w-3" />
+                      <span>Edit</span>
                     </button>
-                  )}
-                </div>
-              </div>
-
-              <p className="text-ui text-ink-secondary line-clamp-2">
-                {bot.system_prompt}
-              </p>
-
-              <div className="flex flex-wrap items-center gap-1.5 text-meta font-mono">
-                <span className="text-ink-muted">plugins:</span>
-                {bot.enabled_plugins.length > 0 ? (
-                  bot.enabled_plugins.map((pid) => (
-                    <span
-                      key={pid}
-                      className="rounded bg-surface-raised px-1.5 py-0.5 text-ink-secondary"
-                    >
-                      {pid}
-                    </span>
-                  ))
-                ) : (
-                  <span className="text-ink-muted">none</span>
-                )}
-              </div>
-            </article>
-          ))}
+                    {!bot.is_primary && (
+                      <button
+                        type="button"
+                        disabled={promotingBotId === bot.id}
+                        onClick={() => void handlePromotePrimary(bot.id)}
+                        className="inline-flex h-7 items-center gap-1 rounded-button border border-accent/35 bg-accent-soft px-2.5 text-meta font-medium text-accent transition-colors hover:bg-accent/20 disabled:opacity-50"
+                      >
+                        {promotingBotId === bot.id ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <Crown className="h-3 w-3" />
+                        )}
+                        <span>Primary</span>
+                      </button>
+                    )}
+                  </div>
+                </article>
+              ))
+            )}
+          </div>
         </div>
       </section>
 
@@ -817,7 +879,7 @@ export function BotsSettingsView({
                 <button
                   type="submit"
                   disabled={savingBotModal}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-accent px-3.5 py-1.5 font-medium text-white hover:bg-accent-strong disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 rounded-button bg-accent px-3.5 py-1.5 font-semibold text-accent-ink shadow-[inset_0_1px_0_rgba(255,255,255,0.28),0_1px_2px_rgba(0,0,0,0.35)] hover:bg-accent-strong disabled:opacity-50"
                 >
                   {savingBotModal && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
                   <span>{editingBotId ? "Save Changes" : "Create Bot"}</span>

@@ -3,26 +3,29 @@
 @import "./ui/glass.css";
 @custom-variant dark (&:where(.dark, .dark *));
 
-/* Token -> utility bridges (Tailwind v4). Values live in ui/tokens.css;
-   inline keeps utilities resolving the raw vars per element, so .dark on
-   <html> switches every mapped utility at once. */
+/* Token -> utility bridges (Tailwind v4). */
 @theme inline {
   --color-canvas: var(--canvas);
   --color-surface: var(--surface);
   --color-surface-raised: var(--surface-raised);
+  --color-surface-recessed: var(--surface-recessed);
+  --color-surface-hover: var(--surface-hover);
   --color-line: var(--border);
+  --color-line-strong: var(--border-strong);
+  --color-line-gold: var(--border-gold);
   --color-ink: var(--text-primary);
   --color-ink-secondary: var(--text-secondary);
   --color-ink-muted: var(--text-muted);
   --color-accent: var(--accent);
   --color-accent-strong: var(--accent-strong);
+  --color-accent-ink: var(--accent-ink);
   --color-accent-soft: var(--accent-soft);
 
   --radius-input: 6px;
-  --radius-button: 10px;
-  --radius-card: 14px;
-  --radius-floating: 20px;
-  --radius-composer: 22px;
+  --radius-button: 8px;
+  --radius-card: 10px;
+  --radius-floating: 12px;
+  --radius-composer: 12px;
 
   --text-meta: 12px;
   --text-meta--line-height: 16px;
@@ -30,7 +33,7 @@
   --text-ui--line-height: 18px;
   --text-body: 14px;
   --text-body--line-height: 20px;
-  --text-chat: 15px;
+  --text-chat: 14.5px;
   --text-chat--line-height: 22px;
   --text-section: 16px;
   --text-section--line-height: 24px;
@@ -51,24 +54,51 @@
   }
 
   body {
-    background-color: var(--canvas);
+    background-color: var(--backdrop-to);
+    color: var(--text-primary);
     font-family: var(--font-body);
-    letter-spacing: -0.011em;
+    font-size: 14px;
+    line-height: 1.45;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
   }
 
   h1,
   h2,
   h3 {
     font-family: var(--font-heading);
-    letter-spacing: -0.02em;
+    letter-spacing: -0.012em;
   }
 }
 
-/* Entry animation shared by chat surfaces (kept for Faz 2 consumers). */
+/* Subtle institutional scrollbar */
+* {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(132, 142, 156, 0.28) transparent;
+}
+
+*::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+*::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+*::-webkit-scrollbar-thumb {
+  border-radius: 3px;
+  background-color: rgba(132, 142, 156, 0.28);
+}
+
+*::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(132, 142, 156, 0.45);
+}
+
 @keyframes kumo-rise {
   from {
     opacity: 0;
-    transform: translateY(10px);
+    transform: translateY(6px);
   }
   to {
     opacity: 1;
@@ -77,7 +107,7 @@
 }
 
 .kumo-rise {
-  animation: kumo-rise 420ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: kumo-rise 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -92,7 +122,8 @@
 .kumo-markdown h4 {
   font-weight: 600;
   letter-spacing: -0.01em;
-  margin-top: 0.75em;
+  color: var(--text-primary);
+  margin-top: 0.85em;
   margin-bottom: 0.35em;
 }
 
@@ -109,8 +140,8 @@
 }
 
 .kumo-markdown p {
-  margin-top: 0.35em;
-  margin-bottom: 0.35em;
+  margin-top: 0.4em;
+  margin-bottom: 0.4em;
 }
 
 .kumo-markdown p:first-child {
@@ -140,32 +171,35 @@
 }
 
 .kumo-markdown blockquote {
-  margin: 0.5em 0;
-  border-left: 3px solid color-mix(in srgb, var(--accent) 50%, transparent);
+  margin: 0.55em 0;
+  border-left: 2px solid var(--accent);
   padding-left: 0.75rem;
-  opacity: 0.85;
+  color: var(--text-secondary);
 }
 
 .kumo-markdown code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: var(--font-code);
   font-size: 0.85em;
-  border-radius: 0.35rem;
+  border-radius: 4px;
   padding: 0.1rem 0.35rem;
-  background-color: rgb(113 113 122 / 0.15);
+  background-color: var(--surface-raised);
+  border: 1px solid var(--border);
 }
 
 .kumo-markdown pre {
-  margin: 0.6em 0;
+  margin: 0.65em 0;
   overflow-x: auto;
-  border-radius: 0.65rem;
+  border-radius: 8px;
   padding: 0.75rem 0.9rem;
-  background-color: rgb(9 9 11 / 0.92);
-  color: rgb(244 244 245);
-  border: 1px solid rgb(39 39 42);
+  background-color: var(--surface-recessed);
+  color: #eaecef;
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-recessed);
 }
 
 .kumo-markdown pre code {
   background-color: transparent;
+  border: none;
   padding: 0;
   font-size: 0.78rem;
   color: inherit;
@@ -173,21 +207,22 @@
 
 .kumo-markdown table {
   width: 100%;
-  margin: 0.6em 0;
+  margin: 0.65em 0;
   border-collapse: collapse;
-  font-size: 0.8rem;
+  font-size: 0.8125rem;
 }
 
 .kumo-markdown th,
 .kumo-markdown td {
-  border: 1px solid rgb(113 113 122 / 0.25);
-  padding: 0.35rem 0.6rem;
+  border: 1px solid var(--border);
+  padding: 0.4rem 0.65rem;
   text-align: left;
 }
 
 .kumo-markdown th {
   font-weight: 600;
-  background-color: rgb(113 113 122 / 0.1);
+  background-color: var(--surface-raised);
+  color: var(--text-primary);
 }
 
 .kumo-markdown a {
@@ -199,7 +234,7 @@
 @keyframes kumo-picker-in {
   from {
     opacity: 0;
-    transform: translateY(-4px) scale(0.98);
+    transform: translateY(-4px) scale(0.99);
   }
   to {
     opacity: 1;
@@ -208,7 +243,7 @@
 }
 
 .kumo-picker-popover {
-  animation: kumo-picker-in 150ms cubic-bezier(0.16, 1, 0.3, 1) both;
+  animation: kumo-picker-in 130ms cubic-bezier(0.16, 1, 0.3, 1) both;
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -219,7 +254,7 @@
 
 .kumo-picker-scroll {
   scrollbar-width: thin;
-  scrollbar-color: rgb(161 161 170 / 0.35) transparent;
+  scrollbar-color: rgba(132, 142, 156, 0.3) transparent;
 }
 
 .kumo-picker-scroll::-webkit-scrollbar {
@@ -227,31 +262,27 @@
 }
 
 .kumo-picker-scroll::-webkit-scrollbar-thumb {
-  border-radius: 9999px;
-  background-color: rgb(161 161 170 / 0.35);
+  border-radius: 3px;
+  background-color: rgba(132, 142, 156, 0.3);
 }
 
-/* Tab-switch view transitions: subtle cross-fade + rise on the root snapshot.
-   JS guards prefers-reduced-motion too; this CSS block is the second wall. */
 ::view-transition-old(root) {
-  animation: kumo-vt-out 160ms ease-in both;
+  animation: kumo-vt-out 120ms ease-in both;
 }
 
 ::view-transition-new(root) {
-  animation: kumo-vt-in 220ms ease-out both;
+  animation: kumo-vt-in 160ms ease-out both;
 }
 
 @keyframes kumo-vt-out {
   to {
     opacity: 0;
-    transform: translateY(4px);
   }
 }
 
 @keyframes kumo-vt-in {
   from {
     opacity: 0;
-    transform: translateY(8px);
   }
 }
 
@@ -262,7 +293,6 @@
   }
 }
 
-/* Installed PWA window: keep chrome clear of notch / gesture areas. */
 @media (display-mode: standalone) {
   body {
     padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px)
