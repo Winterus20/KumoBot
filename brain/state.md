@@ -71,6 +71,7 @@
 2. **Sözleşmeleri Ayrıştırma:** Kalan çekirdek sözleşmeleri (`kumo-proto`, SQLite deposu, `kumo.*` Luau Host API, override kanca pipeline) gerektikçe `brain/specs/` altında sürümlenmiş ve `locked` belgelere ayırmak; kullanım ölçeri bu adımda [specs/usage-meter.md](specs/usage-meter.md) ile örneklendi.
 3. **Açık Tasarım Kararlarını Kapatma:** [10-kararsiz-konular.md](../docs/10-kararsiz-konular.md) ve [07-acik-basliklar.md](../docs/07-acik-basliklar.md) içindeki kalan başlıkları (Mobil v1 stratejisi: Telegram/PWA vs native Tauri Mobile + push relay; v1 sonrası Wasmtime/WIT zamanlaması) karara bağlayıp yeni ADR'lara dönüştürmek. Mobil/native kabuk veya SDUI-dışı zengin panel kararı açılırsa [research/nsh-native-shell-fit.md](research/nsh-native-shell-fit.md) aday listesine alınır (v0.1'de bağlanmaz).
 4. ~~**Liquid Glass Faz Planının Onayı:**~~ **TAMAMLANDI (2026-12-08):** Faz 0-4 uygulandı — [log/2026-12-08-liquid-glass-fazlar.md](log/2026-12-08-liquid-glass-fazlar.md); glass kit CSS'e indi, UI ~21k satıra düştü (NSH/Leptos göç tetikleyicileri için ölçüm noktası gerçekleşti).
+5. **Sohbet UI (opsiyonel, araştırma sonrası):** [research/openbot-chat-ui.md](research/openbot-chat-ui.md) dilimlerinden hangilerinin `ChatView` refactor’una gireceği (satır/body ayrımı, stick-to-bottom, streaming’i mesaj satırında büyütme, queue/approval kartları) henüz kararlaşmamış — uygulama ADR’siz başlamamalı.
 
 ---
 
@@ -78,6 +79,7 @@
 
 - [2026-12-09 — Üretim Mock'u ve UI Demo Modu Kaldırma](log/2026-12-09-mock-ve-demo-kaldirma.md): `ProviderKind::Mock` + `--mock-llm` + sessiz fallback silindi (`MockProvider` test-util'e), UI demo/rail kaldırıldı (`offline` modu), migration v7; workspace 383/0, clippy/UI build exit 0.
 - [2026-12-08 — Native Shell (nsh.dev) Fit Analizi](log/2026-12-08-nsh-fit-analysis.md): nsh.dev (Rust UI + TSX, 8 platform, imzalı dinamik UI) eklenti dili/MCP kapısı değil; imzalı zengin panel, post-PWA native istemci ve isteğe bağlı TUI/ana-kabuk adayı olarak belgelendi. Ayrıntı: [research/nsh-native-shell-fit.md](research/nsh-native-shell-fit.md).
+- [2026-12-08 — OpenBot Sohbet UI Araştırması](log/2026-12-08-openbot-chat-ui-arastirma.md): `nightly-labs/openbot` conversation pane kaynak kodundan haritalandı (UI paketi + renderer wiring, zengin timeline modeli, virtualizer, streaming reveal, composer/queue/threads); ayrıntı [research/openbot-chat-ui.md](research/openbot-chat-ui.md).
 - [2026-12-08 — Web'i uygulama gibi gösterme](log/2026-12-08-web-app-shell.md): PWA install istemi (Rail + banner, iOS yönergesi), standalone algısı + safe-area, Ctrl+Alt+N/Esc kısayolları + Settings listesi, sekme/oturum kalıcılığı (`kumo_ui_nav_v1`), View Transition sekme geçişleri; build exit 0 (JS gzip 214.28 KB).
 
 - [2026-12-08 — Liquid Glass Faz 0-4 uygulaması](log/2026-12-08-liquid-glass-fazlar.md): Team ile CSS glass foundation + opak içerik + palet; WebGL kiti/@ui-sdk kaldırıldı; build 211.6 KB gzip, clippy yeşil, cargo test 256/4 (Windows önceden-var hatalar).
