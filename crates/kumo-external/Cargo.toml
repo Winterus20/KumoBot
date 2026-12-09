@@ -1,0 +1,23 @@
+[package]
+name = "kumo-external"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "External ACP/CLI agent runners (ACP stdio JSON-RPC and official Copilot SDK) for KumoBot"
+
+[dependencies]
+kumo-proto = { workspace = true }
+kumo-store = { workspace = true }
+kumo-security = { workspace = true }
+kumo-provider = { workspace = true }
+tokio = { workspace = true }
+reqwest = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+async-trait = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+copilot-sdk = { workspace = true }
+
+[dev-dependencies]
+uuid = { workspace = true }

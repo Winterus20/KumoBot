@@ -31,13 +31,21 @@ import type {
   ProviderSetupStep,
   ProviderModelInfo,
   ProviderTestRequest,
+  ProviderUsageSummary,
+  QuotaWindowSummary,
+  TelemetrySummary,
   ProviderTestResponse,
   UpdateBotRequest,
   WireProtocol,
 } from "../generated";
 import type { ProviderPreferences } from "../lib/storage";
-import { ProviderLogo, type ProviderRailId } from "./ProviderLogo";
-import { clearProviderModelCache } from "./ProviderModelPicker";
+import { ProviderLogo } from "./ProviderLogo";
+import type { ProviderRailId } from "../lib/providerRailId";
+import { clearProviderModelCache } from "../lib/providerModelCache";
+import { InstallProgressBar } from "./providers/InstallProgressBar";
+import { QuotaBar } from "./providers/QuotaBar";
+import { AUTH_LABELS, formatCliVersion } from "./providers/providerCardMeta";
+
 import {
   buildSelectionPayload,
   formatContextWindow,
@@ -87,82 +95,90 @@ interface ProvidersViewProps {
     payload: ProviderTestRequest
   ) => Promise<ProviderTestResponse>;
   onUpdateBot: (botId: string, payload: UpdateBotRequest) => Promise<BotProfile>;
-}
-
-const AUTH_LABELS: Record<ProviderCatalogEntry["auth_kind"], string> = {
-  api_key: "API Key",
-  acp_cli: "ACP CLI",
-  copilot_sdk: "Copilot SDK",
-  none: "Local",
-};
-
-function formatCliVersion(version: string): string {
-  return version.startsWith("v") ? version : `v${version}`;
-}
-
-/**
- * Live install/update progress for a card. The daemon runs the installer as
- * one blocking command and offers no byte-level progress, so the bar uses an
- * eased elapsed-time estimate (asymptotic, capped below 100%) and always
- * states the elapsed seconds — that way it reads as an estimate, never as
- * fake precision, and "can take a minute on a slow connection" stays honest.
- * The text is live ticked (1s) while the operation runs; CSS animates width.
- */
-function InstallProgressBar(props: {
-  action: "install" | "update";
-  startedAt: number;
-}) {
-  const [elapsedMs, setElapsedMs] = useState(() =>
-    Math.max(0, Date.now() - props.startedAt)
-  );
-  useEffect(() => {
-    const id = window.setInterval(() => {
-      setElapsedMs(Math.max(0, Date.now() - props.startedAt));
-    }, 1000);
-    return () => window.clearInterval(id);
-  }, [props.startedAt]);
-
-  const elapsedSec = Math.floor(elapsedMs / 1000);
-  // Eased estimate: quick early rise, asymptotic approach to the cap (~60s
-  // median install). install_cli itself enforces a 150s daemon timeout.
-  const pct = Math.min(95, Math.round(100 * (1 - Math.exp(-elapsedSec / 35))));
-  const verb = props.action === "update" ? "Updating" : "Installing";
-  return (
-    <div
-      className="rounded-xl border border-line bg-surface-raised px-3 py-2.5"
-      role="status"
-      aria-live="polite"
-    >
-      <div className="flex items-center justify-between gap-2 text-meta">
-        <span className="font-medium text-ink-secondary">
-          {verb} CLI… {pct}%
-        </span>
-        <span className="text-ink-muted tabular-nums">
-          {elapsedSec}s elapsed
-        </span>
-      </div>
-      <div
-        className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-line"
-        role="progressbar"
-        aria-valuenow={pct}
-        aria-valuemin={0}
-        aria-valuemax={100}
-      >
-        <div
-          className="h-full rounded-full bg-accent transition-[width] duration-1000 ease-linear"
-          style={{ width: `${pct}%` }}
-        />
-      </div>
-      <p className="mt-1 text-meta text-ink-muted">
-        The daemon is running the installer; this is an elapsed-time estimate
-        (percent updates as time passes). On a slow connection this can take
-        a minute.
-      </p>
-    </div>
-  );
+  telemetry: TelemetrySummary;
+  onRefreshUsage: () => Promise<void>;
 }
 
 type ModelFilterMode = "all" | "free" | "selected";
+
+const QUOTA_WINDOW_LABELS_TR: Record<string, string> = {
+  plan: "Plan kotası",
+  free: "Ücretsiz kota",
+  wallet: "Cüzdan bakiyesi",
+  "5h": "5 saatlik",
+  weekly: "Haftalık",
+  monthly: "Aylık",
+  credits: "AI kredileri",
+  session_credits: "Bu oturumun kredisi",
+  requests: "Bugünkü istekler",
+  quota: "Kota",
+};
+
+function quotaWindowLabel(label: string): string {
+  return QUOTA_WINDOW_LABELS_TR[label] ?? label;
+}
+
+function quotaWindowBarPct(window: QuotaWindowSummary): number | null {
+  if (window.remaining_percentage !== null) return window.remaining_percentage;
+  if (window.used !== null && window.size !== null && window.size > 0) {
+    return ((window.size - window.used) / window.size) * 100;
+  }
+  return null;
+}
+
+function formatQuotaWindowValue(window: QuotaWindowSummary): string {
+  const usedSize =
+    window.used !== null && window.size !== null
+      ? window.label === "requests"
+        ? `${window.used.toLocaleString()} / ${window.size.toLocaleString()} istek`
+        : window.label === "credits" || window.label === "session_credits"
+          ? `${window.used.toLocaleString()} / ${window.size.toLocaleString()} kredi`
+          : `${window.used.toLocaleString()} / ${window.size.toLocaleString()}`
+      : null;
+  if (window.is_unlimited) {
+    return usedSize ? `Sınırsız kota · ${usedSize}` : "Sınırsız kota";
+  }
+  if (window.remaining_percentage !== null) {
+    const pct = `%${window.remaining_percentage.toFixed(0)} kota kaldı`;
+    return usedSize ? `${pct} · ${usedSize}` : pct;
+  }
+  return usedSize ?? "";
+}
+
+function formatResetAt(raw: string): string {
+  const date = new Date(raw);
+  if (Number.isNaN(date.getTime())) return raw;
+  try {
+    return new Intl.DateTimeFormat("tr-TR", {
+      day: "numeric",
+      month: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+    }).format(date);
+  } catch {
+    return raw;
+  }
+}
+
+function formatObservedAt(raw: string): { text: string; stale: boolean } | null {
+  const date = new Date(raw);
+  if (Number.isNaN(date.getTime())) return null;
+  const diffMs = Math.max(0, Date.now() - date.getTime());
+  const diffSec = Math.floor(diffMs / 1000);
+  if (diffSec < 30) return { text: "az önce güncellendi", stale: false };
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return { text: `${diffMin} dk önce güncellendi`, stale: false };
+  const diffHours = Math.floor(diffMin / 60);
+  if (diffHours < 24) return { text: `${diffHours} sa önce güncellendi`, stale: false };
+  const diffDays = Math.floor(diffHours / 24);
+  return { text: `${diffDays} gün önce güncellendi`, stale: true };
+}
+
+function usageIsExhausted(usage: ProviderUsageSummary): boolean {
+  return usage.windows.some(
+    (w) => w.remaining_percentage !== null && w.remaining_percentage <= 0
+  );
+}
 
 export function ProvidersView({
   providers,
@@ -178,6 +194,8 @@ export function ProvidersView({
   onListProviderModels,
   onTestProvider,
   onUpdateBot,
+  telemetry,
+  onRefreshUsage,
 }: ProvidersViewProps) {
   const [expandedRails, setExpandedRails] = useState<Record<string, boolean>>({});
   const [connectingRail, setConnectingRail] = useState<ProviderRailId | null>(null);
@@ -210,6 +228,7 @@ export function ProvidersView({
     useState<ProviderRailId | null>(null);
   const [applyingModelKey, setApplyingModelKey] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [usageRefreshing, setUsageRefreshing] = useState(false);
   const [installingRail, setInstallingRail] = useState<ProviderRailId | null>(
     null
   );
@@ -480,6 +499,28 @@ export function ProvidersView({
     [connectedList]
   );
 
+  // Usage rows only count for rails that are currently connected; a row for a
+  // disconnected rail (or no rows at all) hides the whole usage section.
+  const usageProviders = useMemo<ProviderUsageSummary[]>(() => {
+    if (!telemetry?.providers?.length) return [];
+    const byRail = new Map(telemetry.providers.map((row) => [row.rail_id, row] as const));
+    return connectedList
+      .map((id) => byRail.get(id))
+      .filter((row): row is ProviderUsageSummary => Boolean(row));
+  }, [telemetry, connectedList]);
+
+  const handleRefreshUsage = async () => {
+    if (!onRefreshUsage || usageRefreshing) return;
+    setUsageRefreshing(true);
+    try {
+      await onRefreshUsage();
+    } catch {
+      // Refresh failures keep the last known telemetry on screen.
+    } finally {
+      setUsageRefreshing(false);
+    }
+  };
+
   const [installProgressByRail, setInstallProgressByRail] = useState<
     Record<string, { action: "install" | "update"; startedAt: number }>
   >({});
@@ -604,7 +645,7 @@ export function ProvidersView({
       return;
     }
 
-    // If CLI/SDK/Mock or already has a Vault key, connect right away and load models!
+    // If CLI/SDK or already has a Vault key, connect right away and load models!
     if (desc.authKind !== "api_key" || cat?.has_vault_key) {
       void (async () => {
         setConnectBusy(true);
@@ -788,6 +829,155 @@ export function ProvidersView({
           <span>{connectedList.length} connected</span>
         </div>
       </div>
+
+      {usageProviders.length > 0 && (
+        <section aria-label="Kullanım ve limitler" className="space-y-3">
+          <div className="flex items-center justify-between gap-3">
+            <h3 className="text-ui font-semibold uppercase tracking-wider text-ink-muted">
+              <button
+                type="button"
+                onClick={() => void handleRefreshUsage()}
+                aria-label="Kullanım ve limitleri yenile"
+                className="inline-flex cursor-pointer items-center gap-1.5 uppercase tracking-wider hover:text-ink"
+              >
+                Kullanım ve Limitler
+                {usageRefreshing ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <RefreshCw className="h-3.5 w-3.5" />
+                )}
+              </button>
+            </h3>
+            <button
+              type="button"
+              onClick={() => void handleRefreshUsage()}
+              disabled={usageRefreshing}
+              aria-label="Kullanımı yenile"
+              className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-1.5 text-ui font-medium text-ink-secondary hover:text-ink disabled:opacity-50"
+            >
+              {usageRefreshing ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" />
+              )}
+              <span>Yenile</span>
+            </button>
+          </div>
+
+          <div className="rounded-card border border-line bg-surface divide-y divide-line overflow-hidden">
+            {usageProviders.map((usage) => {
+              const railId = usage.rail_id as ProviderRailId;
+              const desc = RAIL_DESCRIPTORS[railId];
+              const exhausted = usageIsExhausted(usage);
+              const observed = usage.observed_at
+                ? formatObservedAt(usage.observed_at)
+                : null;
+              const hasLocalUsage =
+                usage.total_prompt_tokens + usage.total_completion_tokens > 0 ||
+                usage.estimated_cost_usd !== null;
+              return (
+                <div key={usage.rail_id} className="space-y-3 px-4 py-3.5">
+                  <div className="flex items-start gap-3">
+                    <div className="grid h-10 w-10 shrink-0 place-items-center rounded-xl border border-line bg-surface-raised text-ink">
+                      <ProviderLogo rail={railId} className="h-5 w-5" />
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-sm font-semibold text-ink">
+                          {desc?.name ?? usage.rail_id}
+                        </span>
+                        <span
+                          className={`rounded-full px-2 py-0.5 text-meta font-medium ${
+                            exhausted
+                              ? "bg-rose-500/12 text-rose-700 dark:text-rose-300"
+                              : "bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                          }`}
+                        >
+                          {exhausted ? "Limit dolu" : "Bağlı"}
+                        </span>
+                        {usage.estimated && (
+                          <span
+                            className="rounded-full bg-amber-500/12 px-2 py-0.5 text-meta font-medium text-amber-700 dark:text-amber-300"
+                            title="Değerler sağlayıcıdan değil, yerel kayıtlardan türetilen tahminlerdir."
+                          >
+                            (~est)
+                          </span>
+                        )}
+                      </div>
+                      {observed && (
+                        <div
+                          className={`mt-0.5 text-meta ${
+                            observed.stale ? "text-ink-muted/60" : "text-ink-muted"
+                          }`}
+                        >
+                          {observed.text}
+                        </div>
+                      )}
+                    </div>
+                  </div>
+
+                  {usage.windows.length === 0 ? (
+                    <p className="text-ui text-ink-muted">
+                      Limit bilinmiyor — yerel kullanım gösteriliyor
+                    </p>
+                  ) : (
+                    <div className="space-y-3">
+                      {usage.windows.map((quotaWindow) => {
+                        const barPct = quotaWindowBarPct(quotaWindow);
+                        const value = formatQuotaWindowValue(quotaWindow);
+                        const label = quotaWindowLabel(quotaWindow.label);
+                        return (
+                          <div key={quotaWindow.label}>
+                            <div className="flex flex-wrap items-baseline justify-between gap-2 text-ui">
+                              <span className="font-medium text-ink-secondary">
+                                {label}
+                              </span>
+                              {value && (
+                                <span className="tabular-nums text-ink">{value}</span>
+                              )}
+                            </div>
+                            {barPct !== null && (
+                              <QuotaBar pct={barPct} label={label} />
+                            )}
+                            {quotaWindow.reset_at && (
+                              <div className="mt-1 text-meta text-ink-muted">
+                                Sıfırlanma: {formatResetAt(quotaWindow.reset_at)}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {(hasLocalUsage ||
+                    usage.wallet_usd !== null ||
+                    usage.today_requests !== null) && (
+                    <div className="space-y-1 text-meta text-ink-muted">
+                      {hasLocalUsage && (
+                        <div className="tabular-nums">
+                          {`${usage.total_prompt_tokens.toLocaleString()} in / ${usage.total_completion_tokens.toLocaleString()} out tok · `}
+                          {usage.estimated_cost_usd !== null
+                            ? `tahmini $${usage.estimated_cost_usd.toFixed(4)}`
+                            : "fiyat bilinmiyor"}
+                        </div>
+                      )}
+                      {usage.wallet_usd !== null && (
+                        <div className="tabular-nums">
+                          Cüzdan bakiyesi: ${usage.wallet_usd.toFixed(2)}
+                        </div>
+                      )}
+                      {usage.today_requests !== null && (
+                        <div>Bugün {usage.today_requests.toLocaleString()} istek</div>
+                      )}
+                    </div>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
 
       {statusNotice && (
         <div className="flex items-center justify-between gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 text-ui text-emerald-700 dark:text-emerald-300">

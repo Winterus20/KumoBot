@@ -1,0 +1,20 @@
+[package]
+name = "kumo-security"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Encrypted secret vault and idempotent approval gate for KumoBot"
+
+[dependencies]
+kumo-proto = { workspace = true }
+kumo-store = { workspace = true }
+chacha20poly1305 = { workspace = true }
+argon2 = { workspace = true }
+rand = { workspace = true }
+base64 = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+uuid = { workspace = true }
+chrono = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }

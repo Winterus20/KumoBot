@@ -36,6 +36,17 @@ try {
         pnpm --dir apps/kumo-ui build
     }
 
+    # The generated TypeScript bindings under apps/kumo-ui/src/generated are
+    # frozen: cargo test -p kumo-proto (run via --workspace above) rewrites
+    # them, so fail the gate if that tree drifts from git (staged or not).
+    Invoke-CheckedStep -Label "generated drift check (kumo-proto frozen)" -Command {
+        $drift = git status --porcelain -- apps/kumo-ui/src/generated
+        if ($drift) {
+            Write-Host $drift
+            exit 1
+        }
+    }
+
     Write-Host "All checks passed." -ForegroundColor Green
 }
 finally {

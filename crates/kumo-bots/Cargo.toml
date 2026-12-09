@@ -1,0 +1,14 @@
+[package]
+name = "kumo-bots"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Multi-bot profiles, Primary Bot orchestration, and roster notifications for KumoBot"
+
+[dependencies]
+kumo-proto = { workspace = true }
+kumo-provider = { workspace = true }
+kumo-store = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }

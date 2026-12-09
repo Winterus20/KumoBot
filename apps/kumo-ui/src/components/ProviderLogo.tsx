@@ -1,13 +1,5 @@
 import type { SVGProps } from "react";
-
-export type ProviderRailId =
-  | "token_harbor"
-  | "acp_opencode"
-  | "acp_antigravity"
-  | "copilot_sdk"
-  | "open_ai_compat"
-  | "anthropic"
-  | "mock";
+import type { ProviderRailId } from "../lib/providerRailId";
 
 interface ProviderLogoProps extends Omit<SVGProps<SVGSVGElement>, "children"> {
   rail: ProviderRailId;
@@ -125,25 +117,5 @@ export function ProviderLogo({ rail, className, ...props }: ProviderLogoProps) {
         </svg>
       );
 
-    case "mock":
-      // Flask / test mark
-      return (
-        <svg
-          xmlns="http://www.w3.org/2000/svg"
-          viewBox="0 0 24 24"
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="1.9"
-          strokeLinecap="round"
-          strokeLinejoin="round"
-          aria-hidden="true"
-          className={className}
-          {...props}
-        >
-          <path d="M9 3h6" />
-          <path d="M10 3v5.5L5.2 17.6A2 2 0 0 0 7 20.5h10a2 2 0 0 0 1.8-2.9L14 8.5V3" />
-          <path d="M7.5 15h9" />
-        </svg>
-      );
   }
 }

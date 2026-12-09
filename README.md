@@ -15,9 +15,6 @@ Tarih: 2026-12-07
 # Web UI'yi derler ve kumod'u http://127.0.0.1:8787 üzerinde başlatır
 .\scripts\dev.ps1
 
-# Çevrimdışı test/deneme için mock LLM ile başlatma
-.\scripts\dev.ps1 -MockLlm
-
 # Tam doğrulama paketi (cargo test + cargo clippy -D warnings + kumo-ui build)
 .\scripts\check.ps1
 ```

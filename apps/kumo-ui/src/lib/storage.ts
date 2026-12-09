@@ -1,6 +1,7 @@
 import type { WireProtocol } from "../generated";
-import type { ProviderRailId } from "../components/ProviderLogo";
-import type { NavTab } from "../ui/Rail";
+import type { ProviderRailId } from "./providerRailId";
+import { PROVIDER_RAIL_ORDER } from "./providerModels";
+import type { NavTab } from "./navTab";
 
 export type ThemeMode = "dark" | "light";
 
@@ -173,8 +174,10 @@ export function loadProviderPreferences(): ProviderPreferences {
     const parsed = JSON.parse(raw) as Partial<ProviderPreferences>;
     return {
       initialized: Boolean(parsed.initialized),
+      // Drop rail ids removed in newer builds (persisted prefs may still
+      // carry them); unknown ids would break descriptor lookups.
       connectedRails: Array.isArray(parsed.connectedRails)
-        ? parsed.connectedRails
+        ? parsed.connectedRails.filter((id) => PROVIDER_RAIL_ORDER.includes(id))
         : [],
       selectedModelsByRail:
         parsed.selectedModelsByRail && typeof parsed.selectedModelsByRail === "object"

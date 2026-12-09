@@ -33,10 +33,6 @@ struct KumodArgs {
     #[arg(long, env = "KUMO_WORKSPACE_DIR", default_value = ".")]
     workspace_dir: PathBuf,
 
-    /// Register deterministic MockProvider for offline testing without live LLM API keys.
-    #[arg(long, env = "KUMO_MOCK_LLM")]
-    mock_llm: bool,
-
     /// Maximum tool-call iterations the agent loop may take within a single turn
     /// before it stops with a loop-breaker error.
     #[arg(long, env = "KUMO_MAX_ITERATIONS", default_value_t = 25)]
@@ -113,7 +109,6 @@ async fn main() -> Result<()> {
         plugins_dir: args.plugins_dir,
         ui_dist: Some(args.ui_dist),
         workspace_dir: args.workspace_dir,
-        mock_llm: args.mock_llm,
         auto_approve_builtin_plugins: true,
         master_key: None,
         max_iterations: args.max_iterations,
@@ -151,7 +146,6 @@ mod tests {
         let default_args = KumodArgs::try_parse_from(["kumod"]).unwrap();
         assert_eq!(default_args.host, "127.0.0.1");
         assert_eq!(default_args.port, 8787);
-        assert!(!default_args.mock_llm);
 
         let custom = KumodArgs::try_parse_from([
             "kumod",
@@ -165,7 +159,6 @@ mod tests {
             "./var/plugins",
             "--ui-dist",
             "./var/dist",
-            "--mock-llm",
         ])
         .unwrap();
         assert_eq!(custom.host, "0.0.0.0");
@@ -173,7 +166,6 @@ mod tests {
         assert_eq!(custom.data_dir, PathBuf::from("./var/data"));
         assert_eq!(custom.plugins_dir, PathBuf::from("./var/plugins"));
         assert_eq!(custom.ui_dist, PathBuf::from("./var/dist"));
-        assert!(custom.mock_llm);
         // Usage-meter flags default to on/off as documented.
         assert!(default_args.usage_budget_usd.is_none());
         assert!(default_args.usage_budget_tokens.is_none());
@@ -323,7 +315,6 @@ mod tests {
             plugins_dir: args.plugins_dir,
             ui_dist: Some(args.ui_dist),
             workspace_dir: args.workspace_dir,
-            mock_llm: args.mock_llm,
             auto_approve_builtin_plugins: true,
             master_key: None,
             max_iterations: args.max_iterations,

@@ -20,7 +20,6 @@ pub enum ProviderKind {
     TokenHarbor,
     AcpExternal,
     CopilotSdk,
-    Mock,
 }
 
 /// Wire protocol used by dual-protocol gateways such as TokenHarbor.

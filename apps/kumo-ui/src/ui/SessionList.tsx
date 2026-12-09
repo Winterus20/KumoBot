@@ -1,6 +1,6 @@
 import { Plus } from "lucide-react";
 import type { BotProfile, SessionSummary } from "../generated";
-import { BotAvatar } from "../components/BotAvatar";
+import { BotAvatar } from "./BotAvatar";
 import { Button } from "./Button";
 
 interface SessionListProps {

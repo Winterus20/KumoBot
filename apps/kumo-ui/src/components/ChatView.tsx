@@ -44,11 +44,47 @@ import type {
   VaultKeyEntry,
 } from "../generated";
 import type { ActiveTurnState, LiveToolExecution } from "../hooks/useKumoStore";
+import type { QuotaWindowSummary } from "../generated";
 import type { ProviderPreferences } from "../lib/storage";
-import { BotAvatar } from "./BotAvatar";
+import { BotAvatar } from "../ui/BotAvatar";
 import { ProviderModelPicker } from "./ProviderModelPicker";
 import { GlassSurface } from "../ui/GlassSurface";
 import { Button } from "../ui/Button";
+
+/** Maps a bot's provider kind to the telemetry rail id its quota is stored under.
+ *  Returns null for kinds with no quota rail (open_ai_compat / anthropic). */
+function railIdForProviderKind(kind: ProviderKind): string | null {
+  switch (kind) {
+    case "token_harbor":
+      return "token_harbor";
+    case "acp_external":
+      return "acp_opencode";
+    case "copilot_sdk":
+      return "copilot_sdk";
+    default:
+      return null;
+  }
+}
+
+/** Priority order for picking the headline window when a rail reports several:
+ *  the tightest window first, then plan/credits/legacy quota. Unknown labels last. */
+const CHAT_QUOTA_WINDOW_RANK: Record<string, number> = {
+  "5h": 0,
+  weekly: 1,
+  monthly: 2,
+  plan: 3,
+  credits: 4,
+  quota: 5,
+};
+
+function pickHeadlineWindow(windows: QuotaWindowSummary[]): QuotaWindowSummary | null {
+  if (!windows.length) return null;
+  return [...windows].sort((a, b) => {
+    const rankA = CHAT_QUOTA_WINDOW_RANK[a.label] ?? 99;
+    const rankB = CHAT_QUOTA_WINDOW_RANK[b.label] ?? 99;
+    return rankA - rankB || a.label.localeCompare(b.label);
+  })[0];
+}
 
 /** Per-session composer draft persistence (cleared on send). */
 const DRAFT_STORAGE_PREFIX = "kumo_ui_draft_v1:";
@@ -388,6 +424,15 @@ export function ChatView({
       ? bots.find((b) => b.id === selectedBotOverride)
       : sessionBot) ?? sessionBot;
 
+  // Quota badge follows the active bot's rail: prefer that rail's headline
+  // window from telemetry.providers; fall back to the global newest-quota
+  // snapshot only when the rail has no recorded windows (or no rail at all).
+  const quotaRailId = activeTargetBot ? railIdForProviderKind(activeTargetBot.provider) : null;
+  const quotaRailSummary = quotaRailId
+    ? (telemetry.providers ?? []).find((row) => row.rail_id === quotaRailId) ?? null
+    : null;
+  const quotaWindow = quotaRailSummary ? pickHeadlineWindow(quotaRailSummary.windows) : null;
+
   useEffect(() => {
     setSelectedBotOverride("");
   }, [session?.id]);
@@ -417,7 +462,7 @@ export function ChatView({
   }, [input, session?.id]);
 
   // Scroll only the thread pane — scrollIntoView also moves ancestor overflow
-  // containers (e.g. <main>) and leaves the short demo thread stuck at the bottom.
+  // containers (e.g. <main>) and leaves the short thread stuck at the bottom.
   useEffect(() => {
     const thread = threadRef.current;
     if (!thread) return;
@@ -634,18 +679,24 @@ export function ChatView({
             )}
           </div>
 
-          {/* Subscription quota is a separate axis: never merged into the dollar badge. */}
-          {telemetry.quota && (
+          {/* Subscription quota is a separate axis: never merged into the dollar badge.
+              Follows the active bot's rail when it has recorded windows; otherwise
+              falls back to the global newest snapshot (telemetry.quota). */}
+          {(quotaWindow || telemetry.quota) && (
             <div
-              title={`Subscription quota (${telemetry.quota.source}), reported by the agent runtime and never converted to dollars.${
-                telemetry.quota.reset_at
-                  ? `\nResets: ${telemetry.quota.reset_at.slice(0, 10)}`
+              title={`Subscription quota (${
+                quotaWindow ? quotaRailId : telemetry.quota!.source
+              }), reported by the agent runtime and never converted to dollars.${
+                (quotaWindow?.reset_at ?? telemetry.quota?.reset_at)
+                  ? `\nResets: ${(quotaWindow?.reset_at ?? telemetry.quota?.reset_at)!.slice(0, 10)}`
                   : ""
               }${
-                telemetry.quota.used !== null
-                  ? `\nUsed: ${telemetry.quota.used.toLocaleString()}${
-                      telemetry.quota.size !== null
-                        ? ` / ${telemetry.quota.size.toLocaleString()}`
+                (quotaWindow?.used ?? telemetry.quota?.used) !== null &&
+                (quotaWindow?.used ?? telemetry.quota?.used) !== undefined
+                  ? `\nUsed: ${(quotaWindow?.used ?? telemetry.quota?.used)?.toLocaleString()}${
+                      (quotaWindow?.size ?? telemetry.quota?.size) !== null &&
+                      (quotaWindow?.size ?? telemetry.quota?.size) !== undefined
+                        ? ` / ${(quotaWindow?.size ?? telemetry.quota?.size)?.toLocaleString()}`
                         : ""
                     }`
                   : ""
@@ -653,11 +704,16 @@ export function ChatView({
               className="inline-flex items-center gap-1.5 text-meta font-mono text-ink-secondary"
             >
               <Gauge className="h-3.5 w-3.5 text-ink-muted" strokeWidth={1.5} />
-              {telemetry.quota.is_unlimited ? (
+              {(quotaWindow?.is_unlimited ?? telemetry.quota?.is_unlimited) ? (
                 <span>unlimited kota</span>
-              ) : telemetry.quota.remaining_percentage !== null ? (
+              ) : (quotaWindow?.remaining_percentage ??
+                  telemetry.quota?.remaining_percentage) !== null &&
+                (quotaWindow?.remaining_percentage ??
+                  telemetry.quota?.remaining_percentage) !== undefined ? (
                 <span>
-                  {telemetry.quota.remaining_percentage.toFixed(0)}% kota
+                  {(quotaWindow?.remaining_percentage ??
+                    telemetry.quota?.remaining_percentage)!.toFixed(0)}
+                  % kota
                 </span>
               ) : (
                 <span>kota bilinmiyor</span>

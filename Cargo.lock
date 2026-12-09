@@ -1264,6 +1264,43 @@ dependencies = [
 ]
 
 [[package]]
+name = "kumo-agent"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "kumo-bots",
+ "kumo-external",
+ "kumo-hooks",
+ "kumo-luau",
+ "kumo-memory",
+ "kumo-proto",
+ "kumo-provider",
+ "kumo-security",
+ "kumo-store",
+ "regex",
+ "rusqlite",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "kumo-bots"
+version = "0.1.0"
+dependencies = [
+ "kumo-proto",
+ "kumo-provider",
+ "kumo-store",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "kumo-cli"
 version = "0.1.0"
 dependencies = [
@@ -1277,32 +1314,39 @@ dependencies = [
 ]
 
 [[package]]
-name = "kumo-core"
+name = "kumo-external"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "argon2",
  "async-trait",
- "axum",
- "base64 0.22.1",
- "bytes",
- "chacha20poly1305",
- "chrono",
  "copilot-sdk",
- "futures-util",
- "kumo-luau",
  "kumo-proto",
- "rand 0.10.4",
- "regex",
+ "kumo-provider",
+ "kumo-security",
+ "kumo-store",
  "reqwest",
- "rusqlite",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
- "tokio-stream",
- "tower",
- "tower-http",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "kumo-hooks"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "kumo-luau",
+ "kumo-proto",
+ "kumo-security",
+ "kumo-store",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
  "tracing",
  "uuid",
 ]
@@ -1323,6 +1367,38 @@ dependencies = [
 ]
 
 [[package]]
+name = "kumo-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "kumo-proto",
+ "kumo-provider",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "kumo-memory"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "kumo-hooks",
+ "kumo-proto",
+ "kumo-provider",
+ "kumo-security",
+ "kumo-store",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
 name = "kumo-proto"
 version = "0.1.0"
 dependencies = [
@@ -1332,14 +1408,100 @@ dependencies = [
 ]
 
 [[package]]
+name = "kumo-provider"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "chrono",
+ "futures-util",
+ "kumo-proto",
+ "kumo-provider",
+ "kumo-security",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "kumo-security"
+version = "0.1.0"
+dependencies = [
+ "argon2",
+ "base64 0.22.1",
+ "chacha20poly1305",
+ "chrono",
+ "kumo-proto",
+ "kumo-store",
+ "rand 0.10.4",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
+name = "kumo-server"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "kumo-agent",
+ "kumo-bots",
+ "kumo-external",
+ "kumo-hooks",
+ "kumo-mcp",
+ "kumo-memory",
+ "kumo-proto",
+ "kumo-provider",
+ "kumo-security",
+ "kumo-store",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower",
+ "tower-http",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "kumo-store"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "kumo-proto",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "kumod"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "kumo-core",
+ "kumo-agent",
+ "kumo-bots",
+ "kumo-external",
+ "kumo-hooks",
  "kumo-luau",
+ "kumo-mcp",
+ "kumo-memory",
  "kumo-proto",
+ "kumo-provider",
+ "kumo-security",
+ "kumo-server",
+ "kumo-store",
  "tokio",
  "tracing",
  "tracing-subscriber",

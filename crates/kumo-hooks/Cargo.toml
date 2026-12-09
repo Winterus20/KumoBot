@@ -1,0 +1,21 @@
+[package]
+name = "kumo-hooks"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Luau plugin lifecycle, hook pipeline, and host bridge for KumoBot"
+
+[dependencies]
+kumo-proto = { workspace = true }
+kumo-luau = { workspace = true }
+kumo-security = { workspace = true }
+kumo-store = { workspace = true }
+reqwest = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+async-trait = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }

@@ -1,0 +1,16 @@
+[package]
+name = "kumo-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Standard MCP stdio JSON-RPC 2.0 client and isolated process manager for KumoBot"
+
+[dependencies]
+kumo-proto = { workspace = true }
+kumo-provider = { workspace = true }
+anyhow = { workspace = true }
+async-trait = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }

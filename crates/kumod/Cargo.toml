@@ -8,9 +8,21 @@ description = "KumoBot 24/7 background micro-kernel daemon"
 [dependencies]
 kumo-proto = { workspace = true }
 kumo-luau = { workspace = true }
-kumo-core = { workspace = true }
+kumo-agent = { workspace = true }
+kumo-bots = { workspace = true }
+kumo-external = { workspace = true }
+kumo-hooks = { workspace = true }
+kumo-memory = { workspace = true }
+kumo-mcp = { workspace = true }
+kumo-provider = { workspace = true }
+kumo-security = { workspace = true }
+kumo-server = { workspace = true }
+kumo-store = { workspace = true }
 tokio = { workspace = true }
 clap = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 anyhow = { workspace = true }
+
+[dev-dependencies]
+kumo-provider = { workspace = true, features = ["test-util"] }

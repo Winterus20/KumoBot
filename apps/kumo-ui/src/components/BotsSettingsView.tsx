@@ -1,18 +1,10 @@
 import { useState, type FormEvent } from "react";
 import {
-  CheckCircle2,
   Crown,
-  Eye,
-  EyeOff,
-  KeyRound,
   Loader2,
   Pencil,
   Plug,
   Plus,
-  RefreshCw,
-  Server,
-  Shield,
-  Wrench,
   X,
 } from "lucide-react";
 import type {
@@ -22,7 +14,6 @@ import type {
   BotRole,
   CreateBotRequest,
   HealthResponse,
-  McpServerStatus,
   McpServerSummary,
   PluginSummary,
   ProviderCatalogEntry,
@@ -44,9 +35,13 @@ import {
   type ProviderPreferences,
 } from "../lib/storage";
 import { BotAppearanceEditor } from "./BotAppearanceEditor";
-import { BotAvatar } from "./BotAvatar";
+import { BotAvatar } from "../ui/BotAvatar";
 import { ProviderModelPicker } from "./ProviderModelPicker";
 import { buildSelectionPayload, RAIL_DESCRIPTORS } from "../lib/providerModels";
+import { DaemonConnectionSection } from "./botsSettings/DaemonConnectionSection";
+import { McpServersSection } from "./botsSettings/McpServersSection";
+import { VaultSection } from "./botsSettings/VaultSection";
+
 
 interface BotsSettingsViewProps {
   bots: BotProfile[];
@@ -75,16 +70,6 @@ interface BotsSettingsViewProps {
   onTestProvider: (payload: ProviderTestRequest) => Promise<ProviderTestResponse>;
   onOpenProviders: () => void;
 }
-
-const MCP_STATUS_CLASSES: Record<McpServerStatus, string> = {
-  connected:
-    "bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border-emerald-500/30",
-  starting:
-    "bg-amber-500/15 text-amber-700 dark:text-amber-300 border-amber-500/30",
-  disconnected:
-    "bg-surface-raised text-ink-muted border-line",
-  error: "bg-rose-500/15 text-rose-700 dark:text-rose-300 border-rose-500/30",
-};
 
 export function BotsSettingsView({
   bots,
@@ -555,319 +540,44 @@ export function BotsSettingsView({
       </section>
 
       {/* Section 2: Encrypted Secret Vault (Write-only) */}
-      <section className="rounded-card border border-line bg-surface p-4 sm:p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <KeyRound className="h-4 w-4 text-amber-500" />
-            <div>
-              <h3 className="text-sm font-semibold text-ink">
-                Encrypted Vault Keys (Write-Only)
-              </h3>
-              <p className="text-ui text-ink-muted">
-                Raw secrets are never returned by <code>kumod</code> and are
-                injected only at the <code>kumo.http</code> network boundary.
-              </p>
-            </div>
-          </div>
-          <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-meta font-medium text-emerald-700 dark:text-emerald-300">
-            <Shield className="h-3 w-3" />
-            Masked Readout Only
-          </span>
-        </div>
-
-        {vaultMessage && (
-          <div className="flex items-center gap-2 rounded-xl border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-ui text-emerald-700 dark:text-emerald-300">
-            <CheckCircle2 className="h-4 w-4 shrink-0" />
-            <span>{vaultMessage}</span>
-          </div>
-        )}
-
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-          <div className="space-y-2">
-            <div className="text-meta font-semibold uppercase tracking-wider text-ink-muted">
-              Stored Keys ({vaultKeys.length})
-            </div>
-            {vaultKeys.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-line p-4 text-ui text-ink-muted">
-                No secrets stored yet.
-              </div>
-            ) : (
-              <div className="divide-y divide-line rounded-xl border border-line overflow-hidden">
-                {vaultKeys.map((entry) => (
-                  <div
-                    key={entry.key_name}
-                    className="flex items-center justify-between gap-2 px-3.5 py-2.5 bg-surface-raised text-ui"
-                  >
-                    <div className="min-w-0">
-                      <div className="font-mono font-semibold text-ink truncate">
-                        {entry.key_name}
-                      </div>
-                      <div className="text-meta text-ink-muted truncate">
-                        {entry.provider_hint ?? "generic"} · updated{" "}
-                        {entry.updated_at}
-                      </div>
-                    </div>
-                    <span className="font-mono text-meta rounded bg-surface-raised px-2 py-0.5 text-ink-secondary shrink-0">
-                      {entry.masked_preview}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-
-          <form
-            onSubmit={handleSaveVaultSubmit}
-            className="rounded-xl border border-line bg-surface-raised p-3.5 space-y-3"
-          >
-            <div className="text-meta font-semibold uppercase tracking-wider text-ink-muted">
-              Set / Rotate Secret
-            </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-              <div>
-                <label className="block text-meta font-medium text-ink-secondary mb-1">
-                  Key Name
-                </label>
-                <input
-                  type="text"
-                  required
-                  value={vaultKeyName}
-                  onChange={(e) => setVaultKeyName(e.target.value)}
-                  placeholder="anthropic_api_key"
-                  className="w-full rounded-lg border border-line bg-surface px-2.5 py-1.5 text-ui font-mono text-ink focus:outline-none focus:ring-2 focus:ring-accent/40"
-                />
-              </div>
-              <div>
-                <label className="block text-meta font-medium text-ink-secondary mb-1">
-                  Provider / Scope Hint
-                </label>
-                <input
-                  type="text"
-                  value={vaultProviderHint}
-                  onChange={(e) => setVaultProviderHint(e.target.value)}
-                  placeholder="anthropic / plugin:telegram"
-                  className="w-full rounded-lg border border-line bg-surface px-2.5 py-1.5 text-ui text-ink focus:outline-none focus:ring-2 focus:ring-accent/40"
-                />
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-meta font-medium text-ink-secondary mb-1">
-                Secret Value (write-only)
-              </label>
-              <div className="relative">
-                <input
-                  type={showTypingSecret ? "text" : "password"}
-                  required
-                  autoComplete="off"
-                  value={vaultSecretInput}
-                  onChange={(e) => setVaultSecretInput(e.target.value)}
-                  placeholder="Paste API key or token..."
-                  className="w-full rounded-lg border border-line bg-surface pl-2.5 pr-9 py-1.5 text-ui font-mono text-ink focus:outline-none focus:ring-2 focus:ring-accent/40"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowTypingSecret((v) => !v)}
-                  aria-label="Toggle input visibility"
-                  className="absolute right-2 top-1/2 -translate-y-1/2 text-ink-muted hover:text-ink-secondary"
-                >
-                  {showTypingSecret ? (
-                    <EyeOff className="h-3.5 w-3.5" />
-                  ) : (
-                    <Eye className="h-3.5 w-3.5" />
-                  )}
-                </button>
-              </div>
-            </div>
-
-            <button
-              type="submit"
-              disabled={savingVault || !vaultKeyName.trim() || !vaultSecretInput}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-ink px-3 py-1.5 text-ui font-medium text-canvas hover:opacity-90 disabled:opacity-50"
-            >
-              {savingVault && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-              <span>Store in Vault</span>
-            </button>
-          </form>
-        </div>
-      </section>
+      <VaultSection
+        vaultKeys={vaultKeys}
+        vaultMessage={vaultMessage}
+        vaultKeyName={vaultKeyName}
+        setVaultKeyName={setVaultKeyName}
+        vaultProviderHint={vaultProviderHint}
+        setVaultProviderHint={setVaultProviderHint}
+        vaultSecretInput={vaultSecretInput}
+        setVaultSecretInput={setVaultSecretInput}
+        showTypingSecret={showTypingSecret}
+        setShowTypingSecret={setShowTypingSecret}
+        savingVault={savingVault}
+        handleSaveVaultSubmit={handleSaveVaultSubmit}
+      />
 
       {/* Section 3: MCP Servers & Daemon Connection */}
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
         {/* MCP Servers */}
-        <section className="rounded-card border border-line bg-surface p-4 sm:p-5 space-y-3">
-          <div className="flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Wrench className="h-4 w-4 text-accent" />
-              <h3 className="text-sm font-semibold text-ink">
-                MCP Servers (stdio JSON-RPC 2.0)
-              </h3>
-            </div>
-            <span className="text-meta font-mono text-ink-muted">
-              {mcpServers.length} configured
-            </span>
-          </div>
-
-          {mcpServers.length === 0 ? (
-            <p className="text-ui text-ink-muted">No MCP servers configured.</p>
-          ) : (
-            <div className="rounded-card border border-line bg-surface-raised divide-y divide-line overflow-hidden">
-              {mcpServers.map((srv) => {
-                const expanded = expandedMcpId === srv.id;
-                return (
-                  <div
-                    key={srv.id}
-                    className="p-3 space-y-2"
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="text-ui font-semibold text-ink">
-                            {srv.name}
-                          </span>
-                          <span
-                            className={`rounded-full border px-2 py-0.5 text-meta font-medium ${
-                              MCP_STATUS_CLASSES[srv.status]
-                            }`}
-                          >
-                            {srv.status}
-                          </span>
-                        </div>
-                        <div className="text-meta font-mono text-ink-muted">
-                          {srv.id} · {srv.tools.length} tools
-                        </div>
-                      </div>
-                      {srv.tools.length > 0 && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setExpandedMcpId(expanded ? null : srv.id)
-                          }
-                          className="text-meta font-medium text-accent hover:underline"
-                        >
-                          {expanded ? "Hide Tools" : "Inspect Tools"}
-                        </button>
-                      )}
-                    </div>
-
-                    {srv.error_message && (
-                      <div className="text-meta font-mono text-rose-600 dark:text-rose-400">
-                        {srv.error_message}
-                      </div>
-                    )}
-
-                    {expanded && (
-                      <div className="pt-1 space-y-1.5 border-t border-line">
-                        {srv.tools.map((tool) => (
-                          <div
-                            key={tool.name}
-                            className="rounded-lg bg-surface p-2 text-meta"
-                          >
-                            <div className="font-mono font-semibold text-ink">
-                              {tool.name}
-                            </div>
-                            {tool.description && (
-                              <div className="text-ink-muted">
-                                {tool.description}
-                              </div>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </section>
+        <McpServersSection
+          mcpServers={mcpServers}
+          expandedMcpId={expandedMcpId}
+          setExpandedMcpId={setExpandedMcpId}
+        />
 
         {/* kumod Connection Profile */}
-        <section className="rounded-card border border-line bg-surface p-4 sm:p-5 space-y-4">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Server className="h-4 w-4 text-accent" />
-              <h3 className="text-sm font-semibold text-ink">
-                kumod Daemon Connection
-              </h3>
-            </div>
-            <span className="text-meta font-mono text-ink-muted">
-              cursor #{eventCursor}
-            </span>
-          </div>
-
-          <div className="grid grid-cols-2 gap-2">
-            {connectionSettings.profiles.map((profile) => {
-              const selected = profile.id === activeProfile.id;
-              return (
-                <button
-                  key={profile.id}
-                  type="button"
-                  onClick={() => handleSelectProfile(profile)}
-                  className={`rounded-xl border p-2.5 text-left transition-colors ${
-                    selected
-                      ? "border-accent/50 bg-accent-soft"
-                      : "border-line hover:bg-surface-raised"
-                  }`}
-                >
-                  <div className="text-ui font-semibold text-ink">
-                    {profile.label}
-                  </div>
-                  <div className="text-meta font-mono text-ink-muted truncate mt-0.5">
-                    {profile.baseUrl || "same-origin (/api, /ws)"}
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-
-          <form onSubmit={handleSaveProfileUrl} className="space-y-2">
-            <label className="block text-meta font-medium text-ink-secondary">
-              Active Base URL ({activeProfile.label}) — leave blank for Vite/Axum
-              same-origin
-            </label>
-            <div className="flex gap-2">
-              <input
-                type="text"
-                value={profileUrlInput}
-                onChange={(e) => setProfileUrlInput(e.target.value)}
-                placeholder="http://127.0.0.1:7700 or https://vps.ts.net"
-                className="flex-1 rounded-lg border border-line bg-surface-raised px-3 py-1.5 text-ui font-mono text-ink focus:outline-none focus:ring-2 focus:ring-accent/40"
-              />
-              <button
-                type="submit"
-                className="rounded-lg bg-accent px-3 py-1.5 text-ui font-medium text-white hover:bg-accent-strong"
-              >
-                Apply
-              </button>
-            </div>
-          </form>
-
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-line text-ui">
-            <div className="text-ink-muted font-mono text-meta">
-              {daemonMode === "live" && health
-                ? `Connected v${health.version} (${health.status})`
-                : "Offline / Demo fallback"}
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={onResetSyncCursor}
-                className="rounded-lg border border-line px-2.5 py-1 text-meta font-medium text-ink-secondary hover:bg-surface-raised"
-              >
-                Reset Cursor
-              </button>
-              <button
-                type="button"
-                onClick={onReconnectDaemon}
-                className="inline-flex items-center gap-1 rounded-lg border border-line px-2.5 py-1 text-meta font-medium text-ink-secondary hover:bg-surface-raised"
-              >
-                <RefreshCw className="h-3 w-3" />
-                <span>Reconnect</span>
-              </button>
-            </div>
-          </div>
-        </section>
+        <DaemonConnectionSection
+          connectionSettings={connectionSettings}
+          activeProfile={activeProfile}
+          eventCursor={eventCursor}
+          profileUrlInput={profileUrlInput}
+          setProfileUrlInput={setProfileUrlInput}
+          handleSelectProfile={handleSelectProfile}
+          handleSaveProfileUrl={handleSaveProfileUrl}
+          daemonMode={daemonMode}
+          health={health}
+          onResetSyncCursor={onResetSyncCursor}
+          onReconnectDaemon={onReconnectDaemon}
+        />
       </div>
 
       {/* Unified Create / Edit Bot Modal */}

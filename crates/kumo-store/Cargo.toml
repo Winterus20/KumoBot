@@ -1,0 +1,16 @@
+[package]
+name = "kumo-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SQLite persistence, migrations, FTS5 search, and event cursor log for KumoBot"
+
+[dependencies]
+kumo-proto = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }

@@ -1,0 +1,29 @@
+[package]
+name = "kumo-server"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Axum HTTP + WebSocket API server and static UI hosting for KumoBot"
+
+[dependencies]
+kumo-proto = { workspace = true }
+kumo-agent = { workspace = true }
+kumo-bots = { workspace = true }
+kumo-external = { workspace = true }
+kumo-hooks = { workspace = true }
+kumo-memory = { workspace = true }
+kumo-mcp = { workspace = true }
+kumo-provider = { workspace = true }
+kumo-security = { workspace = true }
+kumo-store = { workspace = true }
+axum = { workspace = true }
+tower = { workspace = true }
+tower-http = { workspace = true }
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+uuid = { workspace = true }
+kumo-provider = { workspace = true, features = ["test-util"] }

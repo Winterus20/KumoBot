@@ -9,14 +9,7 @@ import {
 } from "lucide-react";
 import type { ReactNode } from "react";
 import { GlassSurface } from "./GlassSurface";
-
-export type NavTab =
-  | "chat"
-  | "providers"
-  | "approvals"
-  | "plugins"
-  | "panels"
-  | "settings";
+import type { NavTab } from "../lib/navTab";
 
 export interface RailBadge {
   count: number;

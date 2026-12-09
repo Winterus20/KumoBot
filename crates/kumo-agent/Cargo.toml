@@ -1,0 +1,30 @@
+[package]
+name = "kumo-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Agent loop, streaming, cancellation, and tool dispatch for KumoBot"
+
+[dependencies]
+kumo-proto = { workspace = true }
+kumo-bots = { workspace = true }
+kumo-external = { workspace = true }
+kumo-hooks = { workspace = true }
+kumo-luau = { workspace = true }
+kumo-memory = { workspace = true }
+kumo-provider = { workspace = true }
+kumo-security = { workspace = true }
+kumo-store = { workspace = true }
+tokio = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tracing = { workspace = true }
+chrono = { workspace = true }
+uuid = { workspace = true }
+regex = { workspace = true }
+
+[dev-dependencies]
+async-trait = { workspace = true }
+anyhow = { workspace = true }
+rusqlite = { workspace = true }
+kumo-provider = { workspace = true, features = ["test-util"] }

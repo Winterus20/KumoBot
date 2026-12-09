@@ -3,4 +3,4 @@
 /**
  * Supported LLM provider and external agent adapters.
  */
-export type ProviderKind = "open_ai_compat" | "anthropic" | "token_harbor" | "acp_external" | "copilot_sdk" | "mock";
+export type ProviderKind = "open_ai_compat" | "anthropic" | "token_harbor" | "acp_external" | "copilot_sdk";

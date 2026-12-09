@@ -14,6 +14,8 @@
 //   PROXY_USER   optional; username for HTTP Basic clients (CLI, curl); default "kumo"
 //   PROXY_PORT   optional; listen port; default 8788
 //   KUMO_UPSTREAM optional; default "127.0.0.1:8787"
+//   KUMO_PROXY_BIND optional; listen host; default "127.0.0.1" (use 0.0.0.0 only
+//                       behind a firewall/overlay like Tailscale)
 const http = require("node:http");
 const net = require("node:net");
 const crypto = require("node:crypto");
@@ -21,6 +23,7 @@ const crypto = require("node:crypto");
 const [TARGET_HOST, TARGET_PORT_RAW] = (process.env.KUMO_UPSTREAM || "127.0.0.1:8787").split(":");
 const TARGET_PORT = Number(TARGET_PORT_RAW || 8787);
 const LISTEN_PORT = Number(process.env.PROXY_PORT || 8788);
+const LISTEN_HOST = process.env.KUMO_PROXY_BIND || "127.0.0.1";
 const USER = process.env.PROXY_USER || "kumo";
 const PASS = process.env.PROXY_PASS || "";
 
@@ -198,6 +201,19 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
+  if (req.url === "/__kumo_diag") {
+    const body = "<!doctype html><html lang=\"tr\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Kumo Baglanti Testi</title><style>body{font-family:system-ui;margin:16px;background:#111;color:#eee}pre{white-space:pre-wrap;background:#1b1b22;padding:12px;border-radius:10px}button{padding:12px 16px;font-size:16px}</style></head><body><h3>Kumo baglanti testi</h3><p>Butona basin; parolanizi soracak. Ciktiyi aynen gonderin.</p><button id=b>Teste basla</button><pre id=o>hazir</pre><script>" +
+      "var out=document.getElementById(\"o\");function log(m){out.textContent+='\\n'+m;} " +
+      "async function login(){var pw=prompt('Parola');if(!pw)return false;var r=await fetch('/__kumo_login',{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},body:'password='+encodeURIComponent(pw),redirect:'manual'});log('login='+r.status);return r.status===303;} " +
+      "async function health(){try{var c=new AbortController();var to=setTimeout(function(){c.abort()},15000);var r=await fetch('/api/health',{signal:c.signal});clearTimeout(to);var t=await r.text();log('health='+r.status+' '+t.slice(0,160));return r.status;}catch(e){log('health HATA '+e.name+' '+e.message);return 0;}} " +
+      "async function api(path){try{var c=new AbortController();var to=setTimeout(function(){c.abort()},15000);var r=await fetch(path,{signal:c.signal});clearTimeout(to);var t=await r.text();log(path+'='+r.status+' len='+t.length+' '+t.slice(0,220));return r.status;}catch(e){log(path+' HATA '+e.name+' '+e.message);return 0;}} " +
+      "function testWs(url,label){return new Promise(function(res){log(label+' deneniyor: '+url);var ws=new WebSocket(url);var done=false;var to=setTimeout(function(){if(!done){done=true;log(label+' TIMEOUT');try{ws.close()}catch(e){}res(false)}},8000);ws.onopen=function(){if(done)return;done=true;clearTimeout(to);log(label+' OPEN');try{ws.close()}catch(e){}res(true)};ws.onerror=function(){log(label+' ERROR')};ws.onclose=function(e){if(done)return;done=true;clearTimeout(to);log(label+' CLOSE code='+e.code+' reason='+(e.reason||''));res(false)};});} " +
+      "document.getElementById('b').onclick=async function(){out.textContent='basladi';try{log('sayfa='+location.href);log('connectionProfile='+(localStorage.getItem('kumo_ui_connection_v1')||'yok'));log('profileRoot='+(localStorage.getItem('kumo_ui_profile_v1')||'yok'));var s=await health();if(s===401){await login();s=await health();}var same=(location.protocol==='https:'?'wss:':'ws:')+'//'+location.host+'/ws?resume_from=0';await testWs(same,'same-origin');await api('/api/providers');await api('/api/telemetry');await api('/api/sessions');log('bitti');}catch(e){log('HATA '+e.message);}};" +
+      "</script></body></html>";
+    res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+    res.end(body);
+    return;
+  }
   if (req.url === "/__kumo_logout") {
     res.writeHead(303, {
       location: "/",
@@ -258,6 +274,6 @@ server.on("clientError", (_err, socket) => {
   if (socket.writable) socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");
 });
 
-server.listen(LISTEN_PORT, "127.0.0.1", () => {
-  console.log(`kumo auth proxy on 127.0.0.1:${LISTEN_PORT} -> ${TARGET_HOST}:${TARGET_PORT}`);
+server.listen(LISTEN_PORT, LISTEN_HOST, () => {
+  console.log(`kumo auth proxy on ${LISTEN_HOST}:${LISTEN_PORT} -> ${TARGET_HOST}:${TARGET_PORT}`);
 });

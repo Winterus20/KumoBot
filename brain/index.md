@@ -69,6 +69,9 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. Oturum başında [state.
 | [09-vizyon-hafiza-ve-referanslar.md](../docs/09-vizyon-hafiza-ve-referanslar.md) | Vizyon, Hafıza ve Açık Kaynak Referanslar | `docs-ref` | Grok Bot/Dots/Duet kıyası, sıkıştırma ve OSS referansları |
 | [10-kararsiz-konular.md](../docs/10-kararsiz-konular.md) | Karar Durumu | `docs-ref` | Kapanan 4 ana mimari konu ve kalan açık kararlar |
 | [11-mvp-implementation-plan.md](../docs/11-mvp-implementation-plan.md) | v0.1 MVP Uygulama Planı | `docs-ref` | 6 haftalık dikey kesit, SQLite şeması, Luau Host API ve doğrulama |
+| [2026-12-09](log/2026-12-09-provider-usage-app.md) | Provider Usage Uygulaması | Kullanıcı kararları dahil (cüzdan, ölçer bloğu, switch_model, tıklama yenileme); proto/store/probe/server/agent/UI/ticker tamam; workspace test + UI build exit 0. |
+| [2026-12-09](log/2026-12-09-provider-usage-verification.md) | Provider Usage — Son Doğrulama | Dalga 1+2 kontrat denetimi; 406 test + clippy + UI build yeşil (check.ps1 drift adımı commit öncesi kırmızı); canlı probe / tarayıcı smoke / ChatView rail rozeti açık kararlar. |
+| [13-provider-usage-plan.md](../docs/13-provider-usage-plan.md) | Provider Usage (Limit) Bölümü Planı | `docs-ref` | Providers sekmesine Usage alt-bölümü; 4 provider limit kaynakları, probe stratejileri, fazlar ve 3 açık karar |
 
 ---
 
@@ -76,6 +79,11 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. Oturum başında [state.
 
 | Tarih | Başlık | Özet |
 | :--- | :--- | :--- |
+| [2026-12-09](log/2026-12-09-provider-usage-plan.md) | Provider Usage Araştırması + Plan | 4 subagent araştırması (kod haritası; TokenHarbor/OpenCode/Antigravity/Copilot limitleri); plan docs/13-provider-usage-plan.md; kod değişikliği yok, 3 açık karar onay bekliyor. |
+| [2026-12-09](log/2026-12-09-baseline-fail-fixes.md) | Baseline 5 Fail Düzeltmeleri | Windows /proc FFI fallback, PowerShell nested sentinel, ACP JS path escape, copilot test tutarlılığı; workspace 381+ passed / 0 failed, clippy/UI exit 0, DRIFT_CLEAN. |
+| [2026-12-09](log/2026-12-09-modularization-tranche-3.md) | Modülerleştirme Tranşı 3 Kapanış (R10-R13) | kumo-external 21, kumo-agent 85/4, kumo-server 32/1 testler; handlers.rs'e 13 yeni test; kumod kumo-core bağlantısı kesildi, facade kaldırıldı (workspace 14 üye), check.ps1 drift kapısı, Tauri ayrı check exit 0; final 321/5 birebir baseline, clippy/UI exit 0, DRIFT_CLEAN. |
+| [2026-12-09](log/2026-12-09-modularization-tranche-2.md) | Modülerleştirme Tranşı 2 (R3-R9) | kumo-store 35, kumo-security 4, kumo-provider 75, kumo-bots 2, kumo-mcp 3, kumo-hooks 3, kumo-memory 16 test yeşil; UI facade (530+9 slice) ve god-view bölmeleri; core 263→125 passed tam mutabık, 5 baseline fail aynı; clippy/UI build exit 0, generated diff boş. |
+| [2026-12-09](log/2026-12-09-modularization-tranche-1.md) | Modülerleştirme Tranşı 1 (R0, R1, R2) | Onaylı plan docs/12-modularization-plan.md; R0 döngü kırma (QuotaView→store, ExternalToolProvider→provider/types), R1 UI tip katmanı (ProviderRailId/NavTab→lib, BotAvatar→ui/), R2a kumod iç bölme (options/bootstrap/lifecycle), R2b cli bölme (1054→362 + commands/); doğrulama: yalnızca baseline 5 fail, kumod/cli/luau/proto testleri + clippy + UI build exit 0, generated diff boş. Dal: refactor/modularization, commit yok. |
 | [2026-12-08](log/2026-12-08-web-app-shell.md) | Web'i Uygulama Gibi Gösterme | PWA install (beforeinstallprompt → Rail düğmesi + banner, iOS yönergesi), standalone + safe-area, Ctrl+Alt+N/Esc + aria-keyshortcuts + Settings listesi, nav kalıcılığı (kumo_ui_nav_v1), View Transition geçişleri; build exit 0 (JS gzip 214.28 KB). |
 | [2026-12-08](log/2026-12-08-liquid-glass-fazlar.md) | Liquid Glass Faz 0-4 Uygulaması | Team (orchestrator + 4 subagent); CSS glass foundation (src/ui/), sohbet/ikincil görünümler opak+satır listesi, Ctrl+K paleti; WebGL kiti + @ui-sdk silindi; build exit 0 (JS 211.6 KB gzip), clippy exit 0; cargo test 256 geçti / 4 Windows'a özgü önceden var hata. |
 | [2026-12-08](log/2026-12-08-sqlite-rust-surumu-research.md) | SQLite Rust sürümü araştırması | Resmi Rust portu yok; bağımsız yeniden yazımların hiçbiri (Turso dahil) FTS5'li drop-in olgunlukta değil; rusqlite bundled yerini dolduracak aday yok. |
@@ -110,6 +118,7 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. Oturum başında [state.
 | [2026-12-08](log/2026-12-08-agent-loop-hardening.md) | Agent Loop Sağlamlaştırma | Tur bütünlüğü (atomik `tool_calls`/`tool_result`, deadlock ve süresiz bekleme kaldırıldı), `stop_reason` tabanlı sonlanma, kapanış turu, tur jurnalı (migration v3), provider timeout/retry/sınıflandırma, üç kademeli bağlam bütçesi, araç timeout'ları ve izin politikası. |
 | [2026-12-09](log/2026-12-09-cli-install-update-genellestirme.md) | CLI Install/Update Genelleştirme | Her CLI provider'a Install/Update (cache'li latest kontrolü, `opencode upgrade`), free tier anında Ready, opsiyonel Zen/Go key'i env enjeksiyonu |
 | [2026-12-08](log/2026-12-08-copilot-otomatik-github-girisi.md) | Copilot Otomatik GitHub Girişi | Sessiz Vault/env/gh algılama + daemon tarafında GitHub device flow, katalog `DeviceSignIn`, UI'da "Sign in with GitHub" + kod panoya; token yapıştırma yedeğe düştü. |
+| [2026-12-09](log/2026-12-09-mock-ve-demo-kaldirma.md) | Üretim Mock'u ve UI Demo Modu Kaldırma | `ProviderKind::Mock` + `--mock-llm` + sessiz fallback silindi (`MockProvider` test-util'e), UI demo/rail kaldırıldı (`offline` modu), migration v7; workspace 383/0, clippy/UI build exit 0. |
 
 ---
 

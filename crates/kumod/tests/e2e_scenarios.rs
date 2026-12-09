@@ -3,8 +3,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use kumo_core::provider::{MockProvider, MockTurn, ProviderStreamChunk, ProviderUsage};
-use kumo_proto::{ApprovalKind, ApprovalStatus, EventEnvelope, EventKind, MessageRole, PluginStatus};
+use kumo_provider::{MockProvider, MockTurn, ProviderStreamChunk, ProviderUsage};
+use kumo_proto::{
+    ApprovalKind, ApprovalStatus, BotProfile, BotRole, CreateBotRequest, EventEnvelope,
+    EventKind, MessageRole, PluginStatus, ProviderKind,
+};
 use kumod::{DaemonOptions, RunningDaemon, start_daemon};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -56,13 +59,37 @@ async fn boot_e2e_daemon(
         plugins_dir,
         ui_dist: None,
         workspace_dir: dir.path.clone(),
-        mock_llm: true,
         auto_approve_builtin_plugins: auto_approve,
         master_key: Some("e2e-test-master-key".to_string()),
         ..DaemonOptions::default()
     })
     .await
     .expect("start_daemon")
+}
+
+async fn ensure_primary_bot(daemon: &RunningDaemon) -> BotProfile {
+    if let Some(primary) = daemon.state.bot_manager.get_primary_bot().await.unwrap() {
+        return primary;
+    }
+    daemon
+        .state
+        .bot_manager
+        .create_bot(CreateBotRequest {
+            name: "Kumo Prime".to_string(),
+            role: Some(BotRole::Primary),
+            provider: ProviderKind::OpenAiCompat,
+            // `:free` keeps the usage-meter cost at a verified $0 in scenario E.
+            model: "test-v1:free".to_string(),
+            base_url: None,
+            provider_config: None,
+            system_prompt: "You are Kumo Prime, the primary assistant.".to_string(),
+            is_primary: Some(true),
+            enabled_plugins: Some(Vec::new()),
+            max_delegation_depth: Some(3),
+            appearance: None,
+        })
+        .await
+        .unwrap()
 }
 
 async fn http_request(
@@ -405,15 +432,8 @@ end)
         MockTurn::text("one two three four five"),
         MockTurn::text("six seven"),
     ]));
-    daemon.state.agent_loop.register_provider("mock", mock.clone());
-
-    let primary = daemon
-        .state
-        .bot_manager
-        .get_primary_bot()
-        .await
-        .unwrap()
-        .unwrap();
+    let primary = ensure_primary_bot(&daemon).await;
+    daemon.state.agent_loop.register_provider(&primary.id, mock.clone());
     let (status, sess_json) = http_request(
         daemon.addr,
         "POST",
@@ -533,15 +553,8 @@ async fn scenario_b_idempotent_approval_sync() {
         ),
         MockTurn::text("Shell command finished cleanly."),
     ]));
-    daemon.state.agent_loop.register_provider("mock", mock);
-
-    let primary = daemon
-        .state
-        .bot_manager
-        .get_primary_bot()
-        .await
-        .unwrap()
-        .unwrap();
+    let primary = ensure_primary_bot(&daemon).await;
+    daemon.state.agent_loop.register_provider(&primary.id, mock);
     let (status, sess_json) = http_request(
         daemon.addr,
         "POST",
@@ -654,15 +667,8 @@ async fn scenario_c_compaction_and_fts5_recall() {
     ));
 
     let mock = Arc::new(MockProvider::from_turns(turns));
-    daemon.state.agent_loop.register_provider("mock", mock.clone());
-
-    let primary = daemon
-        .state
-        .bot_manager
-        .get_primary_bot()
-        .await
-        .unwrap()
-        .unwrap();
+    let primary = ensure_primary_bot(&daemon).await;
+    daemon.state.agent_loop.register_provider(&primary.id, mock.clone());
     let (status, sess_json) = http_request(
         daemon.addr,
         "POST",
@@ -807,15 +813,8 @@ rl.on("line", (line) => {
         MockTurn::text("Recovered cleanly after MCP crash."),
         MockTurn::text("Worker bot still fully operational."),
     ]));
-    daemon.state.agent_loop.register_provider("mock", mock);
-
-    let primary = daemon
-        .state
-        .bot_manager
-        .get_primary_bot()
-        .await
-        .unwrap()
-        .unwrap();
+    let primary = ensure_primary_bot(&daemon).await;
+    daemon.state.agent_loop.register_provider(&primary.id, mock.clone());
     let (status, sess_json) = http_request(
         daemon.addr,
         "POST",
@@ -870,11 +869,12 @@ rl.on("line", (line) => {
         daemon.addr,
         "POST",
         "/api/bots",
-        Some("{\"name\":\"Resilient Worker\",\"role\":\"worker\",\"provider\":\"mock\",\"model\":\"mock-v1\",\"system_prompt\":\"Stay resilient.\"}"),
+        Some("{\"name\":\"Resilient Worker\",\"role\":\"worker\",\"provider\":\"open_ai_compat\",\"model\":\"test-v1\",\"system_prompt\":\"Stay resilient.\"}"),
     )
     .await;
     assert_eq!(status, 201);
     let worker_id = extract_json_string(&worker_json, "id").unwrap();
+    daemon.state.agent_loop.register_provider(&worker_id, mock.clone());
 
     let (status, wsess_json) = http_request(
         daemon.addr,
@@ -912,15 +912,8 @@ async fn scenario_e_usage_meter_rides_the_message_tail_without_touching_the_syst
         MockTurn::text("First metered reply."),
         MockTurn::text("Second metered reply."),
     ]));
-    daemon.state.agent_loop.register_provider("mock", mock.clone());
-
-    let primary = daemon
-        .state
-        .bot_manager
-        .get_primary_bot()
-        .await
-        .unwrap()
-        .unwrap();
+    let primary = ensure_primary_bot(&daemon).await;
+    daemon.state.agent_loop.register_provider(&primary.id, mock.clone());
     let (status, sess_json) = http_request(
         daemon.addr,
         "POST",

@@ -3,14 +3,15 @@ import { Loader2 } from "lucide-react";
 import { MobilePreviewFrame } from "./components/MobilePreviewFrame";
 import { ApprovalCenter } from "./components/ApprovalCenter";
 import { BotsSettingsView } from "./components/BotsSettingsView";
-import { BotAvatar } from "./components/BotAvatar";
+import { BotAvatar } from "./ui/BotAvatar";
 import { ChatView } from "./components/ChatView";
 import { PluginManager } from "./components/PluginManager";
 import { ProvidersView } from "./components/ProvidersView";
 import { SduiRenderer } from "./components/SduiRenderer";
 import { SettingsView, type ThemeChoice } from "./components/SettingsView";
 import { AppShell, type StatusTone } from "./ui/AppShell";
-import { Rail, type NavTab, type RailBadge } from "./ui/Rail";
+import { Rail, type RailBadge } from "./ui/Rail";
+import type { NavTab } from "./lib/navTab";
 import { SessionList } from "./ui/SessionList";
 import { CommandPalette } from "./ui/CommandPalette";
 import { useKumoStore } from "./hooks/useKumoStore";
@@ -111,6 +112,9 @@ export default function App() {
   };
 
   const handleSelectTab = (tab: NavTab) => {
+    if (tab === "providers" && activeTab === "providers") {
+      void store.refreshUsage();
+    }
     switchToTab(tab);
     setMobileDrawerOpen(false);
   };
@@ -169,7 +173,7 @@ export default function App() {
 
   // Restore the saved session once the daemon list is available, unless
   // the user already picked one. Unknown ids (other daemon, deleted
-  // session, demo/live mismatch) keep the store default selection.
+  // session, offline/live mismatch) keep the store default selection.
   useEffect(() => {
     if (navRestoredRef.current || navTouchedRef.current) return;
     if (store.sessions.length === 0) return;
@@ -223,7 +227,7 @@ export default function App() {
     : connecting
       ? "wait"
       : "offline";
-  const statusLabel = liveConnected ? "Live" : connecting ? "Connecting" : "Demo";
+  const statusLabel = liveConnected ? "Live" : connecting ? "Connecting" : "Offline";
   const statusDetail =
     store.lastError ??
     "WS: " +
@@ -272,7 +276,7 @@ export default function App() {
   ) : null;
 
   // While the daemon is still connecting, show a neutral splash instead of
-  // rendering the shell with empty/demo data that flashes mock content.
+  // rendering the shell with empty data that flashes placeholder content.
   if (store.daemonMode === "connecting") {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-4 bg-canvas p-8 text-center">
@@ -282,6 +286,9 @@ export default function App() {
           <p className="mt-1 text-ui text-ink-secondary">
             Waiting for the local daemon (kumod)…
           </p>
+          {store.connectStage ? (
+            <p className="mt-1 text-ui text-ink-secondary">{store.connectStage}</p>
+          ) : null}
         </div>
       </div>
     );
@@ -378,6 +385,8 @@ export default function App() {
             onListProviderModels={store.listProviderModels}
             onTestProvider={store.testProvider}
             onUpdateBot={store.updateBot}
+            telemetry={store.telemetry}
+            onRefreshUsage={store.refreshUsage}
           />
         )}
 

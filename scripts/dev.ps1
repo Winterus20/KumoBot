@@ -9,8 +9,7 @@ param(
     [string]$DataDir = ".kumo-data",
     [switch]$SkipUiBuild,
     [switch]$Fast,
-    [switch]$ForceBuild,
-    [switch]$MockLlm
+    [switch]$ForceBuild
 )
 
 $ErrorActionPreference = "Stop"
@@ -65,10 +64,6 @@ try {
         "--plugins-dir", "plugins",
         "--ui-dist", "apps/kumo-ui/dist"
     )
-    if ($MockLlm) {
-        $kumodArgs += "--mock-llm"
-    }
-
     if ($useFast) {
         Write-Host "[dev] Fast path: sources fresh, launching existing kumod.exe directly (UI build skipped; use -ForceBuild to rebuild)." -ForegroundColor Yellow
     }

@@ -10,7 +10,7 @@ import {
 } from "../lib/botAppearance";
 import { GALLERY_BODIES } from "../vendor/open-bot-avatar/gallery";
 import { renderAvatarSvg } from "../vendor/open-bot-avatar";
-import { BotAvatar } from "./BotAvatar";
+import { BotAvatar } from "../ui/BotAvatar";
 
 type Props = {
   botId: string;

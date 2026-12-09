@@ -112,7 +112,7 @@ export class KumoApiClient {
   }
 
   getHealth(): Promise<HealthResponse> {
-    return this.request<HealthResponse>("/api/health", { method: "GET" }, 5000);
+    return this.request<HealthResponse>("/api/health", { method: "GET" }, 15000);
   }
 
   listBots(): Promise<BotProfile[]> {
@@ -177,7 +177,8 @@ export class KumoApiClient {
   listEvents(since: number): Promise<EventEnvelope[]> {
     return this.request<EventEnvelope[]>(
       `/api/events?since=${encodeURIComponent(String(since))}`,
-      { method: "GET" }
+      { method: "GET" },
+      30000
     );
   }
 
@@ -263,6 +264,10 @@ export class KumoApiClient {
 
   getTelemetry(): Promise<TelemetrySummary> {
     return this.request<TelemetrySummary>("/api/telemetry", { method: "GET" });
+  }
+
+  refreshTelemetryUsage(): Promise<void> {
+    return this.request<void>("/api/telemetry/refresh", { method: "POST" });
   }
 
   listProviders(): Promise<ProviderCatalogEntry[]> {

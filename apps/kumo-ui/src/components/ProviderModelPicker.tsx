@@ -9,9 +9,6 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import {
-  AlertCircle,
-  Check,
-  CheckCircle2,
   ChevronDown,
   KeyRound,
   Loader2,
@@ -33,10 +30,10 @@ import type {
   VaultKeyEntry,
   WireProtocol,
 } from "../generated";
-import { ProviderLogo, type ProviderRailId } from "./ProviderLogo";
+import { ProviderLogo } from "./ProviderLogo";
+import type { ProviderRailId } from "../lib/providerRailId";
 import {
   buildSelectionPayload,
-  formatContextWindow,
   formatEffortLabel,
   groupProviderModels,
   PROVIDER_RAIL_ORDER,
@@ -45,32 +42,15 @@ import {
   splitModelGroupAndName,
   type ProviderSelectionPayload,
 } from "../lib/providerModels";
+import {
+  cacheKeyFor,
+  modelCache,
+  modelEffortCache,
+  modelsQueryBaseUrl,
+} from "../lib/providerModelCache";
+import { PickerModelOption } from "./providers/PickerModelOption";
+import { PickerTestResult } from "./providers/PickerTestResult";
 
-// Module-level model cache across picker instances (cleared per-key on manual Refresh or Vault save)
-const modelCache = new Map<string, ProviderModelInfo[]>();
-const modelEffortCache = new Map<
-  string,
-  { supported: string[]; defaultEffort: string | null }
->();
-
-export function clearProviderModelCache(railId?: ProviderRailId): void {
-  if (!railId) {
-    modelCache.clear();
-    modelEffortCache.clear();
-    return;
-  }
-  const prefix = `${railId}::`;
-  for (const key of modelCache.keys()) {
-    if (key.startsWith(prefix)) {
-      modelCache.delete(key);
-    }
-  }
-  for (const key of modelEffortCache.keys()) {
-    if (key.startsWith(prefix)) {
-      modelEffortCache.delete(key);
-    }
-  }
-}
 
 export interface ProviderModelPickerProps {
   provider: ProviderKind;
@@ -104,29 +84,6 @@ export interface ProviderModelPickerProps {
   onChange: (selection: ProviderSelectionPayload) => void | Promise<void>;
 }
 
-function modelsQueryBaseUrl(
-  railId: ProviderRailId,
-  baseUrl: string | null | undefined
-): string | null {
-  const trimmed = baseUrl?.trim();
-  if (railId === "token_harbor") {
-    if (!trimmed || trimmed.endsWith("/anthropic")) {
-      return "https://tokenharbor.ai/v1";
-    }
-    return trimmed;
-  }
-  if (railId === "open_ai_compat") {
-    return trimmed || "https://api.openai.com/v1";
-  }
-  return null;
-}
-
-function cacheKeyFor(
-  railId: ProviderRailId,
-  baseUrl: string | null | undefined
-): string {
-  return `${railId}::${modelsQueryBaseUrl(railId, baseUrl) ?? ""}`;
-}
 
 export function ProviderModelPicker({
   provider,
@@ -998,26 +955,7 @@ export function ProviderModelPicker({
               </div>
 
               {/* Inline Test Result */}
-              {currentTest && (
-                <div
-                  className={`mx-1 mb-2 flex items-center gap-1.5 rounded-xl px-2.5 py-1.5 text-meta ${
-                    currentTest.ok
-                      ? "bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                      : "bg-rose-500/10 text-rose-700 dark:text-rose-300"
-                  }`}
-                >
-                  {currentTest.ok ? (
-                    <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                  ) : (
-                    <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-                  )}
-                  <span className="truncate">
-                    {currentTest.ok
-                      ? `Connected (${currentTest.latency_ms}ms${currentTest.models_count != null ? `, ${currentTest.models_count} models` : ""})`
-                      : currentTest.error ?? "Connection test failed"}
-                  </span>
-                </div>
-              )}
+              <PickerTestResult test={currentTest} />
 
               {/* Inline Quick Setup when provider needs API Key or CLI check */}
               {needsSetup && (
@@ -1148,65 +1086,17 @@ export function ProviderModelPicker({
                       <div className="px-2 pt-1 pb-0.5 text-meta font-semibold uppercase tracking-wider text-ink-muted">
                         {group.name}
                       </div>
-                      {group.models.map((item) => {
-                        const isSelected =
-                          inspectRail === activeRail &&
-                          item.info.id === model;
-                        const ctxLabel = formatContextWindow(
-                          item.info.context_window
-                        );
-                        return (
-                          <button
-                            key={item.info.id}
-                            type="button"
-                            role="option"
-                            aria-selected={isSelected}
-                            title={item.info.id}
-                            onClick={() => handleSelectModel(item.info.id)}
-                            className={`group flex w-full items-center gap-2.5 rounded-xl px-2 py-1.5 text-left transition-colors ${
-                              isSelected
-                                ? "bg-accent-soft text-ink"
-                                : "text-ink hover:bg-surface-raised/70"
-                            }`}
-                          >
-                            {/* OpenBot left circular check/radio mark */}
-                            <span
-                              aria-hidden="true"
-                              className={`grid h-4 w-4 shrink-0 place-items-center rounded-full border transition-colors ${
-                                isSelected
-                                  ? "border-transparent bg-ink text-canvas"
-                                  : "border-line group-hover:border-ink-muted"
-                              }`}
-                            >
-                              {isSelected && (
-                                <Check className="h-2.5 w-2.5 stroke-[3]" />
-                              )}
-                            </span>
-
-                            <span className="flex min-w-0 flex-1 items-center gap-1.5">
-                              <span className="truncate text-[12.5px] font-medium">
-                                {item.displayName}
-                              </span>
-                              {item.info.is_free && (
-                                <span className="shrink-0 rounded-full bg-emerald-500/12 px-1.5 py-0.2 text-meta font-medium text-emerald-700 dark:text-emerald-300">
-                                  Free
-                                </span>
-                              )}
-                              {item.isDefault && (
-                                <span className="shrink-0 rounded-full bg-surface-raised/80 dark:bg-surface-raised px-1.5 py-0.2 text-meta font-medium text-ink-secondary">
-                                  Default
-                                </span>
-                              )}
-                            </span>
-
-                            {ctxLabel && (
-                              <span className="shrink-0 font-mono text-meta text-ink-muted">
-                                {ctxLabel}
-                              </span>
-                            )}
-                          </button>
-                        );
-                      })}
+                      {group.models.map((item) => (
+                        <PickerModelOption
+                          key={item.info.id}
+                          item={item}
+                          isSelected={
+                            inspectRail === activeRail &&
+                            item.info.id === model
+                          }
+                          onSelect={handleSelectModel}
+                        />
+                      ))}
                     </div>
                   ))
                 )}

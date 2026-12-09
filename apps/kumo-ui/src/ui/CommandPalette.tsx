@@ -3,7 +3,7 @@ import type { KeyboardEvent as ReactKeyboardEvent } from "react";
 import { MessagesSquare, Plus, Search } from "lucide-react";
 import type { BotProfile, SessionSummary } from "../generated";
 import { GlassSurface } from "./GlassSurface";
-import type { NavTab } from "./Rail";
+import type { NavTab } from "../lib/navTab";
 
 interface CommandPaletteProps {
   sessions: SessionSummary[];

@@ -1,0 +1,252 @@
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use kumo_luau::LuauChannelMessage;
+use kumo_proto::EventEnvelope;
+use tokio::sync::{broadcast, mpsc};
+use tracing::{info, warn};
+
+use kumo_agent::AgentLoop;
+use kumo_bots::BotManager;
+use kumo_external::ExternalAgentManager;
+use kumo_hooks::PluginManager;
+use kumo_memory::{MemoryConfig, MemoryEngine};
+use kumo_mcp::McpManager;
+use kumo_security::{ApprovalGate, Vault};
+use kumo_server::AppState;
+use kumo_store::Db;
+
+use crate::lifecycle::prune_history_retention;
+use crate::options::DaemonOptions;
+
+/// `QuotaRefresher` backed by the daemon-owned `ExternalAgentManager`:
+/// each refresh runs the same best-effort out-of-band probes the agent loop
+/// uses at turn end. The manager is cloned into each call so the boxed
+/// future owns its handle and the borrowed `&self` ends at the call.
+#[derive(Clone)]
+struct ManagerQuotaRefresher {
+    manager: ExternalAgentManager,
+}
+
+impl kumo_server::QuotaRefresher for ManagerQuotaRefresher {
+    fn refresh_rail(
+        &self,
+        rail_id: &str,
+    ) -> Pin<Box<dyn Future<Output = Vec<kumo_external::QuotaProbeResult>> + Send + '_>> {
+        let manager = self.manager.clone();
+        let rail_id = rail_id.to_string();
+        Box::pin(async move { manager.probe_rail_quota(&rail_id).await })
+    }
+
+    fn refresh_all(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Vec<kumo_external::QuotaProbeResult>> + Send + '_>> {
+        let manager = self.manager.clone();
+        Box::pin(async move { manager.probe_all_rails().await })
+    }
+}
+/// Initialize SQLite, Vault, ApprovalGate, PluginManager, MemoryEngine, BotManager, McpManager,
+/// and AgentLoop without binding a TCP listener yet.
+pub async fn bootstrap_state(
+    opts: &DaemonOptions,
+) -> Result<(AppState, mpsc::Receiver<LuauChannelMessage>)> {
+    std::fs::create_dir_all(&opts.data_dir)
+        .with_context(|| format!("failed to create data dir {}", opts.data_dir.display()))?;
+
+    let db_path = opts.data_dir.join("kumo.db");
+    let db = Db::open(&db_path)
+        .with_context(|| format!("failed to open SQLite database {}", db_path.display()))?;
+
+    // A turn in flight when the previous process died can never resume — its state lived in
+    // memory. Close those rows now so health stops reporting phantom turns and a stale
+    // `running` row never masquerades as live work.
+    match db.reconcile_interrupted_turns().await {
+        Ok(0) => {}
+        Ok(closed) => info!(
+            closed,
+            "closed turns interrupted by the previous shutdown"
+        ),
+        Err(err) => warn!(error = %err, "failed to reconcile interrupted turns"),
+    }
+
+    let vault_path = opts.data_dir.join("vault.json");
+    let vault = Vault::open(&vault_path, opts.master_key.as_deref())
+        .with_context(|| format!("failed to open Vault {}", vault_path.display()))?;
+
+    let (event_tx, _) = broadcast::channel::<EventEnvelope>(512);
+    let approval_gate = ApprovalGate::with_broadcaster(db.clone(), event_tx.clone());
+    let plugin_manager = PluginManager::new(
+        &opts.plugins_dir,
+        db.clone(),
+        vault.clone(),
+        approval_gate.clone(),
+        event_tx.clone(),
+    );
+
+    let (channel_tx, channel_rx) = mpsc::channel::<LuauChannelMessage>(64);
+    plugin_manager.set_channel_sender(channel_tx);
+
+    let memory = MemoryEngine::new(
+        db.clone(),
+        plugin_manager.clone(),
+        event_tx.clone(),
+        MemoryConfig::default(),
+    )
+    // Tool-output offloads are written under `artifacts/tool_output`; without an explicit
+    // root they would land in whatever directory the daemon happened to be started from.
+    .with_workspace_root(&opts.workspace_dir);
+
+    let bot_manager = BotManager::new(db.clone(), event_tx.clone());
+    let _primary_bot = bot_manager
+        .ensure_default_primary()
+        .await
+        .context("failed to bootstrap default Primary Bot")?;
+
+    let mcp_manager = McpManager::new();
+    let external_agents =
+        ExternalAgentManager::new(vault.clone(), approval_gate.clone(), &opts.workspace_dir);
+
+    let agent_config = opts.agent_config();
+    info!(
+        max_iterations = agent_config.max_iterations,
+        max_identical_tool_calls = agent_config.max_identical_tool_calls,
+        approval_wait_timeout_secs = agent_config.approval_wait_timeout.as_secs(),
+        max_tokens = ?agent_config.max_tokens,
+        turn_wall_clock_secs = agent_config
+            .max_turn_wall_clock
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        tool_timeout_secs = agent_config.tool_timeout.as_secs(),
+        "agent loop configuration"
+    );
+
+    let agent_loop = AgentLoop::new(
+        db.clone(),
+        vault.clone(),
+        approval_gate.clone(),
+        plugin_manager.clone(),
+        memory.clone(),
+        bot_manager.clone(),
+        event_tx.clone(),
+        &opts.workspace_dir,
+        agent_config,
+    );
+    agent_loop.set_external_tools(Arc::new(mcp_manager.clone()));
+    agent_loop.set_external_agents(external_agents.clone());
+
+    // Reconcile background jobs left behind by a previous process: report the ones that
+    // finished while we were down and mark the ones that vanished, so a stale `running`
+    // row never masquerades as live work.
+    match agent_loop.reconcile_background_jobs().await {
+        Ok((0, 0)) => {}
+        Ok((finished, lost)) => info!(
+            finished,
+            lost, "reconciled background jobs from the previous run"
+        ),
+        Err(err) => warn!(error = %err, "failed to reconcile background jobs"),
+    }
+
+    prune_history_retention(&agent_loop).await;
+
+    match plugin_manager
+        .load_all_from_dir(opts.auto_approve_builtin_plugins)
+        .await
+    {
+        Ok(loaded) => {
+            info!(
+                count = loaded.len(),
+                plugins_dir = %opts.plugins_dir.display(),
+                "loaded Luau plugins at startup"
+            );
+        }
+        Err(err) => {
+            warn!(
+                error = %err,
+                plugins_dir = %opts.plugins_dir.display(),
+                "plugin directory scan failed; continuing without plugins"
+            );
+        }
+    }
+
+    let ui_dist_dir = opts.ui_dist.clone().filter(|p| p.is_dir());
+
+    let mut server_limits = opts.server_limits();
+    server_limits.allowed_origins = opts.allowed_origins();
+
+    let state = AppState {
+        db,
+        vault: vault.clone(),
+        approval_gate,
+        plugin_manager,
+        memory,
+        bot_manager,
+        agent_loop,
+        mcp_manager,
+        quota_prober: Some(Arc::new(ManagerQuotaRefresher {
+            manager: external_agents.clone(),
+        })),
+        external_agents,
+        provider_login: kumo_provider::ProviderLoginManager::new(vault),
+        event_tx,
+        started_at: Instant::now(),
+        ui_dist_dir,
+        server_limits,
+    };
+
+    Ok((state, channel_rx))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+    use crate::lifecycle::start_daemon;
+
+    fn temp_root(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "kumod_test_{label}_{}_{}",
+            std::process::id(),
+            nanos
+        ))
+    }
+
+    #[tokio::test]
+    async fn daemon_bootstraps_without_creating_a_bot_and_shuts_down_cleanly() {
+        let root = temp_root("bootstrap");
+        let data_dir = root.join("data");
+        let plugins_dir = root.join("plugins");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+
+        let daemon = start_daemon(DaemonOptions {
+            host: "127.0.0.1".to_string(),
+            port: 0,
+            data_dir,
+            plugins_dir,
+            ui_dist: None,
+            workspace_dir: root.clone(),
+            auto_approve_builtin_plugins: true,
+            master_key: Some("kumod-test-master-key".to_string()),
+            ..DaemonOptions::default()
+        })
+        .await
+        .expect("start_daemon on ephemeral port");
+
+        // `ensure_default_primary` no longer auto-creates a bot on an empty
+        // database, so a fresh bootstrap starts with no bots.
+        let bots = daemon.state.bot_manager.list_bots().await.unwrap();
+        assert!(bots.is_empty(), "fresh bootstrap must not auto-create a bot");
+        assert_ne!(daemon.addr.port(), 0);
+
+        daemon.shutdown().await.expect("graceful shutdown");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

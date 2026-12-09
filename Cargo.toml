@@ -3,7 +3,16 @@ resolver = "2"
 members = [
     "crates/kumo-proto",
     "crates/kumo-luau",
-    "crates/kumo-core",
+    "crates/kumo-store",
+    "crates/kumo-security",
+    "crates/kumo-provider",
+    "crates/kumo-bots",
+    "crates/kumo-mcp",
+    "crates/kumo-hooks",
+    "crates/kumo-memory",
+    "crates/kumo-external",
+    "crates/kumo-agent",
+    "crates/kumo-server",
     "crates/kumod",
     "crates/kumo-cli",
 ]
@@ -17,14 +26,22 @@ license = "MIT"
 [workspace.dependencies]
 kumo-proto = { path = "crates/kumo-proto" }
 kumo-luau = { path = "crates/kumo-luau" }
-kumo-core = { path = "crates/kumo-core" }
+kumo-store = { path = "crates/kumo-store" }
+kumo-security = { path = "crates/kumo-security" }
+kumo-provider = { path = "crates/kumo-provider" }
+kumo-bots = { path = "crates/kumo-bots" }
+kumo-mcp = { path = "crates/kumo-mcp" }
+kumo-hooks = { path = "crates/kumo-hooks" }
+kumo-memory = { path = "crates/kumo-memory" }
+kumo-external = { path = "crates/kumo-external" }
+kumo-agent = { path = "crates/kumo-agent" }
+kumo-server = { path = "crates/kumo-server" }
 
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 ts-rs = { version = "12.0", features = ["serde-json-impl"] }
 
 tokio = { version = "1", features = ["full"] }
-tokio-stream = "0.1"
 axum = { version = "0.8", features = ["ws", "macros"] }
 tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.6", features = ["fs", "cors", "trace"] }
@@ -48,7 +65,6 @@ clap = { version = "4", features = ["derive", "env"] }
 toml = "0.8"
 async-trait = "0.1"
 futures-util = "0.3"
-bytes = "1"
 base64 = "0.22"
 copilot-sdk = "2.0.9"
 regex = "1"

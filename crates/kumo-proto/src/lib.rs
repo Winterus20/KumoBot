@@ -114,6 +114,8 @@ mod tests {
 
         TelemetrySummary::export_all(&cfg).unwrap();
         QuotaSummary::export_all(&cfg).unwrap();
+        QuotaWindowSummary::export_all(&cfg).unwrap();
+        ProviderUsageSummary::export_all(&cfg).unwrap();
 
         let mut stems = BTreeSet::new();
         for entry in fs::read_dir(&out_dir).expect("read generated dir") {
