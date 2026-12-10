@@ -1,22 +1,27 @@
 //! Axum HTTP + WebSocket/SSE server.
 //!
-//! Static UI hosting was removed with the Rune migration (plan 11 §3.5):
-//! the native Rune client talks to `/api` and `/ws` only.
+//! The native Rune client talks to `/api` and `/ws` only; static UI hosting
+//! stays off by default (plan 11 §3.5) and is re-enabled opt-in by setting
+//! the `KUMO_UI_DIR` environment variable (see [`UI_DIR_ENV_VAR`]).
 
 mod handlers;
 mod ws;
 
+pub use handlers::cleanup_unbound_uploads;
+
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use axum::error_handling::HandleErrorLayer;
 use axum::extract::{DefaultBodyLimit, Request};
-use axum::http::StatusCode;
+use axum::http::{Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
+use axum::Extension;
 use axum::Json;
 use axum::Router;
 use kumo_proto::EventEnvelope;
@@ -24,8 +29,9 @@ use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, Semaphore};
 use tower::timeout::TimeoutLayer;
-use tower::ServiceBuilder;
+use tower::{ServiceBuilder, ServiceExt};
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
+use tower_http::services::{ServeDir, ServeFile};
 use tower_http::trace::TraceLayer;
 use tracing::warn;
 
@@ -46,6 +52,14 @@ pub use handlers::{ApiError, CancelBotResponse, DeleteVaultKeyResponse};
 /// The daemon can `shell_exec` and write files, so a single unreasonably large
 /// `POST` must not be able to pin memory before authorization even runs.
 pub const MAX_REQUEST_BODY_BYTES: usize = 1024 * 1024;
+
+/// Environment variable enabling opt-in static UI hosting.
+///
+/// When set to a directory path, `build_router` also serves that directory
+/// with `ServeDir` (unknown non-API GETs fall back to its `index.html`).
+/// Unset, empty, or whitespace-only keeps the API-only behavior that plan
+/// 11 §3.5 settled on. Read once per router build.
+pub const UI_DIR_ENV_VAR: &str = "KUMO_UI_DIR";
 
 /// Transport-level resource limits for the HTTP server.
 #[derive(Debug, Clone)]
@@ -116,7 +130,20 @@ pub struct AppState {
 }
 
 /// Build the complete Axum router for `kumod` (API routes and `/ws`).
+///
+/// When the [`UI_DIR_ENV_VAR`] environment variable names a directory,
+/// that directory is also served as static files; with the variable unset
+/// the router stays API-only, exactly as before.
 pub fn build_router(state: AppState) -> Router {
+    build_router_with_static_dir(state, static_ui_dir_from_env())
+}
+
+/// Router construction with an explicit static UI directory: `Some`
+/// enables opt-in static hosting, `None` keeps the API-only behavior.
+/// Production entry points go through [`build_router`], which resolves the
+/// directory from the environment once per call; tests call this helper
+/// directly so they never depend on (or mutate) the ambient environment.
+fn build_router_with_static_dir(state: AppState, static_ui_dir: Option<PathBuf>) -> Router {
     let limits = state.server_limits.clone();
 
     let api_router = Router::new()
@@ -124,6 +151,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/bots", get(handlers::list_bots).post(handlers::create_bot))
         .route("/bots/{id}", patch(handlers::update_bot))
         .route("/bots/{id}/primary", post(handlers::set_primary_bot))
+        .route("/bots/{id}/delete", post(handlers::delete_bot))
+        .route("/bots/archived", get(handlers::list_archived_bots))
+        .route("/bots/archived/{id}", delete(handlers::delete_archived_bot))
         .route("/bots/{id}/memories", get(handlers::list_bot_memories))
         .route(
             "/bots/{id}/archived-messages",
@@ -134,6 +164,7 @@ pub fn build_router(state: AppState) -> Router {
             "/bots/{id}/messages",
             get(handlers::list_messages).post(handlers::send_message),
         )
+        .route("/uploads", post(handlers::upload_attachment))
         .route("/bots/{id}/cancel", post(handlers::cancel_bot))
         .route("/bots/{id}/clear", post(handlers::clear_bot))
         .route("/events", get(handlers::list_events))
@@ -185,15 +216,60 @@ pub fn build_router(state: AppState) -> Router {
     let api_router =
         limit_concurrency(api_router, limits.concurrency_limit, limits.request_timeout);
 
-    let router = Router::new()
+    let mut router = Router::new()
         .nest("/api", api_router)
         .route("/ws", get(ws::ws_handler));
+
+    // Opt-in static hosting (default off): only routes no API/WS handler
+    // matched land here, and only GET/HEAD requests are served files, so
+    // API routing and its JSON 404s are unaffected either way.
+    if let Some(static_ui_dir) = static_ui_dir {
+        if !static_ui_dir.is_dir() {
+            warn!(dir = %static_ui_dir.display(), "static UI dir is not a directory; static hosting will 404");
+        }
+        router = router
+            .fallback(static_ui_handler)
+            .layer(Extension(static_ui_dir));
+    }
 
     router
         .layer(cors_layer(&limits.allowed_origins))
         .layer(TraceLayer::new_for_http())
         .layer(DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES))
         .with_state(state)
+}
+
+/// Resolve the static UI directory from `KUMO_UI_DIR`, read once per
+/// router build.
+fn static_ui_dir_from_env() -> Option<PathBuf> {
+    parse_static_ui_dir(std::env::var_os(UI_DIR_ENV_VAR))
+}
+
+/// Interpretation of a raw `KUMO_UI_DIR` value: unset, empty, or
+/// whitespace-only means static hosting stays disabled.
+fn parse_static_ui_dir(raw: Option<std::ffi::OsString>) -> Option<PathBuf> {
+    let raw = raw?;
+    if raw.to_string_lossy().trim().is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(raw))
+    }
+}
+
+/// Fallback for unmatched routes when static hosting is enabled: GET/HEAD
+/// requests are served from the UI directory via `ServeDir` (files are
+/// matched by extension, so `.wasm` gets `application/wasm`, and unknown
+/// paths fall back to `index.html` for client-side routing), while every
+/// other method keeps the API-only 404.
+async fn static_ui_handler(Extension(dir): Extension<PathBuf>, req: Request) -> Response {
+    if *req.method() != Method::GET && *req.method() != Method::HEAD {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let service = ServeDir::new(&dir).fallback(ServeFile::new(dir.join("index.html")));
+    match service.oneshot(req).await {
+        Ok(resp) => resp.into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
 }
 
 /// Serve the Axum router on `listener` until `shutdown` resolves.
@@ -510,7 +586,10 @@ mod tests {
             started_at: Instant::now(),
             server_limits,
         };
-        let router = build_router(state.clone());
+        // Exercise the API-only variant explicitly so existing tests
+        // (including the non-API 404 case) are independent of any ambient
+        // KUMO_UI_DIR in the test environment.
+        let router = build_router_with_static_dir(state.clone(), None);
         TestHarness {
             router,
             state,
@@ -523,6 +602,26 @@ mod tests {
             .await
             .unwrap();
         serde_json::from_slice(&bytes).unwrap()
+    }
+
+    async fn get_with_router(router: &Router, uri: &str) -> axum::response::Response {
+        router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(uri)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn body_text(resp: axum::response::Response) -> String {
+        let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
+            .await
+            .unwrap();
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 
     #[tokio::test]
@@ -654,6 +753,7 @@ mod tests {
         // POST /api/bots/{id}/messages -> starts turn cleanly (the bot is the chat)
         let send_req = SendMessageRequest {
             content: "Hello KumoBot".into(),
+            attachment_ids: Vec::new(),
         };
         let resp = h
             .router
@@ -727,6 +827,237 @@ mod tests {
             .oneshot(
                 Request::builder()
                     .uri("/approvals/view")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn bot_delete_archive_complete_and_primary_guard_routes_work() {
+        let h = setup_test_app().await;
+
+        // Default primary bot from setup.
+        let resp = get_with_router(&h.router, "/api/bots").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bots: Vec<BotProfile> = read_json(resp).await;
+        assert_eq!(bots.len(), 1);
+        let primary = bots[0].clone();
+        assert!(primary.is_primary);
+
+        // Create a worker bot and give it one stored message.
+        let create_worker = CreateBotRequest {
+            name: "Delete Me".into(),
+            role: Some(BotRole::Worker),
+            provider: ProviderKind::OpenAiCompat,
+            model: "test-v1".into(),
+            base_url: None,
+            provider_config: None,
+            system_prompt: "Short-lived worker.".into(),
+            is_primary: Some(false),
+            enabled_plugins: None,
+            max_delegation_depth: Some(2),
+            appearance: None,
+        };
+        let resp = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/bots")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&create_worker).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::CREATED);
+        let worker: BotProfile = read_json(resp).await;
+        h.state
+            .db
+            .append_message(kumo_store::NewMessage {
+                id: None,
+                bot_id: worker.id.clone(),
+                role: kumo_proto::MessageRole::User,
+                content_text: "archive me".into(),
+                tool_calls: vec![],
+                tool_call_id: None,
+                token_count: 1,
+                raw_artifact_path: None,
+            })
+            .await
+            .unwrap();
+
+        // Primary bot cannot be deleted in either mode.
+        for mode in ["archive", "complete"] {
+            let resp = h
+                .router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("/api/bots/{}/delete", primary.id))
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::to_vec(&json!({ "mode": mode })).unwrap(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::CONFLICT, "primary delete mode={mode}");
+        }
+
+        // Archive-delete the worker.
+        let resp = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/bots/{}/delete", worker.id))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::to_vec(&json!({ "mode": "archive" })).unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let deleted: kumo_proto::DeleteBotResponse = read_json(resp).await;
+        assert_eq!(deleted.bot_id, worker.id);
+        assert_eq!(deleted.mode, kumo_proto::BotDeleteMode::Archive);
+        assert!(deleted.archived_messages >= 1);
+
+        // Archived bot leaves the active roster and appears in /archived.
+        let resp = get_with_router(&h.router, "/api/bots").await;
+        let bots: Vec<BotProfile> = read_json(resp).await;
+        assert!(!bots.iter().any(|b| b.id == worker.id));
+        let resp = get_with_router(&h.router, "/api/bots/archived").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let archived: Vec<kumo_proto::ArchivedBotSummary> = read_json(resp).await;
+        assert_eq!(archived.len(), 1);
+        assert_eq!(archived[0].id, worker.id);
+        assert!(archived[0].archived_messages >= 1);
+        assert!(!archived[0].deleted_at.is_empty());
+
+        // Permanent delete of the archived bot removes it everywhere.
+        let resp = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("/api/bots/archived/{}", worker.id))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let gone: kumo_proto::DeleteBotResponse = read_json(resp).await;
+        assert_eq!(gone.bot_id, worker.id);
+        assert_eq!(gone.mode, kumo_proto::BotDeleteMode::Complete);
+        let resp = get_with_router(&h.router, "/api/bots/archived").await;
+        let archived: Vec<kumo_proto::ArchivedBotSummary> = read_json(resp).await;
+        assert!(archived.is_empty());
+        let resp = get_with_router(&h.router, "/api/bots").await;
+        let bots: Vec<BotProfile> = read_json(resp).await;
+        assert!(!bots.iter().any(|b| b.id == worker.id));
+        assert!(bots.iter().any(|b| b.id == primary.id));
+    }
+
+    #[test]
+    fn static_ui_dir_env_parsing_defaults_to_disabled() {
+        assert_eq!(parse_static_ui_dir(None), None);
+        assert_eq!(parse_static_ui_dir(Some("".into())), None);
+        assert_eq!(parse_static_ui_dir(Some("   ".into())), None);
+        assert_eq!(
+            parse_static_ui_dir(Some("ui-dist".into())),
+            Some(PathBuf::from("ui-dist"))
+        );
+    }
+
+    #[tokio::test]
+    async fn static_ui_hosting_is_opt_in_and_preserves_api_behavior() {
+        let h = setup_test_app().await;
+        let ui_dir = h.temp_dir.join("ui");
+        std::fs::create_dir_all(&ui_dir).unwrap();
+        std::fs::write(ui_dir.join("index.html"), "<html>kumo ui</html>").unwrap();
+        std::fs::write(ui_dir.join("app.js"), "console.log(1)").unwrap();
+        std::fs::write(ui_dir.join("app.wasm"), [0x00, 0x61, 0x73, 0x6d]).unwrap();
+
+        let router = build_router_with_static_dir(h.state.clone(), Some(ui_dir));
+
+        // Root serves index.html.
+        let resp = get_with_router(&router, "/").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(content_type.contains("text/html"), "{content_type}");
+        assert_eq!(body_text(resp).await, "<html>kumo ui</html>");
+
+        // Assets are served by extension, wasm with its dedicated MIME type.
+        let resp = get_with_router(&router, "/app.js").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(content_type.contains("javascript"), "{content_type}");
+
+        let resp = get_with_router(&router, "/app.wasm").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("content-type")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "application/wasm"
+        );
+
+        // Unknown non-API GET falls back to index.html (SPA routing).
+        let resp = get_with_router(&router, "/some/deep/route").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(body_text(resp).await, "<html>kumo ui</html>");
+
+        // API behavior is unchanged: health works...
+        let resp = get_with_router(&router, "/api/health").await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // ...and unknown API routes stay JSON 404s, never the SPA fallback.
+        let resp = get_with_router(&router, "/api/nonexistent").await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let content_type = resp
+            .headers()
+            .get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(content_type.contains("json"), "{content_type}");
+        assert!(body_text(resp).await.contains("not found"));
+
+        // Non-GET requests to non-API paths keep the API-only 404.
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/some/deep/route")
                     .body(Body::empty())
                     .unwrap(),
             )

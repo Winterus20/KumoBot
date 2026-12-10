@@ -5,7 +5,10 @@
 //! "same-origin" key, exactly like the web client), so switching between
 //! the local daemon and a tunnel does not mix resume positions. The file
 //! location is configurable: callers pass the directory to
-//! [`FileCursorStore::new`]. Writes are atomic (temp file + rename) and,
+//! [`FileCursorStore::new`]. On wasm32-unknown-unknown the directory
+//! argument is ignored and the cursor lives in browser localStorage
+//! instead (same keying, see the wasm CursorStore impl); the public API
+//! is identical. Writes are atomic (temp file + rename) and,
 //! like the web client, storage failures are logged and swallowed rather
 //! than failing the stream.
 
@@ -95,7 +98,8 @@ pub struct FileCursorStore {
 
 impl FileCursorStore {
     /// Creates a store persisting cursor files under `dir` (created on
-    /// first save). The path is fully caller-configurable.
+    /// first save). The path is fully caller-configurable. On wasm32 the
+    /// path is ignored and cursors are stored in localStorage instead.
     pub fn new(dir: impl AsRef<Path>) -> Self {
         Self {
             dir: dir.as_ref().to_path_buf(),
@@ -106,11 +110,13 @@ impl FileCursorStore {
         &self.dir
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn file_for(&self, base_url: &str) -> PathBuf {
         self.dir.join(cursor_file_name(&cursor_key(base_url)))
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl CursorStore for FileCursorStore {
     fn load(&self, base_url: &str) -> i64 {
         match std::fs::read_to_string(self.file_for(base_url)) {
@@ -136,6 +142,7 @@ impl CursorStore for FileCursorStore {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl FileCursorStore {
     fn write_atomic(&self, target: &Path, contents: &str) -> std::io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
@@ -151,6 +158,7 @@ impl FileCursorStore {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Stable file name for a cursor key: sanitized base URL plus a short FNV-1a
 /// hash so distinct URLs never collide after sanitization.
 fn cursor_file_name(key: &str) -> String {
@@ -165,6 +173,7 @@ fn cursor_file_name(key: &str) -> String {
     format!("event-cursor-{slug}-{:08x}.txt", fnv1a(key))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn fnv1a(text: &str) -> u32 {
     let mut hash: u32 = 0x811c_9dc5;
     for byte in text.bytes() {
@@ -174,10 +183,58 @@ fn fnv1a(text: &str) -> u32 {
     hash
 }
 
+/// wasm32 cursor storage: browser localStorage, keyed exactly like the
+/// native file store (normalized base URL, or "same-origin" when empty;
+/// see cursor_key). The dir passed to FileCursorStore::new is ignored on
+/// this target. Storage failures are logged and swallowed, mirroring the
+/// file-backed behavior (a failing store must never stall the stream).
+#[cfg(target_arch = "wasm32")]
+impl CursorStore for FileCursorStore {
+    fn load(&self, base_url: &str) -> i64 {
+        match local_storage() {
+            Some(storage) => storage
+                .get_item(&cursor_storage_key(base_url))
+                .ok()
+                .flatten()
+                .map(|text| parse_cursor_text(&text))
+                .unwrap_or(0),
+            None => 0,
+        }
+    }
+
+    fn save(&self, base_url: &str, event_id: i64) {
+        let value = event_id.max(0);
+        if let Some(storage) = local_storage() {
+            if let Err(err) = storage.set_item(&cursor_storage_key(base_url), &value.to_string()) {
+                tracing::warn!(error = ?err, base_url, "failed to persist event cursor");
+            }
+        }
+    }
+
+    fn clear(&self, base_url: &str) {
+        if let Some(storage) = local_storage() {
+            if let Err(err) = storage.remove_item(&cursor_storage_key(base_url)) {
+                tracing::warn!(error = ?err, base_url, "failed to clear event cursor");
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn cursor_storage_key(base_url: &str) -> String {
+    format!("kumo-client:event-cursor:{}", cursor_key(base_url))
+}
+
+#[cfg(target_arch = "wasm32")]
+fn local_storage() -> Option<web_sys::Storage> {
+    web_sys::window()?.local_storage().ok().flatten()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn temp_dir(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -217,6 +274,7 @@ mod tests {
         assert_eq!(store.load("http://a:1"), 0);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn file_store_persists_across_instances_and_clears() {
         let dir = temp_dir("roundtrip");
@@ -232,6 +290,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn file_store_corrupt_file_reads_as_zero() {
         let dir = temp_dir("corrupt");
@@ -243,6 +302,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn file_names_do_not_collide_after_sanitization() {
         let dir = temp_dir("names");

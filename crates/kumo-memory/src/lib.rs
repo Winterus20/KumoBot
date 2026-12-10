@@ -5,8 +5,8 @@ use std::path::PathBuf;
 
 use chrono::Utc;
 use kumo_proto::{
-    EventEnvelope, EventKind, HookDecision, HookPoint, MemoryItemDto, MessageDto, MessageRole,
-    ToolCallDto,
+    AttachmentDto, EventEnvelope, EventKind, HookDecision, HookPoint, MemoryItemDto, MessageDto,
+    MessageRole, ToolCallDto,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -637,6 +637,13 @@ impl MemoryEngine {
             };
             let mut elided = already_elided;
 
+            // Uploaded files are not inlined into the prompt: the model gets
+            // a manifest with workspace-relative paths and reads the bytes
+            // itself (`fs_read` for text, shell tools for the rest).
+            if !msg.attachments.is_empty() {
+                content = format!("{content}{}", attachment_manifest(&msg.attachments));
+            }
+
             // The loop's cheap pruner may already have stubbed this row without an artifact path,
             // so the offload decision keys off the raw text and whether we still have a file for
             // it — not off `is_pruned`, which would silently skip every row the pruner touched.
@@ -780,8 +787,8 @@ impl MemoryEngine {
     ///
     /// The store's FTS5 query joins terms with a space, i.e. implicit AND, so a natural-language
     /// query almost never matches. Rather than collapsing straight to recency, we retry with the
-    /// query's longest terms: full query, then the longest 3, then the longest 2, and only then
-    /// the most-recent list.
+    /// query's longest terms: full query, then the longest 3, then the longest 2 — and then
+    /// nothing: unrelated recency must not be injected as if it were relevant.
     async fn recall_relevant_memories(
         &self,
         bot_id: &str,
@@ -799,7 +806,7 @@ impl MemoryEngine {
             }
         }
 
-        Ok(self.db.list_memories(bot_id, None, limit).await?)
+        Ok(Vec::new())
     }
 
     /// Checks whether active messages exceed the token budget (`compact_after_tokens`, or the
@@ -1126,6 +1133,26 @@ fn pruned_stub(
     format!(
         "{PRUNED_STUB_PREFIX} ({total_chars} chars, msg_id={msg_id}). Preview: {preview}{ellipsis} — Use `recall_history` with query or message_id '{msg_id}' to inspect raw output.{artifact}]"
     )
+}
+
+/// Renders the attachment manifest appended to a user message in model
+/// context. Deliberately a suffix of the message (never the system prompt):
+/// the cacheable prefix stays untouched.
+pub fn attachment_manifest(attachments: &[AttachmentDto]) -> String {
+    if attachments.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(
+        "\n\n[Bu mesaja ekler bırakıldı (içerik buraya eklenmedi; dosyalar çalışma alanında):"
+    );
+    for att in attachments {
+        out.push_str(&format!(
+            "\n- `{}` ({} bayt) — metin için fs_read, ikili/belge için shell aracını kullan",
+            att.rel_path, att.size_bytes
+        ));
+    }
+    out.push_str("\n]");
+    out
 }
 
 /// A message in the eviction working set: its rendered content plus the running token estimate.
@@ -1876,6 +1903,7 @@ end)
             token_count: 10,
             is_pruned: false,
             raw_artifact_path: None,
+            attachments: Vec::new(),
             created_at: "2026-01-01T00:00:00Z".into(),
         }
     }

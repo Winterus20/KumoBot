@@ -76,6 +76,7 @@ fn with_auto_model(mut models: Vec<ProviderModelInfo>) -> Vec<ProviderModelInfo>
             context_window: None,
             supported_efforts: Vec::new(),
             default_effort: None,
+            ..Default::default()
         },
     );
     models
@@ -810,6 +811,15 @@ impl CopilotSdkManager {
                                 .as_ref()
                                 .and_then(|l| l.max_context_window_tokens)
                                 .and_then(|v| u64::try_from(v).ok());
+                            let supports = m.capabilities.supports.as_ref();
+                            let supports_reasoning = supports
+                                .and_then(|s| s.reasoning_effort)
+                                .unwrap_or(false)
+                                || supports.and_then(|s| s.thinking).unwrap_or(false)
+                                || m.supported_reasoning_efforts
+                                    .as_ref()
+                                    .map(|v| !v.is_empty())
+                                    .unwrap_or(false);
                             ProviderModelInfo {
                                 id: m.id.clone(),
                                 display_name: if m.name.trim().is_empty() {
@@ -824,6 +834,11 @@ impl CopilotSdkManager {
                                     .clone()
                                     .unwrap_or_default(),
                                 default_effort: m.default_reasoning_effort.clone(),
+                                price_input_micro_per_mtok: None,
+                                price_output_micro_per_mtok: None,
+                                supports_vision: supports.and_then(|s| s.vision),
+                                supports_tools: supports.and_then(|s| s.tool_calls),
+                                supports_reasoning,
                             }
                         })
                         .collect(),
@@ -1023,6 +1038,15 @@ pub(crate) fn parse_copilot_capi_models(body: &Value) -> Vec<ProviderModelInfo> 
             .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
 
+        let supports_vision = item
+            .pointer("/capabilities/supports/vision")
+            .and_then(|v| v.as_bool());
+        let supports_tools = item
+            .pointer("/capabilities/supports/toolCalls")
+            .or_else(|| item.pointer("/capabilities/supports/tool_calls"))
+            .and_then(|v| v.as_bool());
+        let supports_reasoning = !supported_efforts.is_empty() || default_effort.is_some();
+
         models.push(ProviderModelInfo {
             id: id.to_string(),
             display_name,
@@ -1030,6 +1054,11 @@ pub(crate) fn parse_copilot_capi_models(body: &Value) -> Vec<ProviderModelInfo> 
             context_window,
             supported_efforts,
             default_effort,
+            price_input_micro_per_mtok: None,
+            price_output_micro_per_mtok: None,
+            supports_vision,
+            supports_tools,
+            supports_reasoning,
         });
     }
 
@@ -1521,6 +1550,7 @@ mod tests {
                 context_window: Some(128_000),
                 supported_efforts: vec!["low".into()],
                 default_effort: Some("low".into()),
+                ..Default::default()
             },
             ProviderModelInfo {
                 id: "auto".into(),
@@ -1529,6 +1559,7 @@ mod tests {
                 context_window: Some(1),
                 supported_efforts: vec!["bogus".into()],
                 default_effort: Some("bogus".into()),
+                ..Default::default()
             },
         ];
 

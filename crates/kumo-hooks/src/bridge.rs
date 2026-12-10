@@ -167,10 +167,9 @@ impl LuauHostBridge for CoreLuauHostBridge {
             )));
         }
         let shared = self.upgrade_shared()?;
-        let bot_id = match self.resolve_default_bot_id(&shared.db).await {
-            Ok(id) => id,
-            Err(_) => return Ok(Vec::new()),
-        };
+        // A missing default bot is an error, not an empty memory: returning
+        // silently would let plugins run on a fabricated "no memories".
+        let bot_id = self.resolve_default_bot_id(&shared.db).await?;
         shared
             .db
             .search_memories(&bot_id, query, limit)

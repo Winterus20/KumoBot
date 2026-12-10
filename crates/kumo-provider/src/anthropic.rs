@@ -2,7 +2,7 @@ use std::fmt;
 
 use async_trait::async_trait;
 use futures_util::StreamExt;
-use kumo_proto::{MessageRole, ProviderKind};
+use kumo_proto::{MessageRole, ProviderKind, ProviderModelInfo};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
@@ -14,6 +14,79 @@ use super::types::{
 
 const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com/v1";
 const ANTHROPIC_API_VERSION: &str = "2023-06-01";
+/// Fetch the live model list from `GET {base_url}/models` (Anthropic API).
+/// Sends `x-api-key` + `anthropic-version`; mirrors `fetch_openai_models`.
+pub async fn fetch_anthropic_models(
+    base_url: &str,
+    api_key: &str,
+) -> ProviderResult<Vec<ProviderModelInfo>> {
+    let trimmed_base = base_url.trim().trim_end_matches('/');
+    let url = format!("{trimmed_base}/models");
+    let mut builder = shared_client()
+        .get(&url)
+        .timeout(std::time::Duration::from_secs(25))
+        .header("anthropic-version", ANTHROPIC_API_VERSION);
+    if !api_key.trim().is_empty() {
+        builder = builder.header("x-api-key", api_key.trim());
+    }
+    let resp = builder.send().await?;
+    let status = resp.status();
+    if !status.is_success() {
+        let retry_after = parse_retry_after(resp.headers());
+        let err_text = resp.text().await.unwrap_or_default();
+        return Err(ProviderError::from_http_status(
+            status.as_u16(),
+            truncate_err(&err_text),
+            retry_after,
+        ));
+    }
+    let body: Value = resp.json().await?;
+    let items = body
+        .get("data")
+        .and_then(|v| v.as_array())
+        .or_else(|| body.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut models = Vec::with_capacity(items.len());
+    for item in items {
+        let Some(id) = item
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let display_name = item
+            .get("display_name")
+            .or_else(|| item.get("name"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        let context_window = item
+            .get("max_input_tokens")
+            .or_else(|| item.get("context_window"))
+            .or_else(|| item.get("context_length"))
+            .and_then(|v| v.as_u64());
+        let (supported_efforts, default_effort) = crate::infer_api_model_efforts(id);
+        let supports_reasoning = !supported_efforts.is_empty();
+        models.push(ProviderModelInfo {
+            id: id.to_string(),
+            display_name,
+            is_free: false,
+            context_window,
+            supported_efforts,
+            default_effort,
+            // The Anthropic /models catalog serves only multimodal,
+            // tool-capable Claude models; pricing is never reported here.
+            price_input_micro_per_mtok: None,
+            price_output_micro_per_mtok: None,
+            supports_vision: Some(true),
+            supports_tools: Some(true),
+            supports_reasoning,
+        });
+    }
+    Ok(models)
+}
 
 /// Anthropic Messages API SSE streaming provider with `cache_control: ephemeral` support.
 #[derive(Clone)]

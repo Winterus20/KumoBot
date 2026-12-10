@@ -2,21 +2,20 @@
 //! Enter runs, Escape closes. Rendered as an absolute Popover-material card
 //! over the shell; the chat flow underneath keeps streaming.
 
-use rune::tok::type_;
 use rune::{col, el, row, text, El, Key, MotionIntent, SystemMaterial};
 use rune_kit::{Kit, TextInput};
 
 use crate::mot;
 use crate::state::AppState;
-use crate::theme::{with_alpha, UiTheme};
+use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, UiTheme};
 
-pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
+pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, win_w: f32) -> El {
     let items = s.palette_items();
     let mut list = col().key("palette-list").gap(2.0);
     if items.is_empty() {
         list = list.child(
             text("Sonuç yok")
-                .font(type_::LABEL)
+                .font(ts::LABEL)
                 .color(theme.text_secondary),
         );
     } else {
@@ -28,10 +27,11 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .label(item.label.clone())
                 .focusable(true)
                 .w_full()
-                .h(36.0)
+                .h(hit::SM)
                 .px(10.0)
                 .gap(8.0)
-                .radius(6.0)
+                .radius(radius::ROW)
+                .focus_ring(FOCUS_RING_WIDTH, -FOCUS_RING_OFFSET, theme.focus_ring)
                 // Pointer feedback (docs/14-motion-plan.md slice 2): the base
                 // stays transparent and the pointer gets theme.hover_fill on
                 // the hover token, so the row tints in and out.
@@ -59,7 +59,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                         .matched_in_place()
                         .matched_motion(mot::row())
                         .pin(Some(-10.0), Some(0.0), Some(-10.0), Some(0.0))
-                        .radius(6.0)
+                        .radius(radius::ROW)
                         .fill(theme.selected_fill),
                 );
             }
@@ -75,16 +75,18 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                             .grow(1.0)
                             .child(
                                 text(item.label.clone())
-                                    .font(type_::LABEL)
+                                    .font(ts::LABEL)
                                     .color(theme.text)
                                     .truncate(),
                             ),
                     )
                     .child(
+                        // On the overlay level, faint ink falls under 4.5:1, so the
+                        // hint takes the secondary tier instead.
                         text(item.hint.clone())
                             .key(format!("palette-hint-{i}"))
-                            .font(type_::MONO_CAPTION)
-                            .color(theme.text_faint),
+                            .font(ts::CAPTION)
+                            .color(theme.text_secondary),
                     ),
             );
         }
@@ -94,14 +96,18 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .key("command-palette")
         .role("dialog")
         .label("Komut paleti")
-        .absolute(360.0, 16.0)
-        .w(560.0)
+        // Narrow (<600pt): the fixed 360pt offset + 560pt card sits entirely
+        // off a 412pt window, so the card spans the window minus margins.
+        .absolute(if narrow { 16.0 } else { 360.0 }, 16.0)
+        .w(if narrow { (win_w - 32.0).max(0.0) } else { 560.0 })
         .gap(8.0)
         .padding(10.0)
-        .radius(12.0)
-        .fill(with_alpha(theme.card, 0.92))
+        .radius(radius::CARD)
+        // Level 4: the palette is the topmost surface, so it takes the overlay
+        // tone, the strongest shadow in the app and a hairline edge.
+        .fill(theme.overlay)
         .system_material(SystemMaterial::Popover)
-        .shadow(8.0, 32.0, theme.shadow_color())
+        .shadow(12.0, 40.0, theme.shadow_color())
         .border(1.0, theme.border)
         .child(
             // Task-8 (palette focus): every arrow key, Enter and Escape goes

@@ -81,3 +81,20 @@ accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "cb9bbfab
 accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "cb9bbfab079b3efd5c377e088d2ba1a425f671c7" }
 accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "cb9bbfab079b3efd5c377e088d2ba1a425f671c7" }
 accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "cb9bbfab079b3efd5c377e088d2ba1a425f671c7" }
+
+# Build-speed tuning (measured 2026-12-10: touching kumo-proto forced a ~60s
+# workspace test-binary rebuild; dep debuginfo + MSVC link time dominate).
+# Own crates keep line-level debuginfo (debug = 1); dependencies ship none.
+# NOTE: changing any profile value invalidates fingerprints once (full rebuild).
+# The test profile inherits dev, so check/test/clippy loops all benefit.
+[profile.dev]
+debug = 1
+split-debuginfo = "unpacked"
+
+[profile.dev.package."*"]
+debug = false
+
+# Proc-macros/build-scripts (serde/ts-rs derives) compile once but run on
+# every rebuild; optimizing the host tools speeds macro expansion in the loop.
+[profile.dev.build-override]
+opt-level = 3

@@ -1,5 +1,8 @@
 //! Live-stream client mirroring apps/kumo-ui/src/lib/ws.ts (`KumoWsClient`,
-//! `buildWsUrl`) on top of tokio-tungstenite.
+//! `buildWsUrl`). Native targets run on tokio-tungstenite; wasm32 targets
+//! bridge the same control/state machine onto the browser WebSocket
+//! (web-sys), with reconnect backoff via setTimeout. The public API
+//! (new/start/take_events/status_receiver/...) is identical on both.
 //!
 //! Transport choice (plan 11 §3.3 leaves the WS dependency to this line;
 //! rune-docs/09 §2.2 flags the choice as spike-open):
@@ -24,11 +27,15 @@
 
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use futures_util::{SinkExt, StreamExt};
 use kumo_proto::EventEnvelope;
 use tokio::sync::{mpsc, watch};
+#[cfg(not(target_arch = "wasm32"))]
+use futures_util::{SinkExt, StreamExt};
+#[cfg(not(target_arch = "wasm32"))]
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::api::KumoApiClient;
@@ -94,6 +101,7 @@ pub fn backoff_delay(attempt: u32, jitter: Duration) -> Duration {
     backoff_base_delay(attempt) + jitter
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn jitter_now() -> Duration {
     // Dependency-free jitter: xorshift64 over the system-time nanos,
     // reduced to the ws.ts 0..400 ms window.
@@ -105,6 +113,19 @@ fn jitter_now() -> Duration {
     state ^= state << 13;
     state ^= state >> 7;
     state ^= state << 17;
+    Duration::from_millis(state % 400)
+}
+
+
+/// wasm32 jitter seed: wall-clock millis from the JS Date clock (the std
+/// SystemTime clock is unavailable on wasm32-unknown-unknown). Same
+/// xorshift reduction to the 0..400 ms window as the native version.
+#[cfg(target_arch = "wasm32")]
+fn jitter_now() -> Duration {
+    let nanos = js_sys::Date::now() as u64;
+    let mut state = nanos ^ 0xa076_1d64_78bd_642f;
+    state ^= state << 13;
+    state ^= state >> 7;
     Duration::from_millis(state % 400)
 }
 
@@ -206,11 +227,15 @@ fn handle_control(
         }
         Control::ResetCursor => {
             reset_cursor(shared, store, base_url, cursor);
-            Flow::Continue
+            // Resume-from-0 must take effect now: while running, break the
+            // current phase so the reconnect uses the reset cursor instead
+            // of waiting out the old socket/backoff (mirrors SetBaseUrl).
+            if *stopped { Flow::Continue } else { *attempt = 0; Flow::Break }
         }
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn run_loop(
     mut control_rx: mpsc::Receiver<Control>,
     events_tx: mpsc::UnboundedSender<EventEnvelope>,
@@ -280,13 +305,18 @@ async fn run_loop(
                                         );
                                     }
                                     for envelope in outcome.events {
-                                        advance_cursor(
-                                            &shared, store.as_ref(), &base_url, &mut cursor,
-                                            envelope.event_id,
-                                        );
-                                        // A dropped UI receiver must not kill
-                                        // the stream or stall cursor progress.
-                                        let _ = events_tx.send(envelope);
+                                        // Cursor advances only after a
+                                        // successful forward: a dropped UI
+                                        // receiver must not silently lose the
+                                        // event — resume replays from the
+                                        // last forwarded id on reconnect.
+                                        let event_id = envelope.event_id;
+                                        if events_tx.send(envelope).is_ok() {
+                                            advance_cursor(
+                                                &shared, store.as_ref(), &base_url, &mut cursor,
+                                                event_id,
+                                            );
+                                        }
                                     }
                                 }
                                 Some(Ok(Message::Binary(_))) => {
@@ -346,6 +376,230 @@ async fn run_loop(
     }
 }
 
+/// Events pushed from the browser WebSocket callbacks into the wasm loop.
+#[cfg(target_arch = "wasm32")]
+#[derive(Debug)]
+enum SocketEvent {
+    Open,
+    Text(String),
+    Binary,
+    Closed,
+    Error,
+}
+
+/// wasm32 sleep via window.setTimeout (the tokio time driver is
+/// unavailable on wasm32-unknown-unknown). Resolves immediately when no
+/// window exists (non-browser embedding); the once-closure is forgotten
+/// after scheduling so it stays alive until it fires.
+#[cfg(target_arch = "wasm32")]
+async fn wasm_sleep(millis: u64) {
+    use wasm_bindgen::closure::Closure;
+    use wasm_bindgen::JsCast;
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let callback = Closure::once(move |_: wasm_bindgen::JsValue| {
+        let _ = tx.send(());
+    });
+    let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+        callback.as_ref().unchecked_ref(),
+        millis.min(i32::MAX as u64) as i32,
+    );
+    callback.forget();
+    // The timer may be cancelled by dropping this future (select between
+    // the timer and the control channel) while the JS callback still
+    // fires later; sending into the dropped oneshot is a harmless no-op.
+    let _ = rx.await;
+}
+
+/// wasm32 live-stream loop: the same control/state machine as the native
+/// run_loop, bridged onto the browser WebSocket. Callbacks push into an
+/// mpsc channel and the loop selects between socket events and control
+/// messages exactly like the native socket.next()/control_rx.recv() pair.
+/// Reconnect backoff uses setTimeout; a Continue control restarts the
+/// full delay, matching the native wait loop. Constraints vs native:
+/// ping/pong frames have no browser equivalent (the browser answers pings
+/// itself), binary frames surface as non-text message data, and
+/// spawn_local tasks cannot be aborted (shutdown parks the loop stopped).
+#[cfg(target_arch = "wasm32")]
+async fn run_loop_wasm(
+    mut control_rx: mpsc::Receiver<Control>,
+    events_tx: mpsc::UnboundedSender<EventEnvelope>,
+    status_tx: watch::Sender<(WsStatus, u32)>,
+    shared: Arc<Shared>,
+    store: Arc<dyn CursorStore>,
+    initial_base_url: String,
+) {
+    use wasm_bindgen::closure::Closure;
+    use wasm_bindgen::JsCast;
+
+    let mut base_url = resolve_base_url(&initial_base_url);
+    let mut cursor = store.load(&base_url);
+    shared.publish_cursor(cursor);
+    let mut stopped = true;
+    let mut attempt: u32 = 0;
+
+    'outer: loop {
+        if stopped {
+            match control_rx.recv().await {
+                Some(control) => {
+                    let _ = handle_control(
+                        control, &shared, store.as_ref(), &mut base_url, &mut cursor,
+                        &mut stopped, &mut attempt, &status_tx,
+                    );
+                    continue 'outer;
+                }
+                None => return,
+            }
+        }
+
+        let status = if attempt == 0 {
+            WsStatus::Connecting
+        } else {
+            WsStatus::Reconnecting
+        };
+        let _ = status_tx.send((status, attempt));
+
+        let url = build_ws_url(&base_url, cursor);
+        match web_sys::WebSocket::new(&url) {
+            Ok(socket) => {
+                let (socket_tx, mut socket_rx) = mpsc::unbounded_channel::<SocketEvent>();
+                let onopen = Closure::wrap(Box::new({
+                    let tx = socket_tx.clone();
+                    move |_: web_sys::Event| {
+                        let _ = tx.send(SocketEvent::Open);
+                    }
+                }) as Box<dyn FnMut(web_sys::Event)>);
+                socket.set_onopen(Some(onopen.as_ref().unchecked_ref()));
+                let onmessage = Closure::wrap(Box::new({
+                    let tx = socket_tx.clone();
+                    move |event: web_sys::MessageEvent| {
+                        let msg = match event.data().as_string() {
+                            Some(text) => SocketEvent::Text(text),
+                            None => SocketEvent::Binary,
+                        };
+                        let _ = tx.send(msg);
+                    }
+                }) as Box<dyn FnMut(web_sys::MessageEvent)>);
+                socket.set_onmessage(Some(onmessage.as_ref().unchecked_ref()));
+                let onclose = Closure::wrap(Box::new({
+                    let tx = socket_tx.clone();
+                    move |_: web_sys::CloseEvent| {
+                        let _ = tx.send(SocketEvent::Closed);
+                    }
+                }) as Box<dyn FnMut(web_sys::CloseEvent)>);
+                socket.set_onclose(Some(onclose.as_ref().unchecked_ref()));
+                let onerror = Closure::wrap(Box::new({
+                    let tx = socket_tx.clone();
+                    move |_: web_sys::ErrorEvent| {
+                        let _ = tx.send(SocketEvent::Error);
+                    }
+                }) as Box<dyn FnMut(web_sys::ErrorEvent)>);
+                socket.set_onerror(Some(onerror.as_ref().unchecked_ref()));
+
+                'inner: loop {
+                    // tokio::select needs the macros feature, unavailable on
+                    // wasm32-unknown-unknown; race both channels with
+                    // futures_util::future::select (control channel wins ties).
+                    let control_fut = Box::pin(async { control_rx.recv().await });
+                    let socket_fut = Box::pin(async { socket_rx.recv().await });
+                    match futures_util::future::select(control_fut, socket_fut).await {
+                        futures_util::future::Either::Left((Some(ctrl), _)) => {
+                            let flow = handle_control(
+                                ctrl, &shared, store.as_ref(), &mut base_url, &mut cursor,
+                                &mut stopped, &mut attempt, &status_tx,
+                            );
+                            if flow == Flow::Break {
+                                break 'inner;
+                            }
+                        }
+                        futures_util::future::Either::Left((None, _)) => return,
+                        futures_util::future::Either::Right((event, _)) => match event {
+                                Some(SocketEvent::Open) => {
+                                    attempt = 0;
+                                    let _ = status_tx.send((WsStatus::Connected, 0));
+                                }
+                                Some(SocketEvent::Text(text)) => {
+                                    let outcome = parse_ws_frame(text.as_str());
+                                    if outcome.malformed > 0 {
+                                        shared.malformed.fetch_add(outcome.malformed, Ordering::Relaxed);
+                                        tracing::warn!(
+                                            malformed = outcome.malformed,
+                                            "ignored malformed websocket frame(s)"
+                                        );
+                                    }
+                                    for envelope in outcome.events {
+                                        // Same cursor-after-send contract as
+                                        // the native loop: advance only when
+                                        // the forward succeeded.
+                                        let event_id = envelope.event_id;
+                                        if events_tx.send(envelope).is_ok() {
+                                            advance_cursor(
+                                                &shared, store.as_ref(), &base_url, &mut cursor,
+                                                event_id,
+                                            );
+                                        }
+                                    }
+                                }
+                                Some(SocketEvent::Binary) => {
+                                    shared.malformed.fetch_add(1, Ordering::Relaxed);
+                                    tracing::warn!("ignored binary websocket frame");
+                                }
+                                Some(SocketEvent::Closed) | Some(SocketEvent::Error) | None => break 'inner,
+                            }
+                        }
+                    }
+
+                socket.set_onopen(None);
+                socket.set_onmessage(None);
+                socket.set_onclose(None);
+                socket.set_onerror(None);
+                let _ = socket.close();
+                drop(socket_tx);
+                drop(onopen);
+                drop(onmessage);
+                drop(onclose);
+                drop(onerror);
+            }
+            Err(err) => {
+                tracing::debug!(error = ?err, url, "websocket connect failed");
+            }
+        }
+
+        if stopped {
+            continue 'outer;
+        }
+
+        attempt += 1;
+        let _ = status_tx.send((WsStatus::Reconnecting, attempt));
+        let delay = backoff_delay(attempt, jitter_now());
+        'wait: loop {
+            // Race the backoff timer against control messages (same
+            // select replacement rationale as the inner loop above).
+            let timer_fut = Box::pin(wasm_sleep(delay.as_millis() as u64));
+            let control_fut = Box::pin(async { control_rx.recv().await });
+            match futures_util::future::select(timer_fut, control_fut).await {
+                futures_util::future::Either::Left(((), _)) => break 'wait,
+                futures_util::future::Either::Right((control, _)) => {
+                    match control {
+                        Some(ctrl) => {
+                            let flow = handle_control(
+                                ctrl, &shared, store.as_ref(), &mut base_url, &mut cursor,
+                                &mut stopped, &mut attempt, &status_tx,
+                            );
+                            if flow == Flow::Continue {
+                                continue 'wait;
+                            }
+                            break 'wait;
+                        }
+                        None => return,
+                    }
+                }
+            }
+        }
+    }
+}
 /// Live event-stream client (ws.ts `KumoWsClient`).
 ///
 /// Owns a background task that connects, streams, and reconnects. Envelopes
@@ -358,6 +612,7 @@ pub struct KumoWsClient {
     status_rx: watch::Receiver<(WsStatus, u32)>,
     cursor_rx: watch::Receiver<i64>,
     shared: Arc<Shared>,
+    #[cfg(not(target_arch = "wasm32"))]
     task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
@@ -384,7 +639,17 @@ impl KumoWsClient {
             malformed: AtomicU64::new(0),
             cursor_tx,
         });
+        #[cfg(not(target_arch = "wasm32"))]
         let task = tokio::spawn(run_loop(
+            control_rx,
+            events_tx,
+            status_tx,
+            Arc::clone(&shared),
+            store,
+            base_url.as_ref().to_string(),
+        ));
+        #[cfg(target_arch = "wasm32")]
+        wasm_bindgen_futures::spawn_local(run_loop_wasm(
             control_rx,
             events_tx,
             status_tx,
@@ -398,6 +663,7 @@ impl KumoWsClient {
             status_rx,
             cursor_rx,
             shared,
+            #[cfg(not(target_arch = "wasm32"))]
             task: std::sync::Mutex::new(Some(task)),
         }
     }
@@ -488,15 +754,21 @@ impl KumoWsClient {
     /// Aborts the background task (app shutdown override; dropping the
     /// client also ends it once the control channel closes).
     pub async fn shutdown(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
         if let Ok(mut slot) = self.task.lock() {
             if let Some(handle) = slot.take() {
                 handle.abort();
             }
         }
+        // wasm32: spawn_local tasks cannot be aborted; parking the loop in
+        // the stopped state is the closest equivalent (the task then waits
+        // on the control channel until the client is dropped).
+        #[cfg(target_arch = "wasm32")]
+        self.stop();
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use crate::cursor::InMemoryCursorStore;

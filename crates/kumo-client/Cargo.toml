@@ -7,19 +7,53 @@ description = "HTTP + WebSocket client for the kumod API (plan 11 §2)"
 
 # Plan 11 §3.3 skeleton. The client line owns this crate's src/** and adds
 # its own WebSocket dependency here (root workspace.dependencies stays untouched).
+#
+# Transport split (wasm32-unknown-unknown, Rune desktop UI on web):
+# - Native targets keep the exact existing stack: workspace reqwest
+#   (rustls) + tokio (full) + tokio-tungstenite (rustls).
+# - wasm32 targets use the same reqwest 0.13 version WITHOUT the rustls
+#   feature (Browser Fetch backend instead of a TLS stack), a minimal
+#   tokio (sync + rt only; no network/time drivers on wasm), and
+#   web-sys WebSocket + Storage for the live stream and cursor store.
+# Target-specific sections keep feature unification separate: the native
+# graph never enables rustls/web-sys and the wasm graph never enables
+# rustls/tokio-full, so neither side needs the root Cargo.toml touched.
 
 [dependencies]
-reqwest = { workspace = true }
 kumo-proto = { workspace = true }
 serde_json = { workspace = true }
 serde = { workspace = true }
-tokio = { workspace = true }
 futures-util = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
-# WebSocket transport (client line owns this choice, plan 11 §3.3 / 09 §2.2):
+
+# Native HTTP + WebSocket transport (unchanged behavior):
 # tokio-tungstenite is the async tokio-native counterpart of the tungstenite
 # stack axum already uses on the server side, and its rustls feature aligns
 # with the workspace reqwest rustls configuration. A blocking client would
 # need a dedicated thread; reqwest exposes no stable WebSocket client API.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+reqwest = { workspace = true }
+tokio = { workspace = true }
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+
+# wasm32 transport: reqwest Fetch backend (same 0.13 release line, no TLS
+# stack), minimal tokio sync primitives, and the browser WebSocket/Storage
+# APIs bridged behind the existing public API (see src/ws.rs, src/cursor.rs).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+reqwest = { version = "0.13", default-features = false, features = ["json", "stream"] }
+tokio = { version = "1", default-features = false, features = ["sync", "rt"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = { version = "0.3", features = [
+    "WebSocket",
+    "Storage",
+    "Window",
+    "Location",
+    "console",
+    "MessageEvent",
+    "CloseEvent",
+    "ErrorEvent",
+    "Event",
+] }

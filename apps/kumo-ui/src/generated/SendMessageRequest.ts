@@ -3,4 +3,9 @@
 /**
  * Request payload to post a user message to a bot's chat (the bot id rides in the path).
  */
-export type SendMessageRequest = { content: string, };
+export type SendMessageRequest = { content: string, 
+/**
+ * Upload ids returned by `POST /api/uploads`, bound to the persisted
+ * user message when the turn starts. Empty for text-only sends.
+ */
+attachment_ids: Array<string>, };

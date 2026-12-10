@@ -176,9 +176,12 @@ impl ExternalAgentManager {
                 };
 
                 let effort = cfg.and_then(|c| c.acp_effort.as_deref());
-                client
+                let warnings = client
                     .configure_session(&acp_session, &bot.model, effort)
                     .await;
+                for message in warnings {
+                    let _ = tx.send(ExternalAgentEvent::Warning { message }).await;
+                }
 
                 let effective_prompt = if bot.system_prompt.trim().is_empty() {
                     prompt.to_string()

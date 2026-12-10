@@ -53,7 +53,7 @@ impl Default for DaemonOptions {
             data_dir: PathBuf::from("./data"),
             plugins_dir: PathBuf::from("./plugins"),
             workspace_dir: PathBuf::from("."),
-            auto_approve_builtin_plugins: true,
+            auto_approve_builtin_plugins: false,
             master_key: None,
             max_iterations: 25,
             max_identical_tool_calls: 3,

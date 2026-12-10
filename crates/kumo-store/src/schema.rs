@@ -38,6 +38,7 @@ CREATE TABLE IF NOT EXISTS bots (
     appearance_json TEXT NOT NULL DEFAULT '{}',
     compaction_summary TEXT,
     compacted_up_to_message_id TEXT,
+    deleted_at TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
@@ -412,6 +413,42 @@ CREATE INDEX IF NOT EXISTS idx_memories_bot_pinned ON memories(bot_id, pinned);
             ("bots", "compaction_summary", "TEXT"),
             ("bots", "compacted_up_to_message_id", "TEXT"),
         ],
+    },
+    Migration {
+        version: 14,
+        name: "bot_deleted_at",
+        // Soft-delete for bots: archiving a bot stamps deleted_at and
+        // archives its messages; the row stays so the archived list and
+        // the vault remain queryable until a permanent (complete) delete.
+        sql: r#"
+CREATE INDEX IF NOT EXISTS idx_bots_deleted_at ON bots(deleted_at);
+"#,
+        add_columns: &[("bots", "deleted_at", "TEXT")],
+    },
+    Migration {
+        version: 15,
+        name: "message_attachments",
+        // Files uploaded from the composer live on disk under the workspace
+        // (artifacts/uploads/<id>/<filename>); this table only carries the
+        // metadata and the binding to the user message that referenced the
+        // upload. Unbound rows (message_id NULL) are orphans from drafts
+        // that were never sent and are swept at startup.
+        sql: r#"
+CREATE TABLE IF NOT EXISTS attachments (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT REFERENCES bots(id) ON DELETE CASCADE,
+    message_id TEXT REFERENCES messages(id) ON DELETE CASCADE,
+    filename TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    content_type TEXT,
+    size_bytes INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_attachments_bot_id ON attachments(bot_id);
+CREATE INDEX IF NOT EXISTS idx_attachments_message_id ON attachments(message_id);
+"#,
+        add_columns: &[],
     },
 ];
 
@@ -887,7 +924,7 @@ mod tests {
             "sessions table must not exist after v13"
         );
         let bot_columns = column_names(&conn, "bots");
-        for expected in ["compaction_summary", "compacted_up_to_message_id"] {
+        for expected in ["compaction_summary", "compacted_up_to_message_id", "deleted_at"] {
             assert!(
                 bot_columns.iter().any(|c| c == expected),
                 "bots is missing {expected}: {bot_columns:?}"
@@ -958,7 +995,7 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(latest, 13);
+        assert_eq!(latest, 15);
 
         // A second boot must not re-apply anything or duplicate a column.
         run_migrations(&mut conn).unwrap();
@@ -1018,7 +1055,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(v3_name, "turn_journal_and_tool_policies");
-        assert_eq!(latest, 13);
+        assert_eq!(latest, 15);
         assert!(
             column_names(&conn, "bots")
                 .iter()
@@ -1101,7 +1138,7 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(latest, 13);
+        assert_eq!(latest, 15);
 
         // Re-running stays a no-op for the migrated row.
         run_migrations(&mut conn).unwrap();
@@ -1176,7 +1213,7 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(latest, 13);
+        assert_eq!(latest, 15);
 
         // Re-running stays a no-op and never duplicates a column.
         run_migrations(&mut conn).unwrap();
@@ -1371,7 +1408,7 @@ mod tests {
         assert_eq!(bot_name, "Keeper");
         assert_eq!(provider_config, "keep-provider-config");
         let bot_columns = column_names(&conn, "bots");
-        for expected in ["compaction_summary", "compacted_up_to_message_id"] {
+        for expected in ["compaction_summary", "compacted_up_to_message_id", "deleted_at"] {
             assert!(
                 bot_columns.iter().any(|c| c == expected),
                 "bots is missing {expected} after v13: {bot_columns:?}"
@@ -1439,7 +1476,7 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .unwrap();
-        assert_eq!(latest, 13);
+        assert_eq!(latest, 15);
         assert_eq!(v13_name, "bot_single_chat");
 
         // Re-running is a no-op: preserved rows stay preserved.

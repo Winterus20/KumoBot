@@ -1,12 +1,16 @@
 use std::time::Instant;
 
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::body::Body;
+use futures_util::StreamExt;
+use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kumo_proto::{
-    AcpPreset, ApprovalRequest, ApprovalStatus, BotProfile, ClearChatResponse, CreateBotRequest,
-    DecideApprovalRequest, DecideApprovalResponse, DeleteArchivedResponse, EventEnvelope,
+    AcpPreset, ApprovalRequest, ApprovalStatus, ArchivedBotSummary, AttachmentDto, BotDeleteMode,
+    BotProfile, ClearChatResponse,
+    CreateBotRequest, DecideApprovalRequest, DecideApprovalResponse, DeleteArchivedResponse,
+    DeleteBotRequest, DeleteBotResponse, EventEnvelope,
     McpServerConfig, McpServerSummary, MemoryItemDto, MessageDto, PluginLogEntry, PluginSummary,
     ProviderCatalogEntry, ProviderInstallRequest, ProviderInstallResponse, ProviderKind,
     ProviderLoginPhase, ProviderLoginRequest, ProviderLoginResponse, ProviderModelInfo,
@@ -22,11 +26,12 @@ use kumo_agent::AgentError;
 use kumo_bots::BotError;
 use kumo_hooks::HookError;
 use kumo_provider::{
-    build_provider_catalog, fetch_openai_models, find_first_secret, infer_api_model_efforts,
+    build_provider_catalog, fetch_anthropic_models, fetch_openai_models, find_first_secret,
     resolve_models_base_url, vault_candidates_for_provider,
 };
 use kumo_security::SecurityError;
-use kumo_store::{rail_id_for_provider, Db, QuotaObservation, StoreError, UsageTotals};
+use kumo_store::{rail_id_for_provider, Db, NewAttachment, QuotaObservation, StoreError, UsageTotals};
+use tokio::io::AsyncWriteExt;
 
 use super::AppState;
 
@@ -68,6 +73,9 @@ impl From<StoreError> for ApiError {
     fn from(err: StoreError) -> Self {
         match err {
             StoreError::NotFound(msg) => Self::not_found(msg),
+            StoreError::CannotDeletePrimary(id) => {
+                Self::conflict(format!("cannot delete primary bot '{id}'"))
+            }
             StoreError::InvalidEnum { .. } => Self::bad_request(err.to_string()),
             other => Self::new(StatusCode::INTERNAL_SERVER_ERROR, other.to_string()),
         }
@@ -91,6 +99,7 @@ impl From<BotError> for ApiError {
     fn from(err: BotError) -> Self {
         match err {
             BotError::NotFound(_) => Self::not_found(err.to_string()),
+            BotError::CannotDeletePrimary(_) => Self::conflict(err.to_string()),
             BotError::NotPrimary(_)
             | BotError::SelfDelegation(_)
             | BotError::DelegationDepthExceeded { .. } => Self::bad_request(err.to_string()),
@@ -201,18 +210,20 @@ pub async fn get_health(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let active_plugins = state.plugin_manager.active_plugin_count().await;
     let active_turns = state.agent_loop.active_turn_count();
-    let journal_running_turns = match state.db.unfinished_turns().await {
-        Ok(turns) => turns.len() as u32,
+    let (journal_running_turns, journal_error) = match state.db.unfinished_turns().await {
+        Ok(turns) => (turns.len() as u32, None),
         Err(err) => {
-            // Health must stay available even if the journal table is unhappy.
+            // Health must stay available even if the journal table is unhappy,
+            // but it must not claim "ok" while the database is failing.
             tracing::warn!(error = %err, "health: failed to read turn journal counts");
-            0
+            (0, Some(err.to_string()))
         }
     };
     let queued_turns = active_turns.saturating_sub(journal_running_turns);
 
     Ok(Json(json!({
-        "status": "ok",
+        "status": if journal_error.is_some() { "degraded" } else { "ok" },
+        "journal_error": journal_error,
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_secs": state.started_at.elapsed().as_secs(),
         "active_bots": active_turns,
@@ -260,6 +271,55 @@ pub async fn set_primary_bot(
     Ok(Json(updated))
 }
 
+/// Deletes a bot: archive soft-deletes it and archives its messages,
+/// complete permanently removes bot, messages, and memories. The
+/// primary bot is refused with 409.
+pub async fn delete_bot(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<DeleteBotRequest>,
+) -> Result<Json<DeleteBotResponse>, ApiError> {
+    // Complete mode removes the files too; archive keeps them with the bot.
+    let paths = if req.mode == BotDeleteMode::Complete {
+        state
+            .db
+            .list_attachments_for_bot(&id)
+            .await?
+            .iter()
+            .map(|a| a.rel_path.clone())
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let resp = state.bot_manager.delete_bot(&id, req.mode).await?;
+    remove_attachment_files(&state, &paths).await;
+    Ok(Json(resp))
+}
+
+/// Lists soft-deleted (archived) bots with archived-message counts.
+pub async fn list_archived_bots(
+    State(state): State<AppState>,
+) -> Result<Json<Vec<ArchivedBotSummary>>, ApiError> {
+    Ok(Json(state.bot_manager.list_archived_bots().await?))
+}
+
+/// Permanently deletes an archived bot (complete mode).
+pub async fn delete_archived_bot(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<DeleteBotResponse>, ApiError> {
+    let paths = state
+        .db
+        .list_attachments_for_bot(&id)
+        .await?
+        .iter()
+        .map(|a| a.rel_path.clone())
+        .collect::<Vec<_>>();
+    let resp = state.bot_manager.delete_archived_bot(&id).await?;
+    remove_attachment_files(&state, &paths).await;
+    Ok(Json(resp))
+}
+
 /// Clears a bot's chat: durable facts are flushed to memory first, then the active
 /// messages are archived (kept in the vault) and the bot compaction state is reset.
 pub async fn clear_bot(
@@ -301,7 +361,15 @@ pub async fn delete_archived_messages(
     if state.bot_manager.get_bot(&id).await?.is_none() {
         return Err(ApiError::not_found(format!("bot '{id}' not found")));
     }
+    let paths = state
+        .db
+        .list_attachments_for_archived_messages(&id)
+        .await?
+        .iter()
+        .map(|a| a.rel_path.clone())
+        .collect::<Vec<_>>();
     let deleted = state.db.delete_archived_messages(&id).await?;
+    remove_attachment_files(&state, &paths).await;
     Ok(Json(DeleteArchivedResponse { deleted }))
 }
 
@@ -316,6 +384,198 @@ pub async fn update_memory_pin(
         .await?
         .ok_or_else(|| ApiError::not_found(format!("memory '{id}' not found")))?;
     Ok(Json(updated))
+}
+
+/// Decodes the percent-encoded `x-upload-filename` header value.
+fn decode_percent(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(byte) = u8::from_str_radix(&input[i + 1..i + 3], 16) {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// Reduces a client-supplied file name to one safe path component: no
+/// directory traversal, no Windows-reserved stems, no trailing dots/spaces.
+fn sanitize_upload_filename(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let mut cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    while cleaned.ends_with('.') || cleaned.ends_with(' ') {
+        cleaned.pop();
+    }
+    let cleaned = cleaned.trim().to_string();
+    if cleaned.is_empty() {
+        return "file".into();
+    }
+    let stem = cleaned.split('.').next().unwrap_or("").to_ascii_uppercase();
+    const RESERVED: [&str; 13] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6",
+        "COM7", "COM8", "COM9",
+    ];
+    let mut cleaned = if RESERVED.contains(&stem.as_str()) {
+        match cleaned.rfind('.') {
+            Some(pos) if pos > 0 => format!("{}_.{}", &cleaned[..pos], &cleaned[pos + 1..]),
+            _ => format!("{cleaned}_"),
+        }
+    } else {
+        cleaned
+    };
+    if cleaned.len() > 180 {
+        let mut end = 180;
+        while !cleaned.is_char_boundary(end) {
+            end -= 1;
+        }
+        cleaned.truncate(end);
+    }
+    cleaned
+}
+
+fn new_upload_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    format!("att_{nanos:x}{:x}{n:x}", std::process::id())
+}
+
+/// Best-effort removal of uploaded files (and their per-upload directory).
+async fn remove_attachment_files(state: &AppState, rel_paths: &[String]) {
+    let root = state.agent_loop.workspace_root().to_path_buf();
+    for rel in rel_paths {
+        let path = root.join(rel);
+        let _ = tokio::fs::remove_file(&path).await;
+        if let Some(parent) = path.parent() {
+            let _ = tokio::fs::remove_dir(parent).await;
+        }
+    }
+}
+
+/// Sweeps uploads that were never bound to a message (drafts abandoned
+/// before sending). Called once at daemon startup; returns how many rows
+/// were removed. Bound attachments are never touched here.
+pub async fn cleanup_unbound_uploads(state: &AppState) -> usize {
+    let Ok(unbound) = state.db.list_unbound_attachments().await else {
+        return 0;
+    };
+    let mut removed = 0;
+    for att in &unbound {
+        if let Ok(Some(_)) = state.db.delete_attachment(&att.id).await {
+            remove_attachment_files(state, std::slice::from_ref(&att.rel_path)).await;
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Streams one uploaded file to `artifacts/uploads/<id>/<filename>` under
+/// the workspace root and registers it as an unbound attachment. The file
+/// name rides in the percent-encoded `x-upload-filename` header; there is
+/// intentionally no size limit — the body streams straight to disk.
+pub async fn upload_attachment(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Json<AttachmentDto>, ApiError> {
+    let raw_name = headers
+        .get("x-upload-filename")
+        .and_then(|v| v.to_str().ok())
+        .map(decode_percent)
+        .unwrap_or_default();
+    let filename = sanitize_upload_filename(&raw_name);
+    let content_type = headers
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+
+    let upload_id = new_upload_id();
+    let rel_dir = format!("artifacts/uploads/{upload_id}");
+    let abs_dir = state.agent_loop.workspace_root().join(&rel_dir);
+    let server_err = |msg: String| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, msg);
+    if let Err(err) = tokio::fs::create_dir_all(&abs_dir).await {
+        return Err(server_err(format!("upload directory failed: {err}")));
+    }
+    let abs_path = abs_dir.join(&filename);
+    let mut file = match tokio::fs::File::create(&abs_path).await {
+        Ok(file) => file,
+        Err(err) => {
+            let _ = tokio::fs::remove_dir(&abs_dir).await;
+            let message = format!("upload file failed: {err}");
+            return Err(server_err(message));
+        }
+    };
+
+    let mut stream = body.into_data_stream();
+    let mut size_bytes: u64 = 0;
+    let mut failure: Option<String> = None;
+    while let Some(chunk) = stream.next().await {
+        match chunk {
+            Ok(data) => {
+                size_bytes += data.len() as u64;
+                if let Err(err) = file.write_all(&data).await {
+                    failure = Some(format!("upload write failed: {err}"));
+                    break;
+                }
+            }
+            Err(err) => {
+                failure = Some(format!("upload stream failed: {err}"));
+                break;
+            }
+        }
+    }
+    if failure.is_none() {
+        if let Err(err) = file.flush().await {
+            failure = Some(format!("upload flush failed: {err}"));
+        }
+    }
+    drop(file);
+    if let Some(message) = failure {
+        let _ = tokio::fs::remove_file(&abs_path).await;
+        let _ = tokio::fs::remove_dir(&abs_dir).await;
+        return Err(server_err(message));
+    }
+
+    let rel_path = format!("{rel_dir}/{filename}");
+    match state
+        .db
+        .create_attachment(NewAttachment {
+            id: Some(upload_id),
+            filename,
+            rel_path,
+            content_type,
+            size_bytes,
+        })
+        .await
+    {
+        Ok(dto) => Ok(Json(dto)),
+        Err(err) => {
+            let _ = tokio::fs::remove_file(&abs_path).await;
+            let _ = tokio::fs::remove_dir(&abs_dir).await;
+            Err(err.into())
+        }
+    }
 }
 
 pub async fn list_messages(
@@ -343,10 +603,29 @@ pub async fn send_message(
     Path(id): Path<String>,
     Json(req): Json<SendMessageRequest>,
 ) -> Result<Json<SendMessageResponse>, ApiError> {
-    if req.content.trim().is_empty() {
-        return Err(ApiError::bad_request("message content cannot be empty"));
+    if req.content.trim().is_empty() && req.attachment_ids.is_empty() {
+        return Err(ApiError::bad_request(
+            "message content cannot be empty without attachments",
+        ));
     }
-    let ack = state.agent_loop.start_turn(&id, &req.content).await?;
+    if !req.attachment_ids.is_empty() {
+        let found = state.db.get_attachments(&req.attachment_ids).await?;
+        let all_unbound = found.len() == req.attachment_ids.len()
+            && found.iter().all(|a| a.message_id.is_none());
+        if !all_unbound {
+            return Err(ApiError::bad_request(
+                "attachment ids must reference existing unbound uploads",
+            ));
+        }
+    }
+    let ack = if req.attachment_ids.is_empty() {
+        state.agent_loop.start_turn(&id, &req.content).await?
+    } else {
+        state
+            .agent_loop
+            .start_turn_with_attachments(&id, &req.content, &req.attachment_ids)
+            .await?
+    };
     Ok(Json(ack))
 }
 
@@ -882,25 +1161,15 @@ pub async fn list_provider_models(
             Ok(Json(models))
         }
         ProviderKind::Anthropic => {
-            let static_models = [
-                ("claude-sonnet-4-20250514", "Claude Sonnet 4"),
-                ("claude-opus-4-20250514", "Claude Opus 4"),
-                ("claude-3-5-haiku-20241022", "Claude 3.5 Haiku"),
-            ];
-            let models = static_models
-                .into_iter()
-                .map(|(id, name)| {
-                    let (supported_efforts, default_effort) = infer_api_model_efforts(id);
-                    ProviderModelInfo {
-                        id: id.into(),
-                        display_name: Some(name.into()),
-                        is_free: false,
-                        context_window: Some(200_000),
-                        supported_efforts,
-                        default_effort,
-                    }
-                })
-                .collect();
+            let candidates = vault_candidates_for_provider(query.provider, query.bot_id.as_deref());
+            let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+            let key = find_first_secret(&state.vault, &candidate_refs)?.ok_or_else(|| {
+                ApiError::bad_request("missing Vault key 'anthropic_api_key' for Anthropic")
+            })?;
+            let base_url = resolve_models_base_url(query.provider, query.base_url.as_deref());
+            let models = fetch_anthropic_models(&base_url, &key)
+                .await
+                .map_err(|e| provider_setup_error(e.to_string()))?;
             Ok(Json(models))
         }
     }
@@ -955,22 +1224,35 @@ pub async fn test_provider(
         ProviderKind::Anthropic => {
             let candidates = vault_candidates_for_provider(req.provider, req.bot_id.as_deref());
             let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
-            let has_key = find_first_secret(&state.vault, &candidate_refs)?.is_some();
-            Ok(Json(ProviderTestResponse {
-                ok: has_key,
-                latency_ms: started.elapsed().as_millis() as u64,
-                models_count: Some(3),
-                detail: Some(if has_key {
-                    "Vault key anthropic_api_key found".to_string()
-                } else {
-                    "Missing anthropic_api_key".to_string()
-                }),
-                error: if has_key {
-                    None
-                } else {
-                    Some("Missing Vault key 'anthropic_api_key'".to_string())
-                },
-            }))
+            let base_url = resolve_models_base_url(req.provider, req.base_url.as_deref());
+            let key = match find_first_secret(&state.vault, &candidate_refs)? {
+                Some(key) => key,
+                None => {
+                    return Ok(Json(ProviderTestResponse {
+                        ok: false,
+                        latency_ms: started.elapsed().as_millis() as u64,
+                        models_count: None,
+                        detail: Some(base_url.clone()),
+                        error: Some("Missing Vault key 'anthropic_api_key'".to_string()),
+                    }))
+                }
+            };
+            match fetch_anthropic_models(&base_url, &key).await {
+                Ok(models) => Ok(Json(ProviderTestResponse {
+                    ok: true,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    models_count: Some(models.len() as u32),
+                    detail: Some(format!("Connected to {base_url}")),
+                    error: None,
+                })),
+                Err(err) => Ok(Json(ProviderTestResponse {
+                    ok: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    models_count: None,
+                    detail: Some(base_url),
+                    error: Some(err.to_string()),
+                })),
+            }
         }
         ProviderKind::AcpExternal => {
             let preset = req
@@ -1618,6 +1900,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn upload_then_send_binds_attachment_and_writes_file() {
+        let h = setup_state().await;
+        let bot_id = h.state.db.list_bots().await.unwrap()[0].id.clone();
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-upload-filename", "rapor.pdf".parse().unwrap());
+        let uploaded = upload_attachment(
+            State(h.state.clone()),
+            headers,
+            Body::from("PDF-BYTES"),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(uploaded.filename, "rapor.pdf");
+        assert_eq!(uploaded.size_bytes, 9);
+        assert!(uploaded.message_id.is_none());
+        let abs = h.temp_dir.join(&uploaded.rel_path);
+        assert_eq!(std::fs::read(&abs).unwrap(), b"PDF-BYTES");
+
+        // File-only send (empty text) binds the upload to the user message.
+        let ack = send_message(
+            State(h.state.clone()),
+            Path(bot_id.clone()),
+            Json(SendMessageRequest {
+                content: String::new(),
+                attachment_ids: vec![uploaded.id.clone()],
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        let msgs = h.state.db.list_active_messages(&bot_id).await.unwrap();
+        let user = msgs.iter().find(|m| m.id == ack.user_message_id).expect("user msg");
+        assert_eq!(user.attachments.len(), 1);
+        assert_eq!(
+            user.attachments[0].message_id.as_deref(),
+            Some(ack.user_message_id.as_str())
+        );
+
+        // The model context carries the manifest with the workspace path.
+        let ctx = h.state.memory.build_context(&bot_id, "", &[]).await.unwrap();
+        let joined = ctx
+            .messages
+            .iter()
+            .map(|m| m.content.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains(&uploaded.rel_path), "manifest missing: {joined}");
+
+        // Traversal in the supplied name collapses to the base name.
+        let mut headers = HeaderMap::new();
+        headers.insert("x-upload-filename", "..%2F..%2Fevil.txt".parse().unwrap());
+        let up2 = upload_attachment(State(h.state.clone()), headers, Body::from("x"))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(up2.filename, "evil.txt");
+        assert!(h.temp_dir.join(&up2.rel_path).exists());
+
+        // Orphan sweep removes only the still-unbound upload.
+        assert_eq!(cleanup_unbound_uploads(&h.state).await, 1);
+        assert!(!h.temp_dir.join(&up2.rel_path).exists());
+        assert!(abs.exists());
+    }
+
+    #[tokio::test]
     async fn send_message_rejects_empty_content_with_400() {
         let h = setup_state().await;
         let err = match send_message(
@@ -1625,6 +1974,7 @@ mod tests {
             Path("any-bot".into()),
             Json(SendMessageRequest {
                 content: "   ".into(),
+                attachment_ids: Vec::new(),
             }),
         )
         .await
@@ -1634,7 +1984,7 @@ mod tests {
         };
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
         assert!(
-            err.message.contains("message content cannot be empty"),
+            err.message.contains("message content cannot be empty without attachments"),
             "{}",
             err.message
         );

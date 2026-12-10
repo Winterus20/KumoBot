@@ -8,14 +8,14 @@
 //! (get_health, list_mcp_servers, list_vault_keys, set_vault_key,
 //! delete_vault_key, set_base_url); appearance prefs are session-local.
 
-use kumo_proto::{McpServerStatus, McpServerSummary, VaultKeyEntry};
-use rune::tok::type_;
-use rune::{col, el, row, text, El, MotionIntent, ScrollSpec};
+use kumo_proto::{ArchivedBotSummary, McpServerStatus, McpServerSummary, VaultKeyEntry};
+use rune::{col, el, icon, row, text, El, MotionIntent, ScrollSpec};
 use rune_kit::{Button, ButtonVariant, Kit, Switch, TextInput};
 
+use crate::icons;
 use crate::mot;
 use crate::state::{AppState, ThemePref, UiCommand};
-use crate::theme::{mono_style, with_alpha, UiTheme};
+use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, UiTheme};
 
 /// Reading measure shared with the chat column (760px, chat.rs).
 const CONTENT_WIDTH: f32 = crate::chat::READING_MEASURE;
@@ -26,7 +26,7 @@ fn card(key: &str, theme: &UiTheme) -> El {
         .w_full()
         .gap(14.0)
         .padding(16.0)
-        .radius(10.0)
+        .radius(radius::ROW)
         .fill(theme.card)
         .border(1.0, theme.border)
 }
@@ -36,12 +36,12 @@ fn section_header(title: &str, desc: &str, theme: &UiTheme) -> El {
         .gap(2.0)
         .child(
             text(title.to_string())
-                .font(type_::TITLE)
+                .font(ts::TITLE)
                 .color(theme.text),
         )
         .child(
             text(desc.to_string())
-                .font(type_::LABEL)
+                .font(ts::LABEL)
                 .color(theme.text_secondary)
                 .wrap(),
         )
@@ -49,7 +49,7 @@ fn section_header(title: &str, desc: &str, theme: &UiTheme) -> El {
 
 fn field_label(label: &str, theme: &UiTheme) -> El {
     text(label.to_string())
-        .font(type_::LABEL)
+        .font(ts::LABEL)
         .color(theme.text_secondary)
 }
 
@@ -57,9 +57,9 @@ fn field_shell(key: &str, theme: &UiTheme, input: El) -> El {
     row()
         .key(key.to_string())
         .w_full()
-        .h(36.0)
+        .h(hit::SM)
         .px(10.0)
-        .radius(6.0)
+        .radius(radius::ROW)
         .fill(theme.inset)
         .border(1.0, theme.border)
         .center_y()
@@ -84,10 +84,10 @@ fn switch_row(
             col()
                 .grow(1.0)
                 .gap(2.0)
-                .child(text(label.to_string()).font(type_::LABEL).color(theme.text))
+                .child(text(label.to_string()).font(ts::LABEL).color(theme.text))
                 .child(
                     text(desc.to_string())
-                        .font(type_::LABEL)
+                        .font(ts::LABEL)
                         .color(theme.text_secondary)
                         .wrap(),
                 ),
@@ -101,6 +101,14 @@ fn switch_row(
         )
 }
 
+fn theme_icon(pref: ThemePref) -> &'static rune::Icon {
+    match pref {
+        ThemePref::System => &icons::MONITOR,
+        ThemePref::Light => &icons::SUN,
+        ThemePref::Dark => &icons::MOON,
+    }
+}
+
 fn theme_segment(s: &AppState, theme: &UiTheme) -> El {
     let seg = |pref: ThemePref| {
         let active = s.theme_pref == pref;
@@ -111,13 +119,14 @@ fn theme_segment(s: &AppState, theme: &UiTheme) -> El {
             .role("button")
             .label(format!("Tema: {}", pref.label()))
             .focusable(true)
+            .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
             .h(28.0)
             .px(10.0)
-            .radius(14.0)
+            .radius(radius::CARD)
             .fill(fill)
             .center()
             .on_press(move |st: &mut AppState| st.theme_pref = pref)
-            .child(text(pref.label()).font(type_::LABEL).color(ink))
+            .child(row().gap(6.0).center_y().child(icon(theme_icon(pref), 14.0).color(ink)).child(text(pref.label()).font(ts::LABEL).color(ink)))
     };
     row()
         .key("theme-segment")
@@ -125,7 +134,7 @@ fn theme_segment(s: &AppState, theme: &UiTheme) -> El {
         .label(format!("Tema: {}", s.theme_pref.label()))
         .gap(2.0)
         .padding(4.0)
-        .radius(18.0)
+        .radius(radius::SHEET)
         .fill(theme.inset)
         .child(seg(ThemePref::System))
         .child(seg(ThemePref::Light))
@@ -149,10 +158,10 @@ fn appearance_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                     col()
                         .grow(1.0)
                         .gap(2.0)
-                        .child(text("Tema").font(type_::LABEL).color(theme.text))
+                        .child(text("Tema").font(ts::LABEL).color(theme.text))
                         .child(
                             text("Sistem tercihi açık/koyu görünümü izler.")
-                                .font(type_::LABEL)
+                                .font(ts::LABEL)
                                 .color(theme.text_secondary)
                                 .wrap(),
                         ),
@@ -187,7 +196,7 @@ fn kv_row(key: &str, value: String, value_color: rune::Color, theme: &UiTheme) -
         .child(
             el()
                 .w(150.0)
-                .child(text(key.to_string()).font(type_::LABEL).color(theme.text_secondary)),
+                .child(text(key.to_string()).font(ts::LABEL).color(theme.text_secondary)),
         )
         // The value box takes the new words' width on `mot::travel()` (zeta 1.0, no
         // bounce) instead of the inherited root spring: "Bağlantı koptu, yeniden
@@ -197,16 +206,20 @@ fn kv_row(key: &str, value: String, value_color: rune::Color, theme: &UiTheme) -
         // itself is a declared cut rather than a crossfade the gate would flag
         // (`text-swap`).
         .child(
+            // Truncate (not wrap): the cursor-dir value is one long path
+            // token; min_w(0)+truncate bounds it to the row at 412pt
+            // instead of taking its 268pt intrinsic width past the edge.
             text(value)
-                .font(mono_style())
+                .font(ts::MONO)
                 .color(value_color)
-                .wrap()
+                .min_w(0.0)
+                .truncate()
                 .motion(mot::travel())
                 .motion_intent(MotionIntent::CUT),
         )
 }
 
-fn daemon_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
+fn daemon_section(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) -> El {
     let health_text = if s.daemon_loading && s.daemon_health.is_none() {
         "Sorgulanıyor…".to_string()
     } else if let Some(h) = &s.daemon_health {
@@ -259,38 +272,47 @@ fn daemon_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     if let Some(e) = &s.daemon_error {
         out = out.child(
             text(e.clone())
-                .font(type_::LABEL)
+                .font(ts::LABEL)
                 .color(theme.danger)
                 .wrap(),
         );
     }
-    out = out
-        .child(row()
+    let apply_once = Button::new("Uygula ve yeniden bağlan")
+        .variant(ButtonVariant::Submit)
+        .on_press(|st: &mut AppState| st.apply_daemon_base_url())
+        .build(kit);
+    let refresh = Button::new("Yenile")
+        .variant(ButtonVariant::Ghost)
+        .on_press(|st: &mut AppState| {
+            st.daemon_loading = true;
+            st.send_command(UiCommand::LoadDaemonStatus);
+        })
+        .build(kit);
+    let reset_cursor = Button::new("Cursor'ı sıfırla")
+        .variant(ButtonVariant::Ghost)
+        .on_press(|st: &mut AppState| {
+            st.send_command(UiCommand::ResetDaemonCursor);
+        })
+        .build(kit);
+    // Narrow: the three intrinsic buttons (~377pt) overflow the card inner
+    // width at 412pt, so they stack; wide keeps the row. Same key either way.
+    let apply_buttons = if narrow {
+        col()
             .key("daemon-apply-row")
             .gap(8.0)
-            .child(
-                Button::new("Uygula ve yeniden bağlan")
-                    .variant(ButtonVariant::Submit)
-                    .on_press(|st: &mut AppState| st.apply_daemon_base_url())
-                    .build(kit),
-            )
-            .child(
-                Button::new("Yenile")
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(|st: &mut AppState| {
-                        st.daemon_loading = true;
-                        st.send_command(UiCommand::LoadDaemonStatus);
-                    })
-                    .build(kit),
-            )
-            .child(
-                Button::new("Cursor'ı sıfırla")
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(|st: &mut AppState| {
-                        st.send_command(UiCommand::ResetDaemonCursor);
-                    })
-                    .build(kit),
-            ))
+            .child(apply_once)
+            .child(refresh)
+            .child(reset_cursor)
+    } else {
+        row()
+            .key("daemon-apply-row")
+            .gap(8.0)
+            .child(apply_once)
+            .child(refresh)
+            .child(reset_cursor)
+    };
+    out = out
+        .child(apply_buttons)
         .child(kv_row(
             "Aktif base URL",
             s.daemon_base_url.clone(),
@@ -326,10 +348,10 @@ fn status_badge(status: McpServerStatus, theme: &UiTheme) -> El {
         .key(format!("mcp-badge-{label}"))
         .h(22.0)
         .px(8.0)
-        .radius(11.0)
+        .radius(radius::CARD)
         .fill(bg)
         .center()
-        .child(text(label).font(type_::MONO_CAPTION).color(fg))
+        .child(text(label).font(ts::CAPTION).color(fg))
 }
 
 fn mcp_row(server: &McpServerSummary, s: &AppState, theme: &UiTheme) -> El {
@@ -340,7 +362,7 @@ fn mcp_row(server: &McpServerSummary, s: &AppState, theme: &UiTheme) -> El {
         .w_full()
         .gap(8.0)
         .padding(10.0)
-        .radius(8.0)
+        .radius(radius::ROW)
         .fill(theme.inset)
         .border(1.0, theme.border)
         .child(
@@ -352,6 +374,7 @@ fn mcp_row(server: &McpServerSummary, s: &AppState, theme: &UiTheme) -> El {
                 .role("button")
                 .label(server.name.clone())
                 .focusable(true)
+                .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
                 .on_press(move |st: &mut AppState| st.toggle_mcp_expanded(&id))
                 .child(
                     col()
@@ -359,13 +382,13 @@ fn mcp_row(server: &McpServerSummary, s: &AppState, theme: &UiTheme) -> El {
                         .gap(2.0)
                         .child(
                             text(server.name.clone())
-                                .font(type_::TITLE)
+                                .font(ts::TITLE)
                                 .color(theme.text)
                                 .truncate(),
                         )
                         .child(
                             text(server.id.clone())
-                                .font(mono_style())
+                                .font(ts::MONO)
                                 .color(theme.text_faint)
                                 .truncate(),
                         ),
@@ -373,7 +396,7 @@ fn mcp_row(server: &McpServerSummary, s: &AppState, theme: &UiTheme) -> El {
                 .child(status_badge(server.status, theme))
                 .child(
                     text(if expanded { "⌄" } else { "›" })
-                        .font(type_::LABEL)
+                        .font(ts::LABEL)
                         .color(theme.text_secondary),
                 ),
         );
@@ -385,7 +408,7 @@ fn mcp_row(server: &McpServerSummary, s: &AppState, theme: &UiTheme) -> El {
         if let Some(err) = &server.error_message {
             detail = detail.child(
                 text(format!("Hata: {err}"))
-                    .font(type_::LABEL)
+                    .font(ts::LABEL)
                     .color(theme.danger)
                     .wrap(),
             );
@@ -393,7 +416,7 @@ fn mcp_row(server: &McpServerSummary, s: &AppState, theme: &UiTheme) -> El {
         if server.tools.is_empty() {
             detail = detail.child(
                 text("Araç yok (tools/list boş).")
-                    .font(type_::LABEL)
+                    .font(ts::LABEL)
                     .color(theme.text_secondary),
             );
         }
@@ -407,10 +430,10 @@ fn mcp_row(server: &McpServerSummary, s: &AppState, theme: &UiTheme) -> El {
                     .key(format!("mcp-tool-{}-{}", server.id, tool.name))
                     .w_full()
                     .gap(8.0)
-                    .child(text(tool.name.clone()).font(mono_style()).color(theme.text))
+                    .child(text(tool.name.clone()).font(ts::MONO).color(theme.text))
                     .child(
                         text(desc)
-                            .font(type_::LABEL)
+                            .font(ts::LABEL)
                             .color(theme.text_secondary)
                             .wrap(),
                     ),
@@ -446,14 +469,14 @@ fn mcp_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     if s.mcp_loading && s.mcp_servers.is_empty() {
         out = out.child(
             text("MCP sunucuları yükleniyor…")
-                .font(type_::LABEL)
+                .font(ts::LABEL)
                 .color(theme.text_secondary),
         );
     }
     if let Some(e) = &s.mcp_error {
         out = out.child(
             text(e.clone())
-                .font(type_::LABEL)
+                .font(ts::LABEL)
                 .color(theme.danger)
                 .wrap(),
         );
@@ -461,7 +484,7 @@ fn mcp_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     if !s.mcp_loading && s.mcp_error.is_none() && s.mcp_servers.is_empty() {
         out = out.child(
             text("Kayıtlı MCP sunucusu yok.")
-                .font(type_::LABEL)
+                .font(ts::LABEL)
                 .color(theme.text_secondary),
         );
     }
@@ -488,7 +511,7 @@ fn vault_delete_controls(entry: &VaultKeyEntry, s: &AppState, kit: &Kit, theme: 
             .center_y()
             .child(
                 text("Silinsin mi?")
-                    .font(type_::LABEL)
+                    .font(ts::LABEL)
                     .color(theme.danger),
             )
             .child(
@@ -531,7 +554,7 @@ fn vault_row(entry: &VaultKeyEntry, s: &AppState, kit: &Kit, theme: &UiTheme) ->
         .w_full()
         .gap(4.0)
         .padding(10.0)
-        .radius(8.0)
+        .radius(radius::ROW)
         .fill(theme.inset)
         .border(1.0, theme.border)
         .child(
@@ -546,13 +569,13 @@ fn vault_row(entry: &VaultKeyEntry, s: &AppState, kit: &Kit, theme: &UiTheme) ->
                         .gap(2.0)
                         .child(
                             text(entry.key_name.clone())
-                                .font(type_::TITLE)
+                                .font(ts::TITLE)
                                 .color(theme.text)
                                 .truncate(),
                         )
                         .child(
                             text(entry.masked_preview.clone())
-                                .font(mono_style())
+                                .font(ts::MONO)
                                 .color(theme.text_faint)
                                 .truncate(),
                         ),
@@ -562,7 +585,7 @@ fn vault_row(entry: &VaultKeyEntry, s: &AppState, kit: &Kit, theme: &UiTheme) ->
     if !meta_parts.is_empty() {
         out = out.child(
             text(meta_parts.join(" · "))
-                .font(mono_style())
+                .font(ts::MONO)
                 .color(theme.text_faint)
                 .wrap(),
         );
@@ -646,7 +669,7 @@ fn vault_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     if let Some(e) = &s.vault_error {
         out = out.child(
             text(e.clone())
-                .font(type_::LABEL)
+                .font(ts::LABEL)
                 .color(theme.danger)
                 .wrap(),
         );
@@ -654,7 +677,7 @@ fn vault_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     if let Some(note) = &s.vault_saved_note {
         out = out.child(
             text(note.clone())
-                .font(type_::LABEL)
+                .font(ts::LABEL)
                 .color(theme.success)
                 .wrap(),
         );
@@ -668,7 +691,7 @@ fn vault_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             .child(
                 col().grow(1.0).child(
                     text("Kayıtlı anahtarlar")
-                        .font(type_::LABEL)
+                        .font(ts::LABEL)
                         .color(theme.text_secondary),
                 ),
             )
@@ -685,14 +708,14 @@ fn vault_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     if s.vault_loading && s.vault_keys.is_empty() {
         out = out.child(
             text("Vault anahtarları yükleniyor…")
-                .font(type_::LABEL)
+                .font(ts::LABEL)
                 .color(theme.text_secondary),
         );
     }
     if !s.vault_loading && s.vault_keys.is_empty() {
         out = out.child(
             text("Henüz kayıtlı anahtar yok.")
-                .font(type_::LABEL)
+                .font(ts::LABEL)
                 .color(theme.text_secondary),
         );
     }
@@ -702,7 +725,131 @@ fn vault_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     out
 }
 
-pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
+
+/// Archived-bot permanent-delete controls (vault_delete_controls pattern):
+/// two-step inline confirm keyed by bot id in
+/// AppState::archived_delete_confirm; the confirmed press goes through
+/// request_archived_bot_delete (clears the confirm, sends the command).
+fn archive_delete_controls(entry: &ArchivedBotSummary, s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
+    if s.archived_delete_confirm.as_deref() == Some(entry.id.as_str()) {
+        let id = entry.id.clone();
+        row()
+            .key(format!("archive-delete-confirm-{}", entry.id))
+            .gap(6.0)
+            .center_y()
+            .child(
+                text("Kalıcı silinsin mi?")
+                    .font(ts::LABEL)
+                    .color(theme.danger),
+            )
+            .child(
+                Button::new("Kalıcı sil")
+                    .variant(ButtonVariant::Danger)
+                    .on_press(move |st: &mut AppState| {
+                        st.request_archived_bot_delete(&id);
+                    })
+                    .build(kit),
+            )
+            .child(
+                Button::new("Vazgeç")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|st: &mut AppState| st.archived_delete_confirm = None)
+                    .build(kit),
+            )
+    } else {
+        let id = entry.id.clone();
+        Button::new("Kalıcı sil")
+            .variant(ButtonVariant::Ghost)
+            .on_press(move |st: &mut AppState| {
+                st.archived_delete_confirm = Some(id.clone());
+            })
+            .build(kit)
+    }
+}
+
+fn archive_row(entry: &ArchivedBotSummary, s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
+    col()
+        .key(format!("archive-{}", entry.id))
+        .w_full()
+        .gap(4.0)
+        .padding(10.0)
+        .radius(radius::ROW)
+        .fill(theme.inset)
+        .border(1.0, theme.border)
+        .child(
+            row()
+                .key(format!("archive-head-{}", entry.id))
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(2.0)
+                        .child(
+                            text(entry.name.clone())
+                                .font(ts::TITLE)
+                                .color(theme.text)
+                                .truncate(),
+                        )
+                        .child(
+                            text(format!(
+                                "{} · {} arşivlenmiş ileti",
+                                entry.deleted_at, entry.archived_messages
+                            ))
+                            .font(ts::MONO)
+                            .color(theme.text_faint)
+                            .wrap(),
+                        ),
+                )
+                .child(archive_delete_controls(entry, s, kit, theme)),
+        )
+}
+
+/// Archive section (Settings tab): soft-deleted bots from
+/// state.archived_bots (loaded once by ensure_settings_loaded), read-only
+/// rows with a two-step permanent delete per row.
+fn archive_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
+    let mut out = card("settings-archive", theme).child(
+        row()
+            .key("archive-header-row")
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(col().grow(1.0).child(section_header(
+                "Arşiv",
+                "Silinen botlar burada saklanır; kalıcı silme botu ve arşivlenmiş geçmişini siler.",
+                theme,
+            )))
+            .child(
+                Button::new("Yenile")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|st: &mut AppState| st.refresh_archived_bots())
+                    .build(kit),
+            ),
+    );
+    if let Some(e) = &s.archived_error {
+        out = out.child(
+            text(e.clone())
+                .font(ts::LABEL)
+                .color(theme.danger)
+                .wrap(),
+        );
+    }
+    if s.archived_bots.is_empty() && s.archived_error.is_none() {
+        out = out.child(
+            text("Arşivde bot yok.")
+                .font(ts::LABEL)
+                .color(theme.text_secondary),
+        );
+    }
+    for entry in &s.archived_bots {
+        out = out.child(archive_row(entry, s, kit, theme));
+    }
+    out
+}
+
+pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) -> El {
     let header = col()
         .key("settings-header")
         .w_full()
@@ -710,10 +857,10 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .py(12.0)
         .gap(2.0)
         .fill(theme.card)
-        .child(text("Ayarlar").font(type_::TITLE).color(theme.text))
+        .child(text("Ayarlar").font(ts::TITLE).color(theme.text))
         .child(
-            text("Görünüm, daemon bağlantısı, MCP sunucuları ve Vault anahtarları.")
-                .font(type_::LABEL)
+            text("Görünüm, daemon bağlantısı, MCP sunucuları, Vault anahtarları ve arşiv.")
+                .font(ts::LABEL)
                 .color(theme.text_secondary),
         );
     col()
@@ -721,7 +868,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .grow(1.0)
         .min_h(0.0)
         .h_full()
-        .fill(theme.canvas)
+        .fill(theme.surface)
         .child(header)
         .child(
             col()
@@ -738,14 +885,19 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                         .child(
                             col()
                                 .key("settings-content")
-                                .w(CONTENT_WIDTH)
+                                // min(760, available): at 412pt the fixed 760
+                                // width overflowed the pane; w_full+max_w clamps
+                                // to the real main width and stays 760 wide.
+                                .w_full()
+                                .max_w(CONTENT_WIDTH)
                                 .px(20.0)
                                 .py(16.0)
                                 .gap(20.0)
                                 .child(appearance_section(s, kit, theme))
-                                .child(daemon_section(s, kit, theme))
+                                .child(daemon_section(s, kit, theme, narrow))
                                 .child(mcp_section(s, kit, theme))
-                                .child(vault_section(s, kit, theme)),
+                                .child(vault_section(s, kit, theme))
+                                .child(archive_section(s, kit, theme)),
                         ),
                 ),
         )

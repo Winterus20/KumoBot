@@ -201,8 +201,9 @@ const server = http.createServer(async (req, res) => {
     return;
   }
 
-  if (req.url === "/__kumo_diag") {
-    const body = "<!doctype html><html lang=\"tr\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Kumo Baglanti Testi</title><style>body{font-family:system-ui;margin:16px;background:#111;color:#eee}pre{white-space:pre-wrap;background:#1b1b22;padding:12px;border-radius:10px}button{padding:12px 16px;font-size:16px}</style></head><body><h3>Kumo baglanti testi</h3><p>Butona basin; parolanizi soracak. Ciktiyi aynen gonderin.</p><button id=b>Teste basla</button><pre id=o>hazir</pre><script>" +
+  if (req.url === "/__kumo_diag" && (cookieAuthorized(req) || basicAuthorized(req))) {
+    if (!cookieAuthorized(req)) res.setHeader("set-cookie", sessionCookie(req));
+    const body = "<!doctype html><html lang=\"tr\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Kumo Baglanti Testi</title><style>body{font-family:system-ui;margin:16px;background:#111;color:#eee}pre{white-space:pre-wrap;background:#1b1b22;padding:12px;border-radius:10px}button{padding:12px 16px;font-size:16px}</style></head><body><h3>Kumo baglanti testi</h3><p>Once ana sayfadan giris yapin; sonra butona basin. Ciktiyi aynen gonderin.</p><button id=b>Teste basla</button><pre id=o>hazir</pre><script>" +
       "var out=document.getElementById(\"o\");function log(m){out.textContent+='\\n'+m;} " +
       "async function login(){var pw=prompt('Parola');if(!pw)return false;var r=await fetch('/__kumo_login',{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},body:'password='+encodeURIComponent(pw),redirect:'manual'});log('login='+r.status);return r.status===303;} " +
       "async function health(){try{var c=new AbortController();var to=setTimeout(function(){c.abort()},15000);var r=await fetch('/api/health',{signal:c.signal});clearTimeout(to);var t=await r.text();log('health='+r.status+' '+t.slice(0,160));return r.status;}catch(e){log('health HATA '+e.name+' '+e.message);return 0;}} " +

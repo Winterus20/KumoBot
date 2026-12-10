@@ -1,3 +1,8 @@
 [env]
 TS_RS_EXPORT_DIR = { value = "apps/kumo-ui/src/generated", relative = true }
 TS_RS_LARGE_INT = "number"
+
+# rust-lld ships with rustc (no extra install) and links much faster than
+# MSVC link.exe for this link-heavy workspace (15 crates, ~430 tests).
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"

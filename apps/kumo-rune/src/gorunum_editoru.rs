@@ -1,18 +1,20 @@
 //! Appearance editor (plan 11 D16, task-27): bot başına görünüm formu --
 //! body / hue / mood seçimi ve fotoğraf data URL alanı.
 //!
-//! Giriş noktaları:
-//! - RailTab::Appearance ("Görünüm", state.rs ALL) -- rail ve komut paleti
-//!   bot_list.rs / settings.rs dosyalarına dokunmadan buraya ulaşır.
-//! - Settings hattı bu ekranı sonra kendi bölümünün içine de gömebilir:
-//!   gorunum_editoru::render(s, kit, theme) çağrısı yeterlidir; bot
-//!   seçimi AppState::select_bot üzerinden akar ve taslağı yeniden tohumlar
-//!   (state.rs sync_appearance_draft).
+//! Giriş noktası: sağ panel Bot sekmesinin "Görünüm" bölümü
+//! (bot_panel.rs -> gorunum_editoru::render_section). Eski tam ekran
+//! RailTab::Appearance sekmesi kaldırıldı; bölüm kendi başına bir ekran
+//! değildir, Kaydet butonu yoktur. Bot seçimi AppState::select_bot
+//! üzerinden akar ve taslağı yeniden tohumlar (state.rs
+//! sync_appearance_draft).
 //!
-//! Kaydetme yolu (doğrulandı): UiCommand::UpdateAppearance -> worker,
-//! kumo-client update_bot çağrısında yalnızca appearance taşıyan bir
-//! UpdateBotRequest gönderir (PATCH /api/bots/{id}); dönen BotProfile
-//! ClientEvent::BotUpdated olarak gelir ve taslağı yeniden tohumlar.
+//! Kaydetme yolu: her seçim/alan değişimi taslağı güncelleyip
+//! AppState::commit_appearance_now çağırır (anında kaydetme); ordan
+//! UiCommand::UpdateAppearance -> worker, kumo-client update_bot
+//! çağrısında yalnızca appearance taşıyan bir UpdateBotRequest gönderir
+//! (PATCH /api/bots/{id}); dönen BotProfile ClientEvent::BotUpdated
+//! olarak gelir ve taslağı yeniden tohumlar. Fotoğraf alanı yazma
+//! anında kaydetmez; blur/Enter anında commit_appearance_now yollar.
 //!
 //! Dürüst eksikler: Pinlenmiş rev'de doğrulanmış bir dosya seçici yüzeyi
 //! yok; fotoğraf data URL olarak yapıştırılır (yerel doğrulama
@@ -21,16 +23,15 @@
 //! bayt-from-image öğesi yoktur; kaydedilen fotoğraf bot listesindeki
 //! avatar yuvasında görünür.
 
-use kumo_proto::{APPEARANCE_BODY_IDS, APPEARANCE_HUE_PRESETS, APPEARANCE_IMAGE_MAX_CHARS, BotProfile};
-use rune::tok::type_;
-use rune::{col, el, row, text, El, ScrollSpec, Transition};
-use rune_kit::{Button, ButtonVariant, Divider, Kit, TextInput};
+use kumo_proto::{APPEARANCE_BODY_IDS, APPEARANCE_HUE_PRESETS, APPEARANCE_IMAGE_MAX_CHARS};
+use rune::{col, el, row, text, El, Transition};
+use rune_kit::{Button, ButtonVariant, Kit, TextInput};
 
 use crate::avatar::definition::{hue_to_rgb, resolve_body, resolve_body_color, AvatarMood};
 use crate::avatar::motion::AvatarState;
 use crate::mot;
 use crate::state::AppState;
-use crate::theme::{body_style, with_alpha, UiTheme};
+use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, UiTheme};
 
 fn rgb_color(rgb: [u8; 3]) -> rune::Color {
     rune::Color {
@@ -44,9 +45,9 @@ fn rgb_color(rgb: [u8; 3]) -> rune::Color {
 fn section_title(theme: &UiTheme, label: &str, hint: &str) -> El {
     let mut c = col()
         .gap(2.0)
-        .child(text(label).font(type_::SECTION).color(theme.text_secondary));
+        .child(text(label).font(ts::MICRO).color(theme.text_secondary));
     if !hint.is_empty() {
-        c = c.child(text(hint.to_string()).font(type_::LABEL).color(theme.text_faint).wrap());
+        c = c.child(text(hint.to_string()).font(ts::LABEL).color(theme.text_faint).wrap());
     }
     c
 }
@@ -58,7 +59,7 @@ fn preview(s: &AppState, theme: &UiTheme) -> El {
     let mut tile = el()
         .key("appearance-preview")
         .size(132.0, 132.0)
-        .radius(20.0)
+        .radius(radius::SHEET)
         .fill(theme.inset)
         .border(1.0, theme.border)
         .center()
@@ -77,8 +78,8 @@ fn preview(s: &AppState, theme: &UiTheme) -> El {
                 .gap(6.0)
                 .center()
                 .transition(Transition::opacity().springs(mot::pair(mot::settle())))
-                .child(text(initial).font(type_::TITLE).color(theme.text_secondary))
-                .child(text("Fotoğraf").font(type_::MONO_CAPTION).color(theme.text_faint)),
+                .child(text(initial).font(ts::TITLE).color(theme.text_secondary))
+                .child(text("Fotoğraf").font(ts::CAPTION).color(theme.text_faint)),
         );
     } else {
         let body_id = if draft.body_id.is_empty() { None } else { Some(draft.body_id.as_str()) };
@@ -99,7 +100,9 @@ fn body_picker(s: &AppState, theme: &UiTheme) -> El {
     let mut out = col().key("appearance-bodies").gap(6.0);
     let mut ids: Vec<&str> = vec![""];
     ids.extend(APPEARANCE_BODY_IDS.iter().copied());
-    for chunk in ids.chunks(4) {
+    // Two per row: the section lives in the 344pt right panel (~316pt
+    // content), where the old full-tab 4-up row overflowed.
+    for chunk in ids.chunks(2) {
         let mut r = row().key(format!("appearance-body-row-{}", chunk[0])).w_full().gap(6.0);
         for id in chunk {
             let selected = s.appearance_body_id == *id;
@@ -114,16 +117,18 @@ fn body_picker(s: &AppState, theme: &UiTheme) -> El {
                     .role("button")
                     .label(format!("Gövde: {label}"))
                     .focusable(true)
-                    .w(118.0)
+                    .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                    .w(148.0)
                     .h(34.0)
-                    .radius(8.0)
+                    .radius(radius::ROW)
                     .fill(fill)
                     .border(1.0, border)
                     .center()
                     .on_press(move |st: &mut AppState| {
                         st.appearance_body_id = id_owned.clone();
+                        st.commit_appearance_now();
                     })
-                    .child(text(label).font(type_::LABEL).color(ink).truncate()),
+                    .child(text(label).font(ts::LABEL).color(ink).truncate()),
             );
         }
         out = out.child(r);
@@ -132,28 +137,44 @@ fn body_picker(s: &AppState, theme: &UiTheme) -> El {
 }
 
 fn hue_picker(s: &AppState, theme: &UiTheme) -> El {
-    let mut r = row().key("appearance-hues").gap(8.0).center_y();
+    // Rows of the auto chip plus five 34pt swatches: the section lives in
+    // the 344pt right panel, where one 10-swatch row (400pt+) overflowed.
+    let mut out = col().key("appearance-hues").gap(6.0);
     let auto_selected = s.appearance_hue.is_none();
+    let mut r = row().key("appearance-hue-row-0").gap(6.0).center_y();
     r = r.child(
         el()
             .key("appearance-hue-auto")
             .role("button")
             .label("Renk tonu: Otomatik")
             .focusable(true)
-            .w(84.0)
-            .h(36.0)
-            .radius(18.0)
+            .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+            .w(78.0)
+            .h(hit::SM)
+            .radius(radius::SHEET)
             .fill(if auto_selected { theme.selected_fill } else { theme.inset })
             .border(1.0, if auto_selected { theme.accent } else { theme.border })
             .center()
-            .on_press(|st: &mut AppState| st.appearance_hue = None)
+            .on_press(|st: &mut AppState| {
+                st.appearance_hue = None;
+                st.commit_appearance_now();
+            })
             .child(
                 text("Otomatik")
-                    .font(type_::LABEL)
+                    .font(ts::LABEL)
                     .color(if auto_selected { theme.accent } else { theme.text_secondary }),
             ),
     );
+    let mut in_row = 1usize;
+    let mut row_idx = 0usize;
     for h in APPEARANCE_HUE_PRESETS.iter().copied() {
+        if in_row >= 6 {
+            out = out.child(r);
+            row_idx += 1;
+            r = row().key(format!("appearance-hue-row-{row_idx}")).gap(6.0).center_y();
+            in_row = 0;
+        }
+        in_row += 1;
         let selected = s.appearance_hue == Some(h);
         let fill = rgb_color(hue_to_rgb(h as f32));
         r = r.child(
@@ -162,16 +183,20 @@ fn hue_picker(s: &AppState, theme: &UiTheme) -> El {
                 .role("button")
                 .label(format!("Renk tonu: {h} derece"))
                 .focusable(true)
-                .size(40.0, 40.0)
-                .radius(20.0)
+                .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                .size(34.0, 34.0)
+                .radius(radius::SHEET)
                 .fill(fill)
                 .border(if selected { 2.0 } else { 1.0 }, if selected { theme.text } else { theme.border })
                 .center()
-                .on_press(move |st: &mut AppState| st.appearance_hue = Some(h))
-                .child(text(format!("{h}")).font(type_::MONO_CAPTION).color(theme.card)),
+                .on_press(move |st: &mut AppState| {
+                    st.appearance_hue = Some(h);
+                    st.commit_appearance_now();
+                })
+                .child(text(format!("{h}")).font(ts::CAPTION).color(theme.card)),
         );
     }
-    r
+    out.child(r)
 }
 
 fn mood_picker(s: &AppState, theme: &UiTheme) -> El {
@@ -186,7 +211,7 @@ fn mood_picker(s: &AppState, theme: &UiTheme) -> El {
         .label("İfade (mood)")
         .gap(2.0)
         .padding(4.0)
-        .radius(18.0)
+        .radius(radius::SHEET)
         .fill(theme.inset);
     for (label, value) in options {
         let active = s.appearance_mood.as_deref() == value;
@@ -198,58 +223,42 @@ fn mood_picker(s: &AppState, theme: &UiTheme) -> El {
                 .role("button")
                 .label(format!("İfade: {label}"))
                 .focusable(true)
+                .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
                 .h(28.0)
                 .px(12.0)
-                .radius(14.0)
+                .radius(radius::CARD)
                 .fill(fill)
                 .center()
                 .on_press(move |st: &mut AppState| {
                     st.appearance_mood = value.map(str::to_string);
+                    st.commit_appearance_now();
                 })
-                .child(text(label).font(type_::LABEL).color(ink)),
+                .child(text(label).font(ts::LABEL).color(ink)),
         );
     }
     seg
 }
 
-pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
-    let profile: Option<&BotProfile> = s.selected_bot_profile();
+/// Embeddable appearance section (right panel Bot tab, bot_panel.rs):
+/// preview + body/hue/mood pickers + photo data URL field, no screen
+/// scaffold, no Kaydet button -- every change commits immediately via
+/// `commit_appearance_now`.
+pub fn render_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     let mut root = col()
-        .key("appearance-screen")
+        .key("appearance-section")
         .w_full()
-        .h_full()
-        .min_h(0.0)
-        .px(20.0)
-        .py(16.0)
-        .gap(12.0)
-        .fill(theme.canvas);
-
-    root = root.child(
-        col()
-            .key("appearance-header")
-            .gap(2.0)
-            .child(text("Görünüm").font(type_::TITLE).color(theme.text))
-            .child(
-                text(
-                    profile
-                        .map(|p| format!("{} botunun görünümü", p.name))
-                        .unwrap_or_else(|| "Bir bot için görünüm".to_string()),
-                )
-                .font(type_::LABEL)
-                .color(theme.text_secondary),
-            ),
-    );
+        .gap(16.0);
 
     if let Some(err) = &s.appearance_error {
-        root = root.child(text(err.clone()).font(body_style()).color(theme.danger).wrap());
+        root = root.child(text(err.clone()).font(ts::BODY).color(theme.danger).wrap());
     } else if let Some(note) = &s.appearance_saved_note {
-        root = root.child(text(note.clone()).font(body_style()).color(theme.success).wrap());
+        root = root.child(text(note.clone()).font(ts::BODY).color(theme.success).wrap());
     }
 
-    if profile.is_none() {
+    if s.selected_bot_profile().is_none() {
         root = root.child(
             text("Önce botlar listesinden bir bot seçin; görünüm seçili bot için düzenlenir.")
-                .font(body_style())
+                .font(ts::BODY)
                 .color(theme.text_secondary)
                 .wrap(),
         );
@@ -260,7 +269,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     let image_len = s.appearance_image_edit.text.trim().len();
     let dirty = s.appearance_is_dirty();
 
-    let mut body = col().key("appearance-body").w_full().grow(1.0).min_h(0.0).gap(16.0);
+    let mut body = col().key("appearance-body").w_full().gap(16.0);
 
     let mut mood_col = col().gap(6.0).child(section_title(
         theme,
@@ -275,7 +284,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         mood_col = mood_col.child(
             text("Kaydedilmemiş değişiklik var.")
                 .key("appearance-dirty-note")
-                .font(type_::MONO_CAPTION)
+                .font(ts::CAPTION)
                 .color(theme.warning)
                 .transition(Transition::opacity().springs(mot::pair(mot::settle()))),
         );
@@ -318,9 +327,9 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             row()
                 .key("appearance-image-row")
                 .w_full()
-                .h(36.0)
+                .h(hit::SM)
                 .px(10.0)
-                .radius(6.0)
+                .radius(radius::ROW)
                 .fill(theme.card)
                 .border(1.0, theme.border)
                 .center_y()
@@ -343,6 +352,16 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                         // crates/rune/src/el/motion.rs:476-495), so the named fades and
                         // layout springs below actually play while typing.
                         .on_change(|_st: &mut AppState, tx: &mut rune::Tx| tx.animated())
+                        // No Kaydet button in the embedded section: Enter/blur
+                        // commit the photo field immediately (typing itself
+                        // only animates; a half-typed data URL must not PATCH
+                        // on every keystroke).
+                        .on_submit(|st: &mut AppState, _tx: &mut rune::Tx| {
+                            st.commit_appearance_now();
+                        })
+                        .on_blur(|st: &mut AppState, _tx: &mut rune::Tx| {
+                            st.commit_appearance_now();
+                        })
                         .build(kit)
                         .key("appearance-image-input"),
                 ),
@@ -352,7 +371,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 "{} / {} karakter · boş bırakırsanız fotoğraf kullanılmaz",
                 image_len, APPEARANCE_IMAGE_MAX_CHARS
             ))
-            .font(type_::MONO_CAPTION)
+            .font(ts::CAPTION)
             .color(theme.text_faint),
         );
     if let Some(err) = &validation {
@@ -367,7 +386,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         photo = photo.child(
             text(err.clone())
                 .key("appearance-validation")
-                .font(body_style())
+                .font(ts::BODY)
                 .color(theme.danger)
                 .wrap()
                 .transition(Transition::opacity().springs(mot::pair(mot::settle())))
@@ -395,48 +414,14 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                         st.appearance_image_edit.text.clear();
                         st.appearance_image_edit.anchor = 0;
                         st.appearance_image_edit.focus = 0;
+                        st.commit_appearance_now();
                     })
                     .build(kit),
             ),
     );
     body = body.child(photo);
 
-    body = body.child(
-        row()
-            .key("appearance-actions")
-            .gap(8.0)
-            .center_y()
-            .child(
-                Button::new(if s.appearance_saving { "Kaydediliyor…" } else { "Görünümü kaydet" })
-                    .variant(ButtonVariant::Submit)
-                    .on_press(|st: &mut AppState| {
-                        if !st.appearance_saving {
-                            st.save_appearance();
-                        }
-                    })
-                    .build(kit),
-            )
-            .child(
-                Button::new("Kaydedileni geri yükle")
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(|st: &mut AppState| st.reload_appearance_draft())
-                    .build(kit),
-            )
-            .child(
-                Button::new("Otomatiğe dön")
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(|st: &mut AppState| st.reset_appearance_to_automatic())
-                    .build(kit),
-            ),
-    );
-
-    root.child(Divider::horizontal().build(kit)).child(
-        col()
-            .key("appearance-scroll")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec { stick_bottom: false })
-            .child(body),
-    )
+    // No actions row (no Kaydet): picker changes already committed
+    // immediately, and the photo field commits on blur/Enter/clear.
+    root.child(body)
 }

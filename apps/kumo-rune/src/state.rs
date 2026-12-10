@@ -9,18 +9,23 @@
 //! so integration never has to guess where the call belongs.
 
 use std::collections::{HashMap, HashSet};
-use std::time::Instant;
+use std::path::PathBuf;
+// rune::time::Instant is std::time::Instant natively and a page-clock
+// instant on wasm32 (rune WEB.md); the bench timing below must not panic
+// on the web.
+use rune::time::Instant;
 
 use kumo_proto::{
-    ApprovalDecision, ApprovalRequest, ApprovalStatus, BotAppearance, BotProfile, BotRole,
+    AcpPreset, ApprovalDecision, ApprovalRequest, ApprovalStatus, ArchivedBotSummary, AttachmentDto,
+    BotAppearance, BotDeleteMode, BotProfile, BotRole,
     EventEnvelope, EventKind, HealthResponse, McpServerSummary, MessageDto, MessageRole, PluginLogEntry, PluginPermissions,
-    PluginStatus, PluginSummary, ProviderKind, UiActionResponse, UiBadgeTone, UiBlock,
+    PluginStatus, PluginSummary, ProviderConfig, ProviderKind, UiActionResponse, UiBadgeTone, UiBlock,
     ProviderUsageSummary, QuotaSummary, QuotaWindowSummary, TelemetrySummary, UiFormField,
-    UiPanel, VaultKeyEntry, ProviderCatalogEntry, ProviderInstallAction,
+    UpdateBotRequest, UiPanel, VaultKeyEntry, ProviderCatalogEntry, ProviderInstallAction,
     ProviderInstallResponse, ProviderLoginAction, ProviderLoginPhase, ProviderLoginResponse,
-    ProviderModelInfo, ProviderTestResponse, APPEARANCE_IMAGE_MAX_CHARS,
+    ProviderModelInfo, ProviderTestResponse, WireProtocol, APPEARANCE_IMAGE_MAX_CHARS,
 };
-use rune::TextEdit;
+use rune::{FileHandle, TextEdit};
 use tokio::sync::mpsc::UnboundedSender;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,19 +82,17 @@ pub enum RailTab {
     Approvals,
     Plugins,
     Panels,
-    Appearance,
     Settings,
 }
 
 impl RailTab {
-    pub const ALL: [RailTab; 8] = [
+    pub const ALL: [RailTab; 7] = [
         RailTab::Chat,
         RailTab::Providers,
         RailTab::Usage,
         RailTab::Approvals,
         RailTab::Plugins,
         RailTab::Panels,
-        RailTab::Appearance,
         RailTab::Settings,
     ];
 
@@ -101,24 +104,10 @@ impl RailTab {
             RailTab::Approvals => "Onaylar",
             RailTab::Plugins => "Eklentiler",
             RailTab::Panels => "Paneller",
-            RailTab::Appearance => "Görünüm",
             RailTab::Settings => "Ayarlar",
         }
     }
 
-    /// Short monogram shown in the rail until an icon set is adopted.
-    pub fn short(self) -> &'static str {
-        match self {
-            RailTab::Chat => "Soh",
-            RailTab::Providers => "Prv",
-            RailTab::Usage => "%",
-            RailTab::Approvals => "On",
-            RailTab::Plugins => "Ek",
-            RailTab::Panels => "Pn",
-            RailTab::Appearance => "Gr",
-            RailTab::Settings => "Ay",
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -141,7 +130,60 @@ pub struct ChatMsg {
     pub tools: Vec<ToolLine>,
     pub worked_secs: Option<u32>,
     pub summary: Option<String>,
+    pub attachments: Vec<AttachmentDto>,
     pub created_at: String,
+    /// Some(error) when an optimistic send failed at the worker (HTTP
+    /// error, e.g. daemon unreachable): the row renders an error chip and
+    /// the retry payload lives in AppState::failed_sends.
+    pub send_error: Option<String>,
+}
+
+/// Where a draft attachment's bytes come from: a platform file handle
+/// (picker/drag-drop/native clipboard paths) or raw bytes (pasted image).
+/// Retained with the chip so a failed upload can be retried.
+#[derive(Clone)]
+pub enum DraftSource {
+    Handle(FileHandle),
+    Bytes(Vec<u8>),
+}
+
+/// Upload lifecycle of one composer chip.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DraftAttachStatus {
+    Uploading,
+    Ready,
+    Failed(String),
+}
+
+/// One file riding on the composer draft, uploaded eagerly on attach.
+#[derive(Clone)]
+pub struct DraftAttachment {
+    pub local_id: String,
+    pub filename: String,
+    pub size_bytes: Option<u64>,
+    pub content_type: Option<String>,
+    pub status: DraftAttachStatus,
+    pub upload_id: Option<String>,
+    pub source: DraftSource,
+}
+
+/// A queued (busy-bot) draft: text plus its already-uploaded attachments.
+#[derive(Clone)]
+pub struct QueuedDraft {
+    pub text: String,
+    pub attachments: Vec<DraftAttachment>,
+}
+
+/// A send the worker could not deliver (SendMessage HTTP error). Keeps the
+/// retry payload (bot + content + attachment ids) plus the optimistic
+/// local row it belongs to, mirroring retry_draft_attachment's retention.
+#[derive(Debug, Clone)]
+pub struct FailedSend {
+    pub bot_id: String,
+    pub content: String,
+    pub attachment_ids: Vec<String>,
+    pub error: String,
+    pub message_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -170,9 +212,11 @@ pub enum PaletteAction {
     SwitchBot(String),
     NewChat,
     ToggleRightPanel,
+    OpenBotPanel,
     Reconnect,
     ClearChat(String),
     GoTab(RailTab),
+    SelectModel(String, String),
 }
 
 #[derive(Debug, Clone)]
@@ -223,13 +267,16 @@ impl PluginLogLevelFilter {
 }
 
 /// Commands UI -> worker thread (executed against kumo-client in main.rs).
-#[derive(Debug, Clone)]
+/// No `Debug`: `FileHandle` (upload sources) does not implement it.
+#[derive(Clone)]
 pub enum UiCommand {
-    SendMessage { bot_id: String, content: String },
+    SendMessage { bot_id: String, content: String, attachment_ids: Vec<String> },
+    UploadDraftFile { local_id: String, filename: String, content_type: Option<String>, source: DraftSource },
     CancelBot { bot_id: String },
     DecideApproval { id: String, decision: ApprovalDecision, always: bool },
     ClearChat { bot_id: String },
     LoadBotMessages { bot_id: String },
+    LoadBots,
     RefreshUsage,
     Reconnect,
     LoadPlugins,
@@ -255,6 +302,14 @@ pub enum UiCommand {
     LoadProviderModels { rail_id: String, provider: ProviderKind, acp_preset: Option<kumo_proto::AcpPreset>, base_url: Option<String>, bot_id: Option<String>, model: Option<String> },
     SetProviderVaultKey { rail_id: String, key_name: String, secret_value: String },
     DeleteProviderVaultKey { rail_id: String, key_name: String },
+    // Bot editor autosave (right panel, no Kaydet button): single-field
+    // PATCH via kumo-client update_bot; primary switch-on goes through the
+    // dedicated SetPrimaryBot command (POST /api/bots/{id}/primary).
+    UpdateBot { bot_id: String, request: Box<UpdateBotRequest> },
+    SetPrimaryBot { bot_id: String },
+    DeleteBot { bot_id: String, mode: BotDeleteMode },
+    LoadArchivedBots,
+    DeleteArchivedBot { bot_id: String },
 }
 
 /// Events worker thread -> UI state (drained by poll_app in main.rs).
@@ -262,7 +317,9 @@ pub enum UiCommand {
 pub enum ClientEvent {
     BotsLoaded(Vec<BotProfile>),
     MessagesLoaded { bot_id: String, messages: Vec<MessageDto> },
+    UploadFinished { local_id: String, result: Result<AttachmentDto, String> },
     TurnStarted { bot_id: String, turn_id: String },
+    SendFailed { bot_id: String, content: String, attachment_ids: Vec<String>, error: String },
     Envelope(Box<EventEnvelope>),
     WsStatus(ConnectionStatus),
     Failed(String),
@@ -272,11 +329,16 @@ pub enum ClientEvent {
     PluginUpdated(PluginSummary),
     PluginsFailed(String),
     BotUpdated(BotProfile),
-    BotUpdateFailed(String),
+    BotUpdateFailed { field: Option<String>, message: String },
+    BotDeleted { bot_id: String },
+    ArchivedBotsLoaded(Vec<ArchivedBotSummary>),
+    ArchivedBotsFailed(String),
+    ArchivedBotDeleted { bot_id: String },
     PanelsLoaded(Vec<UiPanel>),
     PanelActionResult { panel_id: String, response: UiActionResponse },
     PanelsFailed(String),
     DaemonStatusLoaded { health: Result<HealthResponse, String>, cursor: i64, base_url: String },
+    DaemonHealth(HealthResponse),
     DaemonBaseUrlApplied(String),
     DaemonCursorReset,
     McpServersLoaded(Result<Vec<McpServerSummary>, String>),
@@ -293,6 +355,78 @@ pub enum ClientEvent {
     ProviderActionFailed { rail_id: Option<String>, message: String },
 }
 
+/// Per-bot settings autosave draft for the right-panel Bot tab (approved
+/// design: no Kaydet button). Text fields are plain Strings seeded by
+/// sync_bot_edit from the selected BotProfile; every edit autosaves
+/// (debounced text, immediate selectors/toggles/steppers). Validation
+/// failures land in field_errors and never reach the worker; server
+/// failures land there too via ClientEvent::BotUpdateFailed.
+///
+/// bot_pending_field doubles as the last-committed field so a
+/// BotUpdated/BotUpdateFailed can clear/map the right error slot;
+/// bot_pending_deadline is Some only while a debounced text commit is
+/// armed. bot_id tracks which profile the draft was seeded from (same
+/// pattern as appearance_bot_id) so focus/delete-confirm preservation can
+/// tell a bot switch from a same-bot server echo.
+#[derive(Debug, Clone)]
+pub struct BotEditState {
+    pub name: String,
+    pub role: BotRole,
+    pub provider: ProviderKind,
+    pub model: String,
+    pub base_url: String,
+    pub system_prompt: String,
+    pub enabled_plugins: Vec<String>,
+    pub max_delegation_depth: u32,
+    pub wire_protocol: Option<WireProtocol>,
+    pub acp_preset: Option<AcpPreset>,
+    pub acp_command: String,
+    pub acp_args_text: String,
+    pub acp_agent: String,
+    pub acp_effort: String,
+    pub acp_sandbox: bool,
+    pub working_dir: String,
+    pub advanced_open: bool,
+    pub focused_field: Option<String>,
+    pub field_errors: HashMap<String, String>,
+    pub delete_confirm: bool,
+    pub delete_complete: bool,
+    pub bot_pending_field: Option<String>,
+    pub bot_pending_deadline: Option<Instant>,
+    pub bot_id: Option<String>,
+}
+
+impl Default for BotEditState {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            role: BotRole::Worker,
+            provider: ProviderKind::OpenAiCompat,
+            model: String::new(),
+            base_url: String::new(),
+            system_prompt: String::new(),
+            enabled_plugins: Vec::new(),
+            max_delegation_depth: 1,
+            wire_protocol: None,
+            acp_preset: None,
+            acp_command: String::new(),
+            acp_args_text: String::new(),
+            acp_agent: String::new(),
+            acp_effort: String::new(),
+            acp_sandbox: false,
+            working_dir: String::new(),
+            advanced_open: false,
+            focused_field: None,
+            field_errors: HashMap::new(),
+            delete_confirm: false,
+            delete_complete: false,
+            bot_pending_field: None,
+            bot_pending_deadline: None,
+            bot_id: None,
+        }
+    }
+}
+
 pub struct AppState {
     pub bots: Vec<BotProfile>,
     pub selected_bot: Option<String>,
@@ -303,9 +437,14 @@ pub struct AppState {
     pub timeline: Vec<TimelineItem>,
     pub timeline_version: u64,
     pub connection: ConnectionStatus,
+    /// "HH:MM" of the last envelope applied in apply_envelope (refresh /
+    /// resync staleness hint for the header; None until the first event).
+    pub last_sync_hhmm: Option<String>,
     pub tab: RailTab,
     pub draft: TextEdit,
-    pub queue: Vec<String>,
+    pub queue: Vec<QueuedDraft>,
+    pub failed_sends: Vec<FailedSend>,
+    pub draft_attachments: Vec<DraftAttachment>,
     pub busy_bot: Option<String>,
     pub busy_turn: Option<String>,
     pub approval_mode_auto: bool,
@@ -316,10 +455,42 @@ pub struct AppState {
     pub palette_edit: TextEdit,
     pub palette_query: String,
     pub palette_selected: usize,
+    /// Header model pill menu: provider-grouped live model picker for the
+    /// selected bot (toggle_header_model_menu / select_header_model).
+    /// Search mirrors palette_edit: on_change copies into the query.
+    pub header_model_menu_open: bool,
+    /// Keyboard cursor (flat row index) in the header model menu;
+    /// mirrors palette_selected. Reset on open/search change.
+    pub header_model_selected: usize,
+    /// Active capability filter in the header model menu
+    /// ("vision" / "tools" / "reasoning"); None shows all.
+    pub header_capability_filter: Option<String>,
+    /// Most-recent header/panel model picks, (entry_id, model_id),
+    /// newest first (max 5): shortcut section in the header menu.
+    pub header_recents: Vec<(String, String)>,
+    /// User-pinned models (providers screen pin button), shown as a
+    /// shortcut section above recents in the header menu.
+    pub header_pinned_models: Vec<(String, String)>,
+    /// "{entry_id}:{model_id}" -> last explicitly picked effort;
+    /// reused on later visits to that model instead of its default.
+    pub header_effort_memory: HashMap<String, String>,
+    /// Manually added model ids per catalog entry (providers screen).
+    pub header_custom_models: HashMap<String, Vec<String>>,
+    header_prefs_path: Option<PathBuf>,
+    pub header_model_edit: TextEdit,
+    pub header_model_query: String,
+    /// Per-provider-entry allowlist of model ids shown in the header
+    /// model menu. No record for an entry means all its live models
+    /// show. Persisted to header-menu-models.json (native only).
+    pub header_visible_models: HashMap<String, HashSet<String>>,
+    header_models_path: Option<PathBuf>,
+    header_models_prefs_loaded: bool,
     pub right_panel_open: bool,
     pub right_panel_tab: usize,
-    pub threads: Vec<String>,
-    pub selected_thread: usize,
+    /// Narrow-mode bot drawer (overlay replacing the inline bot list under
+    /// 600pt): opened from the header bot pill, closed by scrim tap, the
+    /// drawer close button, or a bot selection. Wide layouts never read it.
+    pub bot_drawer_open: bool,
     pub seq: u32,
     pub bench_note: Option<String>,
     pub cmd_tx: Option<UnboundedSender<UiCommand>>,
@@ -402,6 +573,9 @@ pub struct AppState {
     pub vault_saving: bool,
     pub vault_loading: bool,
     pub vault_delete_confirm: Option<String>,
+    /// Rail id whose provider vault-key delete awaits confirmation
+    /// (two-step pattern from the Settings vault list).
+    pub provider_vault_delete_confirm: Option<String>,
     // Providers screen (task-24, plan 11 D16 first Phase-3 screen):
     // catalog from kumo-client list_providers; per-rail busy/error/result
     // maps keyed by catalog entry id (rail_id). Code/token inputs are
@@ -422,6 +596,49 @@ pub struct AppState {
     pub provider_code_target: Option<String>,
     pub provider_token_edit: TextEdit,
     pub provider_token_target: Option<String>,
+    /// Reveal toggles for the masked provider token / OAuth code inputs
+    /// (same pattern as vault_secret_visible in Settings).
+    pub provider_token_visible: bool,
+    /// Session test outcomes per rail: (ok, "HH:MM" label).
+    pub provider_test_status: HashMap<String, (bool, String)>,
+    /// Models added by the latest reload per rail (diff badge).
+    pub provider_new_model_counts: HashMap<String, usize>,
+    /// Manual-model input on provider cards (single-target pattern like the token input).
+    pub manual_model_edit: TextEdit,
+    pub manual_model_target: Option<String>,
+    pub provider_code_visible: bool,
+    // Bot editor autosave (right panel): draft seeded by sync_bot_edit on
+    // bot change; archived list for the Settings archive section is loaded
+    // once via ensure_settings_loaded (archived_requested guard).
+    pub bot_edit: BotEditState,
+    pub archived_bots: Vec<ArchivedBotSummary>,
+    pub archived_requested: bool,
+    pub bot_delete_inflight: bool,
+    pub archived_delete_confirm: Option<String>,
+    pub archived_error: Option<String>,
+}
+
+/// One provider group of the header model menu: catalog entry + its
+/// cached live model list (query-filtered), selection/busy/error state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderModelGroup {
+    pub entry_id: String,
+    pub label: String,
+    pub available: bool,
+    pub status_detail: Option<String>,
+    pub is_current: bool,
+    pub busy: bool,
+    pub error: Option<String>,
+    pub models: Vec<ProviderModelInfo>,
+}
+
+/// Dynamic effort choices for the header menu's effort row: the cached
+/// supported_efforts of the selected bot's current model plus the
+/// effective selection. The row renders only when this is Some.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderEffort {
+    pub supported: Vec<String>,
+    pub selected: Option<String>,
 }
 
 fn clear_edit(e: &mut TextEdit) {
@@ -456,9 +673,12 @@ impl AppState {
             timeline: Vec::new(),
             timeline_version: 0,
             connection: ConnectionStatus::Connecting,
+            last_sync_hhmm: None,
             tab: RailTab::Chat,
             draft: TextEdit::default(),
             queue: Vec::new(),
+            failed_sends: Vec::new(),
+            draft_attachments: Vec::new(),
             busy_bot: None,
             busy_turn: None,
             approval_mode_auto: false,
@@ -469,10 +689,22 @@ impl AppState {
             palette_edit: TextEdit::default(),
             palette_query: String::new(),
             palette_selected: 0,
+            header_model_menu_open: false,
+            header_model_selected: 0,
+            header_capability_filter: None,
+            header_recents: Vec::new(),
+            header_pinned_models: Vec::new(),
+            header_effort_memory: HashMap::new(),
+            header_custom_models: HashMap::new(),
+            header_prefs_path: None,
+            header_model_edit: TextEdit::default(),
+            header_model_query: String::new(),
+            header_visible_models: HashMap::new(),
+            header_models_path: None,
+            header_models_prefs_loaded: false,
             right_panel_open: false,
+            bot_drawer_open: false,
             right_panel_tab: 0,
-            threads: vec!["Ana".to_string()],
-            selected_thread: 0,
             seq: 0,
             bench_note: None,
             cmd_tx: None,
@@ -538,6 +770,7 @@ impl AppState {
             vault_saving: false,
             vault_loading: false,
             vault_delete_confirm: None,
+            provider_vault_delete_confirm: None,
             providers: Vec::new(),
             providers_loading: false,
             providers_loaded: false,
@@ -553,6 +786,18 @@ impl AppState {
             provider_code_target: None,
             provider_token_edit: TextEdit::default(),
             provider_token_target: None,
+            provider_token_visible: false,
+            provider_test_status: HashMap::new(),
+            provider_new_model_counts: HashMap::new(),
+            manual_model_edit: TextEdit::default(),
+            manual_model_target: None,
+            provider_code_visible: false,
+            bot_edit: BotEditState::default(),
+            archived_bots: Vec::new(),
+            archived_requested: false,
+            bot_delete_inflight: false,
+            archived_delete_confirm: None,
+            archived_error: None,
         }
     }
 
@@ -637,7 +882,7 @@ impl AppState {
         let mut out: Vec<TimelineItem> = Vec::with_capacity(items.len() + 2);
         let mut last_day: Option<String> = None;
         for (ts, item) in items {
-            let day = ts.get(..10).unwrap_or("").to_string();
+            let day = day_label(&ts);
             if !day.is_empty() && last_day.as_deref() != Some(day.as_str()) {
                 out.push(TimelineItem::Day(day.clone()));
                 last_day = Some(day);
@@ -648,19 +893,19 @@ impl AppState {
     }
 
     pub fn select_bot(&mut self, bot_id: &str) {
+        self.close_header_model_menu();
         self.selected_bot = Some(bot_id.to_string());
-        self.selected_thread = 0;
         self.sync_appearance_draft();
+        self.sync_bot_edit();
         self.rebuild_timeline();
         self.send_command(UiCommand::LoadBotMessages {
             bot_id: bot_id.to_string(),
         });
     }
 
-    pub fn new_thread(&mut self) {
-        let n = self.threads.len() + 1;
-        self.threads.push(format!("Yan sohbet {n}"));
-        self.selected_thread = self.threads.len() - 1;
+    /// Re-fetch the bot roster: the worker forwards BotsLoaded.
+    pub fn load_bots(&self) {
+        self.send_command(UiCommand::LoadBots);
     }
 
     fn find_streaming_idx(&self, turn_id: &str) -> Option<usize> {
@@ -684,7 +929,9 @@ impl AppState {
             tools: Vec::new(),
             worked_secs: None,
             summary: None,
+            attachments: Vec::new(),
             created_at: now_stamp(),
+            send_error: None,
         });
         self.messages.len() - 1
     }
@@ -704,6 +951,40 @@ impl AppState {
     /// EventKind::ToolCallStart.
     pub fn apply_tool_start(&mut self, bot_id: &str, turn_id: &str, name: &str, target: &str) {
         let i = self.ensure_streaming_msg(bot_id, turn_id);
+        // Reasoning arrives as many tiny "thought" fragments (one tool pair
+        // per word from external runtimes): fold them into a single line
+        // instead of one row per fragment.
+        if name == "thought" {
+            let frag = thought_summary(target);
+            if let Some(t) = self.messages[i]
+                .tools
+                .iter_mut()
+                .rev()
+                .find(|t| t.name == "thought")
+            {
+                if !t.output.is_empty()
+                    && !t.output.ends_with(' ')
+                    && !frag.starts_with(' ')
+                {
+                    t.output.push(' ');
+                }
+                t.output.push_str(&frag);
+                t.done = false;
+                t.is_error = false;
+            } else {
+                self.messages[i].tools.push(ToolLine {
+                    name: "thought".to_string(),
+                    target: String::new(),
+                    output: frag,
+                    is_error: false,
+                    done: false,
+                });
+            }
+            if self.selected_bot.as_deref() == Some(bot_id) {
+                self.rebuild_timeline();
+            }
+            return;
+        }
         self.messages[i].tools.push(ToolLine {
             name: name.to_string(),
             target: target.to_string(),
@@ -804,32 +1085,194 @@ impl AppState {
         self.rebuild_timeline();
     }
 
+    pub fn draft_has_ready_attachment(&self) -> bool {
+        self.draft_attachments
+            .iter()
+            .any(|a| a.status == DraftAttachStatus::Ready)
+    }
+
+    pub fn draft_has_pending_attachment(&self) -> bool {
+        self.draft_attachments
+            .iter()
+            .any(|a| a.status != DraftAttachStatus::Ready)
+    }
+
+    /// Registers one picked/dropped/pasted file on the draft and starts its
+    /// eager upload; the chip flips to Ready/Failed via `apply_upload_finished`.
+    pub fn add_draft_attachment(
+        &mut self,
+        filename: String,
+        content_type: Option<String>,
+        size_bytes: Option<u64>,
+        source: DraftSource,
+    ) {
+        let local_id = self.next_id("draft");
+        self.draft_attachments.push(DraftAttachment {
+            local_id: local_id.clone(),
+            filename: filename.clone(),
+            size_bytes,
+            content_type: content_type.clone(),
+            status: DraftAttachStatus::Uploading,
+            upload_id: None,
+            source: source.clone(),
+        });
+        self.send_command(UiCommand::UploadDraftFile {
+            local_id,
+            filename,
+            content_type,
+            source,
+        });
+    }
+
+    pub fn attach_file_handles(&mut self, handles: &[FileHandle]) {
+        for handle in handles {
+            self.add_draft_attachment(
+                handle.name().to_string(),
+                handle.mime().map(str::to_string),
+                handle.size(),
+                DraftSource::Handle(handle.clone()),
+            );
+        }
+    }
+
+    pub fn attach_paths(&mut self, paths: &[std::path::PathBuf]) {
+        for path in paths {
+            let filename = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "file".to_string());
+            self.add_draft_attachment(
+                filename,
+                None,
+                None,
+                DraftSource::Handle(FileHandle::from_path(path.clone())),
+            );
+        }
+    }
+
+    pub fn attach_bytes(&mut self, filename: &str, content_type: Option<&str>, bytes: Vec<u8>) {
+        let size = bytes.len() as u64;
+        self.add_draft_attachment(
+            filename.to_string(),
+            content_type.map(str::to_string),
+            Some(size),
+            DraftSource::Bytes(bytes),
+        );
+    }
+
+    pub fn remove_draft_attachment(&mut self, local_id: &str) {
+        self.draft_attachments.retain(|a| a.local_id != local_id);
+    }
+
+    pub fn retry_draft_attachment(&mut self, local_id: &str) {
+        let Some(att) = self.draft_attachments.iter().find(|a| a.local_id == local_id) else {
+            return;
+        };
+        let (filename, content_type, source) = (
+            att.filename.clone(),
+            att.content_type.clone(),
+            att.source.clone(),
+        );
+        if let Some(att) = self.draft_attachments.iter_mut().find(|a| a.local_id == local_id) {
+            att.status = DraftAttachStatus::Uploading;
+        }
+        self.send_command(UiCommand::UploadDraftFile {
+            local_id: local_id.to_string(),
+            filename,
+            content_type,
+            source,
+        });
+    }
+
+    pub fn apply_upload_finished(&mut self, local_id: &str, result: Result<AttachmentDto, String>) {
+        let Some(att) = self.draft_attachments.iter_mut().find(|a| a.local_id == local_id) else {
+            return;
+        };
+        match result {
+            Ok(dto) => {
+                att.upload_id = Some(dto.id);
+                att.size_bytes = Some(dto.size_bytes);
+                att.status = DraftAttachStatus::Ready;
+            }
+            Err(err) => att.status = DraftAttachStatus::Failed(err),
+        }
+    }
+
+    /// Re-send a failed optimistic message: clears its error chip, drops
+    /// the retained payload and hands SendMessage back to the worker.
+    pub fn retry_failed_send(&mut self, message_id: &str) {
+        let Some(pos) = self
+            .failed_sends
+            .iter()
+            .position(|f| f.message_id.as_deref() == Some(message_id))
+        else {
+            return;
+        };
+        let failed = self.failed_sends.remove(pos);
+        if let Some(msg) = self.messages.iter_mut().find(|m| m.id == message_id) {
+            msg.send_error = None;
+        }
+        self.busy_bot = Some(failed.bot_id.clone());
+        self.send_command(UiCommand::SendMessage {
+            bot_id: failed.bot_id,
+            content: failed.content,
+            attachment_ids: failed.attachment_ids,
+        });
+    }
+
     /// Composer submit: queue when the selected bot is busy, otherwise send.
     /// The worker executes the send against kumo-client (main.rs); the local
     /// user row is optimistic and the busy flag binds on TurnStarted/TextDelta.
     pub fn send_or_queue_draft(&mut self) {
         let text = self.draft.text.trim().to_string();
-        if text.is_empty() {
+        // Attachments still uploading (or failed) block the send: the chips
+        // must be Ready (bound by id) or removed first.
+        if self.draft_has_pending_attachment() {
+            return;
+        }
+        let attachment_ids: Vec<String> = self
+            .draft_attachments
+            .iter()
+            .filter_map(|a| a.upload_id.clone())
+            .collect();
+        if text.is_empty() && attachment_ids.is_empty() {
             return;
         }
         let Some(bot_id) = self.selected_bot.clone() else {
             return;
         };
+        let attachments = std::mem::take(&mut self.draft_attachments);
         clear_edit(&mut self.draft);
         if self.is_bot_busy(&bot_id) {
-            self.queue.push(text);
+            self.queue.push(QueuedDraft { text, attachments });
             return;
         }
-        self.push_local_user_message(&bot_id, text.clone());
+        self.push_local_user_message(&bot_id, text.clone(), &attachments);
         self.busy_bot = Some(bot_id.clone());
         self.send_command(UiCommand::SendMessage {
             bot_id,
             content: text,
+            attachment_ids,
         });
     }
 
-    fn push_local_user_message(&mut self, bot_id: &str, text: String) {
+    fn push_local_user_message(&mut self, bot_id: &str, text: String, sent: &[DraftAttachment]) {
         let id = self.next_id("local");
+        let attachments = sent
+            .iter()
+            .filter_map(|a| {
+                a.upload_id.as_ref().map(|upload_id| AttachmentDto {
+                    id: upload_id.clone(),
+                    bot_id: Some(bot_id.to_string()),
+                    message_id: None,
+                    filename: a.filename.clone(),
+                    rel_path: format!("artifacts/uploads/{upload_id}/{}", a.filename),
+                    content_type: a.content_type.clone(),
+                    size_bytes: a.size_bytes.unwrap_or(0),
+                    created_at: String::new(),
+                })
+            })
+            .collect();
         self.messages.push(ChatMsg {
             id,
             bot_id: bot_id.to_string(),
@@ -840,7 +1283,9 @@ impl AppState {
             tools: Vec::new(),
             worked_secs: None,
             summary: None,
+            attachments,
             created_at: now_stamp(),
+            send_error: None,
         });
         self.rebuild_timeline();
     }
@@ -851,11 +1296,17 @@ impl AppState {
             return;
         }
         let next = self.queue.remove(0);
-        self.push_local_user_message(bot_id, next.clone());
+        let attachment_ids: Vec<String> = next
+            .attachments
+            .iter()
+            .filter_map(|a| a.upload_id.clone())
+            .collect();
+        self.push_local_user_message(bot_id, next.text.clone(), &next.attachments);
         self.busy_bot = Some(bot_id.to_string());
         self.send_command(UiCommand::SendMessage {
             bot_id: bot_id.to_string(),
-            content: next,
+            content: next.text,
+            attachment_ids,
         });
     }
 
@@ -1090,6 +1541,25 @@ impl AppState {
 
     /// Load (or collapse) the model list for a provider (worker:
     /// kumo-client list_provider_models with ProviderModelsQuery).
+    /// Force a fresh live model list for one entry (diff badge on load).
+    pub fn refresh_provider_models(&mut self, rail_id: &str) {
+        let Some(entry) = self.provider_entry(rail_id).cloned() else {
+            return;
+        };
+        if !self.begin_provider_action(rail_id, "Modeller yükleniyor…") {
+            return;
+        }
+        self.provider_new_model_counts.remove(rail_id);
+        self.send_command(UiCommand::LoadProviderModels {
+            rail_id: rail_id.to_string(),
+            provider: entry.provider,
+            acp_preset: entry.acp_preset,
+            base_url: entry.default_base_url,
+            bot_id: None,
+            model: entry.default_model,
+        });
+    }
+
     pub fn request_provider_models(&mut self, rail_id: &str) {
         if self.provider_models_open.contains(rail_id) {
             self.provider_models_open.remove(rail_id);
@@ -1113,6 +1583,846 @@ impl AppState {
             bot_id: None,
             model: entry.default_model,
         });
+    }
+
+    /// Whether a model shows in the header model menu for a provider
+    /// entry. No recorded selection means every live model shows (the
+    /// pre-selection default); a recorded set is an allowlist.
+    pub fn header_model_visible(&self, entry_id: &str, model_id: &str) -> bool {
+        match self.header_visible_models.get(entry_id) {
+            None => true,
+            Some(set) => set.contains(model_id),
+        }
+    }
+
+    /// Load the persisted header-menu model selection once (native only:
+    /// cursor_dir/header-menu-models.json, next to the resume cursor).
+    /// Runs from poll_app; on wasm the selection stays in-memory.
+    pub fn ensure_header_model_prefs_loaded(&mut self) {
+        if self.header_models_prefs_loaded {
+            return;
+        }
+        self.header_models_prefs_loaded = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let path = crate::cursor_dir().join("header-menu-models.json");
+            self.header_models_path = Some(path.clone());
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(serde_json::Value::Object(map)) =
+                    serde_json::from_slice::<serde_json::Value>(raw.as_bytes())
+                {
+                    for (entry, ids) in map {
+                        if let Some(arr) = ids.as_array() {
+                            let set: HashSet<String> = arr
+                                .iter()
+                                .filter_map(|v| v.as_str().map(str::to_string))
+                                .collect();
+                            self.header_visible_models.insert(entry, set);
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let prefs_path = crate::cursor_dir().join("header-model-prefs.json");
+            self.header_prefs_path = Some(prefs_path.clone());
+            if let Ok(raw) = std::fs::read_to_string(&prefs_path) {
+                if let Ok(serde_json::Value::Object(map)) =
+                    serde_json::from_slice::<serde_json::Value>(raw.as_bytes())
+                {
+                    let pairs = |key: &str| -> Vec<(String, String)> {
+                        map.get(key)
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|pair| {
+                                        let pair = pair.as_array()?;
+                                        Some((
+                                            pair.first()?.as_str()?.to_string(),
+                                            pair.get(1)?.as_str()?.to_string(),
+                                        ))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    self.header_recents = pairs("recents");
+                    self.header_pinned_models = pairs("pinned");
+                    if let Some(serde_json::Value::Object(efforts)) = map.get("efforts") {
+                        for (key, value) in efforts {
+                            if let Some(effort) = value.as_str() {
+                                self.header_effort_memory
+                                    .insert(key.clone(), effort.to_string());
+                            }
+                        }
+                    }
+                    if let Some(serde_json::Value::Object(custom)) = map.get("custom") {
+                        for (entry, ids) in custom {
+                            if let Some(arr) = ids.as_array() {
+                                let models: Vec<String> = arr
+                                    .iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect();
+                                if !models.is_empty() {
+                                    self.header_custom_models.insert(entry.clone(), models);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = &self.header_models_path;
+        #[cfg(target_arch = "wasm32")]
+        let _ = &self.header_prefs_path;
+    }
+
+    fn persist_header_model_prefs(&self) {
+        let _ = &self.header_models_path;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(path) = &self.header_models_path {
+            let mut map = serde_json::Map::new();
+            for (entry, set) in &self.header_visible_models {
+                let mut ids: Vec<&str> = set.iter().map(String::as_str).collect();
+                ids.sort();
+                map.insert(
+                    entry.clone(),
+                    serde_json::Value::Array(
+                        ids.iter()
+                            .map(|id| serde_json::Value::String((*id).to_string()))
+                            .collect(),
+                    ),
+                );
+            }
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(path, serde_json::Value::Object(map).to_string());
+        }
+    }
+
+    /// Persist recents/pinned/effort-memory/custom models next to the
+    /// visible-models file (native only; wasm keeps them in-session).
+    fn persist_header_extra_prefs(&self) {
+        let _ = &self.header_prefs_path;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(path) = &self.header_prefs_path {
+            let pairs = |rows: &Vec<(String, String)>| {
+                serde_json::Value::Array(
+                    rows.iter()
+                        .map(|(entry, model)| {
+                            serde_json::Value::Array(vec![
+                                serde_json::Value::String(entry.clone()),
+                                serde_json::Value::String(model.clone()),
+                            ])
+                        })
+                        .collect(),
+                )
+            };
+            let mut efforts = serde_json::Map::new();
+            for (key, value) in &self.header_effort_memory {
+                efforts.insert(key.clone(), serde_json::Value::String(value.clone()));
+            }
+            let mut custom = serde_json::Map::new();
+            for (entry, ids) in &self.header_custom_models {
+                custom.insert(
+                    entry.clone(),
+                    serde_json::Value::Array(
+                        ids.iter()
+                            .map(|id| serde_json::Value::String(id.clone()))
+                            .collect(),
+                    ),
+                );
+            }
+            let mut root = serde_json::Map::new();
+            root.insert("recents".to_string(), pairs(&self.header_recents));
+            root.insert("pinned".to_string(), pairs(&self.header_pinned_models));
+            root.insert("efforts".to_string(), serde_json::Value::Object(efforts));
+            root.insert("custom".to_string(), serde_json::Value::Object(custom));
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(path, serde_json::Value::Object(root).to_string());
+        }
+    }
+
+    /// Record a model pick at the front of the recents list (deduped,
+    /// capped at 5) and persist. Empty keys are ignored.
+    pub fn record_header_recent(&mut self, entry_id: &str, model_id: &str) {
+        if entry_id.is_empty() || model_id.trim().is_empty() {
+            return;
+        }
+        let key = (entry_id.to_string(), model_id.to_string());
+        self.header_recents.retain(|existing| existing != &key);
+        self.header_recents.insert(0, key);
+        self.header_recents.truncate(5);
+        self.persist_header_extra_prefs();
+    }
+
+    pub fn is_header_pinned(&self, entry_id: &str, model_id: &str) -> bool {
+        self.header_pinned_models
+            .iter()
+            .any(|(e, m)| e == entry_id && m == model_id)
+    }
+
+    pub fn toggle_header_pinned_model(&mut self, entry_id: &str, model_id: &str) {
+        let key = (entry_id.to_string(), model_id.to_string());
+        if let Some(pos) = self.header_pinned_models.iter().position(|existing| existing == &key) {
+            self.header_pinned_models.remove(pos);
+        } else {
+            self.header_pinned_models.push(key);
+        }
+        self.persist_header_extra_prefs();
+    }
+
+    /// Add a manually entered model id to a provider entry's custom list
+    /// (shown in the header menu after the live models). Returns false
+    /// for blank or duplicate ids.
+    pub fn add_header_custom_model(&mut self, entry_id: &str, model_id: &str) -> bool {
+        let model_id = model_id.trim();
+        if entry_id.is_empty() || model_id.is_empty() {
+            return false;
+        }
+        let ids = self.header_custom_models.entry(entry_id.to_string()).or_default();
+        if ids.iter().any(|id| id == model_id) {
+            return false;
+        }
+        ids.push(model_id.to_string());
+        self.persist_header_extra_prefs();
+        true
+    }
+
+    pub fn remove_header_custom_model(&mut self, entry_id: &str, model_id: &str) {
+        if let Some(ids) = self.header_custom_models.get_mut(entry_id) {
+            ids.retain(|id| id != model_id);
+        }
+        if self
+            .header_custom_models
+            .get(entry_id)
+            .map(|ids| ids.is_empty())
+            .unwrap_or(false)
+        {
+            self.header_custom_models.remove(entry_id);
+        }
+        self.persist_header_extra_prefs();
+    }
+
+    fn record_effort_memory(&mut self, entry_id: &str, model_id: &str, effort: &str) {
+        if entry_id.is_empty() || model_id.trim().is_empty() || effort.trim().is_empty() {
+            return;
+        }
+        self.header_effort_memory
+            .insert(format!("{entry_id}:{model_id}"), effort.to_string());
+        self.persist_header_extra_prefs();
+    }
+
+    /// Shortcut sections above the provider groups (pinned first, then
+    /// recents not already pinned). Hidden while a search query is
+    /// active so the flat keyboard rows match the render exactly.
+    pub fn header_menu_sections(&self) -> Vec<(&'static str, Vec<(String, String)>)> {
+        if !self.header_model_query.trim().is_empty() {
+            return Vec::new();
+        }
+        let mut sections = Vec::new();
+        if !self.header_pinned_models.is_empty() {
+            sections.push(("Sabitlenenler", self.header_pinned_models.clone()));
+        }
+        let recents: Vec<(String, String)> = self
+            .header_recents
+            .iter()
+            .filter(|key| !self.header_pinned_models.contains(key))
+            .cloned()
+            .collect();
+        if !recents.is_empty() {
+            sections.push(("Son kullanılanlar", recents));
+        }
+        sections
+    }
+
+    /// Toggle one model's header-menu visibility (providers screen).
+    /// From the implicit all-visible default, hiding a model
+    /// materializes the allowlist from the cached live list; selecting
+    /// back to the full set drops the record (back to the default).
+    pub fn toggle_header_visible_model(&mut self, entry_id: &str, model_id: &str) {
+        let all: Vec<String> = self
+            .provider_models
+            .get(entry_id)
+            .map(|ms| ms.iter().map(|m| m.id.clone()).collect())
+            .unwrap_or_default();
+        if all.is_empty() {
+            return;
+        }
+        let mut set: HashSet<String> = self
+            .header_visible_models
+            .get(entry_id)
+            .cloned()
+            .unwrap_or_else(|| all.iter().cloned().collect());
+        if !set.remove(model_id) {
+            set.insert(model_id.to_string());
+        }
+        if set.len() == all.len() && all.iter().all(|id| set.contains(id)) {
+            self.header_visible_models.remove(entry_id);
+        } else {
+            self.header_visible_models.insert(entry_id.to_string(), set);
+        }
+        self.persist_header_model_prefs();
+    }
+
+    /// Drop a provider's recorded selection: every live model shows again.
+    pub fn show_all_header_models(&mut self, entry_id: &str) {
+        self.header_visible_models.remove(entry_id);
+        self.persist_header_model_prefs();
+    }
+
+    /// Header model pill: toggle the provider-grouped model menu. Opening
+    /// clears any previous search and starts the model loads (current
+    /// provider first, then the rest of the available catalog in order);
+    /// the serial worker fills each group as its list lands. Opening also
+    /// loads the provider catalog when it never landed (first open from
+    /// the Chat tab, before the Providers tab): the ProvidersLoaded
+    /// handler then queues the model loads while the menu stays open.
+    pub fn toggle_header_model_menu(&mut self) {
+        if self.header_model_menu_open {
+            self.header_model_menu_open = false;
+            return;
+        }
+        if self.selected_bot_profile().is_none() {
+            return;
+        }
+        self.header_model_menu_open = true;
+        clear_edit(&mut self.header_model_edit);
+        self.header_model_query.clear();
+        self.ensure_providers_loaded();
+        self.queue_header_model_loads();
+        // Keyboard cursor starts on the bot's current model when its row
+        // is already cached, else the first row (palette pattern).
+        self.header_model_selected = self.header_model_current_index();
+    }
+
+    /// Queue live model loads for every uncached available catalog entry
+    /// (the bot's current provider first, then the rest in catalog
+    /// order; the serial worker fills each group as its list lands).
+    /// Called on menu open and again when ProvidersLoaded lands while
+    /// the menu is open.
+    fn queue_header_model_loads(&mut self) {
+        let entries: Vec<ProviderCatalogEntry> = self.providers.clone();
+        let Some(profile) = self.selected_bot_profile().cloned() else {
+            return;
+        };
+        let current_preset = profile
+            .provider_config
+            .clone()
+            .unwrap_or_default()
+            .acp_preset;
+        let is_current = |e: &ProviderCatalogEntry| {
+            e.provider == profile.provider && e.acp_preset == current_preset
+        };
+        let mut ordered: Vec<&ProviderCatalogEntry> = entries
+            .iter()
+            .filter(|e| e.available || is_current(e))
+            .collect();
+        ordered.sort_by_key(|e| !is_current(e));
+        for entry in ordered {
+            if self.provider_models.contains_key(&entry.id)
+                || self.provider_busy_label(&entry.id).is_some()
+            {
+                continue;
+            }
+            if !self.begin_provider_action(&entry.id, "Modeller yükleniyor…") {
+                continue;
+            }
+            self.send_command(UiCommand::LoadProviderModels {
+                rail_id: entry.id.clone(),
+                provider: entry.provider,
+                acp_preset: entry.acp_preset,
+                base_url: entry.default_base_url.clone(),
+                bot_id: None,
+                model: entry.default_model.clone(),
+            });
+        }
+    }
+
+    /// Flattened (entry_id, model_id) rows in header-menu render order
+    /// (search filtering already applied by header_model_groups). The
+    /// keyboard cursor indexes this list; the render walk must match.
+    pub fn header_model_flat_rows(&self) -> Vec<(String, String)> {
+        let mut rows = Vec::new();
+        for (_title, section_rows) in self.header_menu_sections() {
+            rows.extend(section_rows);
+        }
+        for group in self.header_model_groups() {
+            let entry_id = group.entry_id.clone();
+            for model in group.models {
+                rows.push((entry_id.clone(), model.id));
+            }
+        }
+        rows
+    }
+
+    fn header_model_current_index(&self) -> usize {
+        let Some(profile) = self.selected_bot_profile() else {
+            return 0;
+        };
+        let current_preset = profile
+            .provider_config
+            .clone()
+            .unwrap_or_default()
+            .acp_preset;
+        let Some(entry) = self.providers.iter().find(|e| {
+            e.provider == profile.provider && e.acp_preset == current_preset
+        }) else {
+            return 0;
+        };
+        let entry_id = entry.id.clone();
+        let model_id = profile.model.clone();
+        self.header_model_flat_rows()
+            .iter()
+            .position(|(eid, mid)| eid == &entry_id && mid == &model_id)
+            .unwrap_or(0)
+    }
+
+    /// Arrow-key cursor move in the header model menu (palette_move
+    /// pattern): clamped to the flattened rows, no wrap.
+    pub fn header_model_move(&mut self, down: bool) {
+        let n = self.header_model_flat_rows().len();
+        if n == 0 {
+            self.header_model_selected = 0;
+            return;
+        }
+        self.header_model_selected = if down {
+            (self.header_model_selected + 1).min(n - 1)
+        } else {
+            self.header_model_selected.saturating_sub(1)
+        };
+    }
+
+    /// Enter in the menu search field: activate the cursor row through
+    /// the same select path as a click (which closes the menu).
+    pub fn header_model_activate_selected(&mut self) {
+        let rows = self.header_model_flat_rows();
+        if rows.is_empty() {
+            return;
+        }
+        let idx = self.header_model_selected.min(rows.len() - 1);
+        let (entry_id, model_id) = rows[idx].clone();
+        self.select_header_model(&entry_id, &model_id);
+    }
+
+    pub fn close_header_model_menu(&mut self) {
+        self.header_model_menu_open = false;
+    }
+
+    /// Provider-grouped projection for the header model menu: catalog
+    /// order, cached live model lists, the bot's current model pinned at
+    /// the top of its group even when the live list misses it (free-text
+    /// models), and the search query applied across model id/display
+    /// name. With a query active, groups without a match drop out.
+    pub fn header_model_groups(&self) -> Vec<HeaderModelGroup> {
+        let profile = self.selected_bot_profile();
+        let current_preset = profile
+            .and_then(|p| p.provider_config.clone())
+            .unwrap_or_default()
+            .acp_preset;
+        let query = self.header_model_query.trim().to_lowercase();
+        let mut groups = Vec::new();
+        for entry in &self.providers {
+            let is_current = profile
+                .map(|p| p.provider == entry.provider && current_preset == entry.acp_preset)
+                .unwrap_or(false);
+            let mut models = self
+                .provider_models
+                .get(&entry.id)
+                .cloned()
+                .unwrap_or_default();
+            // Recorded menu selection narrows the group; the
+            // current-model pin below still surfaces the bot's active
+            // model even when the user hid it here.
+            if let Some(visible) = self.header_visible_models.get(&entry.id) {
+                models.retain(|m| visible.contains(&m.id));
+            }
+            if is_current {
+                if let Some(p) = profile {
+                    if !p.model.trim().is_empty() && !models.iter().any(|m| m.id == p.model) {
+                        models.insert(0, ProviderModelInfo {
+                            id: p.model.clone(),
+                            display_name: None,
+                            is_free: false,
+                            context_window: None,
+                            supported_efforts: Vec::new(),
+                            default_effort: None,
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+            // Manually added models (providers screen) ride along after
+            // the live list; the filters below still apply to them.
+            if let Some(customs) = self.header_custom_models.get(&entry.id).cloned() {
+                for cid in customs {
+                    if !models.iter().any(|m| m.id == cid) {
+                        models.push(ProviderModelInfo {
+                            id: cid,
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+            if !query.is_empty() {
+                models.retain(|m| {
+                    m.id.to_lowercase().contains(&query)
+                        || m.display_name
+                            .as_deref()
+                            .map(|n| n.to_lowercase().contains(&query))
+                            .unwrap_or(false)
+                });
+                if models.is_empty() {
+                    continue;
+                }
+            }
+            if let Some(filter) = &self.header_capability_filter {
+                let profile_model = profile.map(|p| p.model.clone());
+                models.retain(|m| {
+                    let pinned_current = is_current
+                        && profile_model.as_deref() == Some(m.id.as_str());
+                    pinned_current
+                        || match filter.as_str() {
+                            "vision" => m.supports_vision == Some(true),
+                            "tools" => m.supports_tools == Some(true),
+                            "reasoning" => {
+                                m.supports_reasoning || !m.supported_efforts.is_empty()
+                            }
+                            _ => true,
+                        }
+                });
+                if models.is_empty() {
+                    continue;
+                }
+            }
+            groups.push(HeaderModelGroup {
+                entry_id: entry.id.clone(),
+                label: entry.label.clone(),
+                available: entry.available,
+                status_detail: entry.status_detail.clone(),
+                is_current,
+                busy: self.provider_busy_label(&entry.id).is_some(),
+                error: self.provider_errors.get(&entry.id).cloned(),
+                models,
+            });
+        }
+        if groups.is_empty() && self.providers.is_empty() {
+            if let Some(p) = profile {
+                let matches = query.is_empty() || p.model.to_lowercase().contains(&query);
+                groups.push(HeaderModelGroup {
+                    entry_id: String::new(),
+                    label: crate::bot_panel::provider_kind_label(p.provider).to_string(),
+                    available: true,
+                    status_detail: None,
+                    is_current: true,
+                    busy: self.providers_loading,
+                    error: if self.providers_loading {
+                        None
+                    } else {
+                        self.providers_error.clone()
+                    },
+                    models: if matches {
+                        vec![ProviderModelInfo {
+                            id: p.model.clone(),
+                            display_name: None,
+                            is_free: false,
+                            context_window: None,
+                            supported_efforts: Vec::new(),
+                            default_effort: None,
+                            ..Default::default()
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                });
+            }
+        }
+        groups
+    }
+
+    /// Effort choices for the selected bot's current model, from the
+    /// cached live model list (never a static list): the entry matching
+    /// the bot's provider+preset, its model info, and that info's
+    /// supported efforts. None hides the row: no such entry/model in
+    /// the cache (pinned synthetic current model included) or an empty
+    /// effort list. The effective selection is the stored effort —
+    /// the draft mirrored from provider_config.acp_effort on bot
+    /// select, which is also what chip picks update while a commit is
+    /// in flight — when the model still supports it; otherwise the
+    /// model's default effort. That fallback matches what backends
+    /// apply for an unset effort (the session/provider default), so
+    /// the shown chip never contradicts the applied value.
+    pub fn header_effort(&self) -> Option<HeaderEffort> {
+        let profile = self.selected_bot_profile()?;
+        let current_preset = profile
+            .provider_config
+            .clone()
+            .unwrap_or_default()
+            .acp_preset;
+        let entry = self.providers.iter().find(|e| {
+            e.provider == profile.provider && e.acp_preset == current_preset
+        })?;
+        let info = self
+            .provider_models
+            .get(&entry.id)?
+            .iter()
+            .find(|m| m.id == profile.model)?;
+        if info.supported_efforts.is_empty() {
+            return None;
+        }
+        let draft = self.bot_edit.acp_effort.trim();
+        let stored = if !draft.is_empty() {
+            draft.to_string()
+        } else {
+            profile
+                .provider_config
+                .as_ref()
+                .and_then(|c| c.acp_effort.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_default()
+                .to_string()
+        };
+        let selected = if !stored.is_empty()
+            && info.supported_efforts.iter().any(|e| e == &stored)
+        {
+            Some(stored)
+        } else {
+            info.default_effort
+                .clone()
+                .filter(|d| info.supported_efforts.iter().any(|e| e == d))
+        };
+        Some(HeaderEffort {
+            supported: info.supported_efforts.clone(),
+            selected,
+        })
+    }
+
+    /// Apply an effort chip pick: draft sync (the panel's Efor field
+    /// edit kept in step) and an immediate provider-config commit.
+    /// The menu stays open; unsupported levels are ignored.
+    pub fn select_header_effort(&mut self, effort: &str) {
+        let Some(current) = self.header_effort() else {
+            return;
+        };
+        if !current.supported.iter().any(|e| e == effort) {
+            return;
+        }
+        if let Some(p) = self.selected_bot_profile().cloned() {
+            let preset = p.provider_config.clone().unwrap_or_default().acp_preset;
+            if let Some(entry_id) = self
+                .providers
+                .iter()
+                .find(|e| e.provider == p.provider && e.acp_preset == preset)
+                .map(|e| e.id.clone())
+            {
+                let model = p.model.clone();
+                self.record_effort_memory(&entry_id, &model, effort);
+            }
+        }
+        self.bot_edit.acp_effort = effort.to_string();
+        if let Some(bot_id) = self.selected_bot.clone() {
+            if let Some(edit) = self
+                .form_edits
+                .get_mut(&format!("bot:{bot_id}:acp_effort"))
+            {
+                edit.text = effort.to_string();
+                let end = edit.text.len();
+                edit.anchor = end;
+                edit.focus = end;
+            }
+        }
+        self.commit_provider_config();
+    }
+
+    /// Effort choices for the panel's drafted model (bot_edit), from
+    /// the cached live list of the entry matching the draft provider:
+    /// the matching catalog entry first, then the bot panel's own
+    /// "bot:{id}" load cache. Same selection rule as header_effort:
+    /// the draft value when supported, else the model's default.
+    pub fn draft_effort_choices(&self) -> Option<HeaderEffort> {
+        let entry = self.providers.iter().find(|e| {
+            e.provider == self.bot_edit.provider && e.acp_preset == self.bot_edit.acp_preset
+        })?;
+        let model_id = self.bot_edit.model.trim();
+        let info = self
+            .provider_models
+            .get(&entry.id)
+            .and_then(|models| models.iter().find(|m| m.id == model_id))
+            .or_else(|| {
+                let bot_key = format!("bot:{}", self.selected_bot.as_deref()?);
+                self.provider_models
+                    .get(&bot_key)
+                    .and_then(|models| models.iter().find(|m| m.id == model_id))
+            })?;
+        if info.supported_efforts.is_empty() {
+            return None;
+        }
+        let stored = self.bot_edit.acp_effort.trim().to_string();
+        let selected = if !stored.is_empty()
+            && info.supported_efforts.iter().any(|e| e == &stored)
+        {
+            Some(stored)
+        } else {
+            info.default_effort
+                .clone()
+                .filter(|d| info.supported_efforts.iter().any(|e| e == d))
+        };
+        Some(HeaderEffort {
+            supported: info.supported_efforts.clone(),
+            selected,
+        })
+    }
+
+    /// Panel effort chip pick: same contract as select_header_effort
+    /// (draft sync + panel field edit in step + immediate commit),
+    /// against the drafted model. Unsupported levels are ignored.
+    pub fn select_draft_effort(&mut self, effort: &str) {
+        let Some(current) = self.draft_effort_choices() else {
+            return;
+        };
+        if !current.supported.iter().any(|e| e == effort) {
+            return;
+        }
+        if let Some(entry_id) = self
+            .providers
+            .iter()
+            .find(|e| {
+                e.provider == self.bot_edit.provider
+                    && e.acp_preset == self.bot_edit.acp_preset
+            })
+            .map(|e| e.id.clone())
+        {
+            let model = self.bot_edit.model.trim().to_string();
+            self.record_effort_memory(&entry_id, &model, effort);
+        }
+        self.bot_edit.acp_effort = effort.to_string();
+        if let Some(bot_id) = self.selected_bot.clone() {
+            if let Some(edit) = self
+                .form_edits
+                .get_mut(&format!("bot:{bot_id}:acp_effort"))
+            {
+                edit.text = effort.to_string();
+                let end = edit.text.len();
+                edit.anchor = end;
+                edit.focus = end;
+            }
+        }
+        self.commit_provider_config();
+    }
+
+    /// Effort to store for `model_id` from a cached live model list:
+    /// the model's default effort (cleared when the list has no usable
+    /// default) so the applied value never contradicts the menu row.
+    /// None — model missing from the cache or an empty effort list —
+    /// leaves the stored effort untouched.
+    fn cached_model_default_effort(&self, cache_key: &str, model_id: &str) -> Option<String> {
+        self.provider_models
+            .get(cache_key)
+            .and_then(|models| models.iter().find(|m| m.id == model_id))
+            .filter(|m| !m.supported_efforts.is_empty())
+            .map(|m| {
+                // A previously picked effort for this exact model wins
+                // over its default; unsupported memories are ignored.
+                if let Some(memory) =
+                    self.header_effort_memory.get(&format!("{cache_key}:{model_id}"))
+                {
+                    if m.supported_efforts.iter().any(|e| e == memory) {
+                        return memory.clone();
+                    }
+                }
+                m.default_effort
+                    .clone()
+                    .filter(|d| m.supported_efforts.iter().any(|e| e == d))
+                    .unwrap_or_default()
+            })
+    }
+
+    /// Same lookup against the draft's provider: the matching catalog
+    /// entry's cached list first, then the bot panel's own load cache
+    /// ("bot:{id}"), so a panel pick and a header pick land on the same
+    /// stored effort.
+    fn draft_model_default_effort(&self, model_id: &str) -> Option<String> {
+        if let Some(entry) = self.providers.iter().find(|e| {
+            e.provider == self.bot_edit.provider && e.acp_preset == self.bot_edit.acp_preset
+        }) {
+            if let Some(effort) = self.cached_model_default_effort(&entry.id, model_id) {
+                return Some(effort);
+            }
+        }
+        let bot_key = self.selected_bot.as_ref().map(|id| format!("bot:{id}"))?;
+        self.cached_model_default_effort(&bot_key, model_id)
+    }
+
+    /// Apply a menu pick to the selected bot: draft sync (provider,
+    /// preset, model; the panel's model field edit kept in step), a
+    /// provider-config commit first when the provider/preset changes (the
+    /// bot panel's select_provider order), then one UpdateBot with
+    /// provider+model. Picking the already-active model only closes.
+    pub fn select_header_model(&mut self, entry_id: &str, model_id: &str) {
+        self.header_model_menu_open = false;
+        let Some(entry) = self.providers.iter().find(|p| p.id == entry_id).cloned() else {
+            return;
+        };
+        let Some(profile) = self.selected_bot_profile().cloned() else {
+            return;
+        };
+        let current_preset = profile
+            .provider_config
+            .clone()
+            .unwrap_or_default()
+            .acp_preset;
+        let provider_changed =
+            profile.provider != entry.provider || current_preset != entry.acp_preset;
+        if !provider_changed && profile.model == model_id {
+            return;
+        }
+        self.record_header_recent(entry_id, model_id);
+        // The new model's cached effort list decides the stored effort
+        // (see cached_model_default_effort). A model missing from the
+        // cache leaves the effort untouched, matching the bot panel,
+        // which now applies the same rule on a model change.
+        let effort_apply = self.cached_model_default_effort(entry_id, model_id);
+        self.bot_edit.provider = entry.provider;
+        self.bot_edit.acp_preset = entry.acp_preset;
+        self.bot_edit.model = model_id.to_string();
+        if let Some(effort) = &effort_apply {
+            self.bot_edit.acp_effort = effort.clone();
+        }
+        let bot_id = profile.id.clone();
+        if let Some(edit) = self.form_edits.get_mut(&format!("bot:{bot_id}:model")) {
+            edit.text = model_id.to_string();
+            let end = edit.text.len();
+            edit.anchor = end;
+            edit.focus = end;
+        }
+        if let Some(effort) = &effort_apply {
+            if let Some(edit) = self
+                .form_edits
+                .get_mut(&format!("bot:{bot_id}:acp_effort"))
+            {
+                edit.text = effort.clone();
+                let end = edit.text.len();
+                edit.anchor = end;
+                edit.focus = end;
+            }
+        }
+        if provider_changed || effort_apply.is_some() {
+            self.commit_provider_config();
+        }
+        self.commit_bot_update(
+            "model",
+            UpdateBotRequest {
+                provider: provider_changed.then_some(entry.provider),
+                model: Some(model_id.to_string()),
+                ..Default::default()
+            },
+        );
     }
 
     /// Open the OAuth-code input on one card (single-target input).
@@ -1181,6 +2491,7 @@ impl AppState {
         if !self.begin_provider_action(rail_id, "Anahtar siliniyor…") {
             return;
         }
+        self.provider_vault_delete_confirm = None;
         self.send_command(UiCommand::DeleteProviderVaultKey {
             rail_id: rail_id.to_string(),
             key_name,
@@ -1302,9 +2613,414 @@ impl AppState {
         self.appearance_saved_note = None;
     }
 
-    /// Ask the worker to refresh telemetry usage (kumo-client
-    /// refresh_telemetry_usage, then get_telemetry). No-op while a refresh
-    /// is already in flight so double presses cannot stack requests.
+    // Ask the worker to refresh telemetry usage (kumo-client
+    // refresh_telemetry_usage, then get_telemetry). No-op while a refresh
+    // is already in flight so double presses cannot stack requests.
+
+    // -- Bot editor autosave (right panel) --
+    // Text fields debounce ~700 ms (bot_edit_text arms the deadline,
+    // tick_bot_edit commits when poll_app passes it); selectors, toggles
+    // and steppers commit immediately via commit_bot_update. Validation
+    // failures never reach the worker: they land in bot_edit.field_errors
+    // under the field key and the typed value stays put for the next edit.
+
+    fn bot_text_value(&self, field: &str) -> Option<String> {
+        match field {
+            "name" => Some(self.bot_edit.name.clone()),
+            "model" => Some(self.bot_edit.model.clone()),
+            "base_url" => Some(self.bot_edit.base_url.clone()),
+            "system_prompt" => Some(self.bot_edit.system_prompt.clone()),
+            "acp_command" => Some(self.bot_edit.acp_command.clone()),
+            "acp_args_text" => Some(self.bot_edit.acp_args_text.clone()),
+            "acp_agent" => Some(self.bot_edit.acp_agent.clone()),
+            "acp_effort" => Some(self.bot_edit.acp_effort.clone()),
+            "working_dir" => Some(self.bot_edit.working_dir.clone()),
+            _ => None,
+        }
+    }
+
+    fn bot_set_text_value(&mut self, field: &str, value: String) {
+        match field {
+            "name" => self.bot_edit.name = value,
+            "model" => self.bot_edit.model = value,
+            "base_url" => self.bot_edit.base_url = value,
+            "system_prompt" => self.bot_edit.system_prompt = value,
+            "acp_command" => self.bot_edit.acp_command = value,
+            "acp_args_text" => self.bot_edit.acp_args_text = value,
+            "acp_agent" => self.bot_edit.acp_agent = value,
+            "acp_effort" => self.bot_edit.acp_effort = value,
+            "working_dir" => self.bot_edit.working_dir = value,
+            _ => {}
+        }
+    }
+
+    fn bot_base_url_is_valid(value: &str) -> bool {
+        let v = value.trim();
+        if v.is_empty() {
+            return true;
+        }
+        let Some(rest) = v
+            .strip_prefix("https://")
+            .or_else(|| v.strip_prefix("http://"))
+        else {
+            return false;
+        };
+        if rest.chars().any(char::is_whitespace) {
+            return false;
+        }
+        let authority = rest
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("");
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        let host = host_port.split(':').next().unwrap_or("");
+        !host.is_empty()
+    }
+
+    fn bot_validation_error(&self, field: &str) -> Option<String> {
+        match field {
+            "name" if self.bot_edit.name.trim().is_empty() => {
+                Some("İsim boş olamaz.".to_string())
+            }
+            "model" if self.bot_edit.model.trim().is_empty() => {
+                Some("Model boş olamaz.".to_string())
+            }
+            "base_url" if !Self::bot_base_url_is_valid(&self.bot_edit.base_url) => Some(
+                "Base URL http:// veya https:// ile başlamalı ve host içermeli.".to_string(),
+            ),
+            _ => None,
+        }
+    }
+
+    /// Seed the autosave draft from the selected profile. On a same-bot
+    /// server echo (BotUpdated) the focused text field keeps its in-progress
+    /// value and delete_confirm survives; on a bot switch both reset.
+    pub fn sync_bot_edit(&mut self) {
+        let Some(profile) = self.selected_bot_profile().cloned() else {
+            if self.bot_edit.bot_id.is_some() {
+                let advanced_open = self.bot_edit.advanced_open;
+                self.bot_edit = BotEditState::default();
+                self.bot_edit.advanced_open = advanced_open;
+            }
+            return;
+        };
+        let old = std::mem::take(&mut self.bot_edit);
+        let same_bot = old.bot_id.as_deref() == Some(profile.id.as_str());
+        let focused = if same_bot { old.focused_field.clone() } else { None };
+        let focused_value = focused.as_deref().and_then(|f| {
+            match f {
+                "name" => Some(old.name.clone()),
+                "model" => Some(old.model.clone()),
+                "base_url" => Some(old.base_url.clone()),
+                "system_prompt" => Some(old.system_prompt.clone()),
+                "acp_command" => Some(old.acp_command.clone()),
+                "acp_args_text" => Some(old.acp_args_text.clone()),
+                "acp_agent" => Some(old.acp_agent.clone()),
+                "acp_effort" => Some(old.acp_effort.clone()),
+                "working_dir" => Some(old.working_dir.clone()),
+                _ => None,
+            }
+        });
+        let cfg = profile.provider_config.clone().unwrap_or_default();
+        let acp_args = cfg.acp_args.clone().unwrap_or_default();
+        self.bot_edit = BotEditState {
+            name: profile.name.clone(),
+            role: profile.role,
+            provider: profile.provider,
+            model: profile.model.clone(),
+            base_url: profile.base_url.clone().unwrap_or_default(),
+            system_prompt: profile.system_prompt.clone(),
+            enabled_plugins: profile.enabled_plugins.clone(),
+            max_delegation_depth: profile.max_delegation_depth,
+            wire_protocol: cfg.wire_protocol,
+            acp_preset: cfg.acp_preset,
+            acp_command: cfg.acp_command.clone().unwrap_or_default(),
+            acp_args_text: acp_args.join(", "),
+            acp_agent: cfg.acp_agent.clone().unwrap_or_default(),
+            acp_effort: cfg.acp_effort.clone().unwrap_or_default(),
+            acp_sandbox: cfg.acp_sandbox.unwrap_or(false),
+            working_dir: cfg.working_dir.clone().unwrap_or_default(),
+            advanced_open: old.advanced_open,
+            focused_field: focused.clone(),
+            field_errors: if same_bot { old.field_errors.clone() } else { HashMap::new() },
+            delete_confirm: same_bot && old.delete_confirm,
+            delete_complete: false,
+            bot_pending_field: if same_bot { old.bot_pending_field.clone() } else { None },
+            bot_pending_deadline: if same_bot { old.bot_pending_deadline } else { None },
+            bot_id: Some(profile.id.clone()),
+        };
+        if let (Some(field), Some(value)) = (focused.as_deref(), focused_value) {
+            self.bot_set_text_value(field, value);
+        }
+    }
+
+    /// Record a text edit and (re)arm the ~700 ms debounce deadline.
+    /// poll_app must call tick_bot_edit every poll for the commit to fire.
+    pub fn bot_edit_text(&mut self, field: &str, value: String) {
+        self.bot_set_text_value(field, value);
+        self.bot_edit.focused_field = Some(field.to_string());
+        self.bot_edit.bot_pending_field = Some(field.to_string());
+        self.bot_edit.bot_pending_deadline =
+            Some(Instant::now() + std::time::Duration::from_millis(700));
+    }
+
+    /// Immediate commit for blur/Enter: validates, then sends a
+    /// single-field UpdateBotRequest (provider-config text fields go
+    /// through commit_provider_config; primary switch-on uses
+    /// SetPrimaryBot). Invalid values stay in the draft with the error
+    /// recorded under field and no command is sent.
+    pub fn bot_edit_commit(&mut self, field: &str) {
+        self.bot_edit.bot_pending_deadline = None;
+        self.bot_edit.bot_pending_field = Some(field.to_string());
+        if let Some(err) = self.bot_validation_error(field) {
+            self.bot_edit.field_errors.insert(field.to_string(), err);
+            return;
+        }
+        match field {
+            "name" => {
+                let v = self.bot_edit.name.trim().to_string();
+                self.commit_bot_update(field, UpdateBotRequest { name: Some(v), ..Default::default() });
+            }
+            "model" => {
+                let v = self.bot_edit.model.trim().to_string();
+                if let Some(entry_id) = self
+                    .providers
+                    .iter()
+                    .find(|e| {
+                        e.provider == self.bot_edit.provider
+                            && e.acp_preset == self.bot_edit.acp_preset
+                    })
+                    .map(|e| e.id.clone())
+                {
+                    self.record_header_recent(&entry_id, &v);
+                }
+                // Panel/header parity: a model with a cached effort list
+                // stores its default effort (provider_config commit
+                // first, same order as select_header_model); a model
+                // missing from the cache leaves acp_effort untouched.
+                if let Some(effort) = self.draft_model_default_effort(&v) {
+                    self.bot_edit.acp_effort = effort.clone();
+                    if let Some(bot_id) = self.selected_bot.clone() {
+                        if let Some(edit) = self
+                            .form_edits
+                            .get_mut(&format!("bot:{bot_id}:acp_effort"))
+                        {
+                            edit.text = effort;
+                            let end = edit.text.len();
+                            edit.anchor = end;
+                            edit.focus = end;
+                        }
+                    }
+                    self.commit_provider_config();
+                }
+                self.commit_bot_update(field, UpdateBotRequest { model: Some(v), ..Default::default() });
+            }
+            "base_url" => {
+                let v = self.bot_edit.base_url.trim().to_string();
+                self.commit_bot_update(field, UpdateBotRequest { base_url: Some(v), ..Default::default() });
+            }
+            "system_prompt" => {
+                let v = self.bot_edit.system_prompt.clone();
+                self.commit_bot_update(field, UpdateBotRequest { system_prompt: Some(v), ..Default::default() });
+            }
+            "role" => {
+                let v = self.bot_edit.role;
+                self.commit_bot_update(field, UpdateBotRequest { role: Some(v), ..Default::default() });
+            }
+            "provider" => {
+                let v = self.bot_edit.provider;
+                self.commit_bot_update(field, UpdateBotRequest { provider: Some(v), ..Default::default() });
+            }
+            "plugins" | "enabled_plugins" => {
+                let v = self.bot_edit.enabled_plugins.clone();
+                self.commit_bot_update(field, UpdateBotRequest { enabled_plugins: Some(v), ..Default::default() });
+            }
+            "delegation" | "max_delegation_depth" => {
+                let v = self.bot_edit.max_delegation_depth;
+                self.commit_bot_update(field, UpdateBotRequest { max_delegation_depth: Some(v), ..Default::default() });
+            }
+            "primary" => {
+                let already = self
+                    .selected_bot_profile()
+                    .map(|p| p.is_primary)
+                    .unwrap_or(false);
+                if !already {
+                    if let Some(bot_id) = self.selected_bot.clone() {
+                        self.bot_edit.field_errors.remove(field);
+                        self.send_command(UiCommand::SetPrimaryBot { bot_id });
+                    }
+                }
+            }
+            "appearance" => self.commit_appearance_now(),
+            "provider_config" | "wire_protocol" | "acp_preset" | "acp_command"
+            | "acp_args_text" | "acp_agent" | "acp_effort" | "acp_sandbox" | "working_dir" => {
+                self.commit_provider_config()
+            }
+            _ => {}
+        }
+    }
+
+    /// Immediate commit helper for selectors/toggles/steppers. A request
+    /// with is_primary = Some(true) is rerouted to the dedicated
+    /// SetPrimaryBot command. Name/model/base_url payloads are validated
+    /// client-side first; invalid payloads record field_errors[field]
+    /// and send nothing.
+    pub fn commit_bot_update(&mut self, field: &str, req: UpdateBotRequest) {
+        if let Some(name) = req.name.as_deref() {
+            if name.trim().is_empty() {
+                self.bot_edit
+                    .field_errors
+                    .insert(field.to_string(), "İsim boş olamaz.".to_string());
+                return;
+            }
+        }
+        if let Some(model) = req.model.as_deref() {
+            if model.trim().is_empty() {
+                self.bot_edit
+                    .field_errors
+                    .insert(field.to_string(), "Model boş olamaz.".to_string());
+                return;
+            }
+        }
+        if let Some(base_url) = req.base_url.as_deref() {
+            if !Self::bot_base_url_is_valid(base_url) {
+                self.bot_edit.field_errors.insert(
+                    field.to_string(),
+                    "Base URL http:// veya https:// ile başlamalı ve host içermeli.".to_string(),
+                );
+                return;
+            }
+        }
+        let Some(bot_id) = self.selected_bot.clone() else {
+            return;
+        };
+        self.bot_edit.field_errors.remove(field);
+        self.bot_edit.bot_pending_field = Some(field.to_string());
+        self.bot_edit.bot_pending_deadline = None;
+        if req.is_primary == Some(true) {
+            self.send_command(UiCommand::SetPrimaryBot { bot_id });
+            return;
+        }
+        self.send_command(UiCommand::UpdateBot { bot_id, request: Box::new(req) });
+    }
+
+    fn provider_config_draft(&self) -> ProviderConfig {
+        fn non_empty(value: &str) -> Option<String> {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        let args: Vec<String> = self
+            .bot_edit
+            .acp_args_text
+            .split(',')
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty())
+            .collect();
+        ProviderConfig {
+            wire_protocol: self.bot_edit.wire_protocol,
+            acp_preset: self.bot_edit.acp_preset,
+            acp_command: non_empty(&self.bot_edit.acp_command),
+            acp_args: if args.is_empty() { None } else { Some(args) },
+            acp_agent: non_empty(&self.bot_edit.acp_agent),
+            acp_effort: non_empty(&self.bot_edit.acp_effort),
+            acp_sandbox: Some(self.bot_edit.acp_sandbox),
+            working_dir: non_empty(&self.bot_edit.working_dir),
+        }
+    }
+
+    /// Build the full ProviderConfig from the draft fields and commit it
+    /// under the provider_config error key.
+    pub fn commit_provider_config(&mut self) {
+        let cfg = self.provider_config_draft();
+        self.commit_bot_update(
+            "provider_config",
+            UpdateBotRequest { provider_config: Some(cfg), ..Default::default() },
+        );
+    }
+
+    /// Autosave the appearance draft now (existing save_appearance path);
+    /// validation/server errors also mirror into field_errors["appearance"].
+    pub fn commit_appearance_now(&mut self) {
+        self.bot_edit.bot_pending_field = Some("appearance".to_string());
+        self.bot_edit.bot_pending_deadline = None;
+        self.save_appearance();
+        if let Some(err) = self.appearance_error.clone() {
+            self.bot_edit
+                .field_errors
+                .insert("appearance".to_string(), err);
+        }
+    }
+
+    /// Fire the debounced commit once its deadline has passed. Must be
+    /// called every poll from poll_app (lib.rs, after poll_client).
+    pub fn tick_bot_edit(&mut self) {
+        let Some(field) = self.bot_edit.bot_pending_field.clone() else {
+            return;
+        };
+        let due = matches!(self.bot_edit.bot_pending_deadline.as_ref(), Some(d) if Instant::now() >= *d);
+        if due {
+            self.bot_edit_commit(&field);
+        }
+    }
+
+    /// Load the live model list for the selected bot into the
+    /// provider_models cache under rail_id ("bot:{bot_id}"), reusing the
+    /// LoadProviderModels worker command with the draft provider/model.
+    pub fn request_bot_models(&mut self, rail_id: &str) {
+        let Some(bot_id) = self.selected_bot.clone() else {
+            return;
+        };
+        if !self.begin_provider_action(rail_id, "Modeller yükleniyor…") {
+            return;
+        }
+        let base_url = {
+            let trimmed = self.bot_edit.base_url.trim().to_string();
+            if trimmed.is_empty() { None } else { Some(trimmed) }
+        };
+        let model = {
+            let trimmed = self.bot_edit.model.trim().to_string();
+            if trimmed.is_empty() { None } else { Some(trimmed) }
+        };
+        self.send_command(UiCommand::LoadProviderModels {
+            rail_id: rail_id.to_string(),
+            provider: self.bot_edit.provider,
+            acp_preset: self.bot_edit.acp_preset,
+            base_url,
+            bot_id: Some(bot_id),
+            model,
+        });
+    }
+
+    pub fn request_bot_delete(&mut self, mode: BotDeleteMode) {
+        if self.bot_delete_inflight {
+            return;
+        }
+        let Some(bot_id) = self.selected_bot.clone() else {
+            return;
+        };
+        self.bot_delete_inflight = true;
+        self.bot_edit.field_errors.remove("delete");
+        self.send_command(UiCommand::DeleteBot { bot_id, mode });
+    }
+
+    pub fn request_archived_bot_delete(&mut self, bot_id: &str) {
+        self.archived_delete_confirm = None;
+        self.archived_error = None;
+        self.send_command(UiCommand::DeleteArchivedBot {
+            bot_id: bot_id.to_string(),
+        });
+    }
+
+    pub fn refresh_archived_bots(&mut self) {
+        self.archived_requested = true;
+        self.archived_error = None;
+        self.send_command(UiCommand::LoadArchivedBots);
+    }
+
     pub fn request_usage_refresh(&mut self) {
         if self.usage_loading {
             return;
@@ -1326,6 +3042,30 @@ impl AppState {
     pub fn apply_telemetry_failed(&mut self, message: String) {
         self.usage_loading = false;
         self.usage_error = Some(message);
+    }
+
+    /// Alias-tolerant match for model palette items: separators are
+    /// ignored and a trailing "1m" context suffix ("opus 1m") matches
+    /// the bare model id.
+    fn palette_model_alias_matches(item: &PaletteItem, query: &str) -> bool {
+        let PaletteAction::SelectModel(_, model_id) = &item.action else {
+            return false;
+        };
+        let norm = |s: &str| {
+            s.to_lowercase()
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .collect::<String>()
+        };
+        let q = norm(query);
+        if q.is_empty() {
+            return false;
+        }
+        let core = q.strip_suffix("1m").unwrap_or(&q);
+        if core.is_empty() {
+            return false;
+        }
+        norm(model_id).contains(core)
     }
 
     pub fn palette_items(&self) -> Vec<PaletteItem> {
@@ -1357,8 +3097,54 @@ impl AppState {
                 action: PaletteAction::SwitchBot(b.id.clone()),
             });
         }
+        // Model picks: recents first, then the current provider's cached
+        // models (capped); alias matching below handles "opus 1m" style
+        // queries that plain substring search would miss.
+        let mut model_keys: Vec<(String, String)> = Vec::new();
+        for (entry_id, model_id) in &self.header_recents {
+            model_keys.push((entry_id.clone(), model_id.clone()));
+        }
+        if let Some(profile) = self.selected_bot_profile() {
+            let preset = profile
+                .provider_config
+                .clone()
+                .unwrap_or_default()
+                .acp_preset;
+            if let Some(entry) = self
+                .providers
+                .iter()
+                .find(|e| e.provider == profile.provider && e.acp_preset == preset)
+            {
+                if let Some(models) = self.provider_models.get(&entry.id) {
+                    for m in models.iter().take(12) {
+                        let key = (entry.id.clone(), m.id.clone());
+                        if !model_keys.contains(&key) {
+                            model_keys.push(key);
+                        }
+                    }
+                }
+            }
+        }
+        for (entry_id, model_id) in model_keys.into_iter().take(16) {
+            let hint = self
+                .providers
+                .iter()
+                .find(|e| e.id == entry_id)
+                .map(|e| e.label.clone())
+                .unwrap_or_default();
+            items.push(PaletteItem {
+                label: format!("Model: {model_id}"),
+                hint,
+                action: PaletteAction::SelectModel(entry_id, model_id),
+            });
+        }
         if let Some(id) = self.selected_bot.clone() {
             if let Some(p) = self.selected_bot_profile() {
+                items.push(PaletteItem {
+                    label: format!("Botu düzenle: {}", p.name),
+                    hint: "Sağ panel".to_string(),
+                    action: PaletteAction::OpenBotPanel,
+                });
                 items.push(PaletteItem {
                     label: format!("Konuşmayı temizle: {}", p.name),
                     hint: "Onay ister".to_string(),
@@ -1380,7 +3166,9 @@ impl AppState {
         items
             .into_iter()
             .filter(|it| {
-                it.label.to_lowercase().contains(&q) || it.hint.to_lowercase().contains(&q)
+                it.label.to_lowercase().contains(&q)
+                    || it.hint.to_lowercase().contains(&q)
+                    || Self::palette_model_alias_matches(it, &q)
             })
             .collect()
     }
@@ -1412,15 +3200,22 @@ impl AppState {
             PaletteAction::SwitchBot(id) => self.select_bot(&id),
             PaletteAction::NewChat => {
                 self.tab = RailTab::Chat;
-                self.new_thread();
+                
             }
             PaletteAction::ToggleRightPanel => self.right_panel_open = !self.right_panel_open,
+            PaletteAction::OpenBotPanel => {
+                self.right_panel_open = true;
+                self.right_panel_tab = 0;
+            }
             PaletteAction::Reconnect => {
                 self.connection = ConnectionStatus::Connecting;
                 self.send_command(UiCommand::Reconnect);
             }
             PaletteAction::ClearChat(id) => self.clear_confirm_bot = Some(id),
             PaletteAction::GoTab(tab) => self.tab = tab,
+            PaletteAction::SelectModel(entry_id, model_id) => {
+                self.select_header_model(&entry_id, &model_id)
+            }
         }
     }
 
@@ -1440,6 +3235,8 @@ impl AppState {
     pub fn load_demo(&mut self) {
         self.bots = vec![demo_bot("bot-1", "Araştırmacı", true), demo_bot("bot-2", "Yazıcı", false)];
         self.selected_bot = Some("bot-1".to_string());
+        self.sync_appearance_draft();
+        self.sync_bot_edit();
         self.connection = ConnectionStatus::Live;
         let fence = String::from_utf8(vec![96u8; 3]).unwrap_or_default();
         let md2 = format!(
@@ -1456,7 +3253,9 @@ impl AppState {
                 tools: Vec::new(),
                 worked_secs: None,
                 summary: None,
+                attachments: Vec::new(),
                 created_at: "2026-12-09T09:12:00".to_string(),
+                send_error: None,
             },
             ChatMsg {
                 id: "m2".to_string(),
@@ -1474,7 +3273,9 @@ impl AppState {
                 }],
                 worked_secs: Some(12),
                 summary: Some("26 ileti arşivlendi".to_string()),
+                attachments: Vec::new(),
                 created_at: "2026-12-09T09:12:20".to_string(),
+                send_error: None,
             },
             ChatMsg {
                 id: "m3".to_string(),
@@ -1486,7 +3287,9 @@ impl AppState {
                 tools: Vec::new(),
                 worked_secs: None,
                 summary: None,
+                attachments: Vec::new(),
                 created_at: "2026-12-09T09:15:00".to_string(),
+                send_error: None,
             },
         ];
         self.approvals = vec![ApprovalRequest {
@@ -1733,6 +3536,10 @@ impl AppState {
         self.send_command(UiCommand::LoadDaemonStatus);
         self.send_command(UiCommand::LoadMcpServers);
         self.send_command(UiCommand::LoadVaultKeys);
+        if !self.archived_requested {
+            self.archived_requested = true;
+            self.send_command(UiCommand::LoadArchivedBots);
+        }
     }
 
     pub fn apply_daemon_base_url(&mut self) {
@@ -1789,18 +3596,29 @@ impl AppState {
     pub fn apply_client_event(&mut self, ev: ClientEvent) {
         match ev {
             ClientEvent::BotsLoaded(bots) => {
-                let had_selection = self.selected_bot.is_some();
                 self.bots = bots;
-                if !had_selection {
+                let selection_valid = self
+                    .selected_bot
+                    .as_ref()
+                    .is_some_and(|id| self.bots.iter().any(|b| &b.id == id));
+                if !selection_valid {
                     let chosen = self
                         .bots
                         .iter()
                         .find(|b| b.is_primary)
                         .or_else(|| self.bots.first())
                         .map(|b| b.id.clone());
-                    if let Some(id) = chosen {
-                        self.select_bot(&id);
+                    match chosen {
+                        Some(id) => self.select_bot(&id),
+                        None => {
+                            self.selected_bot = None;
+                            self.sync_appearance_draft();
+                            self.sync_bot_edit();
+                        }
                     }
+                } else {
+                    self.sync_appearance_draft();
+                    self.sync_bot_edit();
                 }
                 self.rebuild_timeline();
             }
@@ -1813,12 +3631,48 @@ impl AppState {
                     self.rebuild_timeline();
                 }
             }
+            ClientEvent::UploadFinished { local_id, result } => {
+                self.apply_upload_finished(&local_id, result);
+            }
             ClientEvent::TurnStarted { bot_id, turn_id } => {
                 self.busy_bot = Some(bot_id);
                 self.busy_turn = Some(turn_id);
             }
+            ClientEvent::SendFailed { bot_id, content, attachment_ids, error } => {
+                // Mark the optimistic row, unstick the busy flag the send
+                // set, and retain the payload for retry_failed_send.
+                let mut message_id = None;
+                if let Some(msg) = self.messages.iter_mut().rev().find(|m| {
+                    m.bot_id == bot_id
+                        && m.role == MessageRole::User
+                        && m.text == content
+                        && m.send_error.is_none()
+                }) {
+                    msg.send_error = Some(error.clone());
+                    message_id = Some(msg.id.clone());
+                }
+                if self.busy_bot.as_deref() == Some(bot_id.as_str()) {
+                    self.busy_bot = None;
+                    self.busy_turn = None;
+                }
+                self.failed_sends.push(FailedSend {
+                    bot_id: bot_id.clone(),
+                    content,
+                    attachment_ids,
+                    error,
+                    message_id,
+                });
+                if self.selected_bot.as_deref() == Some(bot_id.as_str()) {
+                    self.rebuild_timeline();
+                }
+            }
+            ClientEvent::DaemonHealth(health) => {
+                self.daemon_health = Some(health);
+                self.daemon_health_error = None;
+            }
             ClientEvent::Envelope(env) => self.apply_envelope(*env),
             ClientEvent::WsStatus(status) => {
+                #[cfg(target_arch = "wasm32")] web_sys::console::log_1(&wasm_bindgen::JsValue::from_str("WSDBG2 state wsstatus applied"));
                 self.connection = status;
             }
             ClientEvent::PanelsLoaded(panels) => {
@@ -1862,6 +3716,11 @@ impl AppState {
                 self.providers_loading = false;
                 self.providers_loaded = true;
                 self.providers_error = None;
+                // First header-menu open from the Chat tab: the catalog
+                // just landed, so fill the open menu's groups now.
+                if self.header_model_menu_open {
+                    self.queue_header_model_loads();
+                }
             }
             ClientEvent::ProvidersFailed(message) => {
                 // Provider endpoint failure is screen-local: it must not
@@ -1896,11 +3755,25 @@ impl AppState {
             }
             ClientEvent::ProviderTestDone { rail_id, response } => {
                 self.provider_busy.remove(&rail_id);
+                self.provider_test_status
+                    .insert(rail_id.clone(), (response.ok, now_hhmm()));
                 self.provider_test_results.insert(rail_id, response);
             }
             ClientEvent::ProviderModelsLoaded { rail_id, models } => {
                 self.provider_busy.remove(&rail_id);
                 self.provider_models_open.insert(rail_id.clone());
+                // Diff badge: models the previous cached list lacked.
+                if let Some(prev) = self.provider_models.get(&rail_id) {
+                    let added = models
+                        .iter()
+                        .filter(|m| !prev.iter().any(|p| p.id == m.id))
+                        .count();
+                    if added > 0 {
+                        self.provider_new_model_counts.insert(rail_id.clone(), added);
+                    } else {
+                        self.provider_new_model_counts.remove(&rail_id);
+                    }
+                }
                 self.provider_models.insert(rail_id, models);
             }
             ClientEvent::ProviderVaultDone { rail_id, .. } => {
@@ -2008,6 +3881,12 @@ impl AppState {
             }
             ClientEvent::BotUpdated(profile) => {
                 let is_selected = self.selected_bot.as_deref() == Some(profile.id.as_str());
+                let was_appearance_saving = self.appearance_saving;
+                let committed_field = if is_selected {
+                    self.bot_edit.bot_pending_field.clone()
+                } else {
+                    None
+                };
                 if let Some(existing) = self.bots.iter_mut().find(|b| b.id == profile.id) {
                     *existing = profile;
                 } else {
@@ -2016,15 +3895,90 @@ impl AppState {
                 self.appearance_saving = false;
                 self.appearance_error = None;
                 if is_selected {
-                    self.appearance_saved_note = Some("Görünüm kaydedildi.".to_string());
+                    self.sync_bot_edit();
+                    if let Some(field) = committed_field.as_deref() {
+                        self.bot_edit.field_errors.remove(field);
+                    }
+                    if self.bot_edit.bot_pending_deadline.is_none() {
+                        self.bot_edit.bot_pending_field = None;
+                    }
+                    let appearance_saved = was_appearance_saving
+                        || committed_field.as_deref() == Some("appearance");
+                    if appearance_saved {
+                        self.appearance_saved_note = Some("Görünüm kaydedildi.".to_string());
+                    }
                     self.reload_appearance_draft();
                     // reload clears the note via sync; restore it.
-                    self.appearance_saved_note = Some("Görünüm kaydedildi.".to_string());
+                    if appearance_saved {
+                        self.appearance_saved_note = Some("Görünüm kaydedildi.".to_string());
+                    }
                 }
             }
-            ClientEvent::BotUpdateFailed(message) => {
+            ClientEvent::BotUpdateFailed { field, message } => {
+                let was_appearance_saving = self.appearance_saving;
                 self.appearance_saving = false;
-                self.appearance_error = Some(message);
+                self.bot_delete_inflight = false;
+                let key = field.unwrap_or_else(|| {
+                    if was_appearance_saving {
+                        "appearance".to_string()
+                    } else {
+                        "provider_config".to_string()
+                    }
+                });
+                if key == "appearance" {
+                    self.appearance_error = Some(message.clone());
+                }
+                self.bot_edit.field_errors.insert(key, message);
+            }
+            ClientEvent::BotDeleted { bot_id } => {
+                self.bot_delete_inflight = false;
+                self.bots.retain(|b| b.id != bot_id);
+                if self.clear_confirm_bot.as_deref() == Some(bot_id.as_str()) {
+                    self.clear_confirm_bot = None;
+                }
+                let was_selected = self.selected_bot.as_deref() == Some(bot_id.as_str());
+                if was_selected {
+                    let chosen = self
+                        .bots
+                        .iter()
+                        .find(|b| b.is_primary)
+                        .or_else(|| self.bots.first())
+                        .map(|b| b.id.clone());
+                    match chosen {
+                        Some(id) => self.select_bot(&id),
+                        None => {
+                            self.selected_bot = None;
+                            self.sync_appearance_draft();
+                            self.sync_bot_edit();
+                        }
+                    }
+                    self.rebuild_timeline();
+                }
+                self.bot_edit.delete_confirm = false;
+                self.bot_edit.bot_pending_field = None;
+                self.bot_edit.bot_pending_deadline = None;
+                self.bot_edit.field_errors.remove("delete");
+                // delete_complete only when the roster is now empty: with a
+                // fallback bot selected the draft already belongs to it.
+                if was_selected && self.selected_bot.is_none() {
+                    self.bot_edit.delete_complete = true;
+                }
+            }
+            ClientEvent::ArchivedBotsLoaded(list) => {
+                self.archived_bots = list;
+                self.archived_requested = true;
+                self.archived_error = None;
+            }
+            ClientEvent::ArchivedBotsFailed(message) => {
+                self.archived_requested = false;
+                self.archived_error = Some(message);
+            }
+            ClientEvent::ArchivedBotDeleted { bot_id } => {
+                self.archived_bots.retain(|b| b.id != bot_id);
+                if self.archived_delete_confirm.as_deref() == Some(bot_id.as_str()) {
+                    self.archived_delete_confirm = None;
+                }
+                self.send_command(UiCommand::LoadArchivedBots);
             }
         }
     }
@@ -2102,10 +4056,24 @@ impl AppState {
                     .as_ref()
                     .is_some_and(|id| self.bots.iter().any(|b| &b.id == id));
                 if !still_there {
-                    self.selected_bot = self.bots.first().map(|b| b.id.clone());
+                    // A new selection must load its history: select_bot
+                    // sends LoadBotMessages (and syncs drafts/timeline).
+                    // Message loading never emits BotRosterUpdated, so
+                    // this cannot loop.
+                    match self.bots.first().map(|b| b.id.clone()) {
+                        Some(id) => self.select_bot(&id),
+                        None => {
+                            self.selected_bot = None;
+                            self.sync_appearance_draft();
+                            self.sync_bot_edit();
+                            self.rebuild_timeline();
+                        }
+                    }
+                } else {
+                    self.sync_appearance_draft();
+                    self.sync_bot_edit();
+                    self.rebuild_timeline();
                 }
-                self.sync_appearance_draft();
-                self.rebuild_timeline();
             }
             EventKind::PluginReloaded { plugin } => self.apply_plugin(plugin),
             EventKind::PluginLog { entry } => self.apply_plugin_log(entry),
@@ -2116,6 +4084,7 @@ impl AppState {
                 // No surface for this kind yet.
             }
         }
+        self.last_sync_hhmm = Some(now_hhmm());
     }
 
     fn apply_turn_error(&mut self, bot_id: &str, turn_id: &str, error: &str) {
@@ -2202,6 +4171,15 @@ fn collect_form_defaults(panel_id: &str, blocks: &[UiBlock], out: &mut Vec<(Stri
     }
 }
 
+/// Extracts the plain reasoning text from a thought tool call's JSON
+/// arguments (`{"summary": "..."}`); falls back to the raw target.
+fn thought_summary(target: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(target)
+        .ok()
+        .and_then(|v| v.get("summary").and_then(|s| s.as_str()).map(str::to_string))
+        .unwrap_or_else(|| target.to_string())
+}
+
 fn dto_to_msg(d: MessageDto) -> ChatMsg {
     ChatMsg {
         id: d.id.clone(),
@@ -2213,17 +4191,57 @@ fn dto_to_msg(d: MessageDto) -> ChatMsg {
         tools: d
             .tool_calls
             .iter()
-            .map(|t| ToolLine {
-                name: t.name.clone(),
-                target: t.arguments.to_string(),
-                output: String::new(),
-                is_error: false,
-                done: true,
+            .map(|t| {
+                if t.name == "thought" {
+                    ToolLine {
+                        name: t.name.clone(),
+                        target: String::new(),
+                        output: thought_summary(&t.arguments.to_string()),
+                        is_error: false,
+                        done: true,
+                    }
+                } else {
+                    ToolLine {
+                        name: t.name.clone(),
+                        target: t.arguments.to_string(),
+                        output: String::new(),
+                        is_error: false,
+                        done: true,
+                    }
+                }
             })
             .collect(),
         worked_secs: None,
         summary: None,
+        attachments: d.attachments.clone(),
         created_at: d.created_at.clone(),
+        send_error: None,
+    }
+}
+
+/// Day separator label in Turkish locale (design/spec.md:166: date formats
+/// are produced with the Turkish locale, never a fixed ISO pattern).
+/// "2026-12-10T16:19:00" -> "10 Aralık 2026"; unparsable input falls back
+/// to the raw first 10 characters.
+pub fn day_label(ts: &str) -> String {
+    const AY_ADLARI: [&str; 12] = [
+        "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz",
+        "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık",
+    ];
+    let raw = ts.get(..10).unwrap_or("");
+    let mut parts = raw.split('-');
+    let (y, m, d) = (parts.next(), parts.next(), parts.next());
+    match (y, m, d) {
+        (Some(y), Some(m), Some(d)) if m.len() == 2 && d.len() == 2 => {
+            // Turkish style drops the leading zero on the day: "9 Aralık 2026".
+            match (m.parse::<usize>(), d.parse::<u32>()) {
+                (Ok(mi), Ok(dn)) if (1..=12).contains(&mi) => {
+                    format!("{dn} {} {y}", AY_ADLARI[mi - 1])
+                }
+                _ => raw.to_string(),
+            }
+        }
+        _ => raw.to_string(),
     }
 }
 
@@ -2235,10 +4253,76 @@ pub fn time_label(ts: &str) -> String {
     }
 }
 
+fn format_micro_price(micro: u64) -> String {
+    format!("${}.{:02}", micro / 1_000_000, (micro % 1_000_000) / 10_000)
+}
+
+/// Price suffix for a model row (" · $1.50/$6.00"), empty when the
+/// endpoint reported no pricing — prices are never estimated.
+pub fn model_price_suffix(info: &ProviderModelInfo) -> String {
+    match (
+        info.price_input_micro_per_mtok,
+        info.price_output_micro_per_mtok,
+    ) {
+        (Some(input), Some(output)) => {
+            format!(" · {}/{}", format_micro_price(input), format_micro_price(output))
+        }
+        (Some(input), None) => format!(" · {}/…", format_micro_price(input)),
+        (None, Some(output)) => format!(" · …/{}", format_micro_price(output)),
+        (None, None) => String::new(),
+    }
+}
+
+/// Capability suffix for a model row, empty when nothing is reported.
+pub fn model_capability_suffix(info: &ProviderModelInfo) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if info.supports_vision == Some(true) {
+        parts.push("görüntü");
+    }
+    if info.supports_tools == Some(true) {
+        parts.push("araç");
+    }
+    if info.supports_reasoning || !info.supported_efforts.is_empty() {
+        parts.push("düşünme");
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", parts.join(" · "))
+    }
+}
+
+fn now_hhmm() -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let iso = js_sys::Date::new_0()
+            .to_iso_string()
+            .as_string()
+            .unwrap_or_default();
+        iso.get(11..16).unwrap_or_default().to_string()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        chrono::Local::now().format("%H:%M").to_string()
+    }
+}
+
 fn now_stamp() -> String {
-    // Only ordering within a session matters for the timeline merge;
-    // the client supplies real timestamps.
-    "2026-12-09T00:00:00".to_string()
+    // Optimistic local rows must carry a real stamp: the timeline groups
+    // and sorts by `created_at`, and server history uses UTC RFC3339, so
+    // mint the same shape here. The old fixed demo stamp grouped every
+    // live message under the demo day.
+    #[cfg(target_arch = "wasm32")]
+    {
+        js_sys::Date::new_0()
+            .to_iso_string()
+            .as_string()
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        chrono::Utc::now().to_rfc3339()
+    }
 }
 
 fn demo_bot(id: &str, name: &str, primary: bool) -> BotProfile {
@@ -2337,4 +4421,555 @@ fn demo_panel() -> UiPanel {
         ],
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn uploaded_dto() -> AttachmentDto {
+        AttachmentDto {
+            id: "att-1".to_string(),
+            bot_id: Some("bot-1".to_string()),
+            message_id: None,
+            filename: "rapor.pdf".to_string(),
+            rel_path: "artifacts/uploads/att-1/rapor.pdf".to_string(),
+            content_type: Some("application/pdf".to_string()),
+            size_bytes: 3,
+            created_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn file_only_send_waits_for_ready_upload_then_sends() {
+        let mut s = AppState::new();
+        s.load_demo();
+        s.busy_bot = None;
+        s.busy_turn = None;
+        let before = s.messages.len();
+
+        s.attach_bytes("rapor.pdf", Some("application/pdf"), b"PDF".to_vec());
+        assert!(s.draft_has_pending_attachment());
+        let local_id = s.draft_attachments[0].local_id.clone();
+
+        // Pending uploads block the send entirely.
+        s.send_or_queue_draft();
+        assert_eq!(s.messages.len(), before);
+        assert_eq!(s.draft_attachments.len(), 1);
+
+        s.apply_upload_finished(&local_id, Ok(uploaded_dto()));
+        assert!(s.draft_has_ready_attachment());
+        assert!(!s.draft_has_pending_attachment());
+
+        // Empty text + one ready attachment sends a file-only message.
+        s.send_or_queue_draft();
+        assert!(s.draft_attachments.is_empty());
+        assert_eq!(s.messages.len(), before + 1);
+        let sent = s.messages.last().expect("sent message");
+        assert!(sent.text.is_empty());
+        assert_eq!(sent.attachments.len(), 1);
+        assert_eq!(sent.attachments[0].id, "att-1");
+    }
+
+    #[test]
+    fn failed_upload_can_be_retried_and_removed() {
+        let mut s = AppState::new();
+        s.load_demo();
+        s.busy_bot = None;
+        s.busy_turn = None;
+        s.attach_bytes("x.bin", None, vec![1, 2]);
+        let local_id = s.draft_attachments[0].local_id.clone();
+        s.apply_upload_finished(&local_id, Err("disk dolu".to_string()));
+        assert_eq!(
+            s.draft_attachments[0].status,
+            DraftAttachStatus::Failed("disk dolu".to_string())
+        );
+        s.retry_draft_attachment(&local_id);
+        assert_eq!(s.draft_attachments[0].status, DraftAttachStatus::Uploading);
+        s.remove_draft_attachment(&local_id);
+        assert!(s.draft_attachments.is_empty());
+    }
+    fn catalog_entry(
+        id: &str,
+        label: &str,
+        provider: ProviderKind,
+        available: bool,
+    ) -> ProviderCatalogEntry {
+        use kumo_proto::{ProviderAuthKind, ProviderSetupStep};
+        ProviderCatalogEntry {
+            setup_step: ProviderSetupStep::Ready,
+            device_sign_in_available: false,
+            id: id.to_string(),
+            label: label.to_string(),
+            provider,
+            acp_preset: None,
+            auth_kind: ProviderAuthKind::ApiKey,
+            default_base_url: None,
+            vault_key_name: None,
+            has_vault_key: false,
+            vault_key_masked_preview: None,
+            available,
+            status_detail: None,
+            default_model: None,
+            install_kind: None,
+            install_command: None,
+            cli_version: None,
+            latest_cli_version: None,
+            update_available: false,
+            update_command: None,
+        }
+    }
+
+    fn header_model_info(id: &str) -> ProviderModelInfo {
+        ProviderModelInfo {
+            id: id.to_string(),
+            display_name: None,
+            is_free: false,
+            context_window: None,
+            supported_efforts: Vec::new(),
+            default_effort: None,
+            ..Default::default()
+        }
+    }
+
+    fn header_model_info_with_efforts(
+        id: &str,
+        efforts: &[&str],
+        default_effort: Option<&str>,
+    ) -> ProviderModelInfo {
+        ProviderModelInfo {
+            id: id.to_string(),
+            display_name: None,
+            is_free: false,
+            context_window: None,
+            supported_efforts: efforts.iter().map(|e| e.to_string()).collect(),
+            default_effort: default_effort.map(|d| d.to_string()),
+            supports_reasoning: !efforts.is_empty(),
+            ..Default::default()
+        }
+    }
+
+    fn header_menu_state() -> AppState {
+        let mut s = AppState::new();
+        s.load_demo(); // bot-1: OpenAiCompat / "demo-model"
+        s.providers = vec![
+            catalog_entry("openai-compat", "OpenAI", ProviderKind::OpenAiCompat, true),
+            catalog_entry("copilot", "Copilot", ProviderKind::CopilotSdk, true),
+        ];
+        s.provider_models
+            .insert("openai-compat".to_string(), vec![header_model_info_with_efforts("gpt-x", &["low", "high"], Some("low"))]);
+        s
+    }
+
+    #[test]
+    fn header_model_groups_pin_current_and_filter() {
+        let mut s = header_menu_state();
+        let groups = s.header_model_groups();
+        assert_eq!(groups.len(), 2);
+        let current = &groups[0];
+        assert!(current.is_current);
+        assert_eq!(current.models[0].id, "demo-model");
+        assert_eq!(current.models[1].id, "gpt-x");
+
+        s.header_model_query = "GPT".to_string();
+        let groups = s.header_model_groups();
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].models.len(), 1);
+        assert_eq!(groups[0].models[0].id, "gpt-x");
+    }
+
+    #[test]
+    fn header_model_toggle_loads_and_select_applies() {
+        let mut s = header_menu_state();
+        s.toggle_header_model_menu();
+        assert!(s.header_model_menu_open);
+        // Available + uncached entries start loading; cached ones skip.
+        assert!(s.provider_busy_label("copilot").is_some());
+        assert!(s.provider_busy_label("openai-compat").is_none());
+
+        // Picking the already-active model only closes the menu.
+        s.select_header_model("openai-compat", "demo-model");
+        assert!(!s.header_model_menu_open);
+        assert_eq!(s.bot_edit.model, "demo-model");
+
+        // A different provider+model moves the draft and arms the commit.
+        s.toggle_header_model_menu();
+        s.provider_models.insert(
+            "copilot".to_string(),
+            vec![header_model_info("mai-code-2-flash")],
+        );
+        s.select_header_model("copilot", "mai-code-2-flash");
+        assert!(!s.header_model_menu_open);
+        assert_eq!(s.bot_edit.provider, ProviderKind::CopilotSdk);
+        assert_eq!(s.bot_edit.model, "mai-code-2-flash");
+        assert_eq!(s.bot_edit.bot_pending_field.as_deref(), Some("model"));
+    }
+    #[test]
+    fn header_visible_models_filter_and_pin_current() {
+        let mut s = header_menu_state();
+        s.provider_models.insert(
+            "copilot".to_string(),
+            vec![
+                header_model_info("copilot-a"),
+                header_model_info("copilot-b"),
+                header_model_info("copilot-c"),
+            ],
+        );
+        // Default: everything visible, no record.
+        assert!(s.header_model_visible("copilot", "copilot-b"));
+        assert!(!s.header_visible_models.contains_key("copilot"));
+
+        // Hide one: the allowlist materializes from the live list and
+        // the header group narrows to the remaining models.
+        s.toggle_header_visible_model("copilot", "copilot-b");
+        assert!(!s.header_model_visible("copilot", "copilot-b"));
+        assert!(s.header_model_visible("copilot", "copilot-a"));
+        let groups = s.header_model_groups();
+        let copilot = groups.iter().find(|g| g.entry_id == "copilot").unwrap();
+        let ids: Vec<&str> = copilot.models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["copilot-a", "copilot-c"]);
+
+        // Show-all drops the record (back to implicit all).
+        s.show_all_header_models("copilot");
+        assert!(!s.header_visible_models.contains_key("copilot"));
+
+        // Hiding the bot's active model still surfaces it (pinned) in
+        // its group, ahead of the visible live models. (The providers
+        // screen only toggles live-list ids, so demo-model joins the
+        // cached list first.)
+        s.provider_models.insert(
+            "openai-compat".to_string(),
+            vec![header_model_info("demo-model"), header_model_info("gpt-x")],
+        );
+        s.toggle_header_visible_model("openai-compat", "demo-model");
+        let groups = s.header_model_groups();
+        let current = &groups[0];
+        assert!(current.is_current);
+        assert_eq!(current.models[0].id, "demo-model");
+        assert!(!s.header_model_visible("openai-compat", "demo-model"));
+    }
+
+    #[test]
+    fn header_effort_reads_current_model_list_from_cache() {
+        let mut s = header_menu_state();
+        // demo-model is a pinned synthetic until the live list lands it:
+        // no cache entry, no effort row.
+        assert!(s.header_effort().is_none());
+
+        s.provider_models.insert(
+            "openai-compat".to_string(),
+            vec![
+                header_model_info_with_efforts("demo-model", &["low", "high"], Some("low")),
+                header_model_info("gpt-x"),
+            ],
+        );
+        // No stored effort anywhere: the model default shows selected
+        // (the value backends apply while acp_effort is unset).
+        let effort = s.header_effort().expect("effort row");
+        assert_eq!(effort.supported, vec!["low".to_string(), "high".to_string()]);
+        assert_eq!(effort.selected.as_deref(), Some("low"));
+
+        // Stored provider_config effort wins when still supported.
+        let bot = s.bots.iter_mut().find(|b| b.id == "bot-1").unwrap();
+        bot.provider_config = Some(ProviderConfig {
+            acp_effort: Some("high".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(s.header_effort().unwrap().selected.as_deref(), Some("high"));
+
+        // A stale draft effort the model no longer supports falls back
+        // to the default, so shown and applied never contradict.
+        s.bot_edit.acp_effort = "bogus".to_string();
+        assert_eq!(s.header_effort().unwrap().selected.as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn header_effort_hidden_when_cached_list_empty() {
+        let mut s = header_menu_state();
+        s.provider_models.insert(
+            "openai-compat".to_string(),
+            vec![header_model_info("demo-model")],
+        );
+        assert!(s.header_effort().is_none());
+    }
+
+    #[test]
+    fn header_model_change_applies_default_effort() {
+        let mut s = header_menu_state();
+        s.bot_edit.acp_effort = "high".to_string();
+        s.provider_models.insert(
+            "copilot".to_string(),
+            vec![
+                header_model_info_with_efforts(
+                    "mai-code-2-flash",
+                    &["low", "medium", "high"],
+                    Some("medium"),
+                ),
+                header_model_info("plain-model"),
+            ],
+        );
+        s.select_header_model("copilot", "mai-code-2-flash");
+        assert_eq!(s.bot_edit.acp_effort, "medium");
+        assert_eq!(
+            s.provider_config_draft().acp_effort.as_deref(),
+            Some("medium")
+        );
+        assert_eq!(s.bot_edit.bot_pending_field.as_deref(), Some("model"));
+
+        // A cached model with an empty effort list leaves the stored
+        // effort untouched (bot panel parity).
+        s.bot_edit.acp_effort = "high".to_string();
+        s.select_header_model("copilot", "plain-model");
+        assert_eq!(s.bot_edit.acp_effort, "high");
+    }
+
+    #[test]
+    fn panel_model_change_applies_default_effort() {
+        let mut s = header_menu_state();
+        s.bot_edit.acp_effort = "high".to_string();
+        s.bot_edit.model = "gpt-x".to_string();
+        s.bot_edit_commit("model");
+        assert_eq!(s.bot_edit.acp_effort, "low");
+        assert_eq!(
+            s.provider_config_draft().acp_effort.as_deref(),
+            Some("low")
+        );
+        assert_eq!(s.bot_edit.bot_pending_field.as_deref(), Some("model"));
+
+        // A cached model with an empty effort list leaves it untouched.
+        s.provider_models.insert(
+            "openai-compat".to_string(),
+            vec![header_model_info("plain-model")],
+        );
+        s.bot_edit.acp_effort = "high".to_string();
+        s.bot_edit.model = "plain-model".to_string();
+        s.bot_edit_commit("model");
+        assert_eq!(s.bot_edit.acp_effort, "high");
+    }
+
+    #[test]
+    fn header_menu_open_loads_catalog_then_queues_models() {
+        let mut s = AppState::new();
+        s.load_demo();
+        s.providers = Vec::new();
+        s.toggle_header_model_menu();
+        assert!(s.header_model_menu_open);
+        assert!(s.providers_loading);
+
+        // Catalog lands while the menu is open: uncached available
+        // entries queue their model loads immediately.
+        s.apply_client_event(ClientEvent::ProvidersLoaded(vec![
+            catalog_entry("openai-compat", "OpenAI", ProviderKind::OpenAiCompat, true),
+            catalog_entry("copilot", "Copilot", ProviderKind::CopilotSdk, true),
+        ]));
+        assert!(s.providers_loaded);
+        assert!(s.provider_busy_label("openai-compat").is_some());
+        assert!(s.provider_busy_label("copilot").is_some());
+    }
+
+    #[test]
+    fn header_keyboard_cursor_moves_and_activates() {
+        let mut s = header_menu_state();
+        s.toggle_header_model_menu();
+        assert!(s.header_model_menu_open);
+        // Cursor starts on the bot's current model (the pinned first row).
+        assert_eq!(s.header_model_selected, 0);
+        s.header_model_move(true);
+        assert_eq!(s.header_model_selected, 1);
+        // Clamped at the last row: copilot has no cached rows yet.
+        s.header_model_move(true);
+        assert_eq!(s.header_model_selected, 1);
+        s.header_model_move(false);
+        assert_eq!(s.header_model_selected, 0);
+        s.header_model_move(true);
+        s.header_model_activate_selected();
+        assert!(!s.header_model_menu_open);
+        assert_eq!(s.bot_edit.model, "gpt-x");
+        assert_eq!(s.bot_edit.acp_effort, "low");
+    }
+
+    #[test]
+    fn provider_vault_delete_clears_confirm() {
+        let mut s = header_menu_state();
+        s.providers[0].vault_key_name = Some("test-key".to_string());
+        s.provider_vault_delete_confirm = Some("openai-compat".to_string());
+        s.request_provider_vault_delete("openai-compat");
+        assert!(s.provider_vault_delete_confirm.is_none());
+    }
+
+    #[test]
+    fn panel_effort_chips_select_draft_effort() {
+        let mut s = header_menu_state();
+        s.bot_edit.model = "gpt-x".to_string();
+        assert_eq!(
+            s.draft_effort_choices().unwrap().selected.as_deref(),
+            Some("low")
+        );
+        s.select_draft_effort("high");
+        assert_eq!(s.bot_edit.acp_effort, "high");
+        s.select_draft_effort("bogus");
+        assert_eq!(s.bot_edit.acp_effort, "high");
+    }
+
+    #[test]
+    fn header_filter_custom_and_sections() {
+        let mut s = header_menu_state();
+        s.provider_models.get_mut("openai-compat").unwrap()[0].supports_vision = Some(true);
+        assert!(s.add_header_custom_model("openai-compat", "my-model"));
+        assert!(!s.add_header_custom_model("openai-compat", "my-model"));
+        s.header_capability_filter = Some("vision".to_string());
+        let groups = s.header_model_groups();
+        let ids: Vec<&str> = groups[0].models.iter().map(|m| m.id.as_str()).collect();
+        // Pinned current row stays; the vision model stays; the custom
+        // model (capability unreported) drops out under the filter.
+        assert_eq!(ids, vec!["demo-model", "gpt-x"]);
+        s.header_capability_filter = None;
+        s.toggle_header_pinned_model("openai-compat", "gpt-x");
+        s.record_header_recent("copilot", "mai-code-2-flash");
+        let sections = s.header_menu_sections();
+        assert_eq!(sections.len(), 2);
+        assert_eq!(sections[0].0, "Sabitlenenler");
+        assert_eq!(sections[1].0, "Son kullanılanlar");
+        let flat = s.header_model_flat_rows();
+        assert_eq!(flat[0], ("openai-compat".to_string(), "gpt-x".to_string()));
+        assert_eq!(flat[1].1, "mai-code-2-flash");
+        let groups = s.header_model_groups();
+        assert!(groups[0].models.iter().any(|m| m.id == "my-model"));
+    }
+
+    #[test]
+    fn effort_memory_wins_over_default_on_revisit() {
+        let mut s = header_menu_state();
+        s.bot_edit.model = "gpt-x".to_string();
+        s.select_draft_effort("high");
+        assert_eq!(
+            s.header_effort_memory
+                .get("openai-compat:gpt-x")
+                .map(|s| s.as_str()),
+            Some("high")
+        );
+        // Revisit via the panel commit path: remembered high beats the
+        // model's default low.
+        s.bot_edit.acp_effort = "low".to_string();
+        s.bot_edit_commit("model");
+        assert_eq!(s.bot_edit.acp_effort, "high");
+    }
+
+    #[test]
+    fn palette_includes_models_and_alias_match() {
+        let mut s = header_menu_state();
+        s.header_recents = vec![("copilot".to_string(), "gpt-5-opus".to_string())];
+        let items = s.palette_items();
+        assert!(items.iter().any(|i| i.label == "Model: gpt-5-opus"));
+        assert!(items.iter().any(|i| i.label == "Model: gpt-x"));
+        s.palette_query = "opus 1m".to_string();
+        let items = s.palette_items();
+        assert!(items.iter().any(|i| i.label == "Model: gpt-5-opus"));
+        assert!(!items.iter().any(|i| i.label == "Model: gpt-x"));
+    }
+
+    #[test]
+    fn model_reload_sets_diff_badge() {
+        let mut s = header_menu_state();
+        s.apply_client_event(ClientEvent::ProviderModelsLoaded {
+            rail_id: "openai-compat".to_string(),
+            models: vec![header_model_info("gpt-x"), header_model_info("gpt-y")],
+        });
+        assert_eq!(s.provider_new_model_counts.get("openai-compat"), Some(&1));
+    }
+
+    #[test]
+    fn header_effort_pick_saves_and_keeps_menu_open() {
+        let mut s = header_menu_state();
+        s.provider_models.insert(
+            "openai-compat".to_string(),
+            vec![header_model_info_with_efforts(
+                "demo-model",
+                &["low", "high"],
+                Some("low"),
+            )],
+        );
+        s.toggle_header_model_menu();
+        assert!(s.header_model_menu_open);
+        s.select_header_effort("high");
+        assert!(s.header_model_menu_open);
+        assert_eq!(s.bot_edit.acp_effort, "high");
+        assert_eq!(
+            s.provider_config_draft().acp_effort.as_deref(),
+            Some("high")
+        );
+        assert_eq!(s.header_effort().unwrap().selected.as_deref(), Some("high"));
+
+        // Unsupported levels are ignored.
+        s.select_header_effort("bogus");
+        assert_eq!(s.bot_edit.acp_effort, "high");
+    }
+
+    #[test]
+    fn roster_update_selects_new_bot_and_stamps_sync() {
+        let mut s = AppState::new();
+        assert!(s.last_sync_hhmm.is_none());
+        s.apply_envelope(EventEnvelope {
+            event_id: 1,
+            bot_id: None,
+            kind: EventKind::BotRosterUpdated {
+                bots: vec![demo_bot("bot-9", "Yeni", true)],
+            },
+            created_at: String::new(),
+        });
+        assert_eq!(s.selected_bot.as_deref(), Some("bot-9"));
+        assert!(s.last_sync_hhmm.as_deref().is_some_and(|v| v.len() == 5));
+    }
+
+    #[test]
+    fn send_failed_marks_message_and_retry_clears() {
+        let mut s = AppState::new();
+        s.load_demo();
+        s.messages.push(ChatMsg {
+            id: "local-1".to_string(),
+            bot_id: "bot-1".to_string(),
+            role: MessageRole::User,
+            text: "merhaba".to_string(),
+            streaming: false,
+            turn_id: None,
+            tools: Vec::new(),
+            worked_secs: None,
+            summary: None,
+            attachments: Vec::new(),
+            created_at: String::new(),
+            send_error: None,
+        });
+        s.busy_bot = Some("bot-1".to_string());
+        s.apply_client_event(ClientEvent::SendFailed {
+            bot_id: "bot-1".to_string(),
+            content: "merhaba".to_string(),
+            attachment_ids: vec!["a1".to_string()],
+            error: "daemon kapalı".to_string(),
+        });
+        let msg = s.messages.iter().find(|m| m.id == "local-1").unwrap();
+        assert_eq!(msg.send_error.as_deref(), Some("daemon kapalı"));
+        assert_eq!(s.busy_bot, None);
+        assert_eq!(s.failed_sends.len(), 1);
+        assert_eq!(s.failed_sends[0].attachment_ids, vec!["a1".to_string()]);
+        s.retry_failed_send("local-1");
+        assert!(s.failed_sends.is_empty());
+        let msg = s.messages.iter().find(|m| m.id == "local-1").unwrap();
+        assert_eq!(msg.send_error, None);
+        assert_eq!(s.busy_bot.as_deref(), Some("bot-1"));
+    }
+
+    #[test]
+    fn daemon_health_event_stores_health() {
+        let mut s = AppState::new();
+        s.apply_client_event(ClientEvent::DaemonHealth(HealthResponse {
+            status: "ok".to_string(),
+            version: "0.1.0".to_string(),
+            uptime_secs: 42,
+            active_bots: 1,
+            active_plugins: 0,
+        }));
+        assert_eq!(s.daemon_health.as_ref().map(|h| h.uptime_secs), Some(42));
+        assert_eq!(s.daemon_health_error, None);
+    }
+}
+
 

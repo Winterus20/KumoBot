@@ -22,12 +22,11 @@
 use std::sync::Arc;
 
 use kumo_proto::{UiBadgeTone, UiBlock, UiFormField};
-use rune::tok::type_;
 use rune::{col, el, row, text, El, ScrollSpec};
 use rune_kit::{Button, ButtonVariant, Divider, Kit, TextField};
 
 use crate::state::{panel_form_key, AppState};
-use crate::theme::{body_style, with_alpha, UiTheme};
+use crate::theme::{radius, ts, with_alpha, FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, UiTheme};
 
 /// Panels tab screen: header + status strips + panel selector + the
 /// selected panel's blocks in a top-anchored scroll viewport.
@@ -37,7 +36,7 @@ pub fn render(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme) -> El {
         .grow(1.0)
         .min_h(0.0)
         .h_full()
-        .fill(theme.canvas)
+        .fill(theme.surface)
         .child(header(s, kit, theme))
         .child(Divider::horizontal().build(kit));
     if let Some(error) = &s.panel_error {
@@ -71,7 +70,7 @@ pub fn render(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme) -> El {
                 .py(4.0)
                 .child(
                     text("Eylem gönderiliyor…")
-                        .font(type_::MONO_CAPTION)
+                        .font(ts::CAPTION)
                         .color(theme.warning),
                 ),
         );
@@ -88,11 +87,11 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .gap(8.0)
         .center_y()
         .fill(theme.card)
-        .child(text("Paneller").font(type_::TITLE).color(theme.text));
+        .child(text("Paneller").font(ts::TITLE).color(theme.text));
     if !s.panels.is_empty() {
         out = out.child(
             text(format!("{} panel", s.panels.len()))
-                .font(type_::MONO_CAPTION)
+                .font(ts::CAPTION)
                 .color(theme.text_faint),
         );
     }
@@ -140,11 +139,11 @@ fn status_strip(
         .gap(8.0)
         .fill(fill)
         .center_y()
-        .child(el().size(8.0, 8.0).radius(4.0).fill(ink))
+        .child(el().size(8.0, 8.0).radius(radius::ROW).fill(ink))
         .child(
             col()
                 .grow(1.0)
-                .child(text(message).font(type_::LABEL).color(theme.text).wrap()),
+                .child(text(message).font(ts::LABEL).color(theme.text).wrap()),
         )
         .child(close)
 }
@@ -171,13 +170,14 @@ fn body(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme) -> El {
                     .role("button")
                     .label(panel.title.clone())
                     .focusable(true)
+                    .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
                     .h(28.0)
                     .px(10.0)
-                    .radius(14.0)
+                    .radius(radius::CARD)
                     .fill(fill)
                     .center()
                     .on_press(move |st: &mut AppState| st.select_panel(&id))
-                    .child(text(panel.title.clone()).font(type_::LABEL).color(ink)),
+                    .child(text(panel.title.clone()).font(ts::LABEL).color(ink)),
             );
         }
         out = out.child(chips);
@@ -192,12 +192,12 @@ fn body(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme) -> El {
                     .py(8.0)
                     .gap(8.0)
                     .center_y()
-                    .child(text(panel.title.clone()).font(type_::TITLE).color(theme.text))
+                    .child(text(panel.title.clone()).font(ts::TITLE).color(theme.text))
                     .child(badge_el(theme, &panel.plugin_id, UiBadgeTone::Neutral))
                     .child(el().grow(1.0))
                     .child(
                         text(panel.updated_at.clone())
-                            .font(type_::MONO_CAPTION)
+                            .font(ts::CAPTION)
                             .color(theme.text_faint),
                     ),
             );
@@ -214,7 +214,7 @@ fn body(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme) -> El {
             if panel.blocks.is_empty() {
                 blocks = blocks.child(
                     text("Bu panel boş.")
-                        .font(type_::LABEL)
+                        .font(ts::LABEL)
                         .color(theme.text_secondary),
                 );
             }
@@ -232,19 +232,19 @@ fn empty_body(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     if s.panels_loading {
         inner = inner.child(
             text("Paneller yükleniyor…")
-                .font(body_style())
+                .font(ts::BODY)
                 .color(theme.text_secondary),
         );
     } else {
         inner = inner
             .child(
                 text("Henüz panel yok.")
-                    .font(body_style())
+                    .font(ts::BODY)
                     .color(theme.text),
             )
             .child(
                 text("Eklentiler panel kaydettiğinde burada görünür.")
-                    .font(type_::LABEL)
+                    .font(ts::LABEL)
                     .color(theme.text_secondary),
             )
             .child(
@@ -280,14 +280,15 @@ pub fn render_block(
                 .w_full()
                 .gap(8.0)
                 .padding(12.0)
-                .radius(12.0)
+                .radius(radius::CARD)
                 .fill(theme.card)
                 .border(1.0, theme.border)
-                .child(text(title.clone()).font(type_::TITLE).color(theme.text).wrap());
+                .shadow(4.0, 16.0, theme.shadow_color())
+                .child(text(title.clone()).font(ts::TITLE).color(theme.text).wrap());
             if let Some(subtitle) = subtitle {
                 out = out.child(
                     text(subtitle.clone())
-                        .font(type_::LABEL)
+                        .font(ts::LABEL)
                         .color(theme.text_secondary)
                         .wrap(),
                 );
@@ -311,13 +312,13 @@ pub fn render_block(
                 label_row = label_row.child(
                     el()
                         .size(8.0, 8.0)
-                        .radius(4.0)
+                        .radius(radius::ROW)
                         .fill(tone_color(theme, *t)),
                 );
             }
             label_row = label_row.child(
                 text(label.clone())
-                    .font(type_::LABEL)
+                    .font(ts::LABEL)
                     .color(theme.text_secondary),
             );
             let mut out = col()
@@ -325,14 +326,14 @@ pub fn render_block(
                 .w_full()
                 .gap(2.0)
                 .padding(12.0)
-                .radius(12.0)
+                .radius(radius::CARD)
                 .fill(theme.inset)
                 .child(label_row)
-                .child(text(value.clone()).font(type_::TITLE).color(ink));
+                .child(text(value.clone()).font(ts::TITLE).color(ink));
             if let Some(hint) = hint {
                 out = out.child(
                     text(hint.clone())
-                        .font(type_::MONO_CAPTION)
+                        .font(ts::CAPTION)
                         .color(theme.text_faint),
                 );
             }
@@ -344,13 +345,14 @@ pub fn render_block(
                 .w_full()
                 .gap(6.0)
                 .padding(12.0)
-                .radius(12.0)
+                .radius(radius::CARD)
                 .fill(theme.card)
-                .border(1.0, theme.border);
+                .border(1.0, theme.border)
+                .shadow(4.0, 16.0, theme.shadow_color());
             if items.is_empty() {
                 out = out.child(
                     text("Liste boş.")
-                        .font(type_::LABEL)
+                        .font(ts::LABEL)
                         .color(theme.text_faint),
                 );
             }
@@ -367,7 +369,7 @@ pub fn render_block(
                         .gap(8.0)
                         .child(
                             text(marker)
-                                .font(type_::LABEL)
+                                .font(ts::LABEL)
                                 .color(theme.accent),
                         )
                         .child(
@@ -375,7 +377,7 @@ pub fn render_block(
                                 .grow(1.0)
                                 .child(
                                     text(item.clone())
-                                        .font(body_style())
+                                        .font(ts::BODY)
                                         .color(theme.text)
                                         .wrap(),
                                 ),
@@ -388,9 +390,10 @@ pub fn render_block(
             let mut out = col()
                 .key(format!("sdui-table-{path}"))
                 .w_full()
-                .radius(12.0)
+                .radius(radius::CARD)
                 .fill(theme.card)
-                .border(1.0, theme.border);
+                .border(1.0, theme.border)
+                .shadow(4.0, 16.0, theme.shadow_color());
             let cols = if headers.is_empty() {
                 rows.first().map(|r| r.len()).unwrap_or(0)
             } else {
@@ -409,7 +412,7 @@ pub fn render_block(
                             .grow(1.0)
                             .child(
                                 text(header.clone())
-                                    .font(type_::LABEL)
+                                    .font(ts::LABEL)
                                     .color(theme.text_secondary)
                                     .wrap(),
                             ),
@@ -420,7 +423,7 @@ pub fn render_block(
             if rows.is_empty() && headers.is_empty() {
                 out = out.child(
                     text("Tablo boş.")
-                        .font(type_::LABEL)
+                        .font(ts::LABEL)
                         .color(theme.text_faint),
                 );
             }
@@ -438,7 +441,7 @@ pub fn render_block(
                             .grow(1.0)
                             .child(
                                 text(cell)
-                                    .font(type_::LABEL)
+                                    .font(ts::LABEL)
                                     .color(theme.text)
                                     .wrap(),
                             ),
@@ -528,9 +531,10 @@ fn render_form(
         .w_full()
         .gap(10.0)
         .padding(12.0)
-        .radius(12.0)
+        .radius(radius::CARD)
         .fill(theme.card)
-        .border(1.0, theme.border);
+        .border(1.0, theme.border)
+        .shadow(4.0, 16.0, theme.shadow_color());
     for (i, field) in fields.iter().enumerate() {
         out = out.child(field_el(
             s,
@@ -559,7 +563,7 @@ fn render_form(
     if s.panels_busy {
         submit_row = submit_row.child(
             text("Gönderiliyor…")
-                .font(type_::MONO_CAPTION)
+                .font(ts::CAPTION)
                 .color(theme.warning),
         );
     }
@@ -614,7 +618,7 @@ fn field_el(
     if is_bool_field(field) {
         out = out.child(
             text(label_text)
-                .font(type_::LABEL)
+                .font(ts::LABEL)
                 .color(theme.text)
                 .wrap(),
         );
@@ -659,7 +663,7 @@ fn field_el(
             };
             out = out.child(
                 text(format!("{label_text} {shown}"))
-                    .font(type_::LABEL)
+                    .font(ts::LABEL)
                     .color(theme.text_secondary)
                     .wrap(),
             );
@@ -699,13 +703,14 @@ where
         .role("button")
         .label(caption.to_string())
         .focusable(true)
+        .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
         .h(26.0)
         .px(8.0)
-        .radius(13.0)
+        .radius(radius::CARD)
         .fill(fill)
         .center()
         .on_press(on_press)
-        .child(text(caption.to_string()).font(type_::LABEL).color(ink))
+        .child(text(caption.to_string()).font(ts::LABEL).color(ink))
 }
 
 fn set_field_value(st: &mut AppState, key: &str, value: &str) {
@@ -738,10 +743,10 @@ fn badge_el(theme: &UiTheme, label: &str, tone: UiBadgeTone) -> El {
         .label(label.to_string())
         .h(24.0)
         .px(8.0)
-        .radius(12.0)
+        .radius(radius::CARD)
         .fill(with_alpha(ink, 0.16))
         .center()
-        .child(text(label.to_string()).font(type_::LABEL).color(ink))
+        .child(text(label.to_string()).font(ts::LABEL).color(ink))
 }
 
 fn tone_color(theme: &UiTheme, tone: UiBadgeTone) -> rune::Color {

@@ -32,6 +32,26 @@ pub struct ToolCallDto {
     pub arguments: serde_json::Value,
 }
 
+/// A file uploaded through the composer and bound to a user message.
+///
+/// The file itself lives on disk under the workspace
+/// (`artifacts/uploads/<id>/<filename>`); `rel_path` is that workspace-
+/// relative location, which is also what the agent is told to read with
+/// `fs_read` or shell tools. An attachment stays unbound (`bot_id` and
+/// `message_id` are `None`) between upload and the send that references it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct AttachmentDto {
+    pub id: String,
+    pub bot_id: Option<String>,
+    pub message_id: Option<String>,
+    pub filename: String,
+    pub rel_path: String,
+    pub content_type: Option<String>,
+    pub size_bytes: u64,
+    pub created_at: String,
+}
+
 /// Persisted message record exposed over HTTP/WS APIs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -45,6 +65,8 @@ pub struct MessageDto {
     pub token_count: u32,
     pub is_pruned: bool,
     pub raw_artifact_path: Option<String>,
+    #[serde(default)]
+    pub attachments: Vec<AttachmentDto>,
     pub created_at: String,
 }
 
@@ -53,6 +75,10 @@ pub struct MessageDto {
 #[ts(export)]
 pub struct SendMessageRequest {
     pub content: String,
+    /// Upload ids returned by `POST /api/uploads`, bound to the persisted
+    /// user message when the turn starts. Empty for text-only sends.
+    #[serde(default)]
+    pub attachment_ids: Vec<String>,
 }
 
 /// Acknowledgement returned when a turn is accepted by the agent loop.

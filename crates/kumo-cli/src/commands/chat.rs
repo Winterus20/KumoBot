@@ -32,7 +32,7 @@ pub(crate) async fn handle_chat(
         }
         let mut cursor = latest_event_cursor(client).await.unwrap_or(0);
         let ack = client
-            .send_message(&bot_id, &SendMessageRequest { content: message })
+            .send_message(&bot_id, &SendMessageRequest { content: message, attachment_ids: Vec::new() })
             .await?;
         let final_ev =
             wait_for_turn_events(client, &bot_id, &ack.turn_id, &mut cursor, !as_json).await?;
@@ -84,6 +84,7 @@ pub(crate) async fn handle_chat(
                 &bot_id,
                 &SendMessageRequest {
                     content: trimmed.to_string(),
+                    attachment_ids: Vec::new(),
                 },
             )
             .await?;

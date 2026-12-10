@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use kumo_proto::{
-    ApprovalKind, ApprovalRequest, ApprovalStatus, BotAppearance, BotProfile, BotRole,
+    ApprovalKind, ApprovalRequest, ApprovalStatus, ArchivedBotSummary, AttachmentDto,
+    BotAppearance, BotProfile,
+    BotRole,
     CreateBotRequest, EventEnvelope, EventKind, MemoryItemDto, MessageDto, MessageRole,
     ProviderConfig, ProviderKind, ToolCallDto, UpdateBotRequest, APPEARANCE_BODY_IDS,
     APPEARANCE_HUE_PRESETS, APPEARANCE_IMAGE_MAX_CHARS,
@@ -37,6 +39,8 @@ pub enum StoreError {
     NotFound(String),
     #[error("validation error: {0}")]
     Validation(String),
+    #[error("cannot delete primary bot '{0}'")]
+    CannotDeletePrimary(String),
 }
 
 pub type StoreResult<T> = Result<T, StoreError>;
@@ -52,6 +56,19 @@ pub struct NewMessage {
     pub tool_call_id: Option<String>,
     pub token_count: u32,
     pub raw_artifact_path: Option<String>,
+}
+
+/// Input payload for registering a freshly uploaded file. The row starts
+/// unbound (`bot_id`/`message_id` NULL) and is bound by the send that
+/// references its id.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NewAttachment {
+    pub id: Option<String>,
+    pub filename: String,
+    /// Workspace-relative disk path (`artifacts/uploads/<id>/<filename>`).
+    pub rel_path: String,
+    pub content_type: Option<String>,
+    pub size_bytes: u64,
 }
 
 /// Input payload for creating a long-term memory entry.
@@ -384,10 +401,45 @@ impl Db {
     pub async fn delete_bot(&self, id: &str) -> StoreResult<bool> {
         let id = id.to_string();
         self.call(move |conn| {
+            let primary: Option<i64> = conn
+                .query_row(
+                    "SELECT is_primary FROM bots WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(is_primary) = primary else {
+                return Ok(false);
+            };
+            if is_primary != 0 {
+                return Err(StoreError::CannotDeletePrimary(id));
+            }
             let changed = conn.execute("DELETE FROM bots WHERE id = ?1", params![id])?;
             Ok(changed > 0)
         })
         .await
+    }
+
+    /// Soft-deletes a bot: stamps deleted_at, archives its unarchived
+    /// messages, returns how many messages were archived by this call.
+    /// Primary bots are refused.
+    pub async fn archive_bot(&self, bot_id: &str) -> StoreResult<u32> {
+        let bot_id = bot_id.to_string();
+        self.call(move |conn| archive_bot_sync(conn, &bot_id)).await
+    }
+
+    /// Permanently deletes a bot: all of its messages, its memories, and
+    /// the bot row. Returns the archived-message count measured before
+    /// deletion (for the delete response). Primary bots are refused.
+    pub async fn hard_delete_bot(&self, bot_id: &str) -> StoreResult<u32> {
+        let bot_id = bot_id.to_string();
+        self.call(move |conn| hard_delete_bot_sync(conn, &bot_id)).await
+    }
+
+    /// Lists soft-deleted bots with their archived-message counts,
+    /// most recently deleted first.
+    pub async fn list_archived_bots(&self) -> StoreResult<Vec<ArchivedBotSummary>> {
+        self.call(list_archived_bots_sync).await
     }
 
     // -------------------------------------------------------------------------
@@ -439,6 +491,62 @@ impl Db {
 
     pub async fn append_message(&self, msg: NewMessage) -> StoreResult<MessageDto> {
         self.call(move |conn| append_message_sync(conn, msg)).await
+    }
+
+    /// Registers a freshly uploaded file as an unbound attachment. The
+    /// caller writes the bytes to `rel_path` first (or removes them again
+    /// when this fails) so rows never point at missing files.
+    pub async fn create_attachment(&self, att: NewAttachment) -> StoreResult<AttachmentDto> {
+        self.call(move |conn| create_attachment_sync(conn, att)).await
+    }
+
+    /// Fetches attachments by id, in input order; unknown ids are skipped.
+    pub async fn get_attachments(&self, ids: &[String]) -> StoreResult<Vec<AttachmentDto>> {
+        let ids = ids.to_vec();
+        self.call(move |conn| get_attachments_sync(conn, &ids)).await
+    }
+
+    /// Binds unbound uploads to the persisted user message, atomically.
+    /// Unknown or already-bound-to-another-message ids fail the whole bind.
+    pub async fn bind_attachments(
+        &self,
+        ids: &[String],
+        bot_id: &str,
+        message_id: &str,
+    ) -> StoreResult<Vec<AttachmentDto>> {
+        let ids = ids.to_vec();
+        let bot_id = bot_id.to_string();
+        let message_id = message_id.to_string();
+        self.call(move |conn| bind_attachments_sync(conn, &ids, &bot_id, &message_id)).await
+    }
+
+    /// Uploads that were never sent (drafts abandoned before sending).
+    pub async fn list_unbound_attachments(&self) -> StoreResult<Vec<AttachmentDto>> {
+        self.call(|conn| list_unbound_attachments_sync(conn)).await
+    }
+
+    /// Deletes one attachment row, returning it so the caller can remove
+    /// the file it pointed at. `Ok(None)` when the id is unknown.
+    pub async fn delete_attachment(&self, id: &str) -> StoreResult<Option<AttachmentDto>> {
+        let id = id.to_string();
+        self.call(move |conn| delete_attachment_sync(conn, &id)).await
+    }
+
+    /// All attachments bound to a bot (for file cleanup before the bot's
+    /// rows are permanently deleted).
+    pub async fn list_attachments_for_bot(&self, bot_id: &str) -> StoreResult<Vec<AttachmentDto>> {
+        let bot_id = bot_id.to_string();
+        self.call(move |conn| list_attachments_for_bot_sync(conn, &bot_id)).await
+    }
+
+    /// Attachments whose message is archived (for file cleanup before the
+    /// archived messages are permanently deleted).
+    pub async fn list_attachments_for_archived_messages(
+        &self,
+        bot_id: &str,
+    ) -> StoreResult<Vec<AttachmentDto>> {
+        let bot_id = bot_id.to_string();
+        self.call(move |conn| list_attachments_for_archived_messages_sync(conn, &bot_id)).await
     }
 
     /// Atomically appends an assistant message together with every tool result it declared.
@@ -1468,7 +1576,9 @@ const BOT_SELECT_COLUMNS: &str = r#"
 
 fn get_bot_sync(conn: &mut Connection, id: &str) -> StoreResult<Option<BotProfile>> {
     conn.query_row(
-        &format!("SELECT {BOT_SELECT_COLUMNS} FROM bots WHERE id = ?1"),
+        &format!(
+            "SELECT {BOT_SELECT_COLUMNS} FROM bots WHERE id = ?1 AND deleted_at IS NULL"
+        ),
         params![id],
         row_to_bot,
     )
@@ -1479,7 +1589,7 @@ fn get_bot_sync(conn: &mut Connection, id: &str) -> StoreResult<Option<BotProfil
 fn get_primary_bot_sync(conn: &mut Connection) -> StoreResult<Option<BotProfile>> {
     conn.query_row(
         &format!(
-            "SELECT {BOT_SELECT_COLUMNS} FROM bots WHERE is_primary = 1
+            "SELECT {BOT_SELECT_COLUMNS} FROM bots WHERE is_primary = 1 AND deleted_at IS NULL
              ORDER BY created_at ASC LIMIT 1"
         ),
         [],
@@ -1491,7 +1601,7 @@ fn get_primary_bot_sync(conn: &mut Connection) -> StoreResult<Option<BotProfile>
 
 fn list_bots_sync(conn: &mut Connection) -> StoreResult<Vec<BotProfile>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT {BOT_SELECT_COLUMNS} FROM bots
+        "SELECT {BOT_SELECT_COLUMNS} FROM bots WHERE deleted_at IS NULL
          ORDER BY is_primary DESC, created_at ASC"
     ))?;
     let rows = stmt.query_map([], row_to_bot)?;
@@ -1621,7 +1731,7 @@ fn get_bot_compaction_state_sync(
     bot_id: &str,
 ) -> StoreResult<Option<BotCompactionState>> {
     conn.query_row(
-        "SELECT id, compaction_summary, compacted_up_to_message_id FROM bots WHERE id = ?1",
+        "SELECT id, compaction_summary, compacted_up_to_message_id FROM bots WHERE id = ?1 AND deleted_at IS NULL",
         params![bot_id],
         |row| {
             Ok(BotCompactionState {
@@ -1791,12 +1901,179 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageDto> {
         token_count: token_count.max(0) as u32,
         is_pruned: is_pruned_int != 0,
         raw_artifact_path: row.get(8)?,
+        attachments: Vec::new(),
         created_at: row.get(9)?,
     })
 }
 
+fn row_to_attachment(row: &rusqlite::Row<'_>) -> rusqlite::Result<AttachmentDto> {
+    Ok(AttachmentDto {
+        id: row.get(0)?,
+        bot_id: row.get(1)?,
+        message_id: row.get(2)?,
+        filename: row.get(3)?,
+        rel_path: row.get(4)?,
+        content_type: row.get(5)?,
+        size_bytes: row.get::<_, i64>(6)?.max(0) as u64,
+        created_at: row.get(7)?,
+    })
+}
+
+const ATTACHMENT_COLUMNS: &str =
+    "id, bot_id, message_id, filename, rel_path, content_type, size_bytes, created_at";
+
+/// Fills `attachments` on every message in one batch query (idempotent:
+/// existing entries are cleared first, so delegating list functions that
+/// already attached do not duplicate).
+fn attach_attachments(conn: &Connection, messages: &mut [MessageDto]) -> StoreResult<()> {
+    for m in messages.iter_mut() {
+        m.attachments.clear();
+    }
+    if messages.is_empty() {
+        return Ok(());
+    }
+    let placeholders = messages.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let sql = format!("SELECT {ATTACHMENT_COLUMNS} FROM attachments WHERE message_id IN ({placeholders}) ORDER BY rowid ASC");
+    let mut stmt = conn.prepare(&sql)?;
+    let ids: Vec<&str> = messages.iter().map(|m| m.id.as_str()).collect();
+    let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter()), row_to_attachment)?;
+    let mut by_message: std::collections::HashMap<String, Vec<AttachmentDto>> = std::collections::HashMap::new();
+    for r in rows {
+        let att = r?;
+        if let Some(mid) = &att.message_id {
+            by_message.entry(mid.clone()).or_default().push(att);
+        }
+    }
+    for m in messages.iter_mut() {
+        if let Some(atts) = by_message.remove(&m.id) {
+            m.attachments = atts;
+        }
+    }
+    Ok(())
+}
+
+
+fn create_attachment_sync(conn: &mut Connection, att: NewAttachment) -> StoreResult<AttachmentDto> {
+    let id = att.id.unwrap_or_else(|| Uuid::new_v4().to_string());
+    let now = Utc::now().to_rfc3339();
+    conn.execute(
+        "INSERT INTO attachments (id, bot_id, message_id, filename, rel_path, content_type, size_bytes, created_at) VALUES (?1, NULL, NULL, ?2, ?3, ?4, ?5, ?6)",
+        params![id, att.filename, att.rel_path, att.content_type, att.size_bytes as i64, now],
+    )?;
+    Ok(AttachmentDto {
+        id,
+        bot_id: None,
+        message_id: None,
+        filename: att.filename,
+        rel_path: att.rel_path,
+        content_type: att.content_type,
+        size_bytes: att.size_bytes,
+        created_at: now,
+    })
+}
+
+fn get_attachments_sync(conn: &Connection, ids: &[String]) -> StoreResult<Vec<AttachmentDto>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = ids.iter().map(|_| "?").collect::<Vec<_>>().join(",");
+    let sql = format!("SELECT {ATTACHMENT_COLUMNS} FROM attachments WHERE id IN ({placeholders})");
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(ids.iter()), row_to_attachment)?;
+    let mut by_id: std::collections::HashMap<String, AttachmentDto> = std::collections::HashMap::new();
+    for r in rows {
+        let att = r?;
+        by_id.insert(att.id.clone(), att);
+    }
+    Ok(ids.iter().filter_map(|id| by_id.remove(id)).collect())
+}
+
+fn bind_attachments_sync(
+    conn: &mut Connection,
+    ids: &[String],
+    bot_id: &str,
+    message_id: &str,
+) -> StoreResult<Vec<AttachmentDto>> {
+    let tx = conn.transaction()?;
+    let mut out = Vec::new();
+    for id in ids {
+        let existing: Option<AttachmentDto> = tx
+            .query_row(
+                &format!("SELECT {ATTACHMENT_COLUMNS} FROM attachments WHERE id = ?1"),
+                params![id],
+                row_to_attachment,
+            )
+            .optional()?;
+        let Some(mut existing) = existing else {
+            return Err(StoreError::NotFound(format!("attachment '{id}' not found")));
+        };
+        if let Some(bound) = &existing.message_id {
+            if bound != message_id {
+                return Err(StoreError::Validation(format!(
+                    "attachment '{id}' is already bound to message '{bound}'"
+                )));
+            }
+        }
+        tx.execute(
+            "UPDATE attachments SET bot_id = ?1, message_id = ?2 WHERE id = ?3",
+            params![bot_id, message_id, id],
+        )?;
+        existing.bot_id = Some(bot_id.to_string());
+        existing.message_id = Some(message_id.to_string());
+        out.push(existing);
+    }
+    tx.commit()?;
+    Ok(out)
+}
+
+fn list_unbound_attachments_sync(conn: &Connection) -> StoreResult<Vec<AttachmentDto>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {ATTACHMENT_COLUMNS} FROM attachments WHERE message_id IS NULL ORDER BY rowid ASC"
+    ))?;
+    let rows = stmt.query_map([], row_to_attachment)?;
+    let mut out = Vec::new();
+    for r in rows { out.push(r?); }
+    Ok(out)
+}
+
+fn delete_attachment_sync(conn: &mut Connection, id: &str) -> StoreResult<Option<AttachmentDto>> {
+    let existing: Option<AttachmentDto> = conn
+        .query_row(
+            &format!("SELECT {ATTACHMENT_COLUMNS} FROM attachments WHERE id = ?1"),
+            params![id],
+            row_to_attachment,
+        )
+        .optional()?;
+    if existing.is_some() {
+        conn.execute("DELETE FROM attachments WHERE id = ?1", params![id])?;
+    }
+    Ok(existing)
+}
+
+fn list_attachments_for_bot_sync(conn: &Connection, bot_id: &str) -> StoreResult<Vec<AttachmentDto>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {ATTACHMENT_COLUMNS} FROM attachments WHERE bot_id = ?1 ORDER BY rowid ASC"
+    ))?;
+    let rows = stmt.query_map(params![bot_id], row_to_attachment)?;
+    let mut out = Vec::new();
+    for r in rows { out.push(r?); }
+    Ok(out)
+}
+
+fn list_attachments_for_archived_messages_sync(
+    conn: &Connection,
+    bot_id: &str,
+) -> StoreResult<Vec<AttachmentDto>> {
+    let sql = "SELECT a.id, a.bot_id, a.message_id, a.filename, a.rel_path, a.content_type, a.size_bytes, a.created_at FROM attachments a INNER JOIN messages m ON m.id = a.message_id WHERE a.bot_id = ?1 AND m.archived_at IS NOT NULL ORDER BY a.rowid ASC";
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(params![bot_id], row_to_attachment)?;
+    let mut out = Vec::new();
+    for r in rows { out.push(r?); }
+    Ok(out)
+}
+
 fn get_message_sync(conn: &mut Connection, id: &str) -> StoreResult<Option<MessageDto>> {
-    conn.query_row(
+    let mut found = conn.query_row(
         r#"
         SELECT id, bot_id, role, content_text, tool_calls_json,
                tool_call_id, token_count, is_pruned, raw_artifact_path, created_at
@@ -1806,7 +2083,11 @@ fn get_message_sync(conn: &mut Connection, id: &str) -> StoreResult<Option<Messa
         row_to_message,
     )
     .optional()
-    .map_err(StoreError::from)
+    .map_err(StoreError::from)?;
+    if let Some(msg) = found.as_mut() {
+        attach_attachments(conn, std::slice::from_mut(msg))?;
+    }
+    Ok(found)
 }
 
 fn list_messages_sync(conn: &mut Connection, bot_id: &str) -> StoreResult<Vec<MessageDto>> {
@@ -1824,6 +2105,7 @@ fn list_messages_sync(conn: &mut Connection, bot_id: &str) -> StoreResult<Vec<Me
     for r in rows {
         out.push(r?);
     }
+    attach_attachments(conn, &mut out)?;
     Ok(out)
 }
 
@@ -1862,6 +2144,7 @@ fn list_active_messages_sync(conn: &mut Connection, bot_id: &str) -> StoreResult
             out = list_messages_sync(conn, bot_id)?;
         }
     }
+    attach_attachments(conn, &mut out)?;
     Ok(out)
 }
 
@@ -1923,6 +2206,7 @@ fn list_messages_paged_sync(
         }
     }
     out.reverse();
+    attach_attachments(conn, &mut out)?;
     Ok(out)
 }
 
@@ -2002,6 +2286,7 @@ fn search_messages_sync(
             out.push(r?);
         }
         if !out.is_empty() {
+            attach_attachments(conn, &mut out)?;
             return Ok(out);
         }
     }
@@ -2026,6 +2311,99 @@ fn delete_archived_messages_sync(conn: &mut Connection, bot_id: &str) -> StoreRe
         params![bot_id],
     )?;
     Ok(u32::try_from(changed).unwrap_or(u32::MAX))
+}
+
+/// Loads a bot row regardless of soft-delete state, with its deleted_at.
+/// row_to_bot reads the BOT_SELECT_COLUMNS prefix (indices 0..=13); the
+/// deleted_at value rides along at index 14.
+fn get_bot_including_deleted_sync(
+    conn: &Connection,
+    bot_id: &str,
+) -> StoreResult<Option<(BotProfile, Option<String>)>> {
+    conn.query_row(
+        &format!(
+            "SELECT {BOT_SELECT_COLUMNS}, deleted_at FROM bots WHERE id = ?1"
+        ),
+        params![bot_id],
+        |row| {
+            let bot = row_to_bot(row)?;
+            let deleted_at: Option<String> = row.get(14)?;
+            Ok((bot, deleted_at))
+        },
+    )
+    .optional()
+    .map_err(StoreError::from)
+}
+
+fn archive_bot_sync(conn: &mut Connection, bot_id: &str) -> StoreResult<u32> {
+    let Some((bot, deleted_at)) = get_bot_including_deleted_sync(conn, bot_id)? else {
+        return Err(StoreError::NotFound(format!("bot {bot_id} not found")));
+    };
+    if bot.is_primary || bot.role == BotRole::Primary {
+        return Err(StoreError::CannotDeletePrimary(bot_id.to_string()));
+    }
+    if deleted_at.is_some() {
+        return Err(StoreError::NotFound(format!("bot {bot_id} not found")));
+    }
+    let now = Utc::now().to_rfc3339();
+    let tx = conn.transaction()?;
+    tx.execute(
+        "UPDATE bots SET deleted_at = ?1 WHERE id = ?2",
+        params![now, bot_id],
+    )?;
+    let archived = tx.execute(
+        "UPDATE messages SET archived_at = ?1 WHERE bot_id = ?2 AND archived_at IS NULL",
+        params![now, bot_id],
+    )?;
+    tx.commit()?;
+    Ok(u32::try_from(archived).unwrap_or(u32::MAX))
+}
+
+fn hard_delete_bot_sync(conn: &mut Connection, bot_id: &str) -> StoreResult<u32> {
+    let Some((bot, _deleted_at)) = get_bot_including_deleted_sync(conn, bot_id)? else {
+        return Err(StoreError::NotFound(format!("bot {bot_id} not found")));
+    };
+    if bot.is_primary || bot.role == BotRole::Primary {
+        return Err(StoreError::CannotDeletePrimary(bot_id.to_string()));
+    }
+    let tx = conn.transaction()?;
+    let archived_messages: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM messages WHERE bot_id = ?1 AND archived_at IS NOT NULL",
+        params![bot_id],
+        |row| row.get(0),
+    )?;
+    tx.execute("DELETE FROM messages WHERE bot_id = ?1", params![bot_id])?;
+    tx.execute("DELETE FROM memories WHERE bot_id = ?1", params![bot_id])?;
+    tx.execute("DELETE FROM bots WHERE id = ?1", params![bot_id])?;
+    tx.commit()?;
+    Ok(u32::try_from(archived_messages).unwrap_or(u32::MAX))
+}
+
+fn list_archived_bots_sync(conn: &mut Connection) -> StoreResult<Vec<ArchivedBotSummary>> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT b.id, b.name, b.deleted_at,
+               (SELECT COUNT(*) FROM messages m
+                WHERE m.bot_id = b.id AND m.archived_at IS NOT NULL)
+        FROM bots b
+        WHERE b.deleted_at IS NOT NULL
+        ORDER BY b.deleted_at DESC
+        "#,
+    )?;
+    let rows = stmt.query_map([], |row| {
+        let archived_raw: i64 = row.get(3)?;
+        Ok(ArchivedBotSummary {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            deleted_at: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            archived_messages: u32::try_from(archived_raw).unwrap_or(u32::MAX),
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
 }
 
 fn search_messages_for_bot_sync(
@@ -2063,6 +2441,7 @@ fn search_messages_for_bot_sync(
             out.push(r?);
         }
         if !out.is_empty() {
+            attach_attachments(conn, &mut out)?;
             return Ok(out);
         }
     }
@@ -2301,18 +2680,24 @@ fn events_since_sync(
     )?;
     let rows = stmt.query_map(params![since_event_id, limit], row_to_event)?;
     let mut out = Vec::new();
+    let mut skipped = 0usize;
     for r in rows {
         match r {
             Ok(ev) => out.push(ev),
             // A single legacy/corrupt row must not poison the whole replay:
             // older payloads (e.g. the removed mock provider variant) can
             // fail to deserialize long after they were written. Skip them and
-            // keep the rest of the history flowing.
-            Err(_err) => {
-                // Skip undecodable rows silently here: the store layer has no
-                // logger; the server-side replay path logs the aggregate.
-            }
+            // keep the rest of the history flowing — but count them, so the
+            // loss is visible instead of silent.
+            Err(_err) => skipped += 1,
         }
+    }
+    if skipped > 0 {
+        tracing::warn!(
+            skipped,
+            since_event_id,
+            "event replay skipped undecodable rows"
+        );
     }
     Ok(out)
 }
@@ -3029,6 +3414,68 @@ mod tests {
         assert_eq!(state.compacted_up_to_message_id, None);
 
         bot
+    }
+
+    #[tokio::test]
+    async fn attachments_bind_to_message_and_list_with_it() {
+        let db = Db::open_in_memory().unwrap();
+        let bot = setup_bot(&db).await;
+        let att = db
+            .create_attachment(NewAttachment {
+                id: Some("att-1".into()),
+                filename: "rapor.pdf".into(),
+                rel_path: "artifacts/uploads/att-1/rapor.pdf".into(),
+                content_type: Some("application/pdf".into()),
+                size_bytes: 2048,
+            })
+            .await
+            .unwrap();
+        assert!(att.message_id.is_none() && att.bot_id.is_none());
+        assert_eq!(db.list_unbound_attachments().await.unwrap().len(), 1);
+
+        let mk_user = |id: &str, text: &str| NewMessage {
+            id: Some(id.into()),
+            bot_id: bot.id.clone(),
+            role: MessageRole::User,
+            content_text: text.into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            token_count: 0,
+            raw_artifact_path: None,
+        };
+        let msg = db.append_message(mk_user("msg-1", "buna bak")).await.unwrap();
+        let bound = db
+            .bind_attachments(&["att-1".into()], &bot.id, &msg.id)
+            .await
+            .unwrap();
+        assert_eq!(bound.len(), 1);
+        assert_eq!(bound[0].bot_id.as_deref(), Some(bot.id.as_str()));
+        assert_eq!(bound[0].message_id.as_deref(), Some(msg.id.as_str()));
+        assert!(db.list_unbound_attachments().await.unwrap().is_empty());
+
+        let listed = db.list_active_messages(&bot.id).await.unwrap();
+        let found = listed.iter().find(|m| m.id == msg.id).expect("message");
+        assert_eq!(found.attachments.len(), 1);
+        assert_eq!(found.attachments[0].filename, "rapor.pdf");
+        assert_eq!(found.attachments[0].size_bytes, 2048);
+
+        // Already bound elsewhere, and unknown ids, both fail the bind.
+        let other = db.append_message(mk_user("msg-2", "diger")).await.unwrap();
+        assert!(matches!(
+            db.bind_attachments(&["att-1".into()], &bot.id, &other.id).await.unwrap_err(),
+            StoreError::Validation(_)
+        ));
+        assert!(matches!(
+            db.bind_attachments(&["yok".into()], &bot.id, &other.id).await.unwrap_err(),
+            StoreError::NotFound(_)
+        ));
+
+        let removed = db.delete_attachment("att-1").await.unwrap().expect("removed");
+        assert_eq!(removed.id, "att-1");
+        assert!(db.delete_attachment("att-1").await.unwrap().is_none());
+        let listed = db.list_active_messages(&bot.id).await.unwrap();
+        let found = listed.iter().find(|m| m.id == msg.id).expect("message");
+        assert!(found.attachments.is_empty());
     }
 
     #[tokio::test]
@@ -4985,6 +5432,81 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn archive_bot_excludes_from_list_and_hard_delete_removes_everything() {
+        let db = Db::open_in_memory().unwrap();
+        let primary = setup_bot(&db).await;
+        let worker = db
+            .create_bot(CreateBotRequest {
+                name: "Archived Worker".into(),
+                role: Some(BotRole::Worker),
+                provider: ProviderKind::Anthropic,
+                model: "claude-sonnet-4-20250514".into(),
+                base_url: None,
+                provider_config: None,
+                system_prompt: "You are a worker.".into(),
+                is_primary: Some(false),
+                enabled_plugins: None,
+                max_delegation_depth: Some(3),
+                appearance: None,
+            })
+            .await
+            .unwrap();
+        let first = append_text(&db, &worker.id, MessageRole::User, "arsiv mesaj bir", 3).await;
+        append_text(&db, &worker.id, MessageRole::Assistant, "arsiv mesaj iki", 3).await;
+        let memory = db
+            .add_memory(NewMemory {
+                id: None,
+                bot_id: worker.id.clone(),
+                scope: "user".into(),
+                kind: "fact".into(),
+                content: "silinecek hafiza".into(),
+            })
+            .await
+            .unwrap();
+
+        // Primary bot cannot be archived or hard-deleted.
+        assert!(matches!(
+            db.archive_bot(&primary.id).await.unwrap_err(),
+            StoreError::CannotDeletePrimary(_)
+        ));
+        assert!(matches!(
+            db.hard_delete_bot(&primary.id).await.unwrap_err(),
+            StoreError::CannotDeletePrimary(_)
+        ));
+        assert!(db.get_bot(&primary.id).await.unwrap().is_some());
+
+        // Archiving stamps deleted_at, archives both messages, and hides
+        // the bot from the active roster while keeping the archived row.
+        assert_eq!(db.archive_bot(&worker.id).await.unwrap(), 2);
+        assert!(db.get_bot(&worker.id).await.unwrap().is_none());
+        assert!(!db.list_bots().await.unwrap().iter().any(|b| b.id == worker.id));
+        let archived = db.list_archived_bots().await.unwrap();
+        assert_eq!(archived.len(), 1);
+        assert_eq!(archived[0].id, worker.id);
+        assert_eq!(archived[0].name, "Archived Worker");
+        assert_eq!(archived[0].archived_messages, 2);
+        assert!(!archived[0].deleted_at.is_empty());
+
+        // Hard delete removes messages, memories, and the bot row, and
+        // reports the archived count measured before deletion.
+        assert_eq!(db.hard_delete_bot(&worker.id).await.unwrap(), 2);
+        assert!(db.get_bot(&worker.id).await.unwrap().is_none());
+        assert!(db.list_archived_bots().await.unwrap().is_empty());
+        assert_eq!(db.get_message(&first.id).await.unwrap(), None);
+        assert!(db.list_memories(&worker.id, None, 10).await.unwrap().is_empty());
+        assert_eq!(db.get_memory(&memory.id).await.unwrap(), None);
+        assert!(db
+            .search_messages_for_bot(&worker.id, "arsiv", 10)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(matches!(
+            db.hard_delete_bot(&worker.id).await.unwrap_err(),
+            StoreError::NotFound(_)
+        ));
     }
 
     #[tokio::test]

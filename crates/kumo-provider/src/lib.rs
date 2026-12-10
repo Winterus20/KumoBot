@@ -14,7 +14,9 @@ mod openai;
 pub mod pricing;
 mod types;
 
-pub use anthropic::{build_anthropic_request_body, AnthropicProvider, AnthropicSseParser};
+pub use anthropic::{
+    build_anthropic_request_body, fetch_anthropic_models, AnthropicProvider, AnthropicSseParser,
+};
 pub use auth_probe::{antigravity_signed_in, opencode_lists_models};
 pub use catalog::{
     build_provider_catalog, build_tokenharbor_provider, find_first_secret, is_external_provider,

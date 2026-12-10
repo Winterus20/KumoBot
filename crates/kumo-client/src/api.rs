@@ -10,8 +10,9 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use kumo_proto::{
-    AcpPreset, ApprovalRequest, BotProfile, ClearChatResponse, CreateBotRequest,
-    DecideApprovalRequest, DecideApprovalResponse, DeleteArchivedResponse, EventEnvelope,
+    AcpPreset, ApprovalRequest, ArchivedBotSummary, AttachmentDto, BotProfile, ClearChatResponse,
+    CreateBotRequest, DecideApprovalRequest, DecideApprovalResponse, DeleteArchivedResponse,
+    DeleteBotRequest, DeleteBotResponse, EventEnvelope,
     HealthResponse, McpServerSummary, MemoryItemDto, MessageDto, PluginSummary,
     ProviderCatalogEntry, ProviderInstallAction, ProviderInstallRequest, ProviderInstallResponse,
     ProviderKind, ProviderLoginRequest, ProviderLoginResponse, ProviderModelInfo,
@@ -77,6 +78,22 @@ impl ProviderModelsQuery {
             model: None,
         }
     }
+}
+
+/// Percent-encodes a file name for the `x-upload-filename` header (the
+/// header value must stay ASCII; UTF-8 bytes outside the unreserved set
+/// become `%XX`).
+fn percent_encode_filename(filename: &str) -> String {
+    let mut out = String::with_capacity(filename.len());
+    for byte in filename.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 fn enum_wire<T: Serialize>(value: &T) -> String {
@@ -180,10 +197,14 @@ impl KumoApiClient {
         if let Some(body) = body {
             builder = builder.json(body);
         }
+        #[cfg(target_arch = "wasm32")] web_sys::console::log_1(&wasm_bindgen::JsValue::from_str(&format!("WSDBG2 send start {}", path)));
         let response = builder.send().await?;
+        #[cfg(target_arch = "wasm32")] web_sys::console::log_1(&wasm_bindgen::JsValue::from_str(&format!("WSDBG2 send headers {}", response.status())));
         let status = response.status();
         let status_text = status.canonical_reason().unwrap_or_default().to_string();
+        #[cfg(target_arch = "wasm32")] web_sys::console::log_1(&wasm_bindgen::JsValue::from_str("WSDBG2 body start"));
         let text = response.text().await?;
+        #[cfg(target_arch = "wasm32")] web_sys::console::log_1(&wasm_bindgen::JsValue::from_str(&format!("WSDBG2 body done len={}", text.len())));
         if !status.is_success() {
             return Err(ClientError::Http(ApiError::new(
                 status.as_u16(),
@@ -211,6 +232,7 @@ impl KumoApiClient {
                 source,
             });
         }
+        #[cfg(target_arch = "wasm32")] web_sys::console::log_1(&wasm_bindgen::JsValue::from_str("WSDBG2 decode start"));
         serde_json::from_str(&text).map_err(|source| ClientError::Decode {
             status,
             body_text: text,
@@ -264,6 +286,34 @@ impl KumoApiClient {
             .await
     }
 
+    pub async fn delete_bot(
+        &self,
+        bot_id: &str,
+        req: &DeleteBotRequest,
+    ) -> Result<DeleteBotResponse, ClientError> {
+        let body = json_body(req)?;
+        let path = Self::bot_path(bot_id, "/delete");
+        self.request(Method::POST, &path, Some(&body), DEFAULT_TIMEOUT)
+            .await
+    }
+
+    pub async fn list_archived_bots(&self) -> Result<Vec<ArchivedBotSummary>, ClientError> {
+        self.request(Method::GET, "/api/bots/archived", None, DEFAULT_TIMEOUT)
+            .await
+    }
+
+    pub async fn delete_archived_bot(
+        &self,
+        bot_id: &str,
+    ) -> Result<DeleteBotResponse, ClientError> {
+        let path = format!(
+            "/api/bots/archived/{}",
+            encode_path_segment(bot_id)
+        );
+        self.request(Method::DELETE, &path, None, DEFAULT_TIMEOUT)
+            .await
+    }
+
     pub async fn list_messages(
         &self,
         bot_id: &str,
@@ -289,6 +339,44 @@ impl KumoApiClient {
         let path = Self::bot_path(bot_id, "/messages");
         self.request(Method::POST, &path, Some(&body), DEFAULT_TIMEOUT)
             .await
+    }
+
+    /// Uploads one file's bytes to `POST /api/uploads`; the daemon streams
+    /// them to disk and returns the unbound attachment, whose id a later
+    /// `send_message` binds to the user message. No timeout: the file may
+    /// be arbitrarily large (local daemon, streamed end to end).
+    pub async fn upload_file(
+        &self,
+        filename: &str,
+        content_type: Option<&str>,
+        bytes: Vec<u8>,
+    ) -> Result<AttachmentDto, ClientError> {
+        let builder = self
+            .http
+            .request(Method::POST, self.build_url("/api/uploads"))
+            .timeout(Duration::from_secs(24 * 60 * 60))
+            .header("x-upload-filename", percent_encode_filename(filename))
+            .header(
+                "content-type",
+                content_type.unwrap_or("application/octet-stream"),
+            )
+            .body(bytes);
+        let response = builder.send().await?;
+        let status = response.status();
+        let status_text = status.canonical_reason().unwrap_or_default().to_string();
+        let text = response.text().await?;
+        if !status.is_success() {
+            return Err(ClientError::Http(ApiError::new(
+                status.as_u16(),
+                extract_error_message(status.as_u16(), &status_text, &text),
+                text,
+            )));
+        }
+        serde_json::from_str(&text).map_err(|source| ClientError::Decode {
+            status: status.as_u16(),
+            body_text: text,
+            source,
+        })
     }
 
     pub async fn cancel_bot(&self, bot_id: &str) -> Result<CancelBotResponse, ClientError> {
@@ -530,7 +618,7 @@ fn empty_object() -> serde_json::Value {
     serde_json::json!({})
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
@@ -668,7 +756,7 @@ mod tests {
         let (base, captured, handle) = serve_once("200 OK", body).await;
         let client = KumoApiClient::new(&base);
         let ack = client
-            .send_message("bot 1/x", &SendMessageRequest { content: "hi".to_string() })
+            .send_message("bot 1/x", &SendMessageRequest { content: "hi".to_string(), attachment_ids: Vec::new() })
             .await
             .unwrap();
         handle.await.unwrap();

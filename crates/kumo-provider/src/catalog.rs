@@ -156,6 +156,7 @@ pub fn resolve_models_base_url(provider: ProviderKind, custom_base_url: Option<&
     }
     match provider {
         ProviderKind::TokenHarbor => TOKENHARBOR_OPENAI_BASE_URL.to_string(),
+        ProviderKind::Anthropic => DEFAULT_ANTHROPIC_BASE_URL.to_string(),
         ProviderKind::OpenAiCompat => DEFAULT_OPENAI_BASE_URL.to_string(),
         _ => DEFAULT_OPENAI_BASE_URL.to_string(),
     }
@@ -201,6 +202,15 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             .ok()
             .flatten()
             .is_some()
+    };
+    // Masked previews are metadata persisted at save time (never the
+    // secret itself); list_keys reads them without decrypting values.
+    let masked_preview_for = |candidates: &[&str]| -> Option<String> {
+        let keys = vault.list_keys().ok()?;
+        candidates
+            .iter()
+            .find_map(|name| keys.iter().find(|key| key.key_name == *name))
+            .map(|key| key.masked_preview.clone())
     };
 
     let tokenharbor_has_key = has_key(&["tokenharbor_api_key", "tokenharbor"]);
@@ -307,6 +317,7 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             default_base_url: Some(TOKENHARBOR_OPENAI_BASE_URL.to_string()),
             vault_key_name: Some("tokenharbor_api_key".to_string()),
             has_vault_key: tokenharbor_has_key,
+            vault_key_masked_preview: masked_preview_for(&["tokenharbor_api_key", "tokenharbor"]),
             available: tokenharbor_has_key,
             status_detail: Some(if tokenharbor_has_key {
                 "Vault key tokenharbor_api_key configured".to_string()
@@ -332,6 +343,7 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             default_base_url: None,
             vault_key_name: Some("opencode_api_key".to_string()),
             has_vault_key: opencode_has_vault_key,
+            vault_key_masked_preview: masked_preview_for(&["opencode_api_key"]),
             available: opencode_bin.is_some(),
             status_detail: Some(opencode_detail),
             default_model: Some("auto".to_string()),
@@ -353,6 +365,7 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             default_base_url: None,
             vault_key_name: None,
             has_vault_key: false,
+            vault_key_masked_preview: None,
             available: agy_bin.is_some(),
             status_detail: Some(match agy_bin {
                 Some(p) => format!("Detected: {}", p.display()),
@@ -377,6 +390,7 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             default_base_url: None,
             vault_key_name: Some("github_copilot_token".to_string()),
             has_vault_key: copilot_has_key,
+            vault_key_masked_preview: masked_preview_for(&["github_copilot_token", "github_token"]),
             available: !copilot_needs_auth,
             status_detail: copilot_detail,
             default_model: Some("auto".to_string()),
@@ -398,6 +412,12 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             default_base_url: Some(DEFAULT_OPENAI_BASE_URL.to_string()),
             vault_key_name: Some("openai_api_key".to_string()),
             has_vault_key: openai_has_key,
+            vault_key_masked_preview: masked_preview_for(&[
+                "openai_api_key",
+                "openrouter_api_key",
+                "deepseek_api_key",
+                "openai",
+            ]),
             available: openai_has_key,
             status_detail: Some(if openai_has_key {
                 "Vault key configured".to_string()
@@ -423,6 +443,7 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             default_base_url: Some(DEFAULT_ANTHROPIC_BASE_URL.to_string()),
             vault_key_name: Some("anthropic_api_key".to_string()),
             has_vault_key: anthropic_has_key,
+            vault_key_masked_preview: masked_preview_for(&["anthropic_api_key", "anthropic"]),
             available: anthropic_has_key,
             status_detail: Some(if anthropic_has_key {
                 "Vault key anthropic_api_key configured".to_string()

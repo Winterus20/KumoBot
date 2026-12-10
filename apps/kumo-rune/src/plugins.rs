@@ -12,12 +12,12 @@
 //!   state.rs (apply_plugin_log, capped at 500 entries).
 
 use kumo_proto::{KvPermission, MemoryPermission, PluginStatus, PluginSummary};
-use rune::tok::type_;
-use rune::{col, el, row, text, El, MotionIntent, ScrollSpec};
+use rune::{col, el, icon, row, text, El, MotionIntent, ScrollSpec};
 use rune_kit::{Button, ButtonVariant, Divider, Kit, TextInput};
 
+use crate::icons;
 use crate::state::{AppState, PluginLogLevelFilter};
-use crate::theme::{body_style, mono_style, with_alpha, UiTheme};
+use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, UiTheme};
 
 fn status_label(status: PluginStatus) -> &'static str {
     match status {
@@ -58,12 +58,12 @@ fn badge(label: &str, color: rune::Color) -> El {
     el()
         .h(20.0)
         .px(8.0)
-        .radius(10.0)
+        .radius(radius::ROW)
         .fill(with_alpha(color, 0.16))
         .center()
         .child(
             text(label)
-                .font(type_::MONO_CAPTION)
+                .font(ts::CAPTION)
                 .color(color),
         )
 }
@@ -91,7 +91,7 @@ fn plugin_card(s: &AppState, kit: &Kit, theme: &UiTheme, p: &PluginSummary) -> E
         .w_full()
         .gap(6.0)
         .padding(12.0)
-        .radius(10.0)
+        .radius(radius::ROW)
         .fill(theme.card)
         .border(1.0, theme.border)
         .child(
@@ -101,20 +101,20 @@ fn plugin_card(s: &AppState, kit: &Kit, theme: &UiTheme, p: &PluginSummary) -> E
                 .center_y()
                 .child(
                     text(p.name.clone())
-                        .font(type_::TITLE)
+                        .font(ts::TITLE)
                         .color(theme.text)
                         .truncate(),
                 )
                 .child(
                     text(format!("v{}", p.version))
-                        .font(type_::MONO_CAPTION)
+                        .font(ts::CAPTION)
                         .color(theme.text_faint),
                 )
                 .child(el().grow(1.0))
                 .child(badge(status_label(p.status), color)),
         );
     if let Some(desc) = p.description.as_deref().filter(|d| !d.is_empty()) {
-        card = card.child(text(desc.to_string()).font(body_style()).color(theme.text_secondary).wrap());
+        card = card.child(text(desc.to_string()).font(ts::BODY).color(theme.text_secondary).wrap());
     }
     // Manifest facts: tools/panels, permissions, limits. Secret *names* are
     // counted only; declared http domains are shown (they are not secrets).
@@ -133,14 +133,14 @@ fn plugin_card(s: &AppState, kit: &Kit, theme: &UiTheme, p: &PluginSummary) -> E
                 p.limits.cpu_ms_per_call,
             ),
         )
-        .font(type_::MONO_CAPTION)
+        .font(ts::CAPTION)
         .color(theme.text_faint)
         .truncate(),
     );
     if !p.permissions.http_domains.is_empty() {
         card = card.child(
             text(p.permissions.http_domains.join(", "))
-                .font(type_::MONO_CAPTION)
+                .font(ts::CAPTION)
                 .color(theme.text_faint)
                 .truncate(),
         );
@@ -148,18 +148,18 @@ fn plugin_card(s: &AppState, kit: &Kit, theme: &UiTheme, p: &PluginSummary) -> E
     if !p.registered_tools.is_empty() {
         card = card.child(
             text(format!("Araçlar: {}", p.registered_tools.join(", ")))
-                .font(type_::MONO_CAPTION)
+                .font(ts::CAPTION)
                 .color(theme.text_secondary)
                 .truncate(),
         );
     }
     if let Some(err) = p.error_message.as_deref().filter(|e| !e.is_empty()) {
-        card = card.child(text(err.to_string()).font(body_style()).color(theme.danger).wrap());
+        card = card.child(text(err.to_string()).font(ts::BODY).color(theme.danger).wrap());
     }
     if let Some(loaded) = p.loaded_at.as_deref().filter(|t| !t.is_empty()) {
         card = card.child(
             text(format!("Yüklendi: {}", crate::state::time_label(loaded)))
-                .font(type_::MONO_CAPTION)
+                .font(ts::CAPTION)
                 .color(theme.text_faint),
         );
     }
@@ -243,7 +243,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .child(
             col()
                 .gap(2.0)
-                .child(text("Eklentiler").font(type_::TITLE).color(theme.text))
+                .child(text("Eklentiler").font(ts::TITLE).color(theme.text))
                 .child(
                     text(format!(
                         "{} eklenti · {} etkin · {} onay bekliyor · {} hata",
@@ -252,7 +252,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                         pending,
                         errors
                     ))
-                    .font(type_::LABEL)
+                    .font(ts::LABEL)
                     .color(theme.text_secondary),
                 ),
         )
@@ -262,9 +262,9 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         row()
             .key("plugin-search-row")
             .w(220.0)
-            .h(36.0)
+            .h(hit::SM)
             .px(10.0)
-            .radius(6.0)
+            .radius(radius::ROW)
             .fill(theme.card)
             .border(1.0, theme.border)
             .center_y()
@@ -303,7 +303,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .px(20.0)
         .py(16.0)
         .gap(12.0)
-        .fill(theme.canvas)
+        .fill(theme.surface)
         .child(header);
 
     if let Some(err) = &s.plugins_error {
@@ -314,10 +314,10 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .w_full()
                 .gap(8.0)
                 .padding(10.0)
-                .radius(8.0)
+                .radius(radius::ROW)
                 .fill(with_alpha(theme.danger, 0.14))
                 .center_y()
-                .child(text(err.clone()).font(body_style()).color(theme.danger).wrap())
+                .child(text(err.clone()).font(ts::BODY).color(theme.danger).wrap())
                 .child(
                     Button::new("Tekrar dene")
                         .variant(ButtonVariant::Ghost)
@@ -347,7 +347,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         if s.plugins_loading {
             list_col = list_col.child(
                 text("Eklentiler yükleniyor…")
-                    .font(body_style())
+                    .font(ts::BODY)
                     .color(theme.text_secondary),
             );
         } else if s.plugins_error.is_none() {
@@ -358,10 +358,10 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 col()
                     .key("plugin-list-empty")
                     .gap(10.0)
-                    .child(text("Eklenti bulunamadı.").font(body_style()).color(theme.text))
+                    .child(text("Eklenti bulunamadı.").font(ts::BODY).color(theme.text))
                     .child(
                         text("Daemon bir eklenti bildirmediyse liste boş kalır; Yenile ile yeniden sorulabilir.")
-                            .font(type_::LABEL)
+                            .font(ts::LABEL)
                             .color(theme.text_secondary)
                             .wrap(),
                     ),
@@ -372,7 +372,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             col()
                 .key("plugin-list-no-match")
                 .gap(10.0)
-                .child(text("Sonuç bulunamadı").font(body_style()).color(theme.text))
+                .child(text("Sonuç bulunamadı").font(ts::BODY).color(theme.text))
                 .child(
                     Button::new("Aramayı temizle")
                         .variant(ButtonVariant::Ghost)
@@ -440,24 +440,33 @@ fn log_panel(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .w_full()
                 .gap(8.0)
                 .center_y()
-                .child(text("Günlük").font(type_::TITLE).color(theme.text))
+                .child(text("Günlük").font(ts::TITLE).color(theme.text))
                 .child(
                     text(format!("{} / {} kayıt", filtered.len(), s.plugin_logs.len()))
-                        .font(type_::MONO_CAPTION)
+                        .font(ts::CAPTION)
                         .color(theme.text_faint)
                         .key("plugin-log-count"),
                 )
                 .child(el().grow(1.0)),
         );
 
-    // Level filter segment.
+    // Level filter segment (docs/15 Faz 3): glyph leads, word stays —
+    // the labels are security-relevant, so they are not tooltip-only.
+    fn level_icon(level: PluginLogLevelFilter) -> &'static rune::Icon {
+        match level {
+            PluginLogLevelFilter::All => &icons::BULLET_LIST,
+            PluginLogLevelFilter::Info => &icons::INFO,
+            PluginLogLevelFilter::Warn => &icons::WARNING,
+            PluginLogLevelFilter::Error => &icons::CIRCLE_X,
+        }
+    }
     let mut seg = row()
         .key("plugin-log-levels")
         .role("group")
         .label("Günlük düzeyi filtresi")
         .gap(2.0)
         .padding(4.0)
-        .radius(18.0)
+        .radius(radius::SHEET)
         .fill(theme.inset);
     for level in PluginLogLevelFilter::ALL {
         let is_active = s.plugin_log_level == level;
@@ -469,13 +478,14 @@ fn log_panel(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .role("button")
                 .label(format!("Düzey filtresi: {}", level.label()))
                 .focusable(true)
+                .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
                 .h(28.0)
                 .px(10.0)
-                .radius(14.0)
+                .radius(radius::CARD)
                 .fill(fill)
                 .center()
                 .on_press(move |st: &mut AppState| st.plugin_log_level = level)
-                .child(text(level.label()).font(type_::LABEL).color(ink)),
+                .child(row().gap(6.0).center_y().child(icon(level_icon(level), 14.0).color(ink)).child(text(level.label()).font(ts::LABEL).color(ink))),
         );
     }
 
@@ -486,12 +496,12 @@ fn log_panel(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 el()
                     .h(28.0)
                     .px(10.0)
-                    .radius(14.0)
+                    .radius(radius::CARD)
                     .fill(theme.selected_fill)
                     .center()
                     .child(
                         text(format!("Eklenti: {pid}"))
-                            .font(type_::LABEL)
+                            .font(ts::LABEL)
                             .color(theme.accent)
                             .truncate(),
                     ),
@@ -507,9 +517,9 @@ fn log_panel(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         row()
             .key("plugin-log-search-row")
             .w(240.0)
-            .h(36.0)
+            .h(hit::SM)
             .px(10.0)
-            .radius(6.0)
+            .radius(radius::ROW)
             .fill(theme.card)
             .border(1.0, theme.border)
             .center_y()
@@ -532,7 +542,7 @@ fn log_panel(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     if s.plugin_logs.is_empty() {
         head = head.child(
             text("Günlük kaydı yok. Eklenti günlükleri oturum süresince canlı akar.")
-                .font(body_style())
+                .font(ts::BODY)
                 .color(theme.text_secondary)
                 .wrap(),
         );
@@ -540,7 +550,7 @@ fn log_panel(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         head = head
             .child(
                 text("Filtreyle eşleşen kayıt yok.")
-                    .font(body_style())
+                    .font(ts::BODY)
                     .color(theme.text),
             )
             .child(
@@ -570,7 +580,7 @@ fn log_panel(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         if total > 200 {
             list = list.child(
                 text(format!("…{} eski kayıt gizli (en yeni 200 kayıt).", total - 200))
-                    .font(type_::MONO_CAPTION)
+                    .font(ts::CAPTION)
                     .color(theme.text_faint)
                     .key("plugin-log-hidden-note"),
             );
@@ -594,19 +604,19 @@ fn log_panel(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                     .center_y()
                     .child(
                         text(crate::state::time_label(&e.created_at))
-                            .font(mono_style())
+                            .font(ts::MONO)
                             .color(theme.text_faint),
                     )
                     .child(badge(&e.level, color))
                     .child(
                         text(e.plugin_id.clone())
-                            .font(type_::MONO_CAPTION)
+                            .font(ts::CAPTION)
                             .color(theme.text_secondary)
                             .truncate(),
                     )
                     .child(
                         text(e.message.clone())
-                            .font(body_style())
+                            .font(ts::BODY)
                             .color(theme.text)
                             .wrap(),
                     ),

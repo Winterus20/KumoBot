@@ -16,15 +16,16 @@
 //! (loaded, zero entries), and stale-list-with-banner on refresh error.
 
 use kumo_proto::{
-    ProviderAuthKind, ProviderCatalogEntry, ProviderInstallAction, ProviderInstallKind,
-    ProviderLoginAction, ProviderLoginPhase, ProviderSetupStep,
+    AcpPreset, ProviderAuthKind, ProviderCatalogEntry, ProviderInstallAction, ProviderInstallKind,
+    ProviderKind, ProviderLoginAction, ProviderLoginPhase, ProviderSetupStep,
 };
-use rune::tok::type_;
-use rune::{col, el, row, text, El, ScrollSpec};
+use rune::{col, el, icon, row, text, El, ScrollSpec};
 use rune_kit::{Button, ButtonVariant, Divider, Kit, TextInput};
 
+use crate::icons;
+use crate::mot;
 use crate::state::AppState;
-use crate::theme::{body_style, mono_style, UiTheme};
+use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH, UiTheme};
 
 fn auth_label(kind: ProviderAuthKind) -> &'static str {
     match kind {
@@ -57,9 +58,9 @@ fn mono_block(theme: &UiTheme, body: &str) -> El {
     col()
         .w_full()
         .padding(10.0)
-        .radius(6.0)
+        .radius(radius::ROW)
         .fill(theme.inset)
-        .child(text(body.to_string()).font(mono_style()).color(theme.text).wrap())
+        .child(text(body.to_string()).font(ts::MONO).color(theme.text).wrap())
 }
 
 fn pending_login(
@@ -79,7 +80,7 @@ fn pending_login(
         if let Some(code) = &session.user_code {
             out = out.child(
                 text(format!("Kod: {code}"))
-                    .font(mono_style())
+                    .font(ts::MONO)
                     .color(theme.accent)
                     .wrap(),
             );
@@ -87,7 +88,7 @@ fn pending_login(
         if let Some(detail) = &session.detail {
             out = out.child(
                 text(detail.clone())
-                    .font(type_::LABEL)
+                    .font(ts::LABEL)
                     .color(theme.text_secondary)
                     .wrap(),
             );
@@ -207,7 +208,7 @@ fn setup_section(
                     }
                     out = out.child(
                         text("Bu komutu daemon makinesinde terminalde çalıştırın.")
-                            .font(type_::LABEL)
+                            .font(ts::LABEL)
                             .color(theme.text_secondary)
                             .wrap(),
                     );
@@ -265,6 +266,8 @@ fn setup_section(
                             .width(None)
                             .placeholder("Yetkilendirme kodunu yapıştırın")
                             .label("Yetkilendirme kodu")
+                            .secure()
+                            .revealed(s.provider_code_visible)
                             // Task-11: the model accessor makes the editor focusable
                             // (Rune focuses a text field only with `input.access`,
                             // focus/query.rs:191); `.key` gives it a readable node key.
@@ -293,6 +296,14 @@ fn setup_section(
                                 .variant(ButtonVariant::Ghost)
                                 .on_press(|st: &mut AppState| st.close_provider_code_input())
                                 .build(kit),
+                        )
+                        .child(
+                            Button::new(if s.provider_code_visible { "Gizle" } else { "Göster" })
+                                .variant(ButtonVariant::Ghost)
+                                .on_press(|st: &mut AppState| {
+                                    st.provider_code_visible = !st.provider_code_visible;
+                                })
+                                .build(kit),
                         ),
                     );
             }
@@ -305,29 +316,76 @@ fn setup_section(
                 out = out
                     .child(
                         text(format!("Vault anahtarı kayıtlı: {name}"))
-                            .font(body_style())
+                            .font(ts::BODY)
                             .color(theme.success)
                             .wrap(),
                     )
-                    .child(
+                    .child(if s.provider_vault_delete_confirm.as_deref() == Some(entry.id.as_str()) {
+                        // Two-step confirm, same pattern as the Settings
+                        // vault list (settings.rs vault_delete_controls):
+                        // the first press only arms the prompt.
+                        row()
+                            .key(format!("provider-vault-delete-confirm-{}", entry.id))
+                            .gap(8.0)
+                            .center_y()
+                            .child(
+                                text("Anahtar silinsin mi?")
+                                    .font(ts::LABEL)
+                                    .color(theme.danger),
+                            )
+                            .child(
+                                Button::new("Sil")
+                                    .variant(ButtonVariant::Danger)
+                                    .disabled(disabled)
+                                    .on_press({
+                                        let rail_id = rail_id.clone();
+                                        move |st: &mut AppState| {
+                                            st.request_provider_vault_delete(&rail_id)
+                                        }
+                                    })
+                                    .build(kit),
+                            )
+                            .child(
+                                Button::new("Vazgeç")
+                                    .variant(ButtonVariant::Ghost)
+                                    .on_press(|st: &mut AppState| {
+                                        st.provider_vault_delete_confirm = None;
+                                    })
+                                    .build(kit),
+                            )
+                    } else {
                         Button::new("Anahtarı sil")
                             .variant(ButtonVariant::Danger)
                             .disabled(disabled)
                             .on_press({
                                 let rail_id = rail_id.clone();
                                 move |st: &mut AppState| {
-                                    st.request_provider_vault_delete(&rail_id)
+                                    st.provider_vault_delete_confirm =
+                                        Some(rail_id.clone());
                                 }
                             })
-                            .build(kit),
-                    );
-            } else if s.provider_token_target.as_deref() == Some(entry.id.as_str()) {
+                            .build(kit)
+                    });
+                out = out.child(
+                    Button::new("Anahtarı değiştir")
+                        .variant(ButtonVariant::Ghost)
+                        .disabled(disabled)
+                        .on_press({
+                            let rail_id = rail_id.clone();
+                            move |st: &mut AppState| st.open_provider_token_input(&rail_id)
+                        })
+                        .build(kit),
+                );
+            }
+            if s.provider_token_target.as_deref() == Some(entry.id.as_str()) {
                 out = out
                     .child(
                         TextInput::new(&s.provider_token_edit)
                             .width(None)
                             .placeholder("API anahtarı")
                             .label("API anahtarı")
+                            .secure()
+                            .revealed(s.provider_token_visible)
                             // Task-11: same accessor + key treatment as the OAuth code field.
                             .on_edit(|st: &mut AppState| &mut st.provider_token_edit)
                             .build(kit)
@@ -351,9 +409,17 @@ fn setup_section(
                                 .variant(ButtonVariant::Ghost)
                                 .on_press(|st: &mut AppState| st.close_provider_token_input())
                                 .build(kit),
+                        )
+                        .child(
+                            Button::new(if s.provider_token_visible { "Gizle" } else { "Göster" })
+                                .variant(ButtonVariant::Ghost)
+                                .on_press(|st: &mut AppState| {
+                                    st.provider_token_visible = !st.provider_token_visible;
+                                })
+                                .build(kit),
                         ),
                     );
-            } else {
+            } else if !entry.has_vault_key {
                 out = out.child(
                     Button::new("Anahtar gir…")
                         .variant(ButtonVariant::Submit)
@@ -370,6 +436,35 @@ fn setup_section(
     }
 }
 
+/// Card tile glyph (docs/15 Faz 3). The daemon catalog carries no logo
+/// field, so this is an honest category mark, matched by entry id first
+/// (the two ACP presets differ) and by kind/auth as fallback:
+/// copilot_sdk gets the catalog github mark; token_harbor the link
+/// (dual-protocol bridge); open_ai_compat the server; anthropic the
+/// brain; opencode the terminal; antigravity the cube; unknown CLI
+/// presets fall back to code brackets.
+fn provider_icon(entry: &ProviderCatalogEntry) -> &'static rune::Icon {
+    match entry.id.as_str() {
+        "token_harbor" => &icons::LINK,
+        "acp_antigravity" => &icons::CUBE,
+        "acp_opencode" => &icons::TERMINAL,
+        "copilot_sdk" => &icons::GITHUB,
+        "anthropic" => &icons::BRAIN,
+        "open_ai_compat" => &icons::SERVER,
+        _ => match entry.provider {
+            ProviderKind::TokenHarbor => &icons::LINK,
+            ProviderKind::Anthropic => &icons::BRAIN,
+            ProviderKind::CopilotSdk => &icons::GITHUB,
+            ProviderKind::OpenAiCompat => &icons::SERVER,
+            ProviderKind::AcpExternal => match entry.acp_preset {
+                Some(AcpPreset::Antigravity) => &icons::CUBE,
+                Some(AcpPreset::OpenCode) => &icons::TERMINAL,
+                _ => &icons::CODE,
+            },
+        },
+    }
+}
+
 fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) -> El {
     let disabled = s.provider_busy_label(&entry.id).is_some();
     let (dot_color, pill_label) = status_pill(s, theme, entry);
@@ -380,9 +475,10 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
         .w_full()
         .gap(10.0)
         .padding(16.0)
-        .radius(12.0)
+        .radius(radius::CARD)
         .fill(theme.card)
         .border(1.0, theme.border)
+        .shadow(4.0, 16.0, theme.shadow_color())
         .child(
             row()
                 .key(format!("provider-head-{}", entry.id))
@@ -390,11 +486,22 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
                 .gap(10.0)
                 .center_y()
                 .child(
+                    el()
+                        .key(format!("provider-icon-{}", entry.id))
+                        .role("img")
+                        .label(entry.label.clone())
+                        .size(36.0, 36.0)
+                        .radius(radius::ROW)
+                        .fill(theme.inset)
+                        .center()
+                        .child(icon(provider_icon(entry), 19.0).color(if entry.available && !disabled { theme.accent } else { theme.text_secondary })),
+                )
+                .child(
                     col()
                         .grow(1.0)
                         .child(
                             text(entry.label.clone())
-                                .font(type_::TITLE)
+                                .font(ts::TITLE)
                                 .color(theme.text)
                                 .truncate(),
                         ),
@@ -407,32 +514,32 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
                         .h(22.0)
                         .px(8.0)
                         .gap(6.0)
-                        .radius(11.0)
+                        .radius(radius::CARD)
                         .fill(theme.inset)
                         .center_y()
-                        .child(el().size(8.0, 8.0).radius(4.0).fill(dot_color))
+                        .child(el().size(8.0, 8.0).radius(radius::ROW).fill(dot_color))
                         .child(
                             text(pill_label)
-                                .font(type_::MONO_CAPTION)
+                                .font(ts::CAPTION)
                                 .color(theme.text_secondary),
                         ),
                 ),
         );
     if let Some(detail) = entry.status_detail.as_ref().filter(|d| !d.is_empty()) {
         out = out.child(
-            text(detail.clone()).font(body_style()).color(theme.text_secondary).wrap(),
+            text(detail.clone()).font(ts::BODY).color(theme.text_secondary).wrap(),
         );
     }
     let mut meta = col().key(format!("provider-meta-{}", entry.id)).w_full().gap(2.0);
     meta = meta.child(
         text(format!("Kimlik: {}", auth_label(entry.auth_kind)))
-            .font(type_::MONO_CAPTION)
+            .font(ts::CAPTION)
             .color(theme.text_faint),
     );
     if let Some(model) = &entry.default_model {
         meta = meta.child(
             text(format!("Varsayılan model: {model}"))
-                .font(type_::MONO_CAPTION)
+                .font(ts::CAPTION)
                 .color(theme.text_faint)
                 .truncate(),
         );
@@ -440,7 +547,7 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
     if let Some(base_url) = &entry.default_base_url {
         meta = meta.child(
             text(base_url.clone())
-                .font(type_::MONO_CAPTION)
+                .font(ts::CAPTION)
                 .color(theme.text_faint)
                 .truncate(),
         );
@@ -452,7 +559,7 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
         };
         meta = meta.child(
             text(format!("CLI: {version}{suffix}"))
-                .font(type_::MONO_CAPTION)
+                .font(ts::CAPTION)
                 .color(theme.text_faint),
         );
     }
@@ -460,7 +567,7 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
         let state = if entry.has_vault_key { "kayıtlı" } else { "eksik" };
         meta = meta.child(
             text(format!("Vault anahtarı: {key_name} ({state})"))
-                .font(type_::MONO_CAPTION)
+                .font(ts::CAPTION)
                 .color(theme.text_faint),
         );
     }
@@ -468,7 +575,7 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
 
     if let Some(err) = s.provider_errors.get(&entry.id) {
         out = out.child(
-            text(err.clone()).font(body_style()).color(theme.danger).wrap(),
+            text(err.clone()).role("alert").font(ts::BODY).color(theme.danger).wrap(),
         );
     }
     if let Some(result) = s.provider_install_results.get(&entry.id) {
@@ -478,8 +585,8 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
             .gap(4.0);
         if result.ok {
             block = block.child(
-                text("Kurulum tamamlandı.")
-                    .font(body_style())
+                text("Kurulum tamamlandı.").role("status")
+                    .font(ts::BODY)
                     .color(theme.success)
                     .wrap(),
             );
@@ -488,7 +595,7 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
                 .error
                 .clone()
                 .unwrap_or_else(|| "Kurulum başarısız oldu.".to_string());
-            block = block.child(text(err).font(body_style()).color(theme.danger).wrap());
+            block = block.child(text(err).role("alert").font(ts::BODY).color(theme.danger).wrap());
         }
         if let Some(cmd) = &result.command {
             block = block.child(mono_block(theme, cmd));
@@ -512,18 +619,30 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
             if let Some(count) = result.models_count {
                 line.push_str(&format!(" · {count} model"));
             }
-            block = block.child(text(line).font(body_style()).color(theme.success).wrap());
+            block = block.child(text(line).role("status").font(ts::BODY).color(theme.success).wrap());
         } else {
             block = block.child(
-                text("Bağlantı başarısız.").font(body_style()).color(theme.danger).wrap(),
+                text("Bağlantı başarısız.").role("alert").font(ts::BODY).color(theme.danger).wrap(),
             );
         }
         if let Some(err) = &result.error {
-            block = block.child(text(err.clone()).font(body_style()).color(theme.danger).wrap());
+            block = block.child(text(err.clone()).role("alert").font(ts::BODY).color(theme.danger).wrap());
         }
         if let Some(detail) = &result.detail {
             block = block.child(
-                text(detail.clone()).font(body_style()).color(theme.text_secondary).wrap(),
+                text(detail.clone()).font(ts::BODY).color(theme.text_secondary).wrap(),
+            );
+        }
+        if let Some((ok, at)) = s.provider_test_status.get(&entry.id) {
+            block = block.child(
+                text(format!(
+                    "Son test: {} · {at}",
+                    if *ok { "başarılı" } else { "başarısız" }
+                ))
+                .role(if *ok { "status" } else { "alert" })
+                .font(ts::CAPTION)
+                .color(theme.text_secondary)
+                .wrap(),
             );
         }
         out = out.child(block);
@@ -533,20 +652,86 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
             let mut block = col()
                 .key(format!("provider-models-{}", entry.id))
                 .w_full()
-                .gap(4.0)
-                .child(
-                    text(format!("Modeller ({})", models.len()))
-                        .font(type_::LABEL)
-                        .color(theme.text_secondary),
-                );
+                .gap(4.0);
             if models.is_empty() {
-                block = block.child(
-                    text("Model bulunamadı.")
-                        .font(body_style())
-                        .color(theme.text_secondary),
-                );
+                block = block
+                    .child(
+                        text(format!("Modeller ({})", models.len()))
+                            .font(ts::LABEL)
+                            .color(theme.text_secondary),
+                    )
+                    .child(
+                        text("Model bulunamadı.")
+                            .font(ts::BODY)
+                            .color(theme.text_secondary),
+                    );
             } else {
-                for model in models.iter().take(12) {
+                // Header-menu visibility: every live model is a toggle
+                // row; unticked models stay out of the chat header's
+                // model menu (AppState::header_model_groups). No record
+                // means all visible; "Tümünü göster" drops the record.
+                let has_selection = s.header_visible_models.contains_key(&entry.id);
+                let visible_count = models
+                    .iter()
+                    .filter(|m| s.header_model_visible(&entry.id, &m.id))
+                    .count();
+                let mut count_label = if has_selection {
+                    format!(
+                        "Modeller ({}) · başlık menüsünde {} görünür",
+                        models.len(),
+                        visible_count
+                    )
+                } else {
+                    format!("Modeller ({}) · tümü görünür", models.len())
+                };
+                if let Some(added) = s.provider_new_model_counts.get(&entry.id) {
+                    count_label.push_str(&format!(" · +{added} yeni"));
+                }
+                let entry_id_all = entry.id.clone();
+                let entry_id_refresh = entry.id.clone();
+                block = block
+                    .child(
+                        row()
+                            .key(format!("provider-models-head-{}", entry.id))
+                            .w_full()
+                            .gap(8.0)
+                            .center_y()
+                            .child(
+                                col()
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .child(
+                                        text(count_label)
+                                            .font(ts::LABEL)
+                                            .color(theme.text_secondary)
+                                            .truncate(),
+                                    ),
+                            )
+                            .child(
+                                Button::new("Tümünü göster")
+                                    .variant(ButtonVariant::Ghost)
+                                    .disabled(!has_selection)
+                                    .on_press(move |st: &mut AppState| {
+                                        st.show_all_header_models(&entry_id_all);
+                                    })
+                                    .build(kit),
+                            )
+                            .child(
+                                Button::new("Modelleri yenile")
+                                    .variant(ButtonVariant::Ghost)
+                                    .on_press(move |st: &mut AppState| {
+                                        st.refresh_provider_models(&entry_id_refresh);
+                                    })
+                                    .build(kit),
+                            ),
+                    )
+                    .child(
+                        text("İşaretli modeller sohbet başlığındaki model menüsünde görünür.")
+                            .font(ts::CAPTION)
+                            .color(theme.text_faint)
+                            .wrap(),
+                    );
+                for model in models {
                     let mut line = model.id.clone();
                     if let Some(name) = &model.display_name {
                         line.push_str(&format!(" · {name}"));
@@ -554,18 +739,181 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
                     if model.is_free {
                         line.push_str(" · ücretsiz");
                     }
+                    line.push_str(&crate::state::model_price_suffix(model));
+                    line.push_str(&crate::state::model_capability_suffix(model));
+                    let visible = s.header_model_visible(&entry.id, &model.id);
+                    let entry_id = entry.id.clone();
+                    let model_id = model.id.clone();
+                    let pinned = s.is_header_pinned(&entry.id, &model.id);
+                    let pin_entry = entry.id.clone();
+                    let pin_model = model.id.clone();
+                    let ink = if visible { theme.text } else { theme.text_secondary };
+                    let mut checkbox = el()
+                        .key(format!("provider-model-check-{}-{}", entry.id, model.id))
+                        .size(16.0, 16.0)
+                        .radius(4.0)
+                        .border(1.0, if visible { theme.accent } else { theme.border })
+                        .fill(if visible {
+                            theme.selected_fill
+                        } else {
+                            with_alpha(theme.text, 0.0)
+                        })
+                        .center();
+                    if visible {
+                        checkbox =
+                            checkbox.child(icon(&icons::CHECK, 11.0).color(theme.accent));
+                    }
                     block = block.child(
-                        text(line).font(mono_style()).color(theme.text).truncate(),
-                    );
-                }
-                if models.len() > 12 {
-                    block = block.child(
-                        text(format!("+{} model daha", models.len() - 12))
-                            .font(type_::MONO_CAPTION)
-                            .color(theme.text_faint),
+                        el()
+                            .key(format!("provider-model-toggle-{}-{}", entry.id, model.id))
+                            .role("button")
+                            .label(format!(
+                                "{}: başlık menüsünde {}",
+                                model.id,
+                                if visible { "göster" } else { "gizli" }
+                            ))
+                            .focusable(true)
+                            .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                            .w_full()
+                            .h(hit::SM)
+                            .px(10.0)
+                            .gap(8.0)
+                            .radius(radius::ROW)
+                            .fill(with_alpha(theme.text, 0.0))
+                            .hover(theme.hover_fill)
+                            .token_hover_motion(mot::hover(), mot::hover())
+                            .center_y()
+                            .on_press(move |st: &mut AppState| {
+                                st.toggle_header_visible_model(&entry_id, &model_id);
+                            })
+                            .child(checkbox)
+                            .child(
+                                col()
+                                    .key(format!(
+                                        "provider-model-label-{}-{}",
+                                        entry.id, model.id
+                                    ))
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .child(text(line).font(ts::MONO).color(ink).truncate()),
+                            )
+                            .child(
+                                el()
+                                    .key(format!("provider-model-pin-{}-{}", entry.id, model.id))
+                                    .role("button")
+                                    .label(if pinned {
+                                        format!("Pinlemeyi kaldır: {pin_model}")
+                                    } else {
+                                        format!("Pinle: {pin_model}")
+                                    })
+                                    .focusable(true)
+                                    .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                                    .h(24.0)
+                                    .px(8.0)
+                                    .radius(radius::ROW)
+                                    .border(1.0, if pinned { theme.accent } else { theme.border })
+                                    .center()
+                                    .on_press(move |st: &mut AppState| {
+                                        st.toggle_header_pinned_model(&pin_entry, &pin_model);
+                                    })
+                                    .child(
+                                        text(if pinned { "Pinli" } else { "Pinle" })
+                                            .font(ts::CAPTION)
+                                            .color(if pinned { theme.accent } else { theme.text_secondary })
+                                            .truncate(),
+                                    ),
+                            ),
                     );
                 }
             }
+                // Manually added models: listed here with remove, and
+                // shown in the header menu after the live models.
+                if let Some(customs) = s.header_custom_models.get(&entry.id).cloned() {
+                    for cid in &customs {
+                        let remove_entry = entry.id.clone();
+                        let remove_model = cid.clone();
+                        block = block.child(
+                            row()
+                                .key(format!("provider-custom-model-{}-{}", entry.id, cid))
+                                .w_full()
+                                .gap(8.0)
+                                .center_y()
+                                .child(
+                                    text(format!("{cid} · manuel"))
+                                        .font(ts::MONO)
+                                        .color(theme.text_secondary)
+                                        .truncate(),
+                                )
+                                .child(
+                                    Button::new("Kaldır")
+                                        .variant(ButtonVariant::Ghost)
+                                        .on_press(move |st: &mut AppState| {
+                                            st.remove_header_custom_model(&remove_entry, &remove_model);
+                                        })
+                                        .build(kit),
+                                ),
+                        );
+                    }
+                }
+                if s.manual_model_target.as_deref() == Some(entry.id.as_str()) {
+                    let add_entry = entry.id.clone();
+                    let add_entry_btn = entry.id.clone();
+                    block = block
+                        .child(
+                            TextInput::new(&s.manual_model_edit)
+                                .width(None)
+                                .placeholder("Model kimliği (örn. my-model:latest)")
+                                .label("Manuel model kimliği")
+                                .on_edit(|st: &mut AppState| &mut st.manual_model_edit)
+                                .on_submit(move |st: &mut AppState, _tx: &mut rune::Tx| {
+                                    let value = st.manual_model_edit.text.clone();
+                                    if st.add_header_custom_model(&add_entry, &value) {
+                                        st.manual_model_edit = Default::default();
+                                        st.manual_model_target = None;
+                                    }
+                                })
+                                .build(kit)
+                                .key(format!("manual-model-input-{}", entry.id)),
+                        )
+                        .child(
+                            row()
+                                .gap(8.0)
+                                .child(
+                                    Button::new("Ekle")
+                                        .variant(ButtonVariant::Submit)
+                                        .on_press(move |st: &mut AppState| {
+                                            let value = st.manual_model_edit.text.clone();
+                                            if st.add_header_custom_model(&add_entry_btn, &value) {
+                                                st.manual_model_edit = Default::default();
+                                                st.manual_model_target = None;
+                                            }
+                                        })
+                                        .build(kit),
+                                )
+                                .child(
+                                    Button::new("Vazgeç")
+                                        .variant(ButtonVariant::Ghost)
+                                        .on_press(|st: &mut AppState| {
+                                            st.manual_model_target = None;
+                                            st.manual_model_edit = Default::default();
+                                        })
+                                        .build(kit),
+                                ),
+                        );
+                } else {
+                    block = block.child(
+                        Button::new("Manuel model ekle…")
+                            .variant(ButtonVariant::Ghost)
+                            .on_press({
+                                let target_id = entry.id.clone();
+                                move |st: &mut AppState| {
+                                    st.manual_model_target = Some(target_id.clone());
+                                    st.manual_model_edit = Default::default();
+                                }
+                            })
+                            .build(kit),
+                    );
+                }
             out = out.child(block);
         }
     }
@@ -588,7 +936,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .grow(1.0)
         .min_h(0.0)
         .h_full()
-        .fill(theme.canvas)
+        .fill(theme.surface)
         .child(
             row()
                 .key("providers-header")
@@ -603,7 +951,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                         .gap(2.0)
                         .child(
                             text("Sağlayıcılar")
-                                .font(type_::TITLE)
+                                .font(ts::TITLE)
                                 .color(theme.text)
                                 .truncate(),
                         )
@@ -612,7 +960,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                                 "{} sağlayıcı · bağlantı, kurulum ve giriş buradan yönetilir",
                                 s.providers.len()
                             ))
-                            .font(type_::LABEL)
+                            .font(ts::LABEL)
                             .color(theme.text_secondary)
                             .truncate(),
                         ),
@@ -635,7 +983,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .center()
                 .child(
                     text("Sağlayıcılar yükleniyor…")
-                        .font(body_style())
+                        .font(ts::BODY)
                         .color(theme.text_secondary),
                 ),
         ));
@@ -648,12 +996,12 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                     .center()
                     .child(
                         text("Sağlayıcılar yüklenemedi.")
-                            .font(type_::TITLE)
+                            .font(ts::TITLE)
                             .color(theme.danger),
                     )
                     .child(
                         text(err.clone())
-                            .font(body_style())
+                            .font(ts::BODY)
                             .color(theme.text_secondary)
                             .wrap(),
                     )
@@ -672,7 +1020,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                     .center()
                     .child(
                         text("Sağlayıcı bulunamadı.")
-                            .font(body_style())
+                            .font(ts::BODY)
                             .color(theme.text_secondary),
                     )
                     .child(
@@ -692,7 +1040,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                     .center()
                     .child(
                         text("Sağlayıcılar yükleniyor…")
-                            .font(body_style())
+                            .font(ts::BODY)
                             .color(theme.text_secondary),
                     ),
             ));
@@ -716,7 +1064,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                     .center_y()
                     .child(
                         text(err.clone())
-                            .font(body_style())
+                            .font(ts::BODY)
                             .color(theme.danger)
                             .wrap(),
                     )

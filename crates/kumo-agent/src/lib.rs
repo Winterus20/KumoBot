@@ -27,7 +27,8 @@ use kumo_external::{ExternalAgentEvent, ExternalAgentManager};
 use kumo_hooks::{HookError, PluginManager};
 use kumo_memory::{MemoryEngine, MemoryError};
 use kumo_provider::{
-    build_tokenharbor_provider, estimate_cost, fetch_openai_models, is_external_provider,
+    build_tokenharbor_provider, estimate_cost, fetch_anthropic_models, fetch_openai_models,
+    is_external_provider,
     resolve_context_window, AnthropicProvider, ChatMessage, ChatToolDef, ExternalToolProvider,
     ModelProvider, OpenAiCompatProvider, ProviderError, ProviderRequest, ProviderStreamChunk,
     StreamAccumulator, ToolChoice, DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_OPENAI_BASE_URL,
@@ -439,7 +440,7 @@ impl AgentLoop {
         let bot_lock = self.bot_mutex(bot_id);
         let _seq_guard = self.acquire_bot_lock(bot_lock, bot_id).await?;
 
-        let (bot, user_msg_id, turn_id, cancel) = self.prepare_turn(bot_id, user_text).await?;
+        let (bot, user_msg_id, turn_id, cancel) = self.prepare_turn(bot_id, user_text, &[]).await?;
 
         let _active_guard = ActiveTurnGuard {
             bot_id: bot_id.to_string(),
@@ -468,6 +469,12 @@ impl AgentLoop {
         })
     }
 
+    /// The workspace root every `fs_read`/shell tool resolves paths against;
+    /// the HTTP layer writes uploads under the same root.
+    pub fn workspace_root(&self) -> &std::path::Path {
+        &self.inner.workspace_root
+    }
+
     /// Persists the user message, registers the cancellation handle, spawns the turn on Tokio,
     /// and returns `SendMessageResponse` immediately for non-blocking HTTP streaming.
     pub async fn start_turn(
@@ -475,8 +482,32 @@ impl AgentLoop {
         bot_id: &str,
         user_text: &str,
     ) -> AgentResult<SendMessageResponse> {
+        self.start_turn_inner(bot_id, user_text, &[]).await
+    }
+
+    /// Like [`Self::start_turn`], but binds previously uploaded attachments
+    /// (ids from `POST /api/uploads`) to the persisted user message before
+    /// the turn spawns, so the first context build already carries the
+    /// attachment manifest. Unknown or already-bound ids fail the turn
+    /// before any message is persisted.
+    pub async fn start_turn_with_attachments(
+        &self,
+        bot_id: &str,
+        user_text: &str,
+        attachment_ids: &[String],
+    ) -> AgentResult<SendMessageResponse> {
+        self.start_turn_inner(bot_id, user_text, attachment_ids).await
+    }
+
+    async fn start_turn_inner(
+        &self,
+        bot_id: &str,
+        user_text: &str,
+        attachment_ids: &[String],
+    ) -> AgentResult<SendMessageResponse> {
         let bot_lock = self.bot_mutex(bot_id);
-        let (bot, user_msg_id, turn_id, cancel) = self.prepare_turn(bot_id, user_text).await?;
+        let (bot, user_msg_id, turn_id, cancel) =
+            self.prepare_turn(bot_id, user_text, attachment_ids).await?;
 
         let agent = self.clone();
         let bot_owned = bot_id.to_string();
@@ -577,6 +608,7 @@ impl AgentLoop {
         &self,
         bot_id: &str,
         user_text: &str,
+        attachment_ids: &[String],
     ) -> AgentResult<(BotProfile, String, String, CancelToken)> {
         let mut bot = self
             .inner
@@ -595,6 +627,20 @@ impl AgentLoop {
         }
         bot = self.host_reroute_if_exhausted(bot_id, bot).await;
 
+        // Validate uploads before persisting anything: every id must exist
+        // and still be unbound, otherwise the send fails cleanly.
+        if !attachment_ids.is_empty() {
+            let found = self.inner.db.get_attachments(attachment_ids).await?;
+            let all_unbound = found.len() == attachment_ids.len()
+                && found.iter().all(|a| a.message_id.is_none());
+            if !all_unbound {
+                return Err(StoreError::Validation(
+                    "attachment ids must reference existing unbound uploads".into(),
+                )
+                .into());
+            }
+        }
+
         let user_msg = self
             .inner
             .db
@@ -609,6 +655,13 @@ impl AgentLoop {
                 raw_artifact_path: None,
             })
             .await?;
+
+        if !attachment_ids.is_empty() {
+            self.inner
+                .db
+                .bind_attachments(attachment_ids, bot_id, &user_msg.id)
+                .await?;
+        }
 
         let turn_id = format!("turn_{}", Uuid::new_v4().simple());
         let cancel = CancelToken::default();
@@ -657,7 +710,14 @@ impl AgentLoop {
             if !has_room {
                 continue;
             }
-            let connected = self.rail_has_vault_key(target, &bot.id) || has_room;
+            // Key-based rails need a stored secret; local external rails
+            // (ACP/Copilot) authenticate outside the Vault, so they count
+            // as connected on their own. (`has_room` alone must never make
+            // a keyless API rail eligible.)
+            let connected = match target.kind {
+                ProviderKind::AcpExternal | ProviderKind::CopilotSdk => true,
+                _ => self.rail_has_vault_key(target, &bot.id),
+            };
             if !connected {
                 continue;
             }
@@ -667,6 +727,25 @@ impl AgentLoop {
             routed.base_url = target.default_base_url.map(str::to_string);
             routed.provider_config =
                 provider_config_for_target(target, bot.provider_config.clone());
+            // Best-effort listing check on the catalog default model: never
+            // blocks the reroute (quota is exhausted), but a missing model
+            // must be visible in the log instead of silent.
+            let secret = {
+                let candidates = vault_candidates_for_target(target, bot_id);
+                let refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+                self.find_first_secret(&refs).ok().flatten()
+            };
+            if let Some(warning) =
+                self.verify_switch_model_listed(target, &routed.model, secret.as_deref()).await
+            {
+                tracing::warn!(
+                    bot_id = %bot_id,
+                    rail = target.rail_id,
+                    model = %routed.model,
+                    %warning,
+                    "quota reroute target model not in live list"
+                );
+            }
             self.set_bot_route(bot_id, routed.clone());
             self.push_system_update(
                 bot_id,
@@ -1398,6 +1477,49 @@ impl AgentLoop {
         Err(self.cancelled(ctx).await)
     }
 
+    /// Emits one coalesced "thought" tool pair for everything buffered since
+    /// the last flush. External runtimes stream reasoning word-by-word;
+    /// forwarding each fragment as its own tool call flooded the timeline
+    /// (and the persisted event log) with one-word rows.
+    async fn flush_thought(
+        &self,
+        ctx: &TurnContext,
+        buf: &mut String,
+        tool_seq: &mut usize,
+    ) {
+        if buf.trim().is_empty() {
+            buf.clear();
+            return;
+        }
+        *tool_seq += 1;
+        let call_id = format!("ext_tool_{tool_seq}");
+        let summary: String = buf.chars().take(2000).collect();
+        buf.clear();
+        self.emit_persisted_event(
+            Some(&ctx.bot_id),
+            &EventKind::ToolCallStart {
+                turn_id: ctx.turn_id.clone(),
+                tool_call: ToolCallDto {
+                    id: call_id.clone(),
+                    name: "thought".to_string(),
+                    arguments: serde_json::json!({ "summary": summary.clone() }),
+                },
+            },
+        )
+        .await;
+        self.emit_persisted_event(
+            Some(&ctx.bot_id),
+            &EventKind::ToolCallResult {
+                turn_id: ctx.turn_id.clone(),
+                tool_call_id: call_id,
+                tool_name: "thought".to_string(),
+                output_preview: summary,
+                is_error: false,
+            },
+        )
+        .await;
+    }
+
     async fn execute_external_turn(
         &self,
         ctx: TurnContext,
@@ -1439,6 +1561,7 @@ impl AgentLoop {
                     MessageRole::Tool => "Tool",
                 };
                 let snippet: String = m.content_text.chars().take(600).collect();
+                let snippet = format!("{snippet}{}", kumo_memory::attachment_manifest(&m.attachments));
                 if !snippet.trim().is_empty() {
                     lines.push(format!("{role}: {snippet}"));
                 }
@@ -1448,6 +1571,19 @@ impl AgentLoop {
             lines.join("\n")
         } else {
             initial_user_text.to_string()
+        };
+
+        // The current request's own uploads ride at its tail (the native path
+        // gets the same manifest from `build_context`; external prompts are
+        // built from raw rows here, so append it explicitly).
+        let effective_prompt = {
+            let manifest = active_msgs
+                .iter()
+                .rev()
+                .find(|m| m.role == MessageRole::User)
+                .map(|m| kumo_memory::attachment_manifest(&m.attachments))
+                .unwrap_or_default();
+            format!("{effective_prompt}{manifest}")
         };
 
         // External runtimes never call `MemoryEngine::build_context`, so the only place
@@ -1477,6 +1613,7 @@ impl AgentLoop {
         let mut last_error: Option<String> = None;
         let mut resolved_model: Option<String> = None;
         let mut tool_seq: usize = 0;
+        let mut thought_buf = String::new();
         // Usage the external runtime reported about itself. Subscription runtimes own
         // their billing, so nothing here is ever priced by us.
         let mut turn_usage = TurnUsage::default();
@@ -1501,6 +1638,7 @@ impl AgentLoop {
                     match maybe_ev {
                         Some(ExternalAgentEvent::OutputChunk { text, .. }) => {
                             if !text.is_empty() {
+                                self.flush_thought(&ctx, &mut thought_buf, &mut tool_seq).await;
                                 assistant_text.push_str(&text);
                                 self.emit_ephemeral_event(
                                     Some(ctx.bot_id.clone()),
@@ -1512,31 +1650,46 @@ impl AgentLoop {
                             }
                         }
                         Some(ExternalAgentEvent::ToolActivity { name, summary }) => {
-                            tool_seq += 1;
-                            let call_id = format!("ext_tool_{tool_seq}");
-                            self.emit_persisted_event(
-                                Some(&ctx.bot_id),
-                                &EventKind::ToolCallStart {
-                                    turn_id: ctx.turn_id.clone(),
-                                    tool_call: ToolCallDto {
-                                        id: call_id.clone(),
-                                        name: name.clone(),
-                                        arguments: serde_json::json!({ "summary": summary }),
+                            if name == "thought" {
+                                // Reasoning fragments accumulate silently; the
+                                // coalesced pair is flushed when real output or
+                                // a real tool call follows (or at turn end).
+                                if !thought_buf.is_empty()
+                                    && !thought_buf.ends_with(char::is_whitespace)
+                                    && !summary.starts_with(char::is_whitespace)
+                                {
+                                    thought_buf.push(' ');
+                                }
+                                thought_buf.push_str(&summary);
+                            } else {
+                                self.flush_thought(&ctx, &mut thought_buf, &mut tool_seq).await;
+                                tool_seq += 1;
+                                let call_id = format!("ext_tool_{tool_seq}");
+                                self.emit_persisted_event(
+                                    Some(&ctx.bot_id),
+                                    &EventKind::ToolCallStart {
+                                        turn_id: ctx.turn_id.clone(),
+                                        tool_call: ToolCallDto {
+                                            id: call_id.clone(),
+                                            name: name.clone(),
+                                            arguments: serde_json::json!({ "summary": summary.clone() }),
+                                        },
                                     },
-                                },
-                            )
-                            .await;
-                            self.emit_persisted_event(
-                                Some(&ctx.bot_id),
-                                &EventKind::ToolCallResult {
-                                    turn_id: ctx.turn_id.clone(),
-                                    tool_call_id: call_id,
-                                    tool_name: name,
-                                    output_preview: summary,
-                                    is_error: false,
-                                },
-                            )
-                            .await;
+                                )
+                                .await;
+                                self.emit_persisted_event(
+                                    Some(&ctx.bot_id),
+                                    &EventKind::ToolCallResult {
+                                        turn_id: ctx.turn_id.clone(),
+                                        tool_call_id: call_id,
+                                        tool_name: name.clone(),
+                                        output_preview: summary.clone(),
+                                        is_error: false,
+                                    },
+                                )
+                                .await;
+                                let _ = &name;
+                            }
                         }
                         Some(ExternalAgentEvent::ModelResolved { model }) => {
                             resolved_model = Some(model);
@@ -1599,6 +1752,17 @@ impl AgentLoop {
                         Some(ExternalAgentEvent::Failed { error }) => {
                             last_error = Some(error);
                         }
+                        Some(ExternalAgentEvent::Warning { message }) => {
+                            tracing::warn!(
+                                bot_id = %ctx.bot_id,
+                                %message,
+                                "external agent warning"
+                            );
+                            self.push_system_update(
+                                &ctx.bot_id,
+                                format!("<system-update>Harici ajan uyarısı: {message}</system-update>"),
+                            );
+                        }
                         Some(ExternalAgentEvent::Started { .. })
                         | Some(ExternalAgentEvent::ApprovalNeeded { .. })
                         | Some(ExternalAgentEvent::Completed { .. }) => {}
@@ -1611,6 +1775,8 @@ impl AgentLoop {
         if ctx.cancel.is_cancelled() {
             return self.handle_cancellation(&ctx).await;
         }
+
+        self.flush_thought(&ctx, &mut thought_buf, &mut tool_seq).await;
 
         match ext_task.await {
             Ok(Ok(())) => {}
@@ -3187,16 +3353,14 @@ impl AgentLoop {
                         .ok()
                         .map(|models| models.into_iter().map(|m| m.id).collect::<Vec<_>>())
                 }
-                ProviderKind::Anthropic => Some(
-                    [
-                        "claude-sonnet-4-20250514",
-                        "claude-opus-4-20250514",
-                        "claude-3-5-haiku-20241022",
-                    ]
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect::<Vec<_>>(),
-                ),
+                ProviderKind::Anthropic => {
+                    let base = target.default_base_url?;
+                    let key = secret?;
+                    fetch_anthropic_models(base, key)
+                        .await
+                        .ok()
+                        .map(|models| models.into_iter().map(|m| m.id).collect::<Vec<_>>())
+                }
             }
         };
         let listed: Option<Vec<String>> = tokio::time::timeout(Duration::from_secs(15), check)
@@ -4654,7 +4818,13 @@ mod tests {
         assert_eq!(parsed["rail_id"], "anthropic");
         assert_eq!(parsed["base_url"], DEFAULT_ANTHROPIC_BASE_URL);
         assert_eq!(parsed["user_base_url_ignored"], true);
-        assert_eq!(parsed["warning"], serde_json::Value::Null);
+        // The fake Vault key cannot verify against the live Anthropic list,
+        // so the switch proceeds with an honest "could not verify" warning
+        // instead of the old static-list silent pass.
+        let warning = parsed["warning"]
+            .as_str()
+            .expect("expected a live-list verification warning");
+        assert!(warning.contains("could not verify model"), "got: {warning}");
         let route = env.agent.bot_route(&env.bot_id).expect("route stored");
         assert_eq!(route.model, "claude-opus-4-20250514");
         assert_eq!(route.base_url.as_deref(), Some(DEFAULT_ANTHROPIC_BASE_URL));
@@ -4801,6 +4971,7 @@ mod tests {
         let Some(node_bin) = kumo_provider::resolve_cli_binary("node") else {
             return;
         };
+        use kumo_store::NewAttachment;
         let env = AgentTestEnv::new("acp_usage", AgentConfig::default()).await;
 
         let script_path = env.dir.join("fake_acp.mjs");
@@ -4886,14 +5057,70 @@ rl.on("line", (line) => {
                 &env.workspace,
             ));
 
+        // Seed a prior user message carrying an uploaded file: its manifest
+        // must reach the external prompt's history block.
+        let prior = env
+            .db
+            .append_message(NewMessage {
+                id: None,
+                bot_id: agent_bot.id.clone(),
+                role: MessageRole::User,
+                content_text: "onceki istek".into(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                token_count: 0,
+                raw_artifact_path: None,
+            })
+            .await
+            .unwrap();
+        let prior_att = env
+            .db
+            .create_attachment(NewAttachment {
+                id: Some("att-ext-1".into()),
+                filename: "sunum.pptx".into(),
+                rel_path: "artifacts/uploads/att-ext-1/sunum.pptx".into(),
+                content_type: Some("application/presentation".into()),
+                size_bytes: 123,
+            })
+            .await
+            .unwrap();
+        env.db
+            .bind_attachments(&[prior_att.id], &agent_bot.id, &prior.id)
+            .await
+            .unwrap();
+
         env.agent
             .run_turn(&agent_bot.id, "Run the check")
             .await
             .unwrap();
-        env.agent
-            .run_turn(&agent_bot.id, "Run it again")
+
+        // Current-request uploads ride at the tail of the external prompt.
+        let att2 = env
+            .db
+            .create_attachment(NewAttachment {
+                id: Some("att-ext-2".into()),
+                filename: "sunum2.pptx".into(),
+                rel_path: "artifacts/uploads/att-ext-2/sunum2.pptx".into(),
+                content_type: Some("application/presentation".into()),
+                size_bytes: 456,
+            })
             .await
             .unwrap();
+        env.agent
+            .start_turn_with_attachments(&agent_bot.id, "Run it again", &[att2.id])
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            let totals = env
+                .db
+                .get_usage_totals_for_bot(&agent_bot.id)
+                .await
+                .unwrap();
+            if totals.records >= 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
 
         // Real numbers from the runtime are recorded as agent_reported with an unknown
         // price: a subscription/CLI runtime never gets a fabricated dollar figure.
@@ -4923,6 +5150,15 @@ rl.on("line", (line) => {
             .await
             .unwrap();
         assert_eq!(sources, vec!["agent_reported", "agent_reported"]);
+        let prompts = std::fs::read_to_string(&prompt_log).unwrap();
+        assert!(
+            prompts.contains("artifacts/uploads/att-ext-1/sunum.pptx"),
+            "prior-upload manifest missing from external prompt:\n{prompts}"
+        );
+        assert!(
+            prompts.contains("artifacts/uploads/att-ext-2/sunum2.pptx"),
+            "current-upload manifest missing from external prompt:\n{prompts}"
+        );
 
         // The second prompt carries the first turn's meter block at its tail: ACP has no
         // message list, so the prompt is where the meter reaches an external agent.

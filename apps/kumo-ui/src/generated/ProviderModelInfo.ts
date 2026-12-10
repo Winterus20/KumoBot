@@ -3,4 +3,26 @@
 /**
  * Model metadata discovered from a provider's live endpoint or CLI handshake.
  */
-export type ProviderModelInfo = { id: string, display_name: string | null, is_free: boolean, context_window: number | null, supported_efforts: Array<string>, default_effort: string | null, };
+export type ProviderModelInfo = { id: string, display_name: string | null, is_free: boolean, context_window: number | null, supported_efforts: Array<string>, default_effort: string | null, 
+/**
+ * Input price in micro-USD per 1M tokens; `None` when the endpoint
+ * reports no pricing (never estimated).
+ */
+price_input_micro_per_mtok: number | null, 
+/**
+ * Output price in micro-USD per 1M tokens; `None` when unreported.
+ */
+price_output_micro_per_mtok: number | null, 
+/**
+ * Image input support; `None` when the provider does not report it.
+ */
+supports_vision: boolean | null, 
+/**
+ * Tool/function calling support; `None` when unreported.
+ */
+supports_tools: boolean | null, 
+/**
+ * Extended/reasoning thinking is available (effort tiers or a native
+ * thinking mode); derived by the fetching rail, `false` when none.
+ */
+supports_reasoning: boolean, };

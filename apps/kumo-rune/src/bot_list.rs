@@ -3,16 +3,16 @@
 //! clear-chat confirmation card (destructive actions always ask first).
 
 use kumo_proto::BotProfile;
-use rune::tok::type_;
-use rune::{col, el, row, text, El, SystemMaterial, Transition};
+use rune::{col, el, icon, row, text, El, SystemMaterial, Transition};
 use rune_kit::{Button, ButtonVariant, Kit, TextInput};
 
 use crate::avatar::definition::AvatarMood;
 use crate::avatar::live::LiveAvatar;
 use crate::avatar::motion::{AvatarState, Pose};
+use crate::icons;
 use crate::mot;
-use crate::state::{AppState, RailTab};
-use crate::theme::{body_style, with_alpha, UiTheme};
+use crate::state::{AppState, RailTab, UiCommand};
+use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, UiTheme};
 
 /// Avatar slot: calls the avatar line's still renderer
 /// (crate::avatar::render::bot_avatar_el). Body/color/mood resolution uses
@@ -31,7 +31,8 @@ pub fn avatar_slot(bot: &BotProfile, s: &AppState, theme: &UiTheme, size: f32) -
     el()
         .key(format!("avatar-{}", bot.id))
         .size(size, size)
-        .radius(size / 2.0)
+        // A squircle, not a circle: one radius token for every avatar size.
+        .radius(radius::SHEET)
         .fill(theme.inset)
         .center()
         .child(crate::avatar::render::bot_avatar_el(&def, size, rgb, state, mood))
@@ -55,7 +56,7 @@ pub fn avatar_slot_pose(bot: &BotProfile, s: &AppState, theme: &UiTheme, size: f
     el()
         .key(format!("avatar-live-{}", bot.id))
         .size(size, size)
-        .radius(size / 2.0)
+        .radius(radius::SHEET)
         .fill(theme.inset)
         .on_pointer_move_local({
             let bot_id = bot.id.clone();
@@ -131,7 +132,7 @@ pub fn avatar_slot_live(
     el()
         .key(format!("avatar-live-{}", bot.id))
         .size(size, size)
-        .radius(size / 2.0)
+        .radius(radius::SHEET)
         .fill(theme.inset)
         .center()
         .child(crate::avatar::render::bot_avatar_live_el(
@@ -158,14 +159,14 @@ fn bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
     let mut right = col().gap(4.0);
     let time = s.last_time_label(&bot.id);
     if !time.is_empty() {
-        right = right.child(text(time).font(type_::MONO_CAPTION).color(theme.text_faint));
+        right = right.child(text(time).font(ts::CAPTION).color(theme.text_faint));
     }
     if pending > 0 {
         right = right.child(
             el()
                 .key(format!("bot-approval-badge-{}", bot.id))
                 .size(20.0, 20.0)
-                .radius(10.0)
+                .radius(radius::ROW)
                 .fill(theme.danger)
                 .center()
                 // The badge appears and disappears with the approval queue:
@@ -176,7 +177,7 @@ fn bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
                 .transition(Transition::opacity().springs(mot::pair(mot::settle())))
                 .child(
                     text(format!("{pending}"))
-                        .font(type_::MONO_CAPTION)
+                        .font(ts::CAPTION)
                         .color(theme.card),
                 ),
         );
@@ -187,11 +188,15 @@ fn bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
         .label(bot.name.clone())
         .focusable(true)
         .w_full()
-        .h(52.0)
+        .h(hit::LG)
         .px(8.0)
         .gap(10.0)
-        .radius(6.0)
+        .radius(radius::ROW)
         .fill(fill)
+        .focus_ring(FOCUS_RING_WIDTH, -FOCUS_RING_OFFSET, theme.focus_ring)
+        // Rows mount and unmount with the bot list (first load, filter, delete):
+        // a short settle pair fades them instead of popping them in one frame.
+        .transition(Transition::opacity().springs(mot::pair(mot::settle())))
         // Pointer feedback (docs/14-motion-plan.md slice 2): theme.hover_fill
         // on the hover token, so the row tints in and out instead of showing
         // nothing under the pointer.
@@ -200,67 +205,32 @@ fn bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
         .center_y()
         .on_press({
             let id = bot.id.clone();
-            move |st: &mut AppState| st.select_bot(&id)
+            move |st: &mut AppState| {
+                st.select_bot(&id);
+                // Choosing a bot dismisses the narrow drawer (no-op wide).
+                st.bot_drawer_open = false;
+            }
         })
         .child(avatar_slot_pose(bot, s, theme, 32.0))
         .child(
             col()
                 .grow(1.0)
+                // Taffy's automatic min-width (the truncated texts' own
+                // min-content) would hold this column at its widest line and
+                // push the time/approval column past the row fill onto the
+                // canvas; the explicit zero restores the shrink so the name
+                // and preview ellipsize inside the row instead.
+                .min_w(0.0)
                 .gap(2.0)
-                .child(text(bot.name.clone()).font(type_::TITLE).color(theme.text).truncate())
+                .child(text(bot.name.clone()).font(ts::TITLE).color(theme.text).truncate())
                 .child(
                     text(preview)
-                        .font(type_::LABEL)
+                        .font(ts::LABEL)
                         .color(theme.text_secondary)
                         .truncate(),
                 ),
         )
         .child(right)
-}
-
-fn thread_rows(s: &AppState, theme: &UiTheme) -> El {
-    let mut out = col().key("threads").gap(2.0).px(8.0);
-    for (i, name) in s.threads.iter().enumerate() {
-        let selected = s.selected_thread == i;
-        let fill = if selected {
-            theme.selected_fill
-        } else {
-            with_alpha(theme.text, 0.0)
-        };
-        let mut r = row()
-            .key(format!("thread-{i}"))
-            .role("button")
-            .label(name.clone())
-            .focusable(true)
-            .w_full()
-            .h(32.0)
-            .px(10.0)
-            .gap(8.0)
-            .radius(6.0)
-            .fill(fill)
-            // Same hover token as the bot rows above.
-            .hover(theme.hover_fill)
-            .token_hover_motion(mot::hover(), mot::hover())
-            .center_y()
-            .on_press(move |st: &mut AppState| st.selected_thread = i)
-            .child(text(name.clone()).font(type_::LABEL).color(theme.text).truncate());
-        if i == 0 {
-            r = r.child(
-                el()
-                    .size(34.0, 18.0)
-                    .radius(9.0)
-                    .fill(theme.accent)
-                    .center()
-                    .child(
-                        text("Ana")
-                            .font(type_::MONO_CAPTION)
-                            .color(theme.accent_fg),
-                    ),
-            );
-        }
-        out = out.child(r);
-    }
-    out
 }
 
 fn clear_confirm(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
@@ -276,13 +246,14 @@ fn clear_confirm(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .w_full()
         .gap(8.0)
         .padding(12.0)
-        .radius(8.0)
-        .fill(theme.card)
+        .radius(radius::CARD)
+        .fill(theme.raised)
         .border(1.0, theme.border)
-        .child(text("Konuşmayı temizle").font(type_::TITLE).color(theme.text))
+        .shadow(6.0, 20.0, theme.shadow_color())
+        .child(text("Konuşmayı temizle").font(ts::TITLE).color(theme.text))
         .child(
             text(format!("{name} konuşması arşivlenecek. Emin misiniz?"))
-                .font(body_style())
+                .font(ts::BODY)
                 .color(theme.text_secondary)
                 .wrap(),
         )
@@ -340,19 +311,26 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .px(12.0)
         .py(12.0)
         .gap(10.0)
-        .fill(with_alpha(theme.sidebar_fill, 0.55))
+        // Same chrome step as the rail; the seam between them is the rail's
+        // `border_strong` hairline.
+        .fill(theme.canvas)
         .system_material(SystemMaterial::Sidebar)
         .clip_x()
         .child(
             row()
                 .key("bot-search-row")
                 .w_full()
-                .h(36.0)
+                .h(hit::SM)
                 .px(10.0)
-                .radius(6.0)
-                .fill(theme.card)
+                // On the near-black chrome the search field is the one control
+                // that has to read as a field: it takes the surface step.
+                .radius(radius::ROW)
+                .fill(theme.surface)
                 .border(1.0, theme.border)
+                .focus_within_ring(FOCUS_RING_WIDTH, 0.0, theme.focus_ring)
                 .center_y()
+                .gap(8.0)
+                .child(icon(&icons::MAGNIFYING_GLASS, 16.0).color(theme.text_faint))
                 .child(
                     TextInput::new(&s.search_edit)
                         .width(None)
@@ -367,22 +345,42 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                             st.search_query = st.search_edit.text.clone();
                         })
                         .build(kit)
-                        .key("bot-search-input"),
+                        .key("bot-search-input")
+                        // The field box's own automatic min-width (its content
+                        // min-content) blocks shrinking, and rune leaves
+                        // flex-shrink 0 by default, so the row's icon plus this
+                        // 100 %-wide field overflow the 280 sidebar past its
+                        // padding (measured to the clip edge at x=419 in the
+                        // 1920x1020 screenshot); explicit min 0 plus shrink
+                        // settles the field to the space the row has left.
+                        .min_w(0.0)
+                        .shrink(),
                 ),
         )
         .child(
-            Button::new("Yeni sohbet")
-                .variant(ButtonVariant::Submit)
-                .on_press(|st: &mut AppState| st.new_thread())
-                .build(kit),
-        )
-        .child(text("Botlar").font(type_::SECTION).color(theme.text_secondary));
+            row()
+                .key("bot-list-header")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(text("Botlar").font(ts::MICRO).color(theme.text_secondary))
+                .child(el().grow(1.0))
+                .child(
+                    Button::new("Botları yenile")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|st: &mut AppState| {
+                            st.send_command(UiCommand::LoadBots);
+                        })
+                        .build(kit)
+                        .key("bot-list-refresh"),
+                ),
+        );
 
     if filtered.is_empty() {
         out = out
             .child(
                 text("Sonuç bulunamadı")
-                    .font(type_::LABEL)
+                    .font(ts::LABEL)
                     .color(theme.text_secondary),
             )
             .child(
@@ -404,7 +402,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
 
     let selected_id = s.selected_bot.clone();
     if let Some(sel) = &selected_id {
-        out = out.child(thread_rows(s, theme));
+
         if s.clear_confirm_bot.as_deref() == Some(sel.as_str()) {
             out = out.child(clear_confirm(s, kit, theme));
         } else {
@@ -420,7 +418,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         }
     }
 
-    out.child(text("Araçlar").font(type_::SECTION).color(theme.text_secondary))
+    out.child(text("Araçlar").font(ts::MICRO).color(theme.text_secondary))
         .child(
             Button::new("Eklentiler")
                 .variant(ButtonVariant::Ghost)
@@ -428,4 +426,69 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .build(kit),
         )
         .child(el().grow(1.0))
+}
+
+/// Narrow-mode bot drawer: full-window scrim (tap closes) + left panel of
+/// width min(320, win_w-48) reusing the inline list render content.
+/// Opened from the header bot pill in narrow mode only; a bot selection
+/// inside closes it (bot_row on_press). Wide layouts keep the inline list.
+pub fn drawer_overlay(s: &AppState, kit: &Kit, theme: &UiTheme, win_w: f32, win_h: f32) -> El {
+    let drawer_w = (win_w - 48.0).clamp(0.0, 320.0);
+    col()
+        .key("bot-drawer-overlay")
+        .absolute(0.0, 0.0)
+        .w(win_w)
+        .h(win_h)
+        .child(
+            el()
+                .key("bot-drawer-scrim")
+                .absolute(0.0, 0.0)
+                .size(win_w, win_h)
+                .fill(rune::Color { r: 0.0, g: 0.0, b: 0.0, a: 0.45 })
+                .on_press(|st: &mut AppState| st.bot_drawer_open = false),
+        )
+        .child(
+            col()
+                .key("bot-drawer-panel")
+                .absolute(0.0, 0.0)
+                .w(drawer_w)
+                .h_full()
+                // A floating layer (level 4): it covers the shell, so it takes
+                // the lighter overlay tone, an edge hairline and a shadow.
+                .fill(theme.overlay)
+                .border_sides([0.0, 1.0, 0.0, 0.0], theme.border)
+                .shadow(8.0, 32.0, theme.shadow_color())
+                .child(
+                    row()
+                        .key("bot-drawer-header")
+                        .w_full()
+                        .px(12.0)
+                        .py(8.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(text("Botlar").font(ts::MICRO).color(theme.text_secondary))
+                        .child(el().grow(1.0))
+                        .child(
+                            el()
+                                .key("bot-drawer-close")
+                                .role("button")
+                                .label("Bot listesini kapat")
+                                .help("Bot listesini kapat")
+                                .focusable(true)
+                                .size(hit::MD, hit::MD)
+                                .radius(radius::ROW)
+                                .center()
+                                .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                                .on_press(|st: &mut AppState| st.bot_drawer_open = false)
+                                .child(icon(&icons::CIRCLE_X, 20.0).color(theme.text_secondary)),
+                        ),
+                )
+                .child(
+                    col()
+                        .key("bot-drawer-body")
+                        .grow(1.0)
+                        .min_h(0.0)
+                        .child(render(s, kit, theme)),
+                ),
+        )
 }

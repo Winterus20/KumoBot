@@ -102,6 +102,16 @@ pub async fn bootstrap_state(
         .await
         .context("failed to bootstrap default Primary Bot")?;
 
+    // Synthesize a persisted BotRosterUpdated snapshot at startup, before the
+    // TCP listener is bound (see lifecycle::start_daemon). Roster events are
+    // otherwise emitted only on mutation, and ensure_default_primary emits
+    // nothing when a correct Primary already exists -- so a client that
+    // connects late with its cursor ahead of the last mutation would replay
+    // nothing and keep showing a stale/empty roster. Emitting even on an
+    // empty database is deliberate: an empty roster is a definitive "no
+    // bots" answer for the client, distinct from "roster not loaded yet".
+    bot_manager.emit_current_roster().await;
+
     let mcp_manager = McpManager::new();
     let external_agents =
         ExternalAgentManager::new(vault.clone(), approval_gate.clone(), &opts.workspace_dir);
@@ -189,6 +199,11 @@ pub async fn bootstrap_state(
         started_at: Instant::now(),
         server_limits,
     };
+
+    let swept = kumo_server::cleanup_unbound_uploads(&state).await;
+    if swept > 0 {
+        tracing::info!(count = swept, "swept unbound uploads at startup");
+    }
 
     Ok((state, channel_rx))
 }

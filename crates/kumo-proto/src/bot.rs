@@ -159,6 +159,10 @@ pub struct ProviderCatalogEntry {
     pub default_base_url: Option<String>,
     pub vault_key_name: Option<String>,
     pub has_vault_key: bool,
+    /// Masked preview of the stored vault key (first/last chars only,
+    /// never the secret); `None` when no key is configured.
+    #[serde(default)]
+    pub vault_key_masked_preview: Option<String>,
     pub available: bool,
     pub status_detail: Option<String>,
     pub default_model: Option<String>,
@@ -185,7 +189,7 @@ pub struct ProviderCatalogEntry {
 }
 
 /// Model metadata discovered from a provider's live endpoint or CLI handshake.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ProviderModelInfo {
     pub id: String,
@@ -196,6 +200,23 @@ pub struct ProviderModelInfo {
     pub supported_efforts: Vec<String>,
     #[serde(default)]
     pub default_effort: Option<String>,
+    /// Input price in micro-USD per 1M tokens; `None` when the endpoint
+    /// reports no pricing (never estimated).
+    #[serde(default)]
+    pub price_input_micro_per_mtok: Option<u64>,
+    /// Output price in micro-USD per 1M tokens; `None` when unreported.
+    #[serde(default)]
+    pub price_output_micro_per_mtok: Option<u64>,
+    /// Image input support; `None` when the provider does not report it.
+    #[serde(default)]
+    pub supports_vision: Option<bool>,
+    /// Tool/function calling support; `None` when unreported.
+    #[serde(default)]
+    pub supports_tools: Option<bool>,
+    /// Extended/reasoning thinking is available (effort tiers or a native
+    /// thinking mode); derived by the fetching rail, `false` when none.
+    #[serde(default)]
+    pub supports_reasoning: bool,
 }
 
 /// Request payload for `POST /api/providers/test`.
@@ -396,4 +417,35 @@ pub struct UpdateBotRequest {
     pub max_delegation_depth: Option<u32>,
     #[serde(default)]
     pub appearance: Option<BotAppearance>,
+}
+
+/// How a bot is deleted: archived (soft-delete, messages kept) or complete (hard delete).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum BotDeleteMode {
+    Archive,
+    Complete,
+}
+
+/// Request payload for `POST /api/bots/{id}/delete`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DeleteBotRequest {
+    pub mode: BotDeleteMode,
+}
+
+/// Response payload for bot deletion (archive, complete, or archived-bot permanent delete).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct DeleteBotResponse {
+    pub bot_id: String,
+    pub mode: BotDeleteMode,
+    pub archived_messages: u32,
+}
+
+/// Summary of a soft-deleted (archived) bot from `GET /api/bots/archived`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct ArchivedBotSummary {
+    pub id: String,
+    pub name: String,
+    pub deleted_at: String,
+    pub archived_messages: u32,
 }

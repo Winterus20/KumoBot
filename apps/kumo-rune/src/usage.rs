@@ -16,12 +16,12 @@
 use std::sync::Arc;
 
 use kumo_proto::{ProviderUsageSummary, QuotaSummary, TelemetrySummary};
-use rune::tok::type_;
-use rune::{col, el, row, text, El, ScrollSpec};
+use rune::{col, el, row, text, Edge, El, MotionIntent, ScrollSpec, Transition};
 use rune_kit::{Button, ButtonVariant, Kit, Progress, Spinner};
 
+use crate::mot;
 use crate::state::{AppState, ConnectionStatus, UiCommand};
-use crate::theme::{body_style, with_alpha, UiTheme};
+use crate::theme::{radius, ts, with_alpha, UiTheme};
 
 pub fn render(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme) -> El {
     let mut root = col()
@@ -43,15 +43,24 @@ pub fn render(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme) -> El {
                 .w_full()
                 .px(12.0)
                 .py(8.0)
-                .radius(8.0)
+                .radius(radius::ROW)
                 .gap(8.0)
                 .fill(with_alpha(theme.danger, 0.12))
                 .center_y()
                 .child(
                     text("Çevrimdışı: gösterilen veriler son başarılı yenilemeden kalma.")
-                        .font(type_::LABEL)
+                        .font(ts::LABEL)
                         .color(theme.text)
                         .wrap(),
+                )
+                // The banner mounts when the connection drops (data, not input): open
+                // it from its top edge on the settle pair instead of dropping 30 pt of
+                // layout into the screen in one frame (motion gate: excursion on
+                // usage-body + ink-overlap under it, 2026-12-10).
+                .transition(
+                    Transition::reveal(Edge::Top)
+                        .combined(Transition::opacity())
+                        .springs(mot::pair(mot::settle())),
                 ),
         );
     }
@@ -74,10 +83,10 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .gap(4.0)
-                .child(text("Kullanım").font(type_::TITLE).color(theme.text))
+                .child(text("Kullanım").font(ts::TITLE).color(theme.text))
                 .child(
                     text("Kota pencereleri ve telemetri özeti. Kota yüzdeleri paraya çevrilmez; bilinmeyen yüzde 0 gibi gösterilmez.")
-                        .font(type_::LABEL)
+                        .font(ts::LABEL)
                         .color(theme.text_secondary)
                         .wrap(),
                 ),
@@ -114,6 +123,11 @@ fn body(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .grow(1.0)
         .min_h(0.0)
         .gap(16.0)
+        // The body moves down when a banner opens above it: that is a layout step
+        // the app means, so declare it (travel = no bounce) instead of letting the
+        // inherited row spring overshoot it by 43 pt.
+        .motion(mot::travel())
+        .motion_intent(MotionIntent::CUT | MotionIntent::STEP)
         .scroll(ScrollSpec::default());
     if let Some(err) = s.usage_error.as_deref() {
         out = out.child(stale_banner(err, theme));
@@ -135,7 +149,10 @@ fn centered(key: &str, theme: &UiTheme, inner: El) -> El {
         .child(
             col()
                 .key(format!("{}-inner", key))
-                .w(440.0)
+                // min(440, available): w_full+max_w clamps the fixed column
+                // to the real main width on narrow windows.
+                .w_full()
+                .max_w(440.0)
                 .gap(10.0)
                 .center()
                 .child(inner),
@@ -148,8 +165,8 @@ fn panel_texts(theme: &UiTheme, title: &str, title_color: rune::Color, body: &st
         .w_full()
         .gap(10.0)
         .center()
-        .child(text(title.to_string()).font(type_::TITLE).color(title_color))
-        .child(text(body.to_string()).font(body_style()).color(theme.text_secondary).wrap())
+        .child(text(title.to_string()).font(ts::TITLE).color(title_color))
+        .child(text(body.to_string()).font(ts::BODY).color(theme.text_secondary).wrap())
 }
 
 fn loading_panel(kit: &Kit, theme: &UiTheme) -> El {
@@ -162,12 +179,12 @@ fn loading_panel(kit: &Kit, theme: &UiTheme) -> El {
             .child(Spinner::new().color(theme.accent).build(kit))
             .child(
                 text("Kullanım verisi yükleniyor…")
-                    .font(type_::LABEL)
+                    .font(ts::LABEL)
                     .color(theme.text_secondary),
             )
             .child(
                 text("Kota pencereleri ve telemetri özeti getiriliyor.")
-                    .font(type_::MONO_CAPTION)
+                    .font(ts::CAPTION)
                     .color(theme.text_faint),
             ),
     )
@@ -283,13 +300,13 @@ fn stale_banner(err: &str, theme: &UiTheme) -> El {
         .w_full()
         .px(12.0)
         .py(8.0)
-        .radius(8.0)
+        .radius(radius::ROW)
         .gap(8.0)
         .fill(with_alpha(theme.warning, 0.14))
         .center_y()
         .child(
             text(format!("Son yenileme başarısız oldu: {}", err))
-                .font(type_::LABEL)
+                .font(ts::LABEL)
                 .color(theme.text)
                 .wrap(),
         )
@@ -301,10 +318,11 @@ fn summary_section(t: &TelemetrySummary, theme: &UiTheme) -> El {
         .w_full()
         .gap(12.0)
         .padding(14.0)
-        .radius(12.0)
+        .radius(radius::CARD)
         .fill(theme.card)
         .border(1.0, theme.border)
-        .child(text("Telemetri özeti").font(type_::SECTION).color(theme.text_secondary))
+        .shadow(4.0, 16.0, theme.shadow_color())
+        .child(text("Telemetri özeti").font(ts::MICRO).color(theme.text_secondary))
         .child(
             row()
                 .w_full()
@@ -347,13 +365,13 @@ fn stat(theme: &UiTheme, label: &str, value: &str) -> El {
         .grow(1.0)
         .min_h(0.0)
         .gap(2.0)
-        .child(text(label.to_string()).font(type_::LABEL).color(theme.text_secondary))
-        .child(text(value.to_string()).font(type_::TITLE).color(theme.text))
+        .child(text(label.to_string()).font(ts::LABEL).color(theme.text_secondary))
+        .child(text(value.to_string()).font(ts::TITLE).color(theme.text))
 }
 
 fn note(theme: &UiTheme, text: &str) -> El {
     rune::text(text.to_string())
-        .font(type_::MONO_CAPTION)
+        .font(ts::CAPTION)
         .color(theme.text_faint)
         .wrap()
 }
@@ -407,11 +425,11 @@ fn quota_bar(
                         .w_full()
                         .gap(8.0)
                         .center_y()
-                        .child(text(label.to_string()).font(type_::LABEL).color(theme.text))
+                        .child(text(label.to_string()).font(ts::LABEL).color(theme.text))
                         .child(el().grow(1.0))
                         .child(
                             text(status)
-                                .font(type_::LABEL)
+                                .font(ts::LABEL)
                                 .color(theme.text_secondary),
                         ),
                 )
@@ -420,7 +438,7 @@ fn quota_bar(
                         .key(format!("usage-quota-track-{}", label))
                         .w_full()
                         .h(8.0)
-                        .radius(4.0)
+                        .radius(radius::ROW)
                         .fill(theme.inset),
                 );
         }
@@ -428,7 +446,7 @@ fn quota_bar(
     for d in details {
         out = out.child(
             text(d.clone())
-                .font(type_::MONO_CAPTION)
+                .font(ts::CAPTION)
                 .color(theme.text_faint)
                 .wrap(),
         );
@@ -455,11 +473,11 @@ fn providers_section(t: &TelemetrySummary, kit: &Kit, theme: &UiTheme) -> El {
         .key("usage-providers")
         .w_full()
         .gap(10.0)
-        .child(text("Sağlayıcılar").font(type_::SECTION).color(theme.text_secondary));
+        .child(text("Sağlayıcılar").font(ts::MICRO).color(theme.text_secondary));
     if t.providers.is_empty() {
         return out.child(
             text("Sağlayıcı kırılımı yok; toplamlar yukarıdadır.")
-                .font(type_::LABEL)
+                .font(ts::LABEL)
                 .color(theme.text_secondary),
         );
     }
@@ -474,22 +492,22 @@ fn provider_section(p: &ProviderUsageSummary, kit: &Kit, theme: &UiTheme) -> El 
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(text(p.rail_id.clone()).font(type_::TITLE).color(theme.text).truncate())
+        .child(text(p.rail_id.clone()).font(ts::TITLE).color(theme.text).truncate())
         .child(el().grow(1.0));
     if p.estimated {
-        head = head.child(text("tahminî").font(type_::LABEL).color(theme.warning));
+        head = head.child(text("tahminî").font(ts::LABEL).color(theme.warning));
     }
     if let Some(w) = p.wallet_usd {
         head = head.child(
             text(format!("Cüzdan: {}", fmt_usd(w)))
-                .font(type_::LABEL)
+                .font(ts::LABEL)
                 .color(theme.text_secondary),
         );
     }
     if let Some(n) = p.today_requests {
         head = head.child(
             text(format!("Bugün: {} istek", fmt_int(n)))
-                .font(type_::LABEL)
+                .font(ts::LABEL)
                 .color(theme.text_secondary),
         );
     }
@@ -499,14 +517,15 @@ fn provider_section(p: &ProviderUsageSummary, kit: &Kit, theme: &UiTheme) -> El 
         .w_full()
         .gap(10.0)
         .padding(14.0)
-        .radius(12.0)
+        .radius(radius::CARD)
         .fill(theme.card)
         .border(1.0, theme.border)
+        .shadow(4.0, 16.0, theme.shadow_color())
         .child(head);
     if p.windows.is_empty() {
         card = card.child(
             text("Kota penceresi gözlemi yok.")
-                .font(type_::LABEL)
+                .font(ts::LABEL)
                 .color(theme.text_secondary),
         );
     } else {

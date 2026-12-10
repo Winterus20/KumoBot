@@ -532,7 +532,8 @@ impl AcpClient {
         info: &AcpSessionInfo,
         model: &str,
         effort: Option<&str>,
-    ) {
+    ) -> Vec<String> {
+        let mut warnings: Vec<String> = Vec::new();
         let model_trimmed = model.trim();
         if !model_trimmed.is_empty()
             && !model_trimmed.eq_ignore_ascii_case("auto")
@@ -565,6 +566,9 @@ impl AcpClient {
                         error = %fallback_err,
                         "ACP agent ignored model selection; continuing with session default"
                     );
+                    warnings.push(format!(
+                        "Model '{model_trimmed}' seçimi ACP ajanı tarafından yok sayıldı; oturum varsayılanı kullanıldı."
+                    ));
                 }
             }
         }
@@ -578,9 +582,13 @@ impl AcpClient {
                         error = %err,
                         "ACP agent ignored effort setting"
                     );
+                    warnings.push(format!(
+                        "Effort '{eff}' ayarı ACP ajanı tarafından yok sayıldı."
+                    ));
                 }
             }
         }
+        warnings
     }
 
     pub async fn prompt(&self, session_id: &str, prompt_text: &str) -> ExternalResult<Value> {
@@ -754,6 +762,7 @@ pub async fn probe_acp_model_efforts(
         lower.contains(":free") || lower.contains("-free") || lower.starts_with("opencode/")
     });
 
+    let supports_reasoning = !supported_efforts.is_empty();
     Ok(ProviderModelInfo {
         id: model_trimmed.to_string(),
         display_name: base_match.and_then(|m| m.display_name),
@@ -761,6 +770,8 @@ pub async fn probe_acp_model_efforts(
         context_window: None,
         supported_efforts,
         default_effort,
+        supports_reasoning,
+        ..Default::default()
     })
 }
 
@@ -807,6 +818,7 @@ async fn probe_opencode_cli_models(
             context_window: None,
             supported_efforts: Vec::new(),
             default_effort: None,
+            ..Default::default()
         });
     }
     Ok(out)
@@ -913,6 +925,7 @@ fn extract_models_from_session_new(
                 context_window: None,
                 supported_efforts: Vec::new(),
                 default_effort: None,
+                ..Default::default()
             });
         }
     }
@@ -957,6 +970,7 @@ fn extract_models_from_session_new(
                             context_window: None,
                             supported_efforts: Vec::new(),
                             default_effort: None,
+                            ..Default::default()
                         });
                     }
                 }

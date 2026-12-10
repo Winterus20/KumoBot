@@ -99,6 +99,11 @@ pub enum ExternalAgentEvent {
         name: String,
         summary: String,
     },
+    /// Non-fatal runtime warning (e.g. the requested model/effort was
+    /// ignored by the agent); surfaced via the next turn's system updates.
+    Warning {
+        message: String,
+    },
     /// The provider reported which model actually produced the response.
     ///
     /// Only external runtimes can surface this: they resolve `auto` at turn time

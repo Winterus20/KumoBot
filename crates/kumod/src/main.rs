@@ -90,6 +90,11 @@ struct KumodArgs {
     /// Skip the experimental Copilot subscription-quota probe.
     #[arg(long, env = "KUMO_NO_QUOTA_PROBE")]
     no_quota_probe: bool,
+
+    /// Auto-approve builtin (bundled) plugins at startup without asking.
+    /// Off by default: plugins stay pending until approved in the UI.
+    #[arg(long, env = "KUMO_AUTO_APPROVE_PLUGINS")]
+    auto_approve_plugins: bool,
 }
 
 #[tokio::main]
@@ -104,7 +109,7 @@ async fn main() -> Result<()> {
         data_dir: args.data_dir,
         plugins_dir: args.plugins_dir,
         workspace_dir: args.workspace_dir,
-        auto_approve_builtin_plugins: true,
+        auto_approve_builtin_plugins: args.auto_approve_plugins,
         master_key: None,
         max_iterations: args.max_iterations,
         max_identical_tool_calls: args.max_identical_tool_calls,
@@ -306,7 +311,7 @@ mod tests {
             data_dir: args.data_dir,
             plugins_dir: args.plugins_dir,
                 workspace_dir: args.workspace_dir,
-            auto_approve_builtin_plugins: true,
+            auto_approve_builtin_plugins: args.auto_approve_plugins,
             master_key: None,
             max_iterations: args.max_iterations,
             max_identical_tool_calls: args.max_identical_tool_calls,

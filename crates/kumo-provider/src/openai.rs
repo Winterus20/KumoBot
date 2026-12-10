@@ -703,6 +703,93 @@ fn extract_openai_model_efforts(item: &Value, model_id: &str) -> (Vec<String>, O
     (Vec::new(), None)
 }
 
+fn price_to_micro_per_mtok(value: &Value, per_token: bool) -> Option<u64> {
+    let price = value
+        .as_f64()
+        .or_else(|| value.as_str().and_then(|s| s.trim().parse::<f64>().ok()))?;
+    if !price.is_finite() || price < 0.0 {
+        return None;
+    }
+    // Per-token USD -> micro-USD per 1M tokens: x1e6 tokens x1e6 micro/USD.
+    let micro = if per_token {
+        price * 1e12
+    } else {
+        price * 1e6
+    };
+    Some(micro.round() as u64)
+}
+
+/// Pricing as reported by the endpoint (OpenRouter-style `pricing` object
+/// with per-token strings, or flat per-MTok/per-token fields). Unreported
+/// pricing stays `None` — never estimated.
+fn extract_pricing_micro(item: &Value) -> (Option<u64>, Option<u64>) {
+    if let Some(pricing) = item.get("pricing") {
+        let input = ["prompt", "input", "input_price", "price_input"]
+            .iter()
+            .find_map(|key| pricing.get(*key).and_then(|v| price_to_micro_per_mtok(v, true)));
+        let output = ["completion", "output", "output_price", "price_output"]
+            .iter()
+            .find_map(|key| pricing.get(*key).and_then(|v| price_to_micro_per_mtok(v, true)));
+        if input.is_some() || output.is_some() {
+            return (input, output);
+        }
+    }
+    let direct = |keys: &[&str]| {
+        keys.iter().find_map(|key| {
+            let per_token = key.ends_with("_per_token");
+            item.get(*key)
+                .and_then(|v| price_to_micro_per_mtok(v, per_token))
+        })
+    };
+    (
+        direct(&["price_input_per_mtok", "input_price_per_mtok", "input_cost_per_token"]),
+        direct(&[
+            "price_output_per_mtok",
+            "output_price_per_mtok",
+            "output_cost_per_token",
+        ]),
+    )
+}
+
+fn extract_capability_bool(item: &Value, keys: &[&str]) -> Option<bool> {
+    for container in [Some(item), item.get("capabilities")] {
+        let Some(container) = container else { continue };
+        for key in keys {
+            if let Some(value) = container.get(*key).and_then(|v| v.as_bool()) {
+                return Some(value);
+            }
+        }
+    }
+    None
+}
+
+/// Vision/tools/reasoning as reported by the endpoint: explicit booleans
+/// first, then modality/parameter lists (OpenRouter), then the derived
+/// effort tiers for reasoning. Unreported stays `None` (unknown).
+fn extract_openai_capabilities(
+    item: &Value,
+    supported_efforts: &[String],
+) -> (Option<bool>, Option<bool>, bool) {
+    let supports_vision =
+        extract_capability_bool(item, &["vision", "supports_vision", "image_input"]).or_else(|| {
+            item.pointer("/architecture/input_modalities")
+                .or_else(|| item.get("modalities"))
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().any(|m| m.as_str() == Some("image")))
+        });
+    let supports_tools =
+        extract_capability_bool(item, &["tools", "tool_use", "supports_tools", "tool_calls"])
+            .or_else(|| {
+                item.get("supported_parameters")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().any(|p| p.as_str() == Some("tools")))
+            });
+    let supports_reasoning =
+        extract_capability_bool(item, &["reasoning", "thinking", "supports_reasoning"])
+            .unwrap_or(!supported_efforts.is_empty());
+    (supports_vision, supports_tools, supports_reasoning)
+}
+
 /// Fetch model list from an OpenAI-compatible `GET {base_url}/models` endpoint.
 pub async fn fetch_openai_models(
     base_url: &str,
@@ -758,6 +845,10 @@ pub async fn fetch_openai_models(
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
         let (supported_efforts, default_effort) = extract_openai_model_efforts(&item, id);
+        let (price_input_micro_per_mtok, price_output_micro_per_mtok) =
+            extract_pricing_micro(&item);
+        let (supports_vision, supports_tools, supports_reasoning) =
+            extract_openai_capabilities(&item, &supported_efforts);
         models.push(ProviderModelInfo {
             id: id.to_string(),
             display_name,
@@ -765,6 +856,11 @@ pub async fn fetch_openai_models(
             context_window,
             supported_efforts,
             default_effort,
+            price_input_micro_per_mtok,
+            price_output_micro_per_mtok,
+            supports_vision,
+            supports_tools,
+            supports_reasoning,
         });
     }
     Ok(models)
@@ -788,6 +884,24 @@ mod tests {
             }],
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn extract_pricing_and_capabilities_from_openrouter_shape() {
+        let item = json!({
+            "id": "x/y",
+            "pricing": {"prompt": "0.000003", "completion": "0.000015"},
+            "architecture": {"input_modalities": ["text", "image"]},
+            "supported_parameters": ["tools", "temperature"]
+        });
+        let (input, output) = extract_pricing_micro(&item);
+        assert_eq!(input, Some(3_000_000));
+        assert_eq!(output, Some(15_000_000));
+        let (vision, tools, reasoning) =
+            extract_openai_capabilities(&item, &["high".to_string()]);
+        assert_eq!(vision, Some(true));
+        assert_eq!(tools, Some(true));
+        assert!(reasoning);
     }
 
     #[test]

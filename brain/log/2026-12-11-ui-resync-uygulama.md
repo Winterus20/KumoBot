@@ -1,0 +1,8 @@
+# 2026-12-11 — UI Resync Planı Uygulandı (3 Dalga)
+
+- Kullanıcı onayı üzerine [research/2026-12-11-ui-kumod-acilis-sirasi-resync.md](../research/2026-12-11-ui-kumod-acilis-sirasi-resync.md) planının tamamı uygulandı; 3 ekip ajanı (istemci-resync, sunucu-roster, ux-katmani) + lead entegrasyonu.
+- **Dalga 1 (P0):** worker'da her `Connected` geçişinde snapshot (health/bots/mesajlar/paneller, paylaşılan `load_snapshot`); `UiCommand::LoadBots`; `BotRosterUpdated` sonrası mesaj tetikleme; `last_sync_hhmm`; açılış `get_health` → `DaemonHealth`; cursor-reset anında reconnect; cursor send-sonrası ilerletme (native+wasm); WS kapalıyken 5 sn `poll_events` fallback; çevrimdışı gönderimde `SendFailed` çipi + `retry_failed_send`.
+- **Dalga 2 (P1):** proto değişikliği YAPILMADI (açık karar sentez yönünde çözüldü): `BotManager::emit_current_roster` (kumo-bots) + kumod bootstrap'ta koşulsuz emit (boş kadro da). Böylece geç bağlanan istemci replay'de güncel kadroyu görür; gap riski Dalga 1 resync ile kapalı.
+- **Dalga 3 (P2):** chat şeridi + kadro bölümüne "Botları yenile" düğmeleri; rail'de son-senkron tooltip + bayat=LIVE sarı kuralı (None ise sarı); daemon health tooltip formatı.
+- **Lead entegrasyon düzeltmesi:** wasm32'de `tokio::time` yoktu (poll branch derlenmiyordu) — cfg'li `poll_sleep` helper (native tokio sleep / wasm setTimeout) eklendi, [lib.rs:286](../../apps/kumo-rune/src/lib.rs#L286).
+- Doğrulama: `cargo check --workspace` 0; testler kumo-client 36 + kumo-rune 50 + kumo-server 40 + kumod 16 + kumo-bots 3 geçti; clippy workspace 0; wasm32 check (-p kumo-rune) 0; canlı kumod: temiz DB'de açılışta ilk olay `bot_roster_updated` ID 1. Görsel GUI kontrolü yapılmadı.

@@ -20,7 +20,10 @@
 //!
 //! WebSocket transport choice: tokio-tungstenite (see src/ws.rs). It is the
 //! async tokio-native stack axum already uses server-side, and its rustls
-//! feature aligns with the workspace reqwest rustls setup.
+//! feature aligns with the workspace reqwest rustls setup. On
+//! wasm32-unknown-unknown the same public API runs on the browser Fetch
+//! (reqwest without rustls) and WebSocket (web-sys) transports, with the
+//! event cursor in localStorage; native behavior is unchanged.
 
 pub mod api;
 pub mod config;

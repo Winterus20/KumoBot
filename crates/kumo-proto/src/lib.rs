@@ -68,6 +68,7 @@ mod tests {
         ClearChatResponse::export_all(&cfg).unwrap();
         MessageRole::export_all(&cfg).unwrap();
         ToolCallDto::export_all(&cfg).unwrap();
+        AttachmentDto::export_all(&cfg).unwrap();
         MessageDto::export_all(&cfg).unwrap();
         SendMessageRequest::export_all(&cfg).unwrap();
         SendMessageResponse::export_all(&cfg).unwrap();

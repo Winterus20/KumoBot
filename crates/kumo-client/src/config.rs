@@ -19,14 +19,32 @@ pub fn normalize_base_url(raw: &str) -> String {
     trimmed.trim_end_matches('/').to_string()
 }
 
+/// Same-origin base URL on wasm targets (the page origin the app was
+/// served from); `None` outside a browser or for opaque origins.
+#[cfg(target_arch = "wasm32")]
+fn same_origin_base_url() -> Option<String> {
+    let origin = web_sys::window()?.location().origin().ok()?;
+    if origin.is_empty() || origin == "null" {
+        None
+    } else {
+        Some(origin)
+    }
+}
+
 /// Normalizes and substitutes the local daemon default for an empty value.
+/// On wasm targets an empty value resolves to the page origin instead:
+/// the served UI and the daemon share an origin there, and the native
+/// loopback default would point a phone browser at itself.
 pub fn resolve_base_url(raw: &str) -> String {
     let normalized = normalize_base_url(raw);
-    if normalized.is_empty() {
-        DEFAULT_LOCAL_BASE_URL.to_string()
-    } else {
-        normalized
+    if !normalized.is_empty() {
+        return normalized;
     }
+    #[cfg(target_arch = "wasm32")]
+    if let Some(origin) = same_origin_base_url() {
+        return origin;
+    }
+    DEFAULT_LOCAL_BASE_URL.to_string()
 }
 
 /// Percent-encodes one URL path segment (the `encodeURIComponent` role for
@@ -50,7 +68,7 @@ pub fn encode_path_segment(segment: &str) -> String {
 /// through, a bare host gets ws://, and an empty base URL targets the local
 /// daemon. `resume_from` is clamped to >= 0.
 pub fn build_ws_url(base_url: &str, resume_from: i64) -> String {
-    let normalized = normalize_base_url(base_url);
+    let normalized = resolve_base_url(base_url);
     let query = format!("?resume_from={}", resume_from.max(0));
     if normalized.is_empty() {
         let local = DEFAULT_LOCAL_BASE_URL.trim_start_matches("http://");

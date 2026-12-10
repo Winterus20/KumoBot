@@ -1,0 +1,6 @@
+# cargo-nextest config: https://nexte.st/docs/configuration/
+[profile.default]
+# Report (never terminate) tests slower than 30s; repeat offenders point at
+# fixture/DB setup worth optimizing. Doctests are NOT run by nextest;
+# run them separately via cargo test -p kumo-proto when needed.
+slow-timeout = { period = "30s" }

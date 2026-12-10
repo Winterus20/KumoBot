@@ -10,10 +10,39 @@ description = "KumoBot native Rune desktop UI"
 # The 9-entry [patch.crates-io] block lives in the workspace root Cargo.toml
 # at the same rev (rune-docs/02 §1); do not duplicate it here.
 
+# Library root (src/lib.rs) carries the whole app; the binary (src/main.rs)
+# is a thin forwarder. cdylib lets scripts/web-build.sh build the same code
+# for wasm32-unknown-unknown, where the exported start entry runs the app.
+[lib]
+crate-type = ["cdylib", "rlib"]
+# The app previously lived in the binary root, which collected no doctests.
+# Keep that behavior: src/avatar/mod.rs carries an illustrative example
+# that is not compilable pseudo-code (its owner can fix and re-enable).
+doctest = false
+
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "cb9bbfab079b3efd5c377e088d2ba1a425f671c7" }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "cb9bbfab079b3efd5c377e088d2ba1a425f671c7", features = ["markdown"] }
 kumo-proto = { workspace = true }
 kumo-client = { path = "../../crates/kumo-client" }
 serde_json = { workspace = true }
+
+# Native keeps Rune's default features exactly as before, and tokio/full.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+chrono = { workspace = true }
+rune = { git = "https://github.com/anomalyco/rune", rev = "cb9bbfab079b3efd5c377e088d2ba1a425f671c7", features = ["native-file-dialog"] }
 tokio = { workspace = true }
+
+# Web: same Rune defaults (which already include jspi task fibers and
+# embedded-fonts) plus the WebGL2 fallback when WebGPU is unavailable.
+# Rune's hot feature stays off everywhere. The native file dialog is on
+# for desktop only (above); the browser picker needs no feature.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "cb9bbfab079b3efd5c377e088d2ba1a425f671c7", features = ["webgl"] }
+wasm-bindgen = "0.2"
+web-sys = { version = "0.3", features = ["console"] }
+js-sys = "0.3"
+# Minimal tokio for the web graph, mirroring kumo-client: the workspace
+# tokio/full enables mio/net, which does not compile for
+# wasm32-unknown-unknown. rt+sync host the current-thread worker runtime;
+# macros provides tokio::select! in the shared worker loop.
+tokio = { version = "1", default-features = false, features = ["rt", "sync", "macros"] }

@@ -34,6 +34,16 @@ pnpm --dir apps/kumo-ui build
 .\scripts\check.ps1
 ```
 
+## Derleme/Test Hızı (ajan kuralları)
+- **Önce dara:** Düzenleme döngüsünde `-Fast -Package <crate>` (yalnız check); commit öncesi `-Medium` (check+test); tam kapı (`check.ps1` varsayılanı: test+clippy+drift) yalnız push/teslim öncesi.
+- **Test koşucusu:** `cargo nextest run -p <crate>` varsayılan (paralel, yavaş-test raporu `.config/nextest.toml`); **doctestler nextest'te koşmaz** → `cargo test -p kumo-proto` ayrıca.
+- **İzleme:** Editörde `bacon [check|test|clippy]` (`bacon.toml`); manuel komut beklemeden hata/test sonucu.
+- **Erken patlatma:** Aynı anda yalnız **bir** cargo derlemesi; kuyruk (`Blocking waiting for file lock`) görürsen bekle, paralel cargo başlatma. `kumo-client`/`kumo-rune` derlemeleri `target/.cargo-lock`'ta seri.
+- **İncremental disiplini:** `kumo-proto`'ya `mtime` dokunuşu bile tüm workspace test binary'lerini yeniden linkler (ölçüldü: 60,1 sn → şimdi 27,8 sn); DS'yu yalnız alan değişince derle, ayrıca `cargo` komutunu tekrar koşmada ısrar etme.
+- **Profil/linker (değiştirme):** `Cargo.toml` `[profile.dev] debug=1` + bağımlılıkta `debug=false` + `split-debuginfo="unpacked"` + `build-override opt-level=3`; `.cargo/config.toml` MSVC `linker=rust-lld`; makine geneli sccache (`~/.cargo/config.toml`) — bu ayarlar fingerprint'e bağlı, biri değişince tek tam derleme kaçınılmaz.
+- **Test stratejisi:** Yeni testlerde `#[serial]` kaçının (paralelliği bozar — repoda şu an 0); yavaş test görürsen fixture/DB kurulumunu küçült, nextest slow raporunu (30+ sn) hedef al.
+- **Sistem (C paketi, uygulanmadı — kullanıcı/admin):** Defender istisnası veya Dev Drive; ayrı kayıt `brain/log/2026-12-10-derleme-hizi-arastirmasi.md`.
+
 ## Çalışma Sınırları (3-Tier Boundaries)
 - **Always do:** Oturum başında `brain/state.md` oku; sonunda `brain/state.md` güncelle, `brain/log/YYYY-MM-DD-<konu>.md` ekle ve `brain/index.md` tazele. Yeni hata/mimari dersi `brain/lessons.md` sonuna ekle. Epistemik sınırı koru; dış iddialarda birincil kaynak URL/dosya yolu ver.
 - **Ask first:** Yeni workspace crate'i veya harici bağımlılık ekleme; `brain/decisions/` altına `status: accepted` ADR yazma veya mevcut kararı supersede etme; kırıcı `kumo-proto` API değişikliği veya `AGENTS.md` kapsam genişletmesi.

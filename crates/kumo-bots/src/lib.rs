@@ -1,7 +1,8 @@
 //! Multi-bot profiles, Primary Bot orchestration, and `<system-update>` roster notifications.
 
 use kumo_proto::{
-    BotProfile, BotRole, CreateBotRequest, EventEnvelope, EventKind, UpdateBotRequest,
+    ArchivedBotSummary, BotDeleteMode, BotProfile, BotRole, CreateBotRequest, DeleteBotResponse,
+    EventEnvelope, EventKind, UpdateBotRequest,
 };
 use serde_json::json;
 use thiserror::Error;
@@ -26,6 +27,8 @@ pub enum BotError {
     SelfDelegation(String),
     #[error("delegation depth {depth} exceeds max_delegation_depth ({max_depth})")]
     DelegationDepthExceeded { depth: u32, max_depth: u32 },
+    #[error("cannot delete primary bot '{0}'")]
+    CannotDeletePrimary(String),
 }
 
 pub type BotResult<T> = Result<T, BotError>;
@@ -185,12 +188,72 @@ impl BotManager {
         Ok(updated)
     }
 
-    pub async fn delete_bot(&self, id: &str) -> BotResult<bool> {
-        let deleted = self.db.delete_bot(id).await?;
-        if deleted {
-            self.emit_roster_updated().await;
+    /// Deletes a bot in the requested mode. Archive soft-deletes the bot
+    /// and archives its messages; Complete permanently removes the bot,
+    /// all of its messages, and its memories. The primary bot cannot be
+    /// deleted in either mode.
+    pub async fn delete_bot(
+        &self,
+        bot_id: &str,
+        mode: BotDeleteMode,
+    ) -> BotResult<DeleteBotResponse> {
+        let Some(bot) = self.db.get_bot(bot_id).await? else {
+            return Err(BotError::NotFound(bot_id.to_string()));
+        };
+        if bot.is_primary || bot.role == BotRole::Primary {
+            return Err(BotError::CannotDeletePrimary(bot_id.to_string()));
         }
-        Ok(deleted)
+        let archived_messages = match mode {
+            BotDeleteMode::Archive => self.db.archive_bot(bot_id).await,
+            BotDeleteMode::Complete => self.db.hard_delete_bot(bot_id).await,
+        }
+        .map_err(|err| match err {
+            StoreError::CannotDeletePrimary(id) => BotError::CannotDeletePrimary(id),
+            other => BotError::Store(other),
+        })?;
+        self.emit_roster_updated().await;
+        Ok(DeleteBotResponse {
+            bot_id: bot_id.to_string(),
+            mode,
+            archived_messages,
+        })
+    }
+
+    /// Returns the soft-deleted (archived) bots with archived-message counts.
+    pub async fn list_archived_bots(&self) -> BotResult<Vec<ArchivedBotSummary>> {
+        Ok(self.db.list_archived_bots().await?)
+    }
+
+    /// Permanently deletes an archived bot regardless of its deleted_at
+    /// stamp. The primary bot still cannot be hard-deleted.
+    pub async fn delete_archived_bot(&self, bot_id: &str) -> BotResult<DeleteBotResponse> {
+        let archived_messages = self
+            .db
+            .hard_delete_bot(bot_id)
+            .await
+            .map_err(|err| match err {
+                StoreError::CannotDeletePrimary(id) => BotError::CannotDeletePrimary(id),
+                StoreError::NotFound(_) => BotError::NotFound(bot_id.to_string()),
+                other => BotError::Store(other),
+            })?;
+        self.emit_roster_updated().await;
+        Ok(DeleteBotResponse {
+            bot_id: bot_id.to_string(),
+            mode: BotDeleteMode::Complete,
+            archived_messages,
+        })
+    }
+
+    /// Emits the current roster as a persisted `BotRosterUpdated` event,
+    /// without any roster mutation having occurred.
+    ///
+    /// Used once at daemon startup so a client that connects late (with a
+    /// cursor already past the last mutation event) still learns the up-
+    /// to-date roster from replay instead of showing a stale or empty list.
+    /// An empty database emits an empty roster on purpose: "no bots" is a
+    /// definitive answer the client can render, distinct from "not loaded yet".
+    pub async fn emit_current_roster(&self) {
+        self.emit_roster_updated().await;
     }
 
     async fn emit_roster_updated(&self) {
