@@ -1,0 +1,48 @@
+{
+  "events": [
+    {
+      "t": 0.2,
+      "type": "tap",
+      "x": 28,
+      "y": 32
+    },
+    {
+      "t": 0.45,
+      "type": "key",
+      "name": "k",
+      "cmd": true
+    },
+    {
+      "t": 0.75,
+      "type": "tap",
+      "x": 620,
+      "y": 42
+    },
+    {
+      "t": 1,
+      "type": "key",
+      "name": "Down"
+    },
+    {
+      "t": 1.2,
+      "type": "key",
+      "name": "Down"
+    },
+    {
+      "t": 1.4,
+      "type": "key",
+      "name": "Down"
+    },
+    {
+      "t": 1.6,
+      "type": "key",
+      "name": "Up"
+    },
+    {
+      "t": 1.95,
+      "type": "move",
+      "x": 620,
+      "y": 42
+    }
+  ]
+}

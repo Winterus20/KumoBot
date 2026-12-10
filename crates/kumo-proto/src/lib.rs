@@ -27,8 +27,7 @@ mod tests {
     use ts_rs::{Config, TS};
 
     fn generated_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../apps/kumo-ui/src/generated")
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../apps/kumo-ui/src/generated")
     }
 
     #[test]
@@ -66,8 +65,7 @@ mod tests {
         UpdateBotRequest::export_all(&cfg).unwrap();
 
         HealthResponse::export_all(&cfg).unwrap();
-        SessionSummary::export_all(&cfg).unwrap();
-        CreateSessionRequest::export_all(&cfg).unwrap();
+        ClearChatResponse::export_all(&cfg).unwrap();
         MessageRole::export_all(&cfg).unwrap();
         ToolCallDto::export_all(&cfg).unwrap();
         MessageDto::export_all(&cfg).unwrap();
@@ -141,9 +139,8 @@ mod tests {
 
         let json_value_path = out_dir.join("serde_json").join("JsonValue.ts");
         if json_value_path.exists() {
-            index_lines.push(
-                "export type { JsonValue } from \"./serde_json/JsonValue\";".to_string(),
-            );
+            index_lines
+                .push("export type { JsonValue } from \"./serde_json/JsonValue\";".to_string());
         }
         index_lines.push(String::new());
 
@@ -155,7 +152,6 @@ mod tests {
     fn round_trip_events_and_hooks() {
         let approval = ApprovalRequest {
             id: "apr_01".into(),
-            session_id: Some("sess_01".into()),
             bot_id: Some("bot_primary".into()),
             kind: ApprovalKind::ShellExec,
             summary: "Run cargo test".into(),
@@ -168,7 +164,7 @@ mod tests {
 
         let envelope = EventEnvelope {
             event_id: 42,
-            session_id: Some("sess_01".into()),
+            bot_id: Some("bot_primary".into()),
             kind: EventKind::ApprovalRequested {
                 approval: approval.clone(),
             },

@@ -1,8 +1,8 @@
 use anyhow::Result;
 use kumo_proto::ProviderTestRequest;
 
-use crate::ProvidersCmd;
 use crate::client::KumoHttpClient;
+use crate::ProvidersCmd;
 
 pub(crate) async fn handle_providers(
     client: &KumoHttpClient,

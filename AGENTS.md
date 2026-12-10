@@ -20,6 +20,9 @@ Tüm ajanlar için tek bağlayıcı kural kaynağıdır. Uzun vadeli hafıza `br
 - **Luau Isolation:** Her eklenti kendi izole `mlua::Lua` VM/aktöründe çalışır (`sandbox(true)`, bellek/CPU limiti); VM Tokio task'ları arasında paylaşılmaz.
 - **External Gate & SSOT:** Harici araç/CLI ajanları yalnızca standart stdio JSON-RPC 2.0 (`MCP`/`ACP`) kullanır; istemciler `kumod` üzerindeki `event_id` cursor ve idempotent `approval_id`/`action_id` uçlarını izler.
 
+## Frontend Skill Kuralı
+- `apps/kumo-ui` altında herhangi bir frontend değişikliği yapmadan **önce** şu 4 skill'i tek tek yükle ve kurallarına uy: `frontend-design`, `vercel-react-best-practices`, `web-design-guidelines`, `ui-ux-pro-max` (kaynak: `.agents/skills/`).
+
 ## Komutlar (Windows PowerShell 5.1)
 PowerShell 5.1'de `;` kullanın ve `$LASTEXITCODE` kontrol edin.
 ```powershell

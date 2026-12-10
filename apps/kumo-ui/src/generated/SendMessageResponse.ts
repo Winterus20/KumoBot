@@ -3,4 +3,4 @@
 /**
  * Acknowledgement returned when a turn is accepted by the agent loop.
  */
-export type SendMessageResponse = { session_id: string, user_message_id: string, turn_id: string, accepted: boolean, };
+export type SendMessageResponse = { bot_id: string, user_message_id: string, turn_id: string, accepted: boolean, };

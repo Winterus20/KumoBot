@@ -48,7 +48,8 @@ mod tests {
     use kumo_store::Db;
 
     fn temp_vault_path(label: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("kumo_vault_{label}_{}", Uuid::new_v4().simple()));
+        let dir =
+            std::env::temp_dir().join(format!("kumo_vault_{label}_{}", Uuid::new_v4().simple()));
         let path = dir.join("vault.json");
         (dir, path)
     }
@@ -72,7 +73,10 @@ mod tests {
         // Reopen without passing explicit key — reads auto-generated keyfile
         let reopened = Vault::open(&vault_path, None).unwrap();
         assert_eq!(
-            reopened.get_secret("telegram_bot_token").unwrap().as_deref(),
+            reopened
+                .get_secret("telegram_bot_token")
+                .unwrap()
+                .as_deref(),
             Some("123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11")
         );
 
@@ -145,7 +149,11 @@ mod tests {
     #[test]
     fn vault_prevents_recursive_template_expansion() {
         let (dir, vault_path) = temp_vault_path("norecurse");
-        let vault = Vault::open(&vault_path, Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")).unwrap();
+        let vault = Vault::open(
+            &vault_path,
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"),
+        )
+        .unwrap();
         vault
             .set_secret(SetVaultKeyRequest {
                 key_name: "outer".into(),
@@ -177,7 +185,6 @@ mod tests {
 
         let apr = gate
             .request_approval(
-                Some("sess_1".into()),
                 Some("bot_1".into()),
                 ApprovalKind::ShellExec,
                 "Run cargo test".into(),
@@ -225,7 +232,10 @@ mod tests {
         // Exactly 2 events in DB: 1 ApprovalRequested + 1 ApprovalResolved
         let events = db.events_since(0, None).await.unwrap();
         assert_eq!(events.len(), 2);
-        assert!(matches!(events[0].kind, EventKind::ApprovalRequested { .. }));
+        assert!(matches!(
+            events[0].kind,
+            EventKind::ApprovalRequested { .. }
+        ));
         assert!(matches!(events[1].kind, EventKind::ApprovalResolved { .. }));
     }
 }

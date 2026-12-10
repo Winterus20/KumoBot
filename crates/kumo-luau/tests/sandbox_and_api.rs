@@ -49,7 +49,11 @@ impl MockHostBridge {
 
 #[async_trait]
 impl LuauHostBridge for MockHostBridge {
-    async fn kv_get(&self, plugin_id: &str, key: &str) -> kumo_luau::Result<Option<serde_json::Value>> {
+    async fn kv_get(
+        &self,
+        plugin_id: &str,
+        key: &str,
+    ) -> kumo_luau::Result<Option<serde_json::Value>> {
         let state = self.state.lock().unwrap();
         Ok(state
             .kv
@@ -107,7 +111,7 @@ impl LuauHostBridge for MockHostBridge {
             scope: item.scope.unwrap_or_else(|| format!("plugin:{plugin_id}")),
             kind: item.kind,
             content: item.content,
-            source_session_id: item.source_session_id,
+            pinned: false,
             created_at: "2026-12-07T00:00:00Z".to_string(),
             updated_at: "2026-12-07T00:00:00Z".to_string(),
         };
@@ -169,9 +173,11 @@ impl LuauHostBridge for MockHostBridge {
 
     async fn log(&self, plugin_id: &str, level: &str, message: &str) -> kumo_luau::Result<()> {
         let mut state = self.state.lock().unwrap();
-        state
-            .logs
-            .push((plugin_id.to_string(), level.to_string(), message.to_string()));
+        state.logs.push((
+            plugin_id.to_string(),
+            level.to_string(),
+            message.to_string(),
+        ));
         Ok(())
     }
 }
@@ -587,11 +593,7 @@ end)
             req.headers.get("Authorization").map(String::as_str),
             Some("Bearer {{secret:foo}}")
         );
-        assert!(req
-            .body
-            .as_deref()
-            .unwrap_or("")
-            .contains("{{secret:foo}}"));
+        assert!(req.body.as_deref().unwrap_or("").contains("{{secret:foo}}"));
     }
 
     actor.shutdown().await.unwrap();
@@ -646,11 +648,15 @@ end)
         .expect("actor should load");
 
     assert!(matches!(
-        actor.invoke_tool("try_kv_write", serde_json::json!({})).await,
+        actor
+            .invoke_tool("try_kv_write", serde_json::json!({}))
+            .await,
         Err(LuauError::PermissionDenied(_))
     ));
     assert!(matches!(
-        actor.invoke_tool("try_mem_write", serde_json::json!({})).await,
+        actor
+            .invoke_tool("try_mem_write", serde_json::json!({}))
+            .await,
         Err(LuauError::PermissionDenied(_))
     ));
     assert!(matches!(
@@ -761,7 +767,10 @@ end)
 
     // Override hook check
     let ctx_decision = actor
-        .invoke_hook(HookPoint::OnContextBuild, serde_json::json!({ "msg": "hi" }))
+        .invoke_hook(
+            HookPoint::OnContextBuild,
+            serde_json::json!({ "msg": "hi" }),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -773,7 +782,10 @@ end)
 
     // Block vs Continue hook check
     let blocked = actor
-        .invoke_hook(HookPoint::OnBeforeTool, serde_json::json!({ "tool": "forbidden" }))
+        .invoke_hook(
+            HookPoint::OnBeforeTool,
+            serde_json::json!({ "tool": "forbidden" }),
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -783,14 +795,20 @@ end)
         }
     );
     let allowed = actor
-        .invoke_hook(HookPoint::OnBeforeTool, serde_json::json!({ "tool": "safe" }))
+        .invoke_hook(
+            HookPoint::OnBeforeTool,
+            serde_json::json!({ "tool": "safe" }),
+        )
         .await
         .unwrap();
     assert_eq!(allowed, HookDecision::Continue);
 
     // on_turn_end writes KV + Memory
     let turn_end = actor
-        .invoke_hook(HookPoint::OnTurnEnd, serde_json::json!({ "turn_id": "t_42" }))
+        .invoke_hook(
+            HookPoint::OnTurnEnd,
+            serde_json::json!({ "turn_id": "t_42" }),
+        )
         .await
         .unwrap();
     assert_eq!(turn_end, HookDecision::Continue);
@@ -942,7 +960,10 @@ end)
     let panel = actor_a.render_panel("all-blocks", None).await.unwrap();
     assert_eq!(panel.blocks.len(), 4);
     assert!(matches!(&panel.blocks[0], UiBlock::Markdown { .. }));
-    assert!(matches!(&panel.blocks[1], UiBlock::List { ordered: true, .. }));
+    assert!(matches!(
+        &panel.blocks[1],
+        UiBlock::List { ordered: true, .. }
+    ));
     assert!(matches!(&panel.blocks[2], UiBlock::Table { .. }));
     assert!(matches!(&panel.blocks[3], UiBlock::Form { action_id, .. } if action_id == "save"));
 

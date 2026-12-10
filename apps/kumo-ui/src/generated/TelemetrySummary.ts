@@ -22,4 +22,4 @@ quota: QuotaSummary | null,
  * Per-provider breakdown (quota windows, token totals, wallet and today's
  * request count). Defaults to empty so older payloads stay readable.
  */
-providers: Array<ProviderUsageSummary>, active_sessions: number, active_plugins: number, };
+providers: Array<ProviderUsageSummary>, active_bots: number, active_plugins: number, };

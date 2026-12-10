@@ -3,4 +3,4 @@
 /**
  * Daemon health check response.
  */
-export type HealthResponse = { status: string, version: string, uptime_secs: number, active_sessions: number, active_plugins: number, };
+export type HealthResponse = { status: string, version: string, uptime_secs: number, active_bots: number, active_plugins: number, };

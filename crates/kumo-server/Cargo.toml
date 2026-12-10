@@ -3,7 +3,7 @@ name = "kumo-server"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Axum HTTP + WebSocket API server and static UI hosting for KumoBot"
+description = "Axum HTTP + WebSocket API server for KumoBot"
 
 [dependencies]
 kumo-proto = { workspace = true }

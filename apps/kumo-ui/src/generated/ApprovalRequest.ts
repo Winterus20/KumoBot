@@ -6,4 +6,4 @@ import type { JsonValue } from "./serde_json/JsonValue";
 /**
  * Persisted approval gate item synchronized across all clients.
  */
-export type ApprovalRequest = { id: string, session_id: string | null, bot_id: string | null, kind: ApprovalKind, summary: string, payload: JsonValue, status: ApprovalStatus, decided_by: string | null, decided_at: string | null, created_at: string, };
+export type ApprovalRequest = { id: string, bot_id: string | null, kind: ApprovalKind, summary: string, payload: JsonValue, status: ApprovalStatus, decided_by: string | null, decided_at: string | null, created_at: string, };

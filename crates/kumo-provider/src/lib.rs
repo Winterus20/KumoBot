@@ -14,24 +14,24 @@ mod openai;
 pub mod pricing;
 mod types;
 
-pub use anthropic::{AnthropicProvider, AnthropicSseParser, build_anthropic_request_body};
+pub use anthropic::{build_anthropic_request_body, AnthropicProvider, AnthropicSseParser};
 pub use auth_probe::{antigravity_signed_in, opencode_lists_models};
 pub use catalog::{
-    DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_OPENAI_BASE_URL, TOKENHARBOR_ANTHROPIC_BASE_URL,
-    TOKENHARBOR_OPENAI_BASE_URL, build_provider_catalog, build_tokenharbor_provider,
-    find_first_secret, is_external_provider, resolve_cli_binary, resolve_context_window,
-    resolve_models_base_url,     vault_candidates_for_provider,
+    build_provider_catalog, build_tokenharbor_provider, find_first_secret, is_external_provider,
+    resolve_cli_binary, resolve_context_window, resolve_models_base_url,
+    vault_candidates_for_provider, DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_OPENAI_BASE_URL,
+    TOKENHARBOR_ANTHROPIC_BASE_URL, TOKENHARBOR_OPENAI_BASE_URL,
 };
 pub use login::{login_rail_allowed, setup_step_after_install, ProviderLoginManager};
 #[cfg(feature = "test-util")]
 pub use mock::{MockProvider, MockTurn};
 pub use openai::{
-    OpenAiCompatProvider, OpenAiSseParser, build_openai_request_body, fetch_openai_models,
-    infer_api_model_efforts,
+    build_openai_request_body, fetch_openai_models, infer_api_model_efforts, OpenAiCompatProvider,
+    OpenAiSseParser,
 };
 pub use pricing::{
-    ModelPrice, NormalizedUsage, UsageAccounting, estimate_cost, normalize_inclusive_both,
-    normalize_usage, price_for,
+    estimate_cost, normalize_inclusive_both, normalize_usage, price_for, ModelPrice,
+    NormalizedUsage, UsageAccounting,
 };
 pub use types::{
     ChatMessage, ChatToolDef, ExternalToolProvider, ModelProvider, ProviderError,
@@ -82,7 +82,6 @@ pub fn shared_client() -> &'static reqwest::Client {
         }
     })
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -289,42 +288,40 @@ mod tests {
             wire_protocol: Some(WireProtocol::Anthropic),
             ..Default::default()
         };
-        let anth_p = build_tokenharbor_provider(
-            "thk_live_test".into(),
-            None,
-            Some(&anthropic_cfg),
-        );
+        let anth_p = build_tokenharbor_provider("thk_live_test".into(), None, Some(&anthropic_cfg));
         assert_eq!(anth_p.kind(), ProviderKind::TokenHarbor);
         assert_eq!(anth_p.name(), "tokenharbor");
 
         let seen_auth = Arc::new(Mutex::new(None::<String>));
-        let app = Router::new()
-            .route(
-                "/v1/models",
-                get(
-                    |State(auth_slot): State<Arc<Mutex<Option<String>>>>, headers: HeaderMap| async move {
-                        let auth = headers
-                            .get("authorization")
-                            .and_then(|v| v.to_str().ok())
-                            .map(str::to_string);
-                        *auth_slot.lock().unwrap() = auth;
-                        Json(json!({
-                            "data": [
-                                {
-                                    "id": "deepseek-v4.1-flash:free",
-                                    "name": "DeepSeek Flash Free",
-                                    "context_length": 131072
-                                },
-                                {
-                                    "id": "claude-opus-5.5",
-                                    "name": "Claude Opus 5.5"
-                                }
-                            ]
-                        }))
-                    },
-                ),
-            )
-            .with_state(Arc::clone(&seen_auth));
+        let app =
+            Router::new()
+                .route(
+                    "/v1/models",
+                    get(
+                        |State(auth_slot): State<Arc<Mutex<Option<String>>>>,
+                         headers: HeaderMap| async move {
+                            let auth = headers
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_string);
+                            *auth_slot.lock().unwrap() = auth;
+                            Json(json!({
+                                "data": [
+                                    {
+                                        "id": "deepseek-v4.1-flash:free",
+                                        "name": "DeepSeek Flash Free",
+                                        "context_length": 131072
+                                    },
+                                    {
+                                        "id": "claude-opus-5.5",
+                                        "name": "Claude Opus 5.5"
+                                    }
+                                ]
+                            }))
+                        },
+                    ),
+                )
+                .with_state(Arc::clone(&seen_auth));
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

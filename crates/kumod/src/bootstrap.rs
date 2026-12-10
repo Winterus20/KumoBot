@@ -13,8 +13,8 @@ use kumo_agent::AgentLoop;
 use kumo_bots::BotManager;
 use kumo_external::ExternalAgentManager;
 use kumo_hooks::PluginManager;
-use kumo_memory::{MemoryConfig, MemoryEngine};
 use kumo_mcp::McpManager;
+use kumo_memory::{MemoryConfig, MemoryEngine};
 use kumo_security::{ApprovalGate, Vault};
 use kumo_server::AppState;
 use kumo_store::Db;
@@ -65,10 +65,7 @@ pub async fn bootstrap_state(
     // `running` row never masquerades as live work.
     match db.reconcile_interrupted_turns().await {
         Ok(0) => {}
-        Ok(closed) => info!(
-            closed,
-            "closed turns interrupted by the previous shutdown"
-        ),
+        Ok(closed) => info!(closed, "closed turns interrupted by the previous shutdown"),
         Err(err) => warn!(error = %err, "failed to reconcile interrupted turns"),
     }
 
@@ -171,8 +168,6 @@ pub async fn bootstrap_state(
         }
     }
 
-    let ui_dist_dir = opts.ui_dist.clone().filter(|p| p.is_dir());
-
     let mut server_limits = opts.server_limits();
     server_limits.allowed_origins = opts.allowed_origins();
 
@@ -192,7 +187,6 @@ pub async fn bootstrap_state(
         provider_login: kumo_provider::ProviderLoginManager::new(vault),
         event_tx,
         started_at: Instant::now(),
-        ui_dist_dir,
         server_limits,
     };
 
@@ -231,7 +225,6 @@ mod tests {
             port: 0,
             data_dir,
             plugins_dir,
-            ui_dist: None,
             workspace_dir: root.clone(),
             auto_approve_builtin_plugins: true,
             master_key: Some("kumod-test-master-key".to_string()),
@@ -243,7 +236,10 @@ mod tests {
         // `ensure_default_primary` no longer auto-creates a bot on an empty
         // database, so a fresh bootstrap starts with no bots.
         let bots = daemon.state.bot_manager.list_bots().await.unwrap();
-        assert!(bots.is_empty(), "fresh bootstrap must not auto-create a bot");
+        assert!(
+            bots.is_empty(),
+            "fresh bootstrap must not auto-create a bot"
+        );
         assert_ne!(daemon.addr.port(), 0);
 
         daemon.shutdown().await.expect("graceful shutdown");

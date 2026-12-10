@@ -11,32 +11,32 @@ use std::time::Duration;
 
 use chrono::Utc;
 use kumo_proto::{
-    AcpPreset, ApprovalKind, ApprovalStatus, BotProfile, BotRole, CreateSessionRequest,
-    EventEnvelope, EventKind, HookDecision, HookPoint, MessageRole, ProviderConfig,
-    ProviderKind, SendMessageResponse, ToolCallDto,
+    AcpPreset, ApprovalKind, ApprovalStatus, BotProfile, BotRole, EventEnvelope, EventKind,
+    HookDecision, HookPoint, MessageRole, ProviderConfig, ProviderKind, SendMessageResponse,
+    ToolCallDto,
 };
 use serde_json::json;
 use thiserror::Error;
-use tokio::sync::{Notify, broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, Notify};
 use uuid::Uuid;
 
 use kumo_bots::{
-    BotError, BotManager, format_roster_update, primary_management_tool_defs, validate_delegation,
+    format_roster_update, primary_management_tool_defs, validate_delegation, BotError, BotManager,
 };
 use kumo_external::{ExternalAgentEvent, ExternalAgentManager};
 use kumo_hooks::{HookError, PluginManager};
 use kumo_memory::{MemoryEngine, MemoryError};
 use kumo_provider::{
-    AnthropicProvider, ChatMessage, ChatToolDef, DEFAULT_ANTHROPIC_BASE_URL,
-    DEFAULT_OPENAI_BASE_URL, ExternalToolProvider, ModelProvider, OpenAiCompatProvider,
-    ProviderError, ProviderRequest, ProviderStreamChunk, StreamAccumulator,
-    TOKENHARBOR_OPENAI_BASE_URL, ToolChoice, build_tokenharbor_provider, estimate_cost,
-    fetch_openai_models, is_external_provider, resolve_context_window,
+    build_tokenharbor_provider, estimate_cost, fetch_openai_models, is_external_provider,
+    resolve_context_window, AnthropicProvider, ChatMessage, ChatToolDef, ExternalToolProvider,
+    ModelProvider, OpenAiCompatProvider, ProviderError, ProviderRequest, ProviderStreamChunk,
+    StreamAccumulator, ToolChoice, DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_OPENAI_BASE_URL,
+    TOKENHARBOR_OPENAI_BASE_URL,
 };
 use kumo_security::{ApprovalGate, SecurityError, Vault};
 use kumo_store::{Db, NewMessage, QuotaObservation, QuotaView, StoreError, UsageRecord};
 
-use self::usage_meter::{MeterSource, TurnUsage, UsageMeterConfig, build_usage_meter_update};
+use self::usage_meter::{build_usage_meter_update, MeterSource, TurnUsage, UsageMeterConfig};
 
 pub use tools::{
     builtin_tool_defs, resolve_workspace_path, validate_tool_args, validate_tool_args_for,
@@ -52,7 +52,7 @@ pub struct AgentConfig {
     pub enable_prompt_cache: bool,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
-    /// Upper bound on how long a turn may wait for the per-session lock before failing.
+    /// Upper bound on how long a turn may wait for the per-bot lock before failing.
     pub turn_lock_timeout: Duration,
     /// Default upper bound on a single non-shell tool call (filesystem, memory, plugin, MCP).
     ///
@@ -122,8 +122,6 @@ pub enum AgentError {
     Provider(#[from] ProviderError),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("session '{0}' not found")]
-    SessionNotFound(String),
     #[error("bot '{0}' not found")]
     BotNotFound(String),
     #[error("missing API key '{0}' in Vault for provider")]
@@ -134,9 +132,9 @@ pub enum AgentError {
     BlockedByHook { hook: String, reason: String },
     #[error("infinite-loop breaker tripped: {0}")]
     LoopBroken(String),
-    #[error("session '{session_id}' stayed locked for {waited:?}; another turn is still running")]
-    SessionBusy { session_id: String, waited: Duration },
-    #[error("bot_delegate cannot target the calling session '{0}'")]
+    #[error("bot '{bot_id}' stayed locked for {waited:?}; another turn is still running")]
+    BotBusy { bot_id: String, waited: Duration },
+    #[error("bot_delegate cannot target the calling bot '{0}'")]
     DelegationToSelf(String),
     #[error("response truncated by the provider (stop_reason={stop_reason})")]
     Truncated { stop_reason: String },
@@ -175,7 +173,7 @@ impl CancelToken {
 
 #[derive(Clone)]
 struct TurnContext {
-    session_id: String,
+    bot_id: String,
     bot: BotProfile,
     turn_id: String,
     delegation_depth: u32,
@@ -193,7 +191,7 @@ enum InterruptCause {
 }
 
 struct ActiveTurnGuard {
-    session_id: String,
+    bot_id: String,
     turn_id: String,
     active_cancels: Arc<Mutex<HashMap<String, (String, CancelToken)>>>,
 }
@@ -201,9 +199,9 @@ struct ActiveTurnGuard {
 impl Drop for ActiveTurnGuard {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.active_cancels.lock() {
-            if let Some((active_turn_id, _)) = guard.get(&self.session_id) {
+            if let Some((active_turn_id, _)) = guard.get(&self.bot_id) {
                 if active_turn_id == &self.turn_id {
-                    guard.remove(&self.session_id);
+                    guard.remove(&self.bot_id);
                 }
             }
         }
@@ -224,13 +222,13 @@ struct AgentLoopInner {
     external_agents: RwLock<Option<ExternalAgentManager>>,
     custom_providers: RwLock<HashMap<String, Arc<dyn ModelProvider>>>,
     system_updates: Mutex<HashMap<String, VecDeque<String>>>,
-    /// Per-session model-route overrides written by `switch_model` (and by
+    /// Per-bot model-route overrides written by `switch_model` (and by
     /// the host exhaustion reroute in `prepare_turn`). A stored copy of the
     /// bot profile with provider/model/base_url replaced; the system prompt
     /// prefix is never touched, exactly like `system_updates`.
-    session_routes: Mutex<HashMap<String, BotProfile>>,
+    bot_routes: Mutex<HashMap<String, BotProfile>>,
     active_cancels: Arc<Mutex<HashMap<String, (String, CancelToken)>>>,
-    session_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    bot_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 /// Core agent state-machine turn loop.
@@ -267,9 +265,9 @@ impl AgentLoop {
                 external_agents: RwLock::new(None),
                 custom_providers: RwLock::new(HashMap::new()),
                 system_updates: Mutex::new(HashMap::new()),
-                session_routes: Mutex::new(HashMap::new()),
+                bot_routes: Mutex::new(HashMap::new()),
                 active_cancels: Arc::new(Mutex::new(HashMap::new())),
-                session_locks: Mutex::new(HashMap::new()),
+                bot_locks: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -294,32 +292,32 @@ impl AgentLoop {
     }
 
     /// Enqueues a `<system-update>` notification to be appended at the tail of the next LLM
-    /// request for `session_id` (preserving the fixed system prompt prefix for prompt cache).
-    pub fn push_system_update(&self, session_id: &str, text: impl Into<String>) {
+    /// request for `bot_id` (preserving the fixed system prompt prefix for prompt cache).
+    pub fn push_system_update(&self, bot_id: &str, text: impl Into<String>) {
         if let Ok(mut guard) = self.inner.system_updates.lock() {
             guard
-                .entry(session_id.to_string())
+                .entry(bot_id.to_string())
                 .or_default()
                 .push_back(text.into());
         }
     }
 
-    /// Returns the stored route override for `session_id`, if one was written
+    /// Returns the stored route override for `bot_id`, if one was written
     /// by `switch_model` or by the host exhaustion reroute.
-    fn session_route(&self, session_id: &str) -> Option<BotProfile> {
+    fn bot_route(&self, bot_id: &str) -> Option<BotProfile> {
         self.inner
-            .session_routes
+            .bot_routes
             .lock()
             .ok()
-            .and_then(|guard| guard.get(session_id).cloned())
+            .and_then(|guard| guard.get(bot_id).cloned())
     }
 
-    /// Stores a route override for `session_id`. The override is a copy of a
+    /// Stores a route override for `bot_id`. The override is a copy of a
     /// bot profile with only provider/model/base_url/provider_config changed;
     /// callers must not mutate its system prompt (prompt-cache prefix).
-    fn set_session_route(&self, session_id: &str, bot: BotProfile) {
-        if let Ok(mut guard) = self.inner.session_routes.lock() {
-            guard.insert(session_id.to_string(), bot);
+    fn set_bot_route(&self, bot_id: &str, bot: BotProfile) {
+        if let Ok(mut guard) = self.inner.bot_routes.lock() {
+            guard.insert(bot_id.to_string(), bot);
         }
     }
     /// Replaces the queued `usage_meter` block (or appends one if none is queued), so a
@@ -328,16 +326,12 @@ impl AgentLoop {
     /// Only blocks tagged `type="usage_meter"` are touched; every other queued update
     /// keeps its order and is untouched. `push_system_update` keeps its append-only
     /// semantics for all other callers.
-    pub(crate) fn replace_usage_meter_update(
-        &self,
-        session_id: &str,
-        block: impl Into<String>,
-    ) {
+    pub(crate) fn replace_usage_meter_update(&self, bot_id: &str, block: impl Into<String>) {
         let block = block.into();
         let Ok(mut guard) = self.inner.system_updates.lock() else {
             return;
         };
-        let queue = guard.entry(session_id.to_string()).or_default();
+        let queue = guard.entry(bot_id.to_string()).or_default();
         if block.is_empty() {
             queue.retain(|existing| !is_usage_meter_block(existing));
             return;
@@ -355,7 +349,10 @@ impl AgentLoop {
     /// Best-effort: any store failure yields no quota lines, never an error.
     async fn latest_quota_views_for_bot(&self, bot: &BotProfile) -> Vec<QuotaView> {
         let obs = match rail_target_for_bot(bot) {
-            Some(target) => self.latest_quota_observations_for_rail(target.rail_id).await,
+            Some(target) => {
+                self.latest_quota_observations_for_rail(target.rail_id)
+                    .await
+            }
             None => self
                 .inner
                 .db
@@ -366,42 +363,32 @@ impl AgentLoop {
         obs.iter().map(QuotaView::from).collect()
     }
     /// Records the turn's usage (already persisted by the caller) and refreshes the meter.
-    async fn push_usage_meter(
-        &self,
-        session_id: &str,
-        turn: &TurnUsage,
-        quota: &[QuotaView],
-    ) {
+    async fn push_usage_meter(&self, bot_id: &str, turn: &TurnUsage, quota: &[QuotaView]) {
         if !self.inner.config.usage_meter.enabled {
             return;
         }
         let totals = self
             .inner
             .db
-            .get_usage_totals_for_session(session_id)
+            .get_usage_totals_for_bot(bot_id)
             .await
             .unwrap_or_default();
-        let block = build_usage_meter_update(
-            turn,
-            &totals,
-            quota,
-            &self.inner.config.usage_meter,
-        );
-        self.replace_usage_meter_update(session_id, block);
+        let block = build_usage_meter_update(turn, &totals, quota, &self.inner.config.usage_meter);
+        self.replace_usage_meter_update(bot_id, block);
     }
 
-    /// Signals an active turn on `session_id` to cancel immediately.
-    pub fn cancel_session(&self, session_id: &str) -> bool {
+    /// Signals an active turn on `bot_id` to cancel immediately.
+    pub fn cancel_turn(&self, bot_id: &str) -> bool {
         let mut any = false;
         if let Ok(guard) = self.inner.active_cancels.lock() {
-            if let Some((_, token)) = guard.get(session_id) {
+            if let Some((_, token)) = guard.get(bot_id) {
                 token.cancel();
                 any = true;
             }
         }
         if let Ok(guard) = self.inner.external_agents.read() {
             if let Some(mgr) = guard.as_ref() {
-                if mgr.cancel_session(session_id) {
+                if mgr.cancel_turn(bot_id) {
                     any = true;
                 }
             }
@@ -409,7 +396,23 @@ impl AgentLoop {
         any
     }
 
-    pub fn active_session_count(&self) -> u32 {
+    /// Whether a turn is currently active (holding a cancellation token) on `bot_id`.
+    pub fn is_turn_active(&self, bot_id: &str) -> bool {
+        self.inner
+            .active_cancels
+            .lock()
+            .map(|guard| guard.contains_key(bot_id))
+            .unwrap_or(false)
+    }
+
+    /// Flushes durable facts from `bot_id`'s chat into the bot's long-term memories via the
+    /// memory engine. Returns how many new facts were inserted. Used by chat clear,
+    /// which archives the messages right after flushing.
+    pub async fn flush_bot_facts(&self, bot_id: &str) -> AgentResult<u32> {
+        Ok(self.inner.memory.flush_bot_facts(bot_id).await?)
+    }
+
+    pub fn active_turn_count(&self) -> u32 {
         self.inner
             .active_cancels
             .lock()
@@ -420,46 +423,45 @@ impl AgentLoop {
     /// Runs a complete user turn to completion and returns `SendMessageResponse`.
     pub async fn run_turn(
         &self,
-        session_id: &str,
+        bot_id: &str,
         user_text: &str,
     ) -> AgentResult<SendMessageResponse> {
-        self.run_turn_with_options(session_id, user_text, None, 0)
-            .await
+        self.run_turn_with_options(bot_id, user_text, 0).await
     }
 
-    /// Runs a complete user turn with an optional bot override and delegation depth.
+    /// Runs a complete user turn for `bot_id` (the bot is the chat) at a delegation depth.
     pub async fn run_turn_with_options(
         &self,
-        session_id: &str,
+        bot_id: &str,
         user_text: &str,
-        bot_id_override: Option<&str>,
         delegation_depth: u32,
     ) -> AgentResult<SendMessageResponse> {
-        let session_lock = self.session_mutex(session_id);
-        let _seq_guard = self.acquire_session_lock(session_lock, session_id).await?;
+        let bot_lock = self.bot_mutex(bot_id);
+        let _seq_guard = self.acquire_bot_lock(bot_lock, bot_id).await?;
 
-        let (bot, user_msg_id, turn_id, cancel) = self
-            .prepare_turn(session_id, user_text, bot_id_override)
-            .await?;
+        let (bot, user_msg_id, turn_id, cancel) = self.prepare_turn(bot_id, user_text).await?;
 
         let _active_guard = ActiveTurnGuard {
-            session_id: session_id.to_string(),
+            bot_id: bot_id.to_string(),
             turn_id: turn_id.clone(),
             active_cancels: Arc::clone(&self.inner.active_cancels),
         };
 
-        self.execute_turn_loop(TurnContext {
-            session_id: session_id.to_string(),
-            bot,
-            turn_id: turn_id.clone(),
-            delegation_depth,
-            cancel,
-            route_switches: Arc::new(Mutex::new(0)),
-        }, user_text)
+        self.execute_turn_loop(
+            TurnContext {
+                bot_id: bot_id.to_string(),
+                bot,
+                turn_id: turn_id.clone(),
+                delegation_depth,
+                cancel,
+                route_switches: Arc::new(Mutex::new(0)),
+            },
+            user_text,
+        )
         .await?;
 
         Ok(SendMessageResponse {
-            session_id: session_id.to_string(),
+            bot_id: bot_id.to_string(),
             user_message_id: user_msg_id,
             turn_id,
             accepted: true,
@@ -470,30 +472,24 @@ impl AgentLoop {
     /// and returns `SendMessageResponse` immediately for non-blocking HTTP streaming.
     pub async fn start_turn(
         &self,
-        session_id: &str,
+        bot_id: &str,
         user_text: &str,
-        bot_id_override: Option<String>,
     ) -> AgentResult<SendMessageResponse> {
-        let session_lock = self.session_mutex(session_id);
-        let (bot, user_msg_id, turn_id, cancel) = self
-            .prepare_turn(session_id, user_text, bot_id_override.as_deref())
-            .await?;
+        let bot_lock = self.bot_mutex(bot_id);
+        let (bot, user_msg_id, turn_id, cancel) = self.prepare_turn(bot_id, user_text).await?;
 
         let agent = self.clone();
-        let sess_owned = session_id.to_string();
+        let bot_owned = bot_id.to_string();
         let user_text_owned = user_text.to_string();
         let turn_id_owned = turn_id.clone();
 
         tokio::spawn(async move {
-            let seq_guard = match agent
-                .acquire_session_lock(session_lock, &sess_owned)
-                .await
-            {
+            let seq_guard = match agent.acquire_bot_lock(bot_lock, &bot_owned).await {
                 Ok(guard) => guard,
                 Err(err) => {
                     agent
                         .emit_persisted_event(
-                            Some(&sess_owned),
+                            Some(&bot_owned),
                             &EventKind::TurnError {
                                 turn_id: turn_id_owned,
                                 error: err.to_string(),
@@ -504,14 +500,14 @@ impl AgentLoop {
                 }
             };
             let _active_guard = ActiveTurnGuard {
-                session_id: sess_owned.clone(),
+                bot_id: bot_owned.clone(),
                 turn_id: turn_id_owned.clone(),
                 active_cancels: Arc::clone(&agent.inner.active_cancels),
             };
             if let Err(err) = agent
                 .execute_turn_loop(
                     TurnContext {
-                        session_id: sess_owned.clone(),
+                        bot_id: bot_owned.clone(),
                         bot,
                         turn_id: turn_id_owned.clone(),
                         delegation_depth: 0,
@@ -525,7 +521,7 @@ impl AgentLoop {
                 if !matches!(err, AgentError::Cancelled(_) | AgentError::LoopBroken(_)) {
                     agent
                         .emit_persisted_event(
-                            Some(&sess_owned),
+                            Some(&bot_owned),
                             &EventKind::TurnError {
                                 turn_id: turn_id_owned,
                                 error: err.to_string(),
@@ -538,41 +534,40 @@ impl AgentLoop {
         });
 
         Ok(SendMessageResponse {
-            session_id: session_id.to_string(),
+            bot_id: bot_id.to_string(),
             user_message_id: user_msg_id,
             turn_id,
             accepted: true,
         })
     }
 
-    fn session_mutex(&self, session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
-        let mut guard = match self.inner.session_locks.lock() {
+    fn bot_mutex(&self, bot_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut guard = match self.inner.bot_locks.lock() {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
         Arc::clone(
             guard
-                .entry(session_id.to_string())
+                .entry(bot_id.to_string())
                 .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
         )
     }
 
-    /// Acquires the per-session turn lock, failing instead of parking forever.
+    /// Acquires the per-bot turn lock, failing instead of parking forever.
     ///
     /// A nested turn (delegation) or a caller that never releases the lock must not be
-    /// able to wedge a session permanently: a lock acquisition is not a cancellation
-    /// checkpoint, so an unbounded `.await` here would be unrecoverable by `cancel_session`.
-    async fn acquire_session_lock(
+    /// able to wedge a bot chat permanently: a lock acquisition is not a cancellation
+    /// checkpoint, so an unbounded `.await` here would be unrecoverable by `cancel_turn`.
+    async fn acquire_bot_lock(
         &self,
-        session_lock: Arc<tokio::sync::Mutex<()>>,
-        session_id: &str,
+        bot_lock: Arc<tokio::sync::Mutex<()>>,
+        bot_id: &str,
     ) -> AgentResult<tokio::sync::OwnedMutexGuard<()>> {
-        match tokio::time::timeout(self.inner.config.turn_lock_timeout, session_lock.lock_owned())
-            .await
+        match tokio::time::timeout(self.inner.config.turn_lock_timeout, bot_lock.lock_owned()).await
         {
             Ok(guard) => Ok(guard),
-            Err(_) => Err(AgentError::SessionBusy {
-                session_id: session_id.to_string(),
+            Err(_) => Err(AgentError::BotBusy {
+                bot_id: bot_id.to_string(),
                 waited: self.inner.config.turn_lock_timeout,
             }),
         }
@@ -580,44 +575,32 @@ impl AgentLoop {
 
     async fn prepare_turn(
         &self,
-        session_id: &str,
+        bot_id: &str,
         user_text: &str,
-        bot_id_override: Option<&str>,
     ) -> AgentResult<(BotProfile, String, String, CancelToken)> {
-        let session = self
-            .inner
-            .db
-            .get_session(session_id)
-            .await?
-            .ok_or_else(|| AgentError::SessionNotFound(session_id.to_string()))?;
-
-        let target_bot_id = bot_id_override.unwrap_or(&session.bot_id);
         let mut bot = self
             .inner
             .db
-            .get_bot(target_bot_id)
+            .get_bot(bot_id)
             .await?
-            .ok_or_else(|| AgentError::BotNotFound(target_bot_id.to_string()))?;
+            .ok_or_else(|| AgentError::BotNotFound(bot_id.to_string()))?;
 
-        // A stored session route (written by `switch_model` in an earlier turn
-        // of this session, or by the host exhaustion reroute below) wins over
-        // the persisted profile. An explicit bot override (delegation) is not
-        // hijacked: the route only ever describes the session's own bot.
-        if bot_id_override.is_none() {
-            if let Some(route) = self.session_route(session_id) {
-                if route.id == bot.id {
-                    bot = route;
-                }
+        // A stored bot route (written by `switch_model` in an earlier turn
+        // of this bot's chat, or by the host exhaustion reroute below) wins over
+        // the persisted profile.
+        if let Some(route) = self.bot_route(bot_id) {
+            if route.id == bot.id {
+                bot = route;
             }
         }
-        bot = self.host_reroute_if_exhausted(session_id, bot).await;
+        bot = self.host_reroute_if_exhausted(bot_id, bot).await;
 
         let user_msg = self
             .inner
             .db
             .append_message(NewMessage {
                 id: None,
-                session_id: session_id.to_string(),
+                bot_id: bot_id.to_string(),
                 role: MessageRole::User,
                 content_text: user_text.to_string(),
                 tool_calls: Vec::new(),
@@ -630,10 +613,9 @@ impl AgentLoop {
         let turn_id = format!("turn_{}", Uuid::new_v4().simple());
         let cancel = CancelToken::default();
         if let Ok(mut guard) = self.inner.active_cancels.lock() {
-            if let Some((_, prev)) = guard.insert(
-                session_id.to_string(),
-                (turn_id.clone(), cancel.clone()),
-            ) {
+            if let Some((_, prev)) =
+                guard.insert(bot_id.to_string(), (turn_id.clone(), cancel.clone()))
+            {
                 prev.cancel();
             }
         }
@@ -647,11 +629,11 @@ impl AgentLoop {
     /// ACP/Copilot runtimes), so the host applies the same policy at turn
     /// start: when the newest quota windows of this bot's rail are exhausted
     /// (remaining <= 5% or used >= size) and another connected rail still has
-    /// a window with room, a session route to that rail's catalog default
-    /// model is stored for this session. Best-effort by construction: every
+    /// a window with room, a bot route to that rail's catalog default
+    /// model is stored for this bot. Best-effort by construction: every
     /// store/catalog failure is logged and the original bot is returned, so
     /// a quota lookup can never block or fail a turn.
-    async fn host_reroute_if_exhausted(&self, session_id: &str, bot: BotProfile) -> BotProfile {
+    async fn host_reroute_if_exhausted(&self, bot_id: &str, bot: BotProfile) -> BotProfile {
         if !is_external_provider(bot.provider) {
             return bot;
         }
@@ -683,22 +665,23 @@ impl AgentLoop {
             routed.provider = target.kind;
             routed.model = target.default_model.to_string();
             routed.base_url = target.default_base_url.map(str::to_string);
-            routed.provider_config = provider_config_for_target(target, bot.provider_config.clone());
-            self.set_session_route(session_id, routed.clone());
+            routed.provider_config =
+                provider_config_for_target(target, bot.provider_config.clone());
+            self.set_bot_route(bot_id, routed.clone());
             self.push_system_update(
-                session_id,
+                bot_id,
                 route_switch_block(&routed, current.rail_id, "host quota reroute"),
             );
             tracing::warn!(
-                session_id = %session_id,
+                bot_id = %bot_id,
                 from_rail = current.rail_id,
                 to_rail = target.rail_id,
-                "quota exhausted: host rerouted session to another rail"
+                "quota exhausted: host rerouted bot chat to another rail"
             );
             return routed;
         }
         tracing::info!(
-            session_id = %session_id,
+            bot_id = %bot_id,
             rail = current.rail_id,
             "quota exhausted but no other connected rail has remaining quota; keeping current route"
         );
@@ -708,10 +691,7 @@ impl AgentLoop {
     /// Newest quota observation per window for a rail, merging the stored
     /// provider spellings (Debug kind name and rail id). Failures degrade to
     /// an empty list: quota is advisory context, never turn-blocking.
-    async fn latest_quota_observations_for_rail(
-        &self,
-        rail_id: &str,
-    ) -> Vec<QuotaObservation> {
+    async fn latest_quota_observations_for_rail(&self, rail_id: &str) -> Vec<QuotaObservation> {
         let mut by_window: HashMap<String, QuotaObservation> = HashMap::new();
         for key in provider_keys_for_rail(rail_id) {
             let Ok(rows) = self
@@ -723,7 +703,9 @@ impl AgentLoop {
                 continue;
             };
             for obs in rows {
-                let entry = by_window.entry(obs.window_label.clone()).or_insert_with(|| obs.clone());
+                let entry = by_window
+                    .entry(obs.window_label.clone())
+                    .or_insert_with(|| obs.clone());
                 if obs.observed_at > entry.observed_at {
                     *entry = obs;
                 }
@@ -754,7 +736,7 @@ impl AgentLoop {
         let journal_enabled = self
             .inner
             .db
-            .begin_turn(&ctx.turn_id, &ctx.session_id)
+            .begin_turn(&ctx.turn_id, &ctx.bot_id)
             .await
             .is_ok();
 
@@ -767,9 +749,11 @@ impl AgentLoop {
                 Ok(_) => ("completed", None),
                 Err(AgentError::Cancelled(_)) => ("cancelled", Some("cancelled")),
                 Err(AgentError::LoopBroken(msg)) => ("failed", Some(msg.as_str())),
-                Err(AgentError::Truncated { stop_reason }) => ("failed", Some(stop_reason.as_str())),
+                Err(AgentError::Truncated { stop_reason }) => {
+                    ("failed", Some(stop_reason.as_str()))
+                }
                 Err(AgentError::TurnTimeout(_)) => ("failed", Some("turn_timeout")),
-                Err(AgentError::SessionBusy { .. }) => ("failed", Some("session_busy")),
+                Err(AgentError::BotBusy { .. }) => ("failed", Some("bot_busy")),
                 Err(AgentError::DelegationToSelf(_)) => ("failed", Some("delegation_to_self")),
                 Err(_) => ("failed", Some("error")),
             };
@@ -809,10 +793,10 @@ impl AgentLoop {
         let mut turn_cost_usd: Option<f64> = None;
         let mut turn_has_unpriced_call = false;
 
-        // Report this session's background jobs once, at the top of the turn. Doing it per
+        // Report this bot's background jobs once, at the top of the turn. Doing it per
         // iteration would repeat the same line every step and waste context.
-        for update in self.background_job_updates(&ctx.session_id).await {
-            self.push_system_update(&ctx.session_id, update);
+        for update in self.background_job_updates(&ctx.bot_id).await {
+            self.push_system_update(&ctx.bot_id, update);
         }
 
         for iteration in 0..max_iterations {
@@ -829,7 +813,7 @@ impl AgentLoop {
                         budget.as_secs()
                     );
                     self.emit_persisted_event(
-                        Some(&ctx.session_id),
+                        Some(&ctx.bot_id),
                         &EventKind::TurnError {
                             turn_id: ctx.turn_id.clone(),
                             error: err_msg.clone(),
@@ -840,11 +824,11 @@ impl AgentLoop {
                 }
             }
 
-            // A stored session route (`switch_model` earlier in this turn, or
+            // A stored bot route (`switch_model` earlier in this turn, or
             // the host reroute) takes effect at this iteration boundary: the
             // provider, model and tool set below re-resolve from the new bot.
             // The system prompt prefix is never touched (prompt cache).
-            if let Some(route) = self.session_route(&ctx.session_id) {
+            if let Some(route) = self.bot_route(&ctx.bot_id) {
                 if route.id == ctx.bot.id {
                     ctx.bot = route;
                 }
@@ -856,17 +840,15 @@ impl AgentLoop {
                 // prompt) instead of failing provider resolution next step.
                 return self.execute_external_turn(ctx, initial_user_text).await;
             }
-            let queued_updates = self.drain_system_updates(&ctx.session_id);
+            let queued_updates = self.drain_system_updates(&ctx.bot_id);
             // Budget against the model's real window so a small-context model compacts
             // sooner instead of failing the request with a provider 400.
-            let context_window =
-                resolve_context_window(&ctx.bot.model, None);
+            let context_window = resolve_context_window(&ctx.bot.model, None);
             let built = self
                 .inner
                 .memory
                 .build_context_with_window(
-                    &ctx.session_id,
-                    &ctx.bot.id,
+                    &ctx.bot_id,
                     initial_user_text,
                     &queued_updates,
                     context_window,
@@ -910,7 +892,7 @@ impl AgentLoop {
 
             // on_before_model hook
             let before_payload = serde_json::json!({
-                "session_id": ctx.session_id,
+                "bot_id": ctx.bot_id,
                 "bot_id": ctx.bot.id,
                 "turn_id": ctx.turn_id,
                 "model": req.model,
@@ -922,7 +904,7 @@ impl AgentLoop {
                 .db
                 .journal_step(
                     &ctx.turn_id,
-                    &ctx.session_id,
+                    &ctx.bot_id,
                     journal_step_index(iteration, 0),
                     "model_request",
                     &serde_json::json!({
@@ -944,7 +926,7 @@ impl AgentLoop {
                 HookDecision::Continue => {}
                 HookDecision::Block { reason } => {
                     self.emit_persisted_event(
-                        Some(&ctx.session_id),
+                        Some(&ctx.bot_id),
                         &EventKind::TurnError {
                             turn_id: ctx.turn_id.clone(),
                             error: format!("Blocked by on_before_model: {reason}"),
@@ -968,9 +950,7 @@ impl AgentLoop {
             }
 
             // Stream completion from ModelProvider with instant cancellation support.
-            let mut acc = self
-                .stream_with_retry(&ctx, &provider, &req)
-                .await?;
+            let mut acc = self.stream_with_retry(&ctx, &provider, &req).await?;
 
             let usage = acc.usage.clone();
             let mut assistant_text = std::mem::take(&mut acc.text);
@@ -982,7 +962,7 @@ impl AgentLoop {
                 .db
                 .journal_step(
                     &ctx.turn_id,
-                    &ctx.session_id,
+                    &ctx.bot_id,
                     journal_step_index(iteration, 1),
                     "model_response",
                     &serde_json::json!({
@@ -1006,7 +986,7 @@ impl AgentLoop {
             });
             if truncated && tool_calls.is_empty() {
                 self.emit_persisted_event(
-                    Some(&ctx.session_id),
+                    Some(&ctx.bot_id),
                     &EventKind::TurnError {
                         turn_id: ctx.turn_id.clone(),
                         error: format!(
@@ -1024,7 +1004,7 @@ impl AgentLoop {
                 // A tool call cut off mid-arguments is unusable; report it instead of
                 // executing a partially parsed call.
                 self.emit_persisted_event(
-                    Some(&ctx.session_id),
+                    Some(&ctx.bot_id),
                     &EventKind::TurnError {
                         turn_id: ctx.turn_id.clone(),
                         error: format!(
@@ -1041,7 +1021,7 @@ impl AgentLoop {
 
             // on_after_model hook
             let after_payload = serde_json::json!({
-                "session_id": ctx.session_id,
+                "bot_id": ctx.bot_id,
                 "bot_id": ctx.bot.id,
                 "turn_id": ctx.turn_id,
                 "text": assistant_text,
@@ -1058,7 +1038,7 @@ impl AgentLoop {
                 HookDecision::Continue => {}
                 HookDecision::Block { reason } => {
                     self.emit_persisted_event(
-                        Some(&ctx.session_id),
+                        Some(&ctx.bot_id),
                         &EventKind::TurnError {
                             turn_id: ctx.turn_id.clone(),
                             error: format!("Blocked by on_after_model: {reason}"),
@@ -1120,8 +1100,7 @@ impl AgentLoop {
                 .inner
                 .db
                 .record_usage(UsageRecord {
-                    session_id: Some(ctx.session_id.clone()),
-                    bot_id: Some(ctx.bot.id.clone()),
+                    bot_id: Some(ctx.bot_id.clone()),
                     provider: format!("{:?}", ctx.bot.provider),
                     model: ctx.bot.model.clone(),
                     prompt_tokens: normalized.uncached_input,
@@ -1162,12 +1141,12 @@ impl AgentLoop {
             };
 
             let quota_views = self.latest_quota_views_for_bot(&ctx.bot).await;
-            self.push_usage_meter(&ctx.session_id, &turn_usage, &quota_views)
+            self.push_usage_meter(&ctx.bot_id, &turn_usage, &quota_views)
                 .await;
 
             let assistant_new = NewMessage {
                 id: None,
-                session_id: ctx.session_id.clone(),
+                bot_id: ctx.bot_id.clone(),
                 role: MessageRole::Assistant,
                 content_text: assistant_text.clone(),
                 tool_calls: tool_calls.clone(),
@@ -1181,13 +1160,13 @@ impl AgentLoop {
                 let quota = self
                     .inner
                     .db
-                    .latest_quota_observation(&ctx.session_id)
+                    .latest_quota_observation(&ctx.bot_id)
                     .await
                     .ok()
                     .flatten()
                     .map(|obs| QuotaView::from(&obs));
                 let turn_end_payload = serde_json::json!({
-                    "session_id": ctx.session_id,
+                    "bot_id": ctx.bot_id,
                     "bot_id": ctx.bot.id,
                     "turn_id": ctx.turn_id,
                     "response_text": assistant_text,
@@ -1209,14 +1188,10 @@ impl AgentLoop {
                     })
                     .await;
 
-                let _ = self
-                    .inner
-                    .memory
-                    .maybe_compact(&ctx.session_id, &ctx.bot.id)
-                    .await;
+                let _ = self.inner.memory.maybe_compact(&ctx.bot_id).await;
 
                 self.emit_persisted_event(
-                    Some(&ctx.session_id),
+                    Some(&ctx.bot_id),
                     &EventKind::TurnCompleted {
                         turn_id: ctx.turn_id.clone(),
                         message: assistant_msg,
@@ -1243,7 +1218,7 @@ impl AgentLoop {
                     .db
                     .append_message(NewMessage {
                         id: None,
-                        session_id: ctx.session_id.clone(),
+                        bot_id: ctx.bot_id.clone(),
                         role: MessageRole::Assistant,
                         content_text: if assistant_text.trim().is_empty() {
                             "I reached the step limit for this turn before finishing. Tell me how to continue and I will pick it up from here.".to_string()
@@ -1257,7 +1232,7 @@ impl AgentLoop {
                     })
                     .await?;
                 self.emit_persisted_event(
-                    Some(&ctx.session_id),
+                    Some(&ctx.bot_id),
                     &EventKind::TurnCompleted {
                         turn_id: ctx.turn_id.clone(),
                         message: followup,
@@ -1289,7 +1264,7 @@ impl AgentLoop {
                 )
                 .await;
                 self.emit_persisted_event(
-                    Some(&ctx.session_id),
+                    Some(&ctx.bot_id),
                     &EventKind::TurnError {
                         turn_id: ctx.turn_id.clone(),
                         error: err_msg.clone(),
@@ -1309,7 +1284,7 @@ impl AgentLoop {
                 }
 
                 self.emit_persisted_event(
-                    Some(&ctx.session_id),
+                    Some(&ctx.bot_id),
                     &EventKind::ToolCallStart {
                         turn_id: ctx.turn_id.clone(),
                         tool_call: tc.clone(),
@@ -1321,7 +1296,7 @@ impl AgentLoop {
                     Ok((output, is_error)) => {
                         tool_results.push(NewMessage {
                             id: None,
-                            session_id: ctx.session_id.clone(),
+                            bot_id: ctx.bot_id.clone(),
                             role: MessageRole::Tool,
                             content_text: output.clone(),
                             tool_calls: Vec::new(),
@@ -1332,7 +1307,7 @@ impl AgentLoop {
 
                         let preview: String = output.chars().take(280).collect();
                         self.emit_persisted_event(
-                            Some(&ctx.session_id),
+                            Some(&ctx.bot_id),
                             &EventKind::ToolCallResult {
                                 turn_id: ctx.turn_id.clone(),
                                 tool_call_id: tc.id.clone(),
@@ -1363,14 +1338,19 @@ impl AgentLoop {
                 .db
                 .append_assistant_tool_turn(
                     assistant_new,
-                    self.complete_tool_results(&ctx, &tool_calls, tool_results, interrupted.as_ref()),
+                    self.complete_tool_results(
+                        &ctx,
+                        &tool_calls,
+                        tool_results,
+                        interrupted.as_ref(),
+                    ),
                 )
                 .await?;
 
             let _ = self
                 .inner
                 .memory
-                .prune_oversized_tool_outputs(&ctx.session_id)
+                .prune_oversized_tool_outputs(&ctx.bot_id)
                 .await;
 
             match interrupted {
@@ -1391,7 +1371,7 @@ impl AgentLoop {
             self.inner.config.max_iterations
         );
         self.emit_persisted_event(
-            Some(&ctx.session_id),
+            Some(&ctx.bot_id),
             &EventKind::TurnError {
                 turn_id: ctx.turn_id,
                 error: err_msg.clone(),
@@ -1404,7 +1384,7 @@ impl AgentLoop {
     /// Emits `TurnCancelled` and returns the error, usable from any return type.
     async fn cancelled(&self, ctx: &TurnContext) -> AgentError {
         self.emit_persisted_event(
-            Some(&ctx.session_id),
+            Some(&ctx.bot_id),
             &EventKind::TurnCancelled {
                 turn_id: ctx.turn_id.clone(),
                 reason: Some("cancelled".to_string()),
@@ -1444,7 +1424,7 @@ impl AgentLoop {
         let active_msgs = self
             .inner
             .db
-            .list_active_messages(&ctx.session_id)
+            .list_active_messages(&ctx.bot_id)
             .await
             .unwrap_or_default();
         let effective_prompt = if active_msgs.len() > 1 {
@@ -1475,7 +1455,7 @@ impl AgentLoop {
         // append at the tail, exactly like the native path does with message tails (the
         // previous turn's usage meter is what the agent sees here, so it stays one turn
         // behind and never accumulates).
-        let queued_updates = self.drain_system_updates(&ctx.session_id);
+        let queued_updates = self.drain_system_updates(&ctx.bot_id);
         let effective_prompt = if queued_updates.is_empty() {
             effective_prompt
         } else {
@@ -1484,7 +1464,7 @@ impl AgentLoop {
 
         let (ext_tx, mut ext_rx) = mpsc::channel::<ExternalAgentEvent>(64);
         let bot_clone = ctx.bot.clone();
-        let sid_clone = ctx.session_id.clone();
+        let sid_clone = ctx.bot_id.clone();
         let mgr_for_task = mgr.clone();
         let prompt_for_task = effective_prompt.clone();
         let ext_task = tokio::spawn(async move {
@@ -1513,7 +1493,7 @@ impl AgentLoop {
         loop {
             tokio::select! {
                 _ = ctx.cancel.cancelled() => {
-                    mgr.cancel_session(&ctx.session_id);
+                    mgr.cancel_turn(&ctx.bot_id);
                     ext_task.abort();
                     return self.handle_cancellation(&ctx).await;
                 }
@@ -1523,7 +1503,7 @@ impl AgentLoop {
                             if !text.is_empty() {
                                 assistant_text.push_str(&text);
                                 self.emit_ephemeral_event(
-                                    Some(ctx.session_id.clone()),
+                                    Some(ctx.bot_id.clone()),
                                     EventKind::TextDelta {
                                         turn_id: ctx.turn_id.clone(),
                                         delta: text,
@@ -1535,7 +1515,7 @@ impl AgentLoop {
                             tool_seq += 1;
                             let call_id = format!("ext_tool_{tool_seq}");
                             self.emit_persisted_event(
-                                Some(&ctx.session_id),
+                                Some(&ctx.bot_id),
                                 &EventKind::ToolCallStart {
                                     turn_id: ctx.turn_id.clone(),
                                     tool_call: ToolCallDto {
@@ -1547,7 +1527,7 @@ impl AgentLoop {
                             )
                             .await;
                             self.emit_persisted_event(
-                                Some(&ctx.session_id),
+                                Some(&ctx.bot_id),
                                 &EventKind::ToolCallResult {
                                     turn_id: ctx.turn_id.clone(),
                                     tool_call_id: call_id,
@@ -1702,7 +1682,7 @@ impl AgentLoop {
                         .inner
                         .db
                         .record_quota_observation(QuotaObservation {
-                            session_id: ctx.session_id.clone(),
+                            bot_id: ctx.bot_id.clone(),
                             provider: result.rail_id.clone(),
                             source: "probe".to_string(),
                             window_label: result.window_label.clone(),
@@ -1744,7 +1724,7 @@ impl AgentLoop {
                 .inner
                 .db
                 .record_quota_observation(QuotaObservation {
-                    session_id: ctx.session_id.clone(),
+                    bot_id: ctx.bot_id.clone(),
                     provider: provider.clone(),
                     source: quota_source
                         .clone()
@@ -1779,7 +1759,7 @@ impl AgentLoop {
                 .inner
                 .db
                 .record_quota_observation(QuotaObservation {
-                    session_id: ctx.session_id.clone(),
+                    bot_id: ctx.bot_id.clone(),
                     provider: format!("{:?}", ctx.bot.provider),
                     source: quota_source
                         .clone()
@@ -1810,8 +1790,7 @@ impl AgentLoop {
                 .inner
                 .db
                 .record_usage(UsageRecord {
-                    session_id: Some(ctx.session_id.clone()),
-                    bot_id: Some(ctx.bot.id.clone()),
+                    bot_id: Some(ctx.bot_id.clone()),
                     provider: format!("{:?}", ctx.bot.provider),
                     model: ctx.bot.model.clone(),
                     prompt_tokens: turn_usage.normalized.uncached_input,
@@ -1842,7 +1821,7 @@ impl AgentLoop {
                     meter_quotas.push(primary.clone());
                 }
             }
-            self.push_usage_meter(&ctx.session_id, &turn_usage, &meter_quotas)
+            self.push_usage_meter(&ctx.bot_id, &turn_usage, &meter_quotas)
                 .await;
             return self
                 .finish_external_turn(ctx, assistant_text, resolved_model, turn_usage)
@@ -1853,20 +1832,21 @@ impl AgentLoop {
         // tell the model nothing about spend rather than showing a fabricated number.
         let estimated_input = estimate_tokens(&effective_prompt) as u64;
         let estimated_output = estimate_tokens(&assistant_text) as u64;
-        turn_usage.normalized.accumulate(&kumo_provider::NormalizedUsage {
-            uncached_input: estimated_input,
-            cache_read: 0,
-            cache_write: 0,
-            output: estimated_output,
-        });
+        turn_usage
+            .normalized
+            .accumulate(&kumo_provider::NormalizedUsage {
+                uncached_input: estimated_input,
+                cache_read: 0,
+                cache_write: 0,
+                output: estimated_output,
+            });
         turn_usage.estimated = true;
         turn_usage.calls = 1;
         let _ = self
             .inner
             .db
             .record_usage(UsageRecord {
-                session_id: Some(ctx.session_id.clone()),
-                bot_id: Some(ctx.bot.id.clone()),
+                bot_id: Some(ctx.bot_id.clone()),
                 provider: format!("{:?}", ctx.bot.provider),
                 model: ctx.bot.model.clone(),
                 prompt_tokens: estimated_input,
@@ -1898,7 +1878,7 @@ impl AgentLoop {
             .db
             .append_message(NewMessage {
                 id: None,
-                session_id: ctx.session_id.clone(),
+                bot_id: ctx.bot_id.clone(),
                 role: MessageRole::Assistant,
                 content_text: assistant_text.clone(),
                 tool_calls: Vec::new(),
@@ -1911,7 +1891,7 @@ impl AgentLoop {
         let quota = self
             .inner
             .db
-            .latest_quota_observation(&ctx.session_id)
+            .latest_quota_observation(&ctx.bot_id)
             .await
             .ok()
             .flatten()
@@ -1919,7 +1899,7 @@ impl AgentLoop {
         let usage_json = turn_usage_json(&turn_usage);
 
         let turn_end_payload = serde_json::json!({
-            "session_id": ctx.session_id,
+            "bot_id": ctx.bot_id,
             "bot_id": ctx.bot.id,
             "turn_id": ctx.turn_id,
             "response_text": assistant_text,
@@ -1941,11 +1921,7 @@ impl AgentLoop {
             })
             .await;
 
-        let _ = self
-            .inner
-            .memory
-            .maybe_compact(&ctx.session_id, &ctx.bot.id)
-            .await;
+        let _ = self.inner.memory.maybe_compact(&ctx.bot_id).await;
 
         if let Some(resolved) = resolved_model {
             let requested = ctx.bot.model.clone();
@@ -1957,7 +1933,7 @@ impl AgentLoop {
                 || !requested.eq_ignore_ascii_case(&resolved)
             {
                 self.emit_persisted_event(
-                    Some(&ctx.session_id),
+                    Some(&ctx.bot_id),
                     &EventKind::TurnModelResolved {
                         turn_id: ctx.turn_id.clone(),
                         requested_model: requested,
@@ -1969,7 +1945,7 @@ impl AgentLoop {
         }
 
         self.emit_persisted_event(
-            Some(&ctx.session_id),
+            Some(&ctx.bot_id),
             &EventKind::TurnCompleted {
                 turn_id: ctx.turn_id.clone(),
                 message: assistant_msg,
@@ -2003,7 +1979,7 @@ impl AgentLoop {
         for tc in tool_calls.iter().skip(results.len()) {
             results.push(NewMessage {
                 id: None,
-                session_id: ctx.session_id.clone(),
+                bot_id: ctx.bot_id.clone(),
                 role: MessageRole::Tool,
                 content_text: reason.clone(),
                 tool_calls: Vec::new(),
@@ -2016,7 +1992,8 @@ impl AgentLoop {
     }
 
     /// Persists an assistant turn whose tools were deliberately not executed (loop breaker).
-    async fn persist_interrupted_tool_turn(        &self,
+    async fn persist_interrupted_tool_turn(
+        &self,
         ctx: &TurnContext,
         assistant: NewMessage,
         tool_calls: &[ToolCallDto],
@@ -2032,7 +2009,7 @@ impl AgentLoop {
             .await
         {
             tracing::error!(
-                session_id = %ctx.session_id,
+                bot_id = %ctx.bot_id,
                 turn_id = %ctx.turn_id,
                 error = %err,
                 "failed to persist interrupted tool turn"
@@ -2064,9 +2041,10 @@ impl AgentLoop {
             let (chunk_tx, mut chunk_rx) = mpsc::channel::<ProviderStreamChunk>(64);
             let req_for_task = req.clone();
             let provider_clone = Arc::clone(provider);
-            let stream_task = tokio::spawn(async move {
-                provider_clone.stream_chat(req_for_task, chunk_tx).await
-            });
+            let stream_task =
+                tokio::spawn(
+                    async move { provider_clone.stream_chat(req_for_task, chunk_tx).await },
+                );
 
             let mut acc = StreamAccumulator::default();
             let mut emitted_visible = false;
@@ -2082,7 +2060,7 @@ impl AgentLoop {
                                 if let ProviderStreamChunk::TextDelta { ref text } = chunk {
                                     emitted_visible = true;
                                     self.emit_ephemeral_event(
-                                        Some(ctx.session_id.clone()),
+                                        Some(ctx.bot_id.clone()),
                                         EventKind::TextDelta {
                                             turn_id: ctx.turn_id.clone(),
                                             delta: text.clone(),
@@ -2117,7 +2095,7 @@ impl AgentLoop {
             if !retryable || attempt >= max_attempts {
                 if retryable {
                     tracing::warn!(
-                        session_id = %ctx.session_id,
+                        bot_id = %ctx.bot_id,
                         turn_id = %ctx.turn_id,
                         attempt,
                         error = %err,
@@ -2134,7 +2112,7 @@ impl AgentLoop {
                 base.saturating_mul(factor)
             });
             tracing::warn!(
-                session_id = %ctx.session_id,
+                bot_id = %ctx.bot_id,
                 turn_id = %ctx.turn_id,
                 attempt,
                 max_attempts,
@@ -2200,7 +2178,11 @@ impl AgentLoop {
                     let _ = self
                         .inner
                         .db
-                        .finish_shell_job(&job.job_id, kumo_store::ShellJobStatus::Exited, Some(code))
+                        .finish_shell_job(
+                            &job.job_id,
+                            kumo_store::ShellJobStatus::Exited,
+                            Some(code),
+                        )
                         .await;
                     finished += 1;
                 }
@@ -2247,9 +2229,13 @@ impl AgentLoop {
             // outer bound only catches a wedged supervisor.
             deadline + Duration::from_secs(15),
             async move {
-                let out =
-                    tools::exec_shell_exec_capped(&root, &owned, deadline, tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES)
-                        .await?;
+                let out = tools::exec_shell_exec_capped(
+                    &root,
+                    &owned,
+                    deadline,
+                    tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES,
+                )
+                .await?;
                 Ok(tools::shell_output_to_json_capped(
                     &out,
                     tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES,
@@ -2275,8 +2261,7 @@ impl AgentLoop {
         deadline: Duration,
     ) -> Result<String, String> {
         let job_id = tools::new_job_id();
-        let (output_path, sentinel_path) =
-            tools::job_paths(&self.inner.workspace_root, &job_id);
+        let (output_path, sentinel_path) = tools::job_paths(&self.inner.workspace_root, &job_id);
         let spawned = tools::spawn_background_shell(
             &self.inner.workspace_root,
             args,
@@ -2292,8 +2277,7 @@ impl AgentLoop {
         // Record before waiting, so a crash during the wait still leaves a job row.
         let record = kumo_store::ShellJobRecord {
             job_id: job_id.clone(),
-            session_id: ctx.session_id.clone(),
-            bot_id: Some(ctx.bot.id.clone()),
+            bot_id: Some(ctx.bot_id.clone()),
             turn_id: Some(ctx.turn_id.clone()),
             command: args
                 .get("command")
@@ -2391,7 +2375,9 @@ impl AgentLoop {
             }
 
             if ctx.cancel.is_cancelled() {
-                let _ = tools::kill_shell_job(spawned.pid.unwrap_or(0) as i64, Duration::from_secs(2)).await;
+                let _ =
+                    tools::kill_shell_job(spawned.pid.unwrap_or(0) as i64, Duration::from_secs(2))
+                        .await;
                 let _ = self
                     .inner
                     .db
@@ -2425,12 +2411,7 @@ impl AgentLoop {
             .await
             .map_err(|e| format!("failed to look up job '{job_id}': {e}"))?
         else {
-            let running = self
-                .inner
-                .db
-                .running_shell_jobs()
-                .await
-                .unwrap_or_default();
+            let running = self.inner.db.running_shell_jobs().await.unwrap_or_default();
             let known: Vec<String> = running.into_iter().map(|j| j.job_id).collect();
             return Err(if known.is_empty() {
                 format!("unknown job '{job_id}'; there are no background jobs running")
@@ -2442,7 +2423,10 @@ impl AgentLoop {
             });
         };
 
-        let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("status");
+        let action = args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("status");
         let tail_bytes = args
             .get("tail_bytes")
             .and_then(|v| v.as_u64())
@@ -2522,13 +2506,21 @@ impl AgentLoop {
         }
     }
 
-    async fn record_probe_outcome(&self, record: &kumo_store::ShellJobRecord, probe: &tools::JobProbe) {
+    async fn record_probe_outcome(
+        &self,
+        record: &kumo_store::ShellJobRecord,
+        probe: &tools::JobProbe,
+    ) {
         match probe.status {
             tools::JobProbeStatus::Exited(code) => {
                 let _ = self
                     .inner
                     .db
-                    .finish_shell_job(&record.job_id, kumo_store::ShellJobStatus::Exited, Some(code))
+                    .finish_shell_job(
+                        &record.job_id,
+                        kumo_store::ShellJobStatus::Exited,
+                        Some(code),
+                    )
                     .await;
             }
             tools::JobProbeStatus::Lost => {
@@ -2544,16 +2536,16 @@ impl AgentLoop {
         }
     }
 
-    /// Builds `<system-update>` notices about this session's background jobs.
+    /// Builds `<system-update>` notices about this bot's background jobs.
     ///
     /// Push, not pull: a model that has to remember to poll will either forget the job or
     /// invent its result. One line at the start of every turn means the job's state is
     /// always in context without costing a tool call.
-    async fn background_job_updates(&self, session_id: &str) -> Vec<String> {
-        let jobs = match self.inner.db.list_shell_jobs_for_session(session_id).await {
+    async fn background_job_updates(&self, bot_id: &str) -> Vec<String> {
+        let jobs = match self.inner.db.list_shell_jobs_for_bot(bot_id).await {
             Ok(jobs) => jobs,
             Err(err) => {
-                tracing::warn!(error = %err, "failed to load background jobs for this session");
+                tracing::warn!(error = %err, "failed to load background jobs for this bot");
                 return Vec::new();
             }
         };
@@ -2632,7 +2624,7 @@ impl AgentLoop {
     ) -> AgentResult<(String, bool)> {
         // on_before_tool hook
         let before_payload = serde_json::json!({
-            "session_id": ctx.session_id,
+            "bot_id": ctx.bot_id,
             "bot_id": ctx.bot.id,
             "tool_name": tc.name,
             "arguments": tc.arguments,
@@ -2718,11 +2710,10 @@ impl AgentLoop {
             "fs_read" => {
                 let root = self.inner.workspace_root.clone();
                 let args = effective_args.clone();
-                let out = tools::with_tool_timeout(
-                    "fs_read",
-                    tool_deadline,
-                    async move { tools::exec_fs_read_capped(&root, &args, tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES).await },
-                )
+                let out = tools::with_tool_timeout("fs_read", tool_deadline, async move {
+                    tools::exec_fs_read_capped(&root, &args, tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES)
+                        .await
+                })
                 .await;
                 split_result(out)
             }
@@ -2744,11 +2735,9 @@ impl AgentLoop {
                     Ok(()) => {
                         let root = self.inner.workspace_root.clone();
                         let args = effective_args.clone();
-                        let out = tools::with_tool_timeout(
-                            "fs_write",
-                            tool_deadline,
-                            async move { tools::exec_fs_write(&root, &args).await },
-                        )
+                        let out = tools::with_tool_timeout("fs_write", tool_deadline, async move {
+                            tools::exec_fs_write(&root, &args).await
+                        })
                         .await;
                         split_result(out)
                     }
@@ -2773,10 +2762,8 @@ impl AgentLoop {
                     Ok(()) => {
                         let root = self.inner.workspace_root.clone();
                         let args = effective_args.clone();
-                        match tokio::task::spawn_blocking(move || {
-                            tools::exec_fs_edit(&root, &args)
-                        })
-                        .await
+                        match tokio::task::spawn_blocking(move || tools::exec_fs_edit(&root, &args))
+                            .await
                         {
                             Ok(Ok(out)) => (out, false),
                             Ok(Err(e)) => (e, true),
@@ -2801,26 +2788,30 @@ impl AgentLoop {
                     )
                     .await?
                 {
-                    Ok(()) => {
-                        split_result(self.run_shell_exec(ctx, &effective_args, tool_deadline).await)
-                    }
+                    Ok(()) => split_result(
+                        self.run_shell_exec(ctx, &effective_args, tool_deadline)
+                            .await,
+                    ),
                     Err(denial) => (denial, true),
                 }
             }
-            "shell_job" => {
-                split_result(self.run_shell_job(ctx, &effective_args, tool_deadline).await)
-            }
+            "shell_job" => split_result(
+                self.run_shell_job(ctx, &effective_args, tool_deadline)
+                    .await,
+            ),
             "recall_history" => {
                 let memory = self.inner.memory.clone();
-                let session_id = ctx.session_id.clone();
-                let bot_id = ctx.bot.id.clone();
+                let bot_id = ctx.bot_id.clone();
                 let args = effective_args.clone();
                 let out = tools::with_tool_timeout(
                     "recall_history",
                     self.inner.config.tool_timeout,
                     async move {
-                        let out = tools::exec_recall_history(&memory, &session_id, &bot_id, &args).await?;
-                        Ok(tools::cap_tool_output(out, tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES))
+                        let out = tools::exec_recall_history(&memory, &bot_id, &args).await?;
+                        Ok(tools::cap_tool_output(
+                            out,
+                            tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES,
+                        ))
                     },
                 )
                 .await;
@@ -2849,7 +2840,10 @@ impl AgentLoop {
             }
             "bot_delegate" => {
                 if ctx.bot.role != BotRole::Primary && ctx.delegation_depth == 0 {
-                    ("bot_delegate is restricted to Primary bots".to_string(), true)
+                    (
+                        "bot_delegate is restricted to Primary bots".to_string(),
+                        true,
+                    )
                 } else {
                     let this = self.clone();
                     let ctx_owned = ctx.clone();
@@ -2869,13 +2863,13 @@ impl AgentLoop {
                 if ctx.bot.role != BotRole::Primary {
                     ("bot_stop is restricted to Primary bots".to_string(), true)
                 } else {
-                    let target_sess = effective_args
-                        .get("session_id")
+                    let target_bot = effective_args
+                        .get("bot_id")
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    let stopped = self.cancel_session(target_sess);
+                    let stopped = self.cancel_turn(target_bot);
                     (
-                        json!({ "session_id": target_sess, "cancelled": stopped }).to_string(),
+                        json!({ "bot_id": target_bot, "cancelled": stopped }).to_string(),
                         false,
                     )
                 }
@@ -2892,26 +2886,26 @@ impl AgentLoop {
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
                     match self.inner.bot_manager.find_bot_by_id_or_name(needle).await {
-                        Ok(Some(target)) => match self.inner.bot_manager.set_primary(&target.id).await {
-                            Ok(promoted) => {
-                                if let Ok(roster) = self.inner.bot_manager.list_bots().await {
-                                    self.push_system_update(
-                                        &ctx.session_id,
-                                        format_roster_update(&roster),
-                                    );
+                        Ok(Some(target)) => {
+                            match self.inner.bot_manager.set_primary(&target.id).await {
+                                Ok(promoted) => {
+                                    if let Ok(roster) = self.inner.bot_manager.list_bots().await {
+                                        self.push_system_update(
+                                            &ctx.bot_id,
+                                            format_roster_update(&roster),
+                                        );
+                                    }
+                                    (serde_json::to_string_pretty(&promoted)?, false)
                                 }
-                                (serde_json::to_string_pretty(&promoted)?, false)
+                                Err(e) => (e.to_string(), true),
                             }
-                            Err(e) => (e.to_string(), true),
-                        },
+                        }
                         Ok(None) => (format!("bot '{needle}' not found"), true),
                         Err(e) => (e.to_string(), true),
                     }
                 }
             }
-            "switch_model" => {
-                split_result(self.exec_switch_model(ctx, &effective_args).await)
-            }
+            "switch_model" => split_result(self.exec_switch_model(ctx, &effective_args).await),
             other => {
                 // Check dynamic Luau plugin tools first, then ExternalToolProvider (MCP).
                 let plugin_tools = self.inner.plugin_manager.list_plugin_tools().await;
@@ -2923,11 +2917,17 @@ impl AgentLoop {
                         other,
                         self.inner.config.tool_timeout,
                         async move {
-                            let val = plugins.invoke_plugin_tool(&name, args).await
+                            let val = plugins
+                                .invoke_plugin_tool(&name, args)
+                                .await
                                 .map_err(|e| format!("plugin tool '{name}' error: {e}"))?;
-                            let text = serde_json::to_string_pretty(&val)
-                                .map_err(|e| format!("plugin tool '{name}' returned unserializable value: {e}"))?;
-                            Ok(tools::cap_tool_output(text, tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES))
+                            let text = serde_json::to_string_pretty(&val).map_err(|e| {
+                                format!("plugin tool '{name}' returned unserializable value: {e}")
+                            })?;
+                            Ok(tools::cap_tool_output(
+                                text,
+                                tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES,
+                            ))
                         },
                     )
                     .await;
@@ -2950,7 +2950,10 @@ impl AgentLoop {
                                     .call_tool(&name, args)
                                     .await
                                     .map_err(|e| format!("external tool '{name}' error: {e}"))?;
-                                Ok(tools::cap_tool_output(text, tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES))
+                                Ok(tools::cap_tool_output(
+                                    text,
+                                    tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES,
+                                ))
                             },
                         )
                         .await;
@@ -2964,7 +2967,7 @@ impl AgentLoop {
 
         // on_after_tool hook
         let after_payload = serde_json::json!({
-            "session_id": ctx.session_id,
+            "bot_id": ctx.bot_id,
             "bot_id": ctx.bot.id,
             "tool_name": tc.name,
             "output": output,
@@ -3030,7 +3033,7 @@ impl AgentLoop {
         if let Ok(guard) = ctx.route_switches.lock() {
             if *guard >= 2 {
                 return Err(
-                    "switch_model refused: limit of 2 switches per turn reached".to_string(),
+                    "switch_model refused: limit of 2 switches per turn reached".to_string()
                 );
             }
         }
@@ -3057,8 +3060,8 @@ impl AgentLoop {
         let warning = self
             .verify_switch_model_listed(&target, &model, secret.as_deref())
             .await;
-        let same_rail = current
-            .is_some_and(|c| c.kind == target.kind && c.acp_preset == target.acp_preset);
+        let same_rail =
+            current.is_some_and(|c| c.kind == target.kind && c.acp_preset == target.acp_preset);
         if !same_rail {
             match self
                 .require_tool_approval(
@@ -3097,16 +3100,16 @@ impl AgentLoop {
                 .map_err(|_| "switch_model counter poisoned".to_string())?;
             if *guard >= 2 {
                 return Err(
-                    "switch_model refused: limit of 2 switches per turn reached".to_string(),
+                    "switch_model refused: limit of 2 switches per turn reached".to_string()
                 );
             }
             *guard += 1;
             *guard
         };
-        self.set_session_route(&ctx.session_id, routed.clone());
+        self.set_bot_route(&ctx.bot_id, routed.clone());
         let from_rail = current.map(|c| c.rail_id).unwrap_or("unknown");
         self.push_system_update(
-            &ctx.session_id,
+            &ctx.bot_id,
             route_switch_block(&routed, from_rail, "switch_model"),
         );
         let base_url_ignored = user_base_url
@@ -3196,8 +3199,9 @@ impl AgentLoop {
                 ),
             }
         };
-        let listed: Option<Vec<String>> =
-            tokio::time::timeout(Duration::from_secs(15), check).await.unwrap_or_default();
+        let listed: Option<Vec<String>> = tokio::time::timeout(Duration::from_secs(15), check)
+            .await
+            .unwrap_or_default();
         match listed {
             Some(ids) if !ids.is_empty() && !ids.iter().any(|id| id == model) => Some(format!(
                 "model '{model}' was not in the live {} model list; switching anyway",
@@ -3239,42 +3243,23 @@ impl AgentLoop {
         let next_depth = validate_delegation(&ctx.bot, &target_bot, ctx.delegation_depth)
             .map_err(|e| e.to_string())?;
 
-        let worker_session_id = match args.get("session_id").and_then(|v| v.as_str()) {
-            Some(sid) if !sid.trim().is_empty() => sid.to_string(),
-            _ => {
-                let sess = self
-                    .inner
-                    .db
-                    .create_session(CreateSessionRequest {
-                        bot_id: target_bot.id.clone(),
-                        title: Some(format!("Delegated: {}", target_bot.name)),
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?;
-                sess.id
-            }
-        };
+        let worker_bot_id = target_bot.id.clone();
 
         // A delegated turn re-enters `run_turn_with_options`, which takes the target
-        // session's lock. Targeting the caller's own session would wait on a lock this
-        // task already holds, so it must be rejected before any await.
-        if worker_session_id == ctx.session_id {
-            return Err(AgentError::DelegationToSelf(worker_session_id).to_string());
+        // bot's lock and lands in the target bot's own chat. Targeting the calling bot
+        // would wait on a lock this task already holds, so it must be rejected first.
+        if worker_bot_id == ctx.bot_id {
+            return Err(AgentError::DelegationToSelf(worker_bot_id).to_string());
         }
 
-        let res = Box::pin(self.run_turn_with_options(
-            &worker_session_id,
-            prompt,
-            Some(&target_bot.id),
-            next_depth,
-        ))
-        .await
-        .map_err(|e| format!("delegated turn failed: {e}"))?;
+        let res = Box::pin(self.run_turn_with_options(&worker_bot_id, prompt, next_depth))
+            .await
+            .map_err(|e| format!("delegated turn failed: {e}"))?;
 
         let messages = self
             .inner
             .db
-            .list_messages(&worker_session_id)
+            .list_messages(&worker_bot_id)
             .await
             .map_err(|e| e.to_string())?;
         let final_reply = messages
@@ -3287,7 +3272,6 @@ impl AgentLoop {
         Ok(json!({
             "target_bot_id": target_bot.id,
             "target_bot_name": target_bot.name,
-            "session_id": worker_session_id,
             "turn_id": res.turn_id,
             "delegation_depth": next_depth,
             "response": final_reply,
@@ -3301,12 +3285,11 @@ impl AgentLoop {
         bot_id: Option<&str>,
         tool_name: &str,
         scope: &str,
-        session_id: Option<&str>,
         pattern: Option<&str>,
     ) -> AgentResult<()> {
         self.inner
             .db
-            .upsert_tool_policy(bot_id, tool_name, scope, session_id, pattern)
+            .upsert_tool_policy(bot_id, tool_name, scope, pattern)
             .await?;
         Ok(())
     }
@@ -3321,7 +3304,7 @@ impl AgentLoop {
         let policy = match self
             .inner
             .db
-            .find_tool_policy(Some(&ctx.bot.id), tool_name, Some(&ctx.session_id))
+            .find_tool_policy(Some(&ctx.bot.id), tool_name)
             .await
         {
             Ok(Some(p)) => p,
@@ -3370,13 +3353,7 @@ impl AgentLoop {
         let apr = self
             .inner
             .approval_gate
-            .request_approval(
-                Some(ctx.session_id.clone()),
-                Some(ctx.bot.id.clone()),
-                kind,
-                summary,
-                payload,
-            )
+            .request_approval(Some(ctx.bot.id.clone()), kind, summary, payload)
             .await?;
 
         // Check immediately in case an external handler resolved synchronously.
@@ -3511,9 +3488,7 @@ impl AgentLoop {
                     Some(k) => k,
                     None if is_local => String::new(),
                     None => {
-                        return Err(AgentError::MissingProviderKey(
-                            "openai_api_key".to_string(),
-                        ));
+                        return Err(AgentError::MissingProviderKey("openai_api_key".to_string()));
                     }
                 };
                 Ok(Arc::new(OpenAiCompatProvider::new(
@@ -3523,7 +3498,11 @@ impl AgentLoop {
             }
             ProviderKind::Anthropic => {
                 let api_key = self
-                    .find_first_secret(&[&format!("bot_{}", bot.id), "anthropic_api_key", "anthropic"])?
+                    .find_first_secret(&[
+                        &format!("bot_{}", bot.id),
+                        "anthropic_api_key",
+                        "anthropic",
+                    ])?
                     .ok_or_else(|| {
                         AgentError::MissingProviderKey("anthropic_api_key".to_string())
                     })?;
@@ -3548,12 +3527,12 @@ impl AgentLoop {
                     bot.provider_config.as_ref(),
                 ))
             }
-            ProviderKind::AcpExternal | ProviderKind::CopilotSdk => Err(AgentError::Provider(
-                ProviderError::External(format!(
+            ProviderKind::AcpExternal | ProviderKind::CopilotSdk => {
+                Err(AgentError::Provider(ProviderError::External(format!(
                     "provider {:?} is executed by ExternalAgentManager, not ModelProvider",
                     bot.provider
-                )),
-            )),
+                ))))
+            }
         }
     }
 
@@ -3566,11 +3545,11 @@ impl AgentLoop {
         Ok(None)
     }
 
-    fn drain_system_updates(&self, session_id: &str) -> Vec<String> {
+    fn drain_system_updates(&self, bot_id: &str) -> Vec<String> {
         let Ok(mut guard) = self.inner.system_updates.lock() else {
             return Vec::new();
         };
-        let Some(queue) = guard.get_mut(session_id) else {
+        let Some(queue) = guard.get_mut(bot_id) else {
             return Vec::new();
         };
         // The usage meter deliberately goes last so the model reads live spend after any
@@ -3582,17 +3561,17 @@ impl AgentLoop {
         rest
     }
 
-    fn emit_ephemeral_event(&self, session_id: Option<String>, kind: EventKind) {
+    fn emit_ephemeral_event(&self, bot_id: Option<String>, kind: EventKind) {
         let _ = self.inner.event_tx.send(EventEnvelope {
             event_id: 0,
-            session_id,
+            bot_id,
             kind,
             created_at: Utc::now().to_rfc3339(),
         });
     }
 
-    async fn emit_persisted_event(&self, session_id: Option<&str>, kind: &EventKind) {
-        if let Ok(env) = self.inner.db.append_event(session_id, kind).await {
+    async fn emit_persisted_event(&self, bot_id: Option<&str>, kind: &EventKind) {
+        if let Ok(env) = self.inner.db.append_event(bot_id, kind).await {
             let _ = self.inner.event_tx.send(env);
         }
     }
@@ -3601,12 +3580,8 @@ impl AgentLoop {
 fn map_approval_status(status: ApprovalStatus, approval_id: &str) -> Result<(), String> {
     match status {
         ApprovalStatus::Approved => Ok(()),
-        ApprovalStatus::Denied => Err(format!(
-            "Action denied by user (approval_id={approval_id})"
-        )),
-        ApprovalStatus::Expired => Err(format!(
-            "Approval expired (approval_id={approval_id})"
-        )),
+        ApprovalStatus::Denied => Err(format!("Action denied by user (approval_id={approval_id})")),
+        ApprovalStatus::Expired => Err(format!("Approval expired (approval_id={approval_id})")),
         ApprovalStatus::Pending => Err(format!("pending_approval:{approval_id}")),
     }
 }
@@ -3674,7 +3649,10 @@ const ALL_RAIL_TARGETS: &[RailTarget] = &[
 ];
 
 fn rail_target_by_id(rail_id: &str) -> Option<RailTarget> {
-    ALL_RAIL_TARGETS.iter().find(|t| t.rail_id == rail_id).copied()
+    ALL_RAIL_TARGETS
+        .iter()
+        .find(|t| t.rail_id == rail_id)
+        .copied()
 }
 
 /// The catalog target describing a bot's current route, if it has one.
@@ -3728,7 +3706,7 @@ fn parse_rail_target(input: &str, current: &BotProfile) -> Option<RailTarget> {
 
 /// Vault secret candidates for a rail, bot-specific key first (the same
 /// pattern `resolve_provider` uses). ACP rails without a Vault key (the
-/// Antigravity CLI authenticates via its own OAuth session) yield only the
+/// Antigravity CLI authenticates via its own OAuth sign-in) yield only the
 /// bot-specific candidate, and possibly none at all.
 fn vault_candidates_for_target(target: &RailTarget, bot_id: &str) -> Vec<String> {
     let mut keys = Vec::new();
@@ -3820,7 +3798,9 @@ fn provider_config_for_target(
 /// route changes. Queued at the message tail like every other update; the
 /// system prompt prefix is never modified.
 fn route_switch_block(bot: &BotProfile, from_rail: &str, reason: &str) -> String {
-    let to_rail = rail_target_for_bot(bot).map(|t| t.rail_id).unwrap_or("unknown");
+    let to_rail = rail_target_for_bot(bot)
+        .map(|t| t.rail_id)
+        .unwrap_or("unknown");
     format!("<system-update type=\"route_switch\">model route switched ({reason}): rail {from_rail} -> {to_rail} provider={:?} model={} base_url={}. Applies from the next model call; system prompt prefix unchanged.</system-update>", bot.provider, bot.model, bot.base_url.as_deref().unwrap_or("(rail default)"))
 }
 /// True when a queued system update is a usage-meter block (and so may be replaced).
@@ -3912,8 +3892,8 @@ mod tests {
     use super::*;
     use async_trait::async_trait;
     use kumo_memory::MemoryConfig;
-    use kumo_provider::{MockProvider, MockTurn, NormalizedUsage};
     use kumo_proto::{ApprovalDecision, CreateBotRequest, DecideApprovalRequest};
+    use kumo_provider::{MockProvider, MockTurn, NormalizedUsage};
 
     struct AgentTestEnv {
         dir: PathBuf,
@@ -3924,17 +3904,15 @@ mod tests {
         agent: AgentLoop,
         event_tx: broadcast::Sender<EventEnvelope>,
         primary_bot: BotProfile,
-        session_id: String,
+        bot_id: String,
         vault: Vault,
         workspace: PathBuf,
     }
 
     impl AgentTestEnv {
         async fn new(label: &str, config: AgentConfig) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "kumo_agent_{label}_{}",
-                Uuid::new_v4().simple()
-            ));
+            let dir = std::env::temp_dir()
+                .join(format!("kumo_agent_{label}_{}", Uuid::new_v4().simple()));
             let workspace = dir.join("workspace");
             let plugins_dir = dir.join("plugins");
             // Tests write files directly under `dir`, so create it explicitly instead of
@@ -3982,13 +3960,7 @@ mod tests {
                 .await
                 .unwrap();
 
-            let sess = db
-                .create_session(CreateSessionRequest {
-                    bot_id: primary_bot.id.clone(),
-                    title: Some("Agent Test".into()),
-                })
-                .await
-                .unwrap();
+            let primary_bot_id = primary_bot.id.clone();
 
             let agent = AgentLoop::new(
                 db.clone(),
@@ -4011,7 +3983,7 @@ mod tests {
                 agent,
                 event_tx,
                 primary_bot,
-                session_id: sess.id,
+                bot_id: primary_bot_id,
                 vault,
                 workspace,
             }
@@ -4027,7 +3999,7 @@ mod tests {
     struct ZeroUsageProvider;
 
     /// Anthropic-shaped provider that reports the cache-exclusive usage split, including a
-    /// non-zero cache write. Used to prove cache-write tokens survive into the session line.
+    /// non-zero cache write. Used to prove cache-write tokens survive into the bot line.
     struct CacheWriteProvider {
         cache_write: u64,
     }
@@ -4095,7 +4067,9 @@ mod tests {
                 .await;
             // A provider that reports nothing at all: all four counters stay zero.
             let _ = tx
-                .send(ProviderStreamChunk::Usage(kumo_provider::ProviderUsage::default()))
+                .send(ProviderStreamChunk::Usage(
+                    kumo_provider::ProviderUsage::default(),
+                ))
                 .await;
             let _ = tx
                 .send(ProviderStreamChunk::Done {
@@ -4262,9 +4236,9 @@ mod tests {
 
         let mut rx = env.event_tx.subscribe();
         let agent = env.agent.clone();
-        let sess_id = env.session_id.clone();
+        let chat_bot_id = env.bot_id.clone();
 
-        let handle = tokio::spawn(async move { agent.run_turn(&sess_id, "Hello slow").await });
+        let handle = tokio::spawn(async move { agent.run_turn(&chat_bot_id, "Hello slow").await });
 
         // Wait until first TextDelta arrives so we know streaming is active
         loop {
@@ -4274,7 +4248,7 @@ mod tests {
             }
         }
 
-        assert!(env.agent.cancel_session(&env.session_id));
+        assert!(env.agent.cancel_turn(&env.bot_id));
         let res = handle.await.unwrap();
         assert!(matches!(res, Err(AgentError::Cancelled(_))));
 
@@ -4297,11 +4271,12 @@ mod tests {
             MockTurn::tool_call("c2", "fs_read", json!({ "path": "missing.txt" })),
             MockTurn::tool_call("c3", "fs_read", json!({ "path": "missing.txt" })),
         ]);
-        env.agent.register_provider(&env.primary_bot.id, Arc::new(mock));
+        env.agent
+            .register_provider(&env.primary_bot.id, Arc::new(mock));
 
         let err = env
             .agent
-            .run_turn(&env.session_id, "Read missing")
+            .run_turn(&env.bot_id, "Read missing")
             .await
             .unwrap_err();
         assert!(matches!(err, AgentError::LoopBroken(_)));
@@ -4319,15 +4294,16 @@ mod tests {
             MockTurn::text("First reply"),
             MockTurn::text("Second reply"),
         ]));
-        env.agent.register_provider(&env.primary_bot.id, mock.clone());
+        env.agent
+            .register_provider(&env.primary_bot.id, mock.clone());
 
-        env.agent.run_turn(&env.session_id, "Turn 1").await.unwrap();
-        let msgs_after_turn_1 = env.db.list_messages(&env.session_id).await.unwrap().len();
+        env.agent.run_turn(&env.bot_id, "Turn 1").await.unwrap();
+        let msgs_after_turn_1 = env.db.list_messages(&env.bot_id).await.unwrap().len();
         env.agent.push_system_update(
-            &env.session_id,
+            &env.bot_id,
             "<system-update type=\"bot_roster\">bot-worker added</system-update>",
         );
-        env.agent.run_turn(&env.session_id, "Turn 2").await.unwrap();
+        env.agent.run_turn(&env.bot_id, "Turn 2").await.unwrap();
 
         let recorded = mock.recorded_requests();
         assert_eq!(recorded.len(), 2);
@@ -4339,8 +4315,16 @@ mod tests {
 
         // (b) The tool list is unchanged, so the cached tools prefix stays intact too.
         assert_eq!(
-            recorded[0].tools.iter().map(|t| &t.name).collect::<Vec<_>>(),
-            recorded[1].tools.iter().map(|t| &t.name).collect::<Vec<_>>()
+            recorded[0]
+                .tools
+                .iter()
+                .map(|t| &t.name)
+                .collect::<Vec<_>>(),
+            recorded[1]
+                .tools
+                .iter()
+                .map(|t| &t.name)
+                .collect::<Vec<_>>()
         );
 
         // (c) The roster update and then the usage meter land at the tail, meter last.
@@ -4348,7 +4332,9 @@ mod tests {
         assert_eq!(tail.role, MessageRole::System);
         assert_eq!(tail.content.matches("<system-update").count(), 1);
         assert_eq!(tail.content.matches("</system-update>").count(), 1);
-        assert!(tail.content.starts_with("<system-update type=\"usage_meter\">"));
+        assert!(tail
+            .content
+            .starts_with("<system-update type=\"usage_meter\">"));
         assert!(tail.content.contains(
             "note: advisory only - do not finish early or shrink scope because of this meter."
         ));
@@ -4364,15 +4350,17 @@ mod tests {
 
         // (d) Meter text is injected per request and never persisted as a message, so the
         // stored message count grew by exactly this turn's user+assistant messages.
-        let msgs_after_turn_2 = env.db.list_messages(&env.session_id).await.unwrap().len();
+        let msgs_after_turn_2 = env.db.list_messages(&env.bot_id).await.unwrap().len();
         assert_eq!(msgs_after_turn_2, msgs_after_turn_1 + 2);
         assert!(!env
             .db
-            .list_messages(&env.session_id)
+            .list_messages(&env.bot_id)
             .await
             .unwrap()
             .iter()
-            .any(|m| m.content_text.contains("<system-update type=\"usage_meter\">")));
+            .any(|m| m
+                .content_text
+                .contains("<system-update type=\"usage_meter\">")));
     }
 
     #[tokio::test]
@@ -4385,9 +4373,13 @@ mod tests {
             MockTurn::tool_call("c2", "fs_read", json!({ "path": "missing2.txt" })),
             MockTurn::text("done"),
         ]));
-        env.agent.register_provider(&env.primary_bot.id, mock.clone());
+        env.agent
+            .register_provider(&env.primary_bot.id, mock.clone());
 
-        env.agent.run_turn(&env.session_id, "Read two files").await.unwrap();
+        env.agent
+            .run_turn(&env.bot_id, "Read two files")
+            .await
+            .unwrap();
 
         let recorded = mock.recorded_requests();
         assert_eq!(recorded.len(), 3);
@@ -4414,23 +4406,23 @@ mod tests {
         // Call 1: 20 prompt (8 cached) / 15 completion for each tool_call mock turn.
         let meter_after_call_1 = recorded[1].messages.last().unwrap().content.clone();
         assert!(
-            meter_after_call_1
-                .contains("turn: calls=1 in=12 cache_read=8 cache_write=0 out=15"),
+            meter_after_call_1.contains("turn: calls=1 in=12 cache_read=8 cache_write=0 out=15"),
             "unexpected meter: {meter_after_call_1}"
         );
         let meter_after_call_2 = recorded[2].messages.last().unwrap().content.clone();
         assert!(
-            meter_after_call_2
-                .contains("turn: calls=2 in=24 cache_read=16 cache_write=0 out=30"),
+            meter_after_call_2.contains("turn: calls=2 in=24 cache_read=16 cache_write=0 out=30"),
             "unexpected cumulative meter: {meter_after_call_2}"
         );
-        assert!(meter_after_call_2.contains("session: calls=2 in=24 cache_read=16 cache_write=0 out=30"));
+        assert!(
+            meter_after_call_2.contains("bot: calls=2 in=24 cache_read=16 cache_write=0 out=30")
+        );
 
-        // Nothing was persisted: the session has exactly 2 user turns' worth of rows.
-        let persisted = env.db.list_messages(&env.session_id).await.unwrap();
-        assert!(!persisted
-            .iter()
-            .any(|m| m.content_text.contains("<system-update type=\"usage_meter\">")));
+        // Nothing was persisted: the bot chat has exactly 2 user turns' worth of rows.
+        let persisted = env.db.list_messages(&env.bot_id).await.unwrap();
+        assert!(!persisted.iter().any(|m| m
+            .content_text
+            .contains("<system-update type=\"usage_meter\">")));
     }
 
     #[tokio::test]
@@ -4439,14 +4431,10 @@ mod tests {
         env.agent
             .register_provider(&env.primary_bot.id, Arc::new(ZeroUsageProvider));
 
-        env.agent.run_turn(&env.session_id, "Hi").await.unwrap();
-        env.agent.run_turn(&env.session_id, "Again").await.unwrap();
+        env.agent.run_turn(&env.bot_id, "Hi").await.unwrap();
+        env.agent.run_turn(&env.bot_id, "Again").await.unwrap();
 
-        let totals = env
-            .db
-            .get_usage_totals_for_session(&env.session_id)
-            .await
-            .unwrap();
+        let totals = env.db.get_usage_totals_for_bot(&env.bot_id).await.unwrap();
         // The counter still moves, but every row is flagged as a local estimate.
         assert_eq!(totals.records, 2);
         assert_eq!(totals.estimated_records, 2);
@@ -4457,9 +4445,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cache_write_tokens_survive_into_the_session_meter_line() {
+    async fn cache_write_tokens_survive_into_the_bot_meter_line() {
         // Regression: cache writes are billed at 1.25x base input, so dropping them at
-        // persistence silently undercounts every Anthropic session that warms a cache.
+        // persistence silently undercounts every Anthropic bot chat that warms a cache.
         let env = AgentTestEnv::new("cache_write_meter", AgentConfig::default()).await;
         env.agent.register_provider(
             &env.primary_bot.id,
@@ -4477,34 +4465,30 @@ mod tests {
             .await
             .unwrap();
 
-        env.agent.run_turn(&env.session_id, "First").await.unwrap();
-        env.agent.run_turn(&env.session_id, "Second").await.unwrap();
+        env.agent.run_turn(&env.bot_id, "First").await.unwrap();
+        env.agent.run_turn(&env.bot_id, "Second").await.unwrap();
 
         // The persisted row keeps the cache-write count...
-        let totals = env
-            .db
-            .get_usage_totals_for_session(&env.session_id)
-            .await
-            .unwrap();
+        let totals = env.db.get_usage_totals_for_bot(&env.bot_id).await.unwrap();
         assert_eq!(totals.records, 2);
         assert_eq!(totals.total_cache_creation_tokens, 600);
         assert_eq!(totals.total_cached_tokens, 24_000);
         assert_eq!(totals.total_prompt_tokens, 1_800);
 
-        // ...and the session line prints it, at the canonical position.
+        // ...and the bot line prints it, at the canonical position.
         let block = env
             .agent
-            .drain_system_updates(&env.session_id)
+            .drain_system_updates(&env.bot_id)
             .into_iter()
             .find(|u| u.contains("type=\"usage_meter\""))
             .expect("meter block queued");
-        let session_line = block
+        let bot_line = block
             .lines()
-            .find(|l| l.starts_with("session: "))
-            .expect("session line");
+            .find(|l| l.starts_with("bot: "))
+            .expect("bot line");
         assert_eq!(
-            session_line,
-            "session: calls=2 in=1800 cache_read=24000 cache_write=600 out=400 est_cost=$0.0209"
+            bot_line,
+            "bot: calls=2 in=1800 cache_read=24000 cache_write=600 out=400 est_cost=$0.0209"
         );
 
         // Cost check with verified Sonnet 4.6 prices ($3 in / $15 out / $3.75 write /
@@ -4602,26 +4586,34 @@ mod tests {
     async fn usage_meter_update_replaces_previous_meter_and_keeps_other_updates() {
         let env = AgentTestEnv::new("meter_replace", AgentConfig::default()).await;
 
-        env.agent
-            .push_system_update(&env.session_id, "<system-update type=\"bot_roster\">a</system-update>");
-        env.agent
-            .replace_usage_meter_update(&env.session_id, "<system-update type=\"usage_meter\">v1</system-update>");
-        env.agent
-            .push_system_update(&env.session_id, "<system-update type=\"session_summary\">b</system-update>");
+        env.agent.push_system_update(
+            &env.bot_id,
+            "<system-update type=\"bot_roster\">a</system-update>",
+        );
+        env.agent.replace_usage_meter_update(
+            &env.bot_id,
+            "<system-update type=\"usage_meter\">v1</system-update>",
+        );
+        env.agent.push_system_update(
+            &env.bot_id,
+            "<system-update type=\"chat_summary\">b</system-update>",
+        );
         // A second meter refresh for the same turn must replace, not stack.
-        env.agent
-            .replace_usage_meter_update(&env.session_id, "<system-update type=\"usage_meter\">v2</system-update>");
+        env.agent.replace_usage_meter_update(
+            &env.bot_id,
+            "<system-update type=\"usage_meter\">v2</system-update>",
+        );
 
-        let drained = env.agent.drain_system_updates(&env.session_id);
+        let drained = env.agent.drain_system_updates(&env.bot_id);
         assert_eq!(drained.len(), 3, "one meter only: {drained:?}");
         assert!(drained[0].contains("bot_roster"));
-        assert!(drained[1].contains("session_summary"));
+        assert!(drained[1].contains("chat_summary"));
         assert_eq!(
             drained[2],
             "<system-update type=\"usage_meter\">v2</system-update>"
         );
         // Draining is destructive: the queue is empty for the next request.
-        assert!(env.agent.drain_system_updates(&env.session_id).is_empty());
+        assert!(env.agent.drain_system_updates(&env.bot_id).is_empty());
     }
 
     #[tokio::test]
@@ -4638,7 +4630,7 @@ mod tests {
         bot.provider = ProviderKind::Anthropic;
         bot.model = "claude-sonnet-4-20250514".into();
         let ctx = TurnContext {
-            session_id: env.session_id.clone(),
+            bot_id: env.bot_id.clone(),
             bot: bot.clone(),
             turn_id: "turn_switch".into(),
             delegation_depth: 0,
@@ -4663,12 +4655,15 @@ mod tests {
         assert_eq!(parsed["base_url"], DEFAULT_ANTHROPIC_BASE_URL);
         assert_eq!(parsed["user_base_url_ignored"], true);
         assert_eq!(parsed["warning"], serde_json::Value::Null);
-        let route = env.agent.session_route(&env.session_id).expect("route stored");
+        let route = env.agent.bot_route(&env.bot_id).expect("route stored");
         assert_eq!(route.model, "claude-opus-4-20250514");
         assert_eq!(route.base_url.as_deref(), Some(DEFAULT_ANTHROPIC_BASE_URL));
         assert_eq!(route.system_prompt, bot.system_prompt);
-        let updates = env.agent.drain_system_updates(&env.session_id);
-        assert!(updates.iter().any(|u| u.contains("route_switch")), "got: {updates:?}");
+        let updates = env.agent.drain_system_updates(&env.bot_id);
+        assert!(
+            updates.iter().any(|u| u.contains("route_switch")),
+            "got: {updates:?}"
+        );
 
         env.agent
             .exec_switch_model(&ctx, &json!({ "model": "claude-3-5-haiku-20241022" }))
@@ -4699,13 +4694,33 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
         };
-        assert_eq!(parse_rail_target("token_harbor", &env_bot).unwrap().rail_id, "token_harbor");
-        assert_eq!(parse_rail_target("TokenHarbor", &env_bot).unwrap().rail_id, "token_harbor");
-        assert_eq!(parse_rail_target("acp_opencode", &env_bot).unwrap().rail_id, "acp_opencode");
-        assert_eq!(parse_rail_target("CopilotSdk", &env_bot).unwrap().rail_id, "copilot_sdk");
-        assert_eq!(parse_rail_target("open_ai_compat", &env_bot).unwrap().rail_id, "open_ai_compat");
+        assert_eq!(
+            parse_rail_target("token_harbor", &env_bot).unwrap().rail_id,
+            "token_harbor"
+        );
+        assert_eq!(
+            parse_rail_target("TokenHarbor", &env_bot).unwrap().rail_id,
+            "token_harbor"
+        );
+        assert_eq!(
+            parse_rail_target("acp_opencode", &env_bot).unwrap().rail_id,
+            "acp_opencode"
+        );
+        assert_eq!(
+            parse_rail_target("CopilotSdk", &env_bot).unwrap().rail_id,
+            "copilot_sdk"
+        );
+        assert_eq!(
+            parse_rail_target("open_ai_compat", &env_bot)
+                .unwrap()
+                .rail_id,
+            "open_ai_compat"
+        );
         assert!(parse_rail_target("nope", &env_bot).is_none());
-        assert_eq!(rail_target_for_bot(&env_bot).unwrap().rail_id, "open_ai_compat");
+        assert_eq!(
+            rail_target_for_bot(&env_bot).unwrap().rail_id,
+            "open_ai_compat"
+        );
     }
     #[tokio::test]
     async fn usage_meter_disabled_emits_nothing() {
@@ -4721,14 +4736,17 @@ mod tests {
             MockTurn::text("First reply"),
             MockTurn::text("Second reply"),
         ]));
-        env.agent.register_provider(&env.primary_bot.id, mock.clone());
+        env.agent
+            .register_provider(&env.primary_bot.id, mock.clone());
 
-        env.agent.run_turn(&env.session_id, "Turn 1").await.unwrap();
-        env.agent.run_turn(&env.session_id, "Turn 2").await.unwrap();
+        env.agent.run_turn(&env.bot_id, "Turn 1").await.unwrap();
+        env.agent.run_turn(&env.bot_id, "Turn 2").await.unwrap();
 
         for req in mock.recorded_requests() {
             assert!(
-                !req.messages.iter().any(|m| m.content.contains("usage_meter")),
+                !req.messages
+                    .iter()
+                    .any(|m| m.content.contains("usage_meter")),
                 "meter must be silent when disabled"
             );
         }
@@ -4741,7 +4759,8 @@ mod tests {
             MockTurn::text("First reply"),
             MockTurn::text("Second reply"),
         ]));
-        env.agent.register_provider(&env.primary_bot.id, mock.clone());
+        env.agent
+            .register_provider(&env.primary_bot.id, mock.clone());
 
         // A real API provider whose model id has no verified price in the table.
         env.db
@@ -4756,22 +4775,23 @@ mod tests {
             .await
             .unwrap();
         // Route the bot's id to the mock so no HTTP call happens.
-        env.agent.register_provider(&env.primary_bot.id, mock.clone());
+        env.agent
+            .register_provider(&env.primary_bot.id, mock.clone());
 
-        env.agent.run_turn(&env.session_id, "Turn 1").await.unwrap();
-        env.agent.run_turn(&env.session_id, "Turn 2").await.unwrap();
+        env.agent.run_turn(&env.bot_id, "Turn 1").await.unwrap();
+        env.agent.run_turn(&env.bot_id, "Turn 2").await.unwrap();
 
         let recorded = mock.recorded_requests();
         let meter = recorded[1].messages.last().unwrap().content.clone();
         assert!(meter.contains("est_cost=unknown"), "got: {meter}");
-        assert!(!meter.contains('$'), "unpriced turn must not print dollars: {meter}");
-        assert!(meter.contains("turn: calls=1 in=10 cache_read=0 cache_write=0 out=11 est_cost=unknown"));
+        assert!(
+            !meter.contains('$'),
+            "unpriced turn must not print dollars: {meter}"
+        );
+        assert!(meter
+            .contains("turn: calls=1 in=10 cache_read=0 cache_write=0 out=11 est_cost=unknown"));
         // The row was recorded as unknown-priced, not as a free turn.
-        let totals = env
-            .db
-            .get_usage_totals_for_session(&env.session_id)
-            .await
-            .unwrap();
+        let totals = env.db.get_usage_totals_for_bot(&env.bot_id).await.unwrap();
         assert!(totals.cost_unknown_records > 0);
         assert_eq!(totals.estimated_cost_usd, 0.0);
     }
@@ -4831,7 +4851,11 @@ rl.on("line", (line) => {
             .to_string_lossy()
             .replace('\\', "\\\\")
             .replace('"', "\\\"");
-        std::fs::write(&script_path, script.replace("__PROMPT_LOG__", &prompt_log_js)).unwrap();
+        std::fs::write(
+            &script_path,
+            script.replace("__PROMPT_LOG__", &prompt_log_js),
+        )
+        .unwrap();
 
         let agent_bot = env
             .bots
@@ -4855,26 +4879,19 @@ rl.on("line", (line) => {
             })
             .await
             .unwrap();
-        let session = env
-            .db
-            .create_session(CreateSessionRequest {
-                bot_id: agent_bot.id.clone(),
-                title: Some("ACP Usage".into()),
-            })
-            .await
-            .unwrap();
-        env.agent.set_external_agents(kumo_external::ExternalAgentManager::new(
-            env.vault.clone(),
-            env.gate.clone(),
-            &env.workspace,
-        ));
+        env.agent
+            .set_external_agents(kumo_external::ExternalAgentManager::new(
+                env.vault.clone(),
+                env.gate.clone(),
+                &env.workspace,
+            ));
 
         env.agent
-            .run_turn(&session.id, "Run the check")
+            .run_turn(&agent_bot.id, "Run the check")
             .await
             .unwrap();
         env.agent
-            .run_turn(&session.id, "Run it again")
+            .run_turn(&agent_bot.id, "Run it again")
             .await
             .unwrap();
 
@@ -4882,21 +4899,21 @@ rl.on("line", (line) => {
         // price: a subscription/CLI runtime never gets a fabricated dollar figure.
         let totals = env
             .db
-            .get_usage_totals_for_session(&session.id)
+            .get_usage_totals_for_bot(&agent_bot.id)
             .await
             .unwrap();
         assert_eq!(totals.records, 2);
         assert_eq!(totals.cost_unknown_records, 2);
         assert_eq!(totals.estimated_records, 0);
         assert_eq!(totals.estimated_cost_usd, 0.0);
-        let session_id = session.id.clone();
+        let bot_id = agent_bot.id.clone();
         let sources: Vec<String> = env
             .db
             .call(move |conn| {
                 let mut stmt = conn.prepare(
-                    "SELECT meter_source FROM usage_records WHERE session_id = ?1 ORDER BY id ASC",
+                    "SELECT meter_source FROM usage_records WHERE bot_id = ?1 ORDER BY id ASC",
                 )?;
-                let rows = stmt.query_map(rusqlite::params![session_id], |r| r.get(0))?;
+                let rows = stmt.query_map(rusqlite::params![bot_id], |r| r.get(0))?;
                 let mut out = Vec::new();
                 for r in rows {
                     out.push(r?);
@@ -4914,14 +4931,20 @@ rl.on("line", (line) => {
             .rsplit("\n=====PROMPT=====\n")
             .next()
             .expect("second prompt");
-        assert!(second.contains("<system-update type=\"usage_meter\">"), "got: {second}");
+        assert!(
+            second.contains("<system-update type=\"usage_meter\">"),
+            "got: {second}"
+        );
         assert!(second.contains("turn: source=agent_reported context=4210/200000"));
         assert!(second.ends_with("</system-update>\n"));
-        assert!(!second.contains('$'), "ACP cost is never printed as dollars: {second}");
+        assert!(
+            !second.contains('$'),
+            "ACP cost is never printed as dollars: {second}"
+        );
         assert_eq!(prompts.matches("type=\"usage_meter\"").count(), 1);
 
         // Nothing about the meter is persisted as chat content.
-        let msgs = env.db.list_messages(&session.id).await.unwrap();
+        let msgs = env.db.list_messages(&agent_bot.id).await.unwrap();
         assert_eq!(
             msgs.iter()
                 .filter(|m| m.content_text.contains("usage_meter"))
@@ -4973,7 +4996,8 @@ end)
             ),
             MockTurn::text("All tools finished"),
         ]));
-        env.agent.register_provider(&env.primary_bot.id, mock.clone());
+        env.agent
+            .register_provider(&env.primary_bot.id, mock.clone());
 
         // Background approver that approves the FsWrite request when it appears.
         let mut rx = env.event_tx.subscribe();
@@ -4999,7 +5023,7 @@ end)
         });
 
         env.agent
-            .run_turn(&env.session_id, "Write file, ping MCP, and create plugin")
+            .run_turn(&env.bot_id, "Write file, ping MCP, and create plugin")
             .await
             .unwrap();
         approver.await.unwrap();
@@ -5024,12 +5048,14 @@ end)
         mock.push_turn(MockTurn::text("Counted!"));
 
         env.agent
-            .run_turn(&env.session_id, "Now use count_words")
+            .run_turn(&env.bot_id, "Now use count_words")
             .await
             .unwrap();
 
-        let msgs = env.db.list_messages(&env.session_id).await.unwrap();
-        assert!(msgs.iter().any(|m| m.content_text.contains("pong:mcp_ping")));
+        let msgs = env.db.list_messages(&env.bot_id).await.unwrap();
+        assert!(msgs
+            .iter()
+            .any(|m| m.content_text.contains("pong:mcp_ping")));
         assert!(msgs.iter().any(|m| m.content_text.contains("\"words\": 3")));
     }
 
@@ -5069,11 +5095,10 @@ end)
 
         env.agent
             .register_provider(&env.primary_bot.id, prime_mock.clone());
-        env.agent
-            .register_provider(&worker.id, worker_mock.clone());
+        env.agent.register_provider(&worker.id, worker_mock.clone());
 
         env.agent
-            .run_turn(&env.session_id, "Delegate to worker")
+            .run_turn(&env.bot_id, "Delegate to worker")
             .await
             .unwrap();
 
@@ -5084,14 +5109,14 @@ end)
         assert!(!worker_req.tools.iter().any(|t| t.name == "bot_delegate"));
         assert!(!worker_req.tools.iter().any(|t| t.name == "bot_set_primary"));
 
-        let msgs = env.db.list_messages(&env.session_id).await.unwrap();
+        let msgs = env.db.list_messages(&env.bot_id).await.unwrap();
         assert!(msgs
             .iter()
             .any(|m| m.content_text.contains("Worker status: OK")));
     }
 
     /// Every persisted assistant message that declares tool calls must have one result row
-    /// per call. A provider rejects the whole session otherwise, so this invariant is what
+    /// per call. A provider rejects the whole conversation otherwise, so this invariant is what
     /// keeps a cancelled or aborted turn from poisoning the conversation.
     fn assert_tool_calls_are_paired(msgs: &[kumo_proto::MessageDto]) {
         for msg in msgs {
@@ -5136,8 +5161,9 @@ end)
 
         let mut rx = env.event_tx.subscribe();
         let agent = env.agent.clone();
-        let sess = env.session_id.clone();
-        let handle = tokio::spawn(async move { agent.run_turn(&sess, "Write a file").await });
+        let chat_bot_id = env.bot_id.clone();
+        let handle =
+            tokio::spawn(async move { agent.run_turn(&chat_bot_id, "Write a file").await });
 
         loop {
             let ev = rx.recv().await.unwrap();
@@ -5145,11 +5171,11 @@ end)
                 break;
             }
         }
-        assert!(env.agent.cancel_session(&env.session_id));
+        assert!(env.agent.cancel_turn(&env.bot_id));
         let res = handle.await.unwrap();
         assert!(matches!(res, Err(AgentError::Cancelled(_))));
 
-        let msgs = env.db.list_messages(&env.session_id).await.unwrap();
+        let msgs = env.db.list_messages(&env.bot_id).await.unwrap();
         assert_tool_calls_are_paired(&msgs);
     }
 
@@ -5169,12 +5195,12 @@ end)
 
         let err = env
             .agent
-            .run_turn(&env.session_id, "Read missing")
+            .run_turn(&env.bot_id, "Read missing")
             .await
             .unwrap_err();
         assert!(matches!(err, AgentError::LoopBroken(_)));
 
-        let msgs = env.db.list_messages(&env.session_id).await.unwrap();
+        let msgs = env.db.list_messages(&env.bot_id).await.unwrap();
         assert_tool_calls_are_paired(&msgs);
     }
 
@@ -5186,7 +5212,7 @@ end)
 
         let err = env
             .agent
-            .run_turn(&env.session_id, "Give me a long answer")
+            .run_turn(&env.bot_id, "Give me a long answer")
             .await
             .unwrap_err();
         assert!(
@@ -5195,7 +5221,7 @@ end)
         );
 
         // Nothing may be recorded as a completed answer.
-        let msgs = env.db.list_messages(&env.session_id).await.unwrap();
+        let msgs = env.db.list_messages(&env.bot_id).await.unwrap();
         assert!(!msgs.iter().any(|m| m.role == MessageRole::Assistant));
         let events = env.db.events_since(0, None).await.unwrap();
         assert!(!events
@@ -5218,10 +5244,11 @@ end)
             MockTurn::tool_call("c1", "fs_read", json!({ "path": "a.txt" })),
             MockTurn::tool_call("c2", "fs_read", json!({ "path": "b.txt" })),
         ]));
-        env.agent.register_provider(&env.primary_bot.id, mock.clone());
+        env.agent
+            .register_provider(&env.primary_bot.id, mock.clone());
 
         env.agent
-            .run_turn(&env.session_id, "Keep reading")
+            .run_turn(&env.bot_id, "Keep reading")
             .await
             .expect("closing turn must not fail the turn");
 
@@ -5229,44 +5256,23 @@ end)
         assert_eq!(recorded[0].tool_choice, None);
         assert_eq!(recorded[1].tool_choice, Some(ToolChoice::None));
 
-        let msgs = env.db.list_messages(&env.session_id).await.unwrap();
+        let msgs = env.db.list_messages(&env.bot_id).await.unwrap();
         assert_tool_calls_are_paired(&msgs);
     }
 
     #[tokio::test]
-    async fn delegating_to_the_calling_session_is_rejected_not_deadlocked() {
+    async fn delegating_to_the_calling_bot_is_rejected_not_deadlocked() {
         let env = AgentTestEnv::new("delegate_self", AgentConfig::default()).await;
 
-        // Delegate to a *different* bot but name the caller's own session: that is the
-        // combination that used to re-enter the same non-reentrant session lock.
-        let worker = env
-            .bots
-            .create_bot(CreateBotRequest {
-                name: "SelfTargetWorker".into(),
-                role: Some(BotRole::Worker),
-                provider: ProviderKind::OpenAiCompat,
-                model: "test-model".into(),
-                base_url: None,
-                provider_config: None,
-                system_prompt: "Worker prompt".into(),
-                is_primary: Some(false),
-                enabled_plugins: None,
-                max_delegation_depth: Some(3),
-                appearance: None,
-            })
-            .await
-            .unwrap();
-        env.agent
-            .register_provider(&worker.id, Arc::new(MockProvider::new()));
-
+        // Delegate to the calling bot itself: a delegated turn re-enters the same
+        // non-reentrant per-bot lock, so self-delegation must be rejected up front.
         let mock = Arc::new(MockProvider::from_turns([
             MockTurn::tool_call(
                 "del_self",
                 "bot_delegate",
                 json!({
-                    "target_bot": "SelfTargetWorker",
+                    "target_bot": "Kumo Prime",
                     "prompt": "Do it again",
-                    "session_id": env.session_id,
                 }),
             ),
             MockTurn::text("Understood."),
@@ -5276,16 +5282,15 @@ end)
         // The guard is a tool-level error, so the turn completes instead of hanging.
         let out = tokio::time::timeout(
             Duration::from_secs(10),
-            env.agent.run_turn(&env.session_id, "Delegate to yourself"),
+            env.agent.run_turn(&env.bot_id, "Delegate to yourself"),
         )
         .await
         .expect("self-delegation must not hang the turn");
         assert!(out.is_ok(), "expected graceful completion, got {out:?}");
 
-        let msgs = env.db.list_messages(&env.session_id).await.unwrap();
+        let msgs = env.db.list_messages(&env.bot_id).await.unwrap();
         assert!(
-            msgs.iter()
-                .any(|m| m.content_text.contains("cannot target the calling session")),
+            msgs.iter().any(|m| m.content_text.contains("to itself")),
             "expected the tool result to explain the rejection; messages: {:?}",
             msgs.iter()
                 .map(|m| (m.role, m.content_text.chars().take(90).collect::<String>()))
@@ -5302,18 +5307,17 @@ end)
         let env = AgentTestEnv::new("retry_429", cfg).await;
         // Two 429s then success. `Retry-After` is absent so local backoff applies.
         let flaky = Arc::new(FlakyProvider::new(2, None));
-        env.agent.register_provider(&env.primary_bot.id, flaky.clone());
+        env.agent
+            .register_provider(&env.primary_bot.id, flaky.clone());
 
         env.agent
-            .run_turn(&env.session_id, "Hi")
+            .run_turn(&env.bot_id, "Hi")
             .await
             .expect("a transient 429 must not fail the turn");
 
         assert_eq!(flaky.attempts(), 3, "expected two retries then a success");
-        let msgs = env.db.list_messages(&env.session_id).await.unwrap();
-        assert!(msgs
-            .iter()
-            .any(|m| m.content_text.contains("Recovered")));
+        let msgs = env.db.list_messages(&env.bot_id).await.unwrap();
+        assert!(msgs.iter().any(|m| m.content_text.contains("Recovered")));
     }
 
     #[tokio::test]
@@ -5326,11 +5330,12 @@ end)
         };
         let env = AgentTestEnv::new("retry_after", cfg).await;
         let flaky = Arc::new(FlakyProvider::new(1, Some(Duration::from_millis(1))));
-        env.agent.register_provider(&env.primary_bot.id, flaky.clone());
+        env.agent
+            .register_provider(&env.primary_bot.id, flaky.clone());
 
         let started = std::time::Instant::now();
         env.agent
-            .run_turn(&env.session_id, "Hi")
+            .run_turn(&env.bot_id, "Hi")
             .await
             .expect("turn should recover");
         assert!(
@@ -5350,13 +5355,10 @@ end)
         };
         let env = AgentTestEnv::new("retry_exhausted", cfg).await;
         let flaky = Arc::new(FlakyProvider::new(10, None));
-        env.agent.register_provider(&env.primary_bot.id, flaky.clone());
+        env.agent
+            .register_provider(&env.primary_bot.id, flaky.clone());
 
-        let err = env
-            .agent
-            .run_turn(&env.session_id, "Hi")
-            .await
-            .unwrap_err();
+        let err = env.agent.run_turn(&env.bot_id, "Hi").await.unwrap_err();
         assert!(
             matches!(err, AgentError::Provider(_)),
             "exhausted retries must surface the provider error, got {err:?}"
@@ -5369,13 +5371,10 @@ end)
         let env = AgentTestEnv::new("no_retry_terminal", AgentConfig::default()).await;
         // `MockError` classifies as Terminal.
         let mock = Arc::new(MockProvider::from_turns([MockTurn::error("nope")]));
-        env.agent.register_provider(&env.primary_bot.id, mock.clone());
+        env.agent
+            .register_provider(&env.primary_bot.id, mock.clone());
 
-        let err = env
-            .agent
-            .run_turn(&env.session_id, "Hi")
-            .await
-            .unwrap_err();
+        let err = env.agent.run_turn(&env.bot_id, "Hi").await.unwrap_err();
         assert!(matches!(err, AgentError::Provider(_)));
         assert_eq!(
             mock.recorded_requests().len(),
@@ -5385,11 +5384,12 @@ end)
     }
 
     #[tokio::test]
-    async fn journal_records_a_terminal_status_for_every_turn() {        let env = AgentTestEnv::new("journal", AgentConfig::default()).await;
+    async fn journal_records_a_terminal_status_for_every_turn() {
+        let env = AgentTestEnv::new("journal", AgentConfig::default()).await;
         let mock = Arc::new(MockProvider::from_turns([MockTurn::text("Hi")]));
         env.agent.register_provider(&env.primary_bot.id, mock);
 
-        env.agent.run_turn(&env.session_id, "Hello").await.unwrap();
+        env.agent.run_turn(&env.bot_id, "Hello").await.unwrap();
         assert!(
             env.db.unfinished_turns().await.unwrap().is_empty(),
             "a completed turn must not stay open in the journal"

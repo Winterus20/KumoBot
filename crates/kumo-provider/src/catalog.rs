@@ -97,7 +97,10 @@ pub fn resolve_cli_binary(command: &str) -> Option<PathBuf> {
 }
 
 /// Find the first non-empty secret in the Vault matching `candidates`.
-pub fn find_first_secret(vault: &Vault, candidates: &[&str]) -> kumo_security::SecurityResult<Option<String>> {
+pub fn find_first_secret(
+    vault: &Vault,
+    candidates: &[&str],
+) -> kumo_security::SecurityResult<Option<String>> {
     for key in candidates {
         if let Some(val) = vault.get_secret(key)? {
             if !val.trim().is_empty() {
@@ -159,10 +162,7 @@ pub fn resolve_models_base_url(provider: ProviderKind, custom_base_url: Option<&
 }
 
 /// Resolve the Vault secret candidates for a stateless API provider or optional bot override.
-pub fn vault_candidates_for_provider(
-    provider: ProviderKind,
-    bot_id: Option<&str>,
-) -> Vec<String> {
+pub fn vault_candidates_for_provider(provider: ProviderKind, bot_id: Option<&str>) -> Vec<String> {
     let mut keys = Vec::new();
     if let Some(id) = bot_id.map(str::trim).filter(|s| !s.is_empty()) {
         keys.push(format!("bot_{id}"));
@@ -213,6 +213,26 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
     let anthropic_has_key = has_key(&["anthropic_api_key", "anthropic"]);
     let copilot_has_key = has_key(&["github_copilot_token", "github_token"]);
 
+    // The probes below spawn external CLIs (`gh auth status` ~1 s, `opencode
+    // --version`/`models` a few hundred ms, `agy` more) and the upstream
+    // version check is a network call. Run them off the async runtime and
+    // concurrently, so the first catalog build after a daemon start costs the
+    // slowest probe instead of their sum. Everything downstream reads the
+    // same cached answers.
+    let probes = tokio::task::spawn_blocking(|| {
+        (
+            github_cli_signed_in_user(),
+            cli_version("opencode"),
+            opencode_lists_models(),
+            antigravity_signed_in(),
+        )
+    });
+    let warm_versions = async {
+        latest_cli_version("acp_opencode").await;
+        latest_cli_version("acp_antigravity").await;
+    };
+    let _ = tokio::join!(probes, warm_versions);
+
     let opencode_bin = resolve_cli_binary("opencode");
     let agy_bin = resolve_cli_binary("agy");
     let gh_bin = resolve_cli_binary("gh");
@@ -241,7 +261,11 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
     // of these against the Copilot token exchange before trusting it.
     let copilot_env_token = ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"]
         .iter()
-        .any(|k| std::env::var(k).map(|v| !v.trim().is_empty()).unwrap_or(false));
+        .any(|k| {
+            std::env::var(k)
+                .map(|v| !v.trim().is_empty())
+                .unwrap_or(false)
+        });
     let copilot_gh_user = github_cli_signed_in_user();
 
     let copilot_detail = if copilot_has_key {
@@ -259,7 +283,8 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
         ))
     } else {
         Some(
-            "Official Rust copilot-sdk — sign in with GitHub in one click, no token to copy".to_string(),
+            "Official Rust copilot-sdk — sign in with GitHub in one click, no token to copy"
+                .to_string(),
         )
     };
 
@@ -278,7 +303,8 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             label: "TokenHarbor (API Key)".to_string(),
             provider: ProviderKind::TokenHarbor,
             acp_preset: None,
-            auth_kind: ProviderAuthKind::ApiKey,            default_base_url: Some(TOKENHARBOR_OPENAI_BASE_URL.to_string()),
+            auth_kind: ProviderAuthKind::ApiKey,
+            default_base_url: Some(TOKENHARBOR_OPENAI_BASE_URL.to_string()),
             vault_key_name: Some("tokenharbor_api_key".to_string()),
             has_vault_key: tokenharbor_has_key,
             available: tokenharbor_has_key,
@@ -594,7 +620,9 @@ pub fn context_window_for(model_id: &str) -> Option<u64> {
 
 /// Resolves the context window to budget against, preferring the window the provider reported.
 pub fn resolve_context_window(model_id: &str, reported: Option<u64>) -> Option<u64> {
-    reported.filter(|w| *w > 0).or_else(|| context_window_for(model_id))
+    reported
+        .filter(|w| *w > 0)
+        .or_else(|| context_window_for(model_id))
 }
 
 #[allow(dead_code)]
@@ -622,7 +650,10 @@ mod context_window_tests {
 
     #[test]
     fn other_known_families_resolve() {
-        assert_eq!(context_window_for("deepseek-v4.1-flash:free"), Some(128_000));
+        assert_eq!(
+            context_window_for("deepseek-v4.1-flash:free"),
+            Some(128_000)
+        );
         assert_eq!(context_window_for("openai/gpt-5.2"), Some(128_000));
         assert_eq!(context_window_for("gpt-4o"), Some(128_000));
         assert_eq!(context_window_for("gpt-3.5-turbo"), Some(16_385));

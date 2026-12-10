@@ -282,10 +282,6 @@ pub fn primary_management_tool_defs() -> Vec<ChatToolDef> {
                     "prompt": {
                         "type": "string",
                         "description": "Task instructions for the target bot"
-                    },
-                    "session_id": {
-                        "type": "string",
-                        "description": "Optional existing session ID on the target bot"
                     }
                 },
                 "required": ["target_bot", "prompt"]
@@ -293,17 +289,17 @@ pub fn primary_management_tool_defs() -> Vec<ChatToolDef> {
         },
         ChatToolDef {
             name: "bot_stop".to_string(),
-            description: "Stop/cancel an active running session for a bot or session ID."
+            description: "Stop/cancel an active running turn for a bot ID."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "session_id": {
+                    "bot_id": {
                         "type": "string",
-                        "description": "Active session ID to cancel"
+                        "description": "Active bot ID whose turn to cancel"
                     }
                 },
-                "required": ["session_id"]
+                "required": ["bot_id"]
             }),
         },
         ChatToolDef {

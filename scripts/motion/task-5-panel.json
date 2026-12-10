@@ -1,0 +1,19 @@
+{
+ "events": [
+  {
+   "t": 0.4,
+   "type": "tap",
+   "key": "panel-toggle"
+  },
+  {
+   "t": 1.3,
+   "type": "tap",
+   "key": "panel-toggle"
+  },
+  {
+   "t": 2,
+   "type": "tap",
+   "key": "panel-toggle"
+  }
+ ]
+}

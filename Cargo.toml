@@ -15,8 +15,9 @@ members = [
     "crates/kumo-server",
     "crates/kumod",
     "crates/kumo-cli",
+    "crates/kumo-client",
+    "apps/kumo-rune",
 ]
-exclude = ["apps/kumo-desktop/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"
@@ -68,3 +69,15 @@ futures-util = "0.3"
 base64 = "0.22"
 copilot-sdk = "2.0.9"
 regex = "1"
+
+# Rune pin (plan 11 D4; rune-docs/02 §1): every entry shares one git URL and rev.
+[patch.crates-io]
+winit = { git = "https://github.com/anomalyco/rune", rev = "cb9bbfab079b3efd5c377e088d2ba1a425f671c7" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "cb9bbfab079b3efd5c377e088d2ba1a425f671c7" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "cb9bbfab079b3efd5c377e088d2ba1a425f671c7" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "cb9bbfab079b3efd5c377e088d2ba1a425f671c7" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "cb9bbfab079b3efd5c377e088d2ba1a425f671c7" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "cb9bbfab079b3efd5c377e088d2ba1a425f671c7" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "cb9bbfab079b3efd5c377e088d2ba1a425f671c7" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "cb9bbfab079b3efd5c377e088d2ba1a425f671c7" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "cb9bbfab079b3efd5c377e088d2ba1a425f671c7" }

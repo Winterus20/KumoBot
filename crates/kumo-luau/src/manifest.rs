@@ -46,8 +46,7 @@ pub fn validate_manifest(manifest: &PluginManifest) -> Result<()> {
             manifest.limits.memory_mb
         )));
     }
-    if manifest.limits.cpu_ms_per_call == 0
-        || manifest.limits.cpu_ms_per_call > MAX_CPU_MS_PER_CALL
+    if manifest.limits.cpu_ms_per_call == 0 || manifest.limits.cpu_ms_per_call > MAX_CPU_MS_PER_CALL
     {
         return Err(LuauError::ManifestValidation(format!(
             "limits.cpu_ms_per_call must be between 1 and {MAX_CPU_MS_PER_CALL}, got {}",
@@ -108,10 +107,13 @@ pub fn validate_http_url(
     allowed_domains: &[String],
 ) -> Result<String> {
     if raw_url.is_empty()
-        || raw_url.bytes().any(|b| b.is_ascii_control() || b == b'\\' || b.is_ascii_whitespace())
+        || raw_url
+            .bytes()
+            .any(|b| b.is_ascii_control() || b == b'\\' || b.is_ascii_whitespace())
     {
         return Err(LuauError::InvalidUrl(
-            "URL must not be empty or contain whitespace, backslashes, or control characters".into(),
+            "URL must not be empty or contain whitespace, backslashes, or control characters"
+                .into(),
         ));
     }
 
@@ -125,9 +127,7 @@ pub fn validate_http_url(
         )));
     }
 
-    let authority_end = rest
-        .find(['/', '?', '#'])
-        .unwrap_or(rest.len());
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_end];
 
     if authority.is_empty() {
@@ -189,7 +189,10 @@ fn validate_entry_path(entry: &str) -> Result<()> {
             "plugin.entry '{entry}' must be a relative path inside the plugin directory"
         )));
     }
-    if trimmed.split(['/', '\\']).any(|seg| seg.is_empty() || seg == "..") {
+    if trimmed
+        .split(['/', '\\'])
+        .any(|seg| seg.is_empty() || seg == "..")
+    {
         return Err(LuauError::ManifestValidation(format!(
             "plugin.entry '{entry}' must not contain parent traversal or empty path segments"
         )));
@@ -205,7 +208,9 @@ fn validate_entry_path(entry: &str) -> Result<()> {
 fn validate_domain_pattern(pattern: &str) -> Result<()> {
     let trimmed = pattern.trim();
     if trimmed.is_empty()
-        || trimmed.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
         || trimmed.contains("://")
         || trimmed.contains(['/', '?', '#', '@', '\\', '{', '}'])
     {
@@ -295,7 +300,9 @@ fn parse_authority(authority: &str) -> Result<(String, Option<u16>)> {
 
 fn parse_port(port_str: &str) -> Result<u16> {
     if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(LuauError::InvalidUrl(format!("invalid URL port '{port_str}'")));
+        return Err(LuauError::InvalidUrl(format!(
+            "invalid URL port '{port_str}'"
+        )));
     }
     let port: u16 = port_str
         .parse()

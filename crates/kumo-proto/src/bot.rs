@@ -306,8 +306,7 @@ pub struct BotAppearance {
 }
 
 /// Whitelisted OKLCH hue presets for bot appearance swatches (degrees).
-pub const APPEARANCE_HUE_PRESETS: &[u16] =
-    &[15, 35, 55, 95, 145, 175, 205, 255, 290, 320];
+pub const APPEARANCE_HUE_PRESETS: &[u16] = &[15, 35, 55, 95, 145, 175, 205, 255, 290, 320];
 
 /// Allowed Open Bot Avatar gallery / starter body ids.
 pub const APPEARANCE_BODY_IDS: &[&str] = &[

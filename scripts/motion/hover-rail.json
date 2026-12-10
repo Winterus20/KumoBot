@@ -1,0 +1,24 @@
+{
+ "events": [
+  {
+   "t": 0.3,
+   "type": "move",
+   "key": "rail-Sohbet"
+  },
+  {
+   "t": 0.9,
+   "type": "move",
+   "key": "rail-Onaylar"
+  },
+  {
+   "t": 1.5,
+   "type": "move",
+   "key": "rail-Eklentiler"
+  },
+  {
+   "t": 2.1,
+   "type": "move",
+   "key": "rail-Paneller"
+  }
+ ]
+}

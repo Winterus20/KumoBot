@@ -5,10 +5,10 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use kumo_proto::{McpServerConfig, McpToolInfo};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{Mutex, oneshot};
+use tokio::sync::{oneshot, Mutex};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
@@ -96,11 +96,9 @@ impl McpClient {
             .stderr(Stdio::piped())
             .kill_on_drop(true);
 
-        let mut child = cmd.spawn().map_err(|err| {
-            McpError::SpawnFailed {
-                server_id: config.id.clone(),
-                reason: err.to_string(),
-            }
+        let mut child = cmd.spawn().map_err(|err| McpError::SpawnFailed {
+            server_id: config.id.clone(),
+            reason: err.to_string(),
         })?;
 
         let stdin = child.stdin.take().ok_or_else(|| McpError::SpawnFailed {
@@ -502,11 +500,7 @@ impl McpClient {
     }
 }
 
-fn fail_all_pending(
-    pending: &PendingMap,
-    server_id: &str,
-    reason: &str,
-) {
+fn fail_all_pending(pending: &PendingMap, server_id: &str, reason: &str) {
     if let Ok(mut map) = pending.lock() {
         for (_id, tx) in map.drain() {
             let _ = tx.send(Err(McpError::ProcessExited {

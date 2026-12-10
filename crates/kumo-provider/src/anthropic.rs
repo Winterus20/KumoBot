@@ -3,14 +3,14 @@ use std::fmt;
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use kumo_proto::{MessageRole, ProviderKind};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
-use super::types::{
-    ModelProvider, ProviderError, ProviderRequest, ProviderResult, ProviderStreamChunk,
-    ProviderUsage, ToolChoice, parse_retry_after, truncate_err,
-};
 use super::shared_client;
+use super::types::{
+    parse_retry_after, truncate_err, ModelProvider, ProviderError, ProviderRequest, ProviderResult,
+    ProviderStreamChunk, ProviderUsage, ToolChoice,
+};
 
 const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com/v1";
 const ANTHROPIC_API_VERSION: &str = "2023-06-01";
@@ -227,7 +227,9 @@ pub fn build_anthropic_request_body(req: &ProviderRequest) -> Value {
                     }
                     for tc in &msg.tool_calls {
                         let input = match &tc.arguments {
-                            Value::String(s) => serde_json::from_str(s).unwrap_or_else(|_| json!({})),
+                            Value::String(s) => {
+                                serde_json::from_str(s).unwrap_or_else(|_| json!({}))
+                            }
                             other => other.clone(),
                         };
                         blocks.push(json!({
@@ -436,10 +438,8 @@ impl AnthropicSseParser {
         match ev_type.as_str() {
             "message_start" => {
                 if let Some(u) = val.get("message").and_then(|m| m.get("usage")) {
-                    self.usage.prompt_tokens = u
-                        .get("input_tokens")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0);
+                    self.usage.prompt_tokens =
+                        u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                     self.usage.cached_tokens = u
                         .get("cache_read_input_tokens")
                         .and_then(|v| v.as_u64())
@@ -545,8 +545,8 @@ impl AnthropicSseParser {
 mod tests {
     use super::*;
     use crate::{ProviderErrorClass, StreamAccumulator};
-    use axum::Router;
     use axum::routing::post;
+    use axum::Router;
     use kumo_proto::ProviderKind;
     use std::time::Duration;
 
@@ -628,7 +628,8 @@ mod tests {
     }
 
     #[test]
-    fn tool_choice_none_serializes_to_none_on_the_anthropic_wire() {        let mut req = request_with_tools();
+    fn tool_choice_none_serializes_to_none_on_the_anthropic_wire() {
+        let mut req = request_with_tools();
         req.tool_choice = Some(ToolChoice::None);
         let body = build_anthropic_request_body(&req);
         assert_eq!(body["tool_choice"], json!({ "type": "none" }));
@@ -724,7 +725,10 @@ mod tests {
         {
             acc.push(ev);
         }
-        assert!(!parser.saw_done(), "no newline yet, so the frame is still buffered");
+        assert!(
+            !parser.saw_done(),
+            "no newline yet, so the frame is still buffered"
+        );
         for ev in parser.finish().unwrap() {
             acc.push(ev);
         }

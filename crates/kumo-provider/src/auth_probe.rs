@@ -1,34 +1,146 @@
 //! Cheap synchronous probes for whether an installed CLI is signed in.
+//!
+//! Every probe is bounded and cached: the provider catalog is rebuilt on each
+//! `/api/providers` request, and an unbounded probe stalls that request for as
+//! long as the CLI takes. `agy usage` refreshes quota over the network
+//! (measured at 6.5 s here), so Antigravity answers from its local credential
+//! file first and only falls back to the CLI.
 
-use std::path::PathBuf;
-use std::process::Command;
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
 use super::resolve_cli_binary;
 
-/// `true` when `agy usage` succeeds (signed in).
+/// Hard ceiling for one probe process.
+const PROBE_TIMEOUT: Duration = Duration::from_millis(2_500);
+
+/// How long a probe answer is reused before it is measured again. Long enough
+/// that browsing the Providers tab never re-spawns a CLI, short enough that a
+/// sign-in done outside KumoBot shows up on its own; the login/install paths
+/// invalidate the cache explicitly so a state change is visible immediately.
+const PROBE_CACHE_TTL: Duration = Duration::from_secs(300);
+
+/// A remembered probe answer; `None` inside means "known to have no value".
+type ProbeAnswer = Option<String>;
+/// Probe answers keyed by probe, each with the instant it was measured.
+type ProbeCache = HashMap<String, (Instant, ProbeAnswer)>;
+
+static PROBE_CACHE: OnceLock<Mutex<ProbeCache>> = OnceLock::new();
+
+fn probe_cache() -> &'static Mutex<ProbeCache> {
+    PROBE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Cached answer for `key`; `Some(None)` is a remembered "no value".
+fn cache_get(key: &str) -> Option<Option<String>> {
+    let guard = probe_cache().lock().ok()?;
+    let (checked_at, value) = guard.get(key)?;
+    (checked_at.elapsed() < PROBE_CACHE_TTL).then(|| value.clone())
+}
+
+fn cache_put(key: &str, value: Option<String>) {
+    if let Ok(mut guard) = probe_cache().lock() {
+        guard.insert(key.to_string(), (Instant::now(), value));
+    }
+}
+
+/// Drop every cached probe answer.
+///
+/// Called after a sign-in or an install: those change exactly what the probes
+/// report, and waiting out the TTL would show the user a stale setup step.
+pub fn clear_probe_cache() {
+    if let Ok(mut guard) = probe_cache().lock() {
+        guard.clear();
+    }
+}
+
+/// `true` when the Antigravity CLI has a Google account linked.
+///
+/// Cached: the catalog asks on every load and the answer changes only when the
+/// user signs in or out.
 pub fn antigravity_signed_in() -> bool {
+    const KEY: &str = "antigravity_signed_in";
+    if let Some(hit) = cache_get(KEY) {
+        return hit.as_deref() == Some("1");
+    }
+    let signed_in = antigravity_signed_in_fresh();
+    cache_put(KEY, Some(if signed_in { "1" } else { "0" }.to_string()));
+    signed_in
+}
+
+/// Uncached variant for the login flow, which must observe a sign-in that
+/// just completed instead of a value cached a minute ago.
+pub fn antigravity_signed_in_fresh() -> bool {
+    if antigravity_has_credentials() {
+        return true;
+    }
     let Some(binary) = resolve_cli_binary("agy") else {
         return false;
     };
-    run_success(&binary, &["usage"])
+    run_bounded(&binary, &["usage"], PROBE_TIMEOUT).is_some_and(|output| output.success)
+}
+
+/// Google OAuth credential store the Antigravity/Gemini CLI writes on sign-in.
+pub fn antigravity_creds_path() -> PathBuf {
+    home_dir().join(".gemini").join("oauth_creds.json")
+}
+
+fn home_dir() -> PathBuf {
+    ["HOME", "USERPROFILE"]
+        .iter()
+        .find_map(|key| std::env::var(key).ok().filter(|v| !v.trim().is_empty()))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// A credential file carrying an access or refresh token proves the CLI has a
+/// linked Google account. Reading it costs a file read instead of the network
+/// round trip `agy usage` performs.
+pub fn antigravity_has_credentials() -> bool {
+    let Ok(text) = std::fs::read_to_string(antigravity_creds_path()) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    ["access_token", "refresh_token"].iter().any(|key| {
+        value
+            .get(*key)
+            .and_then(|v| v.as_str())
+            .is_some_and(|token| !token.trim().is_empty())
+    })
 }
 
 /// `true` when `opencode models` prints at least one model id.
+///
+/// Cached: the probe spawns a Node CLI and costs a few hundred milliseconds.
 pub fn opencode_lists_models() -> bool {
+    const KEY: &str = "opencode_lists_models";
+    if let Some(hit) = cache_get(KEY) {
+        return hit.as_deref() == Some("1");
+    }
+    let lists_models = probe_opencode_models();
+    cache_put(KEY, Some(if lists_models { "1" } else { "0" }.to_string()));
+    lists_models
+}
+
+fn probe_opencode_models() -> bool {
     let Some(binary) = resolve_cli_binary("opencode") else {
         return false;
     };
-    let Some(output) = run_output(&binary, &["models"]) else {
+    let Some(output) = run_bounded(&binary, &["models"], PROBE_TIMEOUT) else {
         return false;
     };
-    if !output.status.success() {
+    if !output.success {
         return false;
     }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    stdout.lines().any(|line| {
+    output.stdout.lines().any(|line| {
         let trimmed = line.trim();
-        !trimmed.is_empty()
-            && !trimmed.starts_with('#')
-            && !trimmed.contains(' ')
+        !trimmed.is_empty() && !trimmed.starts_with('#') && !trimmed.contains(' ')
     })
 }
 
@@ -69,11 +181,19 @@ pub fn opencode_has_auth_file() -> bool {
 /// non-zero while still printing it). `None` when the binary is missing or
 /// no dotted-numeric version appears in its output.
 pub fn cli_version(binary_name: &str) -> Option<String> {
+    let cache_key = format!("cli_version:{binary_name}");
+    if let Some(hit) = cache_get(&cache_key) {
+        return hit;
+    }
+    let version = probe_cli_version(binary_name);
+    cache_put(&cache_key, version.clone());
+    version
+}
+
+fn probe_cli_version(binary_name: &str) -> Option<String> {
     let binary = resolve_cli_binary(binary_name)?;
-    let output = run_output(&binary, &["--version"])?;
-    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(&output.stderr));
-    parse_cli_version(&text)
+    let output = run_bounded(&binary, &["--version"], PROBE_TIMEOUT)?;
+    parse_cli_version(&output.combined())
 }
 
 /// Extract the first dotted-numeric version token from CLI version output.
@@ -114,13 +234,21 @@ pub fn parse_cli_version(text: &str) -> Option<String> {
 /// so treating binary presence or a bare login as ready would produce a
 /// provider that looks connected and fails on the first request.
 pub fn github_cli_signed_in_user() -> Option<String> {
+    const KEY: &str = "github_cli_signed_in_user";
+    if let Some(hit) = cache_get(KEY) {
+        return hit;
+    }
+    let user = probe_github_cli_user();
+    cache_put(KEY, user.clone());
+    user
+}
+
+fn probe_github_cli_user() -> Option<String> {
     let binary = resolve_cli_binary("gh")?;
-    let output = run_output(&binary, &["auth", "status"])?;
+    let output = run_bounded(&binary, &["auth", "status"], PROBE_TIMEOUT)?;
     // gh auth status reports on stderr on some versions and stdout on
     // others; the parse below only cares about the combined text.
-    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(&output.stderr));
-    parse_github_cli_status(&text)
+    parse_github_cli_status(&output.combined())
 }
 
 /// Extracts the logged-in account from gh auth status output, rejecting
@@ -145,17 +273,83 @@ pub fn parse_github_cli_status(text: &str) -> Option<String> {
     account.filter(|a| !a.is_empty())
 }
 
-fn run_success(binary: &std::path::Path, args: &[&str]) -> bool {
-    run_output(binary, args)
-        .map(|o| o.status.success())
-        .unwrap_or(false)
+/// Result of a bounded probe run, with both pipes drained.
+struct ProbeOutput {
+    success: bool,
+    stdout: String,
+    stderr: String,
 }
 
-fn run_output(binary: &std::path::Path, args: &[&str]) -> Option<std::process::Output> {
-    let mut cmd = Command::new(binary);
-    cmd.args(args);
-    // Do not inherit a huge daemon environment mutation; PATH already resolved the binary.
-    cmd.output().ok()
+impl ProbeOutput {
+    /// stdout followed by stderr, because some CLIs print their answer on
+    /// stderr or print a version and then exit non-zero.
+    fn combined(&self) -> String {
+        let mut text = self.stdout.clone();
+        text.push_str(&self.stderr);
+        text
+    }
+}
+
+/// Run a probe CLI under a hard timeout.
+///
+/// Both pipes are drained on their own threads, because waiting for exit
+/// before reading deadlocks as soon as the CLI fills the OS pipe buffer. The
+/// child is killed once `timeout` elapses, so a probe that blocks on the
+/// network can never hold the caller (an HTTP handler) hostage. `None` means
+/// the binary could not be spawned at all; a killed probe reports
+/// `success: false`.
+fn run_bounded(binary: &Path, args: &[&str], timeout: Duration) -> Option<ProbeOutput> {
+    let mut child = Command::new(binary)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .ok()?;
+
+    fn drainable<T: Read + Send + 'static>(pipe: T) -> Box<dyn Read + Send> {
+        Box::new(pipe)
+    }
+
+    let drain = |pipe: Option<Box<dyn Read + Send>>| {
+        std::thread::spawn(move || {
+            let mut raw = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut raw);
+            }
+            String::from_utf8_lossy(&raw).into_owned()
+        })
+    };
+    let stdout_reader = drain(child.stdout.take().map(drainable));
+    let stderr_reader = drain(child.stderr.take().map(drainable));
+
+    let deadline = Instant::now() + timeout;
+    let mut status = None;
+    loop {
+        match child.try_wait() {
+            Ok(Some(finished)) => {
+                status = Some(finished);
+                break;
+            }
+            Ok(None) if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+
+    Some(ProbeOutput {
+        success: status.is_some_and(|finished| finished.success()),
+        stdout: stdout_reader.join().unwrap_or_default(),
+        stderr: stderr_reader.join().unwrap_or_default(),
+    })
 }
 
 #[cfg(test)]
@@ -171,10 +365,16 @@ mod tests {
     #[test]
     fn parse_github_cli_status_reads_modern_and_legacy_formats() {
         let modern = "  \u{2713} Logged in to github.com account Winterus20 (keyring)\n    - Active account: true\n    - Token: gho_************************************";
-        assert_eq!(parse_github_cli_status(modern).as_deref(), Some("Winterus20"));
+        assert_eq!(
+            parse_github_cli_status(modern).as_deref(),
+            Some("Winterus20")
+        );
 
         let legacy = "github.com\n  \u{2713} Logged in to github.com as Winterus20 (keyring)";
-        assert_eq!(parse_github_cli_status(legacy).as_deref(), Some("Winterus20"));
+        assert_eq!(
+            parse_github_cli_status(legacy).as_deref(),
+            Some("Winterus20")
+        );
     }
 
     #[test]
@@ -223,5 +423,61 @@ mod tests {
         // the functions must not panic when the binary is absent.
         let _ = antigravity_signed_in();
         let _ = opencode_lists_models();
+    }
+
+    #[test]
+    fn antigravity_creds_path_is_the_gemini_oauth_store() {
+        let path = antigravity_creds_path();
+        assert!(path.ends_with("oauth_creds.json"), "{}", path.display());
+        assert_eq!(
+            path.parent().and_then(|p| p.file_name()),
+            Some(std::ffi::OsStr::new(".gemini"))
+        );
+    }
+
+    #[test]
+    fn probe_cache_remembers_hits_and_empty_answers() {
+        let key = "unit_test_probe_cache_key";
+        assert!(cache_get(key).is_none());
+        cache_put(key, Some("value".to_string()));
+        assert_eq!(cache_get(key), Some(Some("value".to_string())));
+        // `Some(None)` is a cached "no value" and must stay distinguishable.
+        cache_put(key, None);
+        assert_eq!(cache_get(key), Some(None));
+    }
+
+    #[test]
+    fn run_bounded_reports_none_for_a_missing_binary() {
+        let missing = Path::new("kumo-probe-binary-that-does-not-exist");
+        assert!(run_bounded(missing, &["--version"], PROBE_TIMEOUT).is_none());
+    }
+
+    #[test]
+    fn run_bounded_kills_a_probe_that_exceeds_the_deadline() {
+        // A probe that blocks far longer than the deadline must still return
+        // promptly: this is the regression guard for the unbounded `agy usage`
+        // probe that stalled the provider catalog.
+        let Some(sleeper) = sleep_binary() else {
+            return;
+        };
+        let started = Instant::now();
+        let output = run_bounded(&sleeper.0, &sleeper.1, Duration::from_millis(300));
+        let elapsed = started.elapsed();
+        assert!(elapsed < Duration::from_secs(5), "probe ran {elapsed:?}");
+        if let Some(output) = output {
+            assert!(!output.success, "a killed probe cannot report success");
+        }
+    }
+
+    /// A portable "sleep 10" invocation for the timeout test.
+    fn sleep_binary() -> Option<(PathBuf, Vec<&'static str>)> {
+        #[cfg(windows)]
+        {
+            Some((resolve_cli_binary("ping")?, vec!["-n", "10", "127.0.0.1"]))
+        }
+        #[cfg(not(windows))]
+        {
+            Some((resolve_cli_binary("sleep")?, vec!["10"]))
+        }
     }
 }

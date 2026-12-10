@@ -1,18 +1,19 @@
-//! Axum HTTP + WebSocket/SSE server and static `kumo-ui` hosting.
+//! Axum HTTP + WebSocket/SSE server.
+//!
+//! Static UI hosting was removed with the Rune migration (plan 11 §3.5):
+//! the native Rune client talks to `/api` and `/ws` only.
 
 mod handlers;
 mod ws;
 
 use std::future::Future;
 use std::pin::Pin;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use axum::body::Body;
 use axum::error_handling::HandleErrorLayer;
 use axum::extract::{DefaultBodyLimit, Request};
-use axum::http::{header, Method, StatusCode};
+use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, patch, post};
@@ -24,9 +25,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, Semaphore};
 use tower::timeout::TimeoutLayer;
 use tower::ServiceBuilder;
-use tower::ServiceExt;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
-use tower_http::services::ServeDir;
 use tower_http::trace::TraceLayer;
 use tracing::warn;
 
@@ -36,11 +35,11 @@ use kumo_external::ExternalAgentManager;
 use kumo_hooks::PluginManager;
 use kumo_mcp::McpManager;
 use kumo_memory::MemoryEngine;
-use kumo_security::{ApprovalGate, Vault};
 use kumo_provider::ProviderLoginManager;
+use kumo_security::{ApprovalGate, Vault};
 use kumo_store::Db;
 
-pub use handlers::{ApiError, CancelSessionResponse, DeleteVaultKeyResponse};
+pub use handlers::{ApiError, CancelBotResponse, DeleteVaultKeyResponse};
 
 /// Hard cap on any request body accepted by the API (1 MiB).
 ///
@@ -58,7 +57,7 @@ pub struct ServerLimits {
     pub concurrency_limit: usize,
     /// Upper bound for a single `/api` request once it holds a permit.
     ///
-    /// `/ws` and static UI serving are outside this deadline (see `build_router`).
+    /// `/ws` is outside this deadline (see `build_router`).
     /// Waiting for a permit is bounded by the same value, so a saturated server
     /// rejects a request with 503 instead of queueing it forever.
     pub request_timeout: Duration,
@@ -113,11 +112,10 @@ pub struct AppState {
     pub provider_login: ProviderLoginManager,
     pub event_tx: broadcast::Sender<EventEnvelope>,
     pub started_at: Instant,
-    pub ui_dist_dir: Option<PathBuf>,
     pub server_limits: ServerLimits,
 }
 
-/// Build the complete Axum router for `kumod` (API routes, `/ws`, and optional SPA static UI).
+/// Build the complete Axum router for `kumod` (API routes and `/ws`).
 pub fn build_router(state: AppState) -> Router {
     let limits = state.server_limits.clone();
 
@@ -126,15 +124,18 @@ pub fn build_router(state: AppState) -> Router {
         .route("/bots", get(handlers::list_bots).post(handlers::create_bot))
         .route("/bots/{id}", patch(handlers::update_bot))
         .route("/bots/{id}/primary", post(handlers::set_primary_bot))
+        .route("/bots/{id}/memories", get(handlers::list_bot_memories))
         .route(
-            "/sessions",
-            get(handlers::list_sessions).post(handlers::create_session),
+            "/bots/{id}/archived-messages",
+            delete(handlers::delete_archived_messages),
         )
+        .route("/memories/{id}", patch(handlers::update_memory_pin))
         .route(
-            "/sessions/{id}/messages",
+            "/bots/{id}/messages",
             get(handlers::list_messages).post(handlers::send_message),
         )
-        .route("/sessions/{id}/cancel", post(handlers::cancel_session))
+        .route("/bots/{id}/cancel", post(handlers::cancel_bot))
+        .route("/bots/{id}/clear", post(handlers::clear_bot))
         .route("/events", get(handlers::list_events))
         .route("/approvals", get(handlers::list_approvals))
         .route("/approvals/{id}/decide", post(handlers::decide_approval))
@@ -184,18 +185,9 @@ pub fn build_router(state: AppState) -> Router {
     let api_router =
         limit_concurrency(api_router, limits.concurrency_limit, limits.request_timeout);
 
-    let mut router = Router::new()
+    let router = Router::new()
         .nest("/api", api_router)
         .route("/ws", get(ws::ws_handler));
-
-    if let Some(dist_dir) = state.ui_dist_dir.clone() {
-        if dist_dir.is_dir() {
-            router = router.fallback(move |req: Request<Body>| {
-                let dist_dir = dist_dir.clone();
-                async move { serve_ui_or_spa_fallback(dist_dir, req).await }
-            });
-        }
-    }
 
     router
         .layer(cors_layer(&limits.allowed_origins))
@@ -387,31 +379,10 @@ fn matches_loopback_host(authority: &str) -> bool {
         || host.eq_ignore_ascii_case("tauri.localhost")
 }
 
-async fn serve_ui_or_spa_fallback(dist_dir: PathBuf, req: Request<Body>) -> Response {
-    let is_get_or_head = matches!(*req.method(), Method::GET | Method::HEAD);
-    let resp = ServeDir::new(&dist_dir).oneshot(req).await;
-    match resp {
-        Ok(res) if res.status() != StatusCode::NOT_FOUND => res.into_response(),
-        _ if is_get_or_head => {
-            let index_path = dist_dir.join("index.html");
-            match tokio::fs::read(&index_path).await {
-                Ok(bytes) => (
-                    StatusCode::OK,
-                    [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
-                    bytes,
-                )
-                    .into_response(),
-                Err(_) => (StatusCode::NOT_FOUND, "UI index.html not found").into_response(),
-            }
-        }
-        Ok(res) => res.into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::net::SocketAddr;
+    use std::path::PathBuf;
     use std::sync::Arc;
     use std::time::Instant;
 
@@ -420,10 +391,9 @@ mod tests {
     use axum::routing::get;
     use kumo_proto::{
         ApprovalDecision, ApprovalKind, ApprovalStatus, BotProfile, BotRole, CreateBotRequest,
-        CreateSessionRequest, DecideApprovalRequest, DecideApprovalResponse, EventEnvelope,
-        EventKind, ProviderCatalogEntry, ProviderInstallKind, ProviderKind, ProviderSetupStep,
-        SendMessageRequest,
-        SendMessageResponse, SessionSummary, SetVaultKeyRequest, VaultKeyEntry,
+        DecideApprovalRequest, DecideApprovalResponse, EventEnvelope, EventKind,
+        ProviderCatalogEntry, ProviderInstallKind, ProviderKind, ProviderSetupStep,
+        SendMessageRequest, SendMessageResponse, SetVaultKeyRequest, VaultKeyEntry,
     };
     use serde_json::json;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -438,7 +408,7 @@ mod tests {
     use kumo_mcp::McpManager;
     use kumo_memory::{MemoryConfig, MemoryEngine};
     use kumo_provider::ProviderLoginManager;
-use kumo_provider::{MockProvider, MockTurn};
+    use kumo_provider::{MockProvider, MockTurn};
     use kumo_security::{ApprovalGate, Vault};
     use kumo_store::Db;
 
@@ -456,27 +426,15 @@ use kumo_provider::{MockProvider, MockTurn};
         }
     }
 
-    async fn setup_test_app(with_ui_dist: bool) -> TestHarness {
-        setup_test_app_with_limits(with_ui_dist, ServerLimits::default()).await
+    async fn setup_test_app() -> TestHarness {
+        setup_test_app_with_limits(ServerLimits::default()).await
     }
 
-    async fn setup_test_app_with_limits(
-        with_ui_dist: bool,
-        server_limits: ServerLimits,
-    ) -> TestHarness {
+    async fn setup_test_app_with_limits(server_limits: ServerLimits) -> TestHarness {
         let temp_dir =
             std::env::temp_dir().join(format!("kumo_server_test_{}", Uuid::new_v4().simple()));
         let plugins_dir = temp_dir.join("plugins");
         std::fs::create_dir_all(&plugins_dir).unwrap();
-
-        let ui_dist_dir = if with_ui_dist {
-            let dist = temp_dir.join("ui-dist");
-            std::fs::create_dir_all(&dist).unwrap();
-            std::fs::write(dist.join("index.html"), "<html><body>KumoUI</body></html>").unwrap();
-            Some(dist)
-        } else {
-            None
-        };
 
         let db = Db::open_in_memory().unwrap();
         let vault = Vault::open(temp_dir.join("vault.json"), Some("test-master-key")).unwrap();
@@ -550,7 +508,6 @@ use kumo_provider::{MockProvider, MockTurn};
             provider_login: ProviderLoginManager::new(vault),
             event_tx,
             started_at: Instant::now(),
-            ui_dist_dir,
             server_limits,
         };
         let router = build_router(state.clone());
@@ -570,14 +527,18 @@ use kumo_provider::{MockProvider, MockTurn};
 
     #[tokio::test]
     async fn telemetry_refresh_without_prober_returns_current_telemetry() {
-        let h = setup_test_app(false).await;
+        let h = setup_test_app().await;
 
         // Empty-body and rail-scoped refresh both degrade to a plain
         // telemetry read when no prober is wired (test AppState has none).
         for (label, body, content_type) in [
             ("empty body", "", None),
             ("empty json", "{}", Some("application/json")),
-            ("rail scoped", "{\"rail_id\":\"copilot_sdk\"}", Some("application/json")),
+            (
+                "rail scoped",
+                "{\"rail_id\":\"copilot_sdk\"}",
+                Some("application/json"),
+            ),
         ] {
             let mut builder = Request::builder()
                 .method(Method::POST)
@@ -598,8 +559,8 @@ use kumo_provider::{MockProvider, MockTurn};
         }
     }
     #[tokio::test]
-    async fn health_bots_sessions_and_spa_fallback_work() {
-        let h = setup_test_app(true).await;
+    async fn health_bots_and_api_routes_work() {
+        let h = setup_test_app().await;
 
         // GET /api/health
         let resp = h
@@ -682,27 +643,6 @@ use kumo_provider::{MockProvider, MockTurn};
         let promoted: BotProfile = read_json(resp).await;
         assert!(promoted.is_primary);
 
-        // POST /api/sessions -> create session
-        let create_sess = CreateSessionRequest {
-            bot_id: promoted.id.clone(),
-            title: Some("Wave 2 Session".into()),
-        };
-        let resp = h
-            .router
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .method(Method::POST)
-                    .uri("/api/sessions")
-                    .header("content-type", "application/json")
-                    .body(Body::from(serde_json::to_vec(&create_sess).unwrap()))
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::CREATED);
-        let sess: SessionSummary = read_json(resp).await;
-
         // Route the promoted worker bot to the test double provider.
         h.state.agent_loop.register_provider(
             &promoted.id,
@@ -711,10 +651,9 @@ use kumo_provider::{MockProvider, MockTurn};
             )])),
         );
 
-        // POST /api/sessions/{id}/messages -> starts turn cleanly
+        // POST /api/bots/{id}/messages -> starts turn cleanly (the bot is the chat)
         let send_req = SendMessageRequest {
             content: "Hello KumoBot".into(),
-            bot_id: None,
         };
         let resp = h
             .router
@@ -722,7 +661,7 @@ use kumo_provider::{MockProvider, MockTurn};
             .oneshot(
                 Request::builder()
                     .method(Method::POST)
-                    .uri(format!("/api/sessions/{}/messages", sess.id))
+                    .uri(format!("/api/bots/{}/messages", promoted.id))
                     .header("content-type", "application/json")
                     .body(Body::from(serde_json::to_vec(&send_req).unwrap()))
                     .unwrap(),
@@ -732,6 +671,23 @@ use kumo_provider::{MockProvider, MockTurn};
         assert_eq!(resp.status(), StatusCode::OK);
         let ack: SendMessageResponse = read_json(resp).await;
         assert!(ack.accepted);
+        assert_eq!(ack.bot_id, promoted.id);
+
+        // The deleted /api/sessions routes stay gone.
+        let resp = h
+            .router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/sessions")
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
         // Wait briefly for the test-double turn to finish and check events + messages
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -750,7 +706,7 @@ use kumo_provider::{MockProvider, MockTurn};
         let events: Vec<EventEnvelope> = read_json(resp).await;
         assert!(!events.is_empty());
 
-        // Unknown /api route stays 404 JSON (does not fall back to index.html)
+        // Unknown /api route stays 404 JSON
         let resp = h
             .router
             .clone()
@@ -764,7 +720,7 @@ use kumo_provider::{MockProvider, MockTurn};
             .unwrap();
         assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 
-        // Non-API route falls back to SPA index.html
+        // Non-API route is 404: static UI hosting was removed (plan 11, sec. 3.5)
         let resp = h
             .router
             .clone()
@@ -776,26 +732,17 @@ use kumo_provider::{MockProvider, MockTurn};
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let html = String::from_utf8(
-            axum::body::to_bytes(resp.into_body(), 64 * 1024)
-                .await
-                .unwrap()
-                .to_vec(),
-        )
-        .unwrap();
-        assert!(html.contains("KumoUI"));
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]
     async fn approval_decide_endpoint_is_idempotent_and_vault_masks_secrets() {
-        let h = setup_test_app(false).await;
+        let h = setup_test_app().await;
 
         let apr = h
             .state
             .approval_gate
             .request_approval(
-                None,
                 None,
                 ApprovalKind::ShellExec,
                 "Run cargo test".into(),
@@ -879,11 +826,11 @@ use kumo_provider::{MockProvider, MockTurn};
     #[tokio::test]
     async fn providers_catalog_test_and_bot_provider_config_roundtrip() {
         use kumo_proto::{
-            ProviderCatalogEntry, ProviderConfig, ProviderTestRequest,
-            ProviderTestResponse, WireProtocol,
+            ProviderCatalogEntry, ProviderConfig, ProviderTestRequest, ProviderTestResponse,
+            WireProtocol,
         };
 
-        let h = setup_test_app(false).await;
+        let h = setup_test_app().await;
 
         // GET /api/providers
         let resp = h
@@ -975,12 +922,11 @@ use kumo_provider::{MockProvider, MockTurn};
             .as_deref()
             .unwrap_or("")
             .contains("tokenharbor_api_key"));
-
     }
 
     #[tokio::test]
     async fn missing_cli_is_reported_as_a_client_error_never_a_gateway_error() {
-        let h = setup_test_app(false).await;
+        let h = setup_test_app().await;
 
         // A missing CLI is a local setup gap the user can fix, so the API must
         // answer 4xx. A 5xx would be rewritten by Cloudflare (and other proxies)
@@ -1032,7 +978,7 @@ use kumo_provider::{MockProvider, MockTurn};
 
     #[tokio::test]
     async fn provider_login_rejects_non_whitelisted_rails() {
-        let h = setup_test_app(false).await;
+        let h = setup_test_app().await;
         let resp = h
             .router
             .clone()
@@ -1053,7 +999,7 @@ use kumo_provider::{MockProvider, MockTurn};
 
     #[tokio::test]
     async fn catalog_advertises_install_for_missing_cli_backed_rails() {
-        let h = setup_test_app(false).await;
+        let h = setup_test_app().await;
 
         let resp = h
             .router
@@ -1077,8 +1023,7 @@ use kumo_provider::{MockProvider, MockTurn};
                     Some("npm install -g @opencode/cli")
                 );
             }
-            if entry.id == "acp_antigravity" && entry.setup_step == ProviderSetupStep::InstallCli
-            {
+            if entry.id == "acp_antigravity" && entry.setup_step == ProviderSetupStep::InstallCli {
                 assert_eq!(entry.install_kind, Some(ProviderInstallKind::Automatic));
                 assert!(entry
                     .install_command
@@ -1131,9 +1076,12 @@ use kumo_provider::{MockProvider, MockTurn};
         assert!(copilot.install_kind.is_none());
         let has_env_token = ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"]
             .iter()
-            .any(|k| std::env::var(k).map(|v| !v.trim().is_empty()).unwrap_or(false));
-        let has_gh_user =
-            kumo_provider::auth_probe::github_cli_signed_in_user().is_some();
+            .any(|k| {
+                std::env::var(k)
+                    .map(|v| !v.trim().is_empty())
+                    .unwrap_or(false)
+            });
+        let has_gh_user = kumo_provider::auth_probe::github_cli_signed_in_user().is_some();
         let expected_available = copilot.has_vault_key || has_env_token || has_gh_user;
         assert_eq!(
             copilot.available, expected_available,
@@ -1148,7 +1096,7 @@ use kumo_provider::{MockProvider, MockTurn};
 
     #[tokio::test]
     async fn oversized_request_body_is_rejected_with_413() {
-        let h = setup_test_app(false).await;
+        let h = setup_test_app().await;
         let oversized = json!({
             "name": "a".repeat(MAX_REQUEST_BODY_BYTES * 2),
             "role": "worker",
@@ -1205,7 +1153,7 @@ use kumo_provider::{MockProvider, MockTurn};
             allowed_origins: vec!["https://kumo.example.test".to_string()],
             ..ServerLimits::default()
         };
-        let h = setup_test_app_with_limits(false, limits).await;
+        let h = setup_test_app_with_limits(limits).await;
 
         for allowed in [
             "http://localhost:5173",
@@ -1356,7 +1304,6 @@ use kumo_provider::{MockProvider, MockTurn};
         // before the upgrade runs. The scoping in `build_router` keeps the deadline on
         // the `/api` sub-router only; this asserts the observable outcome (101).
         let h = setup_test_app_with_limits(
-            false,
             ServerLimits {
                 request_timeout: std::time::Duration::from_millis(50),
                 ..ServerLimits::default()
@@ -1469,7 +1416,6 @@ use kumo_provider::{MockProvider, MockTurn};
     #[tokio::test]
     async fn open_websocket_does_not_consume_an_api_concurrency_permit() {
         let h = setup_test_app_with_limits(
-            false,
             ServerLimits {
                 concurrency_limit: 1,
                 ..ServerLimits::default()
@@ -1492,7 +1438,7 @@ use kumo_provider::{MockProvider, MockTurn};
 
     #[tokio::test]
     async fn health_reports_turn_counts_without_breaking_existing_fields() {
-        let h = setup_test_app(false).await;
+        let h = setup_test_app().await;
         let resp = h
             .router
             .clone()
@@ -1511,11 +1457,11 @@ use kumo_provider::{MockProvider, MockTurn};
         assert_eq!(raw["status"], json!("ok"));
         assert!(raw["version"].is_string());
         assert!(raw["uptime_secs"].is_u64());
-        assert!(raw["active_sessions"].is_u64());
+        assert!(raw["active_bots"].is_u64());
         assert!(raw["active_plugins"].is_u64());
 
         // ... and the clarified turn counters are additive.
-        assert_eq!(raw["active_sessions"], raw["active_turns"]);
+        assert_eq!(raw["active_bots"], raw["active_turns"]);
         assert_eq!(raw["journal_running_turns"], json!(0));
         assert_eq!(raw["queued_turns"], json!(0));
         assert!(raw["active_turn_semantics"].is_string());
@@ -1719,7 +1665,7 @@ use kumo_provider::{MockProvider, MockTurn};
     fn ephemeral(kind: EventKind) -> EventEnvelope {
         EventEnvelope {
             event_id: 0,
-            session_id: Some("sess_ws".into()),
+            bot_id: Some("sess_ws".into()),
             kind,
             created_at: "2026-01-01T00:00:00Z".into(),
         }
@@ -1727,7 +1673,7 @@ use kumo_provider::{MockProvider, MockTurn};
 
     #[tokio::test]
     async fn ws_forwards_ephemeral_events_then_persisted_events() {
-        let h = setup_test_app(false).await;
+        let h = setup_test_app().await;
         let server = spawn_server(h.state.clone()).await;
         let mut client = RawWsClient::connect(server.addr, "/ws?resume_from=0").await;
         assert!(
@@ -1778,7 +1724,7 @@ use kumo_provider::{MockProvider, MockTurn};
 
     #[tokio::test]
     async fn ws_resume_cursor_ignores_ephemeral_events_and_catches_up() {
-        let h = setup_test_app(false).await;
+        let h = setup_test_app().await;
 
         // Persisted before the client attaches so it is delivered by the SQLite replay path.
         let replayed = h
@@ -1830,7 +1776,6 @@ use kumo_provider::{MockProvider, MockTurn};
     #[tokio::test]
     async fn ws_connection_outlives_api_request_timeout() {
         let h = setup_test_app_with_limits(
-            false,
             ServerLimits {
                 // Aggressively short: any layer wrapping the upgrade would kill it.
                 request_timeout: std::time::Duration::from_millis(100),

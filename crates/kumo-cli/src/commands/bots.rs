@@ -1,10 +1,14 @@
 use anyhow::Result;
 use kumo_proto::{CreateBotRequest, ProviderConfig};
 
-use crate::BotsCmd;
 use crate::client::KumoHttpClient;
+use crate::BotsCmd;
 
-pub(crate) async fn handle_bots(client: &KumoHttpClient, as_json: bool, action: BotsCmd) -> Result<()> {
+pub(crate) async fn handle_bots(
+    client: &KumoHttpClient,
+    as_json: bool,
+    action: BotsCmd,
+) -> Result<()> {
     match action {
         BotsCmd::List => {
             let bots = client.list_bots().await?;
@@ -37,19 +41,17 @@ pub(crate) async fn handle_bots(client: &KumoHttpClient, as_json: bool, action: 
             primary,
             max_delegation_depth,
         } => {
-            let provider_config = if acp_preset.is_some()
-                || wire_protocol.is_some()
-                || working_dir.is_some()
-            {
-                Some(ProviderConfig {
-                    wire_protocol: wire_protocol.map(Into::into),
-                    acp_preset: acp_preset.map(Into::into),
-                    working_dir,
-                    ..Default::default()
-                })
-            } else {
-                None
-            };
+            let provider_config =
+                if acp_preset.is_some() || wire_protocol.is_some() || working_dir.is_some() {
+                    Some(ProviderConfig {
+                        wire_protocol: wire_protocol.map(Into::into),
+                        acp_preset: acp_preset.map(Into::into),
+                        working_dir,
+                        ..Default::default()
+                    })
+                } else {
+                    None
+                };
             let req = CreateBotRequest {
                 name,
                 role: Some(role.into()),

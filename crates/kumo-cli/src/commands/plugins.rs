@@ -1,9 +1,13 @@
 use anyhow::Result;
 
-use crate::PluginsCmd;
 use crate::client::KumoHttpClient;
+use crate::PluginsCmd;
 
-pub(crate) async fn handle_plugins(client: &KumoHttpClient, as_json: bool, action: PluginsCmd) -> Result<()> {
+pub(crate) async fn handle_plugins(
+    client: &KumoHttpClient,
+    as_json: bool,
+    action: PluginsCmd,
+) -> Result<()> {
     match action {
         PluginsCmd::List => {
             let items = client.list_plugins().await?;

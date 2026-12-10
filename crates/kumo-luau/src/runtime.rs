@@ -20,7 +20,11 @@ use crate::{LuauError, Result};
 
 const ACTOR_QUEUE_CAPACITY: usize = 64;
 
-type InitMetadata = (Vec<RegisteredHook>, Vec<RegisteredTool>, Vec<RegisteredPanel>);
+type InitMetadata = (
+    Vec<RegisteredHook>,
+    Vec<RegisteredTool>,
+    Vec<RegisteredPanel>,
+);
 
 enum ActorCommand {
     InvokeHook {
@@ -323,8 +327,7 @@ fn run_plugin_actor(
                     let _ = reply.send(res);
                 }
                 ActorCommand::InvokeTool { name, args, reply } => {
-                    let res =
-                        execute_tool(&lua, &registry, &cpu, cpu_limit_ms, &name, args).await;
+                    let res = execute_tool(&lua, &registry, &cpu, cpu_limit_ms, &name, args).await;
                     let _ = reply.send(res);
                 }
                 ActorCommand::RenderPanel {
@@ -353,9 +356,7 @@ fn run_plugin_actor(
     });
 }
 
-fn collect_registry_metadata(
-    registry: &Arc<Mutex<PluginRegistry>>,
-) -> Result<InitMetadata> {
+fn collect_registry_metadata(registry: &Arc<Mutex<PluginRegistry>>) -> Result<InitMetadata> {
     let reg = registry
         .lock()
         .map_err(|_| LuauError::Bridge("plugin registry mutex poisoned".into()))?;

@@ -99,7 +99,8 @@ pub fn install_spec(rail_id: &str) -> Option<InstallSpec> {
             rail_id: "acp_antigravity",
             kind: ProviderInstallKind::Automatic,
             binary: "agy",
-            command_display: "curl -fsSL https://antigravity.google/cli/install.sh | bash".to_string(),
+            command_display: "curl -fsSL https://antigravity.google/cli/install.sh | bash"
+                .to_string(),
             // No separate upgrade command: updating Antigravity reruns the
             // official installer, which replaces the binary in place.
             upgrade_command: None,
@@ -134,15 +135,15 @@ pub async fn install_cli(
     };
     if !is_update {
         if let Some(existing) = &existing {
-        return ProviderInstallResponse {
-            ok: true,
-            installed: true,
-            command: Some(spec.command_display.clone()),
-            output: None,
-            detail: Some(format!("Already installed at {}", existing.display())),
-            error: None,
-            next_step: setup_step_after_install(spec.rail_id),
-        };
+            return ProviderInstallResponse {
+                ok: true,
+                installed: true,
+                command: Some(spec.command_display.clone()),
+                output: None,
+                detail: Some(format!("Already installed at {}", existing.display())),
+                error: None,
+                next_step: setup_step_after_install(spec.rail_id),
+            };
         }
     }
 
@@ -315,7 +316,11 @@ async fn run_binary_upgrade(binary: &Path) -> Result<(String, String, bool), Run
             command: Some(command_display),
             message: format!("Failed to run the upgrade: {err}"),
         }),
-        Ok(Ok(output)) => Ok((command_display, join_output(&output), output.status.success())),
+        Ok(Ok(output)) => Ok((
+            command_display,
+            join_output(&output),
+            output.status.success(),
+        )),
     }
 }
 
@@ -385,7 +390,10 @@ pub fn parse_latest_cli_tag(tag: &str) -> Option<String> {
     let trimmed = tag.trim();
     let candidate = if (trimmed.starts_with('v') || trimmed.starts_with('V'))
         && trimmed.len() > 1
-        && trimmed[1..].chars().next().is_some_and(|c| c.is_ascii_digit())
+        && trimmed[1..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit())
     {
         &trimmed[1..]
     } else {
@@ -422,7 +430,10 @@ fn version_tuple(version: &str) -> Vec<u64> {
     let trimmed = version.trim();
     let candidate = if (trimmed.starts_with('v') || trimmed.starts_with('V'))
         && trimmed.len() > 1
-        && trimmed[1..].chars().next().is_some_and(|c| c.is_ascii_digit())
+        && trimmed[1..]
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_digit())
     {
         &trimmed[1..]
     } else {
@@ -539,10 +550,8 @@ async fn install_via_official_script(
         });
     }
 
-    let script_path = std::env::temp_dir().join(format!(
-        "kumo-vendor-install-{}.sh",
-        std::process::id()
-    ));
+    let script_path =
+        std::env::temp_dir().join(format!("kumo-vendor-install-{}.sh", std::process::id()));
     if let Err(err) = std::fs::write(&script_path, script) {
         return Err(RunFailure {
             command: Some(command_display),
@@ -681,9 +690,8 @@ mod tests {
 
     #[test]
     fn install_prefix_is_the_parent_of_a_bin_directory() {
-        let prefix = npm_install_prefix(Path::new(
-            "/home/user/.nvm/versions/node/v22.23.4/bin/npm",
-        ));
+        let prefix =
+            npm_install_prefix(Path::new("/home/user/.nvm/versions/node/v22.23.4/bin/npm"));
         assert_eq!(
             prefix.as_deref(),
             Some(Path::new("/home/user/.nvm/versions/node/v22.23.4"))

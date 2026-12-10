@@ -8,30 +8,8 @@ pub struct HealthResponse {
     pub status: String,
     pub version: String,
     pub uptime_secs: u64,
-    pub active_sessions: u32,
+    pub active_bots: u32,
     pub active_plugins: u32,
-}
-
-/// Summary metadata for a conversation session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
-pub struct SessionSummary {
-    pub id: String,
-    pub bot_id: String,
-    pub title: String,
-    pub summary_markdown: Option<String>,
-    pub compacted_up_to_msg_id: Option<String>,
-    pub message_count: u64,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-/// Request payload to create a new conversation session.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export)]
-pub struct CreateSessionRequest {
-    pub bot_id: String,
-    pub title: Option<String>,
 }
 
 /// Role of a persisted chat message.
@@ -59,7 +37,7 @@ pub struct ToolCallDto {
 #[ts(export)]
 pub struct MessageDto {
     pub id: String,
-    pub session_id: String,
+    pub bot_id: String,
     pub role: MessageRole,
     pub content_text: String,
     pub tool_calls: Vec<ToolCallDto>,
@@ -70,19 +48,18 @@ pub struct MessageDto {
     pub created_at: String,
 }
 
-/// Request payload to post a user message to a session.
+/// Request payload to post a user message to a bot's chat (the bot id rides in the path).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct SendMessageRequest {
     pub content: String,
-    pub bot_id: Option<String>,
 }
 
 /// Acknowledgement returned when a turn is accepted by the agent loop.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct SendMessageResponse {
-    pub session_id: String,
+    pub bot_id: String,
     pub user_message_id: String,
     pub turn_id: String,
     pub accepted: bool,
@@ -116,7 +93,33 @@ pub struct MemoryItemDto {
     pub scope: String,
     pub kind: String,
     pub content: String,
-    pub source_session_id: Option<String>,
     pub created_at: String,
     pub updated_at: String,
+    #[serde(default)]
+    pub pinned: bool,
+}
+
+/// Request payload to pin or unpin a long-term memory entry.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UpdateMemoryPinRequest {
+    pub pinned: bool,
+}
+
+/// Outcome of clearing a bot's chat: its active messages were archived,
+/// durable facts were flushed to long-term memory first, and the bot's
+/// compaction state was reset.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ClearChatResponse {
+    pub bot_id: String,
+    pub archived_messages: u32,
+    pub flushed_memories: u32,
+}
+
+/// Outcome of permanently deleting a bot's archived messages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct DeleteArchivedResponse {
+    pub deleted: u32,
 }

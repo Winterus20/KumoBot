@@ -8,18 +8,18 @@ use std::time::{Duration, Instant};
 use kumo_proto::{
     AcpPreset, BotProfile, ProviderConfig, ProviderKind, ProviderModelInfo, ProviderTestResponse,
 };
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{mpsc, Semaphore};
 use tracing::debug;
 
 use kumo_security::{ApprovalGate, Vault};
 
 use super::acp::{
-    AcpClient, AcpPermissionContext, build_acp_command, normalize_absolute_cwd,
-    probe_acp_model_efforts, probe_acp_models,
+    build_acp_command, normalize_absolute_cwd, probe_acp_model_efforts, probe_acp_models,
+    AcpClient, AcpPermissionContext,
 };
 use super::copilot::CopilotSdkManager;
 use super::quota_probe::{
-    QuotaProbeResult, probe_antigravity, probe_opencode_go, probe_tokenharbor,
+    probe_antigravity, probe_opencode_go, probe_tokenharbor, QuotaProbeResult,
 };
 use super::{ExternalAgentEvent, ExternalError, ExternalResult};
 
@@ -46,14 +46,14 @@ impl std::fmt::Debug for ExternalAgentManager {
 }
 
 struct ActiveAcpGuard {
-    kumo_session_id: String,
+    kumo_bot_id: String,
     active_acp: Arc<StdMutex<HashMap<String, (AcpClient, String)>>>,
 }
 
 impl Drop for ActiveAcpGuard {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.active_acp.lock() {
-            guard.remove(&self.kumo_session_id);
+            guard.remove(&self.kumo_bot_id);
         }
     }
 }
@@ -117,7 +117,7 @@ impl ExternalAgentManager {
     pub async fn run_bot_turn(
         &self,
         bot: &BotProfile,
-        kumo_session_id: &str,
+        kumo_bot_id: &str,
         prompt: &str,
         tx: mpsc::Sender<ExternalAgentEvent>,
     ) -> ExternalResult<()> {
@@ -133,7 +133,7 @@ impl ExternalAgentManager {
         match bot.provider {
             ProviderKind::CopilotSdk => {
                 self.copilot
-                    .run_turn(bot, kumo_session_id, prompt, Some(&working_dir), tx)
+                    .run_turn(bot, kumo_bot_id, prompt, Some(&working_dir), tx)
                     .await
             }
             ProviderKind::AcpExternal => {
@@ -145,7 +145,6 @@ impl ExternalAgentManager {
 
                 let perm_ctx = AcpPermissionContext {
                     approval_gate: self.approval_gate.clone(),
-                    session_id: kumo_session_id.to_string(),
                     bot_id: bot.id.clone(),
                     timeout: ACP_PERMISSION_TIMEOUT,
                 };
@@ -167,12 +166,12 @@ impl ExternalAgentManager {
 
                 if let Ok(mut guard) = self.active_acp.lock() {
                     guard.insert(
-                        kumo_session_id.to_string(),
+                        kumo_bot_id.to_string(),
                         (client.clone(), acp_session.session_id.clone()),
                     );
                 }
                 let _guard = ActiveAcpGuard {
-                    kumo_session_id: kumo_session_id.to_string(),
+                    kumo_bot_id: kumo_bot_id.to_string(),
                     active_acp: Arc::clone(&self.active_acp),
                 };
 
@@ -211,20 +210,20 @@ impl ExternalAgentManager {
         }
     }
 
-    /// Cancel an active external turn (`AcpExternal` or `CopilotSdk`) for `kumo_session_id`.
-    pub fn cancel_session(&self, kumo_session_id: &str) -> bool {
+    /// Cancel an active external turn (`AcpExternal` or `CopilotSdk`) for `kumo_bot_id`.
+    pub fn cancel_turn(&self, kumo_bot_id: &str) -> bool {
         let acp_entry = self
             .active_acp
             .lock()
             .ok()
-            .and_then(|g| g.get(kumo_session_id).cloned());
+            .and_then(|g| g.get(kumo_bot_id).cloned());
         if let Some((client, acp_sid)) = acp_entry {
             tokio::spawn(async move {
                 client.cancel(&acp_sid).await;
             });
             return true;
         }
-        self.copilot.cancel_session(kumo_session_id)
+        self.copilot.cancel_turn(kumo_bot_id)
     }
 
     pub async fn list_acp_models(

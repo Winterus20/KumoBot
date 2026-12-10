@@ -4,4 +4,4 @@ import type { EventKind } from "./EventKind";
 /**
  * Sequenced event envelope delivered over WebSocket and `GET /events?since=<event_id>`.
  */
-export type EventEnvelope = { event_id: number, session_id: string | null, kind: EventKind, created_at: string, };
+export type EventEnvelope = { event_id: number, bot_id: string | null, kind: EventKind, created_at: string, };

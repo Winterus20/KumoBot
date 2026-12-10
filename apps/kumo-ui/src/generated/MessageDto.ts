@@ -5,4 +5,4 @@ import type { ToolCallDto } from "./ToolCallDto";
 /**
  * Persisted message record exposed over HTTP/WS APIs.
  */
-export type MessageDto = { id: string, session_id: string, role: MessageRole, content_text: string, tool_calls: Array<ToolCallDto>, tool_call_id: string | null, token_count: number, is_pruned: boolean, raw_artifact_path: string | null, created_at: string, };
+export type MessageDto = { id: string, bot_id: string, role: MessageRole, content_text: string, tool_calls: Array<ToolCallDto>, tool_call_id: string | null, token_count: number, is_pruned: boolean, raw_artifact_path: string | null, created_at: string, };

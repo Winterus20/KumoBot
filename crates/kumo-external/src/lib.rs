@@ -6,15 +6,15 @@ pub mod copilot;
 pub mod manager;
 pub mod quota_probe;
 
-pub use acp::{AcpClient, AcpPermissionContext, AcpSessionInfo, build_acp_command, probe_acp_models};
+pub use acp::{
+    build_acp_command, probe_acp_models, AcpClient, AcpPermissionContext, AcpSessionInfo,
+};
 pub use copilot::{
-    CopilotSdkManager, KumoCopilotPermissionHandler, map_copilot_permission_kind,
-    summarize_copilot_permission,
+    map_copilot_permission_kind, summarize_copilot_permission, CopilotSdkManager,
+    KumoCopilotPermissionHandler,
 };
 pub use manager::ExternalAgentManager;
-pub use quota_probe::{
-    QuotaProbeResult, probe_antigravity, probe_opencode_go, probe_tokenharbor,
-};
+pub use quota_probe::{probe_antigravity, probe_opencode_go, probe_tokenharbor, QuotaProbeResult};
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -75,7 +75,7 @@ pub struct ExternalAgentCapabilities {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExternalTaskRequest {
     pub task_id: String,
-    pub session_id: String,
+    pub bot_id: String,
     pub prompt: String,
     pub working_dir: Option<PathBuf>,
     #[serde(default)]
@@ -220,7 +220,7 @@ mod tests {
         let (tx, _rx) = mpsc::channel(4);
         let req = ExternalTaskRequest {
             task_id: "task_1".into(),
-            session_id: "sess_1".into(),
+            bot_id: "sess_1".into(),
             prompt: "Inspect repo".into(),
             working_dir: None,
             context_files: vec![],

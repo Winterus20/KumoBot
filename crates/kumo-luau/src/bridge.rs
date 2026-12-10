@@ -40,7 +40,6 @@ pub struct LuauMemoryInput {
     pub scope: Option<String>,
     pub kind: String,
     pub content: String,
-    pub source_session_id: Option<String>,
 }
 
 /// Inbound channel message emitted by a channel plugin via `kumo.channel.emit_message`.
@@ -49,7 +48,6 @@ pub struct LuauChannelMessage {
     pub channel: String,
     pub external_user_id: String,
     pub external_chat_id: Option<String>,
-    pub session_id: Option<String>,
     pub bot_id: Option<String>,
     pub content: String,
     #[serde(default)]
@@ -77,17 +75,10 @@ pub trait LuauHostBridge: Send + Sync {
 
     async fn memory_add(&self, plugin_id: &str, item: LuauMemoryInput) -> Result<MemoryItemDto>;
 
-    async fn http_request(
-        &self,
-        plugin_id: &str,
-        req: LuauHttpRequest,
-    ) -> Result<LuauHttpResponse>;
+    async fn http_request(&self, plugin_id: &str, req: LuauHttpRequest)
+        -> Result<LuauHttpResponse>;
 
-    async fn emit_channel_message(
-        &self,
-        plugin_id: &str,
-        msg: LuauChannelMessage,
-    ) -> Result<()>;
+    async fn emit_channel_message(&self, plugin_id: &str, msg: LuauChannelMessage) -> Result<()>;
 
     async fn submit_approval(
         &self,
@@ -137,7 +128,7 @@ impl LuauHostBridge for NoopHostBridge {
             scope: item.scope.unwrap_or_else(|| "plugin".to_string()),
             kind: item.kind,
             content: item.content,
-            source_session_id: item.source_session_id,
+            pinned: false,
             created_at: "1970-01-01T00:00:00Z".to_string(),
             updated_at: "1970-01-01T00:00:00Z".to_string(),
         })
@@ -155,11 +146,7 @@ impl LuauHostBridge for NoopHostBridge {
         })
     }
 
-    async fn emit_channel_message(
-        &self,
-        _plugin_id: &str,
-        _msg: LuauChannelMessage,
-    ) -> Result<()> {
+    async fn emit_channel_message(&self, _plugin_id: &str, _msg: LuauChannelMessage) -> Result<()> {
         Ok(())
     }
 

@@ -1,0 +1,65 @@
+{
+  "events": [
+    {
+      "t": 0.3,
+      "type": "move",
+      "key": "rail-Sohbet"
+    },
+    {
+      "t": 0.55,
+      "type": "move",
+      "key": "rail-Sağlayıcılar"
+    },
+    {
+      "t": 0.8,
+      "type": "move",
+      "key": "rail-Kullanım"
+    },
+    {
+      "t": 1.05,
+      "type": "move",
+      "key": "rail-Onaylar"
+    },
+    {
+      "t": 1.3,
+      "type": "move",
+      "key": "rail-Eklentiler"
+    },
+    {
+      "t": 1.55,
+      "type": "move",
+      "key": "rail-Paneller"
+    },
+    {
+      "t": 1.8,
+      "type": "move",
+      "key": "rail-Görünüm"
+    },
+    {
+      "t": 2.05,
+      "type": "move",
+      "key": "rail-Ayarlar"
+    },
+    {
+      "t": 2.35,
+      "type": "move",
+      "key": "bot-bot-1"
+    },
+    {
+      "t": 2.65,
+      "type": "move",
+      "key": "bot-bot-2"
+    },
+    {
+      "t": 2.95,
+      "type": "move",
+      "key": "thread-0"
+    },
+    {
+      "t": 3.3,
+      "type": "move",
+      "x": 1000,
+      "y": 400
+    }
+  ]
+}

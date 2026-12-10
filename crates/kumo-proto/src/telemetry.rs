@@ -85,6 +85,6 @@ pub struct TelemetrySummary {
     /// request count). Defaults to empty so older payloads stay readable.
     #[serde(default)]
     pub providers: Vec<ProviderUsageSummary>,
-    pub active_sessions: u32,
+    pub active_bots: u32,
     pub active_plugins: u32,
 }

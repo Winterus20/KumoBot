@@ -1,0 +1,14 @@
+{
+  "events": [
+    {
+      "t": 0.4,
+      "type": "tap",
+      "key": "rail-Onaylar"
+    },
+    {
+      "t": 1.2,
+      "type": "tap",
+      "key": "rail-Sohbet"
+    }
+  ]
+}

@@ -32,7 +32,6 @@ impl ApprovalGate {
     /// Create a new `Pending` approval request and emit `EventKind::ApprovalRequested`.
     pub async fn request_approval(
         &self,
-        session_id: Option<String>,
         bot_id: Option<String>,
         kind: ApprovalKind,
         summary: String,
@@ -40,8 +39,7 @@ impl ApprovalGate {
     ) -> SecurityResult<ApprovalRequest> {
         let approval = ApprovalRequest {
             id: format!("apr_{}", Uuid::new_v4().simple()),
-            session_id: session_id.clone(),
-            bot_id,
+            bot_id: bot_id.clone(),
             kind,
             summary,
             payload,
@@ -56,7 +54,7 @@ impl ApprovalGate {
         let event = self
             .db
             .append_event(
-                session_id.as_deref(),
+                bot_id.as_deref(),
                 &EventKind::ApprovalRequested {
                     approval: approval.clone(),
                 },
@@ -115,7 +113,7 @@ impl ApprovalGate {
             let event = self
                 .db
                 .append_event(
-                    approval.session_id.as_deref(),
+                    approval.bot_id.as_deref(),
                     &EventKind::ApprovalResolved {
                         approval: approval.clone(),
                     },
@@ -147,7 +145,6 @@ impl ApprovalGate {
     #[allow(clippy::too_many_arguments)]
     pub async fn request_and_wait(
         &self,
-        session_id: Option<String>,
         bot_id: Option<String>,
         kind: ApprovalKind,
         summary: String,
@@ -157,7 +154,7 @@ impl ApprovalGate {
     ) -> SecurityResult<ApprovalStatus> {
         let mut rx = self.event_tx.as_ref().map(|tx| tx.subscribe());
         let apr = self
-            .request_approval(session_id, bot_id, kind, summary, payload)
+            .request_approval(bot_id, kind, summary, payload)
             .await?;
 
         if let Some(existing) = self.get(&apr.id).await? {

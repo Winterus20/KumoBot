@@ -5,12 +5,12 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::Utc;
 use kumo_luau::{
-    LuauChannelMessage, LuauError, LuauHostBridge, LuauHttpRequest, LuauHttpResponse,
-    LuauMemoryInput, Result as LuauResult, validate_http_url,
+    validate_http_url, LuauChannelMessage, LuauError, LuauHostBridge, LuauHttpRequest,
+    LuauHttpResponse, LuauMemoryInput, Result as LuauResult,
 };
 use kumo_proto::{
-    ApprovalDecision, DecideApprovalRequest, EventEnvelope, EventKind, KvPermission,
-    MemoryItemDto, MemoryPermission, PluginLogEntry, PluginManifest, UiPanel,
+    ApprovalDecision, DecideApprovalRequest, EventEnvelope, EventKind, KvPermission, MemoryItemDto,
+    MemoryPermission, PluginLogEntry, PluginManifest, UiPanel,
 };
 use tokio::sync::{broadcast, mpsc};
 
@@ -63,18 +63,14 @@ impl HostSharedState {
         }
         let _ = self.event_tx.send(EventEnvelope {
             event_id: 0,
-            session_id: None,
+            bot_id: None,
             kind: EventKind::PluginLog { entry },
             created_at: Utc::now().to_rfc3339(),
         });
     }
 
-    pub(crate) async fn emit_persisted_event(
-        &self,
-        session_id: Option<&str>,
-        kind: &EventKind,
-    ) {
-        if let Ok(env) = self.db.append_event(session_id, kind).await {
+    pub(crate) async fn emit_persisted_event(&self, bot_id: Option<&str>, kind: &EventKind) {
+        if let Ok(env) = self.db.append_event(bot_id, kind).await {
             let _ = self.event_tx.send(env);
         }
     }
@@ -182,7 +178,11 @@ impl LuauHostBridge for CoreLuauHostBridge {
             .map_err(|e| LuauError::Bridge(e.to_string()))
     }
 
-    async fn memory_add(&self, plugin_id: &str, item: LuauMemoryInput) -> LuauResult<MemoryItemDto> {
+    async fn memory_add(
+        &self,
+        plugin_id: &str,
+        item: LuauMemoryInput,
+    ) -> LuauResult<MemoryItemDto> {
         if self.manifest.permissions.memory != MemoryPermission::ReadWrite {
             return Err(LuauError::PermissionDenied(format!(
                 "memory write is not permitted for plugin '{plugin_id}'"
@@ -201,7 +201,6 @@ impl LuauHostBridge for CoreLuauHostBridge {
                 scope: item.scope.unwrap_or_else(|| format!("plugin:{plugin_id}")),
                 kind: item.kind,
                 content: item.content,
-                source_session_id: item.source_session_id,
             })
             .await
             .map_err(|e| LuauError::Bridge(e.to_string()))
@@ -224,7 +223,11 @@ impl LuauHostBridge for CoreLuauHostBridge {
             .map_err(|e| LuauError::PermissionDenied(e.to_string()))?;
 
         // Re-validate resolved URL in case a secret tried to mutate authority/host.
-        validate_http_url(&resolved_url, plugin_id, &self.manifest.permissions.http_domains)?;
+        validate_http_url(
+            &resolved_url,
+            plugin_id,
+            &self.manifest.permissions.http_domains,
+        )?;
 
         let mut resolved_headers = Vec::with_capacity(req.headers.len());
         for (k, v) in &req.headers {

@@ -1,18 +1,18 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use kumo_proto::{
-    AcpPreset, ApprovalRequest, BotProfile, CreateBotRequest, CreateSessionRequest,
-    DecideApprovalRequest, DecideApprovalResponse, EventEnvelope, HealthResponse, McpServerSummary,
-    MessageDto, PluginLogEntry, PluginSummary, ProviderCatalogEntry, ProviderKind,
-    ProviderModelInfo, ProviderTestRequest, ProviderTestResponse, SendMessageRequest,
-    SendMessageResponse, SessionSummary, SetVaultKeyRequest, TelemetrySummary, VaultKeyEntry,
+    AcpPreset, ApprovalRequest, BotProfile, CreateBotRequest, DecideApprovalRequest,
+    DecideApprovalResponse, EventEnvelope, HealthResponse, McpServerSummary, MessageDto,
+    PluginLogEntry, PluginSummary, ProviderCatalogEntry, ProviderKind, ProviderModelInfo,
+    ProviderTestRequest, ProviderTestResponse, SendMessageRequest, SendMessageResponse,
+    SetVaultKeyRequest, TelemetrySummary, VaultKeyEntry,
 };
 use reqwest::Client;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct CancelSessionResponse {
-    pub session_id: String,
+pub struct CancelBotResponse {
+    pub bot_id: String,
     pub cancelled: bool,
 }
 
@@ -77,7 +77,11 @@ impl KumoHttpClient {
         self.parse_response(resp).await
     }
 
-    async fn post_json<B: Serialize, T: DeserializeOwned>(&self, path: &str, body: &B) -> Result<T> {
+    async fn post_json<B: Serialize, T: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &B,
+    ) -> Result<T> {
         let resp = self
             .http
             .post(self.url(path))
@@ -115,35 +119,29 @@ impl KumoHttpClient {
     }
 
     pub async fn set_primary_bot(&self, bot_id: &str) -> Result<BotProfile> {
-        self.post_json(&format!("/api/bots/{bot_id}/primary"), &serde_json::json!({}))
-            .await
+        self.post_json(
+            &format!("/api/bots/{bot_id}/primary"),
+            &serde_json::json!({}),
+        )
+        .await
     }
 
-    pub async fn list_sessions(&self) -> Result<Vec<SessionSummary>> {
-        self.get_json("/api/sessions").await
-    }
-
-    pub async fn create_session(&self, req: &CreateSessionRequest) -> Result<SessionSummary> {
-        self.post_json("/api/sessions", req).await
-    }
-
-    pub async fn list_messages(&self, session_id: &str) -> Result<Vec<MessageDto>> {
-        self.get_json(&format!("/api/sessions/{session_id}/messages"))
-            .await
+    pub async fn list_messages(&self, bot_id: &str) -> Result<Vec<MessageDto>> {
+        self.get_json(&format!("/api/bots/{bot_id}/messages")).await
     }
 
     pub async fn send_message(
         &self,
-        session_id: &str,
+        bot_id: &str,
         req: &SendMessageRequest,
     ) -> Result<SendMessageResponse> {
-        self.post_json(&format!("/api/sessions/{session_id}/messages"), req)
+        self.post_json(&format!("/api/bots/{bot_id}/messages"), req)
             .await
     }
 
-    pub async fn cancel_session(&self, session_id: &str) -> Result<CancelSessionResponse> {
+    pub async fn cancel_bot(&self, bot_id: &str) -> Result<CancelBotResponse> {
         self.post_json(
-            &format!("/api/sessions/{session_id}/cancel"),
+            &format!("/api/bots/{bot_id}/cancel"),
             &serde_json::json!({}),
         )
         .await
@@ -191,7 +189,10 @@ impl KumoHttpClient {
 
     pub async fn list_plugin_logs(&self, plugin_id: Option<&str>) -> Result<Vec<PluginLogEntry>> {
         match plugin_id {
-            Some(id) => self.get_json(&format!("/api/plugins/logs?plugin_id={id}")).await,
+            Some(id) => {
+                self.get_json(&format!("/api/plugins/logs?plugin_id={id}"))
+                    .await
+            }
             None => self.get_json("/api/plugins/logs").await,
         }
     }
@@ -205,7 +206,8 @@ impl KumoHttpClient {
     }
 
     pub async fn delete_vault_key(&self, key_name: &str) -> Result<DeleteVaultKeyResponse> {
-        self.delete_json(&format!("/api/vault/keys/{key_name}")).await
+        self.delete_json(&format!("/api/vault/keys/{key_name}"))
+            .await
     }
 
     pub async fn list_mcp_servers(&self) -> Result<Vec<McpServerSummary>> {

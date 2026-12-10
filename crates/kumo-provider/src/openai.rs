@@ -3,14 +3,14 @@ use std::fmt;
 use async_trait::async_trait;
 use futures_util::StreamExt;
 use kumo_proto::{MessageRole, ProviderKind, ProviderModelInfo};
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tokio::sync::mpsc;
 
 use super::types::{
-    ModelProvider, ProviderError, ProviderRequest, ProviderResult, ProviderStreamChunk,
-    ProviderUsage, ToolChoice, parse_retry_after, truncate_err,
+    parse_retry_after, truncate_err, ModelProvider, ProviderError, ProviderRequest, ProviderResult,
+    ProviderStreamChunk, ProviderUsage, ToolChoice,
 };
-use super::{MODELS_TIMEOUT, shared_client};
+use super::{shared_client, MODELS_TIMEOUT};
 
 const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 
@@ -403,10 +403,7 @@ impl OpenAiSseParser {
             if let Some(v) = usage_val.get("prompt_tokens").and_then(|v| v.as_u64()) {
                 self.usage.prompt_tokens = v;
             }
-            if let Some(v) = usage_val
-                .get("completion_tokens")
-                .and_then(|v| v.as_u64())
-            {
+            if let Some(v) = usage_val.get("completion_tokens").and_then(|v| v.as_u64()) {
                 self.usage.completion_tokens = v;
             }
             if let Some(v) = usage_val
@@ -713,9 +710,7 @@ pub async fn fetch_openai_models(
 ) -> ProviderResult<Vec<ProviderModelInfo>> {
     let trimmed_base = base_url.trim().trim_end_matches('/');
     let url = format!("{trimmed_base}/models");
-    let mut builder = shared_client()
-        .get(&url)
-        .timeout(MODELS_TIMEOUT);
+    let mut builder = shared_client().get(&url).timeout(MODELS_TIMEOUT);
     if !api_key.trim().is_empty() {
         builder = builder.bearer_auth(api_key.trim());
     }
@@ -903,7 +898,10 @@ mod tests {
         for ev in parser.push_bytes(b"data: [DONE]").unwrap() {
             acc.push(ev);
         }
-        assert!(!parser.saw_done(), "no newline yet, so the frame is still buffered");
+        assert!(
+            !parser.saw_done(),
+            "no newline yet, so the frame is still buffered"
+        );
         for ev in parser.finish().unwrap() {
             acc.push(ev);
         }
@@ -941,7 +939,8 @@ mod tests {
 
     #[test]
     fn multibyte_text_split_across_reads_is_not_corrupted() {
-        let stream = "data: {\"choices\":[{\"delta\":{\"content\":\"şeker ıığ🎉\"}}]}\n\ndata: [DONE]\n\n";
+        let stream =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"şeker ıığ🎉\"}}]}\n\ndata: [DONE]\n\n";
         let bytes = stream.as_bytes();
         let mut parser = OpenAiSseParser::default();
         let mut acc = StreamAccumulator::default();
@@ -981,8 +980,8 @@ mod tests {
 
     #[tokio::test]
     async fn http_stream_that_closes_early_fails_with_truncated_stream() {
-        use axum::Router;
         use axum::routing::post;
+        use axum::Router;
 
         // A well-formed SSE prefix whose socket closes before `data: [DONE]`.
         let app = Router::new().route(
@@ -1019,8 +1018,8 @@ mod tests {
 
     #[tokio::test]
     async fn stalled_stream_errors_out_instead_of_hanging() {
-        use axum::Router;
         use axum::routing::post;
+        use axum::Router;
         use std::time::Duration;
 
         // Emit one delta then never finish the body: with `read_timeout` the client
@@ -1038,7 +1037,9 @@ mod tests {
                 >());
                 (
                     [("content-type", "text/event-stream")],
-                    axum::body::Body::from_stream(futures_util::StreamExt::boxed(first.chain(stalled))),
+                    axum::body::Body::from_stream(futures_util::StreamExt::boxed(
+                        first.chain(stalled),
+                    )),
                 )
             }),
         );
@@ -1075,8 +1076,8 @@ mod tests {
 
     #[tokio::test]
     async fn http_429_with_retry_after_header_is_rate_limited_end_to_end() {
-        use axum::Router;
         use axum::routing::post;
+        use axum::Router;
         use std::time::Duration;
 
         let app = Router::new().route(

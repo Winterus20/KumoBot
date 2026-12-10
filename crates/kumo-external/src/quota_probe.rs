@@ -8,7 +8,7 @@
 use std::process::Stdio;
 use std::time::Duration;
 
-use kumo_provider::{find_first_secret, resolve_cli_binary, MODELS_TIMEOUT, shared_client};
+use kumo_provider::{find_first_secret, resolve_cli_binary, shared_client, MODELS_TIMEOUT};
 use kumo_security::Vault;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -68,15 +68,12 @@ fn probe_result(
 
 /// Reads a finite f64 from a JSON number or a numeric string.
 fn json_f64(value: &Value) -> Option<f64> {
-    value
-        .as_f64()
-        .filter(|f| f.is_finite())
-        .or_else(|| {
-            value
-                .as_str()
-                .and_then(|s| s.trim().parse::<f64>().ok())
-                .filter(|f| f.is_finite())
-        })
+    value.as_f64().filter(|f| f.is_finite()).or_else(|| {
+        value
+            .as_str()
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|f| f.is_finite())
+    })
 }
 
 fn get_f64(obj: &Value, keys: &[&str]) -> Option<f64> {
@@ -86,9 +83,9 @@ fn get_f64(obj: &Value, keys: &[&str]) -> Option<f64> {
 fn get_u64(obj: &Value, keys: &[&str]) -> Option<u64> {
     keys.iter().find_map(|key| {
         let value = obj.get(*key)?;
-        value.as_u64().or_else(|| {
-            json_f64(value).filter(|f| *f >= 0.0).map(|f| f as u64)
-        })
+        value
+            .as_u64()
+            .or_else(|| json_f64(value).filter(|f| *f >= 0.0).map(|f| f as u64))
     })
 }
 
@@ -241,7 +238,9 @@ pub(crate) fn parse_tokenharbor_balance(body: &Value) -> Option<f64> {
         "balance",
     ];
     fn scan(obj: &Value) -> Option<f64> {
-        CANDIDATES.iter().find_map(|key| obj.get(*key).and_then(json_f64))
+        CANDIDATES
+            .iter()
+            .find_map(|key| obj.get(*key).and_then(json_f64))
     }
     let body = unwrap_data(body);
     if let Some(value) = scan(body) {
@@ -310,7 +309,11 @@ pub async fn probe_tokenharbor(vault: &Vault) -> Vec<QuotaProbeResult> {
 pub(crate) fn parse_opencode_go_usage(body: &Value, raw_json: &str) -> Vec<QuotaProbeResult> {
     let usage = body.get("usage").unwrap_or(body);
     let mut out = Vec::new();
-    for (key, label) in [("rolling", "5h"), ("weekly", "weekly"), ("monthly", "monthly")] {
+    for (key, label) in [
+        ("rolling", "5h"),
+        ("weekly", "weekly"),
+        ("monthly", "monthly"),
+    ] {
         let Some(meter) = usage.get(key).filter(|v| v.is_object()) else {
             continue;
         };
@@ -318,8 +321,7 @@ pub(crate) fn parse_opencode_go_usage(body: &Value, raw_json: &str) -> Vec<Quota
         let remaining_pct = if rate_limited {
             Some(0.0)
         } else {
-            get_f64(meter, &["percent", "used_pct", "usedPercent"])
-                .map(remaining_from_used_pct)
+            get_f64(meter, &["percent", "used_pct", "usedPercent"]).map(remaining_from_used_pct)
         };
         let Some(remaining_pct) = remaining_pct else {
             continue;
@@ -369,7 +371,14 @@ pub async fn probe_opencode_go(vault: &Vault) -> Vec<QuotaProbeResult> {
 
 // Antigravity (agy CLI) probe and parser.
 
-const AGY_GROUP_KEYS: &[&str] = &["group", "modelGroup", "name", "model_group", "groupName", "group_name"];
+const AGY_GROUP_KEYS: &[&str] = &[
+    "group",
+    "modelGroup",
+    "name",
+    "model_group",
+    "groupName",
+    "group_name",
+];
 const AGY_REMAINING_PCT_KEYS: &[&str] = &[
     "remainingPercent",
     "remaining_pct",
@@ -378,10 +387,25 @@ const AGY_REMAINING_PCT_KEYS: &[&str] = &[
     "remainingPercentage",
 ];
 const AGY_REMAINING_COUNT_KEYS: &[&str] = &["remainingCount", "count", "remaining_count"];
-const AGY_RESET_KEYS: &[&str] = &["resetsAt", "reset_at", "resetAtEpoch", "resetAt", "resets_at"];
-const AGY_WINDOW_KEYS: &[&str] = &["window", "period", "limitType", "limit_type", "windowLabel", "window_label", "label"];
+const AGY_RESET_KEYS: &[&str] = &[
+    "resetsAt",
+    "reset_at",
+    "resetAtEpoch",
+    "resetAt",
+    "resets_at",
+];
+const AGY_WINDOW_KEYS: &[&str] = &[
+    "window",
+    "period",
+    "limitType",
+    "limit_type",
+    "windowLabel",
+    "window_label",
+    "label",
+];
 const AGY_CONTAINER_KEYS: &[&str] = &[
-    "usage", "groups", "limits", "models", "data", "items", "results", "quotas", "windows", "entries",
+    "usage", "groups", "limits", "models", "data", "items", "results", "quotas", "windows",
+    "entries",
 ];
 
 fn agy_window_kind(entry: &Value) -> Option<&'static str> {
@@ -390,7 +414,11 @@ fn agy_window_kind(entry: &Value) -> Option<&'static str> {
             continue;
         };
         let lower = text.to_ascii_lowercase();
-        if lower.contains("5h") || lower.contains("5-hour") || lower.contains("5 hour") || lower.contains("five") {
+        if lower.contains("5h")
+            || lower.contains("5-hour")
+            || lower.contains("5 hour")
+            || lower.contains("five")
+        {
             return Some("5h");
         }
         if lower.contains("week") {
@@ -412,7 +440,11 @@ fn agy_reset_at(entry: &Value) -> Option<String> {
             return Some(text.to_string());
         }
         if let Some(epoch) = value.as_i64().or_else(|| value.as_f64().map(|f| f as i64)) {
-            let secs = if epoch > 10_000_000_000 { epoch / 1_000 } else { epoch };
+            let secs = if epoch > 10_000_000_000 {
+                epoch / 1_000
+            } else {
+                epoch
+            };
             return Some(epoch_to_rfc3339(secs));
         }
     }
@@ -423,9 +455,14 @@ fn parse_agy_entry(entry: &Value) -> Option<QuotaProbeResult> {
     if !entry.is_object() {
         return None;
     }
-    let unlimited = ["isUnlimited", "is_unlimited", "unlimited", "isUnlimitedEntitlement"]
-        .iter()
-        .any(|key| entry.get(*key).and_then(|v| v.as_bool()) == Some(true));
+    let unlimited = [
+        "isUnlimited",
+        "is_unlimited",
+        "unlimited",
+        "isUnlimitedEntitlement",
+    ]
+    .iter()
+    .any(|key| entry.get(*key).and_then(|v| v.as_bool()) == Some(true));
     let remaining_pct = get_f64(entry, AGY_REMAINING_PCT_KEYS).map(clamp_pct);
     let remaining_count = get_u64(entry, AGY_REMAINING_COUNT_KEYS);
     if remaining_pct.is_none() && remaining_count.is_none() && !unlimited {
@@ -486,10 +523,14 @@ fn collect_agy_entries(value: &Value, out: &mut Vec<Value>) {
                         for (name, item) in named {
                             if item.is_object() {
                                 let mut entry = item.clone();
-                                let has_group = AGY_GROUP_KEYS.iter().any(|k| entry.get(*k).is_some());
+                                let has_group =
+                                    AGY_GROUP_KEYS.iter().any(|k| entry.get(*k).is_some());
                                 if !has_group {
                                     if let Some(obj) = entry.as_object_mut() {
-                                        obj.insert("group".to_string(), Value::String(name.clone()));
+                                        obj.insert(
+                                            "group".to_string(),
+                                            Value::String(name.clone()),
+                                        );
                                     }
                                 }
                                 out.push(entry);
@@ -600,7 +641,8 @@ mod tests {
 
     #[test]
     fn tokenharbor_free_tier_inactive_and_disabled_models_yield_no_windows() {
-        let inactive = json!({ "activated": false, "on_plan": true, "plan_used_pct": 1.0, "used_pct": 2.0 });
+        let inactive =
+            json!({ "activated": false, "on_plan": true, "plan_used_pct": 1.0, "used_pct": 2.0 });
         assert!(parse_tokenharbor_free_tier(&inactive, "raw").is_empty());
 
         let free_only = json!({

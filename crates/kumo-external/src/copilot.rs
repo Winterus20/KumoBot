@@ -19,10 +19,12 @@ use kumo_proto::{
     ApprovalKind, ApprovalStatus, BotProfile, ProviderModelInfo, ProviderTestResponse,
 };
 use serde_json::Value;
-use tokio::sync::{Mutex, Notify, mpsc};
+use tokio::sync::{mpsc, Mutex, Notify};
 use tracing::{debug, warn};
 
-use kumo_provider::{NormalizedUsage, find_first_secret, normalize_inclusive_both, resolve_cli_binary};
+use kumo_provider::{
+    find_first_secret, normalize_inclusive_both, resolve_cli_binary, NormalizedUsage,
+};
 use kumo_security::{ApprovalGate, Vault};
 use kumo_store::QuotaView;
 
@@ -31,14 +33,16 @@ use super::{ExternalAgentEvent, ExternalError, ExternalResult, OutputStream};
 const COPILOT_TURN_TIMEOUT: Duration = Duration::from_secs(300);
 const COPILOT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 
-type ActiveCopilotSessions = Arc<StdMutex<HashMap<String, (Arc<Session>, Arc<Notify>)>>>;
+type ActiveCopilotTurns = Arc<StdMutex<HashMap<String, (Arc<Session>, Arc<Notify>)>>>;
 
 /// Extracts the bot model the runtime must be asked for, or `None` to leave the
 /// runtime on its own default (`auto` / `default` are runtime-managed values,
 /// not model ids).
 fn requested_model(bot: &BotProfile) -> Option<String> {
     let model = bot.model.trim();
-    if model.is_empty() || model.eq_ignore_ascii_case("auto") || model.eq_ignore_ascii_case("default")
+    if model.is_empty()
+        || model.eq_ignore_ascii_case("auto")
+        || model.eq_ignore_ascii_case("default")
     {
         None
     } else {
@@ -80,7 +84,6 @@ fn with_auto_model(mut models: Vec<ProviderModelInfo>) -> Vec<ProviderModelInfo>
 /// Bridges Copilot SDK tool/shell/write permission requests into KumoBot's `ApprovalGate`.
 pub struct KumoCopilotPermissionHandler {
     pub approval_gate: ApprovalGate,
-    pub kumo_session_id: String,
     pub bot_id: String,
     pub timeout: Duration,
     pub event_tx: Option<mpsc::Sender<ExternalAgentEvent>>,
@@ -142,9 +145,7 @@ pub fn parse_copilot_assistant_usage(data: &Value) -> Option<CopilotUsageReport>
         if let Some(snapshot) = chosen {
             report.remaining_pct = snapshot.get("remainingPercentage").and_then(|v| v.as_f64());
             report.used = snapshot.get("usedRequests").and_then(|v| v.as_u64());
-            report.size = snapshot
-                .get("entitlementRequests")
-                .and_then(|v| v.as_u64());
+            report.size = snapshot.get("entitlementRequests").and_then(|v| v.as_u64());
             report.reset_at = snapshot
                 .get("resetDate")
                 .and_then(|v| v.as_str())
@@ -229,11 +230,8 @@ pub fn parse_copilot_session_metrics(raw: &Value) -> Option<u64> {
 /// (experimental API unavailable, timeout, unparseable payload) is logged at
 /// debug level and yields None - a quota probe must never fail a turn.
 pub(crate) async fn session_usage_metrics(session: &Session) -> Option<(u64, String)> {
-    let result = tokio::time::timeout(
-        Duration::from_secs(5),
-        session.rpc().usage().get_metrics(),
-    )
-    .await;
+    let result =
+        tokio::time::timeout(Duration::from_secs(5), session.rpc().usage().get_metrics()).await;
     match result {
         Ok(Ok(metrics)) => {
             let raw = serde_json::to_value(&metrics).ok()?;
@@ -275,10 +273,7 @@ pub fn summarize_copilot_permission(data: &PermissionRequestData) -> String {
         _ => "action",
     };
 
-    let inner = data
-        .extra
-        .get("permissionRequest")
-        .unwrap_or(&data.extra);
+    let inner = data.extra.get("permissionRequest").unwrap_or(&data.extra);
 
     let detail = inner
         .get("fullCommandText")
@@ -327,7 +322,6 @@ impl PermissionHandler for KumoCopilotPermissionHandler {
         let status = self
             .approval_gate
             .request_and_wait(
-                Some(self.kumo_session_id.clone()),
                 Some(self.bot_id.clone()),
                 approval_kind,
                 summary,
@@ -354,7 +348,7 @@ pub struct CopilotSdkManager {
     vault: Vault,
     approval_gate: ApprovalGate,
     client: Arc<Mutex<Option<Arc<Client>>>>,
-    active_sessions: ActiveCopilotSessions,
+    active_turns: ActiveCopilotTurns,
 }
 
 impl std::fmt::Debug for CopilotSdkManager {
@@ -363,15 +357,15 @@ impl std::fmt::Debug for CopilotSdkManager {
     }
 }
 
-struct ActiveSessionGuard {
-    session_id: String,
-    active_sessions: ActiveCopilotSessions,
+struct ActiveCopilotGuard {
+    bot_id: String,
+    active_turns: ActiveCopilotTurns,
 }
 
-impl Drop for ActiveSessionGuard {
+impl Drop for ActiveCopilotGuard {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.active_sessions.lock() {
-            guard.remove(&self.session_id);
+        if let Ok(mut guard) = self.active_turns.lock() {
+            guard.remove(&self.bot_id);
         }
     }
 }
@@ -382,7 +376,7 @@ impl CopilotSdkManager {
             vault,
             approval_gate,
             client: Arc::new(Mutex::new(None)),
-            active_sessions: Arc::new(StdMutex::new(HashMap::new())),
+            active_turns: Arc::new(StdMutex::new(HashMap::new())),
         }
     }
 
@@ -406,12 +400,12 @@ impl CopilotSdkManager {
             opts = opts.with_github(|g| g.with_use_logged_in_user(true));
         }
 
-        let started = Client::start(opts).await.map_err(|e| {
-            ExternalError::ProcessFailed {
+        let started = Client::start(opts)
+            .await
+            .map_err(|e| ExternalError::ProcessFailed {
                 code: None,
                 message: format!("failed to start Copilot SDK runtime: {e}"),
-            }
-        })?;
+            })?;
         let arc = Arc::new(started);
         *guard = Some(Arc::clone(&arc));
         Ok(arc)
@@ -420,7 +414,7 @@ impl CopilotSdkManager {
     pub async fn run_turn(
         &self,
         bot: &BotProfile,
-        kumo_session_id: &str,
+        kumo_bot_id: &str,
         prompt: &str,
         working_dir: Option<&Path>,
         tx: mpsc::Sender<ExternalAgentEvent>,
@@ -432,10 +426,10 @@ impl CopilotSdkManager {
         let produced = Arc::new(AtomicBool::new(false));
 
         let first = self
-            .run_session(
+            .run_sdk_turn(
                 &client,
                 bot,
-                kumo_session_id,
+                kumo_bot_id,
                 prompt,
                 working_dir,
                 tx.clone(),
@@ -455,10 +449,10 @@ impl CopilotSdkManager {
                     error = %err,
                     "Copilot runtime rejected the configured model; retrying on the runtime default"
                 );
-                self.run_session(
+                self.run_sdk_turn(
                     &client,
                     bot,
-                    kumo_session_id,
+                    kumo_bot_id,
                     prompt,
                     working_dir,
                     tx,
@@ -471,11 +465,11 @@ impl CopilotSdkManager {
         }
     }
     #[allow(clippy::too_many_arguments)]
-    async fn run_session(
+    async fn run_sdk_turn(
         &self,
         client: &Arc<Client>,
         bot: &BotProfile,
-        kumo_session_id: &str,
+        kumo_bot_id: &str,
         prompt: &str,
         working_dir: Option<&Path>,
         tx: mpsc::Sender<ExternalAgentEvent>,
@@ -486,7 +480,6 @@ impl CopilotSdkManager {
 
         let perm_handler = Arc::new(KumoCopilotPermissionHandler {
             approval_gate: self.approval_gate.clone(),
-            kumo_session_id: kumo_session_id.to_string(),
             bot_id: bot.id.clone(),
             timeout: COPILOT_APPROVAL_TIMEOUT,
             event_tx: Some(tx.clone()),
@@ -532,15 +525,15 @@ impl CopilotSdkManager {
             }
         })?);
 
-        if let Ok(mut guard) = self.active_sessions.lock() {
+        if let Ok(mut guard) = self.active_turns.lock() {
             guard.insert(
-                kumo_session_id.to_string(),
+                kumo_bot_id.to_string(),
                 (Arc::clone(&session), Arc::clone(&cancel_notify)),
             );
         }
-        let _active_guard = ActiveSessionGuard {
-            session_id: kumo_session_id.to_string(),
-            active_sessions: Arc::clone(&self.active_sessions),
+        let _active_guard = ActiveCopilotGuard {
+            bot_id: kumo_bot_id.to_string(),
+            active_turns: Arc::clone(&self.active_turns),
         };
 
         let emitted_delta = Arc::new(AtomicBool::new(false));
@@ -732,12 +725,12 @@ impl CopilotSdkManager {
         }
     }
 
-    pub fn cancel_session(&self, session_id: &str) -> bool {
+    pub fn cancel_turn(&self, bot_id: &str) -> bool {
         let entry = self
-            .active_sessions
+            .active_turns
             .lock()
             .ok()
-            .and_then(|g| g.get(session_id).cloned());
+            .and_then(|g| g.get(bot_id).cloned());
         if let Some((session, cancel_notify)) = entry {
             cancel_notify.notify_waiters();
             tokio::spawn(async move {
@@ -752,7 +745,9 @@ impl CopilotSdkManager {
     }
 
     async fn resolve_copilot_token(&self) -> Option<String> {
-        if let Ok(Some(tok)) = find_first_secret(&self.vault, &["github_copilot_token", "github_token"]) {
+        if let Ok(Some(tok)) =
+            find_first_secret(&self.vault, &["github_copilot_token", "github_token"])
+        {
             let trimmed = tok.trim().to_string();
             if !trimmed.is_empty() {
                 return Some(trimmed);
@@ -787,10 +782,13 @@ impl CopilotSdkManager {
 
     pub async fn list_models(&self) -> ExternalResult<Vec<ProviderModelInfo>> {
         let sdk_result = match self.ensure_client().await {
-            Ok(client) => client.list_models().await.map_err(|e| ExternalError::ProcessFailed {
-                code: None,
-                message: format!("Copilot list_models failed: {e}"),
-            }),
+            Ok(client) => client
+                .list_models()
+                .await
+                .map_err(|e| ExternalError::ProcessFailed {
+                    code: None,
+                    message: format!("Copilot list_models failed: {e}"),
+                }),
             Err(err) => Err(err),
         };
 
@@ -1065,14 +1063,21 @@ async fn fetch_copilot_capi_models(token: &str) -> ExternalResult<Vec<ProviderMo
         let body_text = resp.text().await.unwrap_or_default();
         return Err(ExternalError::ProcessFailed {
             code: Some(i32::from(status.as_u16())),
-            message: format!("Copilot CAPI /models HTTP {}: {}", status.as_u16(), body_text),
+            message: format!(
+                "Copilot CAPI /models HTTP {}: {}",
+                status.as_u16(),
+                body_text
+            ),
         });
     }
 
-    let body: Value = resp.json().await.map_err(|e| ExternalError::ProcessFailed {
-        code: None,
-        message: format!("Copilot CAPI /models invalid JSON: {e}"),
-    })?;
+    let body: Value = resp
+        .json()
+        .await
+        .map_err(|e| ExternalError::ProcessFailed {
+            code: None,
+            message: format!("Copilot CAPI /models invalid JSON: {e}"),
+        })?;
 
     Ok(parse_copilot_capi_models(&body))
 }
@@ -1151,7 +1156,6 @@ mod tests {
 
         let handler = KumoCopilotPermissionHandler {
             approval_gate: gate,
-            kumo_session_id: "sess_cp".into(),
             bot_id: "bot_cp".into(),
             timeout: Duration::from_secs(10),
             event_tx: None,

@@ -7,13 +7,13 @@ use std::sync::{Arc, Mutex};
 
 use chrono::Utc;
 use kumo_proto::{
-    APPEARANCE_BODY_IDS, APPEARANCE_HUE_PRESETS, APPEARANCE_IMAGE_MAX_CHARS, ApprovalKind,
-    ApprovalRequest, ApprovalStatus, BotAppearance, BotProfile, BotRole, CreateBotRequest,
-    CreateSessionRequest, EventEnvelope, EventKind, MemoryItemDto, MessageDto, MessageRole,
-    ProviderConfig, ProviderKind, SessionSummary, ToolCallDto, UpdateBotRequest,
+    ApprovalKind, ApprovalRequest, ApprovalStatus, BotAppearance, BotProfile, BotRole,
+    CreateBotRequest, EventEnvelope, EventKind, MemoryItemDto, MessageDto, MessageRole,
+    ProviderConfig, ProviderKind, ToolCallDto, UpdateBotRequest, APPEARANCE_BODY_IDS,
+    APPEARANCE_HUE_PRESETS, APPEARANCE_IMAGE_MAX_CHARS,
 };
 pub use rusqlite;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use uuid::Uuid;
@@ -41,11 +41,11 @@ pub enum StoreError {
 
 pub type StoreResult<T> = Result<T, StoreError>;
 
-/// Input payload for appending a chat message to a session.
+/// Input payload for appending a chat message to a bot's chat.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NewMessage {
     pub id: Option<String>,
-    pub session_id: String,
+    pub bot_id: String,
     pub role: MessageRole,
     pub content_text: String,
     pub tool_calls: Vec<ToolCallDto>,
@@ -62,13 +62,11 @@ pub struct NewMemory {
     pub scope: String,
     pub kind: String,
     pub content: String,
-    pub source_session_id: Option<String>,
 }
 
 /// Persisted token/cost usage record for telemetry aggregation.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct UsageRecord {
-    pub session_id: Option<String>,
     pub bot_id: Option<String>,
     pub provider: String,
     pub model: String,
@@ -81,7 +79,7 @@ pub struct UsageRecord {
     ///
     /// Recorded separately because a cache write is usually more expensive than the
     /// uncached input it replaces: dropping the column silently undercounts every
-    /// Anthropic session that warms a cache.
+    /// Anthropic turn that warms a cache.
     #[serde(default)]
     pub cache_creation_tokens: u64,
     pub estimated_cost_usd: f64,
@@ -113,6 +111,15 @@ pub struct UsageTotals {
     pub estimated_records: u64,
 }
 
+/// Compaction state of a bot's chat, stored on the bots row itself
+/// (compaction_summary / compacted_up_to_message_id columns).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotCompactionState {
+    pub bot_id: String,
+    pub summary_markdown: Option<String>,
+    pub compacted_up_to_message_id: Option<String>,
+}
+
 /// Default window label for observations recorded before per-window quotas existed.
 fn default_quota_window_label() -> String {
     "quota".to_string()
@@ -121,7 +128,7 @@ fn default_quota_window_label() -> String {
 /// One observed subscription-quota snapshot (never a charge, never converted to USD).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct QuotaObservation {
-    pub session_id: String,
+    pub bot_id: String,
     pub provider: String,
     /// Who reported it: `copilot` or `acp`.
     pub source: String,
@@ -199,21 +206,20 @@ pub fn rail_id_for_provider(provider: &str) -> Option<&'static str> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JournalEntry {
     pub turn_id: String,
-    pub session_id: String,
+    pub bot_id: String,
     pub step_index: i64,
     pub kind: String,
     pub payload_json: String,
     pub created_at: String,
 }
 
-/// Durable tool permission policy (`allow always` / `allow for session`).
+/// Durable tool permission policy (`allow always` / `allow for chat`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolPolicy {
     pub id: String,
     pub bot_id: Option<String>,
     pub tool_name: String,
     pub scope: String,
-    pub session_id: Option<String>,
     pub pattern: Option<String>,
     pub created_at: String,
 }
@@ -226,7 +232,6 @@ pub struct ToolPolicy {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ShellJobRecord {
     pub job_id: String,
-    pub session_id: String,
     pub bot_id: Option<String>,
     pub turn_id: Option<String>,
     pub command: String,
@@ -352,7 +357,11 @@ impl Db {
         self.call(list_bots_sync).await
     }
 
-    pub async fn update_bot(&self, id: &str, req: UpdateBotRequest) -> StoreResult<Option<BotProfile>> {
+    pub async fn update_bot(
+        &self,
+        id: &str,
+        req: UpdateBotRequest,
+    ) -> StoreResult<Option<BotProfile>> {
         let id = id.to_string();
         self.call(move |conn| update_bot_sync(conn, &id, req)).await
     }
@@ -382,82 +391,44 @@ impl Db {
     }
 
     // -------------------------------------------------------------------------
-    // Sessions CRUD
+    // Bot compaction state (stored on the bots row)
     // -------------------------------------------------------------------------
 
-    pub async fn create_session(&self, req: CreateSessionRequest) -> StoreResult<SessionSummary> {
-        self.call(move |conn| create_session_sync(conn, req)).await
-    }
-
-    pub async fn get_session(&self, id: &str) -> StoreResult<Option<SessionSummary>> {
-        let id = id.to_string();
-        self.call(move |conn| get_session_sync(conn, &id)).await
-    }
-
-    pub async fn list_sessions(&self, bot_id: Option<&str>) -> StoreResult<Vec<SessionSummary>> {
-        let bot_id = bot_id.map(str::to_string);
-        self.call(move |conn| list_sessions_sync(conn, bot_id.as_deref()))
+    /// Returns the compaction state of a bot's chat (summary + cutoff message),
+    /// or None when no such bot exists. A bot that was never compacted returns
+    /// a state whose fields are both None.
+    pub async fn get_bot_compaction_state(
+        &self,
+        bot_id: &str,
+    ) -> StoreResult<Option<BotCompactionState>> {
+        let bot_id = bot_id.to_string();
+        self.call(move |conn| get_bot_compaction_state_sync(conn, &bot_id))
             .await
     }
 
-    pub async fn update_session_compaction(
+    /// Replaces a bot's compaction state. Passing None for both fields resets
+    /// compaction (the clear flow calls this after archiving messages);
+    /// passing Some values records a fresh compaction. Returns the new state,
+    /// or None when no such bot exists.
+    pub async fn update_bot_compaction(
         &self,
-        session_id: &str,
-        summary_markdown: &str,
-        compacted_up_to_msg_id: &str,
-    ) -> StoreResult<Option<SessionSummary>> {
-        let session_id = session_id.to_string();
-        let summary_markdown = summary_markdown.to_string();
-        let compacted_up_to_msg_id = compacted_up_to_msg_id.to_string();
+        bot_id: &str,
+        summary_markdown: Option<&str>,
+        compacted_up_to_message_id: Option<&str>,
+    ) -> StoreResult<Option<BotCompactionState>> {
+        let bot_id = bot_id.to_string();
+        let summary_markdown = summary_markdown.map(str::to_string);
+        let compacted_up_to_message_id = compacted_up_to_message_id.map(str::to_string);
         self.call(move |conn| {
             let now = Utc::now().to_rfc3339();
             let changed = conn.execute(
-                "UPDATE sessions SET summary_markdown = ?1, compacted_up_to_msg_id = ?2, updated_at = ?3 WHERE id = ?4",
-                params![summary_markdown, compacted_up_to_msg_id, now, session_id],
+                "UPDATE bots SET compaction_summary = ?1, compacted_up_to_message_id = ?2, updated_at = ?3 WHERE id = ?4",
+                params![summary_markdown, compacted_up_to_message_id, now, bot_id],
             )?;
             if changed == 0 {
                 return Ok(None);
             }
-            get_session_sync(conn, &session_id)
-        })
-        .await
-    }
-
-    pub async fn update_session_title(
-        &self,
-        session_id: &str,
-        title: &str,
-    ) -> StoreResult<Option<SessionSummary>> {
-        let session_id = session_id.to_string();
-        let title = title.to_string();
-        self.call(move |conn| {
-            let now = Utc::now().to_rfc3339();
-            let changed = conn.execute(
-                "UPDATE sessions SET title = ?1, updated_at = ?2 WHERE id = ?3",
-                params![title, now, session_id],
-            )?;
-            if changed == 0 {
-                return Ok(None);
-            }
-            get_session_sync(conn, &session_id)
-        })
-        .await
-    }
-
-    pub async fn delete_session(&self, id: &str) -> StoreResult<bool> {
-        let id = id.to_string();
-        self.call(move |conn| {
-            let changed = conn.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
-            Ok(changed > 0)
-        })
-        .await
-    }
-
-    pub async fn count_sessions(&self) -> StoreResult<u32> {
-        self.call(|conn| {
-            let count: i64 =
-                conn.query_row("SELECT COUNT(*) FROM sessions", [], |row| row.get(0))?;
-            Ok(count.max(0) as u32)
+            get_bot_compaction_state_sync(conn, &bot_id)
         })
         .await
     }
@@ -472,7 +443,7 @@ impl Db {
 
     /// Atomically appends an assistant message together with every tool result it declared.
     ///
-    /// The assistant row, all tool rows, and the `sessions.updated_at` bump commit in a single
+    /// The assistant row, all tool rows, and the `bots.updated_at` bump commit in a single
     /// SQLite transaction, so a cancelled/errored turn can never leave an assistant message whose
     /// `tool_calls` have no matching `tool` rows (which providers reject with HTTP 400).
     ///
@@ -493,16 +464,16 @@ impl Db {
         self.call(move |conn| get_message_sync(conn, &id)).await
     }
 
-    pub async fn list_messages(&self, session_id: &str) -> StoreResult<Vec<MessageDto>> {
-        let session_id = session_id.to_string();
-        self.call(move |conn| list_messages_sync(conn, &session_id))
+    pub async fn list_messages(&self, bot_id: &str) -> StoreResult<Vec<MessageDto>> {
+        let bot_id = bot_id.to_string();
+        self.call(move |conn| list_messages_sync(conn, &bot_id))
             .await
     }
 
-    /// Returns only messages after `sessions.compacted_up_to_msg_id` (or all if uncompacted).
-    pub async fn list_active_messages(&self, session_id: &str) -> StoreResult<Vec<MessageDto>> {
-        let session_id = session_id.to_string();
-        self.call(move |conn| list_active_messages_sync(conn, &session_id))
+    /// Returns only messages after `bots.compacted_up_to_message_id` (or all if uncompacted).
+    pub async fn list_active_messages(&self, bot_id: &str) -> StoreResult<Vec<MessageDto>> {
+        let bot_id = bot_id.to_string();
+        self.call(move |conn| list_active_messages_sync(conn, &bot_id))
             .await
     }
 
@@ -530,16 +501,58 @@ impl Db {
         .await
     }
 
-    /// FTS5 full-text search across messages within a session.
+    /// FTS5 full-text search across messages within a bot's chat.
     pub async fn search_messages(
         &self,
-        session_id: &str,
+        bot_id: &str,
         query: &str,
         limit: usize,
     ) -> StoreResult<Vec<MessageDto>> {
-        let session_id = session_id.to_string();
+        let bot_id = bot_id.to_string();
         let query = query.to_string();
-        self.call(move |conn| search_messages_sync(conn, &session_id, &query, limit))
+        self.call(move |conn| search_messages_sync(conn, &bot_id, &query, limit))
+            .await
+    }
+
+    /// Latest page of a bot's non-archived messages in ascending order.
+    /// `before` is an exclusive cursor message id: the page ends just
+    /// above it. Rowid-based, so archived rows cannot shift the window.
+    pub async fn list_messages_paged(
+        &self,
+        bot_id: &str,
+        before: Option<String>,
+        limit: usize,
+    ) -> StoreResult<Vec<MessageDto>> {
+        let bot_id = bot_id.to_string();
+        self.call(move |conn| list_messages_paged_sync(conn, &bot_id, before, limit))
+            .await
+    }
+
+    /// FTS5 search across a bot's messages, including archived
+    /// messages (the vault), newest first.
+    pub async fn search_messages_for_bot(
+        &self,
+        bot_id: &str,
+        query: &str,
+        limit: usize,
+    ) -> StoreResult<Vec<MessageDto>> {
+        let bot_id = bot_id.to_string();
+        let query = query.to_string();
+        self.call(move |conn| search_messages_for_bot_sync(conn, &bot_id, &query, limit))
+            .await
+    }
+
+    /// Archives every not-yet-archived message of a bot.
+    pub async fn archive_bot_messages(&self, bot_id: &str) -> StoreResult<u32> {
+        let bot_id = bot_id.to_string();
+        self.call(move |conn| archive_bot_messages_sync(conn, &bot_id))
+            .await
+    }
+
+    /// Permanently deletes a bot's archived messages (memories untouched).
+    pub async fn delete_archived_messages(&self, bot_id: &str) -> StoreResult<u32> {
+        let bot_id = bot_id.to_string();
+        self.call(move |conn| delete_archived_messages_sync(conn, &bot_id))
             .await
     }
 
@@ -611,6 +624,24 @@ impl Db {
             .await
     }
 
+    /// A bot's pinned memories, newest first.
+    pub async fn list_pinned_memories(&self, bot_id: &str) -> StoreResult<Vec<MemoryItemDto>> {
+        let bot_id = bot_id.to_string();
+        self.call(move |conn| list_pinned_memories_sync(conn, &bot_id))
+            .await
+    }
+
+    /// Pins or unpins one memory entry.
+    pub async fn set_memory_pinned(
+        &self,
+        id: &str,
+        pinned: bool,
+    ) -> StoreResult<Option<MemoryItemDto>> {
+        let id = id.to_string();
+        self.call(move |conn| set_memory_pinned_sync(conn, &id, pinned))
+            .await
+    }
+
     // -------------------------------------------------------------------------
     // Plugin KV
     // -------------------------------------------------------------------------
@@ -677,10 +708,7 @@ impl Db {
         .await
     }
 
-    pub async fn kv_list(
-        &self,
-        plugin_id: &str,
-    ) -> StoreResult<Vec<(String, serde_json::Value)>> {
+    pub async fn kv_list(&self, plugin_id: &str) -> StoreResult<Vec<(String, serde_json::Value)>> {
         let plugin_id = plugin_id.to_string();
         self.call(move |conn| {
             let mut stmt = conn.prepare(
@@ -704,12 +732,12 @@ impl Db {
 
     pub async fn append_event(
         &self,
-        session_id: Option<&str>,
+        bot_id: Option<&str>,
         kind: &EventKind,
     ) -> StoreResult<EventEnvelope> {
-        let session_id = session_id.map(str::to_string);
+        let bot_id = bot_id.map(str::to_string);
         let kind = kind.clone();
-        self.call(move |conn| append_event_sync(conn, session_id.as_deref(), &kind))
+        self.call(move |conn| append_event_sync(conn, bot_id.as_deref(), &kind))
             .await
     }
 
@@ -724,11 +752,10 @@ impl Db {
 
     pub async fn latest_event_id(&self) -> StoreResult<i64> {
         self.call(|conn| {
-            let id: i64 = conn.query_row(
-                "SELECT COALESCE(MAX(event_id), 0) FROM events",
-                [],
-                |row| row.get(0),
-            )?;
+            let id: i64 =
+                conn.query_row("SELECT COALESCE(MAX(event_id), 0) FROM events", [], |row| {
+                    row.get(0)
+                })?;
             Ok(id)
         })
         .await
@@ -753,7 +780,8 @@ impl Db {
         &self,
         status: Option<ApprovalStatus>,
     ) -> StoreResult<Vec<ApprovalRequest>> {
-        self.call(move |conn| list_approvals_sync(conn, status)).await
+        self.call(move |conn| list_approvals_sync(conn, status))
+            .await
     }
 
     /// Atomically transitions `pending -> new_status`.
@@ -785,13 +813,12 @@ impl Db {
             conn.execute(
                 r#"
                 INSERT INTO usage_records (
-                    session_id, bot_id, provider, model,
+                    bot_id, provider, model,
                     prompt_tokens, completion_tokens, cached_tokens, cache_creation_tokens,
                     estimated_cost_usd, cost_known, usage_estimated, meter_source, created_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                 "#,
                 params![
-                    usage.session_id,
                     usage.bot_id,
                     usage.provider,
                     usage.model,
@@ -815,14 +842,11 @@ impl Db {
         self.call(|conn| usage_totals_for(conn, None)).await
     }
 
-    /// Totals for one session (served by `idx_usage_records_session_id`), used by the
+    /// Totals for one bot (served by `idx_usage_records_bot_id`), used by the
     /// per-turn usage meter so the model sees only its own conversation's spend.
-    pub async fn get_usage_totals_for_session(
-        &self,
-        session_id: &str,
-    ) -> StoreResult<UsageTotals> {
-        let session_id = session_id.to_string();
-        self.call(move |conn| usage_totals_for(conn, Some(&session_id)))
+    pub async fn get_usage_totals_for_bot(&self, bot_id: &str) -> StoreResult<UsageTotals> {
+        let bot_id = bot_id.to_string();
+        self.call(move |conn| usage_totals_for(conn, Some(&bot_id)))
             .await
     }
 
@@ -832,9 +856,7 @@ impl Db {
     /// telemetry breakdown can attribute spend to a rail without re-deriving the
     /// cost rules. Providers the caller cannot map to a rail are still returned;
     /// mapping stays the caller's job via rail_id_for_provider.
-    pub async fn get_usage_totals_by_provider(
-        &self,
-    ) -> StoreResult<Vec<(String, UsageTotals)>> {
+    pub async fn get_usage_totals_by_provider(&self) -> StoreResult<Vec<(String, UsageTotals)>> {
         self.call(|conn| usage_totals_by_provider(conn)).await
     }
 
@@ -848,10 +870,7 @@ impl Db {
 
     /// Appends a subscription-quota observation. Observations are append-only history:
     /// they are never summed with token charges and never converted into dollars.
-    pub async fn record_quota_observation(
-        &self,
-        obs: QuotaObservation,
-    ) -> StoreResult<()> {
+    pub async fn record_quota_observation(&self, obs: QuotaObservation) -> StoreResult<()> {
         self.call(move |conn| {
             let observed_at = if obs.observed_at.trim().is_empty() {
                 Utc::now().to_rfc3339()
@@ -868,13 +887,13 @@ impl Db {
             conn.execute(
                 r#"
                 INSERT INTO usage_quota_observations (
-                    session_id, provider, source, remaining_percentage, used, size,
+                    bot_id, provider, source, remaining_percentage, used, size,
                     reset_at, is_unlimited, raw_json, observed_at,
                     window_label, wallet_usd
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
                 "#,
                 params![
-                    obs.session_id,
+                    obs.bot_id,
                     obs.provider,
                     obs.source,
                     obs.remaining_percentage,
@@ -895,15 +914,15 @@ impl Db {
 
     pub async fn latest_quota_observation(
         &self,
-        session_id: &str,
+        bot_id: &str,
     ) -> StoreResult<Option<QuotaObservation>> {
-        let session_id = session_id.to_string();
-        self.call(move |conn| latest_quota_observation_sync(conn, &session_id))
+        let bot_id = bot_id.to_string();
+        self.call(move |conn| latest_quota_observation_sync(conn, &bot_id))
             .await
     }
 
-    /// Most recent quota observation across every session for `provider`, so telemetry
-    /// can show the quota axis even when no session is actively streaming.
+    /// Most recent quota observation across every bot for `provider`, so telemetry
+    /// can show the quota axis even when no bot is actively streaming.
     pub async fn latest_quota_observation_for_provider(
         &self,
         provider: &str,
@@ -912,7 +931,7 @@ impl Db {
         self.call(move |conn| {
             conn.query_row(
                 r#"
-                SELECT session_id, provider, source, remaining_percentage, used, size,
+                SELECT bot_id, provider, source, remaining_percentage, used, size,
                        reset_at, is_unlimited, raw_json, observed_at,
                        COALESCE(window_label, 'quota'), wallet_usd
                 FROM usage_quota_observations
@@ -943,7 +962,7 @@ impl Db {
         self.call(move |conn| {
             let mut stmt = conn.prepare(
                 r#"
-                SELECT session_id, provider, source, remaining_percentage, used, size,
+                SELECT bot_id, provider, source, remaining_percentage, used, size,
                        reset_at, is_unlimited, raw_json, observed_at,
                        COALESCE(window_label, 'quota'), wallet_usd
                 FROM (
@@ -966,15 +985,15 @@ impl Db {
         .await
     }
 
-    /// Most recent quota observation in the whole database (any session, any provider).
+    /// Most recent quota observation in the whole database (any bot, any provider).
     ///
-    /// Telemetry is a global dashboard rather than a session view, so it shows the newest
-    /// snapshot there is; the per-session meter uses [`Self::latest_quota_observation`].
+    /// Telemetry is a global dashboard rather than a bot view, so it shows the newest
+    /// snapshot there is; the per-bot meter uses [`Self::latest_quota_observation`].
     pub async fn latest_quota_observation_any(&self) -> StoreResult<Option<QuotaObservation>> {
         self.call(|conn| {
             conn.query_row(
                 r#"
-                SELECT session_id, provider, source, remaining_percentage, used, size,
+                SELECT bot_id, provider, source, remaining_percentage, used, size,
                        reset_at, is_unlimited, raw_json, observed_at,
                        COALESCE(window_label, 'quota'), wallet_usd
                 FROM usage_quota_observations
@@ -995,10 +1014,10 @@ impl Db {
     // -------------------------------------------------------------------------
 
     /// Registers a turn as `running`. Idempotent: re-beginning a known turn is a no-op.
-    pub async fn begin_turn(&self, turn_id: &str, session_id: &str) -> StoreResult<()> {
+    pub async fn begin_turn(&self, turn_id: &str, bot_id: &str) -> StoreResult<()> {
         let turn_id = turn_id.to_string();
-        let session_id = session_id.to_string();
-        self.call(move |conn| begin_turn_sync(conn, &turn_id, &session_id))
+        let bot_id = bot_id.to_string();
+        self.call(move |conn| begin_turn_sync(conn, &turn_id, &bot_id))
             .await
     }
 
@@ -1006,17 +1025,17 @@ impl Db {
     pub async fn journal_step(
         &self,
         turn_id: &str,
-        session_id: &str,
+        bot_id: &str,
         step_index: i64,
         kind: &str,
         payload: &serde_json::Value,
     ) -> StoreResult<()> {
         let turn_id = turn_id.to_string();
-        let session_id = session_id.to_string();
+        let bot_id = bot_id.to_string();
         let kind = kind.to_string();
         let payload = payload.clone();
         self.call(move |conn| {
-            journal_step_sync(conn, &turn_id, &session_id, step_index, &kind, &payload)
+            journal_step_sync(conn, &turn_id, &bot_id, step_index, &kind, &payload)
         })
         .await
     }
@@ -1037,10 +1056,8 @@ impl Db {
         let turn_id = turn_id.to_string();
         let status = status.to_string();
         let stop_reason = stop_reason.map(str::to_string);
-        self.call(move |conn| {
-            finish_turn_sync(conn, &turn_id, &status, stop_reason.as_deref())
-        })
-        .await
+        self.call(move |conn| finish_turn_sync(conn, &turn_id, &status, stop_reason.as_deref()))
+            .await
     }
 
     /// Returns the recorded status for a turn, or `None` if it was never begun.
@@ -1058,7 +1075,7 @@ impl Db {
         .await
     }
 
-    /// Returns `(turn_id, session_id)` for every turn still marked `running`.
+    /// Returns `(turn_id, bot_id)` for every turn still marked `running`.
     pub async fn unfinished_turns(&self) -> StoreResult<Vec<(String, String)>> {
         self.call(unfinished_turns_sync).await
     }
@@ -1100,22 +1117,20 @@ impl Db {
     }
 
     // -------------------------------------------------------------------------
-    // Durable tool permission policies ("allow always" / "allow for session")
+    // Durable tool permission policies ("allow always" / "allow for chat")
     // -------------------------------------------------------------------------
 
-    /// Inserts (or replaces in place) the policy matching `(tool_name, bot_id, scope, session_id)`.
+    /// Inserts (or replaces in place) the policy matching `(tool_name, bot_id, scope)`.
     pub async fn upsert_tool_policy(
         &self,
         bot_id: Option<&str>,
         tool_name: &str,
         scope: &str,
-        session_id: Option<&str>,
         pattern: Option<&str>,
     ) -> StoreResult<()> {
         let bot_id = bot_id.map(str::to_string);
         let tool_name = tool_name.to_string();
         let scope = scope.to_string();
-        let session_id = session_id.map(str::to_string);
         let pattern = pattern.map(str::to_string);
         self.call(move |conn| {
             upsert_tool_policy_sync(
@@ -1123,28 +1138,23 @@ impl Db {
                 bot_id.as_deref(),
                 &tool_name,
                 &scope,
-                session_id.as_deref(),
                 pattern.as_deref(),
             )
         })
         .await
     }
 
-    /// Resolves the applicable policy: session-scoped exact match, then bot-scoped `always`,
+    /// Resolves the applicable policy: bot-chat-scoped exact match, then bot-scoped `always`,
     /// then global `always` (`bot_id IS NULL`).
     pub async fn find_tool_policy(
         &self,
         bot_id: Option<&str>,
         tool_name: &str,
-        session_id: Option<&str>,
     ) -> StoreResult<Option<ToolPolicy>> {
         let bot_id = bot_id.map(str::to_string);
         let tool_name = tool_name.to_string();
-        let session_id = session_id.map(str::to_string);
-        self.call(move |conn| {
-            find_tool_policy_sync(conn, bot_id.as_deref(), &tool_name, session_id.as_deref())
-        })
-        .await
+        self.call(move |conn| find_tool_policy_sync(conn, bot_id.as_deref(), &tool_name))
+            .await
     }
 
     /// Deletes policies for one tool (or all tools when `None`). Returns rows deleted.
@@ -1152,9 +1162,10 @@ impl Db {
         let tool_name = tool_name.map(str::to_string);
         self.call(move |conn| {
             let deleted = match tool_name.as_deref() {
-                Some(name) => {
-                    conn.execute("DELETE FROM tool_policies WHERE tool_name = ?1", params![name])?
-                }
+                Some(name) => conn.execute(
+                    "DELETE FROM tool_policies WHERE tool_name = ?1",
+                    params![name],
+                )?,
                 None => conn.execute("DELETE FROM tool_policies", [])?,
             };
             Ok(deleted)
@@ -1187,13 +1198,10 @@ impl Db {
             .await
     }
 
-    /// Lists one session's jobs newest first.
-    pub async fn list_shell_jobs_for_session(
-        &self,
-        session_id: &str,
-    ) -> StoreResult<Vec<ShellJobRecord>> {
-        let session_id = session_id.to_string();
-        self.call(move |conn| list_shell_jobs_for_session_sync(conn, &session_id))
+    /// Lists one bot's jobs newest first.
+    pub async fn list_shell_jobs_for_bot(&self, bot_id: &str) -> StoreResult<Vec<ShellJobRecord>> {
+        let bot_id = bot_id.to_string();
+        self.call(move |conn| list_shell_jobs_for_bot_sync(conn, &bot_id))
             .await
     }
 
@@ -1416,16 +1424,23 @@ fn row_to_bot(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotProfile> {
     let max_depth: i64 = row.get(10)?;
     let appearance_json: String = row.get(11)?;
 
-    let role: BotRole = serde_json::from_value(serde_json::Value::String(role_str))
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e)))?;
+    let role: BotRole =
+        serde_json::from_value(serde_json::Value::String(role_str)).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e))
+        })?;
     let provider: ProviderKind = serde_json::from_value(serde_json::Value::String(provider_str))
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(e)))?;
-    let provider_config = deserialize_provider_config(&provider_config_json)
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e)))?;
-    let enabled_plugins: Vec<String> = serde_json::from_str(&plugins_json)
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, Box::new(e)))?;
-    let appearance = deserialize_appearance(&appearance_json)
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, Box::new(e)))?;
+        .map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+    let provider_config = deserialize_provider_config(&provider_config_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let enabled_plugins: Vec<String> = serde_json::from_str(&plugins_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let appearance = deserialize_appearance(&appearance_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, Box::new(e))
+    })?;
 
     Ok(BotProfile {
         id: row.get(0)?,
@@ -1601,102 +1616,25 @@ fn update_bot_sync(
     get_bot_sync(conn, id)
 }
 
-fn create_session_sync(
+fn get_bot_compaction_state_sync(
     conn: &mut Connection,
-    req: CreateSessionRequest,
-) -> StoreResult<SessionSummary> {
-    let id = format!("sess_{}", Uuid::new_v4().simple());
-    let now = Utc::now().to_rfc3339();
-    let title = req
-        .title
-        .filter(|t| !t.trim().is_empty())
-        .unwrap_or_else(|| "New Session".to_string());
-
-    conn.execute(
-        r#"
-        INSERT INTO sessions (
-            id, bot_id, title, summary_markdown, compacted_up_to_msg_id, created_at, updated_at
-        ) VALUES (?1, ?2, ?3, NULL, NULL, ?4, ?5)
-        "#,
-        params![id, req.bot_id, title, now, now],
-    )?;
-
-    get_session_sync(conn, &id)?
-        .ok_or_else(|| StoreError::NotFound(format!("session {id} missing after insert")))
-}
-
-fn row_to_session(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionSummary> {
-    let msg_count: i64 = row.get(5)?;
-    Ok(SessionSummary {
-        id: row.get(0)?,
-        bot_id: row.get(1)?,
-        title: row.get(2)?,
-        summary_markdown: row.get(3)?,
-        compacted_up_to_msg_id: row.get(4)?,
-        message_count: msg_count.max(0) as u64,
-        created_at: row.get(6)?,
-        updated_at: row.get(7)?,
-    })
-}
-
-fn get_session_sync(conn: &mut Connection, id: &str) -> StoreResult<Option<SessionSummary>> {
+    bot_id: &str,
+) -> StoreResult<Option<BotCompactionState>> {
     conn.query_row(
-        r#"
-        SELECT s.id, s.bot_id, s.title, s.summary_markdown, s.compacted_up_to_msg_id,
-               (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id),
-               s.created_at, s.updated_at
-        FROM sessions s
-        WHERE s.id = ?1
-        "#,
-        params![id],
-        row_to_session,
+        "SELECT id, compaction_summary, compacted_up_to_message_id FROM bots WHERE id = ?1",
+        params![bot_id],
+        |row| {
+            Ok(BotCompactionState {
+                bot_id: row.get(0)?,
+                summary_markdown: row.get(1)?,
+                compacted_up_to_message_id: row.get(2)?,
+            })
+        },
     )
     .optional()
     .map_err(StoreError::from)
 }
 
-fn list_sessions_sync(
-    conn: &mut Connection,
-    bot_id: Option<&str>,
-) -> StoreResult<Vec<SessionSummary>> {
-    let mut out = Vec::new();
-    match bot_id {
-        Some(bid) => {
-            let mut stmt = conn.prepare(
-                r#"
-                SELECT s.id, s.bot_id, s.title, s.summary_markdown, s.compacted_up_to_msg_id,
-                       (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id),
-                       s.created_at, s.updated_at
-                FROM sessions s
-                WHERE s.bot_id = ?1
-                ORDER BY s.updated_at DESC, s.rowid DESC
-                "#,
-            )?;
-            let rows = stmt.query_map(params![bid], row_to_session)?;
-            for r in rows {
-                out.push(r?);
-            }
-        }
-        None => {
-            let mut stmt = conn.prepare(
-                r#"
-                SELECT s.id, s.bot_id, s.title, s.summary_markdown, s.compacted_up_to_msg_id,
-                       (SELECT COUNT(*) FROM messages m WHERE m.session_id = s.id),
-                       s.created_at, s.updated_at
-                FROM sessions s
-                ORDER BY s.updated_at DESC, s.rowid DESC
-                "#,
-            )?;
-            let rows = stmt.query_map([], row_to_session)?;
-            for r in rows {
-                out.push(r?);
-            }
-        }
-    }
-    Ok(out)
-}
-
-/// Resolves the id for a message, generating one when the caller did not supply it.
 fn resolve_message_id(msg: &NewMessage) -> String {
     msg.id
         .clone()
@@ -1716,13 +1654,13 @@ fn insert_message_row(
     tx.execute(
         r#"
         INSERT INTO messages (
-            id, session_id, role, content_text, tool_calls_json,
+            id, bot_id, role, content_text, tool_calls_json,
             tool_call_id, token_count, is_pruned, raw_artifact_path, created_at
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9)
         "#,
         params![
             id,
-            msg.session_id,
+            msg.bot_id,
             role_str,
             msg.content_text,
             tool_calls_json,
@@ -1735,25 +1673,12 @@ fn insert_message_row(
     Ok(())
 }
 
-fn touch_session_updated_at(
-    tx: &rusqlite::Transaction<'_>,
-    session_id: &str,
-    now: &str,
-) -> StoreResult<()> {
-    tx.execute(
-        "UPDATE sessions SET updated_at = ?1 WHERE id = ?2",
-        params![now, session_id],
-    )?;
-    Ok(())
-}
-
 fn append_message_sync(conn: &mut Connection, msg: NewMessage) -> StoreResult<MessageDto> {
     let id = resolve_message_id(&msg);
     let now = Utc::now().to_rfc3339();
 
     let tx = conn.transaction()?;
     insert_message_row(&tx, &msg, &id, &now)?;
-    touch_session_updated_at(&tx, &msg.session_id, &now)?;
     tx.commit()?;
 
     get_message_sync(conn, &id)?
@@ -1780,7 +1705,11 @@ fn append_assistant_tool_turn_sync(
         )));
     }
 
-    let declared: Vec<&str> = assistant.tool_calls.iter().map(|tc| tc.id.as_str()).collect();
+    let declared: Vec<&str> = assistant
+        .tool_calls
+        .iter()
+        .map(|tc| tc.id.as_str())
+        .collect();
     for result in &tool_results {
         let Some(call_id) = result.tool_call_id.as_deref() else {
             return Err(StoreError::Validation(
@@ -1793,11 +1722,11 @@ fn append_assistant_tool_turn_sync(
                  message's tool_calls"
             )));
         }
-        if result.session_id != assistant.session_id {
+        if result.bot_id != assistant.bot_id {
             return Err(StoreError::Validation(format!(
-                "tool result for '{call_id}' belongs to session '{}' but the assistant message \
-                 belongs to session '{}'",
-                result.session_id, assistant.session_id
+                "tool result for '{call_id}' belongs to bot '{}' but the assistant message \
+                 belongs to bot '{}'",
+                result.bot_id, assistant.bot_id
             )));
         }
     }
@@ -1824,18 +1753,16 @@ fn append_assistant_tool_turn_sync(
         insert_message_row(&tx, result, &tool_id, &now)?;
         tool_ids.push(tool_id);
     }
-    touch_session_updated_at(&tx, &assistant.session_id, &now)?;
     tx.commit()?;
 
-    let assistant_dto = get_message_sync(conn, &assistant_id)?
-        .ok_or_else(|| StoreError::NotFound(format!("message {assistant_id} missing after insert")))?;
+    let assistant_dto = get_message_sync(conn, &assistant_id)?.ok_or_else(|| {
+        StoreError::NotFound(format!("message {assistant_id} missing after insert"))
+    })?;
     let mut tool_dtos = Vec::with_capacity(tool_ids.len());
     for tool_id in tool_ids {
-        tool_dtos.push(
-            get_message_sync(conn, &tool_id)?.ok_or_else(|| {
-                StoreError::NotFound(format!("message {tool_id} missing after insert"))
-            })?,
-        );
+        tool_dtos.push(get_message_sync(conn, &tool_id)?.ok_or_else(|| {
+            StoreError::NotFound(format!("message {tool_id} missing after insert"))
+        })?);
     }
     Ok((assistant_dto, tool_dtos))
 }
@@ -1846,14 +1773,17 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageDto> {
     let token_count: i64 = row.get(6)?;
     let is_pruned_int: i64 = row.get(7)?;
 
-    let role: MessageRole = serde_json::from_value(serde_json::Value::String(role_str))
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e)))?;
-    let tool_calls: Vec<ToolCallDto> = serde_json::from_str(&tool_calls_json)
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e)))?;
+    let role: MessageRole =
+        serde_json::from_value(serde_json::Value::String(role_str)).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+    let tool_calls: Vec<ToolCallDto> = serde_json::from_str(&tool_calls_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e))
+    })?;
 
     Ok(MessageDto {
         id: row.get(0)?,
-        session_id: row.get(1)?,
+        bot_id: row.get(1)?,
         role,
         content_text: row.get(3)?,
         tool_calls,
@@ -1868,7 +1798,7 @@ fn row_to_message(row: &rusqlite::Row<'_>) -> rusqlite::Result<MessageDto> {
 fn get_message_sync(conn: &mut Connection, id: &str) -> StoreResult<Option<MessageDto>> {
     conn.query_row(
         r#"
-        SELECT id, session_id, role, content_text, tool_calls_json,
+        SELECT id, bot_id, role, content_text, tool_calls_json,
                tool_call_id, token_count, is_pruned, raw_artifact_path, created_at
         FROM messages WHERE id = ?1
         "#,
@@ -1879,17 +1809,17 @@ fn get_message_sync(conn: &mut Connection, id: &str) -> StoreResult<Option<Messa
     .map_err(StoreError::from)
 }
 
-fn list_messages_sync(conn: &mut Connection, session_id: &str) -> StoreResult<Vec<MessageDto>> {
+fn list_messages_sync(conn: &mut Connection, bot_id: &str) -> StoreResult<Vec<MessageDto>> {
     let mut stmt = conn.prepare(
         r#"
-        SELECT id, session_id, role, content_text, tool_calls_json,
+        SELECT id, bot_id, role, content_text, tool_calls_json,
                tool_call_id, token_count, is_pruned, raw_artifact_path, created_at
         FROM messages
-        WHERE session_id = ?1
+        WHERE bot_id = ?1 AND archived_at IS NULL
         ORDER BY rowid ASC
         "#,
     )?;
-    let rows = stmt.query_map(params![session_id], row_to_message)?;
+    let rows = stmt.query_map(params![bot_id], row_to_message)?;
     let mut out = Vec::new();
     for r in rows {
         out.push(r?);
@@ -1897,19 +1827,16 @@ fn list_messages_sync(conn: &mut Connection, session_id: &str) -> StoreResult<Ve
     Ok(out)
 }
 
-fn list_active_messages_sync(
-    conn: &mut Connection,
-    session_id: &str,
-) -> StoreResult<Vec<MessageDto>> {
+fn list_active_messages_sync(conn: &mut Connection, bot_id: &str) -> StoreResult<Vec<MessageDto>> {
     let cutoff_rowid: Option<i64> = conn
         .query_row(
             r#"
             SELECT m.rowid
-            FROM sessions s
-            INNER JOIN messages m ON m.id = s.compacted_up_to_msg_id AND m.session_id = s.id
-            WHERE s.id = ?1
+            FROM bots b
+            INNER JOIN messages m ON m.id = b.compacted_up_to_message_id AND m.bot_id = b.id
+            WHERE b.id = ?1
             "#,
-            params![session_id],
+            params![bot_id],
             |row| row.get(0),
         )
         .optional()?;
@@ -1919,22 +1846,83 @@ fn list_active_messages_sync(
         Some(cutoff) => {
             let mut stmt = conn.prepare(
                 r#"
-                SELECT id, session_id, role, content_text, tool_calls_json,
+                SELECT id, bot_id, role, content_text, tool_calls_json,
                        tool_call_id, token_count, is_pruned, raw_artifact_path, created_at
                 FROM messages
-                WHERE session_id = ?1 AND rowid > ?2
+                WHERE bot_id = ?1 AND rowid > ?2 AND archived_at IS NULL
                 ORDER BY rowid ASC
                 "#,
             )?;
-            let rows = stmt.query_map(params![session_id, cutoff], row_to_message)?;
+            let rows = stmt.query_map(params![bot_id, cutoff], row_to_message)?;
             for r in rows {
                 out.push(r?);
             }
         }
         None => {
-            out = list_messages_sync(conn, session_id)?;
+            out = list_messages_sync(conn, bot_id)?;
         }
     }
+    Ok(out)
+}
+
+fn list_messages_paged_sync(
+    conn: &mut Connection,
+    bot_id: &str,
+    before: Option<String>,
+    limit: usize,
+) -> StoreResult<Vec<MessageDto>> {
+    let limit = limit.clamp(1, 500) as i64;
+    // Rowid-based paging: SQL returns the newest-first page ending just
+    // above the cursor row (or the latest page when there is no cursor),
+    // and the result is reversed into ascending timeline order. Archived
+    // rows never enter a page, and the cursor is resolved by rowid so a
+    // since-archived cursor message still anchors the window correctly.
+    let mut out = Vec::new();
+    match before {
+        Some(cursor_id) => {
+            let cursor_rowid: Option<i64> = conn
+                .query_row(
+                    "SELECT rowid FROM messages WHERE id = ?1 AND bot_id = ?2",
+                    params![cursor_id, bot_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(cursor_rowid) = cursor_rowid else {
+                return Ok(Vec::new());
+            };
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT id, bot_id, role, content_text, tool_calls_json,
+                       tool_call_id, token_count, is_pruned, raw_artifact_path, created_at
+                FROM messages
+                WHERE bot_id = ?1 AND archived_at IS NULL AND rowid < ?2
+                ORDER BY rowid DESC
+                LIMIT ?3
+                "#,
+            )?;
+            let rows = stmt.query_map(params![bot_id, cursor_rowid, limit], row_to_message)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+        None => {
+            let mut stmt = conn.prepare(
+                r#"
+                SELECT id, bot_id, role, content_text, tool_calls_json,
+                       tool_call_id, token_count, is_pruned, raw_artifact_path, created_at
+                FROM messages
+                WHERE bot_id = ?1 AND archived_at IS NULL
+                ORDER BY rowid DESC
+                LIMIT ?2
+                "#,
+            )?;
+            let rows = stmt.query_map(params![bot_id, limit], row_to_message)?;
+            for r in rows {
+                out.push(r?);
+            }
+        }
+    }
+    out.reverse();
     Ok(out)
 }
 
@@ -1981,7 +1969,7 @@ fn build_fts5_or_query(raw: &str) -> Option<String> {
 
 fn search_messages_sync(
     conn: &mut Connection,
-    session_id: &str,
+    bot_id: &str,
     query: &str,
     limit: usize,
 ) -> StoreResult<Vec<MessageDto>> {
@@ -1999,16 +1987,77 @@ fn search_messages_sync(
         let limit = limit.clamp(1, 500) as i64;
         let mut stmt = conn.prepare(
             r#"
-            SELECT m.id, m.session_id, m.role, m.content_text, m.tool_calls_json,
+            SELECT m.id, m.bot_id, m.role, m.content_text, m.tool_calls_json,
                    m.tool_call_id, m.token_count, m.is_pruned, m.raw_artifact_path, m.created_at
             FROM messages_fts
             INNER JOIN messages m ON m.id = messages_fts.message_id
-            WHERE messages_fts MATCH ?1 AND m.session_id = ?2
+            WHERE messages_fts MATCH ?1 AND m.bot_id = ?2
             ORDER BY bm25(messages_fts), m.rowid DESC
             LIMIT ?3
             "#,
         )?;
-        let rows = stmt.query_map(params![fts_query, session_id, limit], row_to_message)?;
+        let rows = stmt.query_map(params![fts_query, bot_id, limit], row_to_message)?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        if !out.is_empty() {
+            return Ok(out);
+        }
+    }
+    Ok(Vec::new())
+}
+
+fn archive_bot_messages_sync(conn: &mut Connection, bot_id: &str) -> StoreResult<u32> {
+    let now = Utc::now().to_rfc3339();
+    let changed = conn.execute(
+        "UPDATE messages SET archived_at = ?1 WHERE bot_id = ?2 AND archived_at IS NULL",
+        params![now, bot_id],
+    )?;
+    Ok(u32::try_from(changed).unwrap_or(u32::MAX))
+}
+
+fn delete_archived_messages_sync(conn: &mut Connection, bot_id: &str) -> StoreResult<u32> {
+    let changed = conn.execute(
+        r#"
+        DELETE FROM messages
+        WHERE archived_at IS NOT NULL AND bot_id = ?1
+        "#,
+        params![bot_id],
+    )?;
+    Ok(u32::try_from(changed).unwrap_or(u32::MAX))
+}
+
+fn search_messages_for_bot_sync(
+    conn: &mut Connection,
+    bot_id: &str,
+    query: &str,
+    limit: usize,
+) -> StoreResult<Vec<MessageDto>> {
+    // The vault: every message of the bot, archived messages included,
+    // newest first. Same AND-then-OR ladder as the per-bot search.
+    for join_or in [false, true] {
+        let fts_query = if join_or {
+            build_fts5_or_query(query)
+        } else {
+            build_fts5_query(query)
+        };
+        let Some(fts_query) = fts_query else {
+            return Ok(Vec::new());
+        };
+        let limit = limit.clamp(1, 500) as i64;
+        let mut stmt = conn.prepare(
+            r#"
+            SELECT m.id, m.bot_id, m.role, m.content_text, m.tool_calls_json,
+                   m.tool_call_id, m.token_count, m.is_pruned, m.raw_artifact_path, m.created_at
+            FROM messages_fts
+            INNER JOIN messages m ON m.id = messages_fts.message_id
+            WHERE messages_fts MATCH ?1 AND m.bot_id = ?2
+            ORDER BY m.rowid DESC
+            LIMIT ?3
+            "#,
+        )?;
+        let rows = stmt.query_map(params![fts_query, bot_id, limit], row_to_message)?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);
@@ -2027,8 +2076,8 @@ fn add_memory_sync(conn: &mut Connection, item: NewMemory) -> StoreResult<Memory
     let now = Utc::now().to_rfc3339();
     conn.execute(
         r#"
-        INSERT INTO memories (id, bot_id, scope, kind, content, source_session_id, created_at, updated_at)
-        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+        INSERT INTO memories (id, bot_id, scope, kind, content, created_at, updated_at)
+        VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
         "#,
         params![
             id,
@@ -2036,7 +2085,6 @@ fn add_memory_sync(conn: &mut Connection, item: NewMemory) -> StoreResult<Memory
             item.scope,
             item.kind,
             item.content,
-            item.source_session_id,
             now,
             now
         ],
@@ -2047,22 +2095,23 @@ fn add_memory_sync(conn: &mut Connection, item: NewMemory) -> StoreResult<Memory
 }
 
 fn row_to_memory(row: &rusqlite::Row<'_>) -> rusqlite::Result<MemoryItemDto> {
+    let pinned_raw: i64 = row.get(7)?;
     Ok(MemoryItemDto {
         id: row.get(0)?,
         bot_id: row.get(1)?,
         scope: row.get(2)?,
         kind: row.get(3)?,
         content: row.get(4)?,
-        source_session_id: row.get(5)?,
-        created_at: row.get(6)?,
-        updated_at: row.get(7)?,
+        created_at: row.get(5)?,
+        updated_at: row.get(6)?,
+        pinned: pinned_raw != 0,
     })
 }
 
 fn get_memory_sync(conn: &mut Connection, id: &str) -> StoreResult<Option<MemoryItemDto>> {
     conn.query_row(
         r#"
-        SELECT id, bot_id, scope, kind, content, source_session_id, created_at, updated_at
+        SELECT id, bot_id, scope, kind, content, created_at, updated_at, pinned
         FROM memories WHERE id = ?1
         "#,
         params![id],
@@ -2084,7 +2133,7 @@ fn list_memories_sync(
         Some(sc) => {
             let mut stmt = conn.prepare(
                 r#"
-                SELECT id, bot_id, scope, kind, content, source_session_id, created_at, updated_at
+                SELECT id, bot_id, scope, kind, content, created_at, updated_at, pinned
                 FROM memories
                 WHERE bot_id = ?1 AND scope = ?2
                 ORDER BY updated_at DESC, rowid DESC
@@ -2099,7 +2148,7 @@ fn list_memories_sync(
         None => {
             let mut stmt = conn.prepare(
                 r#"
-                SELECT id, bot_id, scope, kind, content, source_session_id, created_at, updated_at
+                SELECT id, bot_id, scope, kind, content, created_at, updated_at, pinned
                 FROM memories
                 WHERE bot_id = ?1
                 ORDER BY updated_at DESC, rowid DESC
@@ -2135,7 +2184,7 @@ fn search_memories_sync(
         let limit = limit.clamp(1, 500) as i64;
         let mut stmt = conn.prepare(
             r#"
-            SELECT m.id, m.bot_id, m.scope, m.kind, m.content, m.source_session_id, m.created_at, m.updated_at
+            SELECT m.id, m.bot_id, m.scope, m.kind, m.content, m.created_at, m.updated_at, m.pinned
             FROM memories_fts
             INNER JOIN memories m ON m.id = memories_fts.memory_id
             WHERE memories_fts MATCH ?1 AND m.bot_id = ?2
@@ -2155,9 +2204,45 @@ fn search_memories_sync(
     Ok(Vec::new())
 }
 
+fn list_pinned_memories_sync(
+    conn: &mut Connection,
+    bot_id: &str,
+) -> StoreResult<Vec<MemoryItemDto>> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT id, bot_id, scope, kind, content, created_at, updated_at, pinned
+        FROM memories
+        WHERE bot_id = ?1 AND pinned = 1
+        ORDER BY updated_at DESC, rowid DESC
+        "#,
+    )?;
+    let rows = stmt.query_map(params![bot_id], row_to_memory)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+fn set_memory_pinned_sync(
+    conn: &mut Connection,
+    id: &str,
+    pinned: bool,
+) -> StoreResult<Option<MemoryItemDto>> {
+    let now = Utc::now().to_rfc3339();
+    let changed = conn.execute(
+        "UPDATE memories SET pinned = ?1, updated_at = ?2 WHERE id = ?3",
+        params![if pinned { 1 } else { 0 }, now, id],
+    )?;
+    if changed == 0 {
+        return Ok(None);
+    }
+    get_memory_sync(conn, id)
+}
+
 fn append_event_sync(
     conn: &mut Connection,
-    session_id: Option<&str>,
+    bot_id: Option<&str>,
     kind: &EventKind,
 ) -> StoreResult<EventEnvelope> {
     let now = Utc::now().to_rfc3339();
@@ -2171,16 +2256,16 @@ fn append_event_sync(
 
     conn.execute(
         r#"
-        INSERT INTO events (session_id, kind, payload_json, created_at)
+        INSERT INTO events (bot_id, kind, payload_json, created_at)
         VALUES (?1, ?2, ?3, ?4)
         "#,
-        params![session_id, kind_tag, payload_json, now],
+        params![bot_id, kind_tag, payload_json, now],
     )?;
     let event_id = conn.last_insert_rowid();
 
     Ok(EventEnvelope {
         event_id,
-        session_id: session_id.map(str::to_string),
+        bot_id: bot_id.map(str::to_string),
         kind: kind.clone(),
         created_at: now,
     })
@@ -2188,11 +2273,12 @@ fn append_event_sync(
 
 fn row_to_event(row: &rusqlite::Row<'_>) -> rusqlite::Result<EventEnvelope> {
     let payload_json: String = row.get(2)?;
-    let kind: EventKind = serde_json::from_str(&payload_json)
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e)))?;
+    let kind: EventKind = serde_json::from_str(&payload_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e))
+    })?;
     Ok(EventEnvelope {
         event_id: row.get(0)?,
-        session_id: row.get(1)?,
+        bot_id: row.get(1)?,
         kind,
         created_at: row.get(3)?,
     })
@@ -2206,7 +2292,7 @@ fn events_since_sync(
     let limit = limit.unwrap_or(1000).clamp(1, 10_000) as i64;
     let mut stmt = conn.prepare(
         r#"
-        SELECT event_id, session_id, payload_json, created_at
+        SELECT event_id, bot_id, payload_json, created_at
         FROM events
         WHERE event_id > ?1
         ORDER BY event_id ASC
@@ -2239,13 +2325,12 @@ fn insert_approval_sync(conn: &mut Connection, approval: &ApprovalRequest) -> St
     conn.execute(
         r#"
         INSERT INTO approvals (
-            id, session_id, bot_id, kind, summary, payload_json,
+            id, bot_id, kind, summary, payload_json,
             status, decided_by, decided_at, created_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
         "#,
         params![
             approval.id,
-            approval.session_id,
             approval.bot_id,
             kind_str,
             approval.summary,
@@ -2260,35 +2345,39 @@ fn insert_approval_sync(conn: &mut Connection, approval: &ApprovalRequest) -> St
 }
 
 fn row_to_approval(row: &rusqlite::Row<'_>) -> rusqlite::Result<ApprovalRequest> {
-    let kind_str: String = row.get(3)?;
-    let payload_json: String = row.get(5)?;
-    let status_str: String = row.get(6)?;
+    let kind_str: String = row.get(2)?;
+    let payload_json: String = row.get(4)?;
+    let status_str: String = row.get(5)?;
 
-    let kind: ApprovalKind = serde_json::from_value(serde_json::Value::String(kind_str))
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(e)))?;
-    let payload: serde_json::Value = serde_json::from_str(&payload_json)
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(e)))?;
+    let kind: ApprovalKind =
+        serde_json::from_value(serde_json::Value::String(kind_str)).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+    let payload: serde_json::Value = serde_json::from_str(&payload_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(4, rusqlite::types::Type::Text, Box::new(e))
+    })?;
     let status: ApprovalStatus = serde_json::from_value(serde_json::Value::String(status_str))
-        .map_err(|e| rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e)))?;
+        .map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(5, rusqlite::types::Type::Text, Box::new(e))
+        })?;
 
     Ok(ApprovalRequest {
         id: row.get(0)?,
-        session_id: row.get(1)?,
-        bot_id: row.get(2)?,
+        bot_id: row.get(1)?,
         kind,
-        summary: row.get(4)?,
+        summary: row.get(3)?,
         payload,
         status,
-        decided_by: row.get(7)?,
-        decided_at: row.get(8)?,
-        created_at: row.get(9)?,
+        decided_by: row.get(6)?,
+        decided_at: row.get(7)?,
+        created_at: row.get(8)?,
     })
 }
 
 fn get_approval_sync(conn: &mut Connection, id: &str) -> StoreResult<Option<ApprovalRequest>> {
     conn.query_row(
         r#"
-        SELECT id, session_id, bot_id, kind, summary, payload_json,
+        SELECT id, bot_id, kind, summary, payload_json,
                status, decided_by, decided_at, created_at
         FROM approvals WHERE id = ?1
         "#,
@@ -2309,7 +2398,7 @@ fn list_approvals_sync(
             let status_str = enum_to_str(&st)?;
             let mut stmt = conn.prepare(
                 r#"
-                SELECT id, session_id, bot_id, kind, summary, payload_json,
+                SELECT id, bot_id, kind, summary, payload_json,
                        status, decided_by, decided_at, created_at
                 FROM approvals
                 WHERE status = ?1
@@ -2324,7 +2413,7 @@ fn list_approvals_sync(
         None => {
             let mut stmt = conn.prepare(
                 r#"
-                SELECT id, session_id, bot_id, kind, summary, payload_json,
+                SELECT id, bot_id, kind, summary, payload_json,
                        status, decided_by, decided_at, created_at
                 FROM approvals
                 ORDER BY created_at DESC, rowid DESC
@@ -2362,7 +2451,7 @@ fn transition_approval_atomic_sync(
     let existing: Option<ApprovalRequest> = tx
         .query_row(
             r#"
-            SELECT id, session_id, bot_id, kind, summary, payload_json,
+            SELECT id, bot_id, kind, summary, payload_json,
                    status, decided_by, decided_at, created_at
             FROM approvals WHERE id = ?1
             "#,
@@ -2375,13 +2464,13 @@ fn transition_approval_atomic_sync(
     Ok(existing.map(|row| (row, changes > 0)))
 }
 
-fn begin_turn_sync(conn: &mut Connection, turn_id: &str, session_id: &str) -> StoreResult<()> {
+fn begin_turn_sync(conn: &mut Connection, turn_id: &str, bot_id: &str) -> StoreResult<()> {
     conn.execute(
         r#"
-        INSERT OR IGNORE INTO turns (turn_id, session_id, status, stop_reason, started_at, ended_at)
+        INSERT OR IGNORE INTO turns (turn_id, bot_id, status, stop_reason, started_at, ended_at)
         VALUES (?1, ?2, 'running', NULL, ?3, NULL)
         "#,
-        params![turn_id, session_id, Utc::now().to_rfc3339()],
+        params![turn_id, bot_id, Utc::now().to_rfc3339()],
     )?;
     Ok(())
 }
@@ -2389,7 +2478,7 @@ fn begin_turn_sync(conn: &mut Connection, turn_id: &str, session_id: &str) -> St
 fn journal_step_sync(
     conn: &mut Connection,
     turn_id: &str,
-    session_id: &str,
+    bot_id: &str,
     step_index: i64,
     kind: &str,
     payload: &serde_json::Value,
@@ -2398,12 +2487,12 @@ fn journal_step_sync(
     conn.execute(
         r#"
         INSERT OR IGNORE INTO turn_journal (
-            turn_id, session_id, step_index, kind, payload_json, created_at
+            turn_id, bot_id, step_index, kind, payload_json, created_at
         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
         "#,
         params![
             turn_id,
-            session_id,
+            bot_id,
             step_index,
             kind,
             payload_json,
@@ -2416,7 +2505,7 @@ fn journal_step_sync(
 fn row_to_journal_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<JournalEntry> {
     Ok(JournalEntry {
         turn_id: row.get(0)?,
-        session_id: row.get(1)?,
+        bot_id: row.get(1)?,
         step_index: row.get(2)?,
         kind: row.get(3)?,
         payload_json: row.get(4)?,
@@ -2427,7 +2516,7 @@ fn row_to_journal_entry(row: &rusqlite::Row<'_>) -> rusqlite::Result<JournalEntr
 fn journal_entries_sync(conn: &mut Connection, turn_id: &str) -> StoreResult<Vec<JournalEntry>> {
     let mut stmt = conn.prepare(
         r#"
-        SELECT turn_id, session_id, step_index, kind, payload_json, created_at
+        SELECT turn_id, bot_id, step_index, kind, payload_json, created_at
         FROM turn_journal
         WHERE turn_id = ?1
         ORDER BY step_index ASC
@@ -2462,7 +2551,7 @@ fn finish_turn_sync(
 
 fn unfinished_turns_sync(conn: &mut Connection) -> StoreResult<Vec<(String, String)>> {
     let mut stmt = conn.prepare(
-        "SELECT turn_id, session_id FROM turns WHERE status = 'running' ORDER BY started_at ASC",
+        "SELECT turn_id, bot_id FROM turns WHERE status = 'running' ORDER BY started_at ASC",
     )?;
     let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
     let mut out = Vec::new();
@@ -2477,10 +2566,9 @@ fn upsert_tool_policy_sync(
     bot_id: Option<&str>,
     tool_name: &str,
     scope: &str,
-    session_id: Option<&str>,
     pattern: Option<&str>,
 ) -> StoreResult<()> {
-    // A policy is identified by (tool_name, bot_id, scope, session_id); re-granting the same
+    // A policy is identified by (tool_name, bot_id, scope); re-granting the same
     // combination refreshes the matcher instead of piling up duplicate grants.
     let existing: Option<String> = conn
         .query_row(
@@ -2489,10 +2577,9 @@ fn upsert_tool_policy_sync(
             WHERE tool_name = ?1
               AND bot_id IS ?2
               AND scope = ?3
-              AND session_id IS ?4
             LIMIT 1
             "#,
-            params![tool_name, bot_id, scope, session_id],
+            params![tool_name, bot_id, scope],
             |row| row.get(0),
         )
         .optional()?;
@@ -2508,15 +2595,14 @@ fn upsert_tool_policy_sync(
             conn.execute(
                 r#"
                 INSERT INTO tool_policies (
-                    id, bot_id, tool_name, scope, session_id, pattern, created_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                    id, bot_id, tool_name, scope, pattern, created_at
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                 "#,
                 params![
                     format!("pol_{}", Uuid::new_v4().simple()),
                     bot_id,
                     tool_name,
                     scope,
-                    session_id,
                     pattern,
                     Utc::now().to_rfc3339()
                 ],
@@ -2532,9 +2618,8 @@ fn row_to_tool_policy(row: &rusqlite::Row<'_>) -> rusqlite::Result<ToolPolicy> {
         bot_id: row.get(1)?,
         tool_name: row.get(2)?,
         scope: row.get(3)?,
-        session_id: row.get(4)?,
-        pattern: row.get(5)?,
-        created_at: row.get(6)?,
+        pattern: row.get(4)?,
+        created_at: row.get(5)?,
     })
 }
 
@@ -2542,20 +2627,21 @@ fn find_tool_policy_sync(
     conn: &mut Connection,
     bot_id: Option<&str>,
     tool_name: &str,
-    session_id: Option<&str>,
 ) -> StoreResult<Option<ToolPolicy>> {
     const SELECT: &str = r#"
-        SELECT id, bot_id, tool_name, scope, session_id, pattern, created_at
+        SELECT id, bot_id, tool_name, scope, pattern, created_at
         FROM tool_policies
         WHERE tool_name = ?1
     "#;
 
-    // 1. Session-scoped exact match wins over everything.
-    if let Some(sid) = session_id {
+    // 1. Chat-scoped grant for this bot wins. The scope value is the legacy
+    //    'session'; with one chat per bot it is simply bot-scoped now, and
+    //    rows preserved by migration v13 keep working under it.
+    if let Some(bid) = bot_id {
         let found = conn
             .query_row(
-                &format!("{SELECT} AND session_id = ?2 AND scope = 'session' ORDER BY created_at DESC LIMIT 1"),
-                params![tool_name, sid],
+                &format!("{SELECT} AND bot_id = ?2 AND scope = 'session' ORDER BY created_at DESC LIMIT 1"),
+                params![tool_name, bid],
                 row_to_tool_policy,
             )
             .optional()?;
@@ -2581,7 +2667,9 @@ fn find_tool_policy_sync(
     // 3. Global "always" grant (bot_id IS NULL).
     let found = conn
         .query_row(
-            &format!("{SELECT} AND bot_id IS NULL AND scope = 'always' ORDER BY created_at DESC LIMIT 1"),
+            &format!(
+                "{SELECT} AND bot_id IS NULL AND scope = 'always' ORDER BY created_at DESC LIMIT 1"
+            ),
             params![tool_name],
             row_to_tool_policy,
         )
@@ -2590,15 +2678,15 @@ fn find_tool_policy_sync(
 }
 
 const SHELL_JOB_COLUMNS: &str = r#"
-    job_id, session_id, bot_id, turn_id, command, cwd, pid, pgid, boot_id, proc_starttime,
+    job_id, bot_id, turn_id, command, cwd, pid, pgid, boot_id, proc_starttime,
     status, exit_code, output_path, sentinel_path, started_at, ended_at, last_seen_at
 "#;
 
 fn row_to_shell_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShellJobRecord> {
-    let status_raw: String = row.get(10)?;
+    let status_raw: String = row.get(9)?;
     let status = ShellJobStatus::parse(&status_raw).ok_or_else(|| {
         rusqlite::Error::FromSqlConversionFailure(
-            10,
+            9,
             rusqlite::types::Type::Text,
             Box::new(StoreError::InvalidEnum {
                 kind: "shell_job_status",
@@ -2608,22 +2696,21 @@ fn row_to_shell_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<ShellJobRecord>
     })?;
     Ok(ShellJobRecord {
         job_id: row.get(0)?,
-        session_id: row.get(1)?,
-        bot_id: row.get(2)?,
-        turn_id: row.get(3)?,
-        command: row.get(4)?,
-        cwd: row.get(5)?,
-        pid: row.get(6)?,
-        pgid: row.get(7)?,
-        boot_id: row.get(8)?,
-        proc_starttime: row.get(9)?,
+        bot_id: row.get(1)?,
+        turn_id: row.get(2)?,
+        command: row.get(3)?,
+        cwd: row.get(4)?,
+        pid: row.get(5)?,
+        pgid: row.get(6)?,
+        boot_id: row.get(7)?,
+        proc_starttime: row.get(8)?,
         status,
-        exit_code: row.get(11)?,
-        output_path: row.get(12)?,
-        sentinel_path: row.get(13)?,
-        started_at: row.get(14)?,
-        ended_at: row.get(15)?,
-        last_seen_at: row.get(16)?,
+        exit_code: row.get(10)?,
+        output_path: row.get(11)?,
+        sentinel_path: row.get(12)?,
+        started_at: row.get(13)?,
+        ended_at: row.get(14)?,
+        last_seen_at: row.get(15)?,
     })
 }
 
@@ -2643,14 +2730,13 @@ fn insert_shell_job_sync(conn: &mut Connection, job: &ShellJobRecord) -> StoreRe
     conn.execute(
         r#"
         INSERT INTO shell_jobs (
-            job_id, session_id, bot_id, turn_id, command, cwd, pid, pgid, boot_id,
+            job_id, bot_id, turn_id, command, cwd, pid, pgid, boot_id,
             proc_starttime, status, exit_code, output_path, sentinel_path, started_at,
             ended_at, last_seen_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
         "#,
         params![
             job.job_id,
-            job.session_id,
             job.bot_id,
             job.turn_id,
             job.command,
@@ -2681,7 +2767,7 @@ fn get_shell_job_sync(conn: &mut Connection, job_id: &str) -> StoreResult<Option
     .map_err(StoreError::from)
 }
 
-/// Aggregates `usage_records`, optionally restricted to one session.
+/// Aggregates `usage_records`, optionally restricted to one bot.
 ///
 /// `estimated_cost_usd` sums only rows whose price was verified (`cost_known = 1`), so
 /// it is never inflated by guessed token counts. Unknown-price and estimated rows are
@@ -2691,7 +2777,7 @@ fn get_shell_job_sync(conn: &mut Connection, job_id: &str) -> StoreResult<Option
 /// `cache_creation_tokens` is summed straight from the v3 column. Rows written before v3
 /// carry the column's `DEFAULT 0` because the value was never recorded, so this sum is
 /// also a lower bound on a migrated database.
-fn usage_totals_for(conn: &Connection, session_id: Option<&str>) -> StoreResult<UsageTotals> {
+fn usage_totals_for(conn: &Connection, bot_id: Option<&str>) -> StoreResult<UsageTotals> {
     let mut stmt = conn.prepare(
         r#"
         SELECT
@@ -2704,10 +2790,10 @@ fn usage_totals_for(conn: &Connection, session_id: Option<&str>) -> StoreResult<
             COALESCE(SUM(CASE WHEN cost_known = 0 THEN 1 ELSE 0 END), 0),
             COALESCE(SUM(CASE WHEN usage_estimated = 1 THEN 1 ELSE 0 END), 0)
         FROM usage_records
-        WHERE (?1 IS NULL OR session_id = ?1)
+        WHERE (?1 IS NULL OR bot_id = ?1)
         "#,
     )?;
-    let totals = stmt.query_row(params![session_id], |row| {
+    let totals = stmt.query_row(params![bot_id], |row| {
         let p: i64 = row.get(0)?;
         let c: i64 = row.get(1)?;
         let cached: i64 = row.get(2)?;
@@ -2813,7 +2899,7 @@ fn row_to_quota_observation(row: &rusqlite::Row<'_>) -> rusqlite::Result<QuotaOb
     // (a hand-written row, an older backup) reads as the legacy quota window.
     let window_label: Option<String> = row.get(10)?;
     Ok(QuotaObservation {
-        session_id: row.get(0)?,
+        bot_id: row.get(0)?,
         provider: row.get(1)?,
         source: row.get(2)?,
         window_label: match window_label {
@@ -2833,19 +2919,19 @@ fn row_to_quota_observation(row: &rusqlite::Row<'_>) -> rusqlite::Result<QuotaOb
 
 fn latest_quota_observation_sync(
     conn: &mut Connection,
-    session_id: &str,
+    bot_id: &str,
 ) -> StoreResult<Option<QuotaObservation>> {
     conn.query_row(
         r#"
-        SELECT session_id, provider, source, remaining_percentage, used, size,
+        SELECT bot_id, provider, source, remaining_percentage, used, size,
                reset_at, is_unlimited, raw_json, observed_at,
                COALESCE(window_label, 'quota'), wallet_usd
         FROM usage_quota_observations
-        WHERE session_id = ?1
+        WHERE bot_id = ?1
         ORDER BY observed_at DESC, id DESC
         LIMIT 1
         "#,
-        params![session_id],
+        params![bot_id],
         row_to_quota_observation,
     )
     .optional()
@@ -2874,15 +2960,15 @@ fn list_shell_jobs_sync(
     }
 }
 
-fn list_shell_jobs_for_session_sync(
+fn list_shell_jobs_for_bot_sync(
     conn: &mut Connection,
-    session_id: &str,
+    bot_id: &str,
 ) -> StoreResult<Vec<ShellJobRecord>> {
     let mut stmt = conn.prepare(&format!(
-        "SELECT {SHELL_JOB_COLUMNS} FROM shell_jobs WHERE session_id = ?1 \
+        "SELECT {SHELL_JOB_COLUMNS} FROM shell_jobs WHERE bot_id = ?1 \
          ORDER BY started_at DESC, rowid DESC"
     ))?;
-    collect_shell_jobs(&mut stmt, params![session_id])
+    collect_shell_jobs(&mut stmt, params![bot_id])
 }
 
 fn finish_shell_job_sync(
@@ -2913,7 +2999,7 @@ fn finish_shell_job_sync(
 mod tests {
     use super::*;
 
-    async fn setup_bot_and_session(db: &Db) -> (BotProfile, SessionSummary) {
+    async fn setup_bot(db: &Db) -> BotProfile {
         let bot = db
             .create_bot(CreateBotRequest {
                 name: "Kumo Prime".into(),
@@ -2931,32 +3017,43 @@ mod tests {
             .await
             .unwrap();
 
-        let session = db
-            .create_session(CreateSessionRequest {
-                bot_id: bot.id.clone(),
-                title: Some("Test Session".into()),
-            })
+        // Creating a bot must not create any chat row: a fresh bot
+        // has empty compaction state on its own bots row.
+        let state = db
+            .get_bot_compaction_state(&bot.id)
             .await
-            .unwrap();
+            .unwrap()
+            .expect("fresh bot exists");
+        assert_eq!(state.bot_id, bot.id);
+        assert_eq!(state.summary_markdown, None);
+        assert_eq!(state.compacted_up_to_message_id, None);
 
-        (bot, session)
+        bot
     }
 
     #[tokio::test]
-    async fn usage_records_are_session_isolated_and_track_unknown_and_estimated_rows() {
+    async fn usage_records_are_bot_isolated_and_track_unknown_and_estimated_rows() {
         let db = Db::open_in_memory().unwrap();
-        let (bot, session_a) = setup_bot_and_session(&db).await;
-        let session_b = db
-            .create_session(CreateSessionRequest {
-                bot_id: bot.id.clone(),
-                title: Some("Second".into()),
+        let bot_a = setup_bot(&db).await;
+        let bot_b = db
+            .create_bot(CreateBotRequest {
+                name: "Second Bot".into(),
+                role: Some(BotRole::Worker),
+                provider: ProviderKind::Anthropic,
+                model: "claude-sonnet-4-20250514".into(),
+                base_url: None,
+                provider_config: None,
+                system_prompt: "You are the second bot.".into(),
+                is_primary: Some(false),
+                enabled_plugins: None,
+                max_delegation_depth: Some(3),
+                appearance: None,
             })
             .await
             .unwrap();
 
-        let mk = |session: &str, prompt: u64, cost: f64, known: bool, estimated: bool| UsageRecord {
-            session_id: Some(session.to_string()),
-            bot_id: Some("bot_x".into()),
+        let mk = |bot_id: &str, prompt: u64, cost: f64, known: bool, estimated: bool| UsageRecord {
+            bot_id: Some(bot_id.to_string()),
             provider: "Anthropic".into(),
             model: "claude-sonnet-4-6".into(),
             prompt_tokens: prompt,
@@ -2969,20 +3066,20 @@ mod tests {
             meter_source: if known { "api_priced" } else { "unpriced" }.into(),
         };
 
-        db.record_usage(mk(&session_a.id, 100, 0.5, true, false))
+        db.record_usage(mk(&bot_a.id, 100, 0.5, true, false))
             .await
             .unwrap();
-        db.record_usage(mk(&session_a.id, 40, 0.0, false, false))
+        db.record_usage(mk(&bot_a.id, 40, 0.0, false, false))
             .await
             .unwrap();
-        db.record_usage(mk(&session_a.id, 7, 0.0, false, true))
+        db.record_usage(mk(&bot_a.id, 7, 0.0, false, true))
             .await
             .unwrap();
-        db.record_usage(mk(&session_b.id, 900, 2.0, true, false))
+        db.record_usage(mk(&bot_b.id, 900, 2.0, true, false))
             .await
             .unwrap();
 
-        let a = db.get_usage_totals_for_session(&session_a.id).await.unwrap();
+        let a = db.get_usage_totals_for_bot(&bot_a.id).await.unwrap();
         assert_eq!(a.total_prompt_tokens, 147);
         assert_eq!(a.total_completion_tokens, 30);
         assert_eq!(a.total_cached_tokens, 15);
@@ -2994,7 +3091,7 @@ mod tests {
         // Unknown-price rows contribute no dollars, so only the priced row is summed.
         assert!((a.estimated_cost_usd - 0.5).abs() < 1e-9);
 
-        let b = db.get_usage_totals_for_session(&session_b.id).await.unwrap();
+        let b = db.get_usage_totals_for_bot(&bot_b.id).await.unwrap();
         assert_eq!(b.total_prompt_tokens, 900);
         assert_eq!(b.total_cache_creation_tokens, 2);
         assert_eq!(b.records, 1);
@@ -3008,26 +3105,34 @@ mod tests {
         assert_eq!(all.estimated_records, 1);
         assert!((all.estimated_cost_usd - 2.5).abs() < 1e-9);
 
-        // A session with no usage yet reports zeros rather than failing.
-        let empty = db.get_usage_totals_for_session("sess_missing").await.unwrap();
+        // A bot with no usage yet reports zeros rather than failing.
+        let empty = db.get_usage_totals_for_bot("bot_missing").await.unwrap();
         assert_eq!(empty, UsageTotals::default());
     }
 
     #[tokio::test]
-    async fn cache_creation_tokens_round_trip_through_session_and_global_totals() {
+    async fn cache_creation_tokens_round_trip_through_bot_and_global_totals() {
         let db = Db::open_in_memory().unwrap();
-        let (_bot, session) = setup_bot_and_session(&db).await;
-        let other = db
-            .create_session(CreateSessionRequest {
-                bot_id: _bot.id.clone(),
-                title: Some("Other".into()),
+        let bot = setup_bot(&db).await;
+        let other_bot = db
+            .create_bot(CreateBotRequest {
+                name: "Other Bot".into(),
+                role: Some(BotRole::Worker),
+                provider: ProviderKind::Anthropic,
+                model: "claude-sonnet-4-20250514".into(),
+                base_url: None,
+                provider_config: None,
+                system_prompt: "You are the second bot.".into(),
+                is_primary: Some(false),
+                enabled_plugins: None,
+                max_delegation_depth: Some(3),
+                appearance: None,
             })
             .await
             .unwrap();
 
-        let mk = |session: &str, cache_write: u64| UsageRecord {
-            session_id: Some(session.to_string()),
-            bot_id: Some("bot_x".into()),
+        let mk = |bot_id: &str, cache_write: u64| UsageRecord {
+            bot_id: Some(bot_id.to_string()),
             provider: "Anthropic".into(),
             model: "claude-sonnet-4-6".into(),
             prompt_tokens: 0,
@@ -3040,31 +3145,37 @@ mod tests {
             meter_source: "api_priced".into(),
         };
 
-        db.record_usage(mk(&session.id, 500)).await.unwrap();
+        db.record_usage(mk(&bot.id, 500)).await.unwrap();
 
-        let session_totals = db.get_usage_totals_for_session(&session.id).await.unwrap();
-        assert_eq!(session_totals.total_cache_creation_tokens, 500);
+        let bot_totals = db.get_usage_totals_for_bot(&bot.id).await.unwrap();
+        assert_eq!(bot_totals.total_cache_creation_tokens, 500);
         let global = db.get_usage_totals().await.unwrap();
         assert_eq!(global.total_cache_creation_tokens, 500);
 
-        // A second session's writes stay isolated from the first session's total...
-        db.record_usage(mk(&other.id, 40)).await.unwrap();
+        // A second bot's writes stay isolated from the first bot's total...
+        db.record_usage(mk(&other_bot.id, 40)).await.unwrap();
         assert_eq!(
-            db.get_usage_totals_for_session(&session.id)
+            db.get_usage_totals_for_bot(&bot.id)
                 .await
                 .unwrap()
                 .total_cache_creation_tokens,
             500
         );
         // ...but both are visible in the global aggregate.
-        assert_eq!(db.get_usage_totals().await.unwrap().total_cache_creation_tokens, 540);
+        assert_eq!(
+            db.get_usage_totals()
+                .await
+                .unwrap()
+                .total_cache_creation_tokens,
+            540
+        );
 
         // The stored column itself must hold the value, not just the derived sum.
         let stored: i64 = db
             .call(move |conn| {
                 conn.query_row(
-                    "SELECT cache_creation_tokens FROM usage_records WHERE session_id = ?1",
-                    params![session.id.clone()],
+                    "SELECT cache_creation_tokens FROM usage_records WHERE bot_id = ?1",
+                    params![bot.id.clone()],
                     |r| r.get(0),
                 )
                 .map_err(StoreError::from)
@@ -3075,18 +3186,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn quota_observations_are_latest_per_session_and_never_mix_into_usage_totals() {
+    async fn quota_observations_are_latest_per_bot_and_never_mix_into_usage_totals() {
         let db = Db::open_in_memory().unwrap();
-        let (_bot, session) = setup_bot_and_session(&db).await;
+        let bot = setup_bot(&db).await;
 
         assert!(db
-            .latest_quota_observation(&session.id)
+            .latest_quota_observation(&bot.id)
             .await
             .unwrap()
             .is_none());
 
         let obs = |pct: f64, used: u64, at: &str| QuotaObservation {
-            session_id: session.id.clone(),
+            bot_id: bot.id.clone(),
             provider: "CopilotSdk".into(),
             source: "copilot".into(),
             window_label: "quota".into(),
@@ -3108,7 +3219,7 @@ mod tests {
             .unwrap();
 
         let latest = db
-            .latest_quota_observation(&session.id)
+            .latest_quota_observation(&bot.id)
             .await
             .unwrap()
             .expect("latest quota observation");
@@ -3118,20 +3229,20 @@ mod tests {
         assert!(!latest.is_unlimited);
 
         // Observations are a separate table: they must not appear as token spend.
-        let totals = db.get_usage_totals_for_session(&session.id).await.unwrap();
+        let totals = db.get_usage_totals_for_bot(&bot.id).await.unwrap();
         assert_eq!(totals, UsageTotals::default());
         assert_eq!(db.get_usage_totals().await.unwrap().records, 0);
 
-        // A different session has no observation of its own.
+        // A different bot has no observation of its own.
         assert!(db
-            .latest_quota_observation("sess_other")
+            .latest_quota_observation("bot_other")
             .await
             .unwrap()
             .is_none());
 
         // Unlimited entitlements carry no meaningful percentage.
         db.record_quota_observation(QuotaObservation {
-            session_id: session.id.clone(),
+            bot_id: bot.id.clone(),
             provider: "CopilotSdk".into(),
             source: "copilot".into(),
             window_label: "quota".into(),
@@ -3146,7 +3257,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let unlimited = db.latest_quota_observation(&session.id).await.unwrap().unwrap();
+        let unlimited = db.latest_quota_observation(&bot.id).await.unwrap().unwrap();
         assert!(unlimited.is_unlimited);
         assert_eq!(unlimited.remaining_percentage, None);
 
@@ -3167,8 +3278,8 @@ mod tests {
         // Rows written before migration v3 keep `cost_known = 1` by default.
         db.call(|conn| {
             conn.execute(
-                "INSERT INTO usage_records (session_id, bot_id, provider, model, prompt_tokens, completion_tokens, cached_tokens, estimated_cost_usd, created_at)
-                 VALUES ('sess_legacy', 'bot_legacy', 'OpenAiCompat', 'legacy', 10, 5, 0, 0.001, '2026-01-01T00:00:00Z')",
+                "INSERT INTO usage_records (bot_id, provider, model, prompt_tokens, completion_tokens, cached_tokens, estimated_cost_usd, created_at)
+                 VALUES ('bot_legacy', 'OpenAiCompat', 'legacy', 10, 5, 0, 0.001, '2026-01-01T00:00:00Z')",
                 [],
             )?;
             Ok(())
@@ -3178,7 +3289,7 @@ mod tests {
         let (legacy_flag, legacy_cache_write): (i64, i64) = db
             .call(|conn| {
                 conn.query_row(
-                    "SELECT cost_known, cache_creation_tokens FROM usage_records WHERE session_id = 'sess_legacy'",
+                    "SELECT cost_known, cache_creation_tokens FROM usage_records WHERE bot_id = 'bot_legacy'",
                     [],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
@@ -3194,25 +3305,23 @@ mod tests {
     #[tokio::test]
     async fn quota_windows_and_wallet_round_trip_latest_per_window() {
         let db = Db::open_in_memory().unwrap();
-        let (_bot, session) = setup_bot_and_session(&db).await;
+        let bot = setup_bot(&db).await;
 
-        let obs = |provider: &str,
-                   label: &str,
-                   wallet: Option<f64>,
-                   pct: Option<f64>,
-                   at: &str| QuotaObservation {
-            session_id: session.id.clone(),
-            provider: provider.to_string(),
-            source: "probe".into(),
-            window_label: label.to_string(),
-            remaining_percentage: pct,
-            used: None,
-            size: None,
-            reset_at: None,
-            is_unlimited: false,
-            wallet_usd: wallet,
-            raw_json: "{}".into(),
-            observed_at: at.to_string(),
+        let obs = |provider: &str, label: &str, wallet: Option<f64>, pct: Option<f64>, at: &str| {
+            QuotaObservation {
+                bot_id: bot.id.clone(),
+                provider: provider.to_string(),
+                source: "probe".into(),
+                window_label: label.to_string(),
+                remaining_percentage: pct,
+                used: None,
+                size: None,
+                reset_at: None,
+                is_unlimited: false,
+                wallet_usd: wallet,
+                raw_json: "{}".into(),
+                observed_at: at.to_string(),
+            }
         };
 
         db.record_quota_observation(obs(
@@ -3288,7 +3397,7 @@ mod tests {
         // reads back under the legacy quota label through the column default.
         db.call(|conn| {
             conn.execute(
-                "INSERT INTO usage_quota_observations (session_id, provider, source, remaining_percentage, used, size, reset_at, is_unlimited, raw_json, observed_at) VALUES ('sess_legacy', 'LegacyProv', 'copilot', 50.0, 5, 10, NULL, 0, '{}', '2026-12-01T00:00:00Z')",
+                "INSERT INTO usage_quota_observations (bot_id, provider, source, remaining_percentage, used, size, reset_at, is_unlimited, raw_json, observed_at) VALUES ('bot_legacy', 'LegacyProv', 'copilot', 50.0, 5, 10, NULL, 0, '{}', '2026-12-01T00:00:00Z')",
                 [],
             )?;
             Ok(())
@@ -3307,7 +3416,7 @@ mod tests {
     #[tokio::test]
     async fn usage_totals_by_provider_and_today_request_counts() {
         let db = Db::open_in_memory().unwrap();
-        let (_bot, session) = setup_bot_and_session(&db).await;
+        let bot = setup_bot(&db).await;
 
         let mk = |provider: &str,
                   prompt: u64,
@@ -3316,8 +3425,7 @@ mod tests {
                   cost: f64,
                   cost_known: bool,
                   estimated: bool| UsageRecord {
-            session_id: Some(session.id.clone()),
-            bot_id: Some("bot_x".into()),
+            bot_id: Some(bot.id.clone()),
             provider: provider.to_string(),
             model: "m1".into(),
             prompt_tokens: prompt,
@@ -3342,18 +3450,24 @@ mod tests {
 
         let today = db.get_today_request_counts().await.unwrap();
         assert_eq!(
-            today.iter().find(|(p, _)| p == "CopilotSdk").map(|(_, n)| *n),
+            today
+                .iter()
+                .find(|(p, _)| p == "CopilotSdk")
+                .map(|(_, n)| *n),
             Some(2)
         );
         assert_eq!(
-            today.iter().find(|(p, _)| p == "TokenHarbor").map(|(_, n)| *n),
+            today
+                .iter()
+                .find(|(p, _)| p == "TokenHarbor")
+                .map(|(_, n)| *n),
             Some(1)
         );
 
         // An old row counts toward lifetime totals but not toward today.
         db.call(|conn| {
             conn.execute(
-                "INSERT INTO usage_records (session_id, bot_id, provider, model, prompt_tokens, completion_tokens, cached_tokens, estimated_cost_usd, created_at) VALUES ('sess_old', 'bot_old', 'CopilotSdk', 'legacy', 5, 5, 0, 0.001, '2020-01-01T00:00:00Z')",
+                "INSERT INTO usage_records (bot_id, provider, model, prompt_tokens, completion_tokens, cached_tokens, estimated_cost_usd, created_at) VALUES ('bot_old', 'CopilotSdk', 'legacy', 5, 5, 0, 0.001, '2020-01-01T00:00:00Z')",
                 [],
             )?;
             Ok(())
@@ -3397,7 +3511,10 @@ mod tests {
         // The grouped view and the global total are the same numbers.
         let global = db.get_usage_totals().await.unwrap();
         assert_eq!(
-            by_provider.iter().map(|(_, t)| t.total_prompt_tokens).sum::<u64>(),
+            by_provider
+                .iter()
+                .map(|(_, t)| t.total_prompt_tokens)
+                .sum::<u64>(),
             global.total_prompt_tokens
         );
         assert_eq!(
@@ -3427,7 +3544,8 @@ mod tests {
 
     #[tokio::test]
     async fn wal_mode_and_foreign_keys_enabled_on_file_db() {
-        let temp_dir = std::env::temp_dir().join(format!("kumo_store_wal_{}", Uuid::new_v4().simple()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("kumo_store_wal_{}", Uuid::new_v4().simple()));
         let db_path = temp_dir.join("kumo.db");
         let db = Db::open(&db_path).unwrap();
 
@@ -3499,12 +3617,12 @@ mod tests {
     #[tokio::test]
     async fn messages_compaction_pruning_and_fts5_search() {
         let db = Db::open_in_memory().unwrap();
-        let (_bot, session) = setup_bot_and_session(&db).await;
+        let bot = setup_bot(&db).await;
 
         let m1 = db
             .append_message(NewMessage {
                 id: None,
-                session_id: session.id.clone(),
+                bot_id: bot.id.clone(),
                 role: MessageRole::User,
                 content_text: "Deploy the quantum flux capacitor on server alpha-7".into(),
                 tool_calls: vec![],
@@ -3518,7 +3636,7 @@ mod tests {
         let m2 = db
             .append_message(NewMessage {
                 id: None,
-                session_id: session.id.clone(),
+                bot_id: bot.id.clone(),
                 role: MessageRole::Tool,
                 content_text: "Huge build log containing secret_marker_991 and diagnostics".into(),
                 tool_calls: vec![],
@@ -3532,7 +3650,7 @@ mod tests {
         let m3 = db
             .append_message(NewMessage {
                 id: None,
-                session_id: session.id.clone(),
+                bot_id: bot.id.clone(),
                 role: MessageRole::Assistant,
                 content_text: "All tests passed cleanly.".into(),
                 tool_calls: vec![],
@@ -3544,11 +3662,10 @@ mod tests {
             .unwrap();
 
         // Prune m2: is_pruned must become true while raw content_text & FTS5 remain intact!
-        assert!(
-            db.mark_message_pruned(&m2.id, Some("artifacts/m2.txt"))
-                .await
-                .unwrap()
-        );
+        assert!(db
+            .mark_message_pruned(&m2.id, Some("artifacts/m2.txt"))
+            .await
+            .unwrap());
         let m2_pruned = db.get_message(&m2.id).await.unwrap().unwrap();
         assert!(m2_pruned.is_pruned);
         assert_eq!(
@@ -3558,28 +3675,25 @@ mod tests {
         assert!(m2_pruned.content_text.contains("secret_marker_991"));
 
         // FTS5 search finds pruned message raw content & punctuation queries safely
-        let hits = db
-            .search_messages(&session.id, "alpha-7", 10)
-            .await
-            .unwrap();
+        let hits = db.search_messages(&bot.id, "alpha-7", 10).await.unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].id, m1.id);
 
         let pruned_hits = db
-            .search_messages(&session.id, "secret_marker_991", 10)
+            .search_messages(&bot.id, "secret_marker_991", 10)
             .await
             .unwrap();
         assert_eq!(pruned_hits.len(), 1);
         assert_eq!(pruned_hits[0].id, m2.id);
 
         // Compaction moves active window forward without deleting raw messages
-        db.update_session_compaction(&session.id, "## Summary\nDeployed alpha-7.", &m2.id)
+        db.update_bot_compaction(&bot.id, Some("## Summary\nDeployed alpha-7."), Some(&m2.id))
             .await
             .unwrap();
-        let active = db.list_active_messages(&session.id).await.unwrap();
+        let active = db.list_active_messages(&bot.id).await.unwrap();
         assert_eq!(active.len(), 1);
         assert_eq!(active[0].id, m3.id);
-        assert_eq!(db.list_messages(&session.id).await.unwrap().len(), 3);
+        assert_eq!(db.list_messages(&bot.id).await.unwrap().len(), 3);
     }
 
     /// A natural-language question rarely satisfies every FTS term at once. The AND pass
@@ -3587,11 +3701,11 @@ mod tests {
     #[tokio::test]
     async fn message_search_falls_back_to_or_when_no_term_matches_all() {
         let db = Db::open_in_memory().unwrap();
-        let (_bot, session) = setup_bot_and_session(&db).await;
+        let bot = setup_bot(&db).await;
 
         db.append_message(NewMessage {
             id: None,
-            session_id: session.id.clone(),
+            bot_id: bot.id.clone(),
             role: MessageRole::User,
             content_text: "The deployment pipeline failed on the staging cluster".into(),
             tool_calls: vec![],
@@ -3604,7 +3718,7 @@ mod tests {
 
         // No single message contains every one of these words.
         let hits = db
-            .search_messages(&session.id, "how did the deployment fail yesterday", 10)
+            .search_messages(&bot.id, "how did the deployment fail yesterday", 10)
             .await
             .unwrap();
         assert_eq!(
@@ -3616,7 +3730,7 @@ mod tests {
 
         // A query that matches nothing at all must still return empty, not everything.
         let none = db
-            .search_messages(&session.id, "zzzznope qqqqnothere", 10)
+            .search_messages(&bot.id, "zzzznope qqqqnothere", 10)
             .await
             .unwrap();
         assert!(none.is_empty());
@@ -3625,7 +3739,7 @@ mod tests {
     #[tokio::test]
     async fn memories_crud_and_fts5_after_update() {
         let db = Db::open_in_memory().unwrap();
-        let (bot, session) = setup_bot_and_session(&db).await;
+        let bot = setup_bot(&db).await;
 
         let mem = db
             .add_memory(NewMemory {
@@ -3634,7 +3748,6 @@ mod tests {
                 scope: "global".into(),
                 kind: "preference".into(),
                 content: "User prefers Rust and Windows PowerShell 5.1".into(),
-                source_session_id: Some(session.id.clone()),
             })
             .await
             .unwrap();
@@ -3678,7 +3791,7 @@ mod tests {
 
         let e1 = db
             .append_event(
-                Some("sess_1"),
+                Some("bot_1"),
                 &EventKind::TextDelta {
                     turn_id: "t1".into(),
                     delta: "Hello".into(),
@@ -3688,7 +3801,7 @@ mod tests {
             .unwrap();
         let e2 = db
             .append_event(
-                Some("sess_1"),
+                Some("bot_1"),
                 &EventKind::TextDelta {
                     turn_id: "t1".into(),
                     delta: " world".into(),
@@ -3699,6 +3812,8 @@ mod tests {
 
         assert_eq!(e1.event_id, 1);
         assert_eq!(e2.event_id, 2);
+        assert_eq!(e1.bot_id.as_deref(), Some("bot_1"));
+        assert_eq!(e2.bot_id.as_deref(), Some("bot_1"));
 
         let since_1 = db.events_since(1, None).await.unwrap();
         assert_eq!(since_1.len(), 1);
@@ -3729,7 +3844,10 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(created.base_url.as_deref(), Some("https://tokenharbor.ai/v1"));
+        assert_eq!(
+            created.base_url.as_deref(),
+            Some("https://tokenharbor.ai/v1")
+        );
         assert!(created.provider_config.is_some());
 
         // Switching provider without explicit base_url / provider_config clears stale values.
@@ -3786,7 +3904,10 @@ mod tests {
         assert_eq!(switched_acp.provider, ProviderKind::AcpExternal);
         assert_eq!(switched_acp.base_url, None);
         assert_eq!(
-            switched_acp.provider_config.as_ref().and_then(|c| c.acp_preset),
+            switched_acp
+                .provider_config
+                .as_ref()
+                .and_then(|c| c.acp_preset),
             Some(kumo_proto::AcpPreset::OpenCode)
         );
     }
@@ -3799,10 +3920,10 @@ mod tests {
         }
     }
 
-    fn assistant_turn_msg(session_id: &str, tool_calls: Vec<ToolCallDto>) -> NewMessage {
+    fn assistant_turn_msg(bot_id: &str, tool_calls: Vec<ToolCallDto>) -> NewMessage {
         NewMessage {
             id: None,
-            session_id: session_id.to_string(),
+            bot_id: bot_id.to_string(),
             role: MessageRole::Assistant,
             content_text: "Let me check those files.".into(),
             tool_calls,
@@ -3812,10 +3933,10 @@ mod tests {
         }
     }
 
-    fn tool_result_msg(session_id: &str, call_id: &str, text: &str) -> NewMessage {
+    fn tool_result_msg(bot_id: &str, call_id: &str, text: &str) -> NewMessage {
         NewMessage {
             id: None,
-            session_id: session_id.to_string(),
+            bot_id: bot_id.to_string(),
             role: MessageRole::Tool,
             content_text: text.to_string(),
             tool_calls: vec![],
@@ -3828,17 +3949,20 @@ mod tests {
     #[tokio::test]
     async fn append_assistant_tool_turn_writes_all_rows_in_one_transaction() {
         let db = Db::open_in_memory().unwrap();
-        let (_bot, session) = setup_bot_and_session(&db).await;
+        let bot = setup_bot(&db).await;
 
         let (assistant, tools) = db
             .append_assistant_tool_turn(
                 assistant_turn_msg(
-                    &session.id,
-                    vec![tool_call("call_a", "read_file"), tool_call("call_b", "list_dir")],
+                    &bot.id,
+                    vec![
+                        tool_call("call_a", "read_file"),
+                        tool_call("call_b", "list_dir"),
+                    ],
                 ),
                 vec![
-                    tool_result_msg(&session.id, "call_a", "fn main() {}"),
-                    tool_result_msg(&session.id, "call_b", "src/main.rs"),
+                    tool_result_msg(&bot.id, "call_a", "fn main() {}"),
+                    tool_result_msg(&bot.id, "call_b", "src/main.rs"),
                 ],
             )
             .await
@@ -3850,7 +3974,7 @@ mod tests {
         assert_eq!(tools.len(), 2);
         assert!(tools.iter().all(|t| t.role == MessageRole::Tool));
 
-        let active = db.list_active_messages(&session.id).await.unwrap();
+        let active = db.list_active_messages(&bot.id).await.unwrap();
         assert_eq!(active.len(), 3);
         assert_eq!(active[0].id, assistant.id);
         assert_eq!(active[0].role, MessageRole::Assistant);
@@ -3877,13 +4001,13 @@ mod tests {
     #[tokio::test]
     async fn append_assistant_tool_turn_without_tool_calls_matches_append_message() {
         let db = Db::open_in_memory().unwrap();
-        let (_bot, session) = setup_bot_and_session(&db).await;
+        let bot = setup_bot(&db).await;
 
         let (assistant, tools) = db
             .append_assistant_tool_turn(
                 NewMessage {
                     content_text: "Done.".into(),
-                    ..assistant_turn_msg(&session.id, vec![])
+                    ..assistant_turn_msg(&bot.id, vec![])
                 },
                 vec![],
             )
@@ -3892,73 +4016,76 @@ mod tests {
 
         assert_eq!(assistant.content_text, "Done.");
         assert!(tools.is_empty());
-        assert_eq!(db.list_active_messages(&session.id).await.unwrap().len(), 1);
+        assert_eq!(db.list_active_messages(&bot.id).await.unwrap().len(), 1);
     }
 
     #[tokio::test]
     async fn append_assistant_tool_turn_rejects_unknown_tool_call_id_and_writes_nothing() {
         let db = Db::open_in_memory().unwrap();
-        let (_bot, session) = setup_bot_and_session(&db).await;
+        let bot = setup_bot(&db).await;
 
         let err = db
             .append_assistant_tool_turn(
-                assistant_turn_msg(&session.id, vec![tool_call("call_a", "read_file")]),
-                vec![tool_result_msg(&session.id, "call_zzz", "nope")],
+                assistant_turn_msg(&bot.id, vec![tool_call("call_a", "read_file")]),
+                vec![tool_result_msg(&bot.id, "call_zzz", "nope")],
             )
             .await
             .unwrap_err();
         assert!(matches!(err, StoreError::Validation(_)), "got {err:?}");
 
-        assert_eq!(db.list_messages(&session.id).await.unwrap().len(), 0);
-        assert_eq!(db.list_active_messages(&session.id).await.unwrap().len(), 0);
+        assert_eq!(db.list_messages(&bot.id).await.unwrap().len(), 0);
+        assert_eq!(db.list_active_messages(&bot.id).await.unwrap().len(), 0);
 
         // A stray extra result is rejected too, even when the declared calls are all covered.
         let err = db
             .append_assistant_tool_turn(
-                assistant_turn_msg(&session.id, vec![tool_call("call_a", "read_file")]),
+                assistant_turn_msg(&bot.id, vec![tool_call("call_a", "read_file")]),
                 vec![
-                    tool_result_msg(&session.id, "call_a", "ok"),
-                    tool_result_msg(&session.id, "call_extra", "surprise"),
+                    tool_result_msg(&bot.id, "call_a", "ok"),
+                    tool_result_msg(&bot.id, "call_extra", "surprise"),
                 ],
             )
             .await
             .unwrap_err();
         assert!(matches!(err, StoreError::Validation(_)), "got {err:?}");
-        assert_eq!(db.list_messages(&session.id).await.unwrap().len(), 0);
+        assert_eq!(db.list_messages(&bot.id).await.unwrap().len(), 0);
     }
 
     #[tokio::test]
     async fn append_assistant_tool_turn_rejects_fewer_results_than_calls() {
         let db = Db::open_in_memory().unwrap();
-        let (_bot, session) = setup_bot_and_session(&db).await;
+        let bot = setup_bot(&db).await;
 
         let err = db
             .append_assistant_tool_turn(
                 assistant_turn_msg(
-                    &session.id,
-                    vec![tool_call("call_a", "read_file"), tool_call("call_b", "list_dir")],
+                    &bot.id,
+                    vec![
+                        tool_call("call_a", "read_file"),
+                        tool_call("call_b", "list_dir"),
+                    ],
                 ),
-                vec![tool_result_msg(&session.id, "call_a", "only one")],
+                vec![tool_result_msg(&bot.id, "call_a", "only one")],
             )
             .await
             .unwrap_err();
         assert!(matches!(err, StoreError::Validation(_)), "got {err:?}");
-        assert_eq!(db.list_messages(&session.id).await.unwrap().len(), 0);
+        assert_eq!(db.list_messages(&bot.id).await.unwrap().len(), 0);
     }
 
     #[tokio::test]
     async fn journal_round_trip_and_turn_completion() {
         let db = Db::open_in_memory().unwrap();
-        let (_bot, session) = setup_bot_and_session(&db).await;
+        let bot = setup_bot(&db).await;
 
-        db.begin_turn("turn_1", &session.id).await.unwrap();
+        db.begin_turn("turn_1", &bot.id).await.unwrap();
         for (idx, kind) in ["turn_start", "model_request", "tool_call_pending"]
             .iter()
             .enumerate()
         {
             db.journal_step(
                 "turn_1",
-                &session.id,
+                &bot.id,
                 idx as i64,
                 kind,
                 &serde_json::json!({ "step": idx }),
@@ -3969,7 +4096,7 @@ mod tests {
 
         // In-flight turn shows up as unfinished before it is closed out.
         let open = db.unfinished_turns().await.unwrap();
-        assert_eq!(open, vec![("turn_1".to_string(), session.id.clone())]);
+        assert_eq!(open, vec![("turn_1".to_string(), bot.id.clone())]);
 
         db.finish_turn("turn_1", "completed", Some("end_turn"))
             .await
@@ -3981,6 +4108,7 @@ mod tests {
             entries.iter().map(|e| e.step_index).collect::<Vec<_>>(),
             vec![0, 1, 2]
         );
+        assert_eq!(entries[0].bot_id, bot.id);
         assert_eq!(entries[0].kind, "turn_start");
         assert_eq!(entries[2].kind, "tool_call_pending");
         assert_eq!(
@@ -3993,14 +4121,14 @@ mod tests {
     #[tokio::test]
     async fn journal_step_is_idempotent_on_step_index() {
         let db = Db::open_in_memory().unwrap();
-        let (_bot, session) = setup_bot_and_session(&db).await;
+        let bot = setup_bot(&db).await;
 
-        db.begin_turn("turn_dup", &session.id).await.unwrap();
-        db.begin_turn("turn_dup", &session.id).await.unwrap();
+        db.begin_turn("turn_dup", &bot.id).await.unwrap();
+        db.begin_turn("turn_dup", &bot.id).await.unwrap();
         for _ in 0..2 {
             db.journal_step(
                 "turn_dup",
-                &session.id,
+                &bot.id,
                 0,
                 "model_request",
                 &serde_json::json!({ "attempt": 1 }),
@@ -4018,16 +4146,16 @@ mod tests {
     #[tokio::test]
     async fn unfinished_turns_surfaces_unclosed_turn() {
         let db = Db::open_in_memory().unwrap();
-        let (_bot, session) = setup_bot_and_session(&db).await;
+        let bot = setup_bot(&db).await;
 
-        db.begin_turn("turn_open", &session.id).await.unwrap();
-        db.begin_turn("turn_done", &session.id).await.unwrap();
+        db.begin_turn("turn_open", &bot.id).await.unwrap();
+        db.begin_turn("turn_done", &bot.id).await.unwrap();
         db.finish_turn("turn_done", "cancelled", Some("user"))
             .await
             .unwrap();
 
         let open = db.unfinished_turns().await.unwrap();
-        assert_eq!(open, vec![("turn_open".to_string(), session.id.clone())]);
+        assert_eq!(open, vec![("turn_open".to_string(), bot.id.clone())]);
     }
 
     /// A turn that was in flight when the process died can never resume, so boot must close
@@ -4035,10 +4163,10 @@ mod tests {
     #[tokio::test]
     async fn boot_reconciliation_closes_turns_interrupted_by_a_restart() {
         let db = Db::open_in_memory().unwrap();
-        let (_bot, session) = setup_bot_and_session(&db).await;
+        let bot = setup_bot(&db).await;
 
-        db.begin_turn("turn_killed", &session.id).await.unwrap();
-        db.begin_turn("turn_finished", &session.id).await.unwrap();
+        db.begin_turn("turn_killed", &bot.id).await.unwrap();
+        db.begin_turn("turn_finished", &bot.id).await.unwrap();
         db.finish_turn("turn_finished", "completed", None)
             .await
             .unwrap();
@@ -4054,7 +4182,10 @@ mod tests {
             Some("failed")
         );
         assert_eq!(
-            db.get_turn_status("turn_finished").await.unwrap().as_deref(),
+            db.get_turn_status("turn_finished")
+                .await
+                .unwrap()
+                .as_deref(),
             Some("completed"),
             "a finished turn must not be rewritten"
         );
@@ -4066,14 +4197,14 @@ mod tests {
     #[tokio::test]
     async fn prune_journal_before_removes_old_steps_only() {
         let db = Db::open_in_memory().unwrap();
-        let (_bot, session) = setup_bot_and_session(&db).await;
+        let bot = setup_bot(&db).await;
 
-        db.begin_turn("turn_old", &session.id).await.unwrap();
-        db.journal_step("turn_old", &session.id, 0, "turn_start", &serde_json::json!({}))
+        db.begin_turn("turn_old", &bot.id).await.unwrap();
+        db.journal_step("turn_old", &bot.id, 0, "turn_start", &serde_json::json!({}))
             .await
             .unwrap();
-        db.begin_turn("turn_new", &session.id).await.unwrap();
-        db.journal_step("turn_new", &session.id, 0, "turn_start", &serde_json::json!({}))
+        db.begin_turn("turn_new", &bot.id).await.unwrap();
+        db.journal_step("turn_new", &bot.id, 0, "turn_start", &serde_json::json!({}))
             .await
             .unwrap();
 
@@ -4092,45 +4223,47 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            db.prune_journal_before("2026-01-01T00:00:00Z").await.unwrap(),
+            db.prune_journal_before("2026-01-01T00:00:00Z")
+                .await
+                .unwrap(),
             1
         );
         assert!(db.journal_entries("turn_old").await.unwrap().is_empty());
         assert_eq!(db.journal_entries("turn_new").await.unwrap().len(), 1);
         assert_eq!(
-            db.prune_journal_before("2026-01-01T00:00:00Z").await.unwrap(),
+            db.prune_journal_before("2026-01-01T00:00:00Z")
+                .await
+                .unwrap(),
             0
         );
     }
 
     #[tokio::test]
-    async fn tool_policy_lookup_precedence_session_then_bot_then_global() {
+    async fn tool_policy_lookup_precedence_chat_then_bot_then_global() {
         let db = Db::open_in_memory().unwrap();
-        let (bot, session) = setup_bot_and_session(&db).await;
+        let bot = setup_bot(&db).await;
 
         assert_eq!(
-            db.find_tool_policy(Some(&bot.id), "shell", Some(&session.id))
-                .await
-                .unwrap(),
+            db.find_tool_policy(Some(&bot.id), "shell").await.unwrap(),
             None
         );
 
-        db.upsert_tool_policy(None, "shell", "always", None, None)
+        db.upsert_tool_policy(None, "shell", "always", None)
             .await
             .unwrap();
         let global = db
-            .find_tool_policy(Some(&bot.id), "shell", Some(&session.id))
+            .find_tool_policy(Some(&bot.id), "shell")
             .await
             .unwrap()
             .unwrap();
         assert_eq!(global.scope, "always");
         assert_eq!(global.bot_id, None);
 
-        db.upsert_tool_policy(Some(&bot.id), "shell", "always", None, Some("cargo "))
+        db.upsert_tool_policy(Some(&bot.id), "shell", "always", Some("cargo "))
             .await
             .unwrap();
         let bot_scoped = db
-            .find_tool_policy(Some(&bot.id), "shell", Some(&session.id))
+            .find_tool_policy(Some(&bot.id), "shell")
             .await
             .unwrap()
             .unwrap();
@@ -4139,40 +4272,50 @@ mod tests {
 
         // A different bot still falls through to the global grant.
         let other = db
-            .find_tool_policy(Some("bot_other"), "shell", Some(&session.id))
+            .find_tool_policy(Some("bot_other"), "shell")
             .await
             .unwrap()
             .unwrap();
         assert_eq!(other.bot_id, None);
 
-        db.upsert_tool_policy(Some(&bot.id), "shell", "session", Some(&session.id), None)
+        // Legacy chat scope (rows preserved by migration v13 keep the
+        // 'session' scope value) wins over the bot-scoped always grant.
+        db.upsert_tool_policy(Some(&bot.id), "shell", "session", None)
             .await
             .unwrap();
-        let session_scoped = db
-            .find_tool_policy(Some(&bot.id), "shell", Some(&session.id))
+        let chat_scoped = db
+            .find_tool_policy(Some(&bot.id), "shell")
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(session_scoped.scope, "session");
-        assert_eq!(session_scoped.session_id.as_deref(), Some(session.id.as_str()));
+        assert_eq!(chat_scoped.scope, "session");
+        assert_eq!(chat_scoped.bot_id.as_deref(), Some(bot.id.as_str()));
 
         // Re-granting the same identity updates in place instead of duplicating.
-        db.upsert_tool_policy(Some(&bot.id), "shell", "always", None, Some("git "))
+        db.upsert_tool_policy(Some(&bot.id), "git_tool", "always", Some("cargo "))
+            .await
+            .unwrap();
+        let first = db
+            .find_tool_policy(Some(&bot.id), "git_tool")
+            .await
+            .unwrap()
+            .unwrap();
+        db.upsert_tool_policy(Some(&bot.id), "git_tool", "always", Some("git "))
             .await
             .unwrap();
         let refreshed = db
-            .find_tool_policy(Some(&bot.id), "shell", None)
+            .find_tool_policy(Some(&bot.id), "git_tool")
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(refreshed.id, bot_scoped.id);
+        assert_eq!(refreshed.id, first.id);
         assert_eq!(refreshed.pattern.as_deref(), Some("git "));
+        let _ = bot_scoped;
 
         assert_eq!(db.clear_tool_policies(Some("shell")).await.unwrap(), 3);
+        assert_eq!(db.clear_tool_policies(Some("git_tool")).await.unwrap(), 1);
         assert_eq!(
-            db.find_tool_policy(Some(&bot.id), "shell", Some(&session.id))
-                .await
-                .unwrap(),
+            db.find_tool_policy(Some(&bot.id), "shell").await.unwrap(),
             None
         );
     }
@@ -4180,11 +4323,10 @@ mod tests {
     #[tokio::test]
     async fn usage_records_persist_cache_creation_tokens() {
         let db = Db::open_in_memory().unwrap();
-        let (_bot, session) = setup_bot_and_session(&db).await;
+        let bot = setup_bot(&db).await;
 
         db.record_usage(UsageRecord {
-            session_id: Some(session.id.clone()),
-            bot_id: None,
+            bot_id: Some(bot.id.clone()),
             provider: "Anthropic".into(),
             model: "claude-sonnet-4".into(),
             prompt_tokens: 100,
@@ -4211,11 +4353,10 @@ mod tests {
     // Background shell jobs
     // -------------------------------------------------------------------------
 
-    fn sample_shell_job(job_id: &str, session_id: &str, status: ShellJobStatus) -> ShellJobRecord {
+    fn sample_shell_job(job_id: &str, bot_id: &str, status: ShellJobStatus) -> ShellJobRecord {
         ShellJobRecord {
             job_id: job_id.into(),
-            session_id: session_id.into(),
-            bot_id: Some("bot_test".into()),
+            bot_id: Some(bot_id.into()),
             turn_id: Some(format!("turn_{job_id}")),
             command: "cargo build --release".into(),
             cwd: "/srv/work".into(),
@@ -4236,7 +4377,7 @@ mod tests {
     #[tokio::test]
     async fn shell_job_insert_and_get_round_trip_every_field() {
         let db = Db::open_in_memory().unwrap();
-        let job = sample_shell_job("job_rt", "sess_rt", ShellJobStatus::Running);
+        let job = sample_shell_job("job_rt", "bot_rt", ShellJobStatus::Running);
 
         db.insert_shell_job(job.clone()).await.unwrap();
         let loaded = db.get_shell_job("job_rt").await.unwrap().unwrap();
@@ -4255,25 +4396,47 @@ mod tests {
     #[tokio::test]
     async fn shell_jobs_list_filters_by_status() {
         let db = Db::open_in_memory().unwrap();
-        db.insert_shell_job(sample_shell_job("job_running", "sess_a", ShellJobStatus::Running))
-            .await
-            .unwrap();
-        db.insert_shell_job(sample_shell_job("job_exited", "sess_a", ShellJobStatus::Exited))
-            .await
-            .unwrap();
-        db.insert_shell_job(sample_shell_job("job_killed", "sess_a", ShellJobStatus::Killed))
-            .await
-            .unwrap();
+        db.insert_shell_job(sample_shell_job(
+            "job_running",
+            "bot_a",
+            ShellJobStatus::Running,
+        ))
+        .await
+        .unwrap();
+        db.insert_shell_job(sample_shell_job(
+            "job_exited",
+            "bot_a",
+            ShellJobStatus::Exited,
+        ))
+        .await
+        .unwrap();
+        db.insert_shell_job(sample_shell_job(
+            "job_killed",
+            "bot_a",
+            ShellJobStatus::Killed,
+        ))
+        .await
+        .unwrap();
 
-        let running = db.list_shell_jobs(Some(ShellJobStatus::Running)).await.unwrap();
+        let running = db
+            .list_shell_jobs(Some(ShellJobStatus::Running))
+            .await
+            .unwrap();
         assert_eq!(running.len(), 1);
         assert_eq!(running[0].job_id, "job_running");
 
-        let killed = db.list_shell_jobs(Some(ShellJobStatus::Killed)).await.unwrap();
+        let killed = db
+            .list_shell_jobs(Some(ShellJobStatus::Killed))
+            .await
+            .unwrap();
         assert_eq!(killed.len(), 1);
         assert_eq!(killed[0].job_id, "job_killed");
 
-        assert!(db.list_shell_jobs(Some(ShellJobStatus::Lost)).await.unwrap().is_empty());
+        assert!(db
+            .list_shell_jobs(Some(ShellJobStatus::Lost))
+            .await
+            .unwrap()
+            .is_empty());
         assert_eq!(db.list_shell_jobs(None).await.unwrap().len(), 3);
     }
 
@@ -4282,9 +4445,13 @@ mod tests {
     #[tokio::test]
     async fn finish_shell_job_transitions_once_and_keeps_the_first_exit_code() {
         let db = Db::open_in_memory().unwrap();
-        db.insert_shell_job(sample_shell_job("job_fin", "sess_fin", ShellJobStatus::Running))
-            .await
-            .unwrap();
+        db.insert_shell_job(sample_shell_job(
+            "job_fin",
+            "bot_fin",
+            ShellJobStatus::Running,
+        ))
+        .await
+        .unwrap();
 
         assert!(
             db.finish_shell_job("job_fin", ShellJobStatus::Exited, Some(0))
@@ -4295,7 +4462,10 @@ mod tests {
         let done = db.get_shell_job("job_fin").await.unwrap().unwrap();
         assert_eq!(done.status, ShellJobStatus::Exited);
         assert_eq!(done.exit_code, Some(0));
-        assert!(done.ended_at.is_some(), "terminal jobs must record ended_at");
+        assert!(
+            done.ended_at.is_some(),
+            "terminal jobs must record ended_at"
+        );
 
         assert!(
             !db.finish_shell_job("job_fin", ShellJobStatus::Killed, Some(137))
@@ -4305,7 +4475,11 @@ mod tests {
         );
         let again = db.get_shell_job("job_fin").await.unwrap().unwrap();
         assert_eq!(again.status, ShellJobStatus::Exited);
-        assert_eq!(again.exit_code, Some(0), "exit code must not be overwritten");
+        assert_eq!(
+            again.exit_code,
+            Some(0),
+            "exit code must not be overwritten"
+        );
         assert_eq!(again.ended_at, done.ended_at);
 
         assert!(!db
@@ -4315,9 +4489,13 @@ mod tests {
 
         // "Finishing" into a non-terminal state would stamp `ended_at` on a row that
         // `running_shell_jobs` still returns, so it must be rejected outright.
-        db.insert_shell_job(sample_shell_job("job_open", "sess_fin", ShellJobStatus::Running))
-            .await
-            .unwrap();
+        db.insert_shell_job(sample_shell_job(
+            "job_open",
+            "bot_fin",
+            ShellJobStatus::Running,
+        ))
+        .await
+        .unwrap();
         assert!(!db
             .finish_shell_job("job_open", ShellJobStatus::Running, None)
             .await
@@ -4330,12 +4508,20 @@ mod tests {
     #[tokio::test]
     async fn running_shell_jobs_excludes_already_terminal_jobs() {
         let db = Db::open_in_memory().unwrap();
-        db.insert_shell_job(sample_shell_job("job_live", "sess_x", ShellJobStatus::Running))
-            .await
-            .unwrap();
-        db.insert_shell_job(sample_shell_job("job_done", "sess_x", ShellJobStatus::Exited))
-            .await
-            .unwrap();
+        db.insert_shell_job(sample_shell_job(
+            "job_live",
+            "bot_x",
+            ShellJobStatus::Running,
+        ))
+        .await
+        .unwrap();
+        db.insert_shell_job(sample_shell_job(
+            "job_done",
+            "bot_x",
+            ShellJobStatus::Exited,
+        ))
+        .await
+        .unwrap();
 
         let running = db.running_shell_jobs().await.unwrap();
         assert_eq!(running.len(), 1);
@@ -4362,18 +4548,18 @@ mod tests {
     async fn prune_shell_jobs_before_keeps_running_jobs_and_recent_terminals() {
         let db = Db::open_in_memory().unwrap();
 
-        let mut old_exited = sample_shell_job("job_old_exited", "sess_p", ShellJobStatus::Exited);
+        let mut old_exited = sample_shell_job("job_old_exited", "bot_p", ShellJobStatus::Exited);
         old_exited.started_at = "2020-01-01T00:00:00Z".into();
-        let mut old_killed = sample_shell_job("job_old_killed", "sess_p", ShellJobStatus::Killed);
+        let mut old_killed = sample_shell_job("job_old_killed", "bot_p", ShellJobStatus::Killed);
         old_killed.started_at = "2020-02-01T00:00:00Z".into();
         old_killed.ended_at = Some("2020-02-01T00:05:00Z".into());
-        let mut old_running = sample_shell_job("job_old_running", "sess_p", ShellJobStatus::Running);
+        let mut old_running = sample_shell_job("job_old_running", "bot_p", ShellJobStatus::Running);
         old_running.started_at = "2020-01-01T00:00:00Z".into();
-        let mut new_exited = sample_shell_job("job_new_exited", "sess_p", ShellJobStatus::Exited);
+        let mut new_exited = sample_shell_job("job_new_exited", "bot_p", ShellJobStatus::Exited);
         new_exited.started_at = "2026-06-01T00:00:00Z".into();
         // Retention follows completion, so a job that ran for years but just ended is kept:
         // its output is still the fresh thing the operator would want to inspect.
-        let mut long_lived = sample_shell_job("job_long_lived", "sess_p", ShellJobStatus::Exited);
+        let mut long_lived = sample_shell_job("job_long_lived", "bot_p", ShellJobStatus::Exited);
         long_lived.started_at = "2020-01-01T00:00:00Z".into();
         long_lived.ended_at = Some("2026-06-01T00:00:00Z".into());
 
@@ -4382,7 +4568,9 @@ mod tests {
         }
 
         assert_eq!(
-            db.prune_shell_jobs_before("2026-01-01T00:00:00Z").await.unwrap(),
+            db.prune_shell_jobs_before("2026-01-01T00:00:00Z")
+                .await
+                .unwrap(),
             2,
             "only the two old terminal rows are prunable"
         );
@@ -4396,35 +4584,37 @@ mod tests {
         assert!(db.get_shell_job("job_long_lived").await.unwrap().is_some());
 
         assert_eq!(
-            db.prune_shell_jobs_before("2026-01-01T00:00:00Z").await.unwrap(),
+            db.prune_shell_jobs_before("2026-01-01T00:00:00Z")
+                .await
+                .unwrap(),
             0,
             "pruning is idempotent"
         );
     }
 
     #[tokio::test]
-    async fn list_shell_jobs_for_session_is_scoped_and_newest_first() {
+    async fn list_shell_jobs_for_bot_is_scoped_and_newest_first() {
         let db = Db::open_in_memory().unwrap();
 
-        let mut a_old = sample_shell_job("job_a_old", "sess_a", ShellJobStatus::Exited);
+        let mut a_old = sample_shell_job("job_a_old", "bot_a", ShellJobStatus::Exited);
         a_old.started_at = "2026-01-01T00:00:00Z".into();
-        let mut a_new = sample_shell_job("job_a_new", "sess_a", ShellJobStatus::Running);
+        let mut a_new = sample_shell_job("job_a_new", "bot_a", ShellJobStatus::Running);
         a_new.started_at = "2026-05-01T00:00:00Z".into();
-        let mut b = sample_shell_job("job_b", "sess_b", ShellJobStatus::Running);
+        let mut b = sample_shell_job("job_b", "bot_b", ShellJobStatus::Running);
         b.started_at = "2026-03-01T00:00:00Z".into();
 
         for job in [a_old, a_new, b] {
             db.insert_shell_job(job).await.unwrap();
         }
 
-        let for_a = db.list_shell_jobs_for_session("sess_a").await.unwrap();
+        let for_a = db.list_shell_jobs_for_bot("bot_a").await.unwrap();
         assert_eq!(
             for_a.iter().map(|j| j.job_id.as_str()).collect::<Vec<_>>(),
             vec!["job_a_new", "job_a_old"]
         );
-        assert!(for_a.iter().all(|j| j.session_id == "sess_a"));
+        assert!(for_a.iter().all(|j| j.bot_id.as_deref() == Some("bot_a")));
 
-        let for_missing = db.list_shell_jobs_for_session("sess_missing").await.unwrap();
+        let for_missing = db.list_shell_jobs_for_bot("bot_missing").await.unwrap();
         assert!(for_missing.is_empty());
     }
 
@@ -4448,10 +4638,7 @@ mod tests {
                 );",
             )
             .unwrap();
-            for migration in super::schema::MIGRATIONS
-                .iter()
-                .filter(|m| m.version <= 3)
-            {
+            for migration in super::schema::MIGRATIONS.iter().filter(|m| m.version <= 3) {
                 conn.execute_batch(migration.sql).unwrap();
                 conn.execute(
                     "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
@@ -4477,7 +4664,7 @@ mod tests {
         assert_eq!(version, super::schema::MIGRATIONS.last().unwrap().version);
         assert_eq!(has_shell_jobs, 1);
 
-        let job = sample_shell_job("job_v4", "sess_v4", ShellJobStatus::Running);
+        let job = sample_shell_job("job_v4", "bot_v4", ShellJobStatus::Running);
         db.insert_shell_job(job.clone()).await.unwrap();
         assert_eq!(db.get_shell_job("job_v4").await.unwrap(), Some(job));
 
@@ -4487,7 +4674,8 @@ mod tests {
 
     #[tokio::test]
     async fn migration_v3_upgrades_an_existing_v2_database() {
-        let temp_dir = std::env::temp_dir().join(format!("kumo_store_v3_{}", Uuid::new_v4().simple()));
+        let temp_dir =
+            std::env::temp_dir().join(format!("kumo_store_v3_{}", Uuid::new_v4().simple()));
         std::fs::create_dir_all(&temp_dir).unwrap();
         let db_path = temp_dir.join("kumo.db");
 
@@ -4503,10 +4691,7 @@ mod tests {
                 );",
             )
             .unwrap();
-            for migration in super::schema::MIGRATIONS
-                .iter()
-                .filter(|m| m.version <= 2)
-            {
+            for migration in super::schema::MIGRATIONS.iter().filter(|m| m.version <= 2) {
                 conn.execute_batch(migration.sql).unwrap();
                 conn.execute(
                     "INSERT INTO schema_migrations (version, name, applied_at) VALUES (?1, ?2, ?3)",
@@ -4526,24 +4711,22 @@ mod tests {
         let db = Db::open(&db_path).unwrap();
         let (version, rows): (i64, i64) = db
             .with_conn_sync(|conn| {
-                let version: i64 = conn.query_row(
-                    "SELECT MAX(version) FROM schema_migrations",
-                    [],
-                    |r| r.get(0),
-                )?;
-                let rows: i64 = conn.query_row(
-                    "SELECT COUNT(*) FROM turn_journal",
-                    [],
-                    |r| r.get(0),
-                )?;
+                let version: i64 =
+                    conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                        r.get(0)
+                    })?;
+                let rows: i64 =
+                    conn.query_row("SELECT COUNT(*) FROM turn_journal", [], |r| r.get(0))?;
                 Ok((version, rows))
             })
             .unwrap();
         assert_eq!(version, super::schema::MIGRATIONS.last().unwrap().version);
         assert_eq!(rows, 0);
 
+        // Migration v13 wipes usage_records, so the pre-existing v2 row does
+        // not survive the full upgrade; totals restart from zero.
         let totals = db.get_usage_totals().await.unwrap();
-        assert_eq!(totals.total_prompt_tokens, 42);
+        assert_eq!(totals.total_prompt_tokens, 0);
         assert_eq!(totals.total_cache_creation_tokens, 0);
 
         drop(db);
@@ -4662,7 +4845,10 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, StoreError::Validation(_)), "got {err:?}");
 
-        let huge = format!("data:image/png;base64,{}", "A".repeat(APPEARANCE_IMAGE_MAX_CHARS));
+        let huge = format!(
+            "data:image/png;base64,{}",
+            "A".repeat(APPEARANCE_IMAGE_MAX_CHARS)
+        );
         let err = db
             .update_bot(
                 &created.id,
@@ -4696,7 +4882,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(ok.appearance.body_id, "rocket");
-        assert_eq!(ok.appearance.image_data_url.as_deref(), Some("data:image/png;base64,aaa"));
+        assert_eq!(
+            ok.appearance.image_data_url.as_deref(),
+            Some("data:image/png;base64,aaa")
+        );
     }
 
     #[tokio::test]
@@ -4721,7 +4910,10 @@ mod tests {
             })
             .unwrap();
 
-        assert_eq!(max_version, super::schema::MIGRATIONS.last().unwrap().version);
+        assert_eq!(
+            max_version,
+            super::schema::MIGRATIONS.last().unwrap().version
+        );
         assert_eq!(applied, super::schema::MIGRATIONS.len() as i64);
         assert_eq!(has_cache_creation_col, 1);
 
@@ -4734,5 +4926,288 @@ mod tests {
             })
             .unwrap();
         assert_eq!(applied_after, super::schema::MIGRATIONS.len() as i64);
+    }
+
+    async fn append_text(
+        db: &Db,
+        bot_id: &str,
+        role: MessageRole,
+        content: &str,
+        token_count: u32,
+    ) -> MessageDto {
+        db.append_message(NewMessage {
+            id: None,
+            bot_id: bot_id.to_string(),
+            role,
+            content_text: content.to_string(),
+            tool_calls: vec![],
+            tool_call_id: None,
+            token_count,
+            raw_artifact_path: None,
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn archive_hides_from_lists_but_vault_search_still_finds() {
+        let db = Db::open_in_memory().unwrap();
+        let bot = setup_bot(&db).await;
+
+        let first = append_text(
+            &db,
+            &bot.id,
+            MessageRole::User,
+            "kuzey ruzgari esti bugun",
+            4,
+        )
+        .await;
+        append_text(&db, &bot.id, MessageRole::Assistant, "kuzey gelen cevap", 6).await;
+        db.update_bot_compaction(&bot.id, Some("ozet"), Some(&first.id))
+            .await
+            .unwrap();
+        assert_eq!(db.list_active_messages(&bot.id).await.unwrap().len(), 1);
+
+        assert_eq!(db.archive_bot_messages(&bot.id).await.unwrap(), 2);
+        assert_eq!(db.archive_bot_messages(&bot.id).await.unwrap(), 0);
+        assert!(db.list_messages(&bot.id).await.unwrap().is_empty());
+        assert!(db.list_active_messages(&bot.id).await.unwrap().is_empty());
+
+        let vault = db
+            .search_messages_for_bot(&bot.id, "kuzey", 10)
+            .await
+            .unwrap();
+        assert_eq!(vault.len(), 2);
+        assert_eq!(vault[0].content_text, "kuzey gelen cevap");
+        assert_eq!(vault[1].content_text, "kuzey ruzgari esti bugun");
+        assert!(db
+            .search_messages_for_bot("bot_missing", "kuzey", 10)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn bot_compaction_state_get_update_and_reset() {
+        let db = Db::open_in_memory().unwrap();
+        let bot = setup_bot(&db).await;
+        let msg = append_text(&db, &bot.id, MessageRole::User, "merhaba", 2).await;
+
+        // A fresh bot exists and reports empty (null) compaction state.
+        let initial = db
+            .get_bot_compaction_state(&bot.id)
+            .await
+            .unwrap()
+            .expect("bot exists");
+        assert_eq!(initial.bot_id, bot.id);
+        assert_eq!(initial.summary_markdown, None);
+        assert_eq!(initial.compacted_up_to_message_id, None);
+
+        let updated = db
+            .update_bot_compaction(&bot.id, Some("ozet markdown"), Some(&msg.id))
+            .await
+            .unwrap()
+            .expect("bot exists");
+        assert_eq!(updated.bot_id, bot.id);
+        assert_eq!(updated.summary_markdown, Some("ozet markdown".into()));
+        assert_eq!(updated.compacted_up_to_message_id, Some(msg.id.clone()));
+        assert!(db.list_active_messages(&bot.id).await.unwrap().is_empty());
+
+        // Reset (the clear-flow primitive): both fields back to None and the
+        // compacted message is active again.
+        let reset = db
+            .update_bot_compaction(&bot.id, None, None)
+            .await
+            .unwrap()
+            .expect("bot exists");
+        assert_eq!(reset.summary_markdown, None);
+        assert_eq!(reset.compacted_up_to_message_id, None);
+        assert_eq!(db.list_active_messages(&bot.id).await.unwrap().len(), 1);
+
+        assert_eq!(
+            db.get_bot_compaction_state("bot_missing").await.unwrap(),
+            None
+        );
+        assert_eq!(
+            db.update_bot_compaction("bot_missing", Some("x"), Some("y"))
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_archived_removes_only_archived_and_keeps_memories() {
+        let db = Db::open_in_memory().unwrap();
+        let bot = setup_bot(&db).await;
+
+        let first = append_text(&db, &bot.id, MessageRole::User, "arsivlenecek ilk mesaj", 3).await;
+        append_text(
+            &db,
+            &bot.id,
+            MessageRole::Assistant,
+            "arsivlenecek ikinci mesaj",
+            3,
+        )
+        .await;
+        let other_bot = db
+            .create_bot(CreateBotRequest {
+                name: "Other Bot".into(),
+                role: Some(BotRole::Worker),
+                provider: ProviderKind::Anthropic,
+                model: "claude-sonnet-4-20250514".into(),
+                base_url: None,
+                provider_config: None,
+                system_prompt: "You are the second bot.".into(),
+                is_primary: Some(false),
+                enabled_plugins: None,
+                max_delegation_depth: Some(3),
+                appearance: None,
+            })
+            .await
+            .unwrap();
+        append_text(&db, &other_bot.id, MessageRole::User, "arsiv disi mesaj", 1).await;
+
+        let memory = db
+            .add_memory(NewMemory {
+                id: None,
+                bot_id: bot.id.clone(),
+                scope: "user".into(),
+                kind: "fact".into(),
+                content: "hatirlanacak bilgi".into(),
+            })
+            .await
+            .unwrap();
+
+        assert_eq!(db.archive_bot_messages(&bot.id).await.unwrap(), 2);
+        assert_eq!(db.delete_archived_messages(&bot.id).await.unwrap(), 2);
+        assert_eq!(db.delete_archived_messages(&bot.id).await.unwrap(), 0);
+
+        assert_eq!(db.get_message(&first.id).await.unwrap(), None);
+        assert!(db.list_messages(&bot.id).await.unwrap().is_empty());
+        assert!(db
+            .search_messages_for_bot(&bot.id, "arsivlenecek", 10)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // The non-archived bot chat and the memory survive untouched.
+        assert_eq!(db.list_messages(&other_bot.id).await.unwrap().len(), 1);
+        let kept = db.get_memory(&memory.id).await.unwrap().unwrap();
+        assert_eq!(kept.content, "hatirlanacak bilgi");
+        assert!(!kept.pinned);
+    }
+
+    #[tokio::test]
+    async fn list_messages_paged_pages_newest_first_then_ascends() {
+        let db = Db::open_in_memory().unwrap();
+        let bot = setup_bot(&db).await;
+
+        let mut ids = Vec::new();
+        for content in [
+            "sayfa bir",
+            "sayfa iki",
+            "sayfa uc",
+            "sayfa dort",
+            "sayfa bes",
+        ] {
+            let msg = append_text(&db, &bot.id, MessageRole::User, content, 1).await;
+            ids.push(msg.id);
+        }
+        let contents = |page: &[MessageDto]| -> Vec<String> {
+            page.iter().map(|m| m.content_text.clone()).collect()
+        };
+
+        let latest = db.list_messages_paged(&bot.id, None, 3).await.unwrap();
+        assert_eq!(
+            contents(&latest),
+            vec![
+                "sayfa uc".to_string(),
+                "sayfa dort".to_string(),
+                "sayfa bes".to_string()
+            ]
+        );
+
+        let older = db
+            .list_messages_paged(&bot.id, Some(ids[2].clone()), 2)
+            .await
+            .unwrap();
+        assert_eq!(
+            contents(&older),
+            vec!["sayfa bir".to_string(), "sayfa iki".to_string()]
+        );
+
+        let before_first = db
+            .list_messages_paged(&bot.id, Some(ids[0].clone()), 100)
+            .await
+            .unwrap();
+        assert!(before_first.is_empty());
+
+        let all = db.list_messages_paged(&bot.id, None, 100).await.unwrap();
+        assert_eq!(all.len(), 5);
+        assert_eq!(all[0].content_text, "sayfa bir");
+
+        assert!(db
+            .list_messages_paged(&bot.id, Some("msg_yok".into()), 10)
+            .await
+            .unwrap()
+            .is_empty());
+
+        // Archived rows never enter a page.
+        assert_eq!(db.archive_bot_messages(&bot.id).await.unwrap(), 5);
+        assert!(db
+            .list_messages_paged(&bot.id, None, 100)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn pinned_memories_set_list_and_unpin() {
+        let db = Db::open_in_memory().unwrap();
+        let bot = setup_bot(&db).await;
+
+        let mk = |content: &str| NewMemory {
+            id: None,
+            bot_id: bot.id.clone(),
+            scope: "user".into(),
+            kind: "fact".into(),
+            content: content.into(),
+        };
+        let a = db.add_memory(mk("birinci bilgi")).await.unwrap();
+        let b = db.add_memory(mk("ikinci bilgi")).await.unwrap();
+        assert!(!a.pinned && !b.pinned);
+        assert!(db.list_pinned_memories(&bot.id).await.unwrap().is_empty());
+
+        let pinned_a = db.set_memory_pinned(&a.id, true).await.unwrap().unwrap();
+        assert!(pinned_a.pinned);
+
+        db.set_memory_pinned(&b.id, true).await.unwrap().unwrap();
+        let pinned = db.list_pinned_memories(&bot.id).await.unwrap();
+        assert_eq!(pinned.len(), 2);
+        assert_eq!(pinned[0].id, b.id);
+        assert_eq!(pinned[1].id, a.id);
+        assert!(pinned.iter().all(|m| m.pinned));
+
+        // The regular listing carries the same flag.
+        let all = db.list_memories(&bot.id, None, 10).await.unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().all(|m| m.pinned));
+
+        let unpinned = db.set_memory_pinned(&a.id, false).await.unwrap().unwrap();
+        assert!(!unpinned.pinned);
+        let pinned = db.list_pinned_memories(&bot.id).await.unwrap();
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].id, b.id);
+
+        assert_eq!(
+            db.set_memory_pinned("mem_missing", true).await.unwrap(),
+            None
+        );
+        assert!(db
+            .list_pinned_memories("bot_missing")
+            .await
+            .unwrap()
+            .is_empty());
     }
 }

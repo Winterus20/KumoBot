@@ -1,0 +1,40 @@
+{
+ "events": [
+  {
+   "t": 0.3,
+   "type": "key",
+   "name": "k",
+   "cmd": true
+  },
+  {
+   "t": 0.9,
+   "type": "type",
+   "text": "sek"
+  },
+  {
+   "t": 1.6,
+   "type": "mark",
+   "name": "filtered"
+  },
+  {
+   "t": 1.9,
+   "type": "key",
+   "name": "Escape"
+  },
+  {
+   "t": 2.6,
+   "type": "mark",
+   "name": "closed"
+  },
+  {
+   "t": 2.8,
+   "type": "type",
+   "text": "mer"
+  },
+  {
+   "t": 3.6,
+   "type": "mark",
+   "name": "typed"
+  }
+ ]
+}

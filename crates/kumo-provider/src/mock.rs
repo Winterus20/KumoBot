@@ -135,10 +135,7 @@ impl MockProvider {
     }
 
     pub fn recorded_requests(&self) -> Vec<ProviderRequest> {
-        self.recorded
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default()
+        self.recorded.lock().map(|g| g.clone()).unwrap_or_default()
     }
 
     pub fn clear_recorded(&self) {
@@ -176,15 +173,9 @@ impl ModelProvider for MockProvider {
             rec.push(req);
         }
 
-        let scripted = self
-            .turns
-            .lock()
-            .ok()
-            .and_then(|mut q| q.pop_front());
+        let scripted = self.turns.lock().ok().and_then(|mut q| q.pop_front());
 
-        let turn = scripted.unwrap_or_else(|| {
-            MockTurn::text(format!("[mock] {last_user_text}"))
-        });
+        let turn = scripted.unwrap_or_else(|| MockTurn::text(format!("[mock] {last_user_text}")));
 
         if let Some(err) = turn.error {
             return Err(ProviderError::MockError(err));

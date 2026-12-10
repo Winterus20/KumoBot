@@ -5,15 +5,15 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use kumo_proto::{
-    AcpPreset, ApprovalRequest, ApprovalStatus, BotProfile, CreateBotRequest, CreateSessionRequest,
-    DecideApprovalRequest, DecideApprovalResponse, EventEnvelope, McpServerConfig,
-    McpServerSummary, MessageDto, PluginLogEntry, PluginSummary, ProviderCatalogEntry,
-    ProviderInstallRequest, ProviderInstallResponse, ProviderKind, ProviderLoginPhase,
-    ProviderLoginRequest, ProviderLoginResponse, ProviderModelInfo, ProviderTestRequest,
-    ProviderTestResponse, ProviderUsageSummary,
-    QuotaSummary, QuotaWindowSummary, SendMessageRequest, SendMessageResponse, SessionSummary,
-    SetVaultKeyRequest,
-    TelemetrySummary, UiActionRequest, UiActionResponse, UiPanel, UpdateBotRequest, VaultKeyEntry,
+    AcpPreset, ApprovalRequest, ApprovalStatus, BotProfile, ClearChatResponse, CreateBotRequest,
+    DecideApprovalRequest, DecideApprovalResponse, DeleteArchivedResponse, EventEnvelope,
+    McpServerConfig, McpServerSummary, MemoryItemDto, MessageDto, PluginLogEntry, PluginSummary,
+    ProviderCatalogEntry, ProviderInstallRequest, ProviderInstallResponse, ProviderKind,
+    ProviderLoginPhase, ProviderLoginRequest, ProviderLoginResponse, ProviderModelInfo,
+    ProviderTestRequest, ProviderTestResponse, ProviderUsageSummary, QuotaSummary,
+    QuotaWindowSummary, SendMessageRequest, SendMessageResponse, SetVaultKeyRequest,
+    TelemetrySummary, UiActionRequest, UiActionResponse, UiPanel, UpdateBotRequest,
+    UpdateMemoryPinRequest, VaultKeyEntry,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -26,7 +26,7 @@ use kumo_provider::{
     resolve_models_base_url, vault_candidates_for_provider,
 };
 use kumo_security::SecurityError;
-use kumo_store::{Db, QuotaObservation, StoreError, UsageTotals, rail_id_for_provider};
+use kumo_store::{rail_id_for_provider, Db, QuotaObservation, StoreError, UsageTotals};
 
 use super::AppState;
 
@@ -51,6 +51,10 @@ impl ApiError {
 
     pub fn bad_request(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, message)
+    }
+
+    pub fn conflict(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, message)
     }
 }
 
@@ -114,9 +118,7 @@ impl From<HookError> for ApiError {
 impl From<AgentError> for ApiError {
     fn from(err: AgentError) -> Self {
         match err {
-            AgentError::SessionNotFound(_) | AgentError::BotNotFound(_) => {
-                Self::not_found(err.to_string())
-            }
+            AgentError::BotNotFound(_) => Self::not_found(err.to_string()),
             AgentError::MissingProviderKey(_) | AgentError::BlockedByHook { .. } => {
                 Self::bad_request(err.to_string())
             }
@@ -130,8 +132,8 @@ impl From<AgentError> for ApiError {
 }
 
 #[derive(Debug, Serialize, Deserialize)]
-pub struct CancelSessionResponse {
-    pub session_id: String,
+pub struct CancelBotResponse {
+    pub bot_id: String,
     pub cancelled: bool,
 }
 
@@ -145,6 +147,17 @@ pub struct DeleteVaultKeyResponse {
 pub struct EventsQuery {
     pub since: Option<i64>,
     pub limit: Option<usize>,
+}
+
+/// Optional paging for the bot messages endpoint: a limit opts into the paged
+/// form (latest page, or the page ending before the before message id); without
+/// it the historical full list is returned.
+#[derive(Debug, Default, Deserialize)]
+pub struct ListMessagesQuery {
+    #[serde(default)]
+    pub limit: Option<usize>,
+    #[serde(default)]
+    pub before: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -170,9 +183,9 @@ pub async fn api_not_found() -> ApiError {
     ApiError::not_found("API endpoint not found")
 }
 
-/// Explain what `active_sessions` actually counts, so operators do not read it as
-/// "HTTP sessions" or "turns currently executing".
-const ACTIVE_TURN_SEMANTICS: &str = "active_sessions/active_turns count turns holding a live \
+/// Explain what `active_bots` actually counts, so operators do not read it as
+/// "HTTP connections" or "turns currently executing".
+const ACTIVE_TURN_SEMANTICS: &str = "active_bots/active_turns count turns holding a live \
 cancellation token: queued-but-not-yet-executing turns are included. journal_running_turns is the \
 durable count of turns whose journal row is still 'running'; queued_turns is the derived \
 difference (an upper bound) between the two.";
@@ -181,13 +194,13 @@ difference (an upper bound) between the two.";
 ///
 /// The payload is built as JSON (not `HealthResponse`) because the clarifying
 /// counters are additive and `kumo-proto` is a frozen contract. Every field the
-/// UI reads (`status`, `version`, `uptime_secs`, `active_sessions`,
+/// UI reads (`status`, `version`, `uptime_secs`, `active_bots`,
 /// `active_plugins`) keeps its name and type.
 pub async fn get_health(
     State(state): State<AppState>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let active_plugins = state.plugin_manager.active_plugin_count().await;
-    let active_turns = state.agent_loop.active_session_count();
+    let active_turns = state.agent_loop.active_turn_count();
     let journal_running_turns = match state.db.unfinished_turns().await {
         Ok(turns) => turns.len() as u32,
         Err(err) => {
@@ -202,7 +215,7 @@ pub async fn get_health(
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
         "uptime_secs": state.started_at.elapsed().as_secs(),
-        "active_sessions": active_turns,
+        "active_bots": active_turns,
         "active_plugins": active_plugins,
         "active_turns": active_turns,
         "queued_turns": queued_turns,
@@ -247,32 +260,80 @@ pub async fn set_primary_bot(
     Ok(Json(updated))
 }
 
-pub async fn list_sessions(
+/// Clears a bot's chat: durable facts are flushed to memory first, then the active
+/// messages are archived (kept in the vault) and the bot compaction state is reset.
+pub async fn clear_bot(
     State(state): State<AppState>,
-) -> Result<Json<Vec<SessionSummary>>, ApiError> {
-    Ok(Json(state.db.list_sessions(None).await?))
+    Path(id): Path<String>,
+) -> Result<Json<ClearChatResponse>, ApiError> {
+    if state.bot_manager.get_bot(&id).await?.is_none() {
+        return Err(ApiError::not_found(format!("bot '{id}' not found")));
+    }
+    if state.agent_loop.is_turn_active(&id) {
+        return Err(ApiError::conflict(
+            "cannot clear a bot chat while a turn is running",
+        ));
+    }
+    let flushed_memories = state.agent_loop.flush_bot_facts(&id).await?;
+    let archived_messages = state.db.archive_bot_messages(&id).await?;
+    state.db.update_bot_compaction(&id, None, None).await?;
+    Ok(Json(ClearChatResponse {
+        bot_id: id,
+        archived_messages,
+        flushed_memories,
+    }))
 }
 
-pub async fn create_session(
+pub async fn list_bot_memories(
     State(state): State<AppState>,
-    Json(req): Json<CreateSessionRequest>,
-) -> Result<(StatusCode, Json<SessionSummary>), ApiError> {
-    if state.bot_manager.get_bot(&req.bot_id).await?.is_none() {
-        return Err(ApiError::not_found(format!(
-            "bot '{}' not found",
-            req.bot_id
-        )));
+    Path(id): Path<String>,
+) -> Result<Json<Vec<MemoryItemDto>>, ApiError> {
+    if state.bot_manager.get_bot(&id).await?.is_none() {
+        return Err(ApiError::not_found(format!("bot '{id}' not found")));
     }
-    let session = state.db.create_session(req).await?;
-    Ok((StatusCode::CREATED, Json(session)))
+    Ok(Json(state.db.list_memories(&id, None, 100).await?))
+}
+
+pub async fn delete_archived_messages(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<DeleteArchivedResponse>, ApiError> {
+    if state.bot_manager.get_bot(&id).await?.is_none() {
+        return Err(ApiError::not_found(format!("bot '{id}' not found")));
+    }
+    let deleted = state.db.delete_archived_messages(&id).await?;
+    Ok(Json(DeleteArchivedResponse { deleted }))
+}
+
+pub async fn update_memory_pin(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateMemoryPinRequest>,
+) -> Result<Json<MemoryItemDto>, ApiError> {
+    let updated = state
+        .db
+        .set_memory_pinned(&id, req.pinned)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("memory '{id}' not found")))?;
+    Ok(Json(updated))
 }
 
 pub async fn list_messages(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(query): Query<ListMessagesQuery>,
 ) -> Result<Json<Vec<MessageDto>>, ApiError> {
-    if state.db.get_session(&id).await?.is_none() {
-        return Err(ApiError::not_found(format!("session '{id}' not found")));
+    if state.bot_manager.get_bot(&id).await?.is_none() {
+        return Err(ApiError::not_found(format!("bot '{id}' not found")));
+    }
+    // Paged form (?limit=100&before=<id>) is opt-in: without a limit parameter the
+    // historical full-list response is preserved for existing clients.
+    if let Some(limit) = query.limit {
+        let limit = limit.clamp(1, 500);
+        let before = query.before.filter(|value| !value.trim().is_empty());
+        return Ok(Json(
+            state.db.list_messages_paged(&id, before, limit).await?,
+        ));
     }
     Ok(Json(state.db.list_messages(&id).await?))
 }
@@ -285,23 +346,20 @@ pub async fn send_message(
     if req.content.trim().is_empty() {
         return Err(ApiError::bad_request("message content cannot be empty"));
     }
-    let ack = state
-        .agent_loop
-        .start_turn(&id, &req.content, req.bot_id)
-        .await?;
+    let ack = state.agent_loop.start_turn(&id, &req.content).await?;
     Ok(Json(ack))
 }
 
-pub async fn cancel_session(
+pub async fn cancel_bot(
     State(state): State<AppState>,
     Path(id): Path<String>,
-) -> Result<Json<CancelSessionResponse>, ApiError> {
-    if state.db.get_session(&id).await?.is_none() {
-        return Err(ApiError::not_found(format!("session '{id}' not found")));
+) -> Result<Json<CancelBotResponse>, ApiError> {
+    if state.bot_manager.get_bot(&id).await?.is_none() {
+        return Err(ApiError::not_found(format!("bot '{id}' not found")));
     }
-    let cancelled = state.agent_loop.cancel_session(&id);
-    Ok(Json(CancelSessionResponse {
-        session_id: id,
+    let cancelled = state.agent_loop.cancel_turn(&id);
+    Ok(Json(CancelBotResponse {
+        bot_id: id,
         cancelled,
     }))
 }
@@ -395,10 +453,7 @@ pub async fn set_vault_key(
     if req.secret_value.is_empty() {
         return Err(ApiError::bad_request("secret_value cannot be empty"));
     }
-    let is_copilot_token = matches!(
-        req.key_name.trim(),
-        "github_copilot_token" | "github_token"
-    );
+    let is_copilot_token = matches!(req.key_name.trim(), "github_copilot_token" | "github_token");
     let entry = state.vault.set_secret(req)?;
     // The Copilot SDK client captures the credential when it starts, so a token
     // written after a failed start would otherwise be ignored until the daemon
@@ -439,10 +494,9 @@ pub async fn get_telemetry(
     let totals = state.db.get_usage_totals().await?;
     let by_provider = state.db.get_usage_totals_by_provider().await?;
     let today_requests = state.db.get_today_request_counts().await?;
-    let providers =
-        build_provider_usage_summaries(&state.db, by_provider, today_requests).await?;
+    let providers = build_provider_usage_summaries(&state.db, by_provider, today_requests).await?;
     // Quota is a separate axis from token spend: telemetry reports the newest observation
-    // in the database (telemetry is global, not per-session) and never folds it into USD.
+    // in the database (telemetry is global, not per-bot) and never folds it into USD.
     let quota = state
         .db
         .latest_quota_observation_any()
@@ -465,7 +519,7 @@ pub async fn get_telemetry(
         estimated_usage_records: totals.estimated_records,
         quota,
         providers,
-        active_sessions: state.agent_loop.active_session_count(),
+        active_bots: state.agent_loop.active_turn_count(),
         active_plugins,
     }))
 }
@@ -671,7 +725,7 @@ pub async fn refresh_telemetry(
             if let Err(err) = state
                 .db
                 .record_quota_observation(QuotaObservation {
-                    session_id: String::new(),
+                    bot_id: String::new(),
                     provider: result.rail_id.clone(),
                     source: "probe".to_string(),
                     window_label: result.window_label.clone(),
@@ -728,7 +782,13 @@ pub async fn install_provider(
             req.rail_id
         )));
     };
-    Ok(Json(kumo_provider::install::install_cli(&spec, req.action).await))
+    let response = kumo_provider::install::install_cli(&spec, req.action).await;
+    if response.ok {
+        // A fresh install or update changes the probed CLI version and sign-in
+        // state, so the cached catalog answers must not outlive it.
+        kumo_provider::auth_probe::clear_probe_cache();
+    }
+    Ok(Json(response))
 }
 
 /// Start, poll, submit, or cancel a whitelisted provider login session.
@@ -748,6 +808,11 @@ pub async fn provider_login(
     // confirmed an env/gh credential). The SDK client captures its
     // credential at startup, so drop it like set_vault_key does and let the
     // next request restart it with the new sign-in.
+    if resp.phase == ProviderLoginPhase::Completed {
+        // The sign-in just changed what the CLI probes report; drop the cached
+        // answers so the refreshed catalog shows the new setup step at once.
+        kumo_provider::auth_probe::clear_probe_cache();
+    }
     if rail_id == "copilot_sdk" && resp.phase == ProviderLoginPhase::Completed {
         state.external_agents.shutdown().await;
     }
@@ -933,7 +998,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use kumo_proto::{ApprovalDecision, BotRole, McpServerStatus};
+    use kumo_proto::{ApprovalDecision, BotRole, McpServerStatus, MessageRole};
     use tokio::sync::broadcast;
     use uuid::Uuid;
 
@@ -945,7 +1010,7 @@ mod tests {
     use kumo_memory::{MemoryConfig, MemoryEngine};
     use kumo_provider::{MockProvider, MockTurn, ProviderLoginManager};
     use kumo_security::{ApprovalGate, Vault};
-    use kumo_store::Db;
+    use kumo_store::{Db, NewMemory, NewMessage};
 
     use super::super::ServerLimits;
 
@@ -1041,7 +1106,6 @@ mod tests {
             provider_login: ProviderLoginManager::new(vault),
             event_tx,
             started_at: Instant::now(),
-            ui_dist_dir: None,
             server_limits: ServerLimits::default(),
         };
         TestState { state, temp_dir }
@@ -1080,7 +1144,7 @@ mod tests {
         assert_eq!(health["status"], "ok");
         assert!(!health["version"].as_str().unwrap().is_empty());
         assert!(health["uptime_secs"].is_number());
-        assert_eq!(health["active_sessions"], 0);
+        assert_eq!(health["active_bots"], 0);
         assert_eq!(health["active_plugins"], 0);
         assert_eq!(health["active_turns"], 0);
         assert_eq!(health["queued_turns"], 0);
@@ -1097,7 +1161,7 @@ mod tests {
         assert_eq!(telemetry.estimated_cost_usd, 0.0);
         assert!(telemetry.quota.is_none());
         assert!(telemetry.providers.is_empty());
-        assert_eq!(telemetry.active_sessions, 0);
+        assert_eq!(telemetry.active_bots, 0);
         assert_eq!(telemetry.active_plugins, 0);
 
         let Json(events) = list_events(
@@ -1133,7 +1197,6 @@ mod tests {
 
         let h = setup_state().await;
         let usage = |provider: &str, cost_known: bool, estimated: bool| UsageRecord {
-            session_id: None,
             bot_id: None,
             provider: provider.to_string(),
             model: "m1".to_string(),
@@ -1156,8 +1219,12 @@ mod tests {
             .record_usage(usage("TokenHarbor", false, true))
             .await
             .unwrap();
-        let obs = |provider: &str, window: &str, remaining: Option<f64>, wallet: Option<f64>, at: &str| QuotaObservation {
-            session_id: String::new(),
+        let obs = |provider: &str,
+                   window: &str,
+                   remaining: Option<f64>,
+                   wallet: Option<f64>,
+                   at: &str| QuotaObservation {
+            bot_id: String::new(),
             provider: provider.to_string(),
             source: "probe".to_string(),
             window_label: window.to_string(),
@@ -1172,12 +1239,24 @@ mod tests {
         };
         h.state
             .db
-            .record_quota_observation(obs("TokenHarbor", "wallet", None, Some(12.34), "2026-12-09T00:00:00Z"))
+            .record_quota_observation(obs(
+                "TokenHarbor",
+                "wallet",
+                None,
+                Some(12.34),
+                "2026-12-09T00:00:00Z",
+            ))
             .await
             .unwrap();
         h.state
             .db
-            .record_quota_observation(obs("token_harbor", "plan", Some(62.5), None, "2026-12-09T01:00:00Z"))
+            .record_quota_observation(obs(
+                "token_harbor",
+                "plan",
+                Some(62.5),
+                None,
+                "2026-12-09T01:00:00Z",
+            ))
             .await
             .unwrap();
 
@@ -1194,9 +1273,16 @@ mod tests {
         assert_eq!(tokenharbor.estimated_cost_usd, None);
         assert!(tokenharbor.estimated);
         assert_eq!(tokenharbor.total_prompt_tokens, 100);
-        let labels: Vec<&str> = tokenharbor.windows.iter().map(|w| w.label.as_str()).collect();
+        let labels: Vec<&str> = tokenharbor
+            .windows
+            .iter()
+            .map(|w| w.label.as_str())
+            .collect();
         assert_eq!(labels, vec!["plan", "wallet"]);
-        assert_eq!(tokenharbor.observed_at.as_deref(), Some("2026-12-09T01:00:00Z"));
+        assert_eq!(
+            tokenharbor.observed_at.as_deref(),
+            Some("2026-12-09T01:00:00Z")
+        );
 
         let copilot = by_rail("copilot_sdk");
         assert_eq!(copilot.estimated_cost_usd, Some(0.5));
@@ -1276,19 +1362,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn session_lifecycle_unknown_bot_404_and_known_bot_roundtrip() {
+    async fn bot_chat_unknown_bot_404_and_known_bot_roundtrip() {
         let h = setup_state().await;
 
-        let err = match create_session(
+        let err = match list_messages(
             State(h.state.clone()),
-            Json(CreateSessionRequest {
-                bot_id: "missing-bot".into(),
-                title: Some("nope".into()),
-            }),
+            Path("missing-bot".into()),
+            Query(ListMessagesQuery::default()),
         )
         .await
         {
-            Ok(_) => panic!("session for a missing bot must fail"),
+            Ok(_) => panic!("messages of a missing bot must fail"),
             Err(err) => err,
         };
         assert_eq!(err.status, StatusCode::NOT_FOUND);
@@ -1302,57 +1386,235 @@ mod tests {
             .id
             .clone();
 
-        let (status, Json(session)) = create_session(
+        let Json(messages) = list_messages(
             State(h.state.clone()),
-            Json(CreateSessionRequest {
-                bot_id: bot_id.clone(),
-                title: Some("Handler session".into()),
-            }),
+            Path(bot_id.clone()),
+            Query(ListMessagesQuery::default()),
         )
         .await
         .unwrap();
-        assert_eq!(status, StatusCode::CREATED);
-        assert_eq!(session.bot_id, bot_id);
-        assert_eq!(session.title, "Handler session");
-
-        let Json(sessions) = list_sessions(State(h.state.clone())).await.unwrap();
-        assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].id, session.id);
-
-        let Json(messages) = list_messages(State(h.state.clone()), Path(session.id.clone()))
-            .await
-            .unwrap();
         assert!(messages.is_empty());
 
-        let Json(cancelled) = cancel_session(State(h.state.clone()), Path(session.id.clone()))
+        let Json(cancelled) = cancel_bot(State(h.state.clone()), Path(bot_id.clone()))
             .await
             .unwrap();
-        assert_eq!(cancelled.session_id, session.id);
+        assert_eq!(cancelled.bot_id, bot_id);
         assert!(
             !cancelled.cancelled,
-            "no turn is running for a fresh session"
+            "no turn is running for a fresh bot chat"
         );
     }
 
     #[tokio::test]
-    async fn unknown_session_handlers_return_404() {
+    async fn unknown_bot_handlers_return_404() {
         let h = setup_state().await;
 
-        let err = match list_messages(State(h.state.clone()), Path("missing-session".into())).await
+        let err = match list_messages(
+            State(h.state.clone()),
+            Path("missing-bot".into()),
+            Query(ListMessagesQuery::default()),
+        )
+        .await
         {
-            Ok(_) => panic!("messages of a missing session must fail"),
+            Ok(_) => panic!("messages of a missing bot must fail"),
             Err(err) => err,
         };
         assert_eq!(err.status, StatusCode::NOT_FOUND);
-        assert!(err.message.contains("missing-session"), "{}", err.message);
+        assert!(err.message.contains("missing-bot"), "{}", err.message);
 
-        let err = match cancel_session(State(h.state.clone()), Path("missing-session".into())).await
-        {
-            Ok(_) => panic!("cancelling a missing session must fail"),
+        let err = match cancel_bot(State(h.state.clone()), Path("missing-bot".into())).await {
+            Ok(_) => panic!("cancelling a missing bot must fail"),
             Err(err) => err,
         };
         assert_eq!(err.status, StatusCode::NOT_FOUND);
-        assert!(err.message.contains("missing-session"), "{}", err.message);
+        assert!(err.message.contains("missing-bot"), "{}", err.message);
+
+        let err = match clear_bot(State(h.state.clone()), Path("missing-bot".into())).await {
+            Ok(_) => panic!("clearing a missing bot must fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+        assert!(err.message.contains("missing-bot"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn bot_chat_clear_flushes_archives_resets_and_memory_pin_roundtrip() {
+        let h = setup_state().await;
+
+        let Json(bots) = list_bots(State(h.state.clone())).await.unwrap();
+        let bot_id = bots
+            .iter()
+            .find(|bot| bot.is_primary)
+            .expect("default primary bot")
+            .id
+            .clone();
+
+        let first = h
+            .state
+            .db
+            .append_message(NewMessage {
+                id: None,
+                bot_id: bot_id.clone(),
+                role: MessageRole::User,
+                content_text: "Remember that production port is 8787".into(),
+                tool_calls: vec![],
+                tool_call_id: None,
+                token_count: 10,
+                raw_artifact_path: None,
+            })
+            .await
+            .unwrap();
+        h.state
+            .db
+            .append_message(NewMessage {
+                id: None,
+                bot_id: bot_id.clone(),
+                role: MessageRole::User,
+                content_text: "side note Remember the deploy host is alpha".into(),
+                tool_calls: vec![],
+                tool_call_id: None,
+                token_count: 10,
+                raw_artifact_path: None,
+            })
+            .await
+            .unwrap();
+
+        // Seed compaction state so clear must demonstrably reset it.
+        h.state
+            .db
+            .update_bot_compaction(&bot_id, Some("# Chat Summary\nold"), Some(&first.id))
+            .await
+            .unwrap();
+
+        let Json(cleared) = clear_bot(State(h.state.clone()), Path(bot_id.clone()))
+            .await
+            .unwrap();
+        assert_eq!(cleared.bot_id, bot_id);
+        assert!(cleared.archived_messages >= 1, "{cleared:?}");
+        assert!(cleared.flushed_memories >= 1, "{cleared:?}");
+
+        let Json(after_clear) = list_messages(
+            State(h.state.clone()),
+            Path(bot_id.clone()),
+            Query(ListMessagesQuery::default()),
+        )
+        .await
+        .unwrap();
+        assert!(
+            after_clear.is_empty(),
+            "archived messages leave the full list"
+        );
+
+        let state = h
+            .state
+            .db
+            .get_bot_compaction_state(&bot_id)
+            .await
+            .unwrap()
+            .expect("bot compaction state row");
+        assert_eq!(state.summary_markdown, None);
+        assert_eq!(state.compacted_up_to_message_id, None);
+
+        let mems = h.state.db.list_memories(&bot_id, None, 10).await.unwrap();
+        // The seeded compaction cutoff hides the first message from the active
+        // window, so the flushed fact comes from the still-active second message.
+        assert!(
+            mems.iter()
+                .any(|m| m.scope == "chat_fact" && m.content.contains("alpha")),
+            "flushed chat_fact memories missing alpha fact; got: {mems:?}"
+        );
+
+        let mem = h
+            .state
+            .db
+            .add_memory(NewMemory {
+                id: None,
+                bot_id: bot_id.clone(),
+                scope: "chat_fact".into(),
+                kind: "fact".into(),
+                content: "pin me".into(),
+            })
+            .await
+            .unwrap();
+        assert!(!mem.pinned);
+        let Json(updated) = update_memory_pin(
+            State(h.state.clone()),
+            Path(mem.id.clone()),
+            Json(UpdateMemoryPinRequest { pinned: true }),
+        )
+        .await
+        .unwrap();
+        assert!(updated.pinned);
+
+        let Json(mems) = list_bot_memories(State(h.state.clone()), Path(bot_id.clone()))
+            .await
+            .unwrap();
+        assert!(mems.iter().any(|m| m.id == mem.id && m.pinned));
+
+        let err = match update_memory_pin(
+            State(h.state.clone()),
+            Path("missing-memory".into()),
+            Json(UpdateMemoryPinRequest { pinned: true }),
+        )
+        .await
+        {
+            Ok(_) => panic!("pinning a missing memory must fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+
+        let err = match list_bot_memories(State(h.state.clone()), Path("missing-bot".into())).await
+        {
+            Ok(_) => panic!("memories of a missing bot must fail"),
+            Err(err) => err,
+        };
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+
+        let Json(deleted) = delete_archived_messages(State(h.state.clone()), Path(bot_id.clone()))
+            .await
+            .unwrap();
+        assert!(deleted.deleted >= 1, "{deleted:?}");
+
+        // Paged messages: latest page, then the page before its first row.
+        for i in 0..3 {
+            h.state
+                .db
+                .append_message(NewMessage {
+                    id: None,
+                    bot_id: bot_id.clone(),
+                    role: MessageRole::User,
+                    content_text: format!("page message {i}"),
+                    tool_calls: vec![],
+                    tool_call_id: None,
+                    token_count: 5,
+                    raw_artifact_path: None,
+                })
+                .await
+                .unwrap();
+        }
+        let Json(page) = list_messages(
+            State(h.state.clone()),
+            Path(bot_id.clone()),
+            Query(ListMessagesQuery {
+                limit: Some(2),
+                before: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page.len(), 2);
+        let Json(older) = list_messages(
+            State(h.state.clone()),
+            Path(bot_id.clone()),
+            Query(ListMessagesQuery {
+                limit: Some(2),
+                before: Some(page[0].id.clone()),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(older.len(), 1);
+        assert!(older[0].content_text.contains("page message 0"));
     }
 
     #[tokio::test]
@@ -1360,10 +1622,9 @@ mod tests {
         let h = setup_state().await;
         let err = match send_message(
             State(h.state.clone()),
-            Path("any-session".into()),
+            Path("any-bot".into()),
             Json(SendMessageRequest {
                 content: "   ".into(),
-                bot_id: None,
             }),
         )
         .await

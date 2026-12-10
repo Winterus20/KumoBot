@@ -251,7 +251,8 @@ impl McpManager {
             reg.rebuild_tool_index();
         }
 
-        let mut list: Vec<McpServerSummary> = reg.servers.values().map(ManagedServer::summary).collect();
+        let mut list: Vec<McpServerSummary> =
+            reg.servers.values().map(ManagedServer::summary).collect();
         list.sort_by(|a, b| a.id.cmp(&b.id));
         list
     }
@@ -339,7 +340,9 @@ impl McpManager {
                     Ok(output.text)
                 }
             }
-            Err(err @ (McpError::ProcessExited { .. } | McpError::Timeout { .. } | McpError::Io(_))) => {
+            Err(
+                err @ (McpError::ProcessExited { .. } | McpError::Timeout { .. } | McpError::Io(_)),
+            ) => {
                 warn!(
                     server_id = %server_id,
                     tool_name = %raw_name,
@@ -362,7 +365,9 @@ impl McpManager {
                 if let Some(scope) = server.scope.take() {
                     out.push(scope);
                 }
-                if server.status == McpServerStatus::Connected || server.status == McpServerStatus::Starting {
+                if server.status == McpServerStatus::Connected
+                    || server.status == McpServerStatus::Starting
+                {
                     server.status = McpServerStatus::Disconnected;
                 }
                 server.tools.clear();

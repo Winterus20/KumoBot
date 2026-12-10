@@ -1,5 +1,5 @@
-use anyhow::Result;
 use crate::client::KumoHttpClient;
+use anyhow::Result;
 
 pub(crate) async fn handle_status(client: &KumoHttpClient, as_json: bool) -> Result<()> {
     let health = client.health().await?;
@@ -22,10 +22,15 @@ pub(crate) async fn handle_status(client: &KumoHttpClient, as_json: bool) -> Res
         return Ok(());
     }
 
-    println!("kumod ({}) v{} — status: {}", client.base_url(), health.version, health.status);
     println!(
-        "uptime: {}s | active_sessions: {} | active_plugins: {}",
-        health.uptime_secs, health.active_sessions, health.active_plugins
+        "kumod ({}) v{} — status: {}",
+        client.base_url(),
+        health.version,
+        health.status
+    );
+    println!(
+        "uptime: {}s | active_bots: {} | active_plugins: {}",
+        health.uptime_secs, health.active_bots, health.active_plugins
     );
     println!(
         "tokens: prompt={} completion={} cached={} | est_cost=${:.4}",
@@ -120,6 +125,9 @@ mod tests {
             is_unlimited: false,
             source: "acp".into(),
         };
-        assert_eq!(format_quota_line(&unknown), "quota (acp): remaining=unknown");
+        assert_eq!(
+            format_quota_line(&unknown),
+            "quota (acp): remaining=unknown"
+        );
     }
 }

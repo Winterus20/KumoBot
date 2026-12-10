@@ -26,3 +26,6 @@ master.key
 Thumbs.db
 
 .agents/**/__pycache__/
+
+# Local verification artefacts (browser profile captured while smoke-testing the web UI)
+.edge-verify-profile/

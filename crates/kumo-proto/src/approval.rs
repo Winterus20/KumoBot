@@ -37,7 +37,6 @@ pub enum ApprovalDecision {
 #[ts(export)]
 pub struct ApprovalRequest {
     pub id: String,
-    pub session_id: Option<String>,
     pub bot_id: Option<String>,
     pub kind: ApprovalKind,
     pub summary: String,

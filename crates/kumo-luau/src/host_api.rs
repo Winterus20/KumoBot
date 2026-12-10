@@ -13,9 +13,7 @@ use kumo_proto::ui::UiPanel;
 use mlua::{Function, Lua, LuaSerdeExt, RegistryKey, Table, Value, Variadic};
 use serde::{Deserialize, Serialize};
 
-use crate::bridge::{
-    LuauChannelMessage, LuauHostBridge, LuauHttpRequest, LuauMemoryInput,
-};
+use crate::bridge::{LuauChannelMessage, LuauHostBridge, LuauHttpRequest, LuauMemoryInput};
 use crate::manifest::{parse_hook_point, validate_http_url};
 use crate::LuauError;
 
@@ -152,10 +150,34 @@ pub(crate) fn install_kumo_api(
 
     install_on_fn(lua, &kumo, Arc::clone(&manifest), Arc::clone(&registry))?;
     install_tool_fn(lua, &kumo, Arc::clone(&manifest), Arc::clone(&registry))?;
-    install_kv_api(lua, &kumo, Arc::clone(&manifest), Arc::clone(&bridge), cpu.clone())?;
-    install_memory_api(lua, &kumo, Arc::clone(&manifest), Arc::clone(&bridge), cpu.clone())?;
-    install_http_api(lua, &kumo, Arc::clone(&manifest), Arc::clone(&bridge), cpu.clone())?;
-    install_channel_api(lua, &kumo, Arc::clone(&manifest), Arc::clone(&bridge), cpu.clone())?;
+    install_kv_api(
+        lua,
+        &kumo,
+        Arc::clone(&manifest),
+        Arc::clone(&bridge),
+        cpu.clone(),
+    )?;
+    install_memory_api(
+        lua,
+        &kumo,
+        Arc::clone(&manifest),
+        Arc::clone(&bridge),
+        cpu.clone(),
+    )?;
+    install_http_api(
+        lua,
+        &kumo,
+        Arc::clone(&manifest),
+        Arc::clone(&bridge),
+        cpu.clone(),
+    )?;
+    install_channel_api(
+        lua,
+        &kumo,
+        Arc::clone(&manifest),
+        Arc::clone(&bridge),
+        cpu.clone(),
+    )?;
     install_ui_api(
         lua,
         &kumo,
@@ -216,9 +238,9 @@ fn install_on_fn(
             }
 
             let func_key = lua.create_registry_value(handler_fn)?;
-            let mut reg = registry.lock().map_err(|_| {
-                mlua::Error::RuntimeError("plugin registry mutex poisoned".into())
-            })?;
+            let mut reg = registry
+                .lock()
+                .map_err(|_| mlua::Error::RuntimeError("plugin registry mutex poisoned".into()))?;
             reg.hooks.push(HookEntry {
                 info: RegisteredHook {
                     plugin_id: manifest.plugin.id.clone(),
@@ -270,9 +292,9 @@ fn install_tool_fn(
         };
 
         let func_key = lua.create_registry_value(handler_fn)?;
-        let mut reg = registry.lock().map_err(|_| {
-            mlua::Error::RuntimeError("plugin registry mutex poisoned".into())
-        })?;
+        let mut reg = registry
+            .lock()
+            .map_err(|_| mlua::Error::RuntimeError("plugin registry mutex poisoned".into()))?;
         if reg.tools.contains_key(&name) {
             return Err(mlua::Error::RuntimeError(format!(
                 "duplicate tool '{name}' in plugin '{}'",
@@ -492,8 +514,12 @@ fn install_http_api(
                 })?;
 
                 // Enforce strict URL & http_domains allowlist BEFORE passing to bridge.
-                validate_http_url(&url, &manifest.plugin.id, &manifest.permissions.http_domains)
-                    .map_err(mlua::Error::external)?;
+                validate_http_url(
+                    &url,
+                    &manifest.plugin.id,
+                    &manifest.permissions.http_domains,
+                )
+                .map_err(mlua::Error::external)?;
 
                 let method = req_tbl
                     .get::<Option<String>>("method")?
@@ -617,7 +643,6 @@ fn install_channel_api(
                         )
                     })?;
                     let external_chat_id = msg_tbl.get::<Option<String>>("external_chat_id")?;
-                    let session_id = msg_tbl.get::<Option<String>>("session_id")?;
                     let bot_id = msg_tbl.get::<Option<String>>("bot_id")?;
                     let metadata = match msg_tbl.get::<Value>("metadata")? {
                         Value::Nil => serde_json::json!({}),
@@ -628,18 +653,14 @@ fn install_channel_api(
                         channel: channel_name,
                         external_user_id,
                         external_chat_id,
-                        session_id,
                         bot_id,
                         content,
                         metadata,
                     };
 
-                    await_host_bridge(
-                        &cpu,
-                        bridge.emit_channel_message(&manifest.plugin.id, msg),
-                    )
-                    .await
-                    .map_err(mlua::Error::external)?;
+                    await_host_bridge(&cpu, bridge.emit_channel_message(&manifest.plugin.id, msg))
+                        .await
+                        .map_err(mlua::Error::external)?;
                     Ok(())
                 }
             })?,
@@ -719,59 +740,61 @@ fn install_ui_api(
 
     ui.set(
         "register_panel",
-        lua.create_async_function(move |lua, (id, title, render_fn): (String, String, Function)| {
-            let manifest = Arc::clone(&manifest);
-            let bridge = Arc::clone(&bridge);
-            let registry = Arc::clone(&registry);
-            let cpu = cpu.clone();
-            async move {
-                if !manifest.permissions.ui {
-                    return Err(mlua::Error::external(LuauError::PermissionDenied(format!(
-                        "ui is not permitted for plugin '{}'",
-                        manifest.plugin.id
-                    ))));
-                }
-                let id = id.trim().to_string();
-                let title = title.trim().to_string();
-                if id.is_empty() || title.is_empty() {
-                    return Err(mlua::Error::RuntimeError(
-                        "kumo.ui.register_panel requires non-empty 'id' and 'title'".into(),
-                    ));
-                }
+        lua.create_async_function(
+            move |lua, (id, title, render_fn): (String, String, Function)| {
+                let manifest = Arc::clone(&manifest);
+                let bridge = Arc::clone(&bridge);
+                let registry = Arc::clone(&registry);
+                let cpu = cpu.clone();
+                async move {
+                    if !manifest.permissions.ui {
+                        return Err(mlua::Error::external(LuauError::PermissionDenied(format!(
+                            "ui is not permitted for plugin '{}'",
+                            manifest.plugin.id
+                        ))));
+                    }
+                    let id = id.trim().to_string();
+                    let title = title.trim().to_string();
+                    if id.is_empty() || title.is_empty() {
+                        return Err(mlua::Error::RuntimeError(
+                            "kumo.ui.register_panel requires non-empty 'id' and 'title'".into(),
+                        ));
+                    }
 
-                let func_key = lua.create_registry_value(render_fn)?;
-                let registered = RegisteredPanel {
-                    id: id.clone(),
-                    plugin_id: manifest.plugin.id.clone(),
-                    title: title.clone(),
-                };
+                    let func_key = lua.create_registry_value(render_fn)?;
+                    let registered = RegisteredPanel {
+                        id: id.clone(),
+                        plugin_id: manifest.plugin.id.clone(),
+                        title: title.clone(),
+                    };
 
-                {
-                    let mut reg = registry.lock().map_err(|_| {
-                        mlua::Error::RuntimeError("plugin registry mutex poisoned".into())
-                    })?;
-                    reg.panels.insert(
-                        id.clone(),
-                        PanelEntry {
-                            info: registered,
-                            func: func_key,
-                        },
-                    );
+                    {
+                        let mut reg = registry.lock().map_err(|_| {
+                            mlua::Error::RuntimeError("plugin registry mutex poisoned".into())
+                        })?;
+                        reg.panels.insert(
+                            id.clone(),
+                            PanelEntry {
+                                info: registered,
+                                func: func_key,
+                            },
+                        );
+                    }
+
+                    let panel = UiPanel {
+                        id,
+                        plugin_id: manifest.plugin.id.clone(),
+                        title,
+                        blocks: Vec::new(),
+                        updated_at: now_rfc3339(),
+                    };
+                    await_host_bridge(&cpu, bridge.register_ui_panel(&manifest.plugin.id, panel))
+                        .await
+                        .map_err(mlua::Error::external)?;
+                    Ok(())
                 }
-
-                let panel = UiPanel {
-                    id,
-                    plugin_id: manifest.plugin.id.clone(),
-                    title,
-                    blocks: Vec::new(),
-                    updated_at: now_rfc3339(),
-                };
-                await_host_bridge(&cpu, bridge.register_ui_panel(&manifest.plugin.id, panel))
-                    .await
-                    .map_err(mlua::Error::external)?;
-                Ok(())
-            }
-        })?,
+            },
+        )?,
     )?;
 
     ui.set_readonly(true);
@@ -840,7 +863,6 @@ fn parse_memory_input(item: Value) -> mlua::Result<LuauMemoryInput> {
                 scope: None,
                 kind: "note".to_string(),
                 content,
-                source_session_id: None,
             })
         }
         Value::Table(tbl) => {
@@ -857,13 +879,11 @@ fn parse_memory_input(item: Value) -> mlua::Result<LuauMemoryInput> {
                 .unwrap_or_else(|| "note".to_string());
             let bot_id = tbl.get::<Option<String>>("bot_id")?;
             let scope = tbl.get::<Option<String>>("scope")?;
-            let source_session_id = tbl.get::<Option<String>>("source_session_id")?;
             Ok(LuauMemoryInput {
                 bot_id,
                 scope,
                 kind,
                 content,
-                source_session_id,
             })
         }
         other => Err(mlua::Error::RuntimeError(format!(

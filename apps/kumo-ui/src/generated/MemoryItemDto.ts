@@ -3,4 +3,4 @@
 /**
  * Long-term memory entry surfaced to bots and UI.
  */
-export type MemoryItemDto = { id: string, bot_id: string, scope: string, kind: string, content: string, source_session_id: string | null, created_at: string, updated_at: string, };
+export type MemoryItemDto = { id: string, bot_id: string, scope: string, kind: string, content: string, created_at: string, updated_at: string, pinned: boolean, };

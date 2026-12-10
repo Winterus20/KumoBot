@@ -73,18 +73,18 @@ pub struct TurnUsage {
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageMeterConfig {
     pub enabled: bool,
-    /// Advisory USD budget for the session; never enforced.
-    pub session_budget_usd: Option<f64>,
-    /// Advisory token budget for the session; never enforced.
-    pub session_budget_tokens: Option<u64>,
+    /// Advisory USD budget for the bot; never enforced.
+    pub bot_budget_usd: Option<f64>,
+    /// Advisory token budget for the bot; never enforced.
+    pub bot_budget_tokens: Option<u64>,
 }
 
 impl Default for UsageMeterConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            session_budget_usd: None,
-            session_budget_tokens: None,
+            bot_budget_usd: None,
+            bot_budget_tokens: None,
         }
     }
 }
@@ -92,7 +92,7 @@ impl Default for UsageMeterConfig {
 /// Renders the meter block. Returns an empty string when the meter is disabled.
 pub fn build_usage_meter_update(
     turn: &TurnUsage,
-    session: &UsageTotals,
+    totals: &UsageTotals,
     quota: &[QuotaView],
     cfg: &UsageMeterConfig,
 ) -> String {
@@ -104,8 +104,8 @@ pub fn build_usage_meter_update(
     lines.push("<system-update type=\"usage_meter\">".to_string());
     lines.push(render_turn_line(turn));
     lines.extend(render_quota_lines(quota));
-    lines.push(render_session_line(session, turn.source));
-    if let Some(line) = render_budget_line(session, cfg) {
+    lines.push(render_bot_line(totals, turn.source));
+    if let Some(line) = render_budget_line(totals, cfg) {
         lines.push(line);
     }
     lines.push(ADVISORY_NOTE.to_string());
@@ -148,43 +148,43 @@ fn render_turn_line(turn: &TurnUsage) -> String {
     }
 }
 
-fn render_session_line(session: &UsageTotals, source: MeterSource) -> String {
+fn render_bot_line(totals: &UsageTotals, source: MeterSource) -> String {
     // Two independent markers, matching the two rules in the contract:
     //   * the price is absent for any unknown-price row (`cost_known = 0`), so the summed
     //     dollar figure is only a lower bound and must read `unknown`;
     //   * at least one row came from the local fallback estimator, which is flagged
     //     separately with `(~est)`.
-    let base = if session.cost_unknown_records > 0 {
+    let base = if totals.cost_unknown_records > 0 {
         "unknown".to_string()
     } else {
-        format!("${:.4}", session.estimated_cost_usd)
+        format!("${:.4}", totals.estimated_cost_usd)
     };
-    let est = if session.estimated_records > 0 {
+    let est = if totals.estimated_records > 0 {
         format!("{base}(~est)")
     } else {
         base
     };
-    // Agent-reported sessions carry no priced cache axis (subscription runtimes bill in
+    // Agent-reported external turns carry no priced cache axis (subscription runtimes bill in
     // requests/credits), so `cache_read` is omitted rather than printed as a meaningless
     // zero. `cache_write` IS available from the Copilot path, but is printed only when the
     // runtime actually reported writes - a zero is skipped, never zero-filled.
     let (cache_read, cache_write) = match source {
         MeterSource::AgentReported => (
             String::new(),
-            if session.total_cache_creation_tokens > 0 {
-                format!(" cache_write={}", session.total_cache_creation_tokens)
+            if totals.total_cache_creation_tokens > 0 {
+                format!(" cache_write={}", totals.total_cache_creation_tokens)
             } else {
                 String::new()
             },
         ),
         MeterSource::ApiPriced | MeterSource::Unpriced => (
-            format!(" cache_read={}", session.total_cached_tokens),
-            format!(" cache_write={}", session.total_cache_creation_tokens),
+            format!(" cache_read={}", totals.total_cached_tokens),
+            format!(" cache_write={}", totals.total_cache_creation_tokens),
         ),
     };
     format!(
-        "session: calls={} in={}{cache_read}{cache_write} out={} est_cost={est}",
-        session.records, session.total_prompt_tokens, session.total_completion_tokens,
+        "bot: calls={} in={}{cache_read}{cache_write} out={} est_cost={est}",
+        totals.records, totals.total_prompt_tokens, totals.total_completion_tokens,
     )
 }
 
@@ -238,52 +238,49 @@ fn render_quota_line(quota: &QuotaView) -> Option<String> {
     Some(format!("quota: {}", parts.join(" ")))
 }
 
-fn render_budget_line(session: &UsageTotals, cfg: &UsageMeterConfig) -> Option<String> {
-    if cfg.session_budget_usd.is_none() && cfg.session_budget_tokens.is_none() {
+fn render_budget_line(totals: &UsageTotals, cfg: &UsageMeterConfig) -> Option<String> {
+    if cfg.bot_budget_usd.is_none() && cfg.bot_budget_tokens.is_none() {
         return None;
     }
 
     let mut parts: Vec<String> = Vec::new();
     let mut fractions: Vec<f64> = Vec::new();
 
-    if let Some(budget_tokens) = cfg.session_budget_tokens {
-        let used = session.total_prompt_tokens
-            + session.total_cached_tokens
-            + session.total_completion_tokens;
+    if let Some(budget_tokens) = cfg.bot_budget_tokens {
+        let used = totals.total_prompt_tokens
+            + totals.total_cached_tokens
+            + totals.total_completion_tokens;
         parts.push(format!("tokens={used}/{budget_tokens}"));
         if budget_tokens > 0 {
             fractions.push(used as f64 / budget_tokens as f64);
         }
     }
-    if let Some(budget_usd) = cfg.session_budget_usd {
-        let cost_known = session.cost_unknown_records == 0;
+    if let Some(budget_usd) = cfg.bot_budget_usd {
+        let cost_known = totals.cost_unknown_records == 0;
         let shown = if cost_known {
-            format!("${:.4}/{:.4}", session.estimated_cost_usd, budget_usd)
+            format!("${:.4}/{:.4}", totals.estimated_cost_usd, budget_usd)
         } else {
             format!("unknown/{budget_usd:.4}")
         };
         parts.push(format!("usd={shown}"));
         if cost_known && budget_usd > 0.0 {
-            fractions.push(session.estimated_cost_usd / budget_usd);
+            fractions.push(totals.estimated_cost_usd / budget_usd);
         }
     }
 
-    parts.push(format!(
-        "status={}",
-        budget_status(session, cfg, &fractions)
-    ));
+    parts.push(format!("status={}", budget_status(totals, cfg, &fractions)));
     Some(format!("budget: {}", parts.join(" ")))
 }
 
-fn budget_status(session: &UsageTotals, cfg: &UsageMeterConfig, fractions: &[f64]) -> &'static str {
-    if session.records == 0 {
-        // A budget was configured but the session has not spent anything measurable yet.
+fn budget_status(totals: &UsageTotals, cfg: &UsageMeterConfig, fractions: &[f64]) -> &'static str {
+    if totals.records == 0 {
+        // A budget was configured but the bot chat has not spent anything measurable yet.
         return "none";
     }
     let worst = fractions.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     if worst >= 1.0 {
         "over"
-    } else if cfg.session_budget_usd.is_some() && session.cost_unknown_records > 0 {
+    } else if cfg.bot_budget_usd.is_some() && totals.cost_unknown_records > 0 {
         // The USD axis cannot be evaluated at all: say so instead of pretending it is fine.
         "paused(price_unknown)"
     } else if worst >= 0.8 {
@@ -322,7 +319,7 @@ fn format_reset_date(raw: &str) -> Option<String> {
 mod tests {
     use super::*;
 
-    fn session_totals(
+    fn bot_totals(
         prompt: u64,
         cached: u64,
         completion: u64,
@@ -343,7 +340,7 @@ mod tests {
         }
     }
 
-    /// Adds a cache-write total to a session aggregate (kept separate so the base helper
+    /// Adds a cache-write total to a bot aggregate (kept separate so the base helper
     /// stays within clippy's argument budget).
     fn with_cache_write(mut totals: UsageTotals, cache_write: u64) -> UsageTotals {
         totals.total_cache_creation_tokens = cache_write;
@@ -383,17 +380,17 @@ mod tests {
     fn api_priced_shape_is_byte_stable() {
         let cfg = UsageMeterConfig {
             enabled: true,
-            session_budget_usd: Some(2.0),
-            session_budget_tokens: Some(1_000_000),
+            bot_budget_usd: Some(2.0),
+            bot_budget_tokens: Some(1_000_000),
         };
-        let session = with_cache_write(session_totals(48_000, 21_000, 1_900, 0.0512, 5, 0, 0), 200);
-        let block = build_usage_meter_update(&api_turn(), &session, &[], &cfg);
+        let totals = with_cache_write(bot_totals(48_000, 21_000, 1_900, 0.0512, 5, 0, 0), 200);
+        let block = build_usage_meter_update(&api_turn(), &totals, &[], &cfg);
         assert_eq!(
             block,
             concat!(
                 "<system-update type=\"usage_meter\">\n",
                 "turn: calls=2 in=1200 cache_read=8000 cache_write=200 out=340 est_cost=$0.0121\n",
-                "session: calls=5 in=48000 cache_read=21000 cache_write=200 out=1900 est_cost=$0.0512\n",
+                "bot: calls=5 in=48000 cache_read=21000 cache_write=200 out=1900 est_cost=$0.0512\n",
                 "budget: tokens=70900/1000000 usd=$0.0512/2.0000 status=ok\n",
                 "note: advisory only - do not finish early or shrink scope because of this meter.\n",
                 "</system-update>"
@@ -429,15 +426,15 @@ mod tests {
             window_label: "quota".to_string(),
             wallet_usd: None,
         };
-        let session = session_totals(48_000, 0, 1_900, 0.0, 5, 5, 0);
-        let block = build_usage_meter_update(&turn, &session, std::slice::from_ref(&quota), &cfg);
+        let totals = bot_totals(48_000, 0, 1_900, 0.0, 5, 5, 0);
+        let block = build_usage_meter_update(&turn, &totals, std::slice::from_ref(&quota), &cfg);
         assert_eq!(
             block,
             concat!(
                 "<system-update type=\"usage_meter\">\n",
                 "turn: source=agent_reported in=12000 out=340\n",
                 "quota: rail=copilot_sdk label=quota remaining=%62.5 used=37500/100000 reset=2027-01-01\n",
-                "session: calls=5 in=48000 out=1900 est_cost=unknown\n",
+                "bot: calls=5 in=48000 out=1900 est_cost=unknown\n",
                 "note: advisory only - do not finish early or shrink scope because of this meter.\n",
                 "</system-update>"
             )
@@ -459,8 +456,8 @@ mod tests {
             calls: 1,
             ..Default::default()
         };
-        let session = session_totals(1000, 0, 200, 0.0, 1, 1, 0);
-        let block = build_usage_meter_update(&turn, &session, &[], &UsageMeterConfig::default());
+        let totals = bot_totals(1000, 0, 200, 0.0, 1, 1, 0);
+        let block = build_usage_meter_update(&turn, &totals, &[], &UsageMeterConfig::default());
         assert!(block.contains("est_cost=unknown"));
         assert!(!block.contains('$'));
         assert!(!block.contains("budget:"));
@@ -472,131 +469,127 @@ mod tests {
         let mut turn = api_turn();
         turn.estimated = true;
         // The turn line marks the fallback estimator with `(~est)`.
-        let priced = with_cache_write(session_totals(1200, 8000, 340, 0.0121, 1, 0, 0), 200);
+        let priced = with_cache_write(bot_totals(1200, 8000, 340, 0.0121, 1, 0, 0), 200);
         let block = build_usage_meter_update(&turn, &priced, &[], &UsageMeterConfig::default());
         assert!(block.contains(
             "turn: calls=2 in=1200 cache_read=8000 cache_write=200 out=340 est_cost=$0.0121(~est)"
         ));
         assert!(block.contains(
-            "session: calls=1 in=1200 cache_read=8000 cache_write=200 out=340 est_cost=$0.0121"
+            "bot: calls=1 in=1200 cache_read=8000 cache_write=200 out=340 est_cost=$0.0121"
         ));
 
         // An all-zero-usage turn is recorded with BOTH `usage_estimated = true` and
-        // `cost_known = false` (per the contract), so its session total is a lower bound and
+        // `cost_known = false` (per the contract), so its bot total is a lower bound and
         // carries both markers: unknown price, estimated source.
-        let fallback = with_cache_write(session_totals(1200, 8000, 340, 0.0121, 1, 1, 1), 200);
+        let fallback = with_cache_write(bot_totals(1200, 8000, 340, 0.0121, 1, 1, 1), 200);
         let block = build_usage_meter_update(&turn, &fallback, &[], &UsageMeterConfig::default());
         assert!(
             block.contains(
-                "session: calls=1 in=1200 cache_read=8000 cache_write=200 out=340 est_cost=unknown(~est)"
+                "bot: calls=1 in=1200 cache_read=8000 cache_write=200 out=340 est_cost=unknown(~est)"
             ),
             "got: {block}"
         );
     }
 
     #[test]
-    fn session_line_prints_cache_write_in_canonical_position() {
-        // cache writes are billed above base input, so they must survive into the session
+    fn bot_line_prints_cache_write_in_canonical_position() {
+        // cache writes are billed above base input, so they must survive into the bot
         // aggregate instead of being dropped once the turn ends.
-        let session = with_cache_write(session_totals(12_000, 21_000, 1_900, 0.0512, 5, 0, 0), 200);
+        let totals = with_cache_write(bot_totals(12_000, 21_000, 1_900, 0.0512, 5, 0, 0), 200);
         let block =
-            build_usage_meter_update(&api_turn(), &session, &[], &UsageMeterConfig::default());
-        let session_line = block
+            build_usage_meter_update(&api_turn(), &totals, &[], &UsageMeterConfig::default());
+        let bot_line = block
             .lines()
-            .find(|l| l.starts_with("session: "))
-            .expect("session line");
+            .find(|l| l.starts_with("bot: "))
+            .expect("bot line");
         assert_eq!(
-            session_line,
-            "session: calls=5 in=12000 cache_read=21000 cache_write=200 out=1900 est_cost=$0.0512"
+            bot_line,
+            "bot: calls=5 in=12000 cache_read=21000 cache_write=200 out=1900 est_cost=$0.0512"
         );
 
         // Canonical field order is calls, in, cache_read, cache_write, out, est_cost.
-        let keys: Vec<&str> = session_line[9..]
+        let keys: Vec<&str> = bot_line[5..]
             .split(' ')
             .map(|pair| pair.split('=').next().unwrap_or(pair))
             .collect();
         assert_eq!(
             keys,
-            vec!["calls", "in", "cache_read", "cache_write", "out", "est_cost"]
+            vec![
+                "calls",
+                "in",
+                "cache_read",
+                "cache_write",
+                "out",
+                "est_cost"
+            ]
         );
 
         // A known zero still prints, exactly like `cache_read=0`.
-        let zero = session_totals(10, 0, 5, 0.1, 1, 0, 0);
+        let zero = bot_totals(10, 0, 5, 0.1, 1, 0, 0);
         let block = build_usage_meter_update(&api_turn(), &zero, &[], &UsageMeterConfig::default());
-        assert!(block.contains("session: calls=1 in=10 cache_read=0 cache_write=0 out=5"));
+        assert!(block.contains("bot: calls=1 in=10 cache_read=0 cache_write=0 out=5"));
     }
 
     #[test]
-    fn agent_reported_session_prints_cache_write_only_when_reported() {
+    fn agent_reported_bot_prints_cache_write_only_when_reported() {
         let turn = TurnUsage {
             source: MeterSource::AgentReported,
             ..Default::default()
         };
 
-        // Copilot reports cacheWriteTokens, so the session line carries the value...
-        let with_writes = with_cache_write(session_totals(9000, 0, 340, 0.0, 1, 1, 0), 500);
-        let block = build_usage_meter_update(
-            &turn,
-            &with_writes,
-            &[],
-            &UsageMeterConfig::default(),
-        );
+        // Copilot reports cacheWriteTokens, so the bot line carries the value...
+        let with_writes = with_cache_write(bot_totals(9000, 0, 340, 0.0, 1, 1, 0), 500);
+        let block =
+            build_usage_meter_update(&turn, &with_writes, &[], &UsageMeterConfig::default());
         let line = block
             .lines()
-            .find(|l| l.starts_with("session: "))
-            .expect("session line");
+            .find(|l| l.starts_with("bot: "))
+            .expect("bot line");
         assert_eq!(
             line,
-            "session: calls=1 in=9000 cache_write=500 out=340 est_cost=unknown"
+            "bot: calls=1 in=9000 cache_write=500 out=340 est_cost=unknown"
         );
 
         // ...and is omitted entirely when the runtime reported none (never zero-filled).
-        let without_writes = session_totals(9000, 0, 340, 0.0, 1, 1, 0);
-        let block = build_usage_meter_update(
-            &turn,
-            &without_writes,
-            &[],
-            &UsageMeterConfig::default(),
-        );
+        let without_writes = bot_totals(9000, 0, 340, 0.0, 1, 1, 0);
+        let block =
+            build_usage_meter_update(&turn, &without_writes, &[], &UsageMeterConfig::default());
         let line = block
             .lines()
-            .find(|l| l.starts_with("session: "))
-            .expect("session line");
-        assert_eq!(
-            line,
-            "session: calls=1 in=9000 out=340 est_cost=unknown"
-        );
+            .find(|l| l.starts_with("bot: "))
+            .expect("bot line");
+        assert_eq!(line, "bot: calls=1 in=9000 out=340 est_cost=unknown");
     }
 
     #[test]
     fn budget_status_covers_every_state() {
         let cfg = UsageMeterConfig {
             enabled: true,
-            session_budget_usd: Some(1.0),
-            session_budget_tokens: Some(1000),
+            bot_budget_usd: Some(1.0),
+            bot_budget_tokens: Some(1000),
         };
-        let ok = session_totals(100, 0, 100, 0.1, 1, 0, 0);
+        let ok = bot_totals(100, 0, 100, 0.1, 1, 0, 0);
         assert!(render_budget_line(&ok, &cfg)
             .unwrap()
             .ends_with("status=ok"));
 
-        let approaching = session_totals(450, 0, 400, 0.5, 1, 0, 0);
+        let approaching = bot_totals(450, 0, 400, 0.5, 1, 0, 0);
         assert!(render_budget_line(&approaching, &cfg)
             .unwrap()
             .ends_with("status=approaching"));
 
-        let over = session_totals(900, 0, 200, 0.6, 1, 0, 0);
+        let over = bot_totals(900, 0, 200, 0.6, 1, 0, 0);
         assert!(render_budget_line(&over, &cfg)
             .unwrap()
             .ends_with("status=over"));
 
-        let unknown = session_totals(100, 0, 100, 0.0, 1, 1, 0);
+        let unknown = bot_totals(100, 0, 100, 0.0, 1, 1, 0);
         let line = render_budget_line(&unknown, &cfg).unwrap();
         assert!(line.contains("usd=unknown/1.0000"));
         assert!(line.ends_with("status=paused(price_unknown)"));
 
-        // A configured budget in a session that has spent nothing yet reports `none`.
-        let empty = session_totals(0, 0, 0, 0.0, 0, 0, 0);
+        // A configured budget in a bot chat that has spent nothing yet reports `none`.
+        let empty = bot_totals(0, 0, 0, 0.0, 0, 0, 0);
         assert!(render_budget_line(&empty, &cfg)
             .unwrap()
             .ends_with("status=none"));
@@ -619,7 +612,7 @@ mod tests {
         };
         let block = build_usage_meter_update(
             &api_turn(),
-            &session_totals(1, 0, 1, 0.0, 1, 0, 0),
+            &bot_totals(1, 0, 1, 0.0, 1, 0, 0),
             std::slice::from_ref(&quota),
             &UsageMeterConfig::default(),
         );
@@ -646,14 +639,14 @@ mod tests {
         };
         let block = build_usage_meter_update(
             &turn,
-            &session_totals(500, 0, 50, 0.0, 1, 1, 0),
+            &bot_totals(500, 0, 50, 0.0, 1, 1, 0),
             &[],
             &UsageMeterConfig::default(),
         );
         assert!(!block.contains('$'));
         assert!(!block.contains("12.5"));
         assert!(block.contains("turn: source=agent_reported in=500 out=50"));
-        assert!(block.contains("session: calls=1 in=500 out=50 est_cost=unknown"));
+        assert!(block.contains("bot: calls=1 in=500 out=50 est_cost=unknown"));
     }
 
     #[test]
@@ -666,12 +659,12 @@ mod tests {
         };
         let block = build_usage_meter_update(
             &turn,
-            &session_totals(0, 0, 0, 0.0, 1, 1, 0),
+            &bot_totals(0, 0, 0, 0.0, 1, 1, 0),
             &[],
             &UsageMeterConfig::default(),
         );
         assert!(block.contains("turn: source=agent_reported context=4210/200000\n"));
-        assert!(block.contains("session: calls=1 in=0 out=0 est_cost=unknown"));
+        assert!(block.contains("bot: calls=1 in=0 out=0 est_cost=unknown"));
         // The turn line reports context fill rather than a fabricated `in=0 out=0`.
         let turn_line = block.lines().find(|l| l.starts_with("turn: ")).unwrap();
         assert_eq!(turn_line, "turn: source=agent_reported context=4210/200000");
@@ -693,11 +686,14 @@ mod tests {
         };
         let block = build_usage_meter_update(
             &api_turn(),
-            &session_totals(1, 0, 1, 0.0, 1, 0, 0),
+            &bot_totals(1, 0, 1, 0.0, 1, 0, 0),
             std::slice::from_ref(&quota),
             &UsageMeterConfig::default(),
         );
-        assert!(block.contains("quota: rail=token_harbor label=wallet usd=$12.34\n"), "got: {block}");
+        assert!(
+            block.contains("quota: rail=token_harbor label=wallet usd=$12.34\n"),
+            "got: {block}"
+        );
     }
 
     #[test]
@@ -726,14 +722,17 @@ mod tests {
         ];
         let block = build_usage_meter_update(
             &api_turn(),
-            &session_totals(1, 0, 1, 0.0, 1, 0, 0),
+            &bot_totals(1, 0, 1, 0.0, 1, 0, 0),
             &quotas,
             &UsageMeterConfig::default(),
         );
         let lines: Vec<&str> = block.lines().filter(|l| l.starts_with("quota:")).collect();
         assert_eq!(lines.len(), 2, "got: {block}");
         assert!(lines[0].contains("label=5h remaining=%80"), "got: {block}");
-        assert!(lines[1].contains("label=weekly remaining=%40 used=60/100 reset=2027-02-01"), "got: {block}");
+        assert!(
+            lines[1].contains("label=weekly remaining=%40 used=60/100 reset=2027-02-01"),
+            "got: {block}"
+        );
     }
     #[test]
     fn disabled_meter_emits_nothing() {
@@ -741,12 +740,8 @@ mod tests {
             enabled: false,
             ..Default::default()
         };
-        let block = build_usage_meter_update(
-            &api_turn(),
-            &session_totals(1, 0, 1, 0.0, 1, 0, 0),
-            &[],
-            &cfg,
-        );
+        let block =
+            build_usage_meter_update(&api_turn(), &bot_totals(1, 0, 1, 0.0, 1, 0, 0), &[], &cfg);
         assert!(block.is_empty());
     }
 }

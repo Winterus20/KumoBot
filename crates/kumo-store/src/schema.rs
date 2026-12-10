@@ -34,28 +34,19 @@ CREATE TABLE IF NOT EXISTS bots (
     is_primary INTEGER NOT NULL DEFAULT 0,
     enabled_plugins_json TEXT NOT NULL DEFAULT '[]',
     max_delegation_depth INTEGER NOT NULL DEFAULT 3,
+    provider_config_json TEXT NOT NULL DEFAULT '{}',
+    appearance_json TEXT NOT NULL DEFAULT '{}',
+    compaction_summary TEXT,
+    compacted_up_to_message_id TEXT,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_bots_is_primary ON bots(is_primary);
 
-CREATE TABLE IF NOT EXISTS sessions (
-    id TEXT PRIMARY KEY,
-    bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
-    title TEXT NOT NULL,
-    summary_markdown TEXT,
-    compacted_up_to_msg_id TEXT,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_sessions_bot_id ON sessions(bot_id);
-CREATE INDEX IF NOT EXISTS idx_sessions_updated_at ON sessions(updated_at);
-
 CREATE TABLE IF NOT EXISTS messages (
     id TEXT PRIMARY KEY,
-    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
     role TEXT NOT NULL,
     content_text TEXT NOT NULL,
     tool_calls_json TEXT NOT NULL DEFAULT '[]',
@@ -63,26 +54,27 @@ CREATE TABLE IF NOT EXISTS messages (
     token_count INTEGER NOT NULL DEFAULT 0,
     is_pruned INTEGER NOT NULL DEFAULT 0,
     raw_artifact_path TEXT,
+    archived_at TEXT,
     created_at TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages(session_id);
+CREATE INDEX IF NOT EXISTS idx_messages_bot_id ON messages(bot_id);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
     message_id UNINDEXED,
-    session_id UNINDEXED,
+    bot_id UNINDEXED,
     content_text
 );
 
 CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
-    INSERT INTO messages_fts (message_id, session_id, content_text)
-    VALUES (new.id, new.session_id, new.content_text);
+    INSERT INTO messages_fts (message_id, bot_id, content_text)
+    VALUES (new.id, new.bot_id, new.content_text);
 END;
 
-CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF content_text, session_id ON messages BEGIN
+CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF content_text, bot_id ON messages BEGIN
     DELETE FROM messages_fts WHERE message_id = old.id;
-    INSERT INTO messages_fts (message_id, session_id, content_text)
-    VALUES (new.id, new.session_id, new.content_text);
+    INSERT INTO messages_fts (message_id, bot_id, content_text)
+    VALUES (new.id, new.bot_id, new.content_text);
 END;
 
 CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
@@ -95,9 +87,9 @@ CREATE TABLE IF NOT EXISTS memories (
     scope TEXT NOT NULL,
     kind TEXT NOT NULL,
     content TEXT NOT NULL,
-    source_session_id TEXT,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    pinned INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE INDEX IF NOT EXISTS idx_memories_bot_id ON memories(bot_id);
@@ -126,7 +118,6 @@ END;
 
 CREATE TABLE IF NOT EXISTS approvals (
     id TEXT PRIMARY KEY,
-    session_id TEXT,
     bot_id TEXT,
     kind TEXT NOT NULL,
     summary TEXT NOT NULL,
@@ -138,17 +129,17 @@ CREATE TABLE IF NOT EXISTS approvals (
 );
 
 CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status);
-CREATE INDEX IF NOT EXISTS idx_approvals_session_id ON approvals(session_id);
+CREATE INDEX IF NOT EXISTS idx_approvals_bot_id ON approvals(bot_id);
 
 CREATE TABLE IF NOT EXISTS events (
     event_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id TEXT,
+    bot_id TEXT,
     kind TEXT NOT NULL,
     payload_json TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_events_session_id ON events(session_id);
+CREATE INDEX IF NOT EXISTS idx_events_bot_id ON events(bot_id);
 
 CREATE TABLE IF NOT EXISTS plugin_kv (
     plugin_id TEXT NOT NULL,
@@ -160,18 +151,21 @@ CREATE TABLE IF NOT EXISTS plugin_kv (
 
 CREATE TABLE IF NOT EXISTS usage_records (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id TEXT,
     bot_id TEXT,
     provider TEXT NOT NULL,
     model TEXT NOT NULL,
     prompt_tokens INTEGER NOT NULL DEFAULT 0,
     completion_tokens INTEGER NOT NULL DEFAULT 0,
     cached_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
     estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
+    cost_known INTEGER NOT NULL DEFAULT 1,
+    usage_estimated INTEGER NOT NULL DEFAULT 0,
+    meter_source TEXT NOT NULL DEFAULT 'api_priced',
     created_at TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_usage_records_session_id ON usage_records(session_id);
+CREATE INDEX IF NOT EXISTS idx_usage_records_bot_id ON usage_records(bot_id);
 "#,
         add_columns: &[],
     },
@@ -179,11 +173,7 @@ CREATE INDEX IF NOT EXISTS idx_usage_records_session_id ON usage_records(session
         version: 2,
         name: "add_bot_provider_config",
         sql: "",
-        add_columns: &[(
-            "bots",
-            "provider_config_json",
-            "TEXT NOT NULL DEFAULT '{}'",
-        )],
+        add_columns: &[("bots", "provider_config_json", "TEXT NOT NULL DEFAULT '{}'")],
     },
     Migration {
         version: 3,
@@ -191,7 +181,7 @@ CREATE INDEX IF NOT EXISTS idx_usage_records_session_id ON usage_records(session
         sql: r#"
 CREATE TABLE IF NOT EXISTS turn_journal (
     turn_id      TEXT NOT NULL,
-    session_id   TEXT NOT NULL,
+    bot_id       TEXT NOT NULL,
     step_index   INTEGER NOT NULL,
     kind         TEXT NOT NULL,
     payload_json TEXT NOT NULL,
@@ -199,12 +189,12 @@ CREATE TABLE IF NOT EXISTS turn_journal (
     PRIMARY KEY (turn_id, step_index)
 );
 
-CREATE INDEX IF NOT EXISTS idx_turn_journal_session ON turn_journal(session_id, step_index);
+CREATE INDEX IF NOT EXISTS idx_turn_journal_bot ON turn_journal(bot_id, step_index);
 CREATE INDEX IF NOT EXISTS idx_turn_journal_open ON turn_journal(kind);
 
 CREATE TABLE IF NOT EXISTS turns (
     turn_id     TEXT PRIMARY KEY,
-    session_id  TEXT NOT NULL,
+    bot_id      TEXT NOT NULL,
     status      TEXT NOT NULL,
     stop_reason TEXT,
     started_at  TEXT NOT NULL,
@@ -218,7 +208,6 @@ CREATE TABLE IF NOT EXISTS tool_policies (
     bot_id     TEXT,
     tool_name  TEXT NOT NULL,
     scope      TEXT NOT NULL,
-    session_id TEXT,
     pattern    TEXT,
     created_at TEXT NOT NULL
 );
@@ -241,7 +230,6 @@ CREATE INDEX IF NOT EXISTS idx_tool_policies_lookup ON tool_policies(tool_name, 
         sql: r#"
 CREATE TABLE IF NOT EXISTS shell_jobs (
     job_id        TEXT PRIMARY KEY,
-    session_id    TEXT NOT NULL,
     bot_id        TEXT,
     turn_id       TEXT,
     command       TEXT NOT NULL,
@@ -259,7 +247,7 @@ CREATE TABLE IF NOT EXISTS shell_jobs (
     last_seen_at  TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_shell_jobs_status ON shell_jobs(status);
-CREATE INDEX IF NOT EXISTS idx_shell_jobs_session ON shell_jobs(session_id);
+CREATE INDEX IF NOT EXISTS idx_shell_jobs_bot ON shell_jobs(bot_id);
 CREATE INDEX IF NOT EXISTS idx_shell_jobs_turn ON shell_jobs(turn_id);
 "#,
         add_columns: &[],
@@ -273,7 +261,7 @@ CREATE INDEX IF NOT EXISTS idx_shell_jobs_turn ON shell_jobs(turn_id);
         // was always present; the per-turn cache split those rows were billed on was never
         // stored, so it cannot be re-derived here - they stay as written rather than being
         // retro-priced with a different formula. Pre-existing rows also carry
-        // `cache_creation_tokens = 0` because the value was never recorded, so any session
+        // `cache_creation_tokens = 0` because the value was never recorded, so any bot
         // total spanning old and new rows is a lower bound.
         //
         // `usage_quota_observations` is deliberately a separate table: a subscription quota
@@ -282,7 +270,7 @@ CREATE INDEX IF NOT EXISTS idx_shell_jobs_turn ON shell_jobs(turn_id);
         sql: r#"
 CREATE TABLE IF NOT EXISTS usage_quota_observations (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    session_id TEXT NOT NULL,
+    bot_id TEXT NOT NULL,
     provider TEXT NOT NULL,
     source TEXT NOT NULL,
     remaining_percentage REAL,
@@ -294,8 +282,8 @@ CREATE TABLE IF NOT EXISTS usage_quota_observations (
     observed_at TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_usage_quota_observations_session_id
-    ON usage_quota_observations(session_id, observed_at);
+CREATE INDEX IF NOT EXISTS idx_usage_quota_observations_bot_id
+    ON usage_quota_observations(bot_id, observed_at);
 "#,
         // `cache_creation_tokens` is NOT new here: the agent-loop branch's v3 already adds it,
         // and it is listed below only so a database that ran our pre-rebase draft (which had
@@ -330,11 +318,7 @@ CREATE INDEX IF NOT EXISTS idx_usage_quota_observations_session_id
         // hue from bot id hash). Validation of body_id / hue / image lives in the
         // store CRUD path, not in SQL.
         sql: "",
-        add_columns: &[(
-            "bots",
-            "appearance_json",
-            "TEXT NOT NULL DEFAULT '{}'",
-        )],
+        add_columns: &[("bots", "appearance_json", "TEXT NOT NULL DEFAULT '{}'")],
     },
     Migration {
         version: 7,
@@ -369,8 +353,310 @@ CREATE INDEX IF NOT EXISTS idx_usage_quota_observations_provider_window
             ("usage_quota_observations", "wallet_usd", "REAL"),
         ],
     },
+    Migration {
+        version: 9,
+        name: "session_lifecycle",
+        // Retired by migration v13 (bot_single_chat): the sessions table no
+        // longer exists, so the lifecycle columns this migration used to add
+        // have nowhere to land. The version and name are kept so databases
+        // recorded at v9+ still match and skip this step; the body is a no-op
+        // (an add_columns entry against the dropped table would also break
+        // the final structural pass in run_migrations).
+        sql: "",
+        add_columns: &[],
+    },
+    Migration {
+        version: 10,
+        name: "session_kind_parent",
+        // Retired by migration v13 (bot_single_chat) together with v9: side
+        // chats and parent links lived on the sessions table, which no longer
+        // exists. Version and name are kept for recorded-database matching;
+        // the body is a no-op.
+        sql: "",
+        add_columns: &[],
+    },
+    Migration {
+        version: 11,
+        name: "message_archive",
+        // Clearing a bot's chat archives its messages instead of deleting them:
+        // they leave the active conversation but stay searchable in the
+        // per-bot vault until the bot owner permanently deletes the archive.
+        sql: r#"
+CREATE INDEX IF NOT EXISTS idx_messages_archived ON messages(archived_at);
+"#,
+        add_columns: &[("messages", "archived_at", "TEXT")],
+    },
+    Migration {
+        version: 12,
+        name: "memory_pinned",
+        // Pinned memories are always recalled into context ahead of
+        // relevance-ranked recall for their bot.
+        sql: r#"
+CREATE INDEX IF NOT EXISTS idx_memories_bot_pinned ON memories(bot_id, pinned);
+"#,
+        add_columns: &[("memories", "pinned", "INTEGER NOT NULL DEFAULT 0")],
+    },
+    Migration {
+        version: 13,
+        name: "bot_single_chat",
+        // The bot itself is the chat: there is exactly one conversation per
+        // bot and no separate session entity. This migration is destructive
+        // by design - every table that keyed rows by chat identity is wiped
+        // and rebuilt in its final bot-keyed shape (see
+        // apply_bot_single_chat, which runs inside this migration's
+        // transaction). Bots (including provider config), the plugin KV
+        // store and tool policies are preserved; tool policies keep their
+        // rows and only lose the obsolete per-session column.
+        sql: "",
+        add_columns: &[
+            ("bots", "compaction_summary", "TEXT"),
+            ("bots", "compacted_up_to_message_id", "TEXT"),
+        ],
+    },
 ];
 
+/// Applies the destructive half of migration v13 (bot_single_chat).
+///
+/// A chat is now identified purely by its bot, so every table that formerly
+/// keyed rows by a session id is dropped and recreated empty in its final
+/// shape: messages (plus FTS), memories (plus FTS), approvals, events,
+/// usage records, shell jobs, quota observations, turns and the turn
+/// journal. The sessions table itself is dropped. Dropping and recreating
+/// (rather than renaming a column per table) is safe precisely because v13
+/// wipes this data anyway, and it converges a fresh database - whose v1
+/// already creates the final shapes - and a v12 database in one code path.
+///
+/// Preserved across the migration: bots (their compaction columns arrive
+/// through this migration's add_columns), plugin_kv, and tool_policies
+/// rows. A pre-v13 tool_policies table carries the obsolete session
+/// column, so it is rebuilt row-by-row without that column (grants keep
+/// their bot/scope/pattern); a table already in the final shape is left
+/// untouched.
+fn apply_bot_single_chat(conn: &Connection) -> StoreResult<()> {
+    if table_exists(conn, "tool_policies")? {
+        if column_exists(conn, "tool_policies", "session_id")? {
+            conn.execute_batch(
+                r#"
+                CREATE TABLE tool_policies_new (
+                    id         TEXT PRIMARY KEY,
+                    bot_id     TEXT,
+                    tool_name  TEXT NOT NULL,
+                    scope      TEXT NOT NULL,
+                    pattern    TEXT,
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO tool_policies_new (id, bot_id, tool_name, scope, pattern, created_at)
+                SELECT id, bot_id, tool_name, scope, pattern, created_at FROM tool_policies;
+                DROP TABLE tool_policies;
+                ALTER TABLE tool_policies_new RENAME TO tool_policies;
+                CREATE INDEX IF NOT EXISTS idx_tool_policies_lookup ON tool_policies(tool_name, bot_id);
+                "#,
+            )?;
+        }
+    } else {
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS tool_policies (
+                id         TEXT PRIMARY KEY,
+                bot_id     TEXT,
+                tool_name  TEXT NOT NULL,
+                scope      TEXT NOT NULL,
+                pattern    TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_tool_policies_lookup ON tool_policies(tool_name, bot_id);
+            "#,
+        )?;
+    }
+
+    conn.execute_batch(
+        r#"
+        DROP TABLE IF EXISTS messages;
+        DROP TABLE IF EXISTS messages_fts;
+        DROP TABLE IF EXISTS memories;
+        DROP TABLE IF EXISTS memories_fts;
+        DROP TABLE IF EXISTS approvals;
+        DROP TABLE IF EXISTS events;
+        DROP TABLE IF EXISTS usage_records;
+        DROP TABLE IF EXISTS shell_jobs;
+        DROP TABLE IF EXISTS usage_quota_observations;
+        DROP TABLE IF EXISTS turn_journal;
+        DROP TABLE IF EXISTS turns;
+        DROP TABLE IF EXISTS sessions;
+
+        CREATE TABLE messages (
+            id TEXT PRIMARY KEY,
+            bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+            role TEXT NOT NULL,
+            content_text TEXT NOT NULL,
+            tool_calls_json TEXT NOT NULL DEFAULT '[]',
+            tool_call_id TEXT,
+            token_count INTEGER NOT NULL DEFAULT 0,
+            is_pruned INTEGER NOT NULL DEFAULT 0,
+            raw_artifact_path TEXT,
+            archived_at TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_messages_bot_id ON messages(bot_id);
+        CREATE INDEX idx_messages_archived ON messages(archived_at);
+
+        CREATE VIRTUAL TABLE messages_fts USING fts5(
+            message_id UNINDEXED,
+            bot_id UNINDEXED,
+            content_text
+        );
+        CREATE TRIGGER messages_ai AFTER INSERT ON messages BEGIN
+            INSERT INTO messages_fts (message_id, bot_id, content_text)
+            VALUES (new.id, new.bot_id, new.content_text);
+        END;
+        CREATE TRIGGER messages_au AFTER UPDATE OF content_text, bot_id ON messages BEGIN
+            DELETE FROM messages_fts WHERE message_id = old.id;
+            INSERT INTO messages_fts (message_id, bot_id, content_text)
+            VALUES (new.id, new.bot_id, new.content_text);
+        END;
+        CREATE TRIGGER messages_ad AFTER DELETE ON messages BEGIN
+            DELETE FROM messages_fts WHERE message_id = old.id;
+        END;
+
+        CREATE TABLE memories (
+            id TEXT PRIMARY KEY,
+            bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+            scope TEXT NOT NULL,
+            kind TEXT NOT NULL,
+            content TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL,
+            pinned INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE INDEX idx_memories_bot_id ON memories(bot_id);
+        CREATE INDEX idx_memories_scope ON memories(bot_id, scope);
+        CREATE INDEX idx_memories_bot_pinned ON memories(bot_id, pinned);
+
+        CREATE VIRTUAL TABLE memories_fts USING fts5(
+            memory_id UNINDEXED,
+            bot_id UNINDEXED,
+            content
+        );
+        CREATE TRIGGER memories_ai AFTER INSERT ON memories BEGIN
+            INSERT INTO memories_fts (memory_id, bot_id, content)
+            VALUES (new.id, new.bot_id, new.content);
+        END;
+        CREATE TRIGGER memories_au AFTER UPDATE OF content, bot_id ON memories BEGIN
+            DELETE FROM memories_fts WHERE memory_id = old.id;
+            INSERT INTO memories_fts (memory_id, bot_id, content)
+            VALUES (new.id, new.bot_id, new.content);
+        END;
+        CREATE TRIGGER memories_ad AFTER DELETE ON memories BEGIN
+            DELETE FROM memories_fts WHERE memory_id = old.id;
+        END;
+
+        CREATE TABLE approvals (
+            id TEXT PRIMARY KEY,
+            bot_id TEXT,
+            kind TEXT NOT NULL,
+            summary TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            status TEXT NOT NULL,
+            decided_by TEXT,
+            decided_at TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_approvals_status ON approvals(status);
+        CREATE INDEX idx_approvals_bot_id ON approvals(bot_id);
+
+        CREATE TABLE events (
+            event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+            bot_id TEXT,
+            kind TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_events_bot_id ON events(bot_id);
+
+        CREATE TABLE usage_records (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            bot_id TEXT,
+            provider TEXT NOT NULL,
+            model TEXT NOT NULL,
+            prompt_tokens INTEGER NOT NULL DEFAULT 0,
+            completion_tokens INTEGER NOT NULL DEFAULT 0,
+            cached_tokens INTEGER NOT NULL DEFAULT 0,
+            cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+            estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
+            cost_known INTEGER NOT NULL DEFAULT 1,
+            usage_estimated INTEGER NOT NULL DEFAULT 0,
+            meter_source TEXT NOT NULL DEFAULT 'api_priced',
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX idx_usage_records_bot_id ON usage_records(bot_id);
+
+        CREATE TABLE turn_journal (
+            turn_id      TEXT NOT NULL,
+            bot_id       TEXT NOT NULL,
+            step_index   INTEGER NOT NULL,
+            kind         TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            created_at   TEXT NOT NULL,
+            PRIMARY KEY (turn_id, step_index)
+        );
+        CREATE INDEX idx_turn_journal_bot ON turn_journal(bot_id, step_index);
+        CREATE INDEX idx_turn_journal_open ON turn_journal(kind);
+
+        CREATE TABLE turns (
+            turn_id     TEXT PRIMARY KEY,
+            bot_id      TEXT NOT NULL,
+            status      TEXT NOT NULL,
+            stop_reason TEXT,
+            started_at  TEXT NOT NULL,
+            ended_at    TEXT
+        );
+        CREATE INDEX idx_turns_status ON turns(status);
+
+        CREATE TABLE shell_jobs (
+            job_id        TEXT PRIMARY KEY,
+            bot_id        TEXT,
+            turn_id       TEXT,
+            command       TEXT NOT NULL,
+            cwd           TEXT NOT NULL,
+            pid           INTEGER,
+            pgid          INTEGER,
+            boot_id       TEXT,
+            proc_starttime INTEGER,
+            status        TEXT NOT NULL,
+            exit_code     INTEGER,
+            output_path   TEXT NOT NULL,
+            sentinel_path TEXT NOT NULL,
+            started_at    TEXT NOT NULL,
+            ended_at      TEXT,
+            last_seen_at  TEXT
+        );
+        CREATE INDEX idx_shell_jobs_status ON shell_jobs(status);
+        CREATE INDEX idx_shell_jobs_bot ON shell_jobs(bot_id);
+        CREATE INDEX idx_shell_jobs_turn ON shell_jobs(turn_id);
+
+        CREATE TABLE usage_quota_observations (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            bot_id TEXT NOT NULL,
+            provider TEXT NOT NULL,
+            source TEXT NOT NULL,
+            remaining_percentage REAL,
+            used INTEGER,
+            size INTEGER,
+            reset_at TEXT,
+            is_unlimited INTEGER NOT NULL DEFAULT 0,
+            raw_json TEXT NOT NULL DEFAULT '{}',
+            observed_at TEXT NOT NULL,
+            window_label TEXT NOT NULL DEFAULT 'quota',
+            wallet_usd REAL
+        );
+        CREATE INDEX idx_usage_quota_observations_bot_id
+            ON usage_quota_observations(bot_id, observed_at);
+        CREATE INDEX idx_usage_quota_observations_provider_window
+            ON usage_quota_observations(provider, window_label, observed_at);
+        "#,
+    )?;
+    Ok(())
+}
 pub(crate) fn configure_pragmas(conn: &Connection, is_in_memory: bool) -> StoreResult<()> {
     conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
     if !is_in_memory {
@@ -427,6 +713,9 @@ fn verify_and_apply_migration(conn: &mut Connection, migration: &Migration) -> S
     // `ALTER` is guarded by `PRAGMA table_info`, so both passes are idempotent.
     apply_add_columns(&tx, migration)?;
     tx.execute_batch(migration.sql)?;
+    if migration.version == 13 {
+        apply_bot_single_chat(&tx)?;
+    }
     apply_add_columns(&tx, migration)?;
     // `INSERT OR REPLACE` so a diverged row is corrected in place; the version is the
     // primary key and the fresh timestamp records when this build actually applied it.
@@ -590,8 +879,69 @@ mod tests {
             );
         }
 
+        // Migration v13 (bot_single_chat): there is no sessions table; the
+        // bot is the chat. Bots carry the compaction columns, and every
+        // former session-keyed column is bot_id now (or gone entirely).
+        assert!(
+            column_names(&conn, "sessions").is_empty(),
+            "sessions table must not exist after v13"
+        );
+        let bot_columns = column_names(&conn, "bots");
+        for expected in ["compaction_summary", "compacted_up_to_message_id"] {
+            assert!(
+                bot_columns.iter().any(|c| c == expected),
+                "bots is missing {expected}: {bot_columns:?}"
+            );
+        }
+        let bot_message_columns = column_names(&conn, "messages");
+        assert!(
+            bot_message_columns.iter().any(|c| c == "bot_id"),
+            "messages is missing bot_id: {bot_message_columns:?}"
+        );
+        assert!(
+            !bot_message_columns.iter().any(|c| c == "session_id"),
+            "messages still has session_id: {bot_message_columns:?}"
+        );
+        let fts_columns = column_names(&conn, "messages_fts");
+        assert!(
+            fts_columns.iter().any(|c| c == "bot_id"),
+            "messages_fts is missing bot_id: {fts_columns:?}"
+        );
+        assert!(
+            !fts_columns.iter().any(|c| c == "session_id"),
+            "messages_fts still has session_id: {fts_columns:?}"
+        );
+        for table in [
+            "memories",
+            "approvals",
+            "events",
+            "usage_records",
+            "turn_journal",
+            "turns",
+            "shell_jobs",
+            "usage_quota_observations",
+            "tool_policies",
+        ] {
+            let cols = column_names(&conn, table);
+            assert!(
+                !cols.iter().any(|c| c == "session_id")
+                    && !cols.iter().any(|c| c == "source_session_id"),
+                "{table} still has a session column: {cols:?}"
+            );
+        }
+        let message_columns = column_names(&conn, "messages");
+        assert!(
+            message_columns.iter().any(|c| c == "archived_at"),
+            "messages is missing archived_at: {message_columns:?}"
+        );
+        let memory_columns = column_names(&conn, "memories");
+        assert!(
+            memory_columns.iter().any(|c| c == "pinned"),
+            "memories is missing pinned: {memory_columns:?}"
+        );
+
         // The cache-write column carries DEFAULT 0, so rows written before it existed read
-        // back as zero rather than NULL (the value was never recorded, and a session total
+        // back as zero rather than NULL (the value was never recorded, and a bot total
         // spanning them is a lower bound).
         let default_value: i64 = conn
             .query_row(
@@ -604,9 +954,11 @@ mod tests {
         assert_eq!(default_value, 0);
 
         let latest: i64 = conn
-            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })
             .unwrap();
-        assert_eq!(latest, 8);
+        assert_eq!(latest, 13);
 
         // A second boot must not re-apply anything or duplicate a column.
         run_migrations(&mut conn).unwrap();
@@ -666,7 +1018,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(v3_name, "turn_journal_and_tool_policies");
-        assert_eq!(latest, 8);
+        assert_eq!(latest, 13);
         assert!(
             column_names(&conn, "bots")
                 .iter()
@@ -684,10 +1036,10 @@ mod tests {
         run_migrations(&mut conn).unwrap();
         conn.execute_batch(
             "ALTER TABLE usage_records DROP COLUMN cache_creation_tokens;
-             INSERT INTO usage_records (session_id, bot_id, provider, model, prompt_tokens,
+             INSERT INTO usage_records (bot_id, provider, model, prompt_tokens,
                                         completion_tokens, cached_tokens, estimated_cost_usd,
                                         created_at)
-             VALUES ('sess_old', 'bot_old', 'OpenAiCompat', 'legacy', 10, 5, 0, 0.001,
+             VALUES ('bot_old', 'OpenAiCompat', 'legacy', 10, 5, 0, 0.001,
                      '2026-01-01T00:00:00Z');",
         )
         .unwrap();
@@ -703,7 +1055,7 @@ mod tests {
         // The row written before the repair keeps its data and reads back as zero.
         let (prompt, cache_write): (i64, i64) = conn
             .query_row(
-                "SELECT prompt_tokens, cache_creation_tokens FROM usage_records WHERE session_id = 'sess_old'",
+                "SELECT prompt_tokens, cache_creation_tokens FROM usage_records WHERE bot_id = 'bot_old'",
                 [],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -739,18 +1091,24 @@ mod tests {
         run_migrations(&mut conn).unwrap();
 
         let provider: String = conn
-            .query_row("SELECT provider FROM bots WHERE id = 'bot_mock'", [], |r| r.get(0))
+            .query_row("SELECT provider FROM bots WHERE id = 'bot_mock'", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(provider, "open_ai_compat");
         let latest: i64 = conn
-            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })
             .unwrap();
-        assert_eq!(latest, 8);
+        assert_eq!(latest, 13);
 
         // Re-running stays a no-op for the migrated row.
         run_migrations(&mut conn).unwrap();
         let provider: String = conn
-            .query_row("SELECT provider FROM bots WHERE id = 'bot_mock'", [], |r| r.get(0))
+            .query_row("SELECT provider FROM bots WHERE id = 'bot_mock'", [], |r| {
+                r.get(0)
+            })
             .unwrap();
         assert_eq!(provider, "open_ai_compat");
     }
@@ -768,9 +1126,9 @@ mod tests {
              ALTER TABLE usage_quota_observations DROP COLUMN window_label;
              DELETE FROM schema_migrations WHERE version >= 8;
              INSERT INTO usage_quota_observations
-                 (session_id, provider, source, remaining_percentage, used, size,
+                 (bot_id, provider, source, remaining_percentage, used, size,
                   reset_at, is_unlimited, raw_json, observed_at)
-             VALUES ('sess_old', 'CopilotSdk', 'copilot', 62.5, 375, 1000, NULL, 0,
+             VALUES ('bot_old', 'CopilotSdk', 'copilot', 62.5, 375, 1000, NULL, 0,
                      '{}', '2026-12-01T00:00:00Z');",
         )
         .unwrap();
@@ -796,23 +1154,29 @@ mod tests {
             )
             .optional()
             .unwrap();
-        assert!(index.is_some(), "migration v8 must create the provider/window index");
+        assert!(
+            index.is_some(),
+            "migration v8 must create the provider/window index"
+        );
 
-        // The pre-v8 row reads back under the legacy window label with no wallet.
-        let (label, wallet): (String, Option<f64>) = conn
+        // Migration v13 wipes quota observations, so the pre-v8 row does not
+        // survive the upgrade; only the rebuilt empty table remains. (The
+        // legacy default label itself is covered by the fresh-database path
+        // and by store-level quota tests.)
+        let surviving: i64 = conn
             .query_row(
-                "SELECT window_label, wallet_usd FROM usage_quota_observations
-                 WHERE session_id = 'sess_old'",
+                "SELECT COUNT(*) FROM usage_quota_observations WHERE bot_id = 'bot_old'",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(label, "quota");
-        assert_eq!(wallet, None);
+        assert_eq!(surviving, 0);
         let latest: i64 = conn
-            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| r.get(0))
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })
             .unwrap();
-        assert_eq!(latest, 8);
+        assert_eq!(latest, 13);
 
         // Re-running stays a no-op and never duplicates a column.
         run_migrations(&mut conn).unwrap();
@@ -823,5 +1187,268 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn v12_database_upgrades_to_bot_single_chat_preserving_bots_and_policies() {
+        // A database in its exact v12 shape: sessions table present, every
+        // chat-keyed table still carrying session_id, schema_migrations
+        // recorded through v12. Migration v13 must drop the sessions table,
+        // wipe the chat-keyed tables, rebuild them bot-keyed, and preserve
+        // bots (with provider config), plugin KV and tool policies.
+        let mut conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"
+            CREATE TABLE bots (
+                id TEXT PRIMARY KEY, name TEXT NOT NULL, role TEXT NOT NULL,
+                provider TEXT NOT NULL, model TEXT NOT NULL, base_url TEXT,
+                system_prompt TEXT NOT NULL, is_primary INTEGER NOT NULL DEFAULT 0,
+                enabled_plugins_json TEXT NOT NULL DEFAULT '[]',
+                max_delegation_depth INTEGER NOT NULL DEFAULT 3,
+                provider_config_json TEXT NOT NULL DEFAULT '{}',
+                appearance_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE sessions (
+                id TEXT PRIMARY KEY,
+                bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+                title TEXT NOT NULL, summary_markdown TEXT,
+                compacted_up_to_msg_id TEXT,
+                status TEXT NOT NULL DEFAULT 'active',
+                is_default INTEGER NOT NULL DEFAULT 0, closed_at TEXT,
+                kind TEXT NOT NULL DEFAULT 'extra', parent_session_id TEXT,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            );
+            CREATE TABLE messages (
+                id TEXT PRIMARY KEY,
+                session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+                role TEXT NOT NULL, content_text TEXT NOT NULL,
+                tool_calls_json TEXT NOT NULL DEFAULT '[]', tool_call_id TEXT,
+                token_count INTEGER NOT NULL DEFAULT 0,
+                is_pruned INTEGER NOT NULL DEFAULT 0, raw_artifact_path TEXT,
+                archived_at TEXT, created_at TEXT NOT NULL
+            );
+            CREATE VIRTUAL TABLE messages_fts USING fts5(
+                message_id UNINDEXED, session_id UNINDEXED, content_text
+            );
+            CREATE TABLE memories (
+                id TEXT PRIMARY KEY,
+                bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+                scope TEXT NOT NULL, kind TEXT NOT NULL, content TEXT NOT NULL,
+                source_session_id TEXT, created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL, pinned INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE TABLE approvals (
+                id TEXT PRIMARY KEY, session_id TEXT, bot_id TEXT,
+                kind TEXT NOT NULL, summary TEXT NOT NULL,
+                payload_json TEXT NOT NULL, status TEXT NOT NULL,
+                decided_by TEXT, decided_at TEXT, created_at TEXT NOT NULL
+            );
+            CREATE TABLE events (
+                event_id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT,
+                kind TEXT NOT NULL, payload_json TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE plugin_kv (
+                plugin_id TEXT NOT NULL, key TEXT NOT NULL,
+                value_json TEXT NOT NULL, updated_at TEXT NOT NULL,
+                PRIMARY KEY (plugin_id, key)
+            );
+            CREATE TABLE usage_records (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT, bot_id TEXT,
+                provider TEXT NOT NULL, model TEXT NOT NULL,
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                cached_tokens INTEGER NOT NULL DEFAULT 0,
+                cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+                estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
+                cost_known INTEGER NOT NULL DEFAULT 1,
+                usage_estimated INTEGER NOT NULL DEFAULT 0,
+                meter_source TEXT NOT NULL DEFAULT 'api_priced',
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE turn_journal (
+                turn_id TEXT NOT NULL, session_id TEXT NOT NULL,
+                step_index INTEGER NOT NULL, kind TEXT NOT NULL,
+                payload_json TEXT NOT NULL, created_at TEXT NOT NULL,
+                PRIMARY KEY (turn_id, step_index)
+            );
+            CREATE TABLE turns (
+                turn_id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+                status TEXT NOT NULL, stop_reason TEXT,
+                started_at TEXT NOT NULL, ended_at TEXT
+            );
+            CREATE TABLE tool_policies (
+                id TEXT PRIMARY KEY, bot_id TEXT, tool_name TEXT NOT NULL,
+                scope TEXT NOT NULL, session_id TEXT, pattern TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE shell_jobs (
+                job_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, bot_id TEXT,
+                turn_id TEXT, command TEXT NOT NULL, cwd TEXT NOT NULL,
+                pid INTEGER, pgid INTEGER, boot_id TEXT, proc_starttime INTEGER,
+                status TEXT NOT NULL, exit_code INTEGER,
+                output_path TEXT NOT NULL, sentinel_path TEXT NOT NULL,
+                started_at TEXT NOT NULL, ended_at TEXT, last_seen_at TEXT
+            );
+            CREATE TABLE usage_quota_observations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL,
+                provider TEXT NOT NULL, source TEXT NOT NULL,
+                remaining_percentage REAL, used INTEGER, size INTEGER,
+                reset_at TEXT, is_unlimited INTEGER NOT NULL DEFAULT 0,
+                raw_json TEXT NOT NULL DEFAULT '{}', observed_at TEXT NOT NULL,
+                window_label TEXT NOT NULL DEFAULT 'quota', wallet_usd REAL
+            );
+            CREATE TABLE schema_migrations (
+                version INTEGER PRIMARY KEY, name TEXT NOT NULL, applied_at TEXT NOT NULL
+            );
+            INSERT INTO schema_migrations (version, name, applied_at) VALUES
+                (1, 'initial_v1_schema', '2026-01-01T00:00:00Z'),
+                (2, 'add_bot_provider_config', '2026-01-01T00:00:00Z'),
+                (3, 'turn_journal_and_tool_policies', '2026-01-01T00:00:00Z'),
+                (4, 'background_jobs', '2026-01-01T00:00:00Z'),
+                (5, 'usage_meter_and_quota_observations', '2026-01-01T00:00:00Z'),
+                (6, 'bot_appearance_json', '2026-01-01T00:00:00Z'),
+                (7, 'mock_provider_to_open_ai_compat', '2026-01-01T00:00:00Z'),
+                (8, 'quota_window_label_and_wallet', '2026-01-01T00:00:00Z'),
+                (9, 'session_lifecycle', '2026-01-01T00:00:00Z'),
+                (10, 'session_kind_parent', '2026-01-01T00:00:00Z'),
+                (11, 'message_archive', '2026-01-01T00:00:00Z'),
+                (12, 'memory_pinned', '2026-01-01T00:00:00Z');
+            INSERT INTO bots (id, name, role, provider, model, base_url, system_prompt,
+                              is_primary, enabled_plugins_json, max_delegation_depth,
+                              provider_config_json, appearance_json, created_at, updated_at)
+            VALUES ('bot_keep', 'Keeper', 'primary', 'anthropic', 'm1', NULL, 'prompt', 1,
+                    '[]', 3, 'keep-provider-config', '{}',
+                    '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            INSERT INTO sessions (id, bot_id, title, created_at, updated_at)
+            VALUES ('sess_keep', 'bot_keep', 'Old chat', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            INSERT INTO messages (id, session_id, role, content_text, created_at)
+            VALUES ('msg_keep', 'sess_keep', 'user', 'hello v12', '2026-01-01T00:00:00Z');
+            INSERT INTO memories (id, bot_id, scope, kind, content, source_session_id, created_at, updated_at)
+            VALUES ('mem_keep', 'bot_keep', 'fact', 'fact', 'remembered', 'sess_keep',
+                    '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            INSERT INTO approvals (id, session_id, bot_id, kind, summary, payload_json, status, created_at)
+            VALUES ('apr_keep', 'sess_keep', 'bot_keep', 'shell_exec', 'run it', '{}', 'pending',
+                    '2026-01-01T00:00:00Z');
+            INSERT INTO events (session_id, kind, payload_json, created_at)
+            VALUES ('sess_keep', 'text_delta', '{}', '2026-01-01T00:00:00Z');
+            INSERT INTO plugin_kv (plugin_id, key, value_json, updated_at)
+            VALUES ('plug', 'k', 'v1', '2026-01-01T00:00:00Z');
+            INSERT INTO usage_records (session_id, bot_id, provider, model, prompt_tokens,
+                completion_tokens, cached_tokens, cache_creation_tokens, estimated_cost_usd,
+                cost_known, usage_estimated, meter_source, created_at)
+            VALUES ('sess_keep', 'bot_keep', 'OpenAiCompat', 'm', 1, 1, 0, 0, 0.1, 1, 0,
+                    'api_priced', '2026-01-01T00:00:00Z');
+            INSERT INTO turn_journal (turn_id, session_id, step_index, kind, payload_json, created_at)
+            VALUES ('turn_keep', 'sess_keep', 0, 'step', '{}', '2026-01-01T00:00:00Z');
+            INSERT INTO turns (turn_id, session_id, status, started_at)
+            VALUES ('turn_keep', 'sess_keep', 'running', '2026-01-01T00:00:00Z');
+            INSERT INTO tool_policies (id, bot_id, tool_name, scope, session_id, pattern, created_at)
+            VALUES ('pol_keep', 'bot_keep', 'shell_exec', 'session', 'sess_keep', 'cargo test',
+                    '2026-01-01T00:00:00Z');
+            INSERT INTO shell_jobs (job_id, session_id, bot_id, command, cwd, status,
+                output_path, sentinel_path, started_at)
+            VALUES ('job_keep', 'sess_keep', 'bot_keep', 'ls', '.', 'running', 'out', 'out.exit',
+                    '2026-01-01T00:00:00Z');
+            INSERT INTO usage_quota_observations (session_id, provider, source, observed_at)
+            VALUES ('sess_keep', 'CopilotSdk', 'copilot', '2026-01-01T00:00:00Z');
+            "#,
+        )
+        .unwrap();
+
+        run_migrations(&mut conn).unwrap();
+
+        // Bots are preserved, including provider config, and gain the
+        // compaction columns (null until the first compaction).
+        let (bot_name, provider_config): (String, String) = conn
+            .query_row(
+                "SELECT name, provider_config_json FROM bots WHERE id = 'bot_keep'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(bot_name, "Keeper");
+        assert_eq!(provider_config, "keep-provider-config");
+        let bot_columns = column_names(&conn, "bots");
+        for expected in ["compaction_summary", "compacted_up_to_message_id"] {
+            assert!(
+                bot_columns.iter().any(|c| c == expected),
+                "bots is missing {expected} after v13: {bot_columns:?}"
+            );
+        }
+
+        // The sessions table is gone; chat-keyed tables are wiped and rebuilt bot-keyed.
+        assert!(
+            column_names(&conn, "sessions").is_empty(),
+            "sessions table must be dropped by v13"
+        );
+        for table in [
+            "messages",
+            "memories",
+            "approvals",
+            "events",
+            "usage_records",
+            "shell_jobs",
+            "usage_quota_observations",
+            "turn_journal",
+            "turns",
+        ] {
+            let count: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, 0, "{table} must be wiped by v13");
+            let cols = column_names(&conn, table);
+            assert!(
+                !cols.iter().any(|c| c == "session_id"),
+                "{table} still has session_id after v13: {cols:?}"
+            );
+        }
+        let message_columns = column_names(&conn, "messages");
+        assert!(message_columns.iter().any(|c| c == "bot_id"));
+        let fts_columns = column_names(&conn, "messages_fts");
+        assert!(fts_columns.iter().any(|c| c == "bot_id"));
+        assert!(!fts_columns.iter().any(|c| c == "session_id"));
+
+        // Tool policies and plugin KV survive (policies lose only the
+        // obsolete per-session column).
+        let (tool_name, scope, pattern): (String, String, Option<String>) = conn
+            .query_row(
+                "SELECT tool_name, scope, pattern FROM tool_policies WHERE id = 'pol_keep'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(tool_name, "shell_exec");
+        assert_eq!(scope, "session");
+        assert_eq!(pattern.as_deref(), Some("cargo test"));
+        let kv_value: String = conn
+            .query_row(
+                "SELECT value_json FROM plugin_kv WHERE plugin_id = 'plug' AND key = 'k'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(kv_value, "v1");
+
+        let (latest, v13_name): (i64, String) = conn
+            .query_row(
+                "SELECT (SELECT MAX(version) FROM schema_migrations),
+                        (SELECT name FROM schema_migrations WHERE version = 13)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(latest, 13);
+        assert_eq!(v13_name, "bot_single_chat");
+
+        // Re-running is a no-op: preserved rows stay preserved.
+        run_migrations(&mut conn).unwrap();
+        let bot_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM bots WHERE id = 'bot_keep'", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(bot_count, 1);
     }
 }

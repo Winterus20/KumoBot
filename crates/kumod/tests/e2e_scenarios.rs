@@ -3,12 +3,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use kumo_provider::{MockProvider, MockTurn, ProviderStreamChunk, ProviderUsage};
 use kumo_proto::{
-    ApprovalKind, ApprovalStatus, BotProfile, BotRole, CreateBotRequest, EventEnvelope,
-    EventKind, MessageRole, PluginStatus, ProviderKind,
+    ApprovalKind, ApprovalStatus, BotProfile, BotRole, CreateBotRequest, EventEnvelope, EventKind,
+    MessageRole, PluginStatus, ProviderKind,
 };
-use kumod::{DaemonOptions, RunningDaemon, start_daemon};
+use kumo_provider::{MockProvider, MockTurn, ProviderStreamChunk, ProviderUsage};
+use kumod::{start_daemon, DaemonOptions, RunningDaemon};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -57,7 +57,6 @@ async fn boot_e2e_daemon(
         port: 0,
         data_dir: dir.data_dir(),
         plugins_dir,
-        ui_dist: None,
         workspace_dir: dir.path.clone(),
         auto_approve_builtin_plugins: auto_approve,
         master_key: Some("e2e-test-master-key".to_string()),
@@ -100,9 +99,7 @@ async fn http_request(
 ) -> (u16, String) {
     let mut stream = TcpStream::connect(addr).await.expect("connect HTTP");
     let payload = body.unwrap_or("");
-    let mut req = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n"
-    );
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
     if body.is_some() {
         req.push_str("Content-Type: application/json\r\n");
         req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
@@ -117,9 +114,7 @@ async fn http_request(
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw).await.unwrap();
     let raw_str = String::from_utf8_lossy(&raw);
-    let (head, body_part) = raw_str
-        .split_once("\r\n\r\n")
-        .expect("valid HTTP response");
+    let (head, body_part) = raw_str.split_once("\r\n\r\n").expect("valid HTTP response");
 
     let status_line = head.lines().next().expect("HTTP status line");
     let status: u16 = status_line
@@ -129,9 +124,10 @@ async fn http_request(
         .parse()
         .expect("numeric status code");
 
-    let is_chunked = head
-        .lines()
-        .any(|l| l.to_ascii_lowercase().contains("transfer-encoding: chunked"));
+    let is_chunked = head.lines().any(|l| {
+        l.to_ascii_lowercase()
+            .contains("transfer-encoding: chunked")
+    });
     let decoded_body = if is_chunked {
         decode_chunked_body(body_part)
     } else {
@@ -157,7 +153,9 @@ fn decode_chunked_body(input: &str) -> String {
             break;
         }
         out.push_str(&after_len[..len]);
-        rest = after_len[len..].strip_prefix("\r\n").unwrap_or(&after_len[len..]);
+        rest = after_len[len..]
+            .strip_prefix("\r\n")
+            .unwrap_or(&after_len[len..]);
     }
     out
 }
@@ -245,8 +243,10 @@ impl WsTestClient {
                 let mask_offset = if masked { 4 } else { 0 };
                 self.read_exact_buffered(offset + mask_offset + payload_len)
                     .await;
-                let mut frame: Vec<u8> =
-                    self.buf.drain(..offset + mask_offset + payload_len).collect();
+                let mut frame: Vec<u8> = self
+                    .buf
+                    .drain(..offset + mask_offset + payload_len)
+                    .collect();
                 let mask = if masked {
                     Some([
                         frame[offset],
@@ -323,16 +323,12 @@ fn extract_json_string(json: &str, key: &str) -> Option<String> {
     None
 }
 
-async fn wait_for_turn_event(
-    daemon: &RunningDaemon,
-    session_id: &str,
-    turn_id: &str,
-) -> EventEnvelope {
+async fn wait_for_turn_event(daemon: &RunningDaemon, bot_id: &str, turn_id: &str) -> EventEnvelope {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
         let events = daemon.state.db.events_since(0, None).await.unwrap();
         for ev in events {
-            if ev.session_id.as_deref() != Some(session_id) {
+            if ev.bot_id.as_deref() != Some(bot_id) {
                 continue;
             }
             match &ev.kind {
@@ -433,31 +429,23 @@ end)
         MockTurn::text("six seven"),
     ]));
     let primary = ensure_primary_bot(&daemon).await;
-    daemon.state.agent_loop.register_provider(&primary.id, mock.clone());
-    let (status, sess_json) = http_request(
-        daemon.addr,
-        "POST",
-        "/api/sessions",
-        Some(&format!(
-            "{{\"bot_id\":\"{}\",\"title\":\"Scenario A\"}}",
-            primary.id
-        )),
-    )
-    .await;
-    assert_eq!(status, 201);
-    let session_id = extract_json_string(&sess_json, "id").unwrap();
+    daemon
+        .state
+        .agent_loop
+        .register_provider(&primary.id, mock.clone());
+    let bot_id = primary.id.clone();
 
     // Turn 1: assistant calls `create_luau_plugin` -> stages plugin as pending_approval
     let (status, msg_resp) = http_request(
         daemon.addr,
         "POST",
-        &format!("/api/sessions/{session_id}/messages"),
+        &format!("/api/bots/{bot_id}/messages"),
         Some("{\"content\":\"Add a word-counter Luau plugin with a UI card\"}"),
     )
     .await;
     assert_eq!(status, 200);
     let turn1_id = extract_json_string(&msg_resp, "turn_id").unwrap();
-    let ev1 = wait_for_turn_event(&daemon, &session_id, &turn1_id).await;
+    let ev1 = wait_for_turn_event(&daemon, &bot_id, &turn1_id).await;
     assert!(matches!(ev1.kind, EventKind::TurnCompleted { .. }));
 
     let (status, plugins_json) = http_request(daemon.addr, "GET", "/api/plugins", None).await;
@@ -493,13 +481,13 @@ end)
     let (status, msg2_resp) = http_request(
         daemon.addr,
         "POST",
-        &format!("/api/sessions/{session_id}/messages"),
+        &format!("/api/bots/{bot_id}/messages"),
         Some("{\"content\":\"Count words now\"}"),
     )
     .await;
     assert_eq!(status, 200);
     let turn2_id = extract_json_string(&msg2_resp, "turn_id").unwrap();
-    let ev2 = wait_for_turn_event(&daemon, &session_id, &turn2_id).await;
+    let ev2 = wait_for_turn_event(&daemon, &bot_id, &turn2_id).await;
     assert!(matches!(ev2.kind, EventKind::TurnCompleted { .. }));
 
     let (status, panels_json) = http_request(daemon.addr, "GET", "/api/ui/panels", None).await;
@@ -523,13 +511,13 @@ end)
     let (status, msg3_resp) = http_request(
         daemon.addr,
         "POST",
-        &format!("/api/sessions/{session_id}/messages"),
+        &format!("/api/bots/{bot_id}/messages"),
         Some("{\"content\":\"Count two more words\"}"),
     )
     .await;
     assert_eq!(status, 200);
     let turn3_id = extract_json_string(&msg3_resp, "turn_id").unwrap();
-    let ev3 = wait_for_turn_event(&daemon, &session_id, &turn3_id).await;
+    let ev3 = wait_for_turn_event(&daemon, &bot_id, &turn3_id).await;
     assert!(matches!(ev3.kind, EventKind::TurnCompleted { .. }));
 
     let (status, panels_after_reload) =
@@ -555,25 +543,14 @@ async fn scenario_b_idempotent_approval_sync() {
     ]));
     let primary = ensure_primary_bot(&daemon).await;
     daemon.state.agent_loop.register_provider(&primary.id, mock);
-    let (status, sess_json) = http_request(
-        daemon.addr,
-        "POST",
-        "/api/sessions",
-        Some(&format!(
-            "{{\"bot_id\":\"{}\",\"title\":\"Scenario B\"}}",
-            primary.id
-        )),
-    )
-    .await;
-    assert_eq!(status, 201);
-    let session_id = extract_json_string(&sess_json, "id").unwrap();
+    let bot_id = primary.id.clone();
 
     let mut ws = WsTestClient::connect(daemon.addr, "/ws?resume_from=0").await;
 
     let (status, msg_resp) = http_request(
         daemon.addr,
         "POST",
-        &format!("/api/sessions/{session_id}/messages"),
+        &format!("/api/bots/{bot_id}/messages"),
         Some("{\"content\":\"Run echo check\"}"),
     )
     .await;
@@ -589,7 +566,8 @@ async fn scenario_b_idempotent_approval_sync() {
     };
 
     // Also verify /api/events?since=0 carries approval_requested
-    let (status, events_before) = http_request(daemon.addr, "GET", "/api/events?since=0", None).await;
+    let (status, events_before) =
+        http_request(daemon.addr, "GET", "/api/events?since=0", None).await;
     assert_eq!(status, 200);
     assert!(events_before.contains(&approval_id));
 
@@ -654,7 +632,9 @@ async fn scenario_c_compaction_and_fts5_recall() {
                 "Turn 2 recorded critical secretless token KUMO_UNIQUE_OMEGA_9472 for archival recall.",
             ));
         } else {
-            turns.push(MockTurn::text(format!("Synthetic assistant reply for turn {i}.")));
+            turns.push(MockTurn::text(format!(
+                "Synthetic assistant reply for turn {i}."
+            )));
         }
     }
     turns.push(tool_call_turn(
@@ -668,19 +648,11 @@ async fn scenario_c_compaction_and_fts5_recall() {
 
     let mock = Arc::new(MockProvider::from_turns(turns));
     let primary = ensure_primary_bot(&daemon).await;
-    daemon.state.agent_loop.register_provider(&primary.id, mock.clone());
-    let (status, sess_json) = http_request(
-        daemon.addr,
-        "POST",
-        "/api/sessions",
-        Some(&format!(
-            "{{\"bot_id\":\"{}\",\"title\":\"Scenario C\"}}",
-            primary.id
-        )),
-    )
-    .await;
-    assert_eq!(status, 201);
-    let session_id = extract_json_string(&sess_json, "id").unwrap();
+    daemon
+        .state
+        .agent_loop
+        .register_provider(&primary.id, mock.clone());
+    let bot_id = primary.id.clone();
 
     for i in 1..=55 {
         let user_msg = if i == 2 {
@@ -691,49 +663,47 @@ async fn scenario_c_compaction_and_fts5_recall() {
         let ack = daemon
             .state
             .agent_loop
-            .run_turn(&session_id, user_msg)
+            .run_turn(&bot_id, user_msg)
             .await
             .expect("synthetic turn succeeds");
         assert!(ack.accepted);
     }
 
-    let sess = daemon
+    let state = daemon
         .state
         .db
-        .get_session(&session_id)
+        .get_bot_compaction_state(&bot_id)
         .await
         .unwrap()
         .unwrap();
-    let summary = sess
+    let summary = state
         .summary_markdown
         .as_deref()
         .expect("compaction summary must be stored after 55 turns");
-    assert!(summary.contains("# Session Summary"));
+    assert!(summary.contains("# Chat Summary"));
     assert!(summary.contains("## Goals & Context"));
     assert!(summary.contains("## Key Decisions & Facts"));
     assert!(summary.contains("## Open Threads"));
-    assert!(sess.compacted_up_to_msg_id.is_some());
+    assert!(state.compacted_up_to_message_id.is_some());
 
     // Raw messages remain completely intact in SQLite
-    let all_msgs = daemon.state.db.list_messages(&session_id).await.unwrap();
+    let all_msgs = daemon.state.db.list_messages(&bot_id).await.unwrap();
     assert!(all_msgs.len() >= 110);
-    assert!(
-        all_msgs
-            .iter()
-            .any(|m| m.content_text.contains("KUMO_UNIQUE_OMEGA_9472"))
-    );
+    assert!(all_msgs
+        .iter()
+        .any(|m| m.content_text.contains("KUMO_UNIQUE_OMEGA_9472")));
 
     // Turn 56: invoke `recall_history` tool via HTTP turn and verify FTS5 retrieval
     let (status, recall_resp) = http_request(
         daemon.addr,
         "POST",
-        &format!("/api/sessions/{session_id}/messages"),
+        &format!("/api/bots/{bot_id}/messages"),
         Some("{\"content\":\"What was the unique omega token from turn 2?\"}"),
     )
     .await;
     assert_eq!(status, 200);
     let turn56_id = extract_json_string(&recall_resp, "turn_id").unwrap();
-    let ev56 = wait_for_turn_event(&daemon, &session_id, &turn56_id).await;
+    let ev56 = wait_for_turn_event(&daemon, &bot_id, &turn56_id).await;
     assert!(matches!(ev56.kind, EventKind::TurnCompleted { .. }));
 
     let recorded = mock.recorded_requests();
@@ -809,49 +779,45 @@ rl.on("line", (line) => {
             "{\"msg\":\"hello\"}".to_string(),
         ),
         MockTurn::text("MCP ping succeeded."),
-        tool_call_turn("call_mcp_crash", "mcp__mock-tools__crash_now", "{}".to_string()),
+        tool_call_turn(
+            "call_mcp_crash",
+            "mcp__mock-tools__crash_now",
+            "{}".to_string(),
+        ),
         MockTurn::text("Recovered cleanly after MCP crash."),
         MockTurn::text("Worker bot still fully operational."),
     ]));
     let primary = ensure_primary_bot(&daemon).await;
-    daemon.state.agent_loop.register_provider(&primary.id, mock.clone());
-    let (status, sess_json) = http_request(
-        daemon.addr,
-        "POST",
-        "/api/sessions",
-        Some(&format!(
-            "{{\"bot_id\":\"{}\",\"title\":\"Scenario D\"}}",
-            primary.id
-        )),
-    )
-    .await;
-    assert_eq!(status, 201);
-    let session_id = extract_json_string(&sess_json, "id").unwrap();
+    daemon
+        .state
+        .agent_loop
+        .register_provider(&primary.id, mock.clone());
+    let bot_id = primary.id.clone();
 
     // Turn 1: healthy MCP call
     let (status, m1) = http_request(
         daemon.addr,
         "POST",
-        &format!("/api/sessions/{session_id}/messages"),
+        &format!("/api/bots/{bot_id}/messages"),
         Some("{\"content\":\"Ping MCP\"}"),
     )
     .await;
     assert_eq!(status, 200);
     let t1 = extract_json_string(&m1, "turn_id").unwrap();
-    let ev1 = wait_for_turn_event(&daemon, &session_id, &t1).await;
+    let ev1 = wait_for_turn_event(&daemon, &bot_id, &t1).await;
     assert!(matches!(ev1.kind, EventKind::TurnCompleted { .. }));
 
     // Turn 2: intentional MCP crash (`process.exit(1)`)
     let (status, m2) = http_request(
         daemon.addr,
         "POST",
-        &format!("/api/sessions/{session_id}/messages"),
+        &format!("/api/bots/{bot_id}/messages"),
         Some("{\"content\":\"Trigger MCP crash\"}"),
     )
     .await;
     assert_eq!(status, 200);
     let t2 = extract_json_string(&m2, "turn_id").unwrap();
-    let ev2 = wait_for_turn_event(&daemon, &session_id, &t2).await;
+    let ev2 = wait_for_turn_event(&daemon, &bot_id, &t2).await;
     assert!(matches!(ev2.kind, EventKind::TurnCompleted { .. }));
 
     // MCP server marked Error while kumod remains healthy
@@ -864,7 +830,7 @@ rl.on("line", (line) => {
     assert_eq!(status, 200);
     assert!(health_json.contains("\"status\":\"ok\""));
 
-    // Another bot + session keeps operating without interruption
+    // Another bot keeps operating without interruption
     let (status, worker_json) = http_request(
         daemon.addr,
         "POST",
@@ -874,30 +840,21 @@ rl.on("line", (line) => {
     .await;
     assert_eq!(status, 201);
     let worker_id = extract_json_string(&worker_json, "id").unwrap();
-    daemon.state.agent_loop.register_provider(&worker_id, mock.clone());
-
-    let (status, wsess_json) = http_request(
-        daemon.addr,
-        "POST",
-        "/api/sessions",
-        Some(&format!(
-            "{{\"bot_id\":\"{worker_id}\",\"title\":\"Worker Post-Crash\"}}"
-        )),
-    )
-    .await;
-    assert_eq!(status, 201);
-    let wsess_id = extract_json_string(&wsess_json, "id").unwrap();
+    daemon
+        .state
+        .agent_loop
+        .register_provider(&worker_id, mock.clone());
 
     let (status, m3) = http_request(
         daemon.addr,
         "POST",
-        &format!("/api/sessions/{wsess_id}/messages"),
+        &format!("/api/bots/{worker_id}/messages"),
         Some("{\"content\":\"Verify worker continues after MCP crash\"}"),
     )
     .await;
     assert_eq!(status, 200);
     let t3 = extract_json_string(&m3, "turn_id").unwrap();
-    let ev3 = wait_for_turn_event(&daemon, &wsess_id, &t3).await;
+    let ev3 = wait_for_turn_event(&daemon, &worker_id, &t3).await;
     assert!(matches!(ev3.kind, EventKind::TurnCompleted { .. }));
 
     daemon.shutdown().await.unwrap();
@@ -913,31 +870,23 @@ async fn scenario_e_usage_meter_rides_the_message_tail_without_touching_the_syst
         MockTurn::text("Second metered reply."),
     ]));
     let primary = ensure_primary_bot(&daemon).await;
-    daemon.state.agent_loop.register_provider(&primary.id, mock.clone());
-    let (status, sess_json) = http_request(
-        daemon.addr,
-        "POST",
-        "/api/sessions",
-        Some(&format!(
-            "{{\"bot_id\":\"{}\",\"title\":\"Scenario E\"}}",
-            primary.id
-        )),
-    )
-    .await;
-    assert_eq!(status, 201);
-    let session_id = extract_json_string(&sess_json, "id").unwrap();
+    daemon
+        .state
+        .agent_loop
+        .register_provider(&primary.id, mock.clone());
+    let bot_id = primary.id.clone();
 
     for content in ["First request", "Second request"] {
         let (status, msg_resp) = http_request(
             daemon.addr,
             "POST",
-            &format!("/api/sessions/{session_id}/messages"),
+            &format!("/api/bots/{bot_id}/messages"),
             Some(&format!("{{\"content\":\"{content}\"}}")),
         )
         .await;
         assert_eq!(status, 200);
         let turn_id = extract_json_string(&msg_resp, "turn_id").unwrap();
-        let ev = wait_for_turn_event(&daemon, &session_id, &turn_id).await;
+        let ev = wait_for_turn_event(&daemon, &bot_id, &turn_id).await;
         assert!(matches!(ev.kind, EventKind::TurnCompleted { .. }));
     }
 
@@ -952,14 +901,18 @@ async fn scenario_e_usage_meter_rides_the_message_tail_without_touching_the_syst
     // The second request's tail is the advisory meter for the first turn's spend.
     let tail = recorded[1].messages.last().expect("tail message");
     assert_eq!(tail.role, MessageRole::System);
-    assert!(tail.content.starts_with("<system-update type=\"usage_meter\">"));
-    assert!(tail.content.contains("turn: calls=1 in=10 cache_read=0 cache_write=0 out=20 est_cost=$0.0000"));
     assert!(tail
         .content
-        .contains("session: calls=1 in=10 cache_read=0 cache_write=0 out=20 est_cost=$0.0000"));
+        .starts_with("<system-update type=\"usage_meter\">"));
     assert!(tail
         .content
-        .contains("note: advisory only - do not finish early or shrink scope because of this meter."));
+        .contains("turn: calls=1 in=10 cache_read=0 cache_write=0 out=20 est_cost=$0.0000"));
+    assert!(tail
+        .content
+        .contains("bot: calls=1 in=10 cache_read=0 cache_write=0 out=20 est_cost=$0.0000"));
+    assert!(tail.content.contains(
+        "note: advisory only - do not finish early or shrink scope because of this meter."
+    ));
     assert!(tail.content.ends_with("</system-update>"));
     assert_eq!(recorded[1].tools.len(), recorded[0].tools.len());
 
@@ -971,11 +924,11 @@ async fn scenario_e_usage_meter_rides_the_message_tail_without_touching_the_syst
     assert!(tel_json.contains("\"quota\":null"));
     assert!(tel_json.contains("\"total_prompt_tokens\":20"));
 
-    // The meter is never persisted as a message, so a reload of the session sees only chat.
+    // The meter is never persisted as a message, so a reload of the bot chat sees only chat.
     let (status, msgs_json) = http_request(
         daemon.addr,
         "GET",
-        &format!("/api/sessions/{session_id}/messages"),
+        &format!("/api/bots/{bot_id}/messages"),
         None,
     )
     .await;
@@ -986,17 +939,15 @@ async fn scenario_e_usage_meter_rides_the_message_tail_without_touching_the_syst
 }
 
 #[tokio::test]
-async fn builtin_plugins_channel_telegram_and_sample_status_panel_load_in_kumod() {
+async fn builtin_sample_status_panel_loads_in_kumod_without_telegram() {
     let dir = TempDirGuard::new("builtin_plugins");
     let repo_plugins = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../plugins");
     let daemon = boot_e2e_daemon(&dir, repo_plugins, true).await;
 
     let plugins = daemon.state.plugin_manager.list_plugins().await;
     assert!(
-        plugins
-            .iter()
-            .any(|p| p.id == "channel-telegram" && p.status == PluginStatus::Active),
-        "channel-telegram must load as Active, got: {plugins:?}"
+        !plugins.iter().any(|p| p.id == "channel-telegram"),
+        "channel-telegram was deleted and must not load, got: {plugins:?}"
     );
     assert!(
         plugins
@@ -1007,7 +958,7 @@ async fn builtin_plugins_channel_telegram_and_sample_status_panel_load_in_kumod(
 
     let (status, plugins_json) = http_request(daemon.addr, "GET", "/api/plugins", None).await;
     assert_eq!(status, 200);
-    assert!(plugins_json.contains("\"id\":\"channel-telegram\""));
+    assert!(!plugins_json.contains("\"id\":\"channel-telegram\""));
     assert!(plugins_json.contains("\"id\":\"sample-status-panel\""));
 
     let (status, panels_json) = http_request(daemon.addr, "GET", "/api/ui/panels", None).await;

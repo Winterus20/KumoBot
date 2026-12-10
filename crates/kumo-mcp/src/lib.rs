@@ -4,7 +4,7 @@ mod client;
 mod manager;
 
 pub use client::{McpCallOutput, McpClient};
-pub use manager::{McpManager, McpServerScope, format_mcp_tool_name};
+pub use manager::{format_mcp_tool_name, McpManager, McpServerScope};
 
 use kumo_proto::McpServerStatus;
 use thiserror::Error;
@@ -147,7 +147,9 @@ rl.on("line", (line) => {
     async fn mcp_handshake_tools_list_call_and_crash_isolation() {
         let manager = McpManager::with_timeout(Duration::from_secs(5));
 
-        let srv_a = manager.add_or_update_server(node_mock_config("alpha")).await;
+        let srv_a = manager
+            .add_or_update_server(node_mock_config("alpha"))
+            .await;
         assert_eq!(srv_a.status, McpServerStatus::Connected);
         assert_eq!(srv_a.tools.len(), 2);
 

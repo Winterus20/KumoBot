@@ -9,7 +9,12 @@ use kumo_proto::{AcpPreset, BotRole, ProviderKind, WireProtocol};
 #[command(name = "kumo", version, about = "KumoBot CLI client for kumod")]
 struct Cli {
     /// Base URL of the running kumod daemon.
-    #[arg(long, env = "KUMO_URL", default_value = "http://127.0.0.1:8787", global = true)]
+    #[arg(
+        long,
+        env = "KUMO_URL",
+        default_value = "http://127.0.0.1:8787",
+        global = true
+    )]
     url: String,
 
     /// Emit raw JSON instead of formatted tables/text.
@@ -55,21 +60,12 @@ enum Commands {
 
 #[derive(Debug, Args)]
 struct ChatArgs {
-    /// Existing session ID to continue (creates a new session if omitted).
-    #[arg(long, short)]
-    session: Option<String>,
-    /// Continue the most recently updated session instead of creating a new one.
-    #[arg(long, conflicts_with = "session")]
-    r#continue: bool,
-    /// Print existing session messages before sending or entering REPL.
+    /// Print existing bot messages before sending or entering REPL.
     #[arg(long)]
     history: bool,
-    /// Target bot ID (defaults to the Primary Bot).
+    /// Bot ID or bot name to chat with (defaults to the Primary Bot, then the first bot).
     #[arg(long, short)]
     bot: Option<String>,
-    /// Optional title when creating a new session.
-    #[arg(long)]
-    title: Option<String>,
     /// Single message to send non-interactively; if omitted, enters interactive REPL.
     #[arg(long, short)]
     message: Option<String>,
@@ -326,34 +322,35 @@ mod tests {
         assert!(Cli::try_parse_from(["kumo", "vault", "list"]).is_ok());
         assert!(Cli::try_parse_from(["kumo", "vault", "set", "openai_api_key", "sk-test"]).is_ok());
         assert!(Cli::try_parse_from(["kumo", "chat", "--message", "hello"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["kumo", "chat", "--bot", "Coder", "--message", "hello"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["kumo", "chat", "-b", "bot_1"]).is_ok());
+        // Removed bot-model flags must stay rejected.
+        assert!(Cli::try_parse_from(["kumo", "chat", "--session", "sess_1"]).is_err());
+        assert!(Cli::try_parse_from(["kumo", "chat", "-s", "sess_1"]).is_err());
+        assert!(Cli::try_parse_from(["kumo", "chat", "--continue"]).is_err());
+        assert!(Cli::try_parse_from(["kumo", "chat", "--title", "x"]).is_err());
         assert!(Cli::try_parse_from(["kumo", "providers", "list"]).is_ok());
         assert!(
-            Cli::try_parse_from([
-                "kumo",
-                "providers",
-                "test",
-                "--provider",
-                "token_harbor"
-            ])
-            .is_ok()
+            Cli::try_parse_from(["kumo", "providers", "test", "--provider", "token_harbor"])
+                .is_ok()
         );
-        assert!(
-            Cli::try_parse_from([
-                "kumo",
-                "bots",
-                "create",
-                "--name",
-                "OC",
-                "--provider",
-                "acp_external",
-                "--acp-preset",
-                "opencode",
-                "--model",
-                "auto",
-                "--system-prompt",
-                "OpenCode worker"
-            ])
-            .is_ok()
-        );
+        assert!(Cli::try_parse_from([
+            "kumo",
+            "bots",
+            "create",
+            "--name",
+            "OC",
+            "--provider",
+            "acp_external",
+            "--acp-preset",
+            "opencode",
+            "--model",
+            "auto",
+            "--system-prompt",
+            "OpenCode worker"
+        ])
+        .is_ok());
     }
 }

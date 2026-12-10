@@ -117,10 +117,15 @@ pub(crate) fn classify_vendor_error(vendor_type: &str, message: &str) -> Provide
         "rate_limit_error" | "rate_limit_exceeded" | "rate_limited" | "too_many_requests" => {
             ProviderErrorClass::RateLimited
         }
-        "overloaded_error" | "server_error" | "api_error" | "internal_error" | "internal_server_error"
-        | "timeout_error" | "service_unavailable" | "unavailable" | "server_is_overloaded" => {
-            ProviderErrorClass::Retryable
-        }
+        "overloaded_error"
+        | "server_error"
+        | "api_error"
+        | "internal_error"
+        | "internal_server_error"
+        | "timeout_error"
+        | "service_unavailable"
+        | "unavailable"
+        | "server_is_overloaded" => ProviderErrorClass::Retryable,
         "authentication_error" | "permission_error" | "invalid_api_key" | "unauthorized" => {
             ProviderErrorClass::Auth
         }
@@ -508,9 +513,8 @@ impl StreamAccumulator {
                 let arguments = if b.arguments_raw.trim().is_empty() {
                     serde_json::json!({})
                 } else {
-                    serde_json::from_str(&b.arguments_raw).unwrap_or_else(|_| {
-                        serde_json::Value::String(b.arguments_raw.clone())
-                    })
+                    serde_json::from_str(&b.arguments_raw)
+                        .unwrap_or_else(|_| serde_json::Value::String(b.arguments_raw.clone()))
                 };
                 ToolCallDto {
                     id,
@@ -563,7 +567,10 @@ mod tests {
     fn retry_after_parses_seconds_http_date_and_rejects_garbage() {
         assert_eq!(parse_retry_after_value("2"), Some(Duration::from_secs(2)));
         assert_eq!(parse_retry_after_value(" 0 "), Some(Duration::ZERO));
-        assert_eq!(parse_retry_after_value("1.5"), Some(Duration::from_millis(1500)));
+        assert_eq!(
+            parse_retry_after_value("1.5"),
+            Some(Duration::from_millis(1500))
+        );
         assert_eq!(parse_retry_after_value("soon"), None);
         assert_eq!(parse_retry_after_value(""), None);
         assert_eq!(parse_retry_after_value("-3"), None);
@@ -624,22 +631,53 @@ mod tests {
 
     #[test]
     fn http_400_without_context_phrasing_is_terminal() {
-        let err = http_error(400, r#"{"error":{"message":"invalid 'tools' field"}}"#, None);
+        let err = http_error(
+            400,
+            r#"{"error":{"message":"invalid 'tools' field"}}"#,
+            None,
+        );
         assert_eq!(err.class(), ProviderErrorClass::Terminal);
         assert_eq!(err.status(), Some(400));
     }
 
     #[test]
     fn status_matrix_matches_retry_policy() {
-        assert_eq!(http_error(408, "timeout", None).class(), ProviderErrorClass::Retryable);
-        assert_eq!(http_error(409, "conflict", None).class(), ProviderErrorClass::Retryable);
-        assert_eq!(http_error(500, "boom", None).class(), ProviderErrorClass::Retryable);
-        assert_eq!(http_error(502, "bad gw", None).class(), ProviderErrorClass::Retryable);
-        assert_eq!(http_error(503, "unavailable", None).class(), ProviderErrorClass::Retryable);
-        assert_eq!(http_error(529, "overloaded", None).class(), ProviderErrorClass::Retryable);
-        assert_eq!(http_error(401, "bad key", None).class(), ProviderErrorClass::Auth);
-        assert_eq!(http_error(403, "forbidden", None).class(), ProviderErrorClass::Auth);
-        assert_eq!(http_error(404, "no such model", None).class(), ProviderErrorClass::Terminal);
+        assert_eq!(
+            http_error(408, "timeout", None).class(),
+            ProviderErrorClass::Retryable
+        );
+        assert_eq!(
+            http_error(409, "conflict", None).class(),
+            ProviderErrorClass::Retryable
+        );
+        assert_eq!(
+            http_error(500, "boom", None).class(),
+            ProviderErrorClass::Retryable
+        );
+        assert_eq!(
+            http_error(502, "bad gw", None).class(),
+            ProviderErrorClass::Retryable
+        );
+        assert_eq!(
+            http_error(503, "unavailable", None).class(),
+            ProviderErrorClass::Retryable
+        );
+        assert_eq!(
+            http_error(529, "overloaded", None).class(),
+            ProviderErrorClass::Retryable
+        );
+        assert_eq!(
+            http_error(401, "bad key", None).class(),
+            ProviderErrorClass::Auth
+        );
+        assert_eq!(
+            http_error(403, "forbidden", None).class(),
+            ProviderErrorClass::Auth
+        );
+        assert_eq!(
+            http_error(404, "no such model", None).class(),
+            ProviderErrorClass::Terminal
+        );
         assert!(ProviderErrorClass::Retryable.is_retryable());
         assert!(ProviderErrorClass::RateLimited.is_retryable());
         assert!(!ProviderErrorClass::ContextOverflow.is_retryable());
@@ -656,7 +694,10 @@ mod tests {
             ("rate_limit_exceeded", ProviderErrorClass::RateLimited),
             ("authentication_error", ProviderErrorClass::Auth),
             ("permission_error", ProviderErrorClass::Auth),
-            ("context_length_exceeded", ProviderErrorClass::ContextOverflow),
+            (
+                "context_length_exceeded",
+                ProviderErrorClass::ContextOverflow,
+            ),
             ("invalid_request_error", ProviderErrorClass::Terminal),
         ];
         for (vendor, expected) in cases {
@@ -685,7 +726,10 @@ mod tests {
 
     #[test]
     fn transport_parse_and_truncation_errors_are_retryable() {
-        assert_eq!(ProviderError::SseParse("bad frame".into()).class(), ProviderErrorClass::Retryable);
+        assert_eq!(
+            ProviderError::SseParse("bad frame".into()).class(),
+            ProviderErrorClass::Retryable
+        );
         assert_eq!(
             ProviderError::truncated_stream("ended early").class(),
             ProviderErrorClass::Retryable
@@ -755,7 +799,11 @@ mod tests {
             description: "Read a file".into(),
             input_schema: serde_json::json!({"type":"object"}),
         });
-        assert_ne!(req, ProviderRequest::default(), "PartialEq must see tool_choice");
+        assert_ne!(
+            req,
+            ProviderRequest::default(),
+            "PartialEq must see tool_choice"
+        );
         let wire = serde_json::to_string(&req).unwrap();
         assert!(wire.contains("\"tool_choice\":\"none\""), "{wire}");
         let back: ProviderRequest = serde_json::from_str(&wire).unwrap();

@@ -25,10 +25,6 @@ struct KumodArgs {
     #[arg(long, env = "KUMO_PLUGINS_DIR", default_value = "./plugins")]
     plugins_dir: PathBuf,
 
-    /// Static frontend build directory (`apps/kumo-ui/dist`) served with SPA fallback.
-    #[arg(long, env = "KUMO_UI_DIST", default_value = "./apps/kumo-ui/dist")]
-    ui_dist: PathBuf,
-
     /// Workspace root directory used by built-in file/shell tools.
     #[arg(long, env = "KUMO_WORKSPACE_DIR", default_value = ".")]
     workspace_dir: PathBuf,
@@ -79,11 +75,11 @@ struct KumodArgs {
     #[arg(long, env = "KUMO_SHUTDOWN_GRACE_SECS", default_value_t = 10)]
     shutdown_grace_secs: u64,
 
-    /// Advisory USD budget for the per-session usage meter (never enforced or blocking).
+    /// Advisory USD budget for the per-bot usage meter (never enforced or blocking).
     #[arg(long, env = "KUMO_USAGE_BUDGET_USD")]
     usage_budget_usd: Option<f64>,
 
-    /// Advisory token budget for the per-session usage meter (never enforced or blocking).
+    /// Advisory token budget for the per-bot usage meter (never enforced or blocking).
     #[arg(long, env = "KUMO_USAGE_BUDGET_TOKENS")]
     usage_budget_tokens: Option<u64>,
 
@@ -107,7 +103,6 @@ async fn main() -> Result<()> {
         port: args.port,
         data_dir: args.data_dir,
         plugins_dir: args.plugins_dir,
-        ui_dist: Some(args.ui_dist),
         workspace_dir: args.workspace_dir,
         auto_approve_builtin_plugins: true,
         master_key: None,
@@ -157,15 +152,12 @@ mod tests {
             "./var/data",
             "--plugins-dir",
             "./var/plugins",
-            "--ui-dist",
-            "./var/dist",
         ])
         .unwrap();
         assert_eq!(custom.host, "0.0.0.0");
         assert_eq!(custom.port, 9000);
         assert_eq!(custom.data_dir, PathBuf::from("./var/data"));
         assert_eq!(custom.plugins_dir, PathBuf::from("./var/plugins"));
-        assert_eq!(custom.ui_dist, PathBuf::from("./var/dist"));
         // Usage-meter flags default to on/off as documented.
         assert!(default_args.usage_budget_usd.is_none());
         assert!(default_args.usage_budget_tokens.is_none());
@@ -313,8 +305,7 @@ mod tests {
             port: args.port,
             data_dir: args.data_dir,
             plugins_dir: args.plugins_dir,
-            ui_dist: Some(args.ui_dist),
-            workspace_dir: args.workspace_dir,
+                workspace_dir: args.workspace_dir,
             auto_approve_builtin_plugins: true,
             master_key: None,
             max_iterations: args.max_iterations,

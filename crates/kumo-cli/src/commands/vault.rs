@@ -1,12 +1,16 @@
 use std::io::{self, Write};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use kumo_proto::SetVaultKeyRequest;
 
-use crate::VaultCmd;
 use crate::client::KumoHttpClient;
+use crate::VaultCmd;
 
-pub(crate) async fn handle_vault(client: &KumoHttpClient, as_json: bool, action: VaultCmd) -> Result<()> {
+pub(crate) async fn handle_vault(
+    client: &KumoHttpClient,
+    as_json: bool,
+    action: VaultCmd,
+) -> Result<()> {
     match action {
         VaultCmd::List => {
             let keys = client.list_vault_keys().await?;

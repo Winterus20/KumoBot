@@ -10,13 +10,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
-use kumo_proto::{
-    AcpPreset, ApprovalKind, ApprovalStatus, ProviderConfig, ProviderModelInfo,
-};
-use serde_json::{Value, json};
+use kumo_proto::{AcpPreset, ApprovalKind, ApprovalStatus, ProviderConfig, ProviderModelInfo};
+use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, Command};
-use tokio::sync::{Mutex, Notify, oneshot};
+use tokio::sync::{oneshot, Mutex, Notify};
 use tokio::task::JoinHandle;
 use tracing::{debug, warn};
 
@@ -46,7 +44,6 @@ pub struct AcpSessionInfo {
 #[derive(Clone)]
 pub struct AcpPermissionContext {
     pub approval_gate: ApprovalGate,
-    pub session_id: String,
     pub bot_id: String,
     pub timeout: Duration,
 }
@@ -61,27 +58,29 @@ pub fn build_acp_command(
 ) -> ExternalResult<(PathBuf, Vec<String>)> {
     match preset {
         AcpPreset::OpenCode => {
-            let bin = resolve_cli_binary("opencode").ok_or_else(|| {
-                ExternalError::ProcessFailed {
+            let bin =
+                resolve_cli_binary("opencode").ok_or_else(|| ExternalError::ProcessFailed {
                     code: None,
                     message: "opencode CLI not found on PATH".to_string(),
-                }
-            })?;
+                })?;
             Ok((bin, vec!["acp".to_string()]))
         }
         AcpPreset::Antigravity => {
-            let bin = resolve_cli_binary("agy").ok_or_else(|| {
-                ExternalError::ProcessFailed {
-                    code: None,
-                    message: "agy CLI (Antigravity) not found on PATH".to_string(),
-                }
+            let bin = resolve_cli_binary("agy").ok_or_else(|| ExternalError::ProcessFailed {
+                code: None,
+                message: "agy CLI (Antigravity) not found on PATH".to_string(),
             })?;
             let mut args = vec!["acp".to_string()];
             if let Some(c) = cfg {
                 if c.acp_sandbox == Some(true) {
                     args.push("--sandbox".to_string());
                 }
-                if let Some(agent) = c.acp_agent.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some(agent) = c
+                    .acp_agent
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
                     args.push("--agent".to_string());
                     args.push(agent.to_string());
                 }
@@ -93,21 +92,15 @@ pub fn build_acp_command(
                 .and_then(|c| c.acp_command.as_deref())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    ExternalError::ProcessFailed {
-                        code: None,
-                        message: "custom ACP preset requires provider_config.acp_command".to_string(),
-                    }
-                })?;
-            let bin = resolve_cli_binary(cmd_name).ok_or_else(|| {
-                ExternalError::ProcessFailed {
+                .ok_or_else(|| ExternalError::ProcessFailed {
                     code: None,
-                    message: format!("custom ACP command '{cmd_name}' not found on PATH"),
-                }
+                    message: "custom ACP preset requires provider_config.acp_command".to_string(),
+                })?;
+            let bin = resolve_cli_binary(cmd_name).ok_or_else(|| ExternalError::ProcessFailed {
+                code: None,
+                message: format!("custom ACP command '{cmd_name}' not found on PATH"),
             })?;
-            let args = cfg
-                .and_then(|c| c.acp_args.clone())
-                .unwrap_or_default();
+            let args = cfg.and_then(|c| c.acp_args.clone()).unwrap_or_default();
             Ok((bin, args))
         }
     }
@@ -213,14 +206,20 @@ impl AcpClient {
             }
         })?;
 
-        let stdin = child.stdin.take().ok_or_else(|| ExternalError::ProcessFailed {
-            code: None,
-            message: "failed to capture ACP child stdin".to_string(),
-        })?;
-        let stdout = child.stdout.take().ok_or_else(|| ExternalError::ProcessFailed {
-            code: None,
-            message: "failed to capture ACP child stdout".to_string(),
-        })?;
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| ExternalError::ProcessFailed {
+                code: None,
+                message: "failed to capture ACP child stdin".to_string(),
+            })?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| ExternalError::ProcessFailed {
+                code: None,
+                message: "failed to capture ACP child stdout".to_string(),
+            })?;
         let stderr = child.stderr.take();
 
         let stdin = Arc::new(Mutex::new(stdin));
@@ -395,12 +394,14 @@ impl AcpClient {
         let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = oneshot::channel();
         {
-            let mut guard = self.inner.pending.lock().map_err(|_| {
-                ExternalError::ProcessFailed {
-                    code: None,
-                    message: "ACP pending map lock poisoned".to_string(),
-                }
-            })?;
+            let mut guard =
+                self.inner
+                    .pending
+                    .lock()
+                    .map_err(|_| ExternalError::ProcessFailed {
+                        code: None,
+                        message: "ACP pending map lock poisoned".to_string(),
+                    })?;
             guard.insert(id, tx);
         }
 
@@ -570,10 +571,7 @@ impl AcpClient {
 
         if let Some(eff) = effort.map(str::trim).filter(|s| !s.is_empty()) {
             if let Some(cfg_id) = info.effort_config_id.as_deref() {
-                if let Err(err) = self
-                    .set_config_option(&info.session_id, cfg_id, eff)
-                    .await
-                {
+                if let Err(err) = self.set_config_option(&info.session_id, cfg_id, eff).await {
                     warn!(
                         acp = %self.inner.label,
                         effort = %eff,
@@ -800,9 +798,8 @@ async fn probe_opencode_cli_models(
             continue;
         }
         let lower = trimmed.to_ascii_lowercase();
-        let is_free = lower.contains(":free")
-            || lower.contains("-free")
-            || lower.starts_with("opencode/");
+        let is_free =
+            lower.contains(":free") || lower.contains("-free") || lower.starts_with("opencode/");
         out.push(ProviderModelInfo {
             id: trimmed.to_string(),
             display_name: None,
@@ -845,9 +842,7 @@ fn extract_effort_options_from_configs(
     for cfg in configs {
         let cid = cfg.get("id").and_then(|v| v.as_str()).unwrap_or("");
         let category = cfg.get("category").and_then(|v| v.as_str()).unwrap_or("");
-        if (category == "thought_level"
-            || cid.contains("effort")
-            || cid.contains("reasoning"))
+        if (category == "thought_level" || cid.contains("effort") || cid.contains("reasoning"))
             && !cid.is_empty()
         {
             let mut efforts = Vec::new();
@@ -953,10 +948,8 @@ fn extract_models_from_session_new(
                         else {
                             continue;
                         };
-                        let display_name = opt
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string);
+                        let display_name =
+                            opt.get("name").and_then(|v| v.as_str()).map(str::to_string);
                         cfg_models.push(ProviderModelInfo {
                             id: val.to_string(),
                             display_name,
@@ -1066,10 +1059,7 @@ fn parse_session_update_events(params: &Value) -> Vec<ExternalAgentEvent> {
                 .get("title")
                 .and_then(|v| v.as_str())
                 .unwrap_or(&name);
-            let status = update
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            let status = update.get("status").and_then(|v| v.as_str()).unwrap_or("");
             let summary = if status.is_empty() {
                 title.to_string()
             } else {
@@ -1184,10 +1174,7 @@ async fn handle_permission_request(
         .and_then(|v| v.as_str())
         .unwrap_or("External agent tool action")
         .to_string();
-    let kind_str = tool_call
-        .get("kind")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let kind_str = tool_call.get("kind").and_then(|v| v.as_str()).unwrap_or("");
     let approval_kind = match kind_str {
         "execute" | "terminal" => ApprovalKind::ShellExec,
         "edit" | "write" | "delete" | "move" => ApprovalKind::FsWrite,
@@ -1221,7 +1208,6 @@ async fn handle_permission_request(
     let status = ctx
         .approval_gate
         .request_and_wait(
-            Some(ctx.session_id),
             Some(ctx.bot_id),
             approval_kind,
             title,
@@ -1335,7 +1321,9 @@ mod tests {
         assert_eq!(args[0], "acp");
         assert!(args.contains(&"--sandbox".to_string()));
         assert!(args.contains(&"--agent".to_string()));
-        assert!(!args.iter().any(|a| a == "--model" || a == "--effort" || a == "--mode"));
+        assert!(!args
+            .iter()
+            .any(|a| a == "--model" || a == "--effort" || a == "--mode"));
     }
 
     #[tokio::test]
@@ -1501,7 +1489,6 @@ rl.on("line", (line) => {
             Some(tx),
             Some(AcpPermissionContext {
                 approval_gate: gate.clone(),
-                session_id: "kumo_sess_1".into(),
                 bot_id: "bot_acp_1".into(),
                 timeout: Duration::from_secs(10),
             }),
@@ -1639,7 +1626,10 @@ rl.on("line", (line) => {
         assert_eq!(models.len(), 3);
 
         let neon = models.iter().find(|m| m.id == "gemini-4-neon").unwrap();
-        assert_eq!(neon.supported_efforts, vec!["low", "medium", "high", "xhigh"]);
+        assert_eq!(
+            neon.supported_efforts,
+            vec!["low", "medium", "high", "xhigh"]
+        );
         assert_eq!(neon.default_effort.as_deref(), Some("high"));
 
         let carbon = models.iter().find(|m| m.id == "gemini-4-carbon").unwrap();
@@ -1682,7 +1672,10 @@ rl.on("line", (line) => {
 
         let (models, _m, eff_cfg) = extract_models_from_session_new(&res);
         assert_eq!(eff_cfg.as_deref(), Some("effort"));
-        let grok = models.iter().find(|m| m.id == "opencode/grok-code").unwrap();
+        let grok = models
+            .iter()
+            .find(|m| m.id == "opencode/grok-code")
+            .unwrap();
         assert_eq!(grok.supported_efforts, vec!["high", "max"]);
         assert_eq!(grok.default_effort, None);
 
@@ -1715,7 +1708,10 @@ rl.on("line", (line) => {
                 unlimited,
                 source,
             } => {
-                assert!(normalized.is_none(), "ACP reports context, not token buckets");
+                assert!(
+                    normalized.is_none(),
+                    "ACP reports context, not token buckets"
+                );
                 assert_eq!(*used_context, Some(4210));
                 assert_eq!(*context_size, Some(200_000));
                 assert_eq!(*cost, Some(0.0134));

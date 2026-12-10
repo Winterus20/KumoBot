@@ -4,7 +4,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use kumo_luau::parse_manifest;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::Command;
 
@@ -274,8 +274,8 @@ pub fn fs_grep_tool_def() -> ChatToolDef {
     }
 }
 
-/// Switches this session's model route for the rest of the turn (and, via a
-/// stored session route, later turns). Available to every bot, not only
+/// Switches this bot's model route for the rest of the turn (and, via a
+/// stored bot route, later turns). Available to every bot, not only
 /// Primary: a speaking Worker may move itself off an exhausted rail.
 ///
 /// The host never accepts a model-supplied `base_url`: the catalog default
@@ -329,10 +329,7 @@ pub fn exec_fs_glob(workspace_root: &Path, args: &Value) -> Result<String, Strin
         _ => workspace_root.to_path_buf(),
     };
     if !base.is_dir() {
-        return Err(format!(
-            "fs_glob: '{}' is not a directory",
-            base.display()
-        ));
+        return Err(format!("fs_glob: '{}' is not a directory", base.display()));
     }
 
     let limit = args
@@ -572,8 +569,7 @@ impl SimplePattern {
             }
         }
         out.push('$');
-        let regex = regex::Regex::new(&out)
-            .map_err(|e| format!("fs pattern '{pattern}': {e}"))?;
+        let regex = regex::Regex::new(&out).map_err(|e| format!("fs pattern '{pattern}': {e}"))?;
         Ok(Self { regex })
     }
 
@@ -628,11 +624,7 @@ pub fn validate_tool_args(schema: &Value, args: &Value) -> Result<(), String> {
 }
 
 /// Same as [`validate_tool_args`] but names the tool in the failure message.
-pub fn validate_tool_args_for(
-    tool_name: &str,
-    schema: &Value,
-    args: &Value,
-) -> Result<(), String> {
+pub fn validate_tool_args_for(tool_name: &str, schema: &Value, args: &Value) -> Result<(), String> {
     match validate_schema_value(schema, args, "", 0) {
         Ok(()) => Ok(()),
         Err(detail) => {
@@ -939,10 +931,7 @@ impl ToolRegistry {
 
     /// Consumes the registry and returns the winning definitions sorted by name.
     pub fn into_sorted_vec(self) -> Vec<ChatToolDef> {
-        self.entries
-            .into_values()
-            .map(|entry| entry.def)
-            .collect()
+        self.entries.into_values().map(|entry| entry.def).collect()
     }
 }
 
@@ -967,8 +956,8 @@ pub fn resolve_workspace_path(workspace_root: &Path, raw_path: &str) -> Result<P
     }
 
     let candidate = Path::new(trimmed);
-    let root_abs = std::fs::canonicalize(workspace_root)
-        .unwrap_or_else(|_| workspace_root.to_path_buf());
+    let root_abs =
+        std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
 
     let rel = if candidate.is_absolute() {
         let cand_abs = std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
@@ -994,9 +983,7 @@ pub fn resolve_workspace_path(workspace_root: &Path, raw_path: &str) -> Result<P
             Component::CurDir => {}
             Component::ParentDir => {
                 if !normalized.pop() {
-                    return Err(format!(
-                        "path '{raw_path}' escapes workspace root via '..'"
-                    ));
+                    return Err(format!("path '{raw_path}' escapes workspace root via '..'"));
                 }
             }
             Component::RootDir | Component::Prefix(_) => {
@@ -1061,19 +1048,26 @@ pub async fn exec_fs_read_capped(
         }
         // Would be truncated: switch to the numbered form so the model gets
         // line numbers, the total line count, and a range to continue from.
-        return read_line_range(&target, path_str, Some(1), None, max_output_bytes, file_len)
-            .await;
+        return read_line_range(&target, path_str, Some(1), None, max_output_bytes, file_len).await;
     }
-    read_line_range(&target, path_str, start_line, end_line, max_output_bytes, file_len).await
+    read_line_range(
+        &target,
+        path_str,
+        start_line,
+        end_line,
+        max_output_bytes,
+        file_len,
+    )
+    .await
 }
 
 fn parse_line_arg(args: &Value, key: &str) -> Result<Option<usize>, String> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(value) => {
-            let raw = value
-                .as_u64()
-                .ok_or_else(|| format!("fs_read: '{key}' must be a positive integer (got {value})"))?;
+            let raw = value.as_u64().ok_or_else(|| {
+                format!("fs_read: '{key}' must be a positive integer (got {value})")
+            })?;
             if raw < 1 {
                 return Err(format!("fs_read: '{key}' must be >= 1 (got {raw})"));
             }
@@ -1262,7 +1256,8 @@ async fn read_line_range(
         if truncated {
             // The marker reports the total line count, so finish counting —
             // bounded, so a pathological file cannot stall the tool call.
-            let (extra, complete) = count_remaining_lines(&mut reader, target, MAX_COUNT_LINES).await?;
+            let (extra, complete) =
+                count_remaining_lines(&mut reader, target, MAX_COUNT_LINES).await?;
             total_lines = line_no + extra;
             count_capped = !complete;
         } else {
@@ -1465,9 +1460,12 @@ fn differing_context(content: &str, old_string: &str) -> String {
     }
 
     let trimmed_needle = old_string.trim();
-    if !trimmed_needle.is_empty() && trimmed_needle != old_string && content.contains(trimmed_needle)
+    if !trimmed_needle.is_empty()
+        && trimmed_needle != old_string
+        && content.contains(trimmed_needle)
     {
-        return "old_string matches only after trimming whitespace; check the indentation".to_string();
+        return "old_string matches only after trimming whitespace; check the indentation"
+            .to_string();
     }
 
     if let Some((line_no, line, score)) = closest_line(content, old_trimmed) {
@@ -2153,13 +2151,7 @@ fn proc_starttime_impl(pid: i64) -> Option<i64> {
         let mut exit = FileTime { low: 0, high: 0 };
         let mut kernel = FileTime { low: 0, high: 0 };
         let mut user = FileTime { low: 0, high: 0 };
-        let ok = GetProcessTimes(
-            handle,
-            &mut creation,
-            &mut exit,
-            &mut kernel,
-            &mut user,
-        );
+        let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
         CloseHandle(handle);
         if ok == 0 {
             return None;
@@ -2302,7 +2294,9 @@ pub async fn kill_shell_job(pid: i64, grace: Duration) -> Result<(), String> {
     #[cfg(not(unix))]
     {
         let _ = grace;
-        Err(format!("killing a background job is not supported on this platform (pid {pid})"))
+        Err(format!(
+            "killing a background job is not supported on this platform (pid {pid})"
+        ))
     }
 }
 
@@ -2388,7 +2382,10 @@ async fn kill_child_tree(child: &mut tokio::process::Child) {
             }
         }
         if !sent {
-            tracing::warn!(pid, "shell_exec: process-group kill failed; only the direct child will die");
+            tracing::warn!(
+                pid,
+                "shell_exec: process-group kill failed; only the direct child will die"
+            );
         }
     }
     let _ = child.kill().await;
@@ -2401,7 +2398,6 @@ async fn kill_child_tree(child: &mut tokio::process::Child) {
 
 pub async fn exec_recall_history(
     memory: &MemoryEngine,
-    session_id: &str,
     bot_id: &str,
     args: &Value,
 ) -> Result<String, String> {
@@ -2416,7 +2412,7 @@ pub async fn exec_recall_history(
         .clamp(1, 50) as usize;
 
     let hits = memory
-        .recall_history(session_id, bot_id, query, limit)
+        .recall_history(bot_id, query, limit)
         .await
         .map_err(|e| format!("recall_history failed: {e}"))?;
 
@@ -2446,8 +2442,8 @@ pub async fn exec_create_luau_plugin(
         build_toml_from_args(plugin_id, args)
     };
 
-    let manifest = parse_manifest(&toml_content)
-        .map_err(|e| format!("invalid kumo.toml manifest: {e}"))?;
+    let manifest =
+        parse_manifest(&toml_content).map_err(|e| format!("invalid kumo.toml manifest: {e}"))?;
     if manifest.plugin.id != plugin_id {
         return Err(format!(
             "manifest plugin.id '{}' must match plugin_id '{plugin_id}'",
@@ -2499,10 +2495,7 @@ fn build_toml_from_args(plugin_id: &str, args: &Value) -> String {
 
     let hooks = str_array_toml(args.get("hooks"));
     let override_hooks = str_array_toml(args.get("override_hooks"));
-    let kv = args
-        .get("kv")
-        .and_then(|v| v.as_str())
-        .unwrap_or("none");
+    let kv = args.get("kv").and_then(|v| v.as_str()).unwrap_or("none");
     let memory = args
         .get("memory")
         .and_then(|v| v.as_str())
@@ -2597,9 +2590,11 @@ mod tests {
 
     #[tokio::test]
     async fn with_tool_timeout_passes_results_and_times_out_with_advice() {
-        let ok = with_tool_timeout("fs_read", Duration::from_secs(5), async { Ok::<_, String>(7) })
-            .await
-            .unwrap();
+        let ok = with_tool_timeout("fs_read", Duration::from_secs(5), async {
+            Ok::<_, String>(7)
+        })
+        .await
+        .unwrap();
         assert_eq!(ok, 7);
         let err = with_tool_timeout("fs_read", Duration::from_millis(20), async {
             tokio::time::sleep(Duration::from_secs(30)).await;
@@ -2609,14 +2604,24 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("fs_read timed out after 20 ms"), "got {err}");
         assert!(err.contains("Narrow the request"), "got {err}");
-    }    #[test]
+    }
+    #[test]
     fn cap_tool_output_truncates_on_char_boundary_with_marker() {
         let text = "€".repeat(40); // 120 bytes, every char 3 bytes
         let capped = cap_tool_output(text.clone(), 10);
         assert!(capped.starts_with("€€€"), "got {capped:?}");
-        assert!(!capped.contains('\u{FFFD}'), "must not emit replacement chars");
-        assert!(capped.contains("[truncated: kept 9 of 120 bytes."), "got {capped:?}");
-        assert!(capped.contains("recall_history"), "marker must say how to get more");
+        assert!(
+            !capped.contains('\u{FFFD}'),
+            "must not emit replacement chars"
+        );
+        assert!(
+            capped.contains("[truncated: kept 9 of 120 bytes."),
+            "got {capped:?}"
+        );
+        assert!(
+            capped.contains("recall_history"),
+            "marker must say how to get more"
+        );
         let body = capped.split("\n\n[truncated").next().unwrap();
         assert_eq!(body.len(), 9);
         assert_eq!(body, &text[..9]);
@@ -2651,9 +2656,12 @@ mod tests {
     async fn fs_read_start_line_beyond_large_file_is_an_explicit_error() {
         let workspace = TempWorkspace::new("fs_read_beyond");
         large_file(&workspace);
-        let err = exec_fs_read(&workspace.root, &json!({ "path": "large.txt", "start_line": 999_999 }))
-            .await
-            .unwrap_err();
+        let err = exec_fs_read(
+            &workspace.root,
+            &json!({ "path": "large.txt", "start_line": 999_999 }),
+        )
+        .await
+        .unwrap_err();
         assert!(err.contains("beyond end of file"), "got {err}");
         assert!(err.contains("12000 lines"), "got {err}");
     }
@@ -2699,7 +2707,10 @@ mod tests {
         .unwrap();
         assert!(ranged.contains("has 12000 lines"), "got {ranged}");
         assert!(ranged.contains("Re-run with start_line="), "got {ranged}");
-        assert!(!ranged.contains('\u{FFFD}'), "must not emit replacement chars");
+        assert!(
+            !ranged.contains('\u{FFFD}'),
+            "must not emit replacement chars"
+        );
 
         // The tail of the range is reachable and untruncated.
         let tail = exec_fs_read(
@@ -2751,7 +2762,10 @@ mod tests {
         let path = workspace.write("mb.txt", &"€".repeat(4000));
 
         let raw = read_whole_file_capped(&path, 1000, 12_000).await.unwrap();
-        assert!(raw.contains("[truncated: kept 999 of 12000 bytes."), "got {raw:.80}");
+        assert!(
+            raw.contains("[truncated: kept 999 of 12000 bytes."),
+            "got {raw:.80}"
+        );
         assert!(!raw.contains('\u{FFFD}'), "must not emit replacement chars");
         let body = raw.split("\n\n[truncated").next().unwrap();
         assert_eq!(body.len(), 999);
@@ -2763,8 +2777,14 @@ mod tests {
             .await
             .unwrap();
         assert!(numbered.starts_with("1: €"), "got {numbered:.60}");
-        assert!(!numbered.contains('\u{FFFD}'), "must not emit replacement chars");
-        assert!(numbered.contains("line 1 is 12000 bytes"), "got {numbered:.400}");
+        assert!(
+            !numbered.contains('\u{FFFD}'),
+            "must not emit replacement chars"
+        );
+        assert!(
+            numbered.contains("line 1 is 12000 bytes"),
+            "got {numbered:.400}"
+        );
     }
 
     #[tokio::test]
@@ -2775,7 +2795,10 @@ mod tests {
         let out = exec_fs_read(&workspace.root, &json!({ "path": "bin.txt" }))
             .await
             .unwrap();
-        assert!(out.contains("second"), "text after invalid bytes must survive: {out:?}");
+        assert!(
+            out.contains("second"),
+            "text after invalid bytes must survive: {out:?}"
+        );
         assert!(out.contains("tail"), "got {out:?}");
     }
 
@@ -2787,9 +2810,12 @@ mod tests {
         let file = std::fs::File::create(&path).unwrap();
         file.set_len(20 * 1024 * 1024).unwrap();
         drop(file);
-        let err = exec_fs_read(&workspace.root, &json!({ "path": "huge.txt", "start_line": 5 }))
-            .await
-            .unwrap_err();
+        let err = exec_fs_read(
+            &workspace.root,
+            &json!({ "path": "huge.txt", "start_line": 5 }),
+        )
+        .await
+        .unwrap_err();
         assert!(err.contains("line-scan limit"), "got {err}");
         assert!(err.contains("shell_exec"), "got {err}");
         // The unbounded form still reads the head instead of failing.
@@ -2809,10 +2835,16 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(err.contains("end_line (1) must be >= start_line (3)"), "got {err}");
-        let err = exec_fs_read(&workspace.root, &json!({ "path": "small.txt", "start_line": 0 }))
-            .await
-            .unwrap_err();
+        assert!(
+            err.contains("end_line (1) must be >= start_line (3)"),
+            "got {err}"
+        );
+        let err = exec_fs_read(
+            &workspace.root,
+            &json!({ "path": "small.txt", "start_line": 0 }),
+        )
+        .await
+        .unwrap_err();
         assert!(err.contains("must be >= 1"), "got {err}");
     }
 
@@ -2830,7 +2862,10 @@ mod tests {
         let out = exec_fs_glob(&workspace.root, &json!({ "pattern": "**/*.rs" })).unwrap();
         assert!(out.contains("src/main.rs"), "got {out}");
         assert!(out.contains("src/nested/deep.rs"), "got {out}");
-        assert!(!out.contains("notes.txt"), "non-matching file leaked: {out}");
+        assert!(
+            !out.contains("notes.txt"),
+            "non-matching file leaked: {out}"
+        );
         assert!(!out.contains("target/"), "target must be skipped: {out}");
         assert!(!out.contains(".git/"), ".git must be skipped: {out}");
     }
@@ -2844,16 +2879,16 @@ mod tests {
         let none = exec_fs_glob(&workspace.root, &json!({ "pattern": "**/*.rs" })).unwrap();
         assert!(none.contains("no files match"), "got {none}");
 
-        let limited = exec_fs_glob(&workspace.root, &json!({ "pattern": "*.txt", "limit": 2 }))
-            .unwrap();
+        let limited =
+            exec_fs_glob(&workspace.root, &json!({ "pattern": "*.txt", "limit": 2 })).unwrap();
         assert!(limited.contains("truncated at 2"), "got {limited}");
     }
 
     #[test]
     fn fs_glob_rejects_an_escaping_path() {
         let workspace = TempWorkspace::new("fs_glob_escape");
-        let err = exec_fs_glob(&workspace.root, &json!({ "pattern": "*", "path": "../.." }))
-            .unwrap_err();
+        let err =
+            exec_fs_glob(&workspace.root, &json!({ "pattern": "*", "path": "../.." })).unwrap_err();
         assert!(err.contains("escapes workspace"), "got {err}");
     }
 
@@ -2882,7 +2917,10 @@ mod tests {
         )
         .unwrap();
         assert!(rs_only.contains("src/a.rs:1:"), "got {rs_only}");
-        assert!(!rs_only.contains("a.txt"), "include filter failed: {rs_only}");
+        assert!(
+            !rs_only.contains("a.txt"),
+            "include filter failed: {rs_only}"
+        );
 
         let limited = exec_fs_grep(
             &workspace.root,
@@ -2971,7 +3009,13 @@ mod tests {
         let log = workspace.write("job.log", "partial");
 
         // A pid that cannot be running: start time will not match, or /proc has no entry.
-        let probe = probe_shell_job(&log, &workspace.root.join("job.exit"), Some(999_999), Some(1), 1024);
+        let probe = probe_shell_job(
+            &log,
+            &workspace.root.join("job.exit"),
+            Some(999_999),
+            Some(1),
+            1024,
+        );
         assert_eq!(probe.status, JobProbeStatus::Lost);
         assert!(probe.tail.contains("partial"));
     }
@@ -2983,7 +3027,13 @@ mod tests {
         let pid = std::process::id() as i64;
         let starttime = proc_starttime(pid);
 
-        let probe = probe_shell_job(&log, &workspace.root.join("job.exit"), Some(pid), starttime, 1024);
+        let probe = probe_shell_job(
+            &log,
+            &workspace.root.join("job.exit"),
+            Some(pid),
+            starttime,
+            1024,
+        );
         assert_eq!(
             probe.status,
             JobProbeStatus::Running,
@@ -3028,7 +3078,10 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         let (code, tail) = observed.expect("job should have written its exit sentinel");
-        assert_eq!(code, 3, "the command's own exit code must survive the wrapper");
+        assert_eq!(
+            code, 3,
+            "the command's own exit code must survive the wrapper"
+        );
         assert!(tail.contains("hello-from-job"), "got {tail:?}");
     }
 
@@ -3069,7 +3122,10 @@ mod tests {
 
         let flat = SimplePattern::new("src/*.rs").unwrap();
         assert!(flat.matches("src/main.rs"));
-        assert!(!flat.matches("src/a/main.rs"), "* must not cross directories");
+        assert!(
+            !flat.matches("src/a/main.rs"),
+            "* must not cross directories"
+        );
 
         let single = SimplePattern::new("src/?.rs").unwrap();
         assert!(single.matches("src/a.rs"));
@@ -3184,10 +3240,19 @@ mod tests {
         assert!(!out.timed_out, "command should finish: {out:?}");
         assert_eq!(out.exit_code, 0);
         assert!(out.truncated, "3 MB through a 4 KiB cap must truncate");
-        assert!(out.stdout.starts_with("[truncated") || out.stdout.starts_with('\u{0}'), "{:?}", out.stdout);
+        assert!(
+            out.stdout.starts_with("[truncated") || out.stdout.starts_with('\u{0}'),
+            "{:?}",
+            out.stdout
+        );
         assert!(out.stdout.len() >= 4096);
         assert!(out.stdout.len() <= 4096 + 512, "len {}", out.stdout.len());
-        assert!(out.stdout.contains("[truncated: stdout capped at 4096 bytes"), "{:?}", out.stdout);
+        assert!(
+            out.stdout
+                .contains("[truncated: stdout capped at 4096 bytes"),
+            "{:?}",
+            out.stdout
+        );
         assert!(start.elapsed() < Duration::from_secs(20));
     }
 
@@ -3228,7 +3293,10 @@ mod tests {
         .await
         .unwrap();
         assert!(out.timed_out, "{out:?}");
-        assert_eq!(out.stdout, "line-before-timeout\n", "partial output must survive");
+        assert_eq!(
+            out.stdout, "line-before-timeout\n",
+            "partial output must survive"
+        );
     }
 
     #[cfg(unix)]
@@ -3262,7 +3330,10 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        assert!(!alive, "grandchild pid {pid} survived the process-group kill");
+        assert!(
+            !alive,
+            "grandchild pid {pid} survived the process-group kill"
+        );
     }
 
     #[cfg(unix)]
@@ -3351,14 +3422,17 @@ mod tests {
             timed_out: false,
             duration_ms: 12,
         };
-        let json: Value =
-            serde_json::from_str(&shell_output_to_json(&output, Some(Duration::from_secs(600))))
-                .unwrap();
+        let json: Value = serde_json::from_str(&shell_output_to_json(
+            &output,
+            Some(Duration::from_secs(600)),
+        ))
+        .unwrap();
         assert_eq!(json["timeout_applied_seconds"], 600);
         assert_eq!(json["next"], "Finished within its deadline.");
 
         // Omitted when the caller did not supply a deadline (e.g. the legacy wrapper path).
-        let no_deadline: Value = serde_json::from_str(&shell_output_to_json(&output, None)).unwrap();
+        let no_deadline: Value =
+            serde_json::from_str(&shell_output_to_json(&output, None)).unwrap();
         assert!(no_deadline.get("timeout_applied_seconds").is_none());
     }
 
@@ -3373,9 +3447,11 @@ mod tests {
             timed_out: true,
             duration_ms: 30_000,
         };
-        let json: Value =
-            serde_json::from_str(&shell_output_to_json(&output, Some(Duration::from_secs(30))))
-                .unwrap();
+        let json: Value = serde_json::from_str(&shell_output_to_json(
+            &output,
+            Some(Duration::from_secs(30)),
+        ))
+        .unwrap();
         assert_eq!(json["success"], false);
         let next = json["next"].as_str().unwrap();
         assert!(
@@ -3465,7 +3541,10 @@ mod tests {
         .unwrap();
         assert!(out.timed_out, "{out:?}");
         assert!(out.truncated, "stdout must report truncation");
-        assert_eq!(out.stdout.len(), 8192 + stream_truncation_marker("stdout", 8192).len());
+        assert_eq!(
+            out.stdout.len(),
+            8192 + stream_truncation_marker("stdout", 8192).len()
+        );
     }
 
     // ---- validate_tool_args ----
@@ -3473,17 +3552,23 @@ mod tests {
     #[test]
     fn validate_tool_args_rejects_missing_required() {
         let schema = builtin_tool_schema("fs_read").unwrap();
-        let err = validate_tool_args_for("fs_read", &schema, &json!({ "start_line": 2 }))
-            .unwrap_err();
+        let err =
+            validate_tool_args_for("fs_read", &schema, &json!({ "start_line": 2 })).unwrap_err();
         assert!(err.contains("missing required field 'path'"), "got {err}");
-        assert!(err.starts_with("invalid arguments for fs_read:"), "got {err}");
+        assert!(
+            err.starts_with("invalid arguments for fs_read:"),
+            "got {err}"
+        );
     }
 
     #[test]
     fn validate_tool_args_rejects_wrong_type() {
         let schema = builtin_tool_schema("fs_read").unwrap();
         let err = validate_tool_args_for("fs_read", &schema, &json!({ "path": 5 })).unwrap_err();
-        assert!(err.contains("'path' must be of type string (got 5)"), "got {err}");
+        assert!(
+            err.contains("'path' must be of type string (got 5)"),
+            "got {err}"
+        );
     }
 
     #[test]
@@ -3508,12 +3593,18 @@ mod tests {
             &json!({ "path": "a.txt", "start_line": 0 }),
         )
         .unwrap_err();
-        assert!(err.contains("'start_line' must be >= 1 (got 0)"), "got {err}");
+        assert!(
+            err.contains("'start_line' must be >= 1 (got 0)"),
+            "got {err}"
+        );
 
         let schema = builtin_tool_schema("recall_history").unwrap();
-        let err =
-            validate_tool_args_for("recall_history", &schema, &json!({ "query": "q", "limit": 99 }))
-                .unwrap_err();
+        let err = validate_tool_args_for(
+            "recall_history",
+            &schema,
+            &json!({ "query": "q", "limit": 99 }),
+        )
+        .unwrap_err();
         assert!(err.contains("'limit' must be <= 50 (got 99)"), "got {err}");
     }
 
@@ -3531,8 +3622,11 @@ mod tests {
     #[test]
     fn validate_tool_args_accepts_valid_payload_and_ignores_unknown_keywords() {
         let schema = builtin_tool_schema("fs_read").unwrap();
-        validate_tool_args(&schema, &json!({ "path": "a.txt", "start_line": 2, "end_line": 4 }))
-            .unwrap();
+        validate_tool_args(
+            &schema,
+            &json!({ "path": "a.txt", "start_line": 2, "end_line": 4 }),
+        )
+        .unwrap();
 
         let schema = json!({
             "$comment": "unknown keywords must be ignored",
@@ -3569,7 +3663,11 @@ mod tests {
             assert!(is_valid_tool_name(&def.name), "bad name {}", def.name);
             // Every builtin schema must be retrievable by name and identical.
             let by_name = builtin_tool_schema(&def.name).expect("schema lookup by name");
-            assert_eq!(by_name, def.input_schema, "schema mismatch for {}", def.name);
+            assert_eq!(
+                by_name, def.input_schema,
+                "schema mismatch for {}",
+                def.name
+            );
             assert_eq!(def.input_schema["type"], "object", "{}", def.name);
 
             // An empty payload must be rejected whenever the schema requires fields.
@@ -3577,14 +3675,21 @@ mod tests {
                 if !required.is_empty() {
                     let err = validate_tool_args_for(&def.name, &def.input_schema, &json!({}))
                         .unwrap_err();
-                    assert!(err.contains("missing required field"), "{}: {err}", def.name);
+                    assert!(
+                        err.contains("missing required field"),
+                        "{}: {err}",
+                        def.name
+                    );
                 }
             }
         }
 
         // `fs_edit` ships as an opt-in definition so a host that has not wired the
         // dispatcher arm can omit it.
-        assert!(!names.contains(&"fs_edit"), "fs_edit is opt-in via fs_edit_tool_def()");
+        assert!(
+            !names.contains(&"fs_edit"),
+            "fs_edit is opt-in via fs_edit_tool_def()"
+        );
         let fs_edit_schema = builtin_tool_schema("fs_edit").expect("fs_edit schema must resolve");
         assert_eq!(fs_edit_schema, fs_edit_tool_def().input_schema);
 
@@ -3643,7 +3748,10 @@ mod tests {
             &json!({ "plugin_id": "p", "script": "s", "hooks": ["ok", 3] }),
         )
         .unwrap_err();
-        assert!(err.contains("'hooks[1]' must be of type string"), "got {err}");
+        assert!(
+            err.contains("'hooks[1]' must be of type string"),
+            "got {err}"
+        );
     }
 
     // ---- ToolRegistry ----
@@ -3651,7 +3759,9 @@ mod tests {
     #[test]
     fn tool_registry_builtin_beats_plugin() {
         let mut registry = ToolRegistry::new();
-        registry.insert(tool("fs_read"), ToolSource::Builtin).unwrap();
+        registry
+            .insert(tool("fs_read"), ToolSource::Builtin)
+            .unwrap();
         registry
             .insert(
                 ChatToolDef {
@@ -3676,20 +3786,30 @@ mod tests {
         let err = registry
             .insert(tool("deploy"), ToolSource::Plugin("beta".into()))
             .unwrap_err();
-        assert!(err.contains("tool name collision for 'deploy'"), "got {err}");
+        assert!(
+            err.contains("tool name collision for 'deploy'"),
+            "got {err}"
+        );
         assert!(err.contains("plugin 'alpha'"), "got {err}");
         assert!(err.contains("plugin 'beta'"), "got {err}");
         assert_eq!(registry.len(), 1);
-        assert_eq!(registry.get("deploy").unwrap().description, "deploy description");
+        assert_eq!(
+            registry.get("deploy").unwrap().description,
+            "deploy description"
+        );
     }
 
     #[test]
     fn tool_registry_sorted_and_stable_across_builds() {
         let build = || {
             let mut registry = ToolRegistry::new();
-            registry.insert(tool("zeta"), ToolSource::Mcp("srv".into())).unwrap();
+            registry
+                .insert(tool("zeta"), ToolSource::Mcp("srv".into()))
+                .unwrap();
             registry.insert(tool("alpha"), ToolSource::Builtin).unwrap();
-            registry.insert(tool("mike"), ToolSource::Management).unwrap();
+            registry
+                .insert(tool("mike"), ToolSource::Management)
+                .unwrap();
             registry
                 .into_sorted_vec()
                 .into_iter()
@@ -3703,7 +3823,9 @@ mod tests {
     #[test]
     fn tool_registry_precedence_chain_and_shadowing() {
         let mut registry = ToolRegistry::new();
-        registry.insert(tool("t"), ToolSource::Mcp("srv".into())).unwrap();
+        registry
+            .insert(tool("t"), ToolSource::Mcp("srv".into()))
+            .unwrap();
         assert_eq!(registry.get("t").unwrap().description, "t description");
         registry
             .insert(
@@ -3738,7 +3860,9 @@ mod tests {
             )
             .unwrap();
         // A late, lower-precedence claim must not displace the builtin.
-        registry.insert(tool("t"), ToolSource::Mcp("other".into())).unwrap();
+        registry
+            .insert(tool("t"), ToolSource::Mcp("other".into()))
+            .unwrap();
         let defs = registry.into_sorted_vec();
         assert_eq!(defs.len(), 1);
         assert_eq!(defs[0].description, "builtin");
@@ -3772,19 +3896,25 @@ mod tests {
         assert_eq!(registry.get("dup").unwrap().description, "first");
         // Identical re-registration is a no-op.
         let same = registry.get("dup").unwrap().clone();
-        registry.insert(same, ToolSource::Plugin("one".into())).unwrap();
+        registry
+            .insert(same, ToolSource::Plugin("one".into()))
+            .unwrap();
         assert_eq!(registry.len(), 1);
     }
 
     #[test]
     fn tool_registry_rejects_invalid_names() {
         let mut registry = ToolRegistry::new();
-        assert!(registry.insert(tool("bad name"), ToolSource::Builtin).is_err());
+        assert!(registry
+            .insert(tool("bad name"), ToolSource::Builtin)
+            .is_err());
         assert!(registry.insert(tool("bad!"), ToolSource::Builtin).is_err());
         assert!(registry.insert(tool(""), ToolSource::Builtin).is_err());
         let long = "a".repeat(65);
         assert!(registry.insert(tool(&long), ToolSource::Builtin).is_err());
-        assert!(registry.insert(tool(&"a".repeat(64)), ToolSource::Builtin).is_ok());
+        assert!(registry
+            .insert(tool(&"a".repeat(64)), ToolSource::Builtin)
+            .is_ok());
         assert!(is_valid_tool_name("fs_read-2"));
         assert!(!is_valid_tool_name("fs.read"));
     }

@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use kumo_security::Vault;
 
-use super::auth_probe::{antigravity_signed_in, opencode_has_auth_file};
+use super::auth_probe::{antigravity_signed_in_fresh, opencode_has_auth_file};
 use super::catalog::find_first_secret;
 use super::resolve_cli_binary;
 
@@ -65,7 +65,7 @@ pub fn setup_step_after_install(rail_id: &str) -> ProviderSetupStep {
             ProviderSetupStep::Ready
         }
         "acp_antigravity" => {
-            if antigravity_signed_in() {
+            if antigravity_signed_in_fresh() {
                 ProviderSetupStep::Ready
             } else {
                 ProviderSetupStep::PasteOAuthCode
@@ -106,9 +106,7 @@ impl ProviderLoginManager {
                 user_code: None,
                 setup_step: ProviderSetupStep::Ready,
                 detail: None,
-                error: Some(format!(
-                    "'{rail_id}' does not support daemon-managed login"
-                )),
+                error: Some(format!("'{rail_id}' does not support daemon-managed login")),
             };
         }
 
@@ -155,7 +153,7 @@ impl ProviderLoginManager {
                 error: None,
             };
         }
-        if rail_id == "acp_antigravity" && antigravity_signed_in() {
+        if rail_id == "acp_antigravity" && antigravity_signed_in_fresh() {
             return ProviderLoginResponse {
                 ok: true,
                 session_id: None,
@@ -326,13 +324,23 @@ impl ProviderLoginManager {
                     user_code: None,
                     setup_step: ProviderSetupStep::DeviceSignIn,
                     detail: None,
-                    error: Some(format!("GitHub returned an unreadable device-code response: {err}")),
+                    error: Some(format!(
+                        "GitHub returned an unreadable device-code response: {err}"
+                    )),
                 };
             }
         };
 
-        let device_code = body.get("device_code").and_then(Value::as_str).unwrap_or_default().to_string();
-        let user_code = body.get("user_code").and_then(Value::as_str).unwrap_or_default().to_string();
+        let device_code = body
+            .get("device_code")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let user_code = body
+            .get("user_code")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
         let verification_url = body
             .get("verification_uri_complete")
             .and_then(Value::as_str)
@@ -350,11 +358,16 @@ impl ProviderLoginManager {
                 setup_step: ProviderSetupStep::DeviceSignIn,
                 detail: None,
                 error: Some(
-                    "GitHub did not return a usable device code. Try again in a moment.".to_string(),
+                    "GitHub did not return a usable device code. Try again in a moment."
+                        .to_string(),
                 ),
             };
         }
-        let interval = body.get("interval").and_then(Value::as_u64).unwrap_or(5).max(1);
+        let interval = body
+            .get("interval")
+            .and_then(Value::as_u64)
+            .unwrap_or(5)
+            .max(1);
 
         let session_id = Uuid::new_v4().to_string();
         let session = LoginSession {
@@ -548,11 +561,7 @@ impl ProviderLoginManager {
         self.status("acp_antigravity", Some(session_id)).await
     }
 
-    async fn status(
-        &self,
-        rail_id: &str,
-        session_id: Option<String>,
-    ) -> ProviderLoginResponse {
+    async fn status(&self, rail_id: &str, session_id: Option<String>) -> ProviderLoginResponse {
         let Some(session_id) = session_id.filter(|s| !s.trim().is_empty()) else {
             return ProviderLoginResponse {
                 ok: false,
@@ -770,14 +779,13 @@ impl LoginSession {
     }
 
     async fn refresh_completion(&mut self) {
-        if self.phase == ProviderLoginPhase::Completed || self.phase == ProviderLoginPhase::Failed
-        {
+        if self.phase == ProviderLoginPhase::Completed || self.phase == ProviderLoginPhase::Failed {
             return;
         }
 
         let signed_in = match self.rail_id.as_str() {
             "acp_opencode" => opencode_has_auth_file(),
-            "acp_antigravity" => antigravity_signed_in(),
+            "acp_antigravity" => antigravity_signed_in_fresh(),
             _ => false,
         };
 
@@ -800,7 +808,8 @@ impl LoginSession {
                 Ok(Some(_)) => {
                     if self.phase == ProviderLoginPhase::Pending {
                         self.phase = ProviderLoginPhase::Failed;
-                        self.error = Some("Login process exited before credentials were stored".to_string());
+                        self.error =
+                            Some("Login process exited before credentials were stored".to_string());
                     }
                     self.kill_child().await;
                 }
@@ -833,7 +842,11 @@ fn copilot_completed(detail: String) -> ProviderLoginResponse {
 /// The token the GitHub CLI holds for its signed-in account, if any.
 async fn gh_auth_token() -> Option<String> {
     let binary = resolve_cli_binary("gh")?;
-    let output = Command::new(binary).args(["auth", "token"]).output().await.ok()?;
+    let output = Command::new(binary)
+        .args(["auth", "token"])
+        .output()
+        .await
+        .ok()?;
     if !output.status.success() {
         return None;
     }
@@ -976,10 +989,7 @@ async fn poll_copilot_device_flow(
                 &session_id,
                 ProviderLoginPhase::Failed,
                 None,
-                Some(
-                    "Timed out waiting for GitHub approval. Start sign-in again."
-                        .to_string(),
-                ),
+                Some("Timed out waiting for GitHub approval. Start sign-in again.".to_string()),
             )
             .await;
             return;
@@ -1114,10 +1124,7 @@ async fn read_opencode_prompts(
     }
 }
 
-async fn ingest_opencode_line(sessions: &Arc<SessionMap>,
-    session_id: &str,
-    raw: &str,
-) {
+async fn ingest_opencode_line(sessions: &Arc<SessionMap>, session_id: &str, raw: &str) {
     let line = strip_ansi(raw);
     let (url, code) = parse_opencode_device_line(&line);
     if url.is_none() && code.is_none() {
@@ -1236,10 +1243,7 @@ async fn read_antigravity_prompts(
     }
 }
 
-async fn ingest_antigravity_line(sessions: &Arc<SessionMap>,
-    session_id: &str,
-    raw: &str,
-) {
+async fn ingest_antigravity_line(sessions: &Arc<SessionMap>, session_id: &str, raw: &str) {
     let line = strip_ansi(raw);
     if let Some(url) = extract_url(&line) {
         let mut guard = sessions.lock().await;
@@ -1299,12 +1303,8 @@ mod tests {
     fn parse_opencode_device_lines_from_real_cli_output() {
         let colored = "\u{1b}[0m\n●  Go to: https://auth.openai.com/codex/device\n";
         let cleaned = strip_ansi(colored);
-        let (url, code) = parse_opencode_device_line(
-            cleaned
-                .lines()
-                .find(|l| l.contains("Go to:"))
-                .unwrap(),
-        );
+        let (url, code) =
+            parse_opencode_device_line(cleaned.lines().find(|l| l.contains("Go to:")).unwrap());
         assert_eq!(url.as_deref(), Some("https://auth.openai.com/codex/device"));
         assert_eq!(code, None);
 
@@ -1322,9 +1322,7 @@ mod tests {
         let line = "  https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=abc";
         assert_eq!(
             extract_url(line).as_deref(),
-            Some(
-                "https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=abc"
-            )
+            Some("https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=abc")
         );
     }
 
@@ -1358,7 +1356,10 @@ mod tests {
             classify_copilot_token_poll(&json!({"error": "authorization_pending"})),
             CopilotPoll::Pending
         );
-        assert_eq!(classify_copilot_token_poll(&json!({})), CopilotPoll::Pending);
+        assert_eq!(
+            classify_copilot_token_poll(&json!({})),
+            CopilotPoll::Pending
+        );
         assert_eq!(
             classify_copilot_token_poll(&json!({"error": "slow_down"})),
             CopilotPoll::SlowDown

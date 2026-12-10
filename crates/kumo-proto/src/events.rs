@@ -12,7 +12,7 @@ use crate::ui::UiPanel;
 #[ts(export)]
 pub struct EventEnvelope {
     pub event_id: i64,
-    pub session_id: Option<String>,
+    pub bot_id: Option<String>,
     pub kind: EventKind,
     pub created_at: String,
 }
@@ -76,8 +76,8 @@ pub enum EventKind {
     UiPanelUpdated {
         panel: UiPanel,
     },
-    SessionCompacted {
-        session_id: String,
+    BotCompacted {
+        bot_id: String,
         compacted_up_to_msg_id: String,
         summary_markdown: String,
     },

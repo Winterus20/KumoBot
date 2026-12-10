@@ -4,7 +4,6 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use kumo_luau::LuauChannelMessage;
-use kumo_proto::CreateSessionRequest;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -12,8 +11,8 @@ use tokio::time::Instant as TokioInstant;
 use tracing::{info, warn};
 
 use kumo_agent::AgentLoop;
-use kumo_store::QuotaObservation;
 use kumo_server::{serve_with_shutdown, AppState};
+use kumo_store::QuotaObservation;
 
 use crate::bootstrap::bootstrap_state;
 use crate::options::DaemonOptions;
@@ -30,8 +29,8 @@ struct DrainOutcome {
 
 /// Waits up to `grace` for in-flight turns to finish, logging progress.
 ///
-/// Individual turns cannot be cancelled portably here (`AgentLoop::cancel_session`
-/// needs a session id this layer does not track), so the correct scope is a
+/// Individual turns cannot be cancelled portably here (`AgentLoop::cancel_turn`
+/// needs a bot id this layer does not track), so the correct scope is a
 /// bounded wait: give turns a chance to finish cleanly, log what is left, and
 /// never block process exit indefinitely.
 async fn drain_active_turns<F>(
@@ -127,7 +126,7 @@ impl RunningDaemon {
         // 2. Give in-flight turns a bounded chance to finish and persist their
         //    messages/tool rows instead of being dropped with the runtime.
         let outcome = drain_active_turns(
-            || self.state.agent_loop.active_session_count(),
+            || self.state.agent_loop.active_turn_count(),
             self.shutdown_grace,
             Duration::from_millis(250),
         )
@@ -171,7 +170,10 @@ pub(crate) async fn prune_history_retention(agent_loop: &AgentLoop) {
     // a daemon that runs for months accumulates rows nobody will ever read. Terminal jobs
     // and finished turns older than the retention window go; running work never does.
     const RETENTION_DAYS: i64 = 7;
-    match agent_loop.prune_history(Duration::from_secs(RETENTION_DAYS as u64 * 24 * 3600)).await {
+    match agent_loop
+        .prune_history(Duration::from_secs(RETENTION_DAYS as u64 * 24 * 3600))
+        .await
+    {
         Ok((0, 0)) => {}
         Ok((jobs, steps)) => info!(
             jobs,
@@ -234,7 +236,7 @@ fn spawn_quota_ticker(state: AppState) -> JoinHandle<()> {
                 if let Err(err) = state
                     .db
                     .record_quota_observation(QuotaObservation {
-                        session_id: String::new(),
+                        bot_id: String::new(),
                         provider: result.rail_id.clone(),
                         source: "probe".to_string(),
                         window_label: result.window_label.clone(),
@@ -265,11 +267,11 @@ fn spawn_channel_consumer(
     mut rx: mpsc::Receiver<LuauChannelMessage>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
-        let mut channel_sessions: HashMap<String, String> = HashMap::new();
+        // External chat key -> bot id last routed for that chat (the bot is the chat,
+        // so no per-channel conversation row exists anymore).
+        let mut channel_bots: HashMap<String, String> = HashMap::new();
         while let Some(msg) = rx.recv().await {
-            if let Err(err) =
-                handle_inbound_channel_message(&state, &mut channel_sessions, msg).await
-            {
+            if let Err(err) = handle_inbound_channel_message(&state, &mut channel_bots, msg).await {
                 warn!(error = %err, "failed to route inbound Luau channel message");
             }
         }
@@ -278,88 +280,45 @@ fn spawn_channel_consumer(
 
 async fn handle_inbound_channel_message(
     state: &AppState,
-    channel_sessions: &mut HashMap<String, String>,
+    channel_bots: &mut HashMap<String, String>,
     msg: LuauChannelMessage,
 ) -> Result<()> {
+    let chat_key = format!(
+        "{}:{}",
+        msg.channel,
+        msg.external_chat_id
+            .as_deref()
+            .unwrap_or(&msg.external_user_id)
+    );
+
+    // The bot is the chat: an explicit bot_id wins, then the bot last routed for
+    // this external chat (if it still exists), then the primary bot.
     let target_bot_id = match msg.bot_id.clone() {
         Some(id) => id,
-        None => state
-            .bot_manager
-            .get_primary_bot()
-            .await?
-            .map(|b| b.id)
-            .context("no primary bot available for channel message")?,
-    };
-
-    let session_id = if let Some(explicit) = msg.session_id.clone() {
-        explicit
-    } else {
-        let chat_key = format!(
-            "{}:{}",
-            msg.channel,
-            msg.external_chat_id
-                .as_deref()
-                .unwrap_or(&msg.external_user_id)
-        );
-        let session_title = format!("Channel ({chat_key})");
-        if let Some(cached_sid) = channel_sessions.get(&chat_key).cloned() {
-            if state.db.get_session(&cached_sid).await?.is_some() {
-                cached_sid
-            } else {
-                create_and_bind_channel_session(
-                    state,
-                    channel_sessions,
-                    &target_bot_id,
-                    &chat_key,
-                    &session_title,
-                )
-                .await?
+        None => {
+            let cached = channel_bots.get(&chat_key).cloned();
+            match cached {
+                Some(cached_id) if state.bot_manager.get_bot(&cached_id).await?.is_some() => {
+                    cached_id
+                }
+                _ => state
+                    .bot_manager
+                    .get_primary_bot()
+                    .await?
+                    .map(|b| b.id)
+                    .context("no primary bot available for channel message")?,
             }
-        } else if let Some(existing) = state
-            .db
-            .list_sessions(None)
-            .await?
-            .into_iter()
-            .find(|s| s.title == session_title)
-        {
-            channel_sessions.insert(chat_key, existing.id.clone());
-            existing.id
-        } else {
-            create_and_bind_channel_session(
-                state,
-                channel_sessions,
-                &target_bot_id,
-                &chat_key,
-                &session_title,
-            )
-            .await?
         }
     };
 
+    channel_bots.insert(chat_key, target_bot_id.clone());
+
     state
         .agent_loop
-        .start_turn(&session_id, &msg.content, Some(target_bot_id))
+        .start_turn(&target_bot_id, &msg.content)
         .await
         .map_err(|e| anyhow::anyhow!(e))?;
     Ok(())
-}
-
-async fn create_and_bind_channel_session(
-    state: &AppState,
-    channel_sessions: &mut HashMap<String, String>,
-    bot_id: &str,
-    chat_key: &str,
-    session_title: &str,
-) -> Result<String> {
-    let sess = state
-        .db
-        .create_session(CreateSessionRequest {
-            bot_id: bot_id.to_string(),
-            title: Some(session_title.to_string()),
-        })
-        .await?;
-    channel_sessions.insert(chat_key.to_string(), sess.id.clone());
-    Ok(sess.id)
 }
 
 #[cfg(test)]
@@ -368,8 +327,8 @@ mod tests {
     use std::sync::Arc;
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    use kumo_provider::{MockProvider, MockTurn, ProviderStreamChunk};
     use kumo_proto::{BotProfile, BotRole, CreateBotRequest, ProviderKind};
+    use kumo_provider::{MockProvider, MockTurn, ProviderStreamChunk};
 
     use super::*;
 
@@ -475,7 +434,6 @@ mod tests {
             port: 0,
             data_dir,
             plugins_dir,
-            ui_dist: None,
             workspace_dir: root.clone(),
             auto_approve_builtin_plugins: true,
             master_key: Some("kumod-test-master-key".to_string()),
@@ -509,33 +467,23 @@ mod tests {
             }])),
         );
 
-        let session = daemon
-            .state
-            .db
-            .create_session(CreateSessionRequest {
-                bot_id: primary.id,
-                title: Some("Shutdown drain".into()),
-            })
-            .await
-            .unwrap();
-
         let ack = daemon
             .state
             .agent_loop
-            .start_turn(&session.id, "Run the shell tool", None)
+            .start_turn(&primary.id, "Run the shell tool")
             .await
             .expect("turn starts");
         assert!(ack.accepted);
 
         // The cancel token is registered before the turn task is spawned, so the turn
         // shows up as active immediately.
-        let mut active = daemon.state.agent_loop.active_session_count();
+        let mut active = daemon.state.agent_loop.active_turn_count();
         for _ in 0..100 {
             if active > 0 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
-            active = daemon.state.agent_loop.active_session_count();
+            active = daemon.state.agent_loop.active_turn_count();
         }
         assert!(active > 0, "expected an active turn before shutdown");
 

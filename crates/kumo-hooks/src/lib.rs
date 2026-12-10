@@ -11,8 +11,8 @@ pub use bridge::CoreLuauHostBridge;
 use bridge::HostSharedState;
 use chrono::Utc;
 use kumo_luau::{
-    LuauChannelMessage, LuauError, PluginActorHandle, RegisteredHook, RegisteredPanel,
-    RegisteredTool, hook_point_name, load_manifest_from_file,
+    hook_point_name, load_manifest_from_file, LuauChannelMessage, LuauError, PluginActorHandle,
+    RegisteredHook, RegisteredPanel, RegisteredTool,
 };
 use kumo_proto::{
     ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalStatus, DecideApprovalRequest,
@@ -22,7 +22,7 @@ use kumo_proto::{
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::{Mutex, RwLock, broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, Mutex, RwLock};
 
 use kumo_security::{ApprovalGate, SecurityError, Vault};
 use kumo_store::{Db, StoreError};
@@ -211,7 +211,10 @@ impl PluginManager {
                         drop(records);
                         self.inner
                             .shared
-                            .emit_persisted_event(None, &EventKind::PluginReloaded { plugin: summary })
+                            .emit_persisted_event(
+                                None,
+                                &EventKind::PluginReloaded { plugin: summary },
+                            )
                             .await;
                     }
                 }
@@ -232,7 +235,10 @@ impl PluginManager {
     }
 
     /// Discovers and loads every subdirectory containing `kumo.toml` under `plugins_dir`.
-    pub async fn load_all_from_dir(&self, auto_approve_builtin: bool) -> HookResult<Vec<PluginSummary>> {
+    pub async fn load_all_from_dir(
+        &self,
+        auto_approve_builtin: bool,
+    ) -> HookResult<Vec<PluginSummary>> {
         if !self.inner.plugins_dir.exists() {
             return Ok(Vec::new());
         }
@@ -566,7 +572,6 @@ impl PluginManager {
                 .approval_gate
                 .request_approval(
                     None,
-                    None,
                     ApprovalKind::PluginPermission,
                     summary_text,
                     serde_json::json!({
@@ -593,7 +598,10 @@ impl PluginManager {
             registered_tools: Vec::new(),
             registered_panels: Vec::new(),
             error_message: if has_active_scope {
-                Some("New version awaiting permission approval; previous version remains active".into())
+                Some(
+                    "New version awaiting permission approval; previous version remains active"
+                        .into(),
+                )
             } else {
                 None
             },
@@ -637,7 +645,8 @@ impl PluginManager {
             // Keep previous working PluginActorHandle active (automatic rollback) and attach error note.
             if let Some(existing) = records.get_mut(plugin_id) {
                 existing.summary.status = PluginStatus::Active;
-                existing.summary.error_message = Some(format!("Reload failed (rolled back): {error_msg}"));
+                existing.summary.error_message =
+                    Some(format!("Reload failed (rolled back): {error_msg}"));
                 let summary = existing.summary.clone();
                 drop(records);
                 self.inner
@@ -1004,7 +1013,15 @@ impl PluginManager {
 
         // 1. Pre-hooks (priority < 0)
         for t in pre_targets {
-            match run_plugin_hook(&t.handle, &t.plugin_id, hook_point, current_payload.clone(), &self.inner.shared).await? {
+            match run_plugin_hook(
+                &t.handle,
+                &t.plugin_id,
+                hook_point,
+                current_payload.clone(),
+                &self.inner.shared,
+            )
+            .await?
+            {
                 HookDecision::Continue => {}
                 HookDecision::Block { reason } => return Ok(HookDecision::Block { reason }),
                 HookDecision::Modify { payload } => {
@@ -1045,7 +1062,15 @@ impl PluginManager {
 
         // 3. Post-hooks (priority >= 0)
         for t in post_targets {
-            match run_plugin_hook(&t.handle, &t.plugin_id, hook_point, current_payload.clone(), &self.inner.shared).await? {
+            match run_plugin_hook(
+                &t.handle,
+                &t.plugin_id,
+                hook_point,
+                current_payload.clone(),
+                &self.inner.shared,
+            )
+            .await?
+            {
                 HookDecision::Continue => {}
                 HookDecision::Block { reason } => return Ok(HookDecision::Block { reason }),
                 HookDecision::Modify { payload } => {
@@ -1078,10 +1103,7 @@ async fn run_plugin_hook(
             shared.push_log(PluginLogEntry {
                 plugin_id: plugin_id.to_string(),
                 level: "error".to_string(),
-                message: format!(
-                    "hook '{}' failed: {err}",
-                    hook_point_name(hook_point)
-                ),
+                message: format!("hook '{}' failed: {err}", hook_point_name(hook_point)),
                 created_at: Utc::now().to_rfc3339(),
             });
             Err(HookError::Luau(err))
@@ -1157,14 +1179,13 @@ mod tests {
 
     impl TestEnv {
         fn new(label: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "kumo_hooks_{label}_{}",
-                Uuid::new_v4().simple()
-            ));
+            let dir = std::env::temp_dir()
+                .join(format!("kumo_hooks_{label}_{}", Uuid::new_v4().simple()));
             let plugins_dir = dir.join("plugins");
             std::fs::create_dir_all(&plugins_dir).unwrap();
             let db = Db::open_in_memory().unwrap();
-            let vault = Vault::open(dir.join("vault.json"), Some("test-master-passphrase")).unwrap();
+            let vault =
+                Vault::open(dir.join("vault.json"), Some("test-master-passphrase")).unwrap();
             let (tx, _rx) = broadcast::channel(64);
             let gate = ApprovalGate::with_broadcaster(db.clone(), tx.clone());
             let mgr = PluginManager::new(&plugins_dir, db.clone(), vault.clone(), gate.clone(), tx);
@@ -1256,9 +1277,18 @@ end)
 "#,
         );
 
-        env.mgr.load_or_reload_plugin("pre-hook", true).await.unwrap();
-        env.mgr.load_or_reload_plugin("override-one", true).await.unwrap();
-        env.mgr.load_or_reload_plugin("post-hook", true).await.unwrap();
+        env.mgr
+            .load_or_reload_plugin("pre-hook", true)
+            .await
+            .unwrap();
+        env.mgr
+            .load_or_reload_plugin("override-one", true)
+            .await
+            .unwrap();
+        env.mgr
+            .load_or_reload_plugin("post-hook", true)
+            .await
+            .unwrap();
 
         let default_called = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&default_called);
@@ -1270,7 +1300,8 @@ end)
                 serde_json::json!({ "trace": "" }),
                 move |mut p| async move {
                     flag.store(true, Ordering::SeqCst);
-                    p["trace"] = serde_json::json!(format!("{}rust>", p["trace"].as_str().unwrap_or("")));
+                    p["trace"] =
+                        serde_json::json!(format!("{}rust>", p["trace"].as_str().unwrap_or("")));
                     Ok(HookDecision::Modify { payload: p })
                 },
             )
@@ -1355,7 +1386,11 @@ end)
 "#,
         );
 
-        let v1 = env.mgr.load_or_reload_plugin("greeter", true).await.unwrap();
+        let v1 = env
+            .mgr
+            .load_or_reload_plugin("greeter", true)
+            .await
+            .unwrap();
         assert_eq!(v1.status, PluginStatus::Active);
 
         let out1 = env
@@ -1399,7 +1434,11 @@ ui = true
 
         let plugins = env.mgr.list_plugins().await;
         assert_eq!(plugins[0].status, PluginStatus::Active);
-        assert!(plugins[0].error_message.as_deref().unwrap().contains("rolled back"));
+        assert!(plugins[0]
+            .error_message
+            .as_deref()
+            .unwrap()
+            .contains("rolled back"));
     }
 
     #[tokio::test]

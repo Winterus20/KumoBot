@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 use std::time::Duration;
 
-use kumo_agent::AgentConfig;
 use kumo_agent::usage_meter::UsageMeterConfig;
+use kumo_agent::AgentConfig;
 use kumo_server::ServerLimits;
 
 /// Default grace period for in-flight turns during a graceful shutdown.
@@ -15,7 +15,6 @@ pub struct DaemonOptions {
     pub port: u16,
     pub data_dir: PathBuf,
     pub plugins_dir: PathBuf,
-    pub ui_dist: Option<PathBuf>,
     pub workspace_dir: PathBuf,
     pub auto_approve_builtin_plugins: bool,
     pub master_key: Option<String>,
@@ -36,9 +35,9 @@ pub struct DaemonOptions {
     pub allowed_origins: Vec<String>,
     /// Bounded grace period for in-flight turns during shutdown.
     pub shutdown_grace_secs: u64,
-    /// Advisory per-session USD budget printed in the usage meter (never enforced).
+    /// Advisory per-bot USD budget printed in the usage meter (never enforced).
     pub usage_budget_usd: Option<f64>,
-    /// Advisory per-session token budget printed in the usage meter (never enforced).
+    /// Advisory per-bot token budget printed in the usage meter (never enforced).
     pub usage_budget_tokens: Option<u64>,
     /// Disable the per-turn usage meter entirely.
     pub no_usage_meter: bool,
@@ -53,7 +52,6 @@ impl Default for DaemonOptions {
             port: 8787,
             data_dir: PathBuf::from("./data"),
             plugins_dir: PathBuf::from("./plugins"),
-            ui_dist: Some(PathBuf::from("./apps/kumo-ui/dist")),
             workspace_dir: PathBuf::from("."),
             auto_approve_builtin_plugins: true,
             master_key: None,
@@ -91,8 +89,8 @@ impl DaemonOptions {
                 .then(|| Duration::from_secs(self.turn_wall_clock_secs)),
             usage_meter: UsageMeterConfig {
                 enabled: !self.no_usage_meter,
-                session_budget_usd: self.usage_budget_usd,
-                session_budget_tokens: self.usage_budget_tokens,
+                bot_budget_usd: self.usage_budget_usd,
+                bot_budget_tokens: self.usage_budget_tokens,
             },
             probe_subscription_quota: !self.no_quota_probe,
             ..AgentConfig::default()

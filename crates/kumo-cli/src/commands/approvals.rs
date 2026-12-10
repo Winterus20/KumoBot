@@ -1,8 +1,8 @@
 use anyhow::Result;
 use kumo_proto::{ApprovalDecision, DecideApprovalRequest};
 
-use crate::ApprovalsCmd;
 use crate::client::KumoHttpClient;
+use crate::ApprovalsCmd;
 
 pub(crate) async fn handle_approvals(
     client: &KumoHttpClient,

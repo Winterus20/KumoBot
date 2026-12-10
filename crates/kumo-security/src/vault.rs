@@ -6,13 +6,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use argon2::Argon2;
-use base64::{Engine as _, engine::general_purpose::STANDARD as B64};
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use chacha20poly1305::aead::{Aead, Generate, KeyInit, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Nonce};
 use chrono::Utc;
 use kumo_proto::{SetVaultKeyRequest, VaultKeyEntry};
-use rand::TryRng;
 use rand::rngs::SysRng;
+use rand::TryRng;
 use serde::{Deserialize, Serialize};
 
 use super::{SecurityError, SecurityResult};
@@ -76,7 +76,10 @@ impl Vault {
     /// 2. `KUMO_MASTER_KEY` environment variable (if set and non-empty)
     /// 3. Keyfile `<vault_path>.key` next to the vault
     /// 4. Auto-generated 32-byte key written to `<vault_path>.key` (`0600` on Unix)
-    pub fn open(vault_path: impl AsRef<Path>, master_key_opt: Option<&str>) -> SecurityResult<Self> {
+    pub fn open(
+        vault_path: impl AsRef<Path>,
+        master_key_opt: Option<&str>,
+    ) -> SecurityResult<Self> {
         let path = vault_path.as_ref().to_path_buf();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -193,7 +196,11 @@ impl Vault {
                     aad: key_name.as_bytes(),
                 },
             )
-            .map_err(|_| SecurityError::Crypto("decryption failed (wrong master key or tampered vault)".into()))?;
+            .map_err(|_| {
+                SecurityError::Crypto(
+                    "decryption failed (wrong master key or tampered vault)".into(),
+                )
+            })?;
 
         let parsed: SecretPlaintext = serde_json::from_slice(&plaintext)?;
         Ok(Some(parsed.value))
