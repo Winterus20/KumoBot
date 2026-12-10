@@ -19,6 +19,7 @@ mod bot_panel;
 mod chat;
 mod command_palette;
 mod composer;
+mod empty_state;
 mod gorunum_editoru;
 mod icons;
 mod mot;
@@ -43,12 +44,12 @@ use kumo_proto::{
     ProviderTestRequest, SendMessageRequest, SetVaultKeyRequest, UiActionRequest,
 };
 use rune::{
-    col, row, text, AppSpec, Cx, El, Key, KeyEvent, SpringPair, Transition, Tx, WindowOptions,
+    col, row, AppSpec, Cx, El, Key, KeyEvent, SpringPair, Transition, Tx, WindowOptions,
 };
 use rune_kit::{Button, ButtonVariant, Kit};
 
 use state::{AppState, ClientEvent, ConnectionStatus, DraftSource, RailTab, UiCommand};
-use theme::{ts, UiTheme};
+use theme::UiTheme;
 
 fn placeholder_tab(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     col()
@@ -58,16 +59,15 @@ fn placeholder_tab(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .center()
         .gap(12.0)
         .fill(theme.canvas)
-        .child(
-            text(format!("{} ekranı", s.tab.label()))
-                .font(ts::TITLE)
-                .color(theme.text),
-        )
-        .child(
-            text("Bu ekran Faz 3 diliminde açılacak.")
-                .font(ts::LABEL)
-                .color(theme.text_secondary),
-        )
+        .child(crate::empty_state::hero(
+            &format!("{} ekranı", s.tab.label()),
+            "Bu ekran Faz 3 diliminde açılacak.",
+            theme,
+            // No global reduced-motion preference exists yet; the avatar
+            // path owns the only reduced flag (LiveAvatar::reduced_motion,
+            // default false). Hero falls back to a plain column when set.
+            false,
+        ))
         .child(
             Button::new("Sohbete dön")
                 .variant(ButtonVariant::Ghost)

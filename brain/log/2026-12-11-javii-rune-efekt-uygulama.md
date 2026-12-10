@@ -1,0 +1,11 @@
+# 2026-12-11 — javii.es Efektleri Rune UI'a Uygulama (WP1-WP4)
+
+Kullanıcı onayı + checkpoint (`checkpoint-2026-12-11`, `0dc3c06`) sonrası 3 pilot ekip hâlinde uygulandı; entegrasyon lead'de (WP4). Plan: [research/2026-12-11-javii-rune-uygulama-plani.md](../research/2026-12-11-javii-rune-uygulama-plani.md).
+
+- **WP1 hero** (`apps/kumo-rune/src/empty_state.rs`, yeni): `hero(title, sub, theme, reduced)` — kelime kelime `Transition::reveal(Edge::Bottom)` + opacity, `enter_delay` + `Stagger(0.06)`, `mot::pair(mot::open())`; arkada `TextStyle::tracking(6.0)` ghost katman (yerel emsalde tracking çağrısı yoktu, pinned kaynakta doğrulandı); `reduced=true` düz geçişsiz col. 2 unit test.
+- **WP2 gloss** (`apps/kumo-rune/src/avatar/gloss.rs`, yeni + `avatar/mod.rs` export): `gloss_shape(size, body, glow_shift)` — 12 loblu scallop blob + kayık highlight yolu, deterministik, clamp'li. 3 unit test.
+- **WP3 hover** (`apps/kumo-rune/src/bot_list.rs`, +15 satır): `bot_row`'a `.hover_group()` + trailing chevron `group_opacity(0,1)` + `group_motion(mot::hover())`; mevcut hover tint aynen korundu, yeni AppState alanı yok. Hover-translate API'si pinned Rune'da bulunamadığı için opacity yedeği (plan §3).
+- **WP4 entegrasyon (lead)**: `lib.rs`'e `mod empty_state;` + `placeholder_tab` hero'ya bağlandı (reduced şimdilik `false` + gerekçe yorumu: global reduced-motion tercihi yok, tek bayrak `LiveAvatar.reduced_motion` ve varsayılanı false); gloss her iki avatar yuvasında da (still + live) `canvas(...).absolute(0,0)` ile avatar arkasına; hero bağlama sonrası kullanılmayan `text`/`ts` importları kaldırıldı.
+- **Doğrulama**: `scripts/check.ps1 -Fast -Package kumo-rune` → All checks passed (0 uyarı); `cargo clippy -p kumo-rune --all-targets -- -D warnings` → exit 0; `cargo test -p kumo-rune` → **55 passed, 0 failed**.
+- **Doğrulanmadı**: görsel kanıt yok (ekran görüntüsü alınmadı). Chevron yönü (-90° çıkarımı), ghost taşması, gloss'un Mica/inset üzerinde kontrastı kullanıcı gözüyle onaylanacak; chevron yanlış yöndeyse tek işaret düzeltmesi bot_list.rs chevron bloğunda.
+- **Geri dönüş**: `git reset --hard checkpoint-2026-12-11`. Entegrasyon ayrıca kendi commit'inde; tag hâlâ geri dönüş noktasıdır.

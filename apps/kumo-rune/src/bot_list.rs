@@ -3,7 +3,7 @@
 //! clear-chat confirmation card (destructive actions always ask first).
 
 use kumo_proto::BotProfile;
-use rune::{col, el, icon, row, text, El, SystemMaterial, Transition};
+use rune::{canvas, col, el, icon, row, text, El, SystemMaterial, Transition};
 use rune_kit::{Button, ButtonVariant, Kit, TextInput};
 
 use crate::avatar::definition::AvatarMood;
@@ -35,6 +35,15 @@ pub fn avatar_slot(bot: &BotProfile, s: &AppState, theme: &UiTheme, size: f32) -
         .radius(radius::SHEET)
         .fill(theme.inset)
         .center()
+        .child(
+            canvas(crate::avatar::gloss::gloss_shape(
+                size,
+                theme.accent,
+                (-0.08 * size, -0.08 * size),
+            ))
+            .size(size, size)
+            .absolute(0.0, 0.0),
+        )
         .child(crate::avatar::render::bot_avatar_el(&def, size, rgb, state, mood))
 }
 
@@ -70,6 +79,15 @@ pub fn avatar_slot_pose(bot: &BotProfile, s: &AppState, theme: &UiTheme, size: f
             }
         })
         .center()
+        .child(
+            canvas(crate::avatar::gloss::gloss_shape(
+                size,
+                theme.accent,
+                (-0.08 * size, -0.08 * size),
+            ))
+            .size(size, size)
+            .absolute(0.0, 0.0),
+        )
         .child(crate::avatar::render::bot_avatar_live_el(
             &def,
             size,
@@ -202,6 +220,9 @@ fn bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
         // nothing under the pointer.
         .hover(theme.hover_fill)
         .token_hover_motion(mot::hover(), mot::hover())
+        // The trailing chevron below reveals with this group (and with
+        // keyboard focus on the row), so no AppState hover field is needed.
+        .hover_group()
         .center_y()
         .on_press({
             let id = bot.id.clone();
@@ -231,6 +252,18 @@ fn bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
                 ),
         )
         .child(right)
+        // Trailing disclosure chevron: invisible at rest, it fades in on the
+        // row hover token while the row is hovered or keyboard-focused
+        // (group_opacity/group_motion on the hover_group above); the down
+        // glyph turns to point right, into the chat. It always reserves its
+        // 14pt box, so the reveal never reflows the time/badge column.
+        .child(
+            icon(&icons::CHEVRON_DOWN, 14.0)
+                .color(theme.text_faint)
+                .icon_rotation(-std::f32::consts::FRAC_PI_2)
+                .group_opacity(0.0, 1.0)
+                .group_motion(mot::hover(), mot::hover()),
+        )
 }
 
 fn clear_confirm(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {

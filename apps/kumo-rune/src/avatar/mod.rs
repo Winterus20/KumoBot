@@ -22,6 +22,7 @@ pub mod color;
 pub mod definition;
 pub mod eyes;
 pub mod follow;
+pub mod gloss;
 pub mod live;
 pub mod marks;
 pub mod motion;
