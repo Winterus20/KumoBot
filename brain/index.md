@@ -102,6 +102,7 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. Oturum başında [state.
 
 | Tarih | Başlık | Özet |
 | :--- | :--- | :--- |
+| [2026-12-11](log/2026-12-11-rune-design-md.md) | Rune DESIGN.md Oluşturuldu | apps/kumo-rune/DESIGN.md: mevcut Rune tasarım ilkelerinin tamamı (Mica/malzeme, rampa, tipografi, motion, avatar, efekt politikası, yasaklar); sayılar theme.rs/mot.rs'de. |
 | [2026-12-11](log/2026-12-11-javii-rune-efekt-uygulama.md) | javii.es Efektleri Uygulama (WP1-WP4) | Hero reveal+ghost, avatar gloss, satır hover chevron; Fast+clippy+55 test yeşil, görsel onay kullanıcıda. |
 | [2026-12-11](log/2026-12-11-javii-es-rune-efekt-degerlendirmesi.md) | javii.es Efekt Analizi ve Rune UI'a Taşınabilirlik | Next.js+Motion+WebGL2 shader kanıtı, açık kaynak repo yok, Rune eşleme tablosu (reveal/spring/Mica/Shape var; shader/mix-blend/marquee/cursor yok); kod değişmedi. |
 | [2026-12-10](log/2026-12-10-model-secme-menusu.md) | Başlık Model Seçme Menüsü | Sağ üst model hapı buton oldu: provider gruplu Popover menü (arama, geçerli rozeti, canlı gruplar); seçim panel sırasıyla tek UpdateBot; Sağlayıcılar'dan menüde görünecek modeller işaretlenebiliyor (header-menu-models.json, kalıcı); dinamik effort chip satırı (önbellek supported_efforts, boşsa gizli, model değişiminde default_effort); rune 38 passed + clippy/wasm 0, görsel kontrol yok. |
