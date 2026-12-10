@@ -134,7 +134,16 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .fill(root_fill)
         .child(rail::render(s, &theme).shrink_by(0.0))
         .child(bot_list::render(s, &kit, &theme).shrink_by(0.0))
-        .child(main_pane)
+        // The tab pane takes the room the two fixed siblings leave, and
+        // `min_w(0.0)` lets it go below its content width. Every tab root
+        // (plugins, providers, usage, settings, sdui, gorunum_editoru, chat)
+        // opens with `.w_full()`, i.e. width 100% of this row: without `grow`
+        // that resolves against the whole window, so the pane runs off the
+        // right edge by rail + bot list (336 pt). Measured on `plugins-screen`:
+        // box [336,0,1280,800] with `plugin-search-input` at x 1314 — outside
+        // the 1280 pt window, untappable (--script: "not shown ... outside what
+        // is drawn of the window").
+        .child(main_pane.grow(1.0).min_w(0.0))
         // Pointer gaze feed (task-29): window-space pointer for
         // AppState::tick_live_avatars; live_only + request_poll so a move
         // costs no view commit. Cleared when the pointer leaves.

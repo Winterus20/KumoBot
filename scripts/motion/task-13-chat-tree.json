@@ -1,0 +1,14 @@
+{
+ "events": [
+  {
+   "t": 0.3,
+   "type": "tap",
+   "key": "rail-Eklentiler"
+  },
+  {
+   "t": 1.1,
+   "type": "tap",
+   "key": "rail-Sohbet"
+  }
+ ]
+}

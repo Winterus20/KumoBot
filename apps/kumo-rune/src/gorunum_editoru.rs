@@ -23,11 +23,12 @@
 
 use kumo_proto::{APPEARANCE_BODY_IDS, APPEARANCE_HUE_PRESETS, APPEARANCE_IMAGE_MAX_CHARS, BotProfile};
 use rune::tok::type_;
-use rune::{col, el, row, text, El, ScrollSpec};
+use rune::{col, el, row, text, El, ScrollSpec, Transition};
 use rune_kit::{Button, ButtonVariant, Divider, Kit, TextInput};
 
 use crate::avatar::definition::{hue_to_rgb, resolve_body, resolve_body_color, AvatarMood};
 use crate::avatar::motion::AvatarState;
+use crate::mot;
 use crate::state::AppState;
 use crate::theme::{body_style, with_alpha, UiTheme};
 
@@ -60,13 +61,22 @@ fn preview(s: &AppState, theme: &UiTheme) -> El {
         .radius(20.0)
         .fill(theme.inset)
         .border(1.0, theme.border)
-        .center();
+        .center()
+        // The tile's box is fixed at 132 pt; only its content swaps (avatar
+        // <-> photo placeholder). Springing the content layout keeps a width
+        // change from snapping its neighbours, and fading the two variants on
+        // `settle` stops the swap from mounting at full opacity while the old
+        // child vanished (gate: `jump` + `pop-in` + `pop-out` on
+        // `appearance-preview/#0` at the first keystroke of the data URL).
+        .animate_layout();
     if draft.image_data_url.as_deref().is_some_and(|u| !u.is_empty()) {
         let initial = bot_name.chars().next().unwrap_or('?').to_string();
         tile = tile.child(
             col()
+                .key("appearance-preview-photo")
                 .gap(6.0)
                 .center()
+                .transition(Transition::opacity().springs(mot::pair(mot::settle())))
                 .child(text(initial).font(type_::TITLE).color(theme.text_secondary))
                 .child(text("Fotoğraf").font(type_::MONO_CAPTION).color(theme.text_faint)),
         );
@@ -76,7 +86,11 @@ fn preview(s: &AppState, theme: &UiTheme) -> El {
         let hue = draft.hue.map(|h| h as f32);
         let rgb = resolve_body_color(hue, &def.id, &bot_id);
         let mood = AvatarMood::resolve(draft.mood.as_deref());
-        tile = tile.child(crate::avatar::render::bot_avatar_el(&def, 104.0, rgb, AvatarState::Idle, mood));
+        tile = tile.child(
+            crate::avatar::render::bot_avatar_el(&def, 104.0, rgb, AvatarState::Idle, mood)
+                .key("appearance-preview-avatar")
+                .transition(Transition::opacity().springs(mot::pair(mot::settle()))),
+        );
     }
     tile
 }
@@ -255,8 +269,15 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     ));
     mood_col = mood_col.child(mood_picker(s, theme));
     if dirty {
+        // Same unkeyed-sibling pattern as the validation row: the first
+        // keystroke in the photo field makes the draft dirty and this note
+        // appeared at full opacity under the mood picker.
         mood_col = mood_col.child(
-            text("Kaydedilmemiş değişiklik var.").font(type_::MONO_CAPTION).color(theme.warning),
+            text("Kaydedilmemiş değişiklik var.")
+                .key("appearance-dirty-note")
+                .font(type_::MONO_CAPTION)
+                .color(theme.warning)
+                .transition(Transition::opacity().springs(mot::pair(mot::settle()))),
         );
     }
     body = body.child(
@@ -313,7 +334,15 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                         // and programmatic focus (locally_focusable,
                         // crates/rune/src/runtime/input/focus/query.rs:191).
                         .on_edit(|st: &mut AppState| &mut st.appearance_image_edit)
-                        .on_change(|_st: &mut AppState, _tx: &mut rune::Tx| {})
+                        // Typing in a field commits with `Tx::instant` by default: the
+                        // validation row, the dirty note and the preview swap would
+                        // mount and unmount at full opacity and the parent's height
+                        // would snap (gate: `appearance-body/#3` h +23.5 pt in one
+                        // frame). `Tx::animated` is the documented way for a handler to
+                        // ask for the motion anyway (`El::transition` doc,
+                        // crates/rune/src/el/motion.rs:476-495), so the named fades and
+                        // layout springs below actually play while typing.
+                        .on_change(|_st: &mut AppState, tx: &mut rune::Tx| tx.animated())
                         .build(kit)
                         .key("appearance-image-input"),
                 ),
@@ -327,10 +356,37 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             .color(theme.text_faint),
         );
     if let Some(err) = &validation {
-        photo = photo.child(text(err.clone()).font(body_style()).color(theme.danger).wrap());
+        // This row enters on the first keystroke that breaks the data URL and
+        // leaves once the prefix completes. It used to be an unkeyed sibling:
+        // Rune reassigned the identity of the rows after it (debug warning
+        // "unkeyed sibling shift ... appearance-body/#3"), and the row mounted
+        // and unmounted at full opacity, jumping the counter and actions rows
+        // by up to 23.5 pt in one frame. A fixed key gives it a stable
+        // identity; the named pair fades it in on SETTLE and out 32 % faster,
+        // and the rows below travel instead of snapping.
+        photo = photo.child(
+            text(err.clone())
+                .key("appearance-validation")
+                .font(body_style())
+                .color(theme.danger)
+                .wrap()
+                .transition(Transition::opacity().springs(mot::pair(mot::settle())))
+                // The rows below travel down on the commit's layout spring while
+                // this row's box already holds its height; without the beat the
+                // words landed under the still-moving "Fotoğrafı kaldır" label
+                // (gate: `ink-overlap` 64 %, 8 frames). The delay holds the fade
+                // until that travel is done (same trick as main.rs's pane beat).
+                .enter_delay(0.12),
+        );
     }
     photo = photo.child(
+        // Keyed for the same reason as the validation row: an unkeyed row after
+        // it is re-matched by index once the validation row inserts, so Rune
+        // unmounted this row and mounted a copy (gate: `remount` on the
+        // "Fotoğrafı kaldır" label, whose fading copy then overlapped the
+        // validation row for 12 frames — `ink-overlap` 78 %).
         row()
+            .key("appearance-image-actions")
             .gap(8.0)
             .child(
                 Button::new("Fotoğrafı kaldır")

@@ -1,0 +1,39 @@
+{
+ "events": [
+  {
+   "t": 0.3,
+   "type": "tap",
+   "key": "rail-Eklentiler"
+  },
+  {
+   "t": 1.2,
+   "type": "tap",
+   "key": "plugin-search-input"
+  },
+  {
+   "t": 1.6,
+   "type": "type",
+   "text": "tele"
+  },
+  {
+   "t": 2.4,
+   "type": "mark",
+   "name": "list-filtered"
+  },
+  {
+   "t": 2.8,
+   "type": "tap",
+   "key": "plugin-log-filter-input"
+  },
+  {
+   "t": 3.2,
+   "type": "type",
+   "text": "err"
+  },
+  {
+   "t": 4.0,
+   "type": "mark",
+   "name": "log-filtered"
+  }
+ ]
+}

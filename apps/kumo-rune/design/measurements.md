@@ -44,18 +44,50 @@ Kabul kuralı (plan bölüm 4 sert kapı): TR-01'den TR-13'e kadar her satırda 
 5. Kaydırma: liste başı, ortası, sonu için --snap anlık görüntüleri. Scriptli kaydırma desteklenmezse elle kaydırma + ekran kaydı notu.
 6. Mica görsel teyidi: headless PNG arşivi + gerçek pencerede Sidebar malzemenin (rail/BotList) boyandığının gözle teyidi. Malzeme headless karede görünmezse fark listesine yazılır, sayı uydurulmaz.
 
-### 2.3 Sonuç tablosu (boş: lead doldurur)
+### 2.3 Sonuç tablosu (2026-12-10: 20k satır satırları ölçüldü)
 
 | Ölçüm | Değer | Yöntem | Tarih |
 | :--- | :--- | :--- | :--- |
-| Chunk sayısı (97 bayt) | ölçülmedi | bench_note | - |
-| Delta uygulama toplam süresi | ölçülmedi | bench_note | - |
-| Tek rebuild süresi | ölçülmedi | bench_note | - |
-| Snap duvar süresi (medyan, 3 koşu) | ölçülmedi | Measure-Command | - |
-| Peak working set | ölçülmedi | süreç ölçümü | - |
-| Release binary boyutu | ölçülmedi | exe bayt boyutu | - |
+| Chunk sayısı (97 bayt) | **10608** (3 koşuda aynı) | bench_note (--tree JSON) | 2026-12-10 |
+| Delta uygulama toplam süresi | **9.77 ms** (median; koşular 12.35 / 9.77 / 9.45 ms) | bench_note | 2026-12-10 |
+| Tek rebuild süresi | **700 ns** (median; koşular 700 ns / 1 µs / 600 ns) | bench_note | 2026-12-10 |
+| Snap duvar süresi (medyan, 3 koşu) | **1.55 s** (koşular 2.69 / 1.55 / 1.39 s, release) | Stopwatch (Start-Process + WaitForExit) | 2026-12-10 |
+| Peak working set | **312.3 MB** (median; 312.58 / 311.75 / 312.31 MB) | Process.PeakWorkingSet64 | 2026-12-10 |
+| Release binary boyutu | **51.381.248 bayt (49.0 MiB)** — `rune/tooling` özellikli release; özelliksiz release 49.210.368 bayt ama headless koşmuyor (aşağıya bak) | exe bayt boyutu | 2026-12-10 |
 | Liste başı/ortası/sonu kaydırma | ölçülmedi | snap + elle doğrulama | - |
 | Mica görsel teyidi | ölçülmedi | headless PNG + gerçek pencere | - |
 | FPS (gerçek pencere) | ölçülmedi | Uygun enstrümantasyon yoksa kapsam dışı işaretlenir | - |
 
 Bilinen sınır: bu dilimde gerçek pencere FPS ölçümü için enstrümantasyon yoktur. Snap duvar süresi ve bench_note süreleri FPS yerine yazılır; ikisi aynı şey değildir. Gerçek FPS istenirse lead, Runtime kare döngüsünü süren bir test düzeneği kararı verir (binary crate lib hedefi gerektirebilir).
+
+### 2.3.1 Ölçüm yöntemi ve kök neden (2026-12-10)
+
+**Kök neden: hata sahnede değil, release build'inde.** Rune, geliştirici bayraklarını yalnızca debug build'de ya da `tooling`/`hot` özelliği açık release build'de okuyor: `dev_tooling_enabled()` = `cfg!(any(feature = "tooling", feature = "hot", debug_assertions))` (`crates/rune/src/tooling/args.rs:200`), ve bu false ise `Args::defaults()` dönüp tüm argv app'e `extra_args` olarak bırakılıyor (`args.rs:280-284`). Yani `--scene bench20k --snap ... --tree ...` düz release binary'de hiç parse edilmiyordu; süreç headless değil **pencere modunda** açılıyor, ekran olmadığı için olay döngüsünde bloke kalıyordu (GPU satırından sonra 8-45 s'de ~0.2-0.25 s CPU, çıkış yok).
+
+Kanıt (hepsi sert zaman aşımıyla koşuldu, hiçbiri asılı bırakılmadı):
+
+| Deneme | Sonuç |
+| :--- | :--- |
+| `release --help` | 8 s'de çıkmadı, CPU 0.22 s → bayrak ayrıştırma yok |
+| `release --scene default --snap` | 25 s'de çıkmadı, CPU 0.22 s |
+| `release --scene bench20k --snap --tree` | 20 s'de çıkmadı, CPU 0.17 s, peak WS 77 MB |
+| `release --scene default --script scripts/motion/tab-switch.json --snap --fps 120 --trace --trace-all` | 45 s'de çıkmadı, CPU 0.25 s |
+| `debug --scene default --snap` | **1.51 s, exit 0** (GPU init 94.2 ms) |
+| `debug --scene bench20k --snap --tree` | **39.65 s, exit 0**, first frame 36013 ms (debug) |
+
+Yani bench20k sahnesi ve `run_bench_20k` sağlıklı; sahne 10608 parçayı debug'da bile 22.8 ms'de uyguluyor. `--scene default --script ... --snap` için "çalışıyor" gözlemi release binary'ye değil, `cargo run` (debug) koşusuna ya da önceki koşudan kalan PNG'ye aitti.
+
+**Çözüm (kaynak değişikliği yok, yalnızca build bayrağı):**
+
+```
+cargo build --release -p kumo-rune --features rune/tooling      # 6m29s, exit 0
+target\release\kumo-rune.exe --scene bench20k --snap target/bench20k-rN.png --tree target/bench20k-rN.json
+```
+
+3 koşu, her biri Stopwatch ile ölçüldü ve `Start-Process` + `WaitForExit` ile 150 ms'lik yoklamalarla sınırlandı (koşu başına 150 s üst sınır, hiçbir koşu sınıra dayanmadı). Peak working set `Process.PeakWorkingSet64` ile okundu, ayrıca yoklama sırasında `WorkingSet64` maksimumu (278-285 MB) izlendi. bench_note değerleri `--tree` JSON'undan ayıklandı (`composer` bölgesindeki mono caption satırı, `apps/kumo-rune/src/composer.rs:126`).
+
+Ek sayılar (aynı 3 koşu, release): first frame CPU 1173.75 / 1201.53 / 1048.64 ms (medyan 1173.75 ms), GPU init 169.8 / 93.1 / 98.2 ms, 1644 / 1641 / 1642 instance, layout nodes 158, glyphs 1050 / 1047 / 1048, yazılan PNG 270.860 / 270.247 / 270.972 bayt.
+
+**Sınır (dürüst):** ölçülen binary `rune/tooling` açık bir release; düz `cargo build --release` çıktısından farklı bayraklarla derlendi ve düz olanı headless koşmadığı için onunla sayı üretilemez. Kaydırma satırları ölçülmedi: headless koşu tek kare üretiyor ve listede kaydırma için enstrümantasyon yok. Mica ve gerçek pencere FPS'i ölçülmedi: ikisi de gerçek pencere ister, bu ortamda yok.
+
+Doğrulama: `cargo check -p kumo-rune --all-targets` → `Finished dev profile ... in 1.24s`, exit 0, uyarı yok. Rust kaynağı değiştirilmedi (yalnızca bu dosya ve release build bayrağı), bu yüzden `clippy`/`test` yeniden koşulmadı.

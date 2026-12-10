@@ -13,7 +13,7 @@
 
 use kumo_proto::{KvPermission, MemoryPermission, PluginStatus, PluginSummary};
 use rune::tok::type_;
-use rune::{col, el, row, text, El, ScrollSpec};
+use rune::{col, el, row, text, El, MotionIntent, ScrollSpec};
 use rune_kit::{Button, ButtonVariant, Divider, Kit, TextInput};
 
 use crate::state::{AppState, PluginLogLevelFilter};
@@ -328,8 +328,17 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     }
 
     // Body: plugin list (left, scroll) + log panel (right, scroll).
+    // Filtering narrows this list inside a typing commit, and a typing commit
+    // settles: rows that stop matching unmount on the frame the query changed
+    // (Rune: "typing in a focused input ... unmount removed elements in the same
+    // frame", crates/rune/src/el/motion.rs:479-480). A filter that cuts rows instead
+    // of fading them out is the design, so the column declares it for its whole
+    // subtree — `CUT` for the mount/unmount and in-place text, `STEP` for the
+    // rows below that take the freed height at once (gate: 5 findings on
+    // `plugin-list` here, all of them a `CUT`).
     let mut list_col = col()
         .key("plugin-list")
+        .motion_intent(MotionIntent::CUT | MotionIntent::STEP)
         .w(430.0)
         .h_full()
         .min_h(0.0)
@@ -342,24 +351,36 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                     .color(theme.text_secondary),
             );
         } else if s.plugins_error.is_none() {
-            list_col = list_col
-                .child(text("Eklenti bulunamadı.").font(body_style()).color(theme.text))
-                .child(
-                    text("Daemon bir eklenti bildirmediyse liste boş kalır; Yenile ile yeniden sorulabilir.")
-                        .font(type_::LABEL)
-                        .color(theme.text_secondary)
-                        .wrap(),
-                );
+            // Keyed so the identity of these two rows is the empty list, not
+            // "child #0 / #1": unkeyed siblings re-enter as fresh nodes whenever
+            // the branch above them changes (gate: `plugin-list/#0`, `#1` pop-in).
+            list_col = list_col.child(
+                col()
+                    .key("plugin-list-empty")
+                    .gap(10.0)
+                    .child(text("Eklenti bulunamadı.").font(body_style()).color(theme.text))
+                    .child(
+                        text("Daemon bir eklenti bildirmediyse liste boş kalır; Yenile ile yeniden sorulabilir.")
+                            .font(type_::LABEL)
+                            .color(theme.text_secondary)
+                            .wrap(),
+                    ),
+            );
         }
     } else if filtered.is_empty() {
-        list_col = list_col
-            .child(text("Sonuç bulunamadı").font(body_style()).color(theme.text))
-            .child(
-                Button::new("Aramayı temizle")
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(|st: &mut AppState| st.clear_plugin_search())
-                    .build(kit),
-            );
+        list_col = list_col.child(
+            col()
+                .key("plugin-list-no-match")
+                .gap(10.0)
+                .child(text("Sonuç bulunamadı").font(body_style()).color(theme.text))
+                .child(
+                    Button::new("Aramayı temizle")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|st: &mut AppState| st.clear_plugin_search())
+                        .build(kit)
+                        .key("plugin-list-clear-search"),
+                ),
+        );
     } else {
         for p in &filtered {
             list_col = list_col.child(plugin_card(s, kit, theme, p));
@@ -404,13 +425,18 @@ fn log_panel(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         })
         .collect();
 
+    // The log filter is typed too: its count and rows change inside a settle
+    // commit, so the panel declares the cut for its subtree (gate without it:
+    // `plugin-log-panel/#0/#1` jump, w 56.2 → 53.8 pt as the count narrowed).
     let mut head = col()
         .key("plugin-log-panel")
+        .motion_intent(MotionIntent::CUT | MotionIntent::STEP)
         .grow(1.0)
         .min_h(0.0)
         .gap(8.0)
         .child(
             row()
+                .key("plugin-log-head")
                 .w_full()
                 .gap(8.0)
                 .center_y()
@@ -418,7 +444,8 @@ fn log_panel(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .child(
                     text(format!("{} / {} kayıt", filtered.len(), s.plugin_logs.len()))
                         .font(type_::MONO_CAPTION)
-                        .color(theme.text_faint),
+                        .color(theme.text_faint)
+                        .key("plugin-log-count"),
                 )
                 .child(el().grow(1.0)),
         );
@@ -531,19 +558,37 @@ fn log_panel(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         } else {
             &filtered[..]
         };
-        let mut list = col().key("plugin-log-list").w_full().gap(4.0).padding(4.0);
+        // Same reasoning as `plugin-list`: the log filter is typed, so rows that
+        // stop matching cut out on the frame the query changed and the rest take
+        // the height at once. Declared once for the subtree.
+        let mut list = col()
+            .key("plugin-log-list")
+            .motion_intent(MotionIntent::CUT | MotionIntent::STEP)
+            .w_full()
+            .gap(4.0)
+            .padding(4.0);
         if total > 200 {
             list = list.child(
                 text(format!("…{} eski kayıt gizli (en yeni 200 kayıt).", total - 200))
                     .font(type_::MONO_CAPTION)
-                    .color(theme.text_faint),
+                    .color(theme.text_faint)
+                    .key("plugin-log-hidden-note"),
             );
         }
-        for (i, e) in shown.iter().enumerate() {
+        for e in shown.iter() {
             let color = log_level_color(theme, &e.level);
             list = list.child(
                 row()
-                    .key(format!("log-{i}"))
+                    // Keyed by the entry, not its index: with `log-{i}` a filter
+                    // change re-uses row 0 for a different record, so the row keeps
+                    // its node and swaps its words in one frame (gate `text-swap`).
+                    .key(format!(
+                        "log-{}-{}-{}-{}",
+                        e.created_at,
+                        e.plugin_id,
+                        e.level,
+                        e.message.len()
+                    ))
                     .w_full()
                     .gap(8.0)
                     .center_y()

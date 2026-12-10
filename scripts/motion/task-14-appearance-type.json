@@ -1,0 +1,39 @@
+{
+ "events": [
+  {
+   "t": 0.3,
+   "type": "tap",
+   "key": "rail-Görünüm"
+  },
+  {
+   "t": 1.3,
+   "type": "tap",
+   "key": "appearance-image-input"
+  },
+  {
+   "t": 2,
+   "type": "type",
+   "text": "d"
+  },
+  {
+   "t": 2.8,
+   "type": "mark",
+   "name": "invalid"
+  },
+  {
+   "t": 3,
+   "type": "type",
+   "text": "ata:image/png;base64,AAA"
+  },
+  {
+   "t": 4.2,
+   "type": "mark",
+   "name": "valid"
+  },
+  {
+   "t": 5,
+   "type": "mark",
+   "name": "end"
+  }
+ ]
+}

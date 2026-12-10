@@ -1,0 +1,24 @@
+{
+ "events": [
+  {
+   "t": 0.3,
+   "type": "tap",
+   "key": "rail-Kullanım"
+  },
+  {
+   "t": 1.1,
+   "type": "tap",
+   "key": "rail-Görünüm"
+  },
+  {
+   "t": 1.9,
+   "type": "tap",
+   "key": "rail-Ayarlar"
+  },
+  {
+   "t": 2.7,
+   "type": "tap",
+   "key": "rail-Sağlayıcılar"
+  }
+ ]
+}
