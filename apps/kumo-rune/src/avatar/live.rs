@@ -44,10 +44,18 @@ pub struct LiveAvatar {
 }
 
 impl LiveAvatar {
+    /// Backward-compatible constructor: behaves as `new_for_bot("", body_id, ..)`
+    /// (seed = hash("") ^ hash(body_id)), so existing callers keep compiling.
     pub fn new(body_id: &str, mood: AvatarMood, now_secs: f64) -> Self {
+        Self::new_for_bot("", body_id, mood, now_secs)
+    }
+
+    /// Per-bot constructor (WP-B): seed = hash(bot_id) ^ hash(body_id), so the
+    /// same body on two bots (or two bodies on one bot) phase-separates.
+    pub fn new_for_bot(bot_id: &str, body_id: &str, mood: AvatarMood, now_secs: f64) -> Self {
         let state = AvatarState::Idle;
         LiveAvatar {
-            seed: hash_string(body_id),
+            seed: hash_string(bot_id) ^ hash_string(body_id),
             state,
             mood,
             state_since_secs: now_secs,
@@ -290,5 +298,45 @@ mod tests {
         let carried = after.dots - previous.dots;
         assert!(carried > 0.0, "momentum kept: {} → {} (Δ {})", previous.dots, after.dots, carried);
         assert!(carried <= delta * 2.0, "no cliff: Δ {} vs before {}", carried, delta);
+    }
+    #[test]
+    fn new_for_bot_seed_separates_bots_and_bodies() {
+        let a = LiveAvatar::new_for_bot("bot-a", "cloud", AvatarMood::Neutral, 0.0);
+        let b = LiveAvatar::new_for_bot("bot-b", "cloud", AvatarMood::Neutral, 0.0);
+        let same = LiveAvatar::new_for_bot("bot-a", "cloud", AvatarMood::Happy, 5.0);
+        let other_body = LiveAvatar::new_for_bot("bot-a", "ghost", AvatarMood::Neutral, 0.0);
+        assert_ne!(a.seed(), b.seed(), "same body, different bot must separate");
+        assert_ne!(a.seed(), other_body.seed(), "same bot, different body must separate");
+        assert_eq!(a.seed(), same.seed(), "seed depends only on bot+body");
+        assert_eq!(a.seed(), hash_string("bot-a") ^ hash_string("cloud"), "locked formula");
+    }
+    #[test]
+    fn new_is_backward_compatible_with_empty_bot() {
+        let legacy = LiveAvatar::new("cloud", AvatarMood::Neutral, 0.0);
+        let empty_bot = LiveAvatar::new_for_bot("", "cloud", AvatarMood::Neutral, 0.0);
+        assert_eq!(legacy.seed(), empty_bot.seed());
+        assert_eq!(legacy.seed(), hash_string("") ^ hash_string("cloud"), "locked formula");
+        assert_eq!(legacy.state(), AvatarState::Idle);
+    }
+    #[test]
+    fn live_done_ribbon_fades_with_state_age() {
+        let mut live = LiveAvatar::new_for_bot("bot-a", "cloud", AvatarMood::Neutral, 10.0);
+        live.set_state(AvatarState::Done, 10.0);
+        let early = live.step(FRAME as f32, 10.8);
+        assert!(early.ribbon_done > 0.4 && early.ribbon_done <= 1.0, "ribbon_done={}", early.ribbon_done);
+        let late = live.step(FRAME as f32, 20.0);
+        assert_eq!(late.ribbon_done, 0.0, "age 10 s must have faded");
+        assert!(late.mouth.is_finite() && (0.0..=1.0).contains(&late.mouth));
+    }
+    #[test]
+    fn live_reduced_zeroes_lift_and_ribbons() {
+        let mut live = LiveAvatar::new_for_bot("bot-a", "cloud", AvatarMood::Happy, 0.0);
+        live.reduced_motion = true;
+        live.set_state(AvatarState::Working, 1.0);
+        let p = live.step(0.016, 1.001);
+        assert_eq!(p.lift, 0.0);
+        assert_eq!(p.ribbon_working, 0.0);
+        assert_eq!(p.ribbon_done, 0.0);
+        assert_eq!(p.mouth, 1.0, "happy reduced mouth frozen at mood value");
     }
 }

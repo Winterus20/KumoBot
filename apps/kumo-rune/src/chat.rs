@@ -6,8 +6,8 @@
 use std::sync::Arc;
 
 use rune::{
-    col, el, icon, row, text, Edge, El, GrowthSpec, Key, MotionIntent, ScrollSpec, Side,
-    SpringPair, SystemMaterial, Transition,
+    col, el, icon, row, text, Cursor, Drag, Edge, El, GrowthSpec, Key, MotionIntent, Phase,
+    ScrollSpec, Side, SpringPair, SystemMaterial, Transition, Tx,
 };
 use rune_kit::{Button, ButtonVariant, Divider, Kit, Markdown, MarkdownStyle, TextInput};
 
@@ -27,17 +27,51 @@ use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_WIDTH, FOCUS_RING_OFF
 /// (~83 characters) and the space it gives up becomes the well that lets the
 /// sheet read as a layer instead of as a wall of colour (K2).
 pub const READING_MEASURE: f32 = 600.0;
-/// The available width is NOT derived here any more: `view()` (lib.rs) reads
-/// `cx.window_size()` — shipped by the pinned Rune rev cb9bbfa
-/// (runtime/cx/window.rs `Cx::window_size`, whose doc example is literally
-/// the w<600 narrow collapse) — subtracts rail (56) and bot list (280 when
-/// shown), and passes the real main-pane width into `column()`. The old
-/// hard-coded `1280-56-280` assumption left the 760pt measure overflowing a
-/// 412pt window by ~684pt.
-const RIGHT_PANEL_WIDTH: f32 = 344.0;
+// The available width is NOT derived here any more: `view()` (lib.rs) reads
+// `cx.window_size()` — shipped by the pinned Rune rev cb9bbfa
+// (runtime/cx/window.rs `Cx::window_size`, whose doc example is literally
+// the w<600 narrow collapse) — subtracts rail (56) and bot list (280 when
+// shown), and passes the real main-pane width into `column()`. The old
+// hard-coded `1280-56-280` assumption left the 760pt measure overflowing a
+// 412pt window by ~684pt.
+
+/// Default width of the side-slot right panel (pt): the width the approved
+/// design landed on, and what a double click on the panel's grip returns to
+/// (344 pt outer, ~316 pt inner after the 14 pt padding on each side).
+pub const RIGHT_PANEL_WIDTH: f32 = 344.0;
+
+/// Drag limits for the panel (`AppState::right_panel_width`). Below 280 pt the
+/// bot form's paired rows (`gorunum_editoru` lays its cards two per row inside
+/// the panel) stop fitting; past 560 pt the panel starts to out-read the
+/// conversation beside it, which is the thing this layout exists to show.
+const PANEL_MIN_W: f32 = 280.0;
+const PANEL_MAX_W: f32 = 560.0;
+/// The chat column keeps at least this much before the panel may take more, so
+/// a drag can never squeeze the reading measure to nothing.
+const CHAT_MIN_W: f32 = 360.0;
+/// Width of the grip itself, and the step its keyboard moves by
+/// (`El::on_step`; Page Up/Down is ten of them). The grip rides over the
+/// panel's left padding, so it costs the content no width.
+const PANEL_GRIP_W: f32 = 8.0;
+const PANEL_STEP_W: f32 = 8.0;
 
 fn reading_width(available: f32) -> f32 {
     READING_MEASURE.min(available.max(0.0))
+}
+
+/// Clamp a requested panel width to the drag limits and to the room the chat
+/// column can give up at `main_width`. Whole points (the kit's `PaneState`
+/// rule), so a dragged or keyboard-stepped width never lands on a fraction.
+fn clamp_panel_width(width: f32, main_width: f32) -> f32 {
+    let room = (main_width - CHAT_MIN_W).max(PANEL_MIN_W);
+    let w = if width.is_finite() { width } else { RIGHT_PANEL_WIDTH };
+    w.clamp(PANEL_MIN_W, PANEL_MAX_W.min(room)).round()
+}
+
+/// Width the side-slot panel draws at: the width the user dragged it to
+/// (`AppState::right_panel_width`), clamped for this window.
+fn panel_width(s: &AppState, main_width: f32) -> f32 {
+    clamp_panel_width(s.right_panel_width, main_width)
 }
 
 
@@ -47,6 +81,9 @@ pub fn column(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme, narrow: bool, main_
     // drawer overlay from the lib.rs root instead (right_panel_drawer).
     // The header toggle stays, so the panel remains reachable.
     let panel_open = s.right_panel_open && !narrow;
+    // The side slot takes the width the user dragged it to, clamped for this
+    // window; the timeline below subtracts the same number.
+    let panel_w = panel_width(s, main_width);
     let mut main = col()
         .key("chat-main")
         .grow(1.0)
@@ -61,7 +98,7 @@ pub fn column(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme, narrow: bool, main_
         main = main.child(status_strip(s, kit, theme));
     }
     main = main
-        .child(timeline(s, kit, theme, main_width, panel_open))
+        .child(timeline(s, kit, theme, main_width, if panel_open { panel_w } else { 0.0 }))
         .child(composer::render(s, kit, theme, narrow, safe_bottom));
     // Slice 3+4: the panel used to be appended at its full 344 pt in one frame and the
     // timeline reflowed instantly (gate: `jerk`/`jump` on the timeline in the panel
@@ -71,15 +108,20 @@ pub fn column(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme, narrow: bool, main_
         .key("chat-column")
         .grow(1.0)
         .min_h(0.0)
-        .h_full()
-        .animate_layout()
-        .child(main);
+        .h_full();
+    // While the panel grip is held its width changes every frame; the layout
+    // spring would trail the pointer by its response time, so it is dropped for
+    // the duration of the drag and returns on release (AppState::panel_resizing).
+    if !s.panel_resizing {
+        root = root.animate_layout();
+    }
+    root = root.child(main);
     if panel_open {
         root = root.child(
-            // `mot::panel()` (0.34 s, no bounce) rather than the OPEN spring: a 344 pt
+            // `mot::panel()` (0.34 s, no bounce) rather than the OPEN spring: the
             // panel on a bouncy spring overshoots its rest by 13.7 pt (gate:
             // `overshoot` on `right-panel`).
-            right_panel(s, kit, theme, RIGHT_PANEL_WIDTH, false).transition(
+            right_panel(s, kit, theme, panel_w, false, main_width).transition(
                 Transition::move_edge(Edge::Trailing)
                     .combined(Transition::opacity())
                     .springs(SpringPair::new(mot::panel(), mot::panel())),
@@ -267,9 +309,19 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_top: f32)
 /// when narrow). Groups come from AppState::header_model_groups; picks go
 /// through AppState::select_header_model. The effort row under the search
 /// follows AppState::header_effort (current-model cached levels only).
-pub fn model_menu_overlay(s: &AppState, kit: &Kit, theme: &UiTheme, win_w: f32, win_h: f32, safe_top: f32) -> El {
+pub fn model_menu_overlay(
+    s: &AppState,
+    kit: &Kit,
+    theme: &UiTheme,
+    win_w: f32,
+    win_h: f32,
+    safe_top: f32,
+    main_width: f32,
+) -> El {
     const CARD_W: f32 = 360.0;
-    let panel_w = if s.right_panel_open { RIGHT_PANEL_WIDTH } else { 0.0 };
+    // The panel's side slot is as wide as the user dragged it (main_width is
+    // passed in for that reason), so the card keeps its 56 pt clear of it.
+    let panel_w = if s.right_panel_open { panel_width(s, main_width) } else { 0.0 };
     let x = (win_w - panel_w - 56.0 - CARD_W).max(8.0);
     let y = safe_top + 56.0;
     let h = (win_h - y - 12.0).clamp(220.0, 560.0);
@@ -811,13 +863,13 @@ fn status_strip(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
 }
 
 
-fn timeline(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme, main_width: f32, panel_open: bool) -> El {
+fn timeline(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme, main_width: f32, panel_w: f32) -> El {
     if s.timeline.is_empty() {
         return empty_state(s, theme);
     }
     let kit2 = kit.clone();
     let theme2 = *theme;
-    let measure_w = reading_width(main_width - if panel_open { RIGHT_PANEL_WIDTH } else { 0.0 });
+    let measure_w = reading_width(main_width - panel_w);
     // Inner width the rows lay out in (the column has px(20) each side):
     // the user bubble cap and the approval-card stacking read this, so a
     // 412 pt window (356 pt main, 316 pt content) bounds every row's content.
@@ -1128,7 +1180,11 @@ fn worked_row(s: &AppState, theme: &UiTheme, m: &ChatMsg) -> El {
     out
 }
 
-fn right_panel(s: &AppState, kit: &Kit, theme: &UiTheme, width: f32, drawer: bool) -> El {
+/// The side-slot panel (tabs Bot/İş) at `width` points. `main_width` is the
+/// whole chat pane the panel shares: the resize grip clamps drags against it.
+/// The narrow drawer reuses the same content at its own fixed width and gets no
+/// grip (a drawer that can be dragged wider is not a drawer).
+fn right_panel(s: &AppState, kit: &Kit, theme: &UiTheme, width: f32, drawer: bool, main_width: f32) -> El {
     // Approved design: two tabs -- Bot (selected bot's autosave form,
     // bot_panel) and İş (the activity feed that used to be tab 0). The
     // Dosyalar/Tarayıcı placeholders are gone. Tab 0 is the default.
@@ -1210,7 +1266,7 @@ fn right_panel(s: &AppState, kit: &Kit, theme: &UiTheme, width: f32, drawer: boo
         bodywrap = bodywrap.child(body);
     }
 
-    col()
+    let mut panel = col()
         .key("right-panel")
         .w(width)
         .h_full()
@@ -1223,7 +1279,72 @@ fn right_panel(s: &AppState, kit: &Kit, theme: &UiTheme, width: f32, drawer: boo
         .border_sides([1.0, 0.0, 0.0, 0.0], theme.border)
         .shadow(-8.0, 28.0, theme.shadow_color())
         .child(tab_row)
-        .child(bodywrap)
+        .child(bodywrap);
+    if !drawer {
+        // Last child, so the grip's hover layer paints above the panel surface.
+        panel = panel.child(panel_resize_handle(s, theme, main_width));
+    }
+    panel
+}
+
+/// Left-edge grip that resizes the side-slot panel: drag left to widen it,
+/// right to narrow it, double click to return to the default width. It is
+/// positioned inside the panel over its 14 pt padding strip, so it costs the
+/// content no width while still sitting exactly on the edge a splitter belongs
+/// on (and travels with the panel while the panel opens).
+///
+/// `on_step` gives it the kit's slider keyboard (Left/Right by one step, Page
+/// Up/Down by ten, Home/End at the limits) so the width is reachable without a
+/// pointer; `role separator` names it to a screen reader, which is what ARIA
+/// calls a splitter.
+fn panel_resize_handle(s: &AppState, theme: &UiTheme, main_width: f32) -> El {
+    let width = panel_width(s, main_width);
+    el()
+        .key("right-panel-resize")
+        .role("separator")
+        .label(format!("Panel genişliği {width:.0} pt"))
+        .help("Sürükle: genişliği ayarla · Çift tıkla: varsayılan")
+        // Inside the panel's padding box, stretched top to bottom: no layout
+        // space taken, full-height target.
+        .pin(Some(0.0), Some(0.0), None, Some(0.0))
+        .w(PANEL_GRIP_W)
+        .cursor(Cursor::ResizeEw)
+        // Held, it shows the accent so the drag has a visible state; at rest it
+        // is invisible (the panel's own hairline marks the edge) and the hover
+        // layer below is the affordance.
+        .fill(if s.panel_resizing {
+            with_alpha(theme.accent, 0.55)
+        } else {
+            with_alpha(theme.text, 0.0)
+        })
+        .hover(theme.hover_fill)
+        .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+        .transition(Transition::none())
+        .on_drag(move |st: &mut AppState, d: &mut Drag, _tx: &mut Tx| match d.phase {
+            // `d.data` is the gesture's own scratch: remember the width the
+            // pointer went down on, and read every move against it. `dx` is
+            // window travel since the press, so it stays correct even though
+            // the grip itself moves as the panel grows.
+            Phase::Down => {
+                d.data = panel_width(st, main_width);
+                st.panel_resizing = true;
+            }
+            Phase::Move => {
+                st.right_panel_width = clamp_panel_width(d.data - d.dx, main_width);
+            }
+            Phase::Up => st.panel_resizing = false,
+        })
+        .on_double_press(|st: &mut AppState, _tx: &mut Tx| {
+            st.right_panel_width = RIGHT_PANEL_WIDTH;
+        })
+        .on_step(move |st: &mut AppState, steps: i32, _tx: &mut Tx| {
+            let next = st.right_panel_width + steps as f32 * PANEL_STEP_W;
+            st.right_panel_width = clamp_panel_width(next, main_width);
+        })
+        .on_step_limit(move |st: &mut AppState, to_max: bool, _tx: &mut Tx| {
+            let target = if to_max { PANEL_MAX_W } else { PANEL_MIN_W };
+            st.right_panel_width = clamp_panel_width(target, main_width);
+        })
 }
 
 /// Narrow-mode right-panel drawer: full-window scrim (tap closes) plus a
@@ -1252,6 +1373,213 @@ pub fn right_panel_drawer(s: &AppState, kit: &Kit, theme: &UiTheme, win_w: f32, 
                 .absolute((win_w - drawer_w).max(0.0), 0.0)
                 .w(drawer_w)
                 .h_full()
-                .child(right_panel(s, kit, theme, drawer_w, true)),
+                .child(right_panel(s, kit, theme, drawer_w, true, win_w)),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    //! Pointer-level tests for the panel grip. The width is dragged, clamped and
+    //! reset through the same handlers a real pointer runs, not by writing
+    //! `AppState` directly: Rune's `Runtime` (the harness the kit's own drag
+    //! tests use) turns pointer moves into frames and `elements()` hands back the
+    //! keyed rects the test aims at.
+
+    use super::*;
+    use rune::{Cx, ElementInfo, Env, Runtime};
+
+    /// The real chat column laid out on its own. Deliberately not the app's
+    /// `view`: that one writes the process-global reduced-motion note
+    /// (`AppState::note_reduced_motion`, lib.rs), and one test should not bend
+    /// another test's globals through the shell it is not testing.
+    fn chat_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+        let (win_w, _win_h) = cx.window_size();
+        let narrow = win_w < 600.0;
+        let main_width = (win_w - 56.0 - if narrow { 0.0 } else { 280.0 }).max(0.0);
+        let theme = UiTheme::new(s.theme_pref.is_dark(cx.system_dark()));
+        let kit = Arc::new(theme.kit());
+        let safe = cx.safe_area();
+        column(s, &kit, &theme, narrow, main_width, safe[0], safe[2])
+    }
+
+    fn runtime() -> Runtime<AppState> {
+        let mut rt = Runtime::new(AppState::new(), chat_view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        rt
+    }
+
+    fn find(rt: &Runtime<AppState>, key: &str) -> ElementInfo {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("no element with key {key}"))
+    }
+
+    fn centre(e: &ElementInfo) -> (f32, f32) {
+        (e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0)
+    }
+
+    fn tick(rt: &mut Runtime<AppState>) {
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn click(rt: &mut Runtime<AppState>, (x, y): (f32, f32)) {
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        tick(rt);
+    }
+
+    /// Six intermediate moves, so every Move lands on its own frame as it does live.
+    fn drag(rt: &mut Runtime<AppState>, (x0, y0): (f32, f32), (x1, y1): (f32, f32)) {
+        rt.pointer_move(x0, y0);
+        rt.pointer_down(x0, y0);
+        tick(rt);
+        for k in 1..=6 {
+            let f = k as f32 / 6.0;
+            rt.pointer_move(x0 + (x1 - x0) * f, y0 + (y1 - y0) * f);
+            tick(rt);
+        }
+        rt.pointer_up(x1, y1);
+        tick(rt);
+    }
+
+    /// Open the side-slot panel through the header toggle and let its 0.34 s
+    /// spring land, so the grip sits where a user would grab it.
+    fn open_panel(rt: &mut Runtime<AppState>) {
+        let toggle = find(rt, "panel-toggle");
+        click(rt, centre(&toggle));
+        for _ in 0..30 {
+            tick(rt);
+        }
+        find(rt, "right-panel");
+    }
+
+    fn panel_rect(rt: &Runtime<AppState>) -> [f32; 4] {
+        find(rt, "right-panel").rect
+    }
+
+    fn grip_centre(rt: &Runtime<AppState>) -> (f32, f32) {
+        centre(&find(rt, "right-panel-resize"))
+    }
+
+    fn state_width(rt: &mut Runtime<AppState>) -> f32 {
+        let mut width = 0.0;
+        rt.update(|s: &mut AppState, _tx| width = s.right_panel_width);
+        width
+    }
+
+    #[test]
+    fn panel_width_clamps_to_the_limits_and_the_chat_minimum() {
+        assert_eq!(clamp_panel_width(RIGHT_PANEL_WIDTH, 1280.0), 344.0);
+        assert_eq!(clamp_panel_width(10.0, 1280.0), PANEL_MIN_W);
+        assert_eq!(clamp_panel_width(900.0, 1280.0), PANEL_MAX_W);
+        // 800 pt of pane: 440 pt left over once the chat keeps its 360 pt.
+        assert_eq!(clamp_panel_width(900.0, 800.0), 440.0);
+        // A pane too narrow for anything else still yields the panel's minimum.
+        assert_eq!(clamp_panel_width(900.0, 500.0), PANEL_MIN_W);
+        assert_eq!(clamp_panel_width(f32::NAN, 1280.0), RIGHT_PANEL_WIDTH);
+    }
+
+    #[test]
+    fn the_grip_sits_on_the_panel_edge_at_the_full_height() {
+        let mut rt = runtime();
+        open_panel(&mut rt);
+        let panel = panel_rect(&rt);
+        let grip = find(&rt, "right-panel-resize");
+        assert_eq!(grip.rect[0], panel[0], "grip hugs the panel's left edge");
+        assert_eq!(grip.rect[1], panel[1], "grip starts at the panel's top");
+        assert_eq!(grip.rect[2], PANEL_GRIP_W, "grip keeps its 8 pt width");
+        assert_eq!(grip.rect[3], panel[3], "grip runs the panel's full height");
+        assert_eq!(grip.role, "separator");
+        assert!(grip.focusable, "the width is reachable from the keyboard");
+    }
+
+    #[test]
+    fn dragging_the_grip_widens_the_panel() {
+        let mut rt = runtime();
+        open_panel(&mut rt);
+        assert!((panel_rect(&rt)[2] - RIGHT_PANEL_WIDTH).abs() < 0.5);
+        let chat_before = find(&rt, "chat-main").rect[2];
+        let (x, y) = grip_centre(&rt);
+        drag(&mut rt, (x, y), (x - 100.0, y));
+        assert_eq!(state_width(&mut rt), RIGHT_PANEL_WIDTH + 100.0);
+        // The panel itself took the width in the same frame (no spring lag:
+        // `animate_layout` is off while the grip is held).
+        assert!((panel_rect(&rt)[2] - (RIGHT_PANEL_WIDTH + 100.0)).abs() < 0.5);
+        // And the chat column gave up exactly that much: it is the flex sibling.
+        let chat_after = find(&rt, "chat-main").rect[2];
+        assert!(
+            (chat_before - chat_after - 100.0).abs() < 1.0,
+            "chat column should shrink by the 100 pt the panel took: {chat_before} -> {chat_after}"
+        );
+    }
+
+    #[test]
+    fn dragging_past_the_limits_stops_at_them() {
+        let mut rt = runtime();
+        open_panel(&mut rt);
+        let (x, y) = grip_centre(&rt);
+        // Far to the right: narrower than the panel may get.
+        drag(&mut rt, (x, y), (x + 400.0, y));
+        assert_eq!(state_width(&mut rt), PANEL_MIN_W);
+        // Far to the left: wider than it may get (560 pt, not the room's 584).
+        let (x, y) = grip_centre(&rt);
+        drag(&mut rt, (x, y), (x - 900.0, y));
+        assert_eq!(state_width(&mut rt), PANEL_MAX_W);
+        assert!((panel_rect(&rt)[2] - PANEL_MAX_W).abs() < 0.5);
+    }
+
+    /// Sections inside the panel were measured for the 344 pt panel; a
+    /// widened one must hand the extra width to them, not leave it empty.
+    #[test]
+    fn wide_panel_sections_fill_the_extra_width() {
+        let mut rt = runtime();
+        rt.update(|s: &mut AppState, _tx| {
+            s.load_demo();
+            s.right_panel_open = true;
+            s.right_panel_width = PANEL_MAX_W;
+        });
+        for _ in 0..30 {
+            tick(&mut rt);
+        }
+        let panel = panel_rect(&rt);
+        assert!((panel[2] - PANEL_MAX_W).abs() < 0.5);
+        // Content width after the panel's 14 pt padding; the two body cards
+        // share their w_full row minus the 6 pt gap.
+        let expected_card = (PANEL_MAX_W - 28.0 - 6.0) / 2.0;
+        let card = find(&rt, "appearance-body-Otomatik");
+        assert!(
+            (card.rect[2] - expected_card).abs() < 1.0,
+            "body card should fill half the row: {} vs {expected_card}",
+            card.rect[2]
+        );
+        // The mood column takes the room left of the fixed 132 pt preview
+        // tile (the row's 20 pt gap included), and the pill stretches with it.
+        let expected_mood = PANEL_MAX_W - 28.0 - 132.0 - 20.0;
+        let mood = find(&rt, "appearance-mood");
+        assert!(
+            (mood.rect[2] - expected_mood).abs() < 1.0,
+            "mood pill should fill the row: {} vs {expected_mood}",
+            mood.rect[2]
+        );
+    }
+
+    #[test]
+    fn double_click_restores_the_default_width() {
+        let mut rt = runtime();
+        open_panel(&mut rt);
+        let (x, y) = grip_centre(&rt);
+        drag(&mut rt, (x, y), (x - 80.0, y));
+        assert_eq!(state_width(&mut rt), RIGHT_PANEL_WIDTH + 80.0);
+        // Two presses in the same frame at the same point are one double click.
+        let (x, y) = grip_centre(&rt);
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        tick(&mut rt);
+        assert_eq!(state_width(&mut rt), RIGHT_PANEL_WIDTH);
+    }
 }

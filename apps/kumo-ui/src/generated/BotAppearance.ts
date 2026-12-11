@@ -15,6 +15,11 @@ body_id: string,
  */
 hue: number | null, 
 /**
+ * User custom body color as lowercase `#rrggbb`. Wins over hue presets
+ * and gallery defaults when set; validated on save (store).
+ */
+custom_color: string | null, 
+/**
  * `neutral` | `happy`. `None` = neutral.
  */
 mood: string | null, 

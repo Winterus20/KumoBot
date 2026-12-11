@@ -16,8 +16,9 @@ main.rs (UI line's file) declares the module; everything below is pub:
     let mood = avatar::definition::AvatarMood::resolve(appearance.mood.as_deref());
     let el = avatar::render::bot_avatar_el(&def, 32.0, rgb, avatar::motion::AvatarState::Idle, mood);
 
-    // Live (appearance editor preview):
-    let mut live = avatar::live::LiveAvatar::new(&def.id, mood, now_secs);
+    // Live (appearance editor preview). Prefer the per-bot constructor:
+    let mut live = avatar::live::LiveAvatar::new_for_bot(&bot.id, &def.id, mood, now_secs);
+    // (LiveAvatar::new(body_id, mood, now) remains as the bot_id="" form.)
     // per pointer move (viewport px + element box l,t,w,h):
     let g = live.gaze_for_pointer(&def, (px, py), (l, t, w, h));
     live.set_pointer_gaze(Some(g));
@@ -49,6 +50,27 @@ gallery_default_color, hash_string.
   keeps its position and velocity instead of restarting. No fixed 420 ms.
 - Marks: thinking three-dots (hopping in turn) and blocked bang (jump
   every 2.6 s) geometry from vendor marks.ts timing.
+- Mouth (WP-B): small smile arc about 9 units under the eyes, width from
+  eye spacing, drawn in eye colour; 0 = flat line, 1 = full smile.
+  `compute_pose` mouth = state base (Idle .55, Thinking .35, Working .45,
+  Waiting 0, Blocked .15, Done 1) x mood (happy x1.0, neutral x0.55);
+  under reduced motion it freezes at the mood value (1.0 / 0.55).
+- Lift (WP-B): breath (3.4 s), happy-idle hop (3.0 s slot, 0.28 s pulse),
+  working bob (1.1 s, amplitude 0.35) and a decaying Done pop, all zero
+  under reduced motion. Applied to eyes/mouth in the renderer (the body
+  silhouette itself has no transform here; see difference 2).
+- Ribbons (WP-B, `ribbons.rs`): a sweeping elliptical working arc with a
+  rotating gap, and three expanding Done rings in body tint shades that
+  fade with `ribbon_done` over 4 s. Never drawn when still/reduced.
+- Volume (WP-B): a thick shade-coloured stroke ring around the body,
+  drawn before the flat fill and visible in still poses too. Stroke
+  widths stay in points, so the ring/ribbon widths scale with element
+  size on the `bot_avatar_el` / `bot_avatar_live_el` paths.
+- Eye LOD (WP-B): element size <= 28 pt scales eyes x1.5, <= 40 pt x1.35
+  (applies on the sized `bot_avatar_el` / `bot_avatar_live_el` paths;
+  direct `avatar_shape` keeps the definition scale).
+- Per-bot seed (WP-B): `LiveAvatar::new_for_bot(bot_id, body_id, ..)` uses
+  seed = hash(bot_id) ^ hash(body_id); legacy `new` is the bot_id="" form.
 - Appearance resolution: body fallback cloud, hue presets
   [15,35,55,95,145,175,205,255,290,320], OKLCH(0.68, 0.16, hue) fill,
   gallery default colors, bot-id hash auto-hue (botAppearance.ts parity).
@@ -57,14 +79,22 @@ gallery_default_color, hash_string.
 
 ## Differences from the vendor engine (explicit, plan section 4)
 
-1. No implied volume: vendor paints cross-section slice stacks with OKLCH
-   tint/shade mixes. Rune still/live here is one flat body fill. This is
-   the largest visual difference.
-2. No 3D turn: vendor yaw/pitch orbit the volume slices; body hop, roll
-   and squash-stretch (happy hop, working bob, done celebration turns)
-   are not applied. Eyes and marks move; the body silhouette is rigid.
-3. No ribbons: working-turn and done-celebration ribbon sweeps/cage
-   (vendor effects.ts) are not drawn.
+1. Volume is a stroke ring, not slice stacks: vendor paints cross-section
+   slice stacks with OKLCH tint/shade mixes. WP-B spike re-check found no
+   public point access on rune-core `Path` (`subpaths`/`points` are
+   pub(crate), no points/segments accessor), so polygon-offset slicing is
+   unreachable from this crate; instead a shade stroke ring is drawn
+   before the flat fill (still poses included). This remains a visual
+   difference from the vendor volume.
+2. No 3D turn: vendor yaw/pitch orbit the volume slices; roll and
+   squash-stretch (done celebration turns) are not applied, and the body
+   silhouette itself does not translate (no Shape transform; `Path` has
+   no public translate). WP-B lift (breath/hop/bob/done pop) moves the
+   eye pair, mouth and marks instead; the silhouette is rigid.
+3. Ribbons are flat, not a 3D cage: WP-B draws one elliptical working
+   sweep arc (rotating gap) and three Done celebration rings in body
+   tint shades (vendor effects.ts uses tilted 3D ribbon geometry around
+   volume slices). Still/reduced frames draw no ribbons.
 4. Marks simplified: vendor shrinks the body away and places marks from
    body polys (effects.ts). Here the full body stays and the mark is drawn
    at the eye-pair centre with a fixed 42-unit size; eyes hide above
@@ -108,12 +138,12 @@ fallback_cloud() is embedded and asset-independent.
 
 ## Verification status
 
-No cargo build/check/test was run by this line (plan section 6: only
-foundation/lead compile). Unit tests are embedded per module
-(color, definition, motion, eyes, marks, follow, live, render) for lead to
-run with cargo test -p kumo-rune. Not verified: fill_svg parsing of the
-compact vendor path strings, view_box scaling against canvas(.size), and
-the visual result; lead headless --snap is the check.
+WP-B run: `cargo test -p kumo-rune avatar` -> 51 passed, 0 failed
+(49 `avatar::` tests + 2 `state::` tests whose names match the filter;
+16 of the avatar tests are new WP-B tests: seed separation, mouth table,
+Done fade, reduced zeroing, blend ranges, lift shapes, mouth/ribbon
+geometry, eye LOD, still/live render smoke). Not verified by this line:
+the visual result at each slot size; lead headless --snap is the check.
 
 ## External references
 

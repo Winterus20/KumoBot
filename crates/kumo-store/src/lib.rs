@@ -1431,6 +1431,23 @@ fn validate_appearance(mut appearance: BotAppearance) -> StoreResult<BotAppearan
         }
     }
 
+    if let Some(color) = appearance.custom_color.as_mut() {
+        let normalized = color.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            appearance.custom_color = None;
+        } else {
+            let hex_ok = normalized.len() == 7
+                && normalized.starts_with('#')
+                && normalized[1..].chars().all(|c| c.is_ascii_hexdigit());
+            if !hex_ok {
+                return Err(StoreError::Validation(format!(
+                    "appearance custom_color must be lowercase #rrggbb, got '{color}'"
+                )));
+            }
+            *color = normalized;
+        }
+    }
+
     if let Some(mood) = appearance.mood.as_mut() {
         let normalized = mood.trim().to_ascii_lowercase();
         match normalized.as_str() {
@@ -5208,6 +5225,7 @@ mod tests {
                     appearance: Some(BotAppearance {
                         body_id: "cloud".into(),
                         hue: Some(145),
+                        custom_color: None,
                         mood: Some("happy".into()),
                         image_data_url: None,
                     }),
@@ -5319,6 +5337,7 @@ mod tests {
                     appearance: Some(BotAppearance {
                         body_id: "rocket".into(),
                         hue: Some(15),
+                        custom_color: Some("#A1B2C3".into()),
                         mood: Some("neutral".into()),
                         image_data_url: Some("data:image/png;base64,aaa".into()),
                     }),
@@ -5333,6 +5352,59 @@ mod tests {
             ok.appearance.image_data_url.as_deref(),
             Some("data:image/png;base64,aaa")
         );
+        assert_eq!(ok.appearance.custom_color.as_deref(), Some("#a1b2c3"));
+    }
+
+    #[tokio::test]
+    async fn bot_appearance_rejects_invalid_custom_color() {
+        let db = Db::open_in_memory().unwrap();
+        let created = db
+            .create_bot(CreateBotRequest {
+                name: "Tint".into(),
+                role: Some(BotRole::Worker),
+                provider: ProviderKind::OpenAiCompat,
+                model: "test-model".into(),
+                base_url: None,
+                provider_config: None,
+                system_prompt: "hi".into(),
+                is_primary: Some(false),
+                enabled_plugins: None,
+                max_delegation_depth: Some(1),
+                appearance: None,
+            })
+            .await
+            .unwrap();
+        for bad in ["red", "#12345", "#1234567", "123456", "#gggggg"] {
+            let err = db
+                .update_bot(
+                    &created.id,
+                    UpdateBotRequest {
+                        appearance: Some(BotAppearance {
+                            custom_color: Some(bad.into()),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap_err();
+            assert!(matches!(err, StoreError::Validation(_)), "{bad}: got {err:?}");
+        }
+        let ok = db
+            .update_bot(
+                &created.id,
+                UpdateBotRequest {
+                    appearance: Some(BotAppearance {
+                        custom_color: Some("  #00FF7F ".into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok.appearance.custom_color.as_deref(), Some("#00ff7f"));
     }
 
     #[tokio::test]

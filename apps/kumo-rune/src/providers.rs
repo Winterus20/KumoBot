@@ -19,12 +19,12 @@ use kumo_proto::{
     AcpPreset, ProviderAuthKind, ProviderCatalogEntry, ProviderInstallAction, ProviderInstallKind,
     ProviderKind, ProviderLoginAction, ProviderLoginPhase, ProviderSetupStep,
 };
-use rune::{col, el, icon, row, text, El, ScrollSpec};
+use rune::{col, el, icon, row, text, El, Key, ScrollSpec, TextEdit};
 use rune_kit::{Button, ButtonVariant, Divider, Kit, TextInput};
 
 use crate::icons;
 use crate::mot;
-use crate::state::AppState;
+use crate::state::{AppState, ProviderViewFilter};
 use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH, UiTheme};
 
 fn auth_label(kind: ProviderAuthKind) -> &'static str {
@@ -669,108 +669,340 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
                 // Header-menu visibility: every live model is a toggle
                 // row; unticked models stay out of the chat header's
                 // model menu (AppState::header_model_groups). No record
-                // means all visible; "Tümünü göster" drops the record.
+                // means all visible; the bulk buttons cover the card's
+                // current filtered view and "Geri al" undoes one step.
                 let has_selection = s.header_visible_models.contains_key(&entry.id);
                 let visible_count = models
                     .iter()
                     .filter(|m| s.header_model_visible(&entry.id, &m.id))
                     .count();
+                let view_count = s.provider_view_count(&entry.id);
                 let mut count_label = if has_selection {
                     format!(
-                        "Modeller ({}) · başlık menüsünde {} görünür",
+                        "Modeller ({}) · {}/{} görünür",
                         models.len(),
-                        visible_count
+                        visible_count,
+                        models.len()
                     )
                 } else {
                     format!("Modeller ({}) · tümü görünür", models.len())
                 };
+                if view_count < models.len() {
+                    count_label.push_str(&format!(" · {view_count} eşleşiyor"));
+                }
                 if let Some(added) = s.provider_new_model_counts.get(&entry.id) {
                     count_label.push_str(&format!(" · +{added} yeni"));
                 }
-                let entry_id_all = entry.id.clone();
+                let query = s
+                    .provider_model_query
+                    .get(&entry.id)
+                    .map(String::as_str)
+                    .unwrap_or("");
+                let capability = s
+                    .provider_capability_filter
+                    .get(&entry.id)
+                    .cloned()
+                    .flatten();
+                let view = s
+                    .provider_view_filter
+                    .get(&entry.id)
+                    .copied()
+                    .unwrap_or_default();
+                let any_filter = !query.trim().is_empty()
+                    || capability.is_some()
+                    || view != ProviderViewFilter::All;
+                let select_label = if any_filter {
+                    format!("Eşleşenleri seç ({view_count})")
+                } else {
+                    "Hepsini seç".to_string()
+                };
+                let hide_label = if any_filter {
+                    format!("Eşleşenleri gizle ({view_count})")
+                } else {
+                    "Hepsini gizle".to_string()
+                };
+                let can_undo = s
+                    .bulk_restore
+                    .as_ref()
+                    .is_some_and(|r| r.entry_id == entry.id);
+                let entry_id_select = entry.id.clone();
+                let entry_id_hide = entry.id.clone();
                 let entry_id_refresh = entry.id.clone();
-                block = block
+                let mut toolbar = row()
+                    .key(format!("provider-models-head-{}", entry.id))
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
                     .child(
-                        row()
-                            .key(format!("provider-models-head-{}", entry.id))
-                            .w_full()
-                            .gap(8.0)
-                            .center_y()
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
                             .child(
-                                col()
-                                    .grow(1.0)
-                                    .min_w(0.0)
-                                    .child(
-                                        text(count_label)
-                                            .font(ts::LABEL)
-                                            .color(theme.text_secondary)
-                                            .truncate(),
-                                    ),
-                            )
-                            .child(
-                                Button::new("Tümünü göster")
-                                    .variant(ButtonVariant::Ghost)
-                                    .disabled(!has_selection)
-                                    .on_press(move |st: &mut AppState| {
-                                        st.show_all_header_models(&entry_id_all);
-                                    })
-                                    .build(kit),
-                            )
-                            .child(
-                                Button::new("Modelleri yenile")
-                                    .variant(ButtonVariant::Ghost)
-                                    .on_press(move |st: &mut AppState| {
-                                        st.refresh_provider_models(&entry_id_refresh);
-                                    })
-                                    .build(kit),
+                                text(count_label)
+                                    .font(ts::LABEL)
+                                    .color(theme.text_secondary)
+                                    .truncate(),
                             ),
+                    );
+                if can_undo {
+                    toolbar = toolbar.child(
+                        Button::new("Geri al")
+                            .variant(ButtonVariant::Ghost)
+                            .on_press(move |st: &mut AppState| {
+                                st.undo_last_bulk_header_models();
+                            })
+                            .build(kit),
+                    );
+                }
+                toolbar = toolbar
+                    .child(
+                        Button::new(select_label)
+                            .variant(ButtonVariant::Ghost)
+                            .disabled(!s.provider_select_available(&entry.id))
+                            .on_press(move |st: &mut AppState| {
+                                st.select_view_header_models(&entry_id_select);
+                            })
+                            .build(kit),
                     )
                     .child(
-                        text("İşaretli modeller sohbet başlığındaki model menüsünde görünür.")
-                            .font(ts::CAPTION)
-                            .color(theme.text_faint)
-                            .wrap(),
+                        Button::new(hide_label)
+                            .variant(ButtonVariant::Ghost)
+                            .disabled(!s.provider_hide_available(&entry.id))
+                            .on_press(move |st: &mut AppState| {
+                                st.hide_view_header_models(&entry_id_hide);
+                            })
+                            .build(kit),
+                    )
+                    .child(
+                        Button::new("Modelleri yenile")
+                            .variant(ButtonVariant::Ghost)
+                            .on_press(move |st: &mut AppState| {
+                                st.refresh_provider_models(&entry_id_refresh);
+                            })
+                            .build(kit),
                     );
-                for model in models {
-                    let mut line = model.id.clone();
-                    if let Some(name) = &model.display_name {
-                        line.push_str(&format!(" · {name}"));
+                block = block.child(toolbar);
+                // Card-local model search (chat.rs header-menu pattern):
+                // the buffer lives in provider_model_edits (created on
+                // the first keystroke), the query lands in
+                // provider_model_query (read by provider_card_model_ids).
+                // Escape clears a non-empty query; other keys pass
+                // through (IME safety, DESIGN §10).
+                let empty_edit = TextEdit::default();
+                let entry_id_buf = entry.id.clone();
+                let entry_id_query = entry.id.clone();
+                let entry_id_write = entry.id.clone();
+                let entry_id_esc = entry.id.clone();
+                let search_input = TextInput::new(
+                    s.provider_model_edits
+                        .get(&entry.id)
+                        .unwrap_or(&empty_edit),
+                )
+                .width(None)
+                .placeholder("Model ara…")
+                .label("Model ara")
+                .on_edit(move |st: &mut AppState| {
+                    st.provider_model_edits
+                        .entry(entry_id_buf.clone())
+                        .or_default()
+                })
+                .on_change(move |st: &mut AppState, _tx: &mut rune::Tx| {
+                    let text = st
+                        .provider_model_edits
+                        .get(&entry_id_query)
+                        .map(|e| e.text.clone())
+                        .unwrap_or_default();
+                    st.provider_model_query
+                        .insert(entry_id_write.clone(), text);
+                })
+                .on_key(move |st: &mut AppState, ev: &rune::KeyEvent, _tx: &mut rune::Tx| -> bool {
+                    match &ev.key {
+                        Key::Escape => {
+                            let has_query = st
+                                .provider_model_query
+                                .get(&entry_id_esc)
+                                .is_some_and(|q| !q.trim().is_empty());
+                            if has_query {
+                                st.clear_provider_card_search(&entry_id_esc);
+                                true
+                            } else {
+                                false
+                            }
+                        }
+                        _ => false,
                     }
-                    if model.is_free {
-                        line.push_str(" · ücretsiz");
+                })
+                .build(kit)
+                .key(format!("provider-model-search-{}", entry.id));
+                block = block.child(search_input);
+                // Capability chips narrow the card's view (the chat.rs
+                // header-menu pattern); unreported capabilities count
+                // as no match (state.rs provider_card_model_ids).
+                {
+                    let options: [(Option<&str>, &str); 4] = [
+                        (None, "Tümü"),
+                        (Some("vision"), "Görüntü"),
+                        (Some("tools"), "Araç"),
+                        (Some("reasoning"), "Düşünme"),
+                    ];
+                    let mut chip_row = row()
+                        .key(format!("provider-model-capability-{}", entry.id))
+                        .w_full()
+                        .gap(6.0);
+                    for (value, label) in options {
+                        let selected = capability.as_deref() == value;
+                        let pick = value.map(str::to_string);
+                        let chip_entry = entry.id.clone();
+                        chip_row = chip_row.child(
+                            el()
+                                .key(format!(
+                                    "provider-capability-{}-{}",
+                                    entry.id,
+                                    value.unwrap_or("all")
+                                ))
+                                .role("button")
+                                .label(if selected {
+                                    format!("{label}, seçili")
+                                } else {
+                                    label.to_string()
+                                })
+                                .focusable(true)
+                                .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                                .h(30.0)
+                                .px(10.0)
+                                .radius(radius::ROW)
+                                .fill(if selected { theme.selected_fill } else { theme.inset })
+                                .border(1.0, if selected { theme.accent } else { theme.border })
+                                .center()
+                                .on_press(move |st: &mut AppState| {
+                                    st.provider_capability_filter
+                                        .insert(chip_entry.clone(), pick.clone());
+                                })
+                                .child(
+                                    text(label)
+                                        .font(ts::LABEL)
+                                        .color(if selected { theme.accent } else { theme.text_secondary })
+                                        .truncate(),
+                                ),
+                        );
                     }
-                    line.push_str(&crate::state::model_price_suffix(model));
-                    line.push_str(&crate::state::model_capability_suffix(model));
-                    let visible = s.header_model_visible(&entry.id, &model.id);
-                    let entry_id = entry.id.clone();
-                    let model_id = model.id.clone();
-                    let pinned = s.is_header_pinned(&entry.id, &model.id);
-                    let pin_entry = entry.id.clone();
-                    let pin_model = model.id.clone();
-                    let ink = if visible { theme.text } else { theme.text_secondary };
-                    let mut checkbox = el()
-                        .key(format!("provider-model-check-{}-{}", entry.id, model.id))
-                        .size(16.0, 16.0)
-                        .radius(4.0)
-                        .border(1.0, if visible { theme.accent } else { theme.border })
-                        .fill(if visible {
-                            theme.selected_fill
-                        } else {
-                            with_alpha(theme.text, 0.0)
-                        })
-                        .center();
-                    if visible {
-                        checkbox =
-                            checkbox.child(icon(&icons::CHECK, 11.0).color(theme.accent));
+                    block = block.child(chip_row);
+                }
+                // Visibility chips slice the card over the recorded
+                // allowlist: all, visible only, hidden only. The bulk
+                // buttons operate on this slice.
+                {
+                    let options: [(ProviderViewFilter, &str, &str); 3] = [
+                        (ProviderViewFilter::All, "Tümü", "all"),
+                        (ProviderViewFilter::VisibleOnly, "Seçili", "visible"),
+                        (ProviderViewFilter::HiddenOnly, "Gizli", "hidden"),
+                    ];
+                    let mut chip_row = row()
+                        .key(format!("provider-model-view-{}", entry.id))
+                        .w_full()
+                        .gap(6.0);
+                    for (value, label, tag) in options {
+                        let selected = view == value;
+                        let chip_entry = entry.id.clone();
+                        chip_row = chip_row.child(
+                            el()
+                                .key(format!("provider-view-{}-{tag}", entry.id))
+                                .role("button")
+                                .label(if selected {
+                                    format!("{label}, seçili")
+                                } else {
+                                    label.to_string()
+                                })
+                                .focusable(true)
+                                .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                                .h(30.0)
+                                .px(10.0)
+                                .radius(radius::ROW)
+                                .fill(if selected { theme.selected_fill } else { theme.inset })
+                                .border(1.0, if selected { theme.accent } else { theme.border })
+                                .center()
+                                .on_press(move |st: &mut AppState| {
+                                    st.provider_view_filter.insert(chip_entry.clone(), value);
+                                })
+                                .child(
+                                    text(label)
+                                        .font(ts::LABEL)
+                                        .color(if selected { theme.accent } else { theme.text_secondary })
+                                        .truncate(),
+                                ),
+                        );
                     }
-                    block = block.child(
-                        el()
+                    block = block.child(chip_row);
+                }
+                block = block.child(
+                    text("İşaretli modeller sohbet başlığındaki model menüsünde görünür.")
+                        .font(ts::CAPTION)
+                        .color(theme.text_faint)
+                        .wrap(),
+                );
+                let view_ids = s.provider_card_model_ids(&entry.id);
+                let new_ids = s.provider_new_model_ids.get(&entry.id);
+                if view_ids.is_empty() {
+                    let entry_id_clear = entry.id.clone();
+                    block = block
+                        .child(
+                            text("Eşleşen model yok")
+                                .font(ts::BODY)
+                                .color(theme.text_secondary),
+                        )
+                        .child(
+                            Button::new("Aramayı temizle")
+                                .variant(ButtonVariant::Ghost)
+                                .on_press(move |st: &mut AppState| {
+                                    st.clear_provider_card_search(&entry_id_clear);
+                                })
+                                .build(kit),
+                        );
+                } else {
+                    for model_id in &view_ids {
+                        let Some(model) = models.iter().find(|m| m.id == *model_id) else {
+                            continue;
+                        };
+                        let mut line = model.id.clone();
+                        if let Some(name) = &model.display_name {
+                            line.push_str(&format!(" · {name}"));
+                        }
+                        if model.is_free {
+                            line.push_str(" · ücretsiz");
+                        }
+                        line.push_str(&crate::state::model_price_suffix(model));
+                        line.push_str(&crate::state::model_capability_suffix(model));
+                        let visible = s.header_model_visible(&entry.id, &model.id);
+                        let is_new = new_ids.is_some_and(|set| set.contains(&model.id));
+                        let entry_id = entry.id.clone();
+                        let model_id = model.id.clone();
+                        let pinned = s.is_header_pinned(&entry.id, &model.id);
+                        let pin_entry = entry.id.clone();
+                        let pin_model = model.id.clone();
+                        let ink = if visible { theme.text } else { theme.text_secondary };
+                        let mut checkbox = el()
+                            .key(format!("provider-model-check-{}-{}", entry.id, model.id))
+                            .size(16.0, 16.0)
+                            .radius(4.0)
+                            .border(1.0, if visible { theme.accent } else { theme.border })
+                            .fill(if visible {
+                                theme.selected_fill
+                            } else {
+                                with_alpha(theme.text, 0.0)
+                            })
+                            .center();
+                        if visible {
+                            checkbox =
+                                checkbox.child(icon(&icons::CHECK, 11.0).color(theme.accent));
+                        }
+                        let mut row_el = el()
                             .key(format!("provider-model-toggle-{}-{}", entry.id, model.id))
                             .role("button")
                             .label(format!(
-                                "{}: başlık menüsünde {}",
+                                "{}: başlık menüsünde {}{}",
                                 model.id,
-                                if visible { "göster" } else { "gizli" }
+                                if visible { "göster" } else { "gizli" },
+                                if is_new { " (yeni)" } else { "" },
                             ))
                             .focusable(true)
                             .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
@@ -796,34 +1028,47 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
                                     .grow(1.0)
                                     .min_w(0.0)
                                     .child(text(line).font(ts::MONO).color(ink).truncate()),
-                            )
-                            .child(
+                            );
+                        if is_new {
+                            row_el = row_el.child(
                                 el()
-                                    .key(format!("provider-model-pin-{}-{}", entry.id, model.id))
-                                    .role("button")
-                                    .label(if pinned {
-                                        format!("Pinlemeyi kaldır: {pin_model}")
-                                    } else {
-                                        format!("Pinle: {pin_model}")
-                                    })
-                                    .focusable(true)
-                                    .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
-                                    .h(24.0)
-                                    .px(8.0)
+                                    .key(format!("provider-model-new-{}-{}", entry.id, model.id))
+                                    .h(18.0)
+                                    .px(6.0)
                                     .radius(radius::ROW)
-                                    .border(1.0, if pinned { theme.accent } else { theme.border })
+                                    .border(1.0, theme.accent)
                                     .center()
-                                    .on_press(move |st: &mut AppState| {
-                                        st.toggle_header_pinned_model(&pin_entry, &pin_model);
-                                    })
-                                    .child(
-                                        text(if pinned { "Pinli" } else { "Pinle" })
-                                            .font(ts::CAPTION)
-                                            .color(if pinned { theme.accent } else { theme.text_secondary })
-                                            .truncate(),
-                                    ),
-                            ),
-                    );
+                                    .child(text("yeni").font(ts::MICRO).color(theme.accent)),
+                            );
+                        }
+                        row_el = row_el.child(
+                            el()
+                                .key(format!("provider-model-pin-{}-{}", entry.id, model.id))
+                                .role("button")
+                                .label(if pinned {
+                                    format!("Pinlemeyi kaldır: {pin_model}")
+                                } else {
+                                    format!("Pinle: {pin_model}")
+                                })
+                                .focusable(true)
+                                .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                                .h(24.0)
+                                .px(8.0)
+                                .radius(radius::ROW)
+                                .border(1.0, if pinned { theme.accent } else { theme.border })
+                                .center()
+                                .on_press(move |st: &mut AppState| {
+                                    st.toggle_header_pinned_model(&pin_entry, &pin_model);
+                                })
+                                .child(
+                                    text(if pinned { "Pinli" } else { "Pinle" })
+                                        .font(ts::CAPTION)
+                                        .color(if pinned { theme.accent } else { theme.text_secondary })
+                                        .truncate(),
+                                ),
+                        );
+                        block = block.child(row_el);
+                    }
                 }
             }
                 // Manually added models: listed here with remove, and

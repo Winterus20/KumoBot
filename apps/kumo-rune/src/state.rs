@@ -26,6 +26,8 @@ use kumo_proto::{
     ProviderModelInfo, ProviderTestResponse, WireProtocol, APPEARANCE_IMAGE_MAX_CHARS,
 };
 use rune::{FileHandle, TextEdit};
+
+use crate::avatar::motion::AvatarState;
 use tokio::sync::mpsc::UnboundedSender;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -427,6 +429,18 @@ impl Default for BotEditState {
     }
 }
 
+/// Last reduced-motion value reported by view (`Cx::is_reduced_motion`).
+/// Rune's poll hook receives no `Cx` and view receives `&AppState`, so the
+/// OS preference reaches poll state through this bridge: view stores it
+/// (`note_reduced_motion`), the poll tick copies it into
+/// `AppState::reduced_motion_system` (`sync_reduced_motion_from_view`).
+/// `SEEN` guards the copy so tests that set the field directly are never
+/// overwritten by a stale default.
+static REDUCED_MOTION_SEEN: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static REDUCED_MOTION_VALUE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 pub struct AppState {
     pub bots: Vec<BotProfile>,
     pub selected_bot: Option<String>,
@@ -487,6 +501,15 @@ pub struct AppState {
     header_models_prefs_loaded: bool,
     pub right_panel_open: bool,
     pub right_panel_tab: usize,
+    /// Side-slot width of the chat right panel (pt), as the user left it with
+    /// the panel's left-edge grip (`chat::right_panel`). Kept unclamped here:
+    /// `chat::panel_width` clamps it to the drag limits and to the room the
+    /// chat column can spare at the current window size.
+    pub right_panel_width: f32,
+    /// True while the panel grip is held: the chat row drops its layout spring
+    /// for the duration, otherwise every frame of the drag would be sprung and
+    /// the panel would trail the pointer instead of following it.
+    pub panel_resizing: bool,
     /// Narrow-mode bot drawer (overlay replacing the inline bot list under
     /// 600pt): opened from the header bot pill, closed by scrim tap, the
     /// drawer close button, or a bot selection. Wide layouts never read it.
@@ -505,6 +528,20 @@ pub struct AppState {
     /// Last laid-out avatar slot box (left, top, width, height) in window
     /// points per bot, fed by avatar_slot_pose's on_pointer_move_local.
     pub avatar_boxes: HashMap<String, (f32, f32, f32, f32)>,
+    /// OS reduced-motion preference as last seen by view
+    /// (`Cx::is_reduced_motion`); synced from the view note each poll tick.
+    pub reduced_motion_system: bool,
+    /// Bot id -> poll-seconds until which the bot shows Done (4 s pulse
+    /// after a Thinking/Working -> Idle transition).
+    pub avatar_done_until: HashMap<String, f64>,
+    /// Bot id -> poll-seconds until which the bot shows Blocked (6 s after
+    /// a denied approval decision).
+    pub avatar_blocked_until: HashMap<String, f64>,
+    /// Bot id -> last tick-computed avatar state (Done pulse edge detect).
+    pub avatar_last_state: HashMap<String, AvatarState>,
+    /// Editor preview state override (WP-D); reset to None whenever the
+    /// appearance draft re-seeds for another bot.
+    pub appearance_preview_state: Option<AvatarState>,
     pub last_poll_secs: f64,
     // Usage screen (task-25): last telemetry summary from kumod, refresh
     // in flight, and the last refresh error (kept separate from the global
@@ -544,6 +581,11 @@ pub struct AppState {
     pub appearance_hue: Option<u16>,
     pub appearance_mood: Option<String>,
     pub appearance_image_edit: TextEdit,
+    pub appearance_custom_edit: TextEdit,
+    /// Decoded photo avatars by bot id (WP-F); filled by sync_photo_cache
+    /// on the poll thread, read immutably by slot rendering.
+    pub photo_cache: Option<rune::ImageCache>,
+    pub photo_images: HashMap<String, (usize, rune::Image)>,
     pub appearance_saving: bool,
     pub appearance_error: Option<String>,
     pub appearance_saved_note: Option<String>,
@@ -607,6 +649,18 @@ pub struct AppState {
     pub manual_model_edit: TextEdit,
     pub manual_model_target: Option<String>,
     pub provider_code_visible: bool,
+    /// Per-card model search query (Providers screen; cleared on close).
+    pub provider_model_query: HashMap<String, String>,
+    /// Per-card TextInput buffers backing provider_model_query.
+    pub provider_model_edits: HashMap<String, TextEdit>,
+    /// Per-card capability chip: None = all, else "vision"/"tools"/"reasoning".
+    pub provider_capability_filter: HashMap<String, Option<String>>,
+    /// Per-card visibility chip over the recorded allowlist.
+    pub provider_view_filter: HashMap<String, ProviderViewFilter>,
+    /// Models the latest reload added per rail (id set for row badges).
+    pub provider_new_model_ids: HashMap<String, HashSet<String>>,
+    /// Single-shot undo snapshot of the last bulk select/hide.
+    pub bulk_restore: Option<BulkRestore>,
     // Bot editor autosave (right panel): draft seeded by sync_bot_edit on
     // bot change; archived list for the Settings archive section is loaded
     // once via ensure_settings_loaded (archived_requested guard).
@@ -639,6 +693,24 @@ pub struct HeaderModelGroup {
 pub struct HeaderEffort {
     pub supported: Vec<String>,
     pub selected: Option<String>,
+}
+
+/// Visibility chip of a provider card: which slice of the allowlist the
+/// card shows (the card's bulk actions operate on that slice).
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderViewFilter {
+    #[default]
+    All,
+    VisibleOnly,
+    HiddenOnly,
+}
+
+/// Single-shot undo snapshot for a bulk select/hide on a provider card:
+/// the card's record before the action (None = implicit all-visible).
+#[derive(Debug, Clone)]
+pub struct BulkRestore {
+    pub entry_id: String,
+    pub record: Option<HashSet<String>>,
 }
 
 fn clear_edit(e: &mut TextEdit) {
@@ -705,6 +777,8 @@ impl AppState {
             right_panel_open: false,
             bot_drawer_open: false,
             right_panel_tab: 0,
+            right_panel_width: crate::chat::RIGHT_PANEL_WIDTH,
+            panel_resizing: false,
             seq: 0,
             bench_note: None,
             cmd_tx: None,
@@ -714,6 +788,11 @@ impl AppState {
             live_poses: HashMap::new(),
             pointer_window: None,
             avatar_boxes: HashMap::new(),
+            reduced_motion_system: false,
+            avatar_done_until: HashMap::new(),
+            avatar_blocked_until: HashMap::new(),
+            avatar_last_state: HashMap::new(),
+            appearance_preview_state: None,
             last_poll_secs: 0.0,
             usage: None,
             usage_loading: false,
@@ -743,6 +822,9 @@ impl AppState {
             appearance_hue: None,
             appearance_mood: None,
             appearance_image_edit: TextEdit::default(),
+            appearance_custom_edit: TextEdit::default(),
+            photo_cache: None,
+            photo_images: HashMap::new(),
             appearance_saving: false,
             appearance_error: None,
             appearance_saved_note: None,
@@ -792,6 +874,12 @@ impl AppState {
             manual_model_edit: TextEdit::default(),
             manual_model_target: None,
             provider_code_visible: false,
+            provider_model_query: HashMap::new(),
+            provider_model_edits: HashMap::new(),
+            provider_capability_filter: HashMap::new(),
+            provider_view_filter: HashMap::new(),
+            provider_new_model_ids: HashMap::new(),
+            bulk_restore: None,
             bot_edit: BotEditState::default(),
             archived_bots: Vec::new(),
             archived_requested: false,
@@ -823,6 +911,35 @@ impl AppState {
 
     pub fn is_bot_busy(&self, bot_id: &str) -> bool {
         self.busy_bot.as_deref() == Some(bot_id)
+    }
+
+    /// Record the OS reduced-motion preference seen by view
+    /// (`Cx::is_reduced_motion`). View only has `&AppState`, so this stores
+    /// into the module bridge the poll tick reads back.
+    pub fn note_reduced_motion(&self, reduced: bool) {
+        use std::sync::atomic::Ordering::Relaxed;
+        REDUCED_MOTION_VALUE.store(reduced, Relaxed);
+        REDUCED_MOTION_SEEN.store(true, Relaxed);
+    }
+
+    /// Effective reduced-motion: the view-reported OS value once seen,
+    /// otherwise the directly-set field (tests / pre-first-view polls).
+    pub fn effective_reduced_motion(&self) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        if REDUCED_MOTION_SEEN.load(Relaxed) {
+            REDUCED_MOTION_VALUE.load(Relaxed)
+        } else {
+            self.reduced_motion_system
+        }
+    }
+
+    /// Copy the view-reported preference into the plain field WP-D/preview
+    /// code reads. Called from poll (via the avatar tick).
+    pub fn sync_reduced_motion_from_view(&mut self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        if REDUCED_MOTION_SEEN.load(Relaxed) {
+            self.reduced_motion_system = REDUCED_MOTION_VALUE.load(Relaxed);
+        }
     }
 
     pub fn last_preview(&self, bot_id: &str) -> String {
@@ -1333,6 +1450,16 @@ impl AppState {
         if always {
             self.approval_mode_auto = true;
         }
+        // Denied decisions pulse the bot avatar Blocked for 6 s
+        // (bot_avatar_state reads avatar_blocked_until against the poll clock).
+        let denied_bot = if decision == ApprovalDecision::Deny {
+            self.approvals
+                .iter()
+                .find(|a| a.id == id)
+                .and_then(|a| a.bot_id.clone())
+        } else {
+            None
+        };
         let now = now_stamp();
         if let Some(a) = self.approvals.iter_mut().find(|a| a.id == id) {
             a.status = match decision {
@@ -1341,6 +1468,10 @@ impl AppState {
             };
             a.decided_at = Some(now);
             a.decided_by = Some("kumo-rune".to_string());
+        }
+        if let Some(bot_id) = denied_bot {
+            let until = self.last_poll_secs + 6.0;
+            self.avatar_blocked_until.insert(bot_id, until);
         }
         self.send_command(UiCommand::DecideApproval {
             id: id.to_string(),
@@ -1550,6 +1681,7 @@ impl AppState {
             return;
         }
         self.provider_new_model_counts.remove(rail_id);
+        self.provider_new_model_ids.remove(rail_id);
         self.send_command(UiCommand::LoadProviderModels {
             rail_id: rail_id.to_string(),
             provider: entry.provider,
@@ -1563,6 +1695,12 @@ impl AppState {
     pub fn request_provider_models(&mut self, rail_id: &str) {
         if self.provider_models_open.contains(rail_id) {
             self.provider_models_open.remove(rail_id);
+            // Closing the card drops its transient filters (search and
+            // chips) so a reopen starts from the plain catalog list.
+            self.provider_model_query.remove(rail_id);
+            self.provider_model_edits.remove(rail_id);
+            self.provider_capability_filter.remove(rail_id);
+            self.provider_view_filter.remove(rail_id);
             return;
         }
         let Some(entry) = self.provider_entry(rail_id).cloned() else {
@@ -1867,6 +2005,8 @@ impl AppState {
         } else {
             self.header_visible_models.insert(entry_id.to_string(), set);
         }
+        // A single toggle invalidates the pending bulk undo strip.
+        self.bulk_restore = None;
         self.persist_header_model_prefs();
     }
 
@@ -1874,6 +2014,152 @@ impl AppState {
     pub fn show_all_header_models(&mut self, entry_id: &str) {
         self.header_visible_models.remove(entry_id);
         self.persist_header_model_prefs();
+    }
+
+    /// Provider card view: cached live models in catalog order passing
+    /// the card's search query, capability chip, and visibility chip.
+    /// The single filter source for the Providers screen card and its
+    /// bulk actions.
+    pub fn provider_card_model_ids(&self, entry_id: &str) -> Vec<String> {
+        let Some(models) = self.provider_models.get(entry_id) else {
+            return Vec::new();
+        };
+        let query = self
+            .provider_model_query
+            .get(entry_id)
+            .map(String::as_str)
+            .unwrap_or("");
+        let capability = self
+            .provider_capability_filter
+            .get(entry_id)
+            .cloned()
+            .flatten();
+        let view = self
+            .provider_view_filter
+            .get(entry_id)
+            .copied()
+            .unwrap_or_default();
+        models
+            .iter()
+            .filter(|m| model_search_matches(&m.id, m.display_name.as_deref(), query))
+            .filter(|m| match capability.as_deref() {
+                Some("vision") => m.supports_vision == Some(true),
+                Some("tools") => m.supports_tools == Some(true),
+                Some("reasoning") => m.supports_reasoning || !m.supported_efforts.is_empty(),
+                _ => true,
+            })
+            .filter(|m| match view {
+                ProviderViewFilter::All => true,
+                ProviderViewFilter::VisibleOnly => self.header_model_visible(entry_id, &m.id),
+                ProviderViewFilter::HiddenOnly => !self.header_model_visible(entry_id, &m.id),
+            })
+            .map(|m| m.id.clone())
+            .collect()
+    }
+
+    /// Number of models matching the card's current view.
+    pub fn provider_view_count(&self, entry_id: &str) -> usize {
+        self.provider_card_model_ids(entry_id).len()
+    }
+
+    /// Bulk-select availability: a non-empty view holding at least one
+    /// hidden id to bring back into the menu.
+    pub fn provider_select_available(&self, entry_id: &str) -> bool {
+        let ids = self.provider_card_model_ids(entry_id);
+        !ids.is_empty() && ids.iter().any(|id| !self.header_model_visible(entry_id, id))
+    }
+
+    /// Bulk-hide availability: at least one visible id in the view.
+    pub fn provider_hide_available(&self, entry_id: &str) -> bool {
+        self.provider_card_model_ids(entry_id)
+            .iter()
+            .any(|id| self.header_model_visible(entry_id, id))
+    }
+
+    /// Bulk-select the card's current view into the allowlist: union the
+    /// view ids with the existing record (or the implicit all-visible
+    /// set); the record drops when the union covers every live model
+    /// (the single toggle's full-set rule). The pre-action record is
+    /// snapshotted for the single-shot undo strip.
+    pub fn select_view_header_models(&mut self, entry_id: &str) {
+        let all: Vec<String> = self
+            .provider_models
+            .get(entry_id)
+            .map(|ms| ms.iter().map(|m| m.id.clone()).collect())
+            .unwrap_or_default();
+        let view_ids = self.provider_card_model_ids(entry_id);
+        if all.is_empty() || view_ids.is_empty() {
+            return;
+        }
+        let record = self.header_visible_models.get(entry_id).cloned();
+        self.bulk_restore = Some(BulkRestore {
+            entry_id: entry_id.to_string(),
+            record: record.clone(),
+        });
+        let mut set: HashSet<String> = record.unwrap_or_else(|| all.iter().cloned().collect());
+        set.extend(view_ids);
+        if set.len() == all.len() && all.iter().all(|id| set.contains(id)) {
+            self.header_visible_models.remove(entry_id);
+        } else {
+            self.header_visible_models.insert(entry_id.to_string(), set);
+        }
+        self.persist_header_model_prefs();
+    }
+
+    /// Bulk-hide the card's current view: subtract the view ids from the
+    /// record (or the implicit all-visible set) and write the record even
+    /// when it becomes empty — a persistent all-hidden state, unlike the
+    /// full-set drop of the select path. Snapshotted for undo.
+    pub fn hide_view_header_models(&mut self, entry_id: &str) {
+        let all: Vec<String> = self
+            .provider_models
+            .get(entry_id)
+            .map(|ms| ms.iter().map(|m| m.id.clone()).collect())
+            .unwrap_or_default();
+        let view_ids = self.provider_card_model_ids(entry_id);
+        if all.is_empty() || view_ids.is_empty() {
+            return;
+        }
+        let record = self.header_visible_models.get(entry_id).cloned();
+        self.bulk_restore = Some(BulkRestore {
+            entry_id: entry_id.to_string(),
+            record: record.clone(),
+        });
+        let mut set: HashSet<String> = record.unwrap_or_else(|| all.iter().cloned().collect());
+        for id in &view_ids {
+            set.remove(id);
+        }
+        self.header_visible_models.insert(entry_id.to_string(), set);
+        self.persist_header_model_prefs();
+    }
+
+    /// Single-shot undo of the last bulk select/hide: restore the
+    /// snapshotted record (rewriting it, or dropping the record when the
+    /// card had none). Any single model toggle clears the snapshot.
+    pub fn undo_last_bulk_header_models(&mut self) {
+        let Some(restore) = self.bulk_restore.take() else {
+            return;
+        };
+        match restore.record {
+            Some(set) => {
+                self.header_visible_models.insert(restore.entry_id, set);
+            }
+            None => {
+                self.header_visible_models.remove(&restore.entry_id);
+            }
+        }
+        self.persist_header_model_prefs();
+    }
+
+    /// Clear one card's model search: drop the query and empty the
+    /// TextInput buffer (the "Aramayı temizle" button and the Escape key).
+    pub fn clear_provider_card_search(&mut self, entry_id: &str) {
+        self.provider_model_query.remove(entry_id);
+        let edit = self
+            .provider_model_edits
+            .entry(entry_id.to_string())
+            .or_default();
+        clear_edit(edit);
     }
 
     /// Header model pill: toggle the provider-grouped model menu. Opening
@@ -2070,13 +2356,7 @@ impl AppState {
                 }
             }
             if !query.is_empty() {
-                models.retain(|m| {
-                    m.id.to_lowercase().contains(&query)
-                        || m.display_name
-                            .as_deref()
-                            .map(|n| n.to_lowercase().contains(&query))
-                            .unwrap_or(false)
-                });
+                models.retain(|m| model_search_matches(&m.id, m.display_name.as_deref(), &query));
                 if models.is_empty() {
                     continue;
                 }
@@ -2508,8 +2788,10 @@ impl AppState {
                 self.appearance_hue = None;
                 self.appearance_mood = None;
                 clear_edit(&mut self.appearance_image_edit);
+                clear_edit(&mut self.appearance_custom_edit);
                 self.appearance_error = None;
                 self.appearance_saved_note = None;
+                self.appearance_preview_state = None;
             }
             return;
         };
@@ -2525,9 +2807,15 @@ impl AppState {
         let end = self.appearance_image_edit.text.len();
         self.appearance_image_edit.anchor = end;
         self.appearance_image_edit.focus = end;
+        self.appearance_custom_edit.text =
+            profile.appearance.custom_color.clone().unwrap_or_default();
+        let cend = self.appearance_custom_edit.text.len();
+        self.appearance_custom_edit.anchor = cend;
+        self.appearance_custom_edit.focus = cend;
         self.appearance_saving = false;
         self.appearance_error = None;
         self.appearance_saved_note = None;
+        self.appearance_preview_state = None;
     }
 
     /// Force the draft back to the saved profile (discards edits).
@@ -2546,9 +2834,16 @@ impl AppState {
             .filter(|m| !m.is_empty())
             .map(str::to_string);
         let image = self.appearance_image_edit.text.trim().to_string();
+        let custom_raw = self.appearance_custom_edit.text.trim().to_ascii_lowercase();
+        let custom_color = if custom_raw.is_empty() {
+            None
+        } else {
+            Some(custom_raw)
+        };
         BotAppearance {
             body_id,
             hue: self.appearance_hue,
+            custom_color,
             mood,
             image_data_url: if image.is_empty() { None } else { Some(image) },
         }
@@ -2567,6 +2862,14 @@ impl AppState {
         }
         if !img.is_empty() && !img.starts_with("data:image/") {
             return Some("Fotoğraf data:image/… ile başlayan bir data URL olmalı.".to_string());
+        }
+        let custom = self.appearance_custom_edit.text.trim();
+        if !custom.is_empty()
+            && !(custom.len() == 7
+                && custom.starts_with('#')
+                && custom[1..].chars().all(|c| c.is_ascii_hexdigit()))
+        {
+            return Some("Özel renk #rrggbb biçiminde olmalı (ör. #ff6a1a).".to_string());
         }
         None
     }
@@ -2609,8 +2912,85 @@ impl AppState {
         self.appearance_hue = None;
         self.appearance_mood = None;
         clear_edit(&mut self.appearance_image_edit);
+        clear_edit(&mut self.appearance_custom_edit);
         self.appearance_error = None;
         self.appearance_saved_note = None;
+    }
+
+    /// Decoded photo for a bot, when its data URL decoded cleanly.
+    pub fn photo_image(&self, bot_id: &str) -> Option<&rune::Image> {
+        self.photo_images.get(bot_id).map(|(_, img)| img)
+    }
+
+    /// Decode (or refresh) photo avatars for every bot with a stored data
+    /// URL. Runs on the poll thread: cache misses decode synchronously at
+    /// avatar size; undecodable URLs simply never enter the cache and the
+    /// slot falls back to the initial tile.
+    pub fn sync_photo_cache(&mut self) {
+        let urls: Vec<(String, String)> = self
+            .bots
+            .iter()
+            .filter_map(|b| {
+                b.appearance
+                    .image_data_url
+                    .as_deref()
+                    .filter(|u| !u.trim().is_empty())
+                    .map(|u| (b.id.clone(), u.to_string()))
+            })
+            .collect();
+        self.photo_images.retain(|id, (len, _)| {
+            urls.iter().any(|(bid, u)| bid == id && u.len() == *len)
+        });
+        for (bot_id, url) in urls {
+            let fresh = self
+                .photo_images
+                .get(&bot_id)
+                .map(|(len, _)| *len == url.len())
+                .unwrap_or(false);
+            if fresh {
+                continue;
+            }
+            if self.photo_cache.is_none() {
+                self.photo_cache = Some(crate::avatar::photo::new_cache());
+            }
+            if let Some(cache) = &self.photo_cache {
+                if let Some(img) = crate::avatar::photo::decode_data_url(cache, &url) {
+                    self.photo_images.insert(bot_id, (url.len(), img));
+                }
+            }
+        }
+    }
+
+    /// Avatar photo picked through the file dialog: read bytes, process
+    /// into the bounded data URL, store it in the draft and commit now.
+    pub fn set_appearance_photo_handles(&mut self, handles: &[FileHandle]) {
+        let Some(handle) = handles.first() else { return };
+        if handle.size().map(|s| s > crate::avatar::photo::MAX_PICK_BYTES as u64).unwrap_or(false) {
+            self.appearance_error = Some("Fotoğraf çok büyük (en fazla 32 MiB).".to_string());
+            self.appearance_saved_note = None;
+            return;
+        }
+        match handle.read_bytes() {
+            Ok(bytes) => match crate::avatar::photo::process_picked_bytes(&bytes) {
+                Some(url) => {
+                    self.appearance_image_edit.text = url;
+                    let end = self.appearance_image_edit.text.len();
+                    self.appearance_image_edit.anchor = end;
+                    self.appearance_image_edit.focus = end;
+                    self.appearance_error = None;
+                    self.commit_appearance_now();
+                }
+                None => {
+                    self.appearance_error =
+                        Some("Fotoğraf işlenemedi: desteklenmeyen veya bozuk görsel.".to_string());
+                    self.appearance_saved_note = None;
+                }
+            },
+            Err(_) => {
+                self.appearance_error = Some("Fotoğraf dosyası okunamadı.".to_string());
+                self.appearance_saved_note = None;
+            }
+        }
     }
 
     // Ask the worker to refresh telemetry usage (kumo-client
@@ -3762,16 +4142,22 @@ impl AppState {
             ClientEvent::ProviderModelsLoaded { rail_id, models } => {
                 self.provider_busy.remove(&rail_id);
                 self.provider_models_open.insert(rail_id.clone());
-                // Diff badge: models the previous cached list lacked.
+                // Diff badge: models the previous cached list lacked; the
+                // id set mirrors the count for row-level "new" badges.
                 if let Some(prev) = self.provider_models.get(&rail_id) {
-                    let added = models
+                    let added: Vec<String> = models
                         .iter()
                         .filter(|m| !prev.iter().any(|p| p.id == m.id))
-                        .count();
-                    if added > 0 {
-                        self.provider_new_model_counts.insert(rail_id.clone(), added);
-                    } else {
+                        .map(|m| m.id.clone())
+                        .collect();
+                    if added.is_empty() {
                         self.provider_new_model_counts.remove(&rail_id);
+                        self.provider_new_model_ids.remove(&rail_id);
+                    } else {
+                        self.provider_new_model_counts
+                            .insert(rail_id.clone(), added.len());
+                        self.provider_new_model_ids
+                            .insert(rail_id.clone(), added.into_iter().collect());
                     }
                 }
                 self.provider_models.insert(rail_id, models);
@@ -4105,48 +4491,130 @@ impl AppState {
         }
     }
 
-    /// Advance the selected bot's live avatar one poll step. Called from
-    /// poll_app only (never from view): view reads live_poses as-is.
-    /// Pointer gaze: the root and avatar-slot on_pointer_move_local
-    /// handlers (main::view, bot_list::avatar_slot_pose) store the window
-    /// pointer and per-bot avatar boxes in AppState; this step turns them
-    /// into a LiveAvatar gaze before stepping, and clears it when either
-    /// is unknown (pointer outside the window, or box never reported).
+    /// Bots ticked live each poll: the selected bot, the busy bot and
+    /// every bot with a pending approval (deduped, selection first).
+    fn tick_target_bot_ids(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let push = |id: &str, out: &mut Vec<String>| {
+            if !out.iter().any(|x| x == id) {
+                out.push(id.to_string());
+            }
+        };
+        if let Some(id) = &self.selected_bot {
+            push(id, &mut out);
+        }
+        if let Some(id) = &self.busy_bot {
+            push(id, &mut out);
+        }
+        for a in &self.approvals {
+            if a.status == ApprovalStatus::Pending {
+                if let Some(id) = &a.bot_id {
+                    push(id, &mut out);
+                }
+            }
+        }
+        out
+    }
+
+    /// Advance live avatars one poll step. Called from poll_app only
+    /// (never from view): view reads live_poses as-is. Ticks the selected
+    /// bot, the busy bot and bots with pending approvals; pointer gaze
+    /// applies to the selected bot only (root + slot handlers in
+    /// main::view / bot_list::avatar_slot_pose store the window pointer
+    /// and per-bot boxes; cleared when either is unknown). A
+    /// Thinking/Working -> Idle edge stamps a 4 s Done pulse
+    /// (avatar_done_until). Returns true only when a pose meaningfully
+    /// changed (any field > 1e-3) or a (state, mood) spring is still
+    /// blending, so an idle poll issues no view commit.
     pub fn tick_live_avatars(&mut self, now_secs: f64) -> bool {
         use crate::avatar::definition::AvatarMood;
 
         let dt = (now_secs - self.last_poll_secs).clamp(0.0, 0.1);
         self.last_poll_secs = now_secs;
-        let Some(bot) = self.selected_bot_profile().cloned() else {
-            return false;
-        };
-        let body_id = if bot.appearance.body_id.is_empty() {
-            None
-        } else {
-            Some(bot.appearance.body_id.as_str())
-        };
-        let def = crate::avatar::definition::resolve_body(body_id);
-        let mood = AvatarMood::resolve(bot.appearance.mood.as_deref());
-        let bot_id = bot.id.clone();
-        // Take the avatar out so tick_live_avatar can read &AppState facts
-        // (bot_avatar_state) without a borrow conflict, then put it back.
-        let mut live = self
-            .live_avatars
-            .remove(&bot_id)
-            .unwrap_or_else(|| crate::avatar::live::LiveAvatar::new(&def.id, mood, now_secs));
-        match (self.pointer_window, self.avatar_boxes.get(&bot_id).copied()) {
-            (Some(pointer), Some(box_)) => {
-                let gaze = live.gaze_for_pointer(&def, pointer, box_);
-                live.set_pointer_gaze(Some(gaze));
+        self.sync_reduced_motion_from_view();
+        self.sync_photo_cache();
+        let reduced = self.effective_reduced_motion();
+        let mut any_changed = false;
+        for bot_id in self.tick_target_bot_ids() {
+            let Some(bot) = self.bots.iter().find(|b| b.id == bot_id).cloned() else {
+                continue;
+            };
+            // Done pulse on the busy -> idle edge; re-derive so this
+            // frame already renders Done.
+            let computed = crate::bot_list::bot_avatar_state(&bot, self);
+            let prev_state = self.avatar_last_state.get(&bot_id).copied();
+            let effective_state = if avatar_done_pulse(prev_state, computed) {
+                self.avatar_done_until.insert(bot_id.clone(), now_secs + 4.0);
+                crate::bot_list::bot_avatar_state(&bot, self)
+            } else {
+                computed
+            };
+            self.avatar_last_state.insert(bot_id.clone(), effective_state);
+            let body_id = if bot.appearance.body_id.is_empty() {
+                None
+            } else {
+                Some(bot.appearance.body_id.as_str())
+            };
+            let def = crate::avatar::definition::resolve_body(body_id);
+            let mood = AvatarMood::resolve(bot.appearance.mood.as_deref());
+            // Take the avatar out so tick_live_avatar can read &AppState
+            // facts (bot_avatar_state) without a borrow conflict, then
+            // put it back. Seed is per bot+body (WP-B new_for_bot contract).
+            let mut live = self.live_avatars.remove(&bot_id).unwrap_or_else(|| {
+                crate::avatar::live::LiveAvatar::new_for_bot(&bot_id, &def.id, mood, now_secs)
+            });
+            live.reduced_motion = reduced;
+            if self.selected_bot.as_deref() == Some(bot_id.as_str()) {
+                match (self.pointer_window, self.avatar_boxes.get(&bot_id).copied()) {
+                    (Some(pointer), Some(box_)) => {
+                        let gaze = live.gaze_for_pointer(&def, pointer, box_);
+                        live.set_pointer_gaze(Some(gaze));
+                    }
+                    _ => live.clear_pointer(),
+                }
+            } else {
+                live.clear_pointer();
             }
-            _ => live.clear_pointer(),
+            let prev_pose = self.live_poses.get(&bot_id).copied();
+            let pose =
+                crate::bot_list::tick_live_avatar(&mut live, &bot, self, now_secs, dt as f32);
+            let changed = live.is_blending()
+                || match &prev_pose {
+                    None => true,
+                    Some(prev) => pose_changed(prev, &pose),
+                };
+            self.live_poses.insert(bot_id.clone(), pose);
+            self.live_avatars.insert(bot_id, live);
+            any_changed = any_changed || changed;
         }
-        let pose =
-            crate::bot_list::tick_live_avatar(&mut live, &bot, self, now_secs, dt as f32);
-        self.live_poses.insert(bot_id.clone(), pose);
-        self.live_avatars.insert(bot_id, live);
-        true
+        any_changed
     }
+}
+
+/// Done pulse edge: a busy look (Thinking/Working) settling into Idle
+/// stamps the 4 s Done window in tick_live_avatars.
+pub fn avatar_done_pulse(prev: Option<AvatarState>, computed: AvatarState) -> bool {
+    computed == AvatarState::Idle
+        && matches!(prev, Some(AvatarState::Thinking) | Some(AvatarState::Working))
+}
+
+/// Pose equality at epsilon: every rendered field within 1e-3 counts as
+/// unchanged (idle-stop for the poll tick).
+pub fn pose_changed(a: &crate::avatar::motion::Pose, b: &crate::avatar::motion::Pose) -> bool {
+    const EPS: f32 = 1e-3;
+    (a.gaze_x - b.gaze_x).abs() > EPS
+        || (a.gaze_y - b.gaze_y).abs() > EPS
+        || (a.blink - b.blink).abs() > EPS
+        || (a.squint_l - b.squint_l).abs() > EPS
+        || (a.squint_r - b.squint_r).abs() > EPS
+        || (a.eyes.arc - b.eyes.arc).abs() > EPS
+        || (a.eyes.slit - b.eyes.slit).abs() > EPS
+        || (a.dots - b.dots).abs() > EPS
+        || (a.bang - b.bang).abs() > EPS
+        || (a.mouth - b.mouth).abs() > EPS
+        || (a.lift - b.lift).abs() > EPS
+        || (a.ribbon_working - b.ribbon_working).abs() > EPS
+        || (a.ribbon_done - b.ribbon_done).abs() > EPS
 }
 
 /// State key for one SDUI form field edit: `{panel_id}:{field_name}`.
@@ -4259,6 +4727,31 @@ fn format_micro_price(micro: u64) -> String {
 
 /// Price suffix for a model row (" · $1.50/$6.00"), empty when the
 /// endpoint reported no pricing — prices are never estimated.
+/// Shared model-search matcher for the header menu and the provider
+/// card: id + display_name case-insensitive substring, plus an alias
+/// pass where separators are ignored ("gpt5" finds "gpt-5"). An empty
+/// query matches everything.
+pub fn model_search_matches(model_id: &str, display_name: Option<&str>, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    if model_id.to_lowercase().contains(&query) {
+        return true;
+    }
+    if display_name.is_some_and(|n| n.to_lowercase().contains(&query)) {
+        return true;
+    }
+    let norm = |s: &str| {
+        s.to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+    };
+    let q = norm(&query);
+    !q.is_empty() && norm(model_id).contains(&q)
+}
+
 pub fn model_price_suffix(info: &ProviderModelInfo) -> String {
     match (
         info.price_input_micro_per_mtok,
@@ -4341,6 +4834,7 @@ fn demo_bot(id: &str, name: &str, primary: bool) -> BotProfile {
         appearance: BotAppearance {
             body_id: "cloud".to_string(),
             hue: None,
+            custom_color: None,
             mood: None,
             image_data_url: None,
         },
@@ -4877,6 +5371,250 @@ mod tests {
         assert_eq!(s.provider_new_model_counts.get("openai-compat"), Some(&1));
     }
 
+    fn provider_card_state() -> AppState {
+        let mut s = header_menu_state();
+        let mut gpt5 = header_model_info("gpt-5");
+        gpt5.supports_vision = Some(true);
+        gpt5.supports_tools = Some(true);
+        let mut mini = header_model_info_with_efforts("gpt-5-mini", &["low"], None);
+        mini.display_name = Some("GPT-5 Mini".to_string());
+        let plain = header_model_info("plain-chat");
+        s.provider_models
+            .insert("openai-compat".to_string(), vec![gpt5, mini, plain]);
+        s
+    }
+
+    #[test]
+    fn provider_card_ids_filter_pipeline() {
+        let mut s = provider_card_state();
+        let ids = |s: &AppState| s.provider_card_model_ids("openai-compat");
+        // Catalog order without filters; an uncached entry is empty.
+        assert_eq!(ids(&s), vec!["gpt-5", "gpt-5-mini", "plain-chat"]);
+        assert!(s.provider_card_model_ids("copilot").is_empty());
+
+        // Query by id substring.
+        s.provider_model_query
+            .insert("openai-compat".to_string(), "mini".to_string());
+        assert_eq!(ids(&s), vec!["gpt-5-mini"]);
+        // Alias pass ignores separators: "gpt5" finds both gpt ids.
+        s.provider_model_query
+            .insert("openai-compat".to_string(), "gpt5".to_string());
+        assert_eq!(ids(&s), vec!["gpt-5", "gpt-5-mini"]);
+        // Display-name match (case-insensitive; the id lacks the space).
+        s.provider_model_query
+            .insert("openai-compat".to_string(), "5 mini".to_string());
+        assert_eq!(ids(&s), vec!["gpt-5-mini"]);
+
+        // Capability chips: exact support flags decide.
+        s.provider_model_query.remove("openai-compat");
+        let cap = |s: &mut AppState, c: &str| {
+            s.provider_capability_filter
+                .insert("openai-compat".to_string(), Some(c.to_string()));
+            s.provider_card_model_ids("openai-compat")
+        };
+        assert_eq!(cap(&mut s, "vision"), vec!["gpt-5"]);
+        assert_eq!(cap(&mut s, "tools"), vec!["gpt-5"]);
+        assert_eq!(cap(&mut s, "reasoning"), vec!["gpt-5-mini"]);
+        // Unknown values pass everything (same as None).
+        assert_eq!(cap(&mut s, "bogus").len(), 3);
+        s.provider_capability_filter.remove("openai-compat");
+
+        // Visibility chips over the recorded allowlist.
+        s.toggle_header_visible_model("openai-compat", "plain-chat");
+        s.provider_view_filter
+            .insert("openai-compat".to_string(), ProviderViewFilter::VisibleOnly);
+        assert_eq!(ids(&s), vec!["gpt-5", "gpt-5-mini"]);
+        s.provider_view_filter
+            .insert("openai-compat".to_string(), ProviderViewFilter::HiddenOnly);
+        assert_eq!(ids(&s), vec!["plain-chat"]);
+        // Query composes with the view chip.
+        s.provider_model_query
+            .insert("openai-compat".to_string(), "gpt".to_string());
+        assert!(ids(&s).is_empty());
+    }
+
+    #[test]
+    fn bulk_select_and_hide_union_difference() {
+        let mut s = provider_card_state();
+        // Record {gpt-5, gpt-5-mini}: plain-chat hidden by a toggle.
+        s.toggle_header_visible_model("openai-compat", "plain-chat");
+        s.provider_view_filter
+            .insert("openai-compat".to_string(), ProviderViewFilter::HiddenOnly);
+        assert!(s.provider_select_available("openai-compat"));
+        assert!(!s.provider_hide_available("openai-compat"));
+        s.select_view_header_models("openai-compat");
+        // The union covers every live id: the record drops (implicit all).
+        assert!(!s.header_visible_models.contains_key("openai-compat"));
+        assert!(s.header_model_visible("openai-compat", "plain-chat"));
+
+        // Difference: with record {gpt-5-mini, plain-chat} and a
+        // reasoning-filtered view [gpt-5-mini], hiding writes the
+        // complement {plain-chat}.
+        s.toggle_header_visible_model("openai-compat", "gpt-5");
+        assert!(s.header_visible_models.contains_key("openai-compat"));
+        s.provider_view_filter.remove("openai-compat");
+        s.provider_capability_filter
+            .insert("openai-compat".to_string(), Some("reasoning".to_string()));
+        assert!(!s.provider_select_available("openai-compat"));
+        assert!(s.provider_hide_available("openai-compat"));
+        s.hide_view_header_models("openai-compat");
+        let record = s.header_visible_models.get("openai-compat").unwrap();
+        assert_eq!(record.len(), 1);
+        assert!(record.contains("plain-chat"));
+    }
+
+    #[test]
+    fn hide_all_view_writes_empty_record_and_undo_restores_all() {
+        let mut s = provider_card_state();
+        // No record: everything visible. Hiding the whole view writes an
+        // EMPTY record — the persistent all-hidden state.
+        assert!(s.provider_hide_available("openai-compat"));
+        s.hide_view_header_models("openai-compat");
+        let record = s
+            .header_visible_models
+            .get("openai-compat")
+            .expect("empty record written");
+        assert!(record.is_empty());
+        assert!(!s.header_model_visible("openai-compat", "gpt-5"));
+        assert!(!s.header_model_visible("openai-compat", "plain-chat"));
+        // Undo: the snapshot had no record -> the record drops and every
+        // model shows again.
+        s.undo_last_bulk_header_models();
+        assert!(!s.header_visible_models.contains_key("openai-compat"));
+        assert!(s.header_model_visible("openai-compat", "gpt-5"));
+        assert!(s.header_model_visible("openai-compat", "plain-chat"));
+    }
+
+    #[test]
+    fn bulk_restore_tracks_snapshot_and_single_toggle_clears() {
+        let mut s = provider_card_state();
+        // A bulk action snapshots the pre-action record (None here).
+        s.hide_view_header_models("openai-compat");
+        let snapshot = s.bulk_restore.as_ref().expect("undo snapshot");
+        assert_eq!(snapshot.entry_id, "openai-compat");
+        assert!(snapshot.record.is_none());
+        // A single toggle clears the strip.
+        s.toggle_header_visible_model("openai-compat", "gpt-5");
+        assert!(s.bulk_restore.is_none());
+        // Bulk again with a record: undo restores the exact pre-action set.
+        s.hide_view_header_models("openai-compat");
+        let snapshot = s.bulk_restore.as_ref().expect("undo snapshot");
+        let restored = snapshot.record.clone().expect("record snapshot");
+        assert!(restored.contains("gpt-5"));
+        assert!(!restored.contains("plain-chat"));
+        s.undo_last_bulk_header_models();
+        assert_eq!(s.header_visible_models.get("openai-compat"), Some(&restored));
+        // Undo without a pending snapshot leaves the record alone.
+        s.undo_last_bulk_header_models();
+        assert_eq!(s.header_visible_models.get("openai-compat"), Some(&restored));
+    }
+
+    #[test]
+    fn model_reload_tracks_new_model_ids() {
+        let mut s = header_menu_state();
+        // prev = [gpt-x]: gpt-y is new -> count and id set agree.
+        s.apply_client_event(ClientEvent::ProviderModelsLoaded {
+            rail_id: "openai-compat".to_string(),
+            models: vec![header_model_info("gpt-x"), header_model_info("gpt-y")],
+        });
+        assert_eq!(s.provider_new_model_counts.get("openai-compat"), Some(&1));
+        let ids = s
+            .provider_new_model_ids
+            .get("openai-compat")
+            .expect("id set");
+        assert_eq!(ids.len(), 1);
+        assert!(ids.contains("gpt-y"));
+
+        // Reload without additions clears both.
+        s.apply_client_event(ClientEvent::ProviderModelsLoaded {
+            rail_id: "openai-compat".to_string(),
+            models: vec![header_model_info("gpt-x")],
+        });
+        assert!(!s.provider_new_model_counts.contains_key("openai-compat"));
+        assert!(!s.provider_new_model_ids.contains_key("openai-compat"));
+
+        // First cache (no prev): no diff state at all.
+        s.apply_client_event(ClientEvent::ProviderModelsLoaded {
+            rail_id: "copilot".to_string(),
+            models: vec![header_model_info("mai-1")],
+        });
+        assert!(!s.provider_new_model_counts.contains_key("copilot"));
+        assert!(!s.provider_new_model_ids.contains_key("copilot"));
+
+        // Refresh resets the pending badge before the load starts.
+        s.apply_client_event(ClientEvent::ProviderModelsLoaded {
+            rail_id: "openai-compat".to_string(),
+            models: vec![header_model_info("gpt-x"), header_model_info("gpt-z")],
+        });
+        assert!(s.provider_new_model_ids.contains_key("openai-compat"));
+        s.refresh_provider_models("openai-compat");
+        assert!(!s.provider_new_model_ids.contains_key("openai-compat"));
+        assert!(!s.provider_new_model_counts.contains_key("openai-compat"));
+    }
+
+    #[test]
+    fn card_close_and_clear_search_drop_filters() {
+        let mut s = provider_card_state();
+        s.provider_models_open.insert("openai-compat".to_string());
+        s.provider_model_query
+            .insert("openai-compat".to_string(), "gpt".to_string());
+        let edit = s
+            .provider_model_edits
+            .entry("openai-compat".to_string())
+            .or_default();
+        edit.text.push_str("gpt");
+        edit.anchor = 3;
+        edit.focus = 3;
+        s.provider_capability_filter
+            .insert("openai-compat".to_string(), Some("tools".to_string()));
+        s.provider_view_filter
+            .insert("openai-compat".to_string(), ProviderViewFilter::HiddenOnly);
+        s.provider_new_model_ids
+            .insert("openai-compat".to_string(), HashSet::new());
+
+        // Closing the card drops its transient filters; the diff state
+        // stays (it belongs to the reload, not the card filters).
+        s.request_provider_models("openai-compat");
+        assert!(!s.provider_models_open.contains("openai-compat"));
+        assert!(!s.provider_model_query.contains_key("openai-compat"));
+        assert!(!s.provider_model_edits.contains_key("openai-compat"));
+        assert!(!s.provider_capability_filter.contains_key("openai-compat"));
+        assert!(!s.provider_view_filter.contains_key("openai-compat"));
+        assert!(s.provider_new_model_ids.contains_key("openai-compat"));
+
+        // clear_provider_card_search empties the kept buffer entry and
+        // creates an empty one when absent.
+        s.provider_model_query
+            .insert("openai-compat".to_string(), "gpt".to_string());
+        let edit = s
+            .provider_model_edits
+            .entry("openai-compat".to_string())
+            .or_default();
+        edit.text.push_str("gpt");
+        s.clear_provider_card_search("openai-compat");
+        assert!(!s.provider_model_query.contains_key("openai-compat"));
+        let edit = &s.provider_model_edits["openai-compat"];
+        assert!(edit.text.is_empty() && edit.anchor == 0 && edit.focus == 0);
+        s.clear_provider_card_search("copilot");
+        let edit = &s.provider_model_edits["copilot"];
+        assert!(edit.text.is_empty() && edit.anchor == 0 && edit.focus == 0);
+    }
+
+    #[test]
+    fn header_menu_search_uses_shared_alias_matcher() {
+        let mut s = header_menu_state();
+        // The shared matcher's alias pass: "gptx" (no separator) finds
+        // "gpt-x" in the header menu too.
+        s.header_model_query = "gptx".to_string();
+        let groups = s.header_model_groups();
+        let openai = groups
+            .iter()
+            .find(|g| g.entry_id == "openai-compat")
+            .expect("openai group");
+        assert_eq!(openai.models.len(), 1);
+        assert_eq!(openai.models[0].id, "gpt-x");
+    }
+
     #[test]
     fn header_effort_pick_saves_and_keeps_menu_open() {
         let mut s = header_menu_state();
@@ -4969,6 +5707,176 @@ mod tests {
         }));
         assert_eq!(s.daemon_health.as_ref().map(|h| h.uptime_secs), Some(42));
         assert_eq!(s.daemon_health_error, None);
+    }
+
+    fn avatar_test_state() -> AppState {
+        let mut s = AppState::new();
+        s.bots.push(demo_bot("bot-1", "Alpha", true));
+        s.bots.push(demo_bot("bot-2", "Beta", false));
+        s.selected_bot = Some("bot-1".to_string());
+        s
+    }
+
+    fn push_test_msg(s: &mut AppState, bot_id: &str, streaming: bool) {
+        s.messages.push(ChatMsg {
+            id: format!("m-{}", s.messages.len()),
+            bot_id: bot_id.to_string(),
+            role: MessageRole::Assistant,
+            text: "x".to_string(),
+            streaming,
+            turn_id: None,
+            tools: Vec::new(),
+            worked_secs: None,
+            summary: None,
+            attachments: Vec::new(),
+            created_at: String::new(),
+            send_error: None,
+        });
+    }
+
+    fn push_test_approval(s: &mut AppState, id: &str, bot_id: &str, status: ApprovalStatus) {
+        s.approvals.push(ApprovalRequest {
+            id: id.to_string(),
+            bot_id: Some(bot_id.to_string()),
+            kind: kumo_proto::ApprovalKind::Custom,
+            summary: "test".to_string(),
+            payload: serde_json::Value::Null,
+            status,
+            decided_by: None,
+            decided_at: None,
+            created_at: String::new(),
+        });
+    }
+
+    #[test]
+    fn bot_avatar_state_table_all_six() {
+        let mut s = avatar_test_state();
+        s.last_poll_secs = 100.0;
+        let bot1 = s.bots[0].clone();
+        let state_of = |s: &AppState| crate::bot_list::bot_avatar_state(&bot1, s);
+        // Idle baseline.
+        assert_eq!(state_of(&s), AvatarState::Idle);
+        // Busy without streaming text -> Thinking; with -> Working.
+        s.busy_bot = Some("bot-1".to_string());
+        assert_eq!(state_of(&s), AvatarState::Thinking);
+        push_test_msg(&mut s, "bot-1", true);
+        assert_eq!(state_of(&s), AvatarState::Working);
+        s.busy_bot = None;
+        // Done pulse window beats Idle/busy fallthrough.
+        s.avatar_done_until.insert("bot-1".to_string(), 104.0);
+        assert_eq!(state_of(&s), AvatarState::Done);
+        // Blocked beats Done.
+        s.avatar_blocked_until.insert("bot-1".to_string(), 106.0);
+        assert_eq!(state_of(&s), AvatarState::Blocked);
+        // Waiting (pending approval) beats everything.
+        push_test_approval(&mut s, "a1", "bot-1", ApprovalStatus::Pending);
+        assert_eq!(state_of(&s), AvatarState::Waiting);
+        // Other bot's approval does not leak.
+        s.approvals[0].bot_id = Some("bot-2".to_string());
+        assert_eq!(state_of(&s), AvatarState::Blocked);
+        // Expired windows fall back to Idle.
+        s.last_poll_secs = 200.0;
+        assert_eq!(state_of(&s), AvatarState::Idle);
+    }
+
+    #[test]
+    fn tick_idle_stop_same_time_second_call_false() {
+        let mut s = avatar_test_state();
+        assert!(s.tick_live_avatars(10.0), "first tick produces a pose");
+        let pose1 = s.live_poses["bot-1"];
+        let second = s.tick_live_avatars(10.0);
+        assert!(!second, "same-time tick must idle-stop");
+        assert_eq!(s.live_poses["bot-1"], pose1);
+    }
+
+    #[test]
+    fn done_pulse_on_busy_to_idle_edge() {
+        let mut s = avatar_test_state();
+        s.busy_bot = Some("bot-1".to_string());
+        s.tick_live_avatars(20.0);
+        assert_eq!(s.avatar_last_state["bot-1"], AvatarState::Thinking);
+        s.busy_bot = None;
+        s.tick_live_avatars(21.0);
+        assert_eq!(s.avatar_done_until["bot-1"], 25.0);
+        let bot1 = s.bots[0].clone();
+        assert_eq!(crate::bot_list::bot_avatar_state(&bot1, &s), AvatarState::Done);
+        // After expiry the bot is Idle and the stamp is not refreshed.
+        s.tick_live_avatars(26.0);
+        assert_eq!(crate::bot_list::bot_avatar_state(&bot1, &s), AvatarState::Idle);
+        s.tick_live_avatars(27.0);
+        assert_eq!(s.avatar_done_until["bot-1"], 25.0);
+        // Pure edge helper.
+        assert!(avatar_done_pulse(Some(AvatarState::Working), AvatarState::Idle));
+        assert!(!avatar_done_pulse(Some(AvatarState::Idle), AvatarState::Idle));
+        assert!(!avatar_done_pulse(None, AvatarState::Idle));
+        assert!(!avatar_done_pulse(Some(AvatarState::Thinking), AvatarState::Done));
+    }
+
+    #[test]
+    fn tick_reduced_flag_reaches_live_avatar() {
+        let mut s = avatar_test_state();
+        // Field set directly (no view-note bridge in tests).
+        s.reduced_motion_system = true;
+        s.tick_live_avatars(30.0);
+        assert!(s.live_avatars["bot-1"].reduced_motion);
+        assert!(s.effective_reduced_motion());
+    }
+
+    #[test]
+    fn tick_covers_busy_and_approval_bots() {
+        let mut s = avatar_test_state();
+        s.busy_bot = Some("bot-2".to_string());
+        s.tick_live_avatars(40.0);
+        assert!(s.live_poses.contains_key("bot-1"), "selected ticked");
+        assert!(s.live_poses.contains_key("bot-2"), "busy bot ticked");
+        s.busy_bot = None;
+        s.live_poses.clear();
+        push_test_approval(&mut s, "a9", "bot-2", ApprovalStatus::Pending);
+        s.tick_live_avatars(41.0);
+        assert!(s.live_poses.contains_key("bot-2"), "approval bot ticked");
+    }
+
+    #[test]
+    fn denied_approval_stamps_blocked_six_seconds() {
+        let mut s = avatar_test_state();
+        s.last_poll_secs = 50.0;
+        push_test_approval(&mut s, "a1", "bot-1", ApprovalStatus::Pending);
+        s.decide_approval("a1", ApprovalDecision::Deny, false);
+        assert_eq!(s.avatar_blocked_until["bot-1"], 56.0);
+        let bot1 = s.bots[0].clone();
+        assert_eq!(crate::bot_list::bot_avatar_state(&bot1, &s), AvatarState::Blocked);
+        // Approve path stamps nothing.
+        push_test_approval(&mut s, "a2", "bot-1", ApprovalStatus::Pending);
+        s.decide_approval("a2", ApprovalDecision::Approve, false);
+        assert_eq!(s.avatar_blocked_until.len(), 1);
+    }
+
+    #[test]
+    fn appearance_preview_resets_on_draft_reseed() {
+        let mut s = avatar_test_state();
+        s.appearance_preview_state = Some(AvatarState::Done);
+        s.appearance_bot_id = Some("other".to_string());
+        s.sync_appearance_draft();
+        assert_eq!(s.appearance_preview_state, None);
+        assert_eq!(s.appearance_bot_id.as_deref(), Some("bot-1"));
+    }
+
+    #[test]
+    fn pose_changed_epsilon_covers_new_fields() {
+        use crate::avatar::motion::Pose;
+        let a = Pose::default();
+        assert!(!pose_changed(&a, &a));
+        let mut b = a;
+        b.mouth = 0.0005;
+        assert!(!pose_changed(&a, &b), "5e-4 below epsilon");
+        b.mouth = 0.01;
+        assert!(pose_changed(&a, &b));
+        let mut c = a;
+        c.ribbon_done = 0.01;
+        assert!(pose_changed(&a, &c), "WP-B ribbon fields participate");
+        let mut d = a;
+        d.lift = 0.01;
+        assert!(pose_changed(&a, &d));
     }
 }
 

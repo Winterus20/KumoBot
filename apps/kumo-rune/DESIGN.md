@@ -125,22 +125,32 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
 - Motion ölçülür: RUNE_MOTION_GATE ile önce/sonra kare ölçümü, kapı raporu
   (docs/14-motion-plan.md, motion gate report). Ölçüm yoksa "iyileşti" yazılmaz.
 
-## 8. Avatar ilkeleri
+## 8. Avatar ilkeleri (2026-12-11 güncellemesi)
 
 - Kap ölçüleri sabit: bot satırı 32, header hapı 28, boş durum 64. Kap, motor
   bulunamazsa durağan yedekle de aynıdır; sohbet yerleşimi motora bağımlı değişmez.
-- Gövde/göz/mood davranışı src/avatar hattının konusudur; tasarım hattı avatarın
-  içini yeniden tanımlamaz. Bakış izleme spring hızıyla çalışır: yarıda kesilen
-  hareket momentumunu korur, sıfırdan başlamaz.
-- Gloss formu (avatar arkası parlak şekil) tek accent rengiyle, deterministik
-  Shape olarak çizilir; zaman/rastgele/canlı shader yok.
+- Gövde kataloğu 30 tanımdır (16 galeri + 7 starter + 7 soyut şekil), tek JSON
+  spec: gövde path'i + göz konumu. Tanımlanamayan id cloud'a düşer.
+- Yüz: gözler + ağız. Ağız mood/state ile değişir (mutlu büyür, beklerken düzleşir).
+- Durumlar gerçek olaylardan beslenir: Thinking/Working (akış), Waiting (onay),
+  Blocked (red), Done (bitiş pulse). Mood yalnız nötr/mutlu; ifade yükü state+ağızda.
+- Hacim hissi stroke halkası + gloss katmanıyla verilir (gloss gövde tonundadır);
+  canlı shader yok. Ribbons yalnız Working/Done'da, gövde tonlarında çizilir.
+- Bakış izleme spring hızıyla çalışır: yarıda kesilen hareket momentumunu korur.
+  Canlı avatar seçili bot + meşgul/onaylı botlarda yaşar; dinlenmede poll uyur.
+- Fotoğraf (varsa) üretilen gövdenin yerine geçer; çözülemezse baş harf döşemesi.
+  Özel renk (#rrggbb) ton/galeri rengini ezer.
+- Azaltılmış hareket OS tercihine bağlıdır (Cx::is_reduced_motion): canlı poz
+  durur, işaretler donar, ribbons çizilmez.
 - Avatar konuşmanın odak bandında değildir; dikkat çeken öğe avatar değil,
-  konuşmadaki iş ve karardır.
+  konuşmadaki iş ve karardır. (Kullanıcı kararı 2026-12-11: avatar sahnesinde
+  canlı/kutlama efektleri serbesttir; bu bölüm davranışsal çerçeveyi tutar.)
 
 ## 9. Efekt politikası (javii dersi, 2026-12-11)
 
 - Efekt dramaturjisi yüzeye göre ayrılır: açılış/boş durum, avatar sahnesi ve
-  hover mikro-etkileşimi canlı olabilir; sohbet yüzeyi sakin kalır.
+  hover mikro-etkileşimi canlı olabilir; sohbet yüzeyi sakin kalır. Avatar
+  sahnesine working/done ribbons ve bitiş kutlaması dahildir (2026-12-11).
 - Web tarafı efektleri (WebGL shader, mix-blend, mask, marquee, custom cursor,
   Lenis) desen olarak ilham verir, birebir taşınmaz. Masaüstünde cursor ve
   smooth-scroll'un karşılığı yoktur; shader yerine Shape + spring kullanılır.

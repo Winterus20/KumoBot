@@ -97,6 +97,10 @@ fn animated_pane(pane: El) -> El {
 }
 
 fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    // OS reduced-motion: poll has no Cx and view's state is shared, so the
+    // preference crosses through AppState's view-note bridge; the poll tick
+    // copies it into reduced_motion_system (see state.rs).
+    s.note_reduced_motion(cx.is_reduced_motion());
     let theme = UiTheme::new(s.theme_pref.is_dark(cx.system_dark()));
     let kit: Arc<Kit> = Arc::new(theme.kit());
     // Narrow breakpoint: under 600pt (the width in Rune's own `Cx::window_size`
@@ -193,7 +197,9 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     // under the pill. Wide Chat layouts only — the pill is hidden when
     // narrow, so its menu never mounts there.
     if s.header_model_menu_open && s.tab == RailTab::Chat && !narrow {
-        root = root.child(chat::model_menu_overlay(s, &kit, &theme, win_w, win_h, safe_top));
+        root = root.child(chat::model_menu_overlay(
+            s, &kit, &theme, win_w, win_h, safe_top, main_width,
+        ));
     }
     if s.palette_open {
         // Slice 3+4: the card grows in on the OPEN spring from 96 % and leaves on its
@@ -1147,6 +1153,9 @@ fn poll_app(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     s.sync_appearance_draft();
+    // Refresh the plain reduced-motion field from the last view note
+    // before ticking (tick_live_avatars also syncs; kept explicit here).
+    s.sync_reduced_motion_from_view();
     let ticked = s.tick_live_avatars(now);
     changed || ticked
 }

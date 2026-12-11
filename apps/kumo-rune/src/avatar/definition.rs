@@ -36,25 +36,38 @@ pub fn fallback_cloud() -> AvatarDefinition {
     parse_definition_json(FALLBACK_CLOUD_JSON).expect("embedded cloud definition")
 }
 
-/// Gallery body by id from foundation-copied assets. None for unknown ids
-/// (incl. vendor TS starters like "controller", see README differences).
+/// Gallery body by id from foundation-copied assets. None for unknown ids.
 pub fn gallery_body(id: &str) -> Option<AvatarDefinition> {
     let text: &str = match id {
+        "barbell" => include_str!("../../assets/open-bot-avatar/gallery/barbell.json"),
+        "blob" => include_str!("../../assets/open-bot-avatar/gallery/blob.json"),
         "book" => include_str!("../../assets/open-bot-avatar/gallery/book.json"),
         "brain" => include_str!("../../assets/open-bot-avatar/gallery/brain.json"),
         "bull" => include_str!("../../assets/open-bot-avatar/gallery/bull.json"),
         "bunny" => include_str!("../../assets/open-bot-avatar/gallery/bunny.json"),
         "camera" => include_str!("../../assets/open-bot-avatar/gallery/camera.json"),
+        "capsule" => include_str!("../../assets/open-bot-avatar/gallery/capsule.json"),
         "cat" => include_str!("../../assets/open-bot-avatar/gallery/cat.json"),
+        "chat" => include_str!("../../assets/open-bot-avatar/gallery/chat.json"),
+        "circle" => include_str!("../../assets/open-bot-avatar/gallery/circle.json"),
         "cloud" => include_str!("../../assets/open-bot-avatar/gallery/cloud.json"),
+        "controller" => include_str!("../../assets/open-bot-avatar/gallery/controller.json"),
+        "diamond" => include_str!("../../assets/open-bot-avatar/gallery/diamond.json"),
+        "drop" => include_str!("../../assets/open-bot-avatar/gallery/drop.json"),
         "egg" => include_str!("../../assets/open-bot-avatar/gallery/egg.json"),
         "ghost" => include_str!("../../assets/open-bot-avatar/gallery/ghost.json"),
+        "hexagon" => include_str!("../../assets/open-bot-avatar/gallery/hexagon.json"),
+        "lightbulb" => include_str!("../../assets/open-bot-avatar/gallery/lightbulb.json"),
         "magnifier" => include_str!("../../assets/open-bot-avatar/gallery/magnifier.json"),
+        "mug" => include_str!("../../assets/open-bot-avatar/gallery/mug.json"),
         "paint-brush" => include_str!("../../assets/open-bot-avatar/gallery/paint-brush.json"),
         "palette" => include_str!("../../assets/open-bot-avatar/gallery/palette.json"),
         "rocket" => include_str!("../../assets/open-bot-avatar/gallery/rocket.json"),
         "shield" => include_str!("../../assets/open-bot-avatar/gallery/shield.json"),
+        "sprout" => include_str!("../../assets/open-bot-avatar/gallery/sprout.json"),
+        "squircle" => include_str!("../../assets/open-bot-avatar/gallery/squircle.json"),
         "star" => include_str!("../../assets/open-bot-avatar/gallery/star.json"),
+        "watering-can" => include_str!("../../assets/open-bot-avatar/gallery/watering-can.json"),
         "witch-hat" => include_str!("../../assets/open-bot-avatar/gallery/witch-hat.json"),
         _ => return None,
     };
@@ -175,13 +188,30 @@ pub fn gallery_default_color(body_id: &str) -> Option<Rgb> {
         "shield" => "#1f7cf2",
         "star" => "#ff6a1a",
         "witch-hat" => "#8b5cf6",
+        // Abstract shape bodies (WP-E).
+        "blob" => "#8b5cf6",
+        "circle" => "#14b3a5",
+        "squircle" => "#f2384b",
+        "capsule" => "#f8a01c",
+        "drop" => "#1f7cf2",
+        "hexagon" => "#1fbf68",
+        "diamond" => "#ec4899",
         _ => return None,
     };
     parse_hex(hex)
 }
 
-/// Body fill: explicit preset hue wins, else gallery default, else bot-id hue.
-pub fn resolve_body_color(stored_hue: Option<f32>, body_id: &str, bot_id: &str) -> Rgb {
+/// Body fill with an optional user custom color (`#rrggbb`): custom wins,
+/// then explicit preset hue, else gallery default, else bot-id hue.
+pub fn resolve_body_color_ex(
+    custom: Option<&str>,
+    stored_hue: Option<f32>,
+    body_id: &str,
+    bot_id: &str,
+) -> Rgb {
+    if let Some(c) = custom.and_then(parse_hex) {
+        return c;
+    }
     if let Some(h) = stored_hue {
         if HUE_PRESETS.contains(&h) {
             return hue_to_rgb(h);
@@ -191,6 +221,11 @@ pub fn resolve_body_color(stored_hue: Option<f32>, body_id: &str, bot_id: &str) 
         return c;
     }
     hue_to_rgb(resolve_hue(stored_hue, bot_id))
+}
+
+/// Body fill without a custom color (legacy callers; WP-F migrates call sites).
+pub fn resolve_body_color(stored_hue: Option<f32>, body_id: &str, bot_id: &str) -> Rgb {
+    resolve_body_color_ex(None, stored_hue, body_id, bot_id)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,5 +261,33 @@ mod tests {
         assert_eq!(resolve_hue(Some(205.0), "anything"), 205.0);
         assert!(HUE_PRESETS.contains(&resolve_hue(Some(999.0), "bot-a")));
         assert_eq!(resolve_body_color(None, "cloud", "bot-a"), [0x14, 0xb3, 0xa5]);
+    }
+    #[test]
+    fn custom_color_wins_over_hue_and_gallery() {
+        assert_eq!(resolve_body_color_ex(Some("#112233"), Some(205.0), "cloud", "bot-a"), [0x11, 0x22, 0x33]);
+        // Invalid custom falls through to the preset hue.
+        let via_hue = resolve_body_color_ex(Some("nope"), Some(205.0), "cloud", "bot-a");
+        assert_eq!(via_hue, hue_to_rgb(205.0));
+    }
+    // All 30 gallery bodies: 16 vendor JSON + 7 TS starters (WP-A) + 7 abstract shapes (WP-E).
+    const ALL_BODY_IDS: [&str; 30] = [
+        "barbell", "blob", "book", "brain", "bull", "bunny", "camera", "capsule",
+        "cat", "chat", "circle", "cloud", "controller", "diamond", "drop", "egg",
+        "ghost", "hexagon", "lightbulb", "magnifier", "mug", "paint-brush", "palette",
+        "rocket", "shield", "sprout", "squircle", "star", "watering-can", "witch-hat",
+    ];
+    #[test]
+    fn all_gallery_bodies_resolve_to_themselves() {
+        for id in ALL_BODY_IDS {
+            let resolved = resolve_body(Some(id));
+            assert_eq!(resolved.id, id, "resolve_body({id}) fell back");
+            // gallery_body runs parse_definition_json over the embedded file text.
+            let parsed = gallery_body(id)
+                .unwrap_or_else(|| panic!("parse_definition_json returned None for {id}"));
+            assert_eq!(parsed.id, id);
+            for v in [parsed.eyes.x, parsed.eyes.y, parsed.eyes.spacing, parsed.eyes.scale] {
+                assert!(v.is_finite() && v > 0.0, "eyes of {id} not finite positive: {v}");
+            }
+        }
     }
 }

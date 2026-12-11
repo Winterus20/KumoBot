@@ -145,6 +145,31 @@ pub fn eye_outline(look: EyeLook, e: &EyeSpot) -> Vec<Pt> {
     out
 }
 
+/// Closed outline of the mouth: a small quadratic-bézier smile arc under the
+/// eye pair (WP-B), following the `arc_outline` pattern above. `mouth` 0..1:
+/// 0 draws a flat thin line, 1 a full smile of depth ~0.32 x width. `center`
+/// is the mouth centre in viewBox units; `width` derives from eye spacing.
+pub fn mouth_outline(center: Pt, width: f32, mouth: f32) -> Vec<Pt> {
+    let w = if width.is_finite() && width > 0.0 { width } else { 10.0 };
+    let m = if mouth.is_finite() { clamp01(mouth) } else { 0.0 };
+    let half = w / 2.0;
+    let depth = m * w * 0.32;
+    let thick = (w * 0.08).clamp(0.8, 2.2);
+    let quad = |from: Pt, ctrl: Pt, to: Pt, steps: usize| -> Vec<Pt> {
+        (0..=steps).map(|i| {
+            let s = i as f32 / steps as f32;
+            let u = 1.0 - s;
+            [u * u * from[0] + 2.0 * u * s * ctrl[0] + s * s * to[0],
+             u * u * from[1] + 2.0 * u * s * ctrl[1] + s * s * to[1]]
+        }).collect()
+    };
+    let left = [center[0] - half, center[1]];
+    let right = [center[0] + half, center[1]];
+    let mut pts = quad(left, [center[0], center[1] + 2.0 * depth], right, 9);
+    pts.extend(quad([right[0], right[1] + thick], [center[0], center[1] + 2.0 * depth + thick], [left[0], left[1] + thick], 9));
+    pts
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -173,5 +198,22 @@ mod tests {
     fn blend_midpoint_finite() {
         let pts = eye_outline(EyeLook { arc: 0.5, slit: 0.25 }, &spot());
         assert!(pts.iter().all(|p| p[0].is_finite()));
+    }
+    #[test]
+    fn mouth_flat_at_zero_and_smile_at_one() {
+        let height = |pts: &[Pt]| pts.iter().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max) - pts.iter().map(|p| p[1]).fold(f32::INFINITY, f32::min);
+        let flat = mouth_outline([50.0, 63.0], 10.0, 0.0);
+        let smile = mouth_outline([50.0, 63.0], 10.0, 1.0);
+        assert!(flat.len() >= 18 && smile.len() == flat.len());
+        assert!(height(&flat) < 2.0, "flat line height={}", height(&flat));
+        assert!(height(&smile) > height(&flat) + 2.0, "smile height={}", height(&smile));
+        for pts in [&flat, &smile] {
+            assert!(pts.iter().all(|p| p[0].is_finite() && p[1].is_finite()));
+            let min_x = pts.iter().map(|p| p[0]).fold(f32::INFINITY, f32::min);
+            let max_x = pts.iter().map(|p| p[0]).fold(f32::NEG_INFINITY, f32::max);
+            assert!((max_x - min_x - 10.0).abs() < 0.5, "width={}", max_x - min_x);
+        }
+        // Non-finite inputs fall back instead of poisoning the outline.
+        assert!(mouth_outline([50.0, 63.0], f32::NAN, f32::NAN).iter().all(|p| p[0].is_finite() && p[1].is_finite()));
     }
 }

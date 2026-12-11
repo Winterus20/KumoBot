@@ -2,9 +2,10 @@
 //!
 //! Phase-1 port of vendor open-bot-avatar's still path and the live
 //! eye/gaze/mood behaviour on the pinned Rune shapes API
-//! (Shape::fill_svg / fill_path, canvas, view_box). Vendor volume slices,
-//! 3D turn, ribbons and glass/fluffy shaders are not ported; the exact
-//! difference list lives in README.md next to this file.
+//! (Shape::fill_svg / fill_path, canvas, view_box), plus WP-B mouth,
+//! lift, stroke-ring volume, flat working/done ribbons and eye LOD.
+//! Vendor 3D turn/volume slices and glass/fluffy shaders are not ported;
+//! the exact difference list lives in README.md next to this file.
 //!
 //! UI-line integration (src/main.rs owns the module decl):
 //!
@@ -26,7 +27,9 @@ pub mod gloss;
 pub mod live;
 pub mod marks;
 pub mod motion;
+pub mod photo;
 pub mod render;
+pub mod ribbons;
 pub mod track;
 
 // Public API lives on the submodules (definition::resolve_body,

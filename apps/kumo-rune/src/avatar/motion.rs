@@ -1,6 +1,8 @@
 //! Deterministic pose model, eye/gaze subset ported from vendor src/motion.ts
-//! (MIT). Body yaw/pitch/roll/lift/squash and ribbons are NOT ported in
-//! Phase 1 (no Shape transform in the pinned shapes example; see README).
+//! (MIT), plus the WP-B additions: mouth table, lift (breath/hop/bob),
+//! and ribbon presence flags for `ribbons.rs`. There is still no Shape
+//! transform in the pinned shapes API, so lift moves the face features in
+//! the renderer while the body silhouette stays rigid (see README).
 
 use crate::avatar::definition::AvatarMood;
 
@@ -47,11 +49,21 @@ pub struct Pose {
     pub dots: f32,
     /// 0..1 presence of the exclamation mark (blocked).
     pub bang: f32,
+    /// 0..1 mouth openness/seam: 0 = flat line, 1 = full smile arc.
+    pub mouth: f32,
+    /// Vertical lift, abstract units (renderer scales to viewBox units).
+    /// >= 0 in every pose `compute_pose` produces; 0 under reduced motion.
+    pub lift: f32,
+    /// 0..1 presence of the sweeping working ribbon (Working only).
+    pub ribbon_working: f32,
+    /// 0..1 presence of the done celebration rings; fades 1 -> 0 over
+    /// the first `RIBBON_DONE_SECS` seconds of the Done state.
+    pub ribbon_done: f32,
 }
 
 impl Default for Pose {
     fn default() -> Self {
-        Pose { gaze_x: 0.0, gaze_y: 0.0, blink: 0.0, squint_l: 0.0, squint_r: 0.0, eyes: EyeLook { arc: 0.0, slit: 0.0 }, dots: 0.0, bang: 0.0 }
+        Pose { gaze_x: 0.0, gaze_y: 0.0, blink: 0.0, squint_l: 0.0, squint_r: 0.0, eyes: EyeLook { arc: 0.0, slit: 0.0 }, dots: 0.0, bang: 0.0, mouth: 0.0, lift: 0.0, ribbon_working: 0.0, ribbon_done: 0.0 }
     }
 }
 
@@ -139,6 +151,44 @@ fn dart_at(seed: u32, t: f64) -> (f32, f32) {
 
 const LOOK_EYES: f32 = 0.7;
 
+/// Seconds the Done celebration rings stay visible (fade 1 -> 0).
+pub const RIBBON_DONE_SECS: f64 = 4.0;
+/// Idle breath period / lift amplitude (abstract lift units).
+const BREATH_PERIOD: f64 = 3.4;
+const BREATH_LIFT: f32 = 0.18;
+/// Happy-idle hop: one 0.28 s sin pulse per 3.0 s slot, amplitude 1.0.
+const HOP_SLOT: f64 = 3.0;
+const HOP_DUR: f64 = 0.28;
+const HOP_LIFT: f32 = 1.0;
+/// Working bob: fast small lift, period 1.1 s, amplitude 0.35.
+const BOB_PERIOD: f64 = 1.1;
+const BOB_LIFT: f32 = 0.35;
+/// Done pop: starts at 0.85 and decays linearly to 0 over this span.
+const DONE_LIFT: f32 = 0.85;
+const DONE_LIFT_DECAY_SECS: f64 = 1.6;
+
+/// Mouth base openness per state (before the mood multiplier).
+fn mouth_base(state: AvatarState) -> f32 {
+    match state {
+        AvatarState::Idle => 0.55,
+        AvatarState::Thinking => 0.35,
+        AvatarState::Working => 0.45,
+        AvatarState::Waiting => 0.0,
+        AvatarState::Blocked => 0.15,
+        AvatarState::Done => 1.0,
+    }
+}
+
+/// Mouth mood multiplier: happy x1.0, neutral x0.55.
+fn mood_mouth_factor(mood: AvatarMood) -> f32 {
+    match mood {
+        AvatarMood::Happy => 1.0,
+        AvatarMood::Neutral => 0.55,
+    }
+}
+
+fn finite_or(v: f32, fallback: f32) -> f32 { if v.is_finite() { v } else { fallback } }
+
 /// Eye/gaze pose for one (state, mood, time). Pure: same inputs, same pose.
 pub fn compute_pose(input: &PoseInput) -> Pose {
     let mut pose = Pose::default();
@@ -152,7 +202,7 @@ pub fn compute_pose(input: &PoseInput) -> Pose {
     match input.state {
         AvatarState::Idle => {
             if input.mood == AvatarMood::Happy {
-                // Happy hop is body motion (not ported); eyes stay arcs.
+                // Happy eyes stay arcs; the hop is carried by `lift` below.
             } else if !reduced {
                 pose.blink = blink_at(input.seed, t);
                 let (gx, gy) = wander_at(input.seed, t);
@@ -191,7 +241,7 @@ pub fn compute_pose(input: &PoseInput) -> Pose {
             pose.bang = 1.0;
         }
         AvatarState::Done => {
-            // Celebration ribbons/body turns are not ported; rest eyes.
+            // Rest eyes; celebration rings + pop come from `ribbon_done`/`lift` below.
             if !reduced {
                 pose.blink = blink_at(input.seed, t);
                 let (gx, gy) = wander_at(input.seed, t / 1.25);
@@ -200,6 +250,39 @@ pub fn compute_pose(input: &PoseInput) -> Pose {
             }
         }
     }
+    // Mouth, lift and ribbons (WP-B). Under reduced motion the mouth is
+    // frozen at the mood value (happy 1.0, neutral 0.55) and lift/ribbons
+    // are zeroed; otherwise mouth = state base x mood multiplier.
+    let mood_factor = mood_mouth_factor(input.mood);
+    pose.mouth = clamp01(if reduced { mood_factor } else { mouth_base(input.state) * mood_factor });
+    if !reduced {
+        let age = input.state_age.filter(|a| a.is_finite()).map(|a| a.max(0.0));
+        match input.state {
+            AvatarState::Idle => {
+                let breath = 0.5 + 0.5 * (2.0 * core::f64::consts::PI * t / BREATH_PERIOD).sin();
+                pose.lift = BREATH_LIFT * breath as f32;
+                if input.mood == AvatarMood::Happy {
+                    let phase = t.rem_euclid(HOP_SLOT);
+                    if phase < HOP_DUR {
+                        pose.lift += HOP_LIFT * ((core::f64::consts::PI * phase / HOP_DUR) as f32).sin();
+                    }
+                }
+            }
+            AvatarState::Working => {
+                pose.ribbon_working = 1.0;
+                let bob = 0.5 + 0.5 * (2.0 * core::f64::consts::PI * t / BOB_PERIOD).sin();
+                pose.lift = BOB_LIFT * bob as f32;
+            }
+            AvatarState::Done => {
+                if let Some(age) = age {
+                    pose.ribbon_done = clamp01((1.0 - age / RIBBON_DONE_SECS) as f32);
+                    pose.lift = DONE_LIFT * (1.0 - age / DONE_LIFT_DECAY_SECS).clamp(0.0, 1.0) as f32;
+                }
+            }
+            _ => {}
+        }
+    }
+    pose.lift = finite_or(pose.lift, 0.0).max(0.0);
     // Look target wins over idle motion (vendor statePose tail). Happy arcs stay put.
     if let Some((gx, gy, weight)) = input.gaze {
         let w = clamp01(weight);
@@ -225,6 +308,10 @@ pub fn blend_poses(a: &Pose, b: &Pose, t: f32) -> Pose {
         eyes: EyeLook { arc: mix(a.eyes.arc, b.eyes.arc, k), slit: mix(a.eyes.slit, b.eyes.slit, k) },
         dots: mix(a.dots, b.dots, k),
         bang: mix(a.bang, b.bang, k),
+        mouth: clamp01(mix(a.mouth, b.mouth, k)),
+        lift: finite_or(mix(a.lift, b.lift, k), 0.0).clamp(0.0, 2.0),
+        ribbon_working: clamp01(mix(a.ribbon_working, b.ribbon_working, k)),
+        ribbon_done: clamp01(mix(a.ribbon_done, b.ribbon_done, k)),
     }
 }
 
@@ -264,5 +351,92 @@ mod tests {
         let b = compute_pose(&input(AvatarState::Working, AvatarMood::Neutral));
         assert_eq!(a, b);
         assert!((0.0..1.0).contains(&a.blink));
+    }
+    fn input_age(state: AvatarState, mood: AvatarMood, age: Option<f64>, time: f64, reduced: bool) -> PoseInput {
+        PoseInput { seed: 42, time_secs: time, state, mood, state_age: age, gaze: None, reduced_motion: reduced }
+    }
+    #[test]
+    fn mouth_table_state_x_mood() {
+        // base: Idle .55 Thinking .35 Working .45 Waiting 0 Blocked .15 Done 1;
+        // happy x1.0, neutral x0.55.
+        let cases: [(AvatarState, f32); 6] = [
+            (AvatarState::Idle, 0.55), (AvatarState::Thinking, 0.35), (AvatarState::Working, 0.45),
+            (AvatarState::Waiting, 0.0), (AvatarState::Blocked, 0.15), (AvatarState::Done, 1.0),
+        ];
+        for (state, base) in cases {
+            let happy = compute_pose(&input_age(state, AvatarMood::Happy, Some(0.0), 1.3, false));
+            let neutral = compute_pose(&input_age(state, AvatarMood::Neutral, Some(0.0), 1.3, false));
+            assert!((happy.mouth - base).abs() < 1e-6, "{state:?} happy mouth={} base={base}", happy.mouth);
+            assert!((neutral.mouth - base * 0.55).abs() < 1e-6, "{state:?} neutral mouth={} want {}", neutral.mouth, base * 0.55);
+        }
+    }
+    #[test]
+    fn done_ribbon_fades_and_working_ribbon_sets() {
+        let at = |age: f64| compute_pose(&input_age(AvatarState::Done, AvatarMood::Neutral, Some(age), 5.0, false)).ribbon_done;
+        assert!((at(0.0) - 1.0).abs() < 1e-6);
+        assert!((at(2.0) - 0.5).abs() < 1e-6);
+        assert_eq!(at(4.0), 0.0);
+        assert_eq!(at(10.0), 0.0);
+        assert_eq!(compute_pose(&input_age(AvatarState::Done, AvatarMood::Neutral, None, 5.0, false)).ribbon_done, 0.0);
+        assert_eq!(compute_pose(&input(AvatarState::Working, AvatarMood::Neutral)).ribbon_working, 1.0);
+        for state in [AvatarState::Idle, AvatarState::Thinking, AvatarState::Waiting, AvatarState::Blocked, AvatarState::Done] {
+            assert_eq!(compute_pose(&input_age(state, AvatarMood::Neutral, Some(0.0), 1.0, false)).ribbon_working, 0.0, "{state:?}");
+        }
+        assert_eq!(compute_pose(&input(AvatarState::Idle, AvatarMood::Neutral)).ribbon_done, 0.0);
+    }
+    #[test]
+    fn reduced_zeroes_lift_and_ribbons_and_freezes_mouth_to_mood() {
+        for state in [AvatarState::Idle, AvatarState::Thinking, AvatarState::Working, AvatarState::Waiting, AvatarState::Blocked, AvatarState::Done] {
+            let neutral = compute_pose(&input_age(state, AvatarMood::Neutral, Some(0.0), 3.7, true));
+            let happy = compute_pose(&input_age(state, AvatarMood::Happy, Some(0.0), 3.7, true));
+            assert_eq!(neutral.lift, 0.0, "{state:?}");
+            assert_eq!(happy.lift, 0.0, "{state:?}");
+            assert_eq!(neutral.ribbon_working + neutral.ribbon_done, 0.0, "{state:?}");
+            assert_eq!(happy.ribbon_working + happy.ribbon_done, 0.0, "{state:?}");
+            assert!((neutral.mouth - 0.55).abs() < 1e-6, "{state:?} neutral mouth={}", neutral.mouth);
+            assert!((happy.mouth - 1.0).abs() < 1e-6, "{state:?} happy mouth={}", happy.mouth);
+        }
+    }
+    #[test]
+    fn lift_breath_hop_bob_and_done_decay() {
+        // Idle neutral breath is 3.4 s periodic and stays in 0..=0.18.
+        let breath = |t: f64| compute_pose(&input_age(AvatarState::Idle, AvatarMood::Neutral, None, t, false)).lift;
+        assert!((breath(1.0) - breath(1.0 + BREATH_PERIOD)).abs() < 1e-5);
+        let mut max_breath = 0.0f32;
+        let mut max_happy = 0.0f32;
+        let mut t = 0.0;
+        while t < 30.0 {
+            max_breath = max_breath.max(breath(t));
+            max_happy = max_happy.max(compute_pose(&input_age(AvatarState::Idle, AvatarMood::Happy, None, t, false)).lift);
+            t += 0.01;
+        }
+        assert!(max_breath > 0.1 && max_breath <= BREATH_LIFT + 1e-6, "breath max={max_breath}");
+        assert!(max_happy > BREATH_LIFT + 0.5, "hop should exceed breath, happy max={max_happy}");
+        // Working bob stays within its 0.35 amplitude and moves.
+        let mut lo = f32::INFINITY; let mut hi = 0.0f32; t = 0.0;
+        while t < 5.0 {
+            let v = compute_pose(&input_age(AvatarState::Working, AvatarMood::Neutral, None, t, false)).lift;
+            lo = lo.min(v); hi = hi.max(v); t += 0.01;
+        }
+        assert!(lo >= 0.0 && hi <= BOB_LIFT + 1e-6 && hi - lo > 0.2, "bob lo={lo} hi={hi}");
+        // Done lift decays with state_age and reaches 0.
+        let done = |age: f64| compute_pose(&input_age(AvatarState::Done, AvatarMood::Neutral, Some(age), 2.0, false)).lift;
+        assert!(done(0.0) > done(0.8) && done(0.8) > done(1.6));
+        assert_eq!(done(1.6), 0.0);
+        assert_eq!(done(10.0), 0.0);
+    }
+    #[test]
+    fn blend_new_fields_stay_finite_and_in_range() {
+        let a = Pose { mouth: 0.0, lift: 1.18, ribbon_working: 1.0, ribbon_done: 0.0, ..Pose::default() };
+        let b = Pose { mouth: 1.0, lift: 0.0, ribbon_working: 0.0, ribbon_done: 1.0, ..Pose::default() };
+        for k in [-0.5f32, 0.0, 0.25, 0.5, 1.0, 1.5] {
+            let m = blend_poses(&a, &b, k);
+            assert!((0.0..=1.0).contains(&m.mouth), "k={k} mouth={}", m.mouth);
+            assert!((0.0..=1.0).contains(&m.ribbon_working), "k={k}");
+            assert!((0.0..=1.0).contains(&m.ribbon_done), "k={k}");
+            assert!(m.lift.is_finite() && (0.0..=2.0).contains(&m.lift), "k={k} lift={}", m.lift);
+        }
+        assert_eq!(blend_poses(&a, &b, 0.5).mouth, 0.5);
+        assert_eq!(Pose::default().mouth + Pose::default().lift + Pose::default().ribbon_working + Pose::default().ribbon_done, 0.0);
     }
 }

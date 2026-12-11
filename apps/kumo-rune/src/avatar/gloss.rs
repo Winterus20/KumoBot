@@ -71,7 +71,9 @@ fn highlight_color(body: Color) -> Color {
     Color { r: 1.0, g: 1.0, b: 1.0, a: body.a.clamp(0.0, 1.0) * HIGHLIGHT_ALPHA }
 }
 
-/// Gloss blob in a size x size coordinate box: scalloped body in `body`,
+/// Gloss blob in a size x size coordinate box: scalloped body in `body`.
+/// WP-C note: pass the bot's own body tone (mixed toward white) as `body`
+/// instead of a theme accent; the signature stays as-is.
 /// plus a translucent white highlight blob at ~55% scale offset by
 /// `glow_shift` (upper-left in the usual call, e.g. (-0.08*size, -0.08*size)).
 pub fn gloss_shape(size: f32, body: rune::Color, glow_shift: (f32, f32)) -> rune::Shape {

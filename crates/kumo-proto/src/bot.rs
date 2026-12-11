@@ -317,6 +317,10 @@ pub struct BotAppearance {
     /// Preset hue in degrees. `None` = automatic from bot id hash.
     #[serde(default)]
     pub hue: Option<u16>,
+    /// User custom body color as lowercase `#rrggbb`. Wins over hue presets
+    /// and gallery defaults when set; validated on save (store).
+    #[serde(default)]
+    pub custom_color: Option<String>,
     /// `neutral` | `happy`. `None` = neutral.
     #[serde(default)]
     pub mood: Option<String>,
@@ -332,17 +336,23 @@ pub const APPEARANCE_HUE_PRESETS: &[u16] = &[15, 35, 55, 95, 145, 175, 205, 255,
 /// Allowed Open Bot Avatar gallery / starter body ids.
 pub const APPEARANCE_BODY_IDS: &[&str] = &[
     "barbell",
+    "blob",
     "book",
     "brain",
     "bull",
     "bunny",
     "camera",
+    "capsule",
     "cat",
     "chat",
+    "circle",
     "cloud",
     "controller",
+    "diamond",
+    "drop",
     "egg",
     "ghost",
+    "hexagon",
     "lightbulb",
     "magnifier",
     "mug",
@@ -351,6 +361,7 @@ pub const APPEARANCE_BODY_IDS: &[&str] = &[
     "rocket",
     "shield",
     "sprout",
+    "squircle",
     "star",
     "watering-can",
     "witch-hat",
