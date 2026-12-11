@@ -5,6 +5,7 @@
 //! keyed rects the test aims at.
 
 use super::*;
+use super::timeline::{mono_preview, tool_group_accessible, tool_group_label, tool_status_word};
 use rune::{Cx, ElementInfo, Env, Runtime};
 
 /// The real chat column laid out on its own. Deliberately not the app's
@@ -264,4 +265,84 @@ fn narrow_bot_drawer_panel_tap_keeps_open_scrim_tap_closes() {
     click(&mut rt, (412.0 - 16.0, 400.0));
     rt.update(|s: &mut AppState, _tx| open = s.bot_drawer_open);
     assert!(!open, "tap on the scrim strip closes the drawer");
+}
+
+fn exists(rt: &Runtime<AppState>, key: &str) -> bool {
+    rt.elements().iter().any(|e| e.key.as_deref() == Some(key))
+}
+
+#[test]
+fn tool_status_and_group_words() {
+    assert_eq!(tool_status_word(true, true), "hata");
+    assert_eq!(tool_status_word(false, true), "tamam");
+    assert_eq!(tool_status_word(false, false), "çalışıyor");
+    assert_eq!(
+        tool_group_label(Some(12), 3, false, 0, false),
+        "▸ 12 sn çalıştı · 3 araç çağrısı"
+    );
+    assert_eq!(
+        tool_group_label(Some(12), 3, false, 0, true),
+        "▾ 12 sn çalıştı · 3 araç çağrısı"
+    );
+    assert_eq!(
+        tool_group_label(None, 2, true, 0, false),
+        "▸ çalışıyor · 2 araç çağrısı"
+    );
+    assert_eq!(
+        tool_group_label(Some(9), 2, false, 1, false),
+        "▸ 9 sn çalıştı · 2 araç çağrısı · 1 hata"
+    );
+    assert_eq!(
+        tool_group_accessible(Some(12), 3, false, 0),
+        "12 sn çalıştı, 3 araç çağrısı"
+    );
+    assert_eq!(mono_preview("kısa"), "kısa");
+    let long = "a".repeat(401);
+    let preview = mono_preview(&long);
+    assert_eq!(preview.chars().count(), 401);
+    assert!(preview.ends_with('…'));
+}
+
+/// The demo turn m2 carries one finished shell call (target = the
+/// command, output = its result). Collapsed, the timeline shows only
+/// the group header; opening it reveals the one-line row with the
+/// labelled argument and result sections.
+#[test]
+fn tool_group_opens_to_rows_with_args_and_result() {
+    let mut rt = runtime();
+    rt.update(|s: &mut AppState, _tx| s.load_demo());
+    for _ in 0..60 {
+        tick(&mut rt);
+    }
+    // Virtual-row roots surface under their strategy key (worked:m2),
+    // not under the row element's own key.
+    let head = find(&rt, "worked:m2");
+    assert!(!exists(&rt, "tool-row-m2-0"), "group starts collapsed");
+    click(&mut rt, centre(&head));
+    find(&rt, "tool-row-m2-0");
+    find(&rt, "tool-args-m2-0");
+    find(&rt, "tool-result-m2-0");
+    assert!(!exists(&rt, "tool-waiting-m2-0"));
+}
+
+/// A call still running has no result: the opened row shows the
+/// waiting placeholder and no result box.
+#[test]
+fn running_tool_row_shows_waiting_placeholder() {
+    let mut rt = runtime();
+    rt.update(|s: &mut AppState, _tx| {
+        s.load_demo();
+        let t = &mut s.messages[1].tools[0];
+        t.done = false;
+        t.output.clear();
+    });
+    for _ in 0..60 {
+        tick(&mut rt);
+    }
+    // Virtual-row roots surface under their strategy key (worked:m2),
+    // not under the row element's own key.
+    let head = find(&rt, "worked:m2");
+    click(&mut rt, centre(&head));
+    find(&rt, "tool-waiting-m2-0");
+    assert!(!exists(&rt, "tool-result-m2-0"));
 }

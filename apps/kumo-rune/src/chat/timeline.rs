@@ -1,4 +1,5 @@
 use super::*;
+use crate::state::ToolLine;
 
 pub(super) fn timeline(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme, main_width: f32, panel_w: f32) -> El {
     if s.timeline.is_empty() {
@@ -238,10 +239,217 @@ fn assistant_row(s: &AppState, kit: &Kit, theme: &UiTheme, m: &ChatMsg) -> El {
     r.child(body)
 }
 
+/// Status word for one tool call: the word carries the state, the ink
+/// only reinforces it (DESIGN §10 — colour alone never carries meaning).
+pub(super) fn tool_status_word(is_error: bool, done: bool) -> &'static str {
+    if is_error {
+        "hata"
+    } else if done {
+        "tamam"
+    } else {
+        "çalışıyor"
+    }
+}
+
+/// The long-output preview these rows have always shown: the first 400
+/// characters plus an ellipsis suffix when the full text is longer.
+pub(super) fn mono_preview(s: &str) -> String {
+    let shown: String = s.chars().take(400).collect();
+    if s.chars().count() > 400 {
+        format!("{shown}…")
+    } else {
+        shown
+    }
+}
+
+/// Group header words: a running group says so instead of showing a
+/// finished duration, and finished groups with failures name the count
+/// (the header is the only line visible while collapsed, so an error
+/// must be readable there, not only inside).
+pub(super) fn tool_group_label(
+    secs: Option<u32>,
+    tool_count: usize,
+    any_running: bool,
+    error_count: usize,
+    open: bool,
+) -> String {
+    let arrow = if open { "▾" } else { "▸" };
+    let mut label = if any_running {
+        format!("{arrow} çalışıyor · {tool_count} araç çağrısı")
+    } else {
+        match secs {
+            Some(secs) => format!("{arrow} {secs} sn çalıştı · {tool_count} araç çağrısı"),
+            None => format!("{arrow} {tool_count} araç çağrısı"),
+        }
+    };
+    if error_count > 0 {
+        label.push_str(&format!(" · {error_count} hata"));
+    }
+    label
+}
+
+/// Accessible name for the group header button: the same facts as
+/// tool_group_label without the arrow glyph.
+pub(super) fn tool_group_accessible(
+    secs: Option<u32>,
+    tool_count: usize,
+    any_running: bool,
+    error_count: usize,
+) -> String {
+    let mut label = if any_running {
+        format!("çalışıyor, {tool_count} araç çağrısı")
+    } else {
+        match secs {
+            Some(secs) => format!("{secs} sn çalıştı, {tool_count} araç çağrısı"),
+            None => format!("{tool_count} araç çağrısı"),
+        }
+    };
+    if error_count > 0 {
+        label.push_str(&format!(", {error_count} hatalı"));
+    }
+    label
+}
+
+/// One labelled detail section (arguments / result) at the mono inset
+/// pattern the timeline already used for raw tool output.
+fn tool_section(theme: &UiTheme, label: &str, child: El) -> El {
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(2.0)
+        .child(text(label).font(ts::CAPTION).color(theme.text_secondary))
+        .child(child)
+}
+
+/// The mono detail box: inset fill, hairline, wrapped mono text.
+fn mono_detail_box(theme: &UiTheme, key: String, content: &str) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .padding(8.0)
+        .radius(radius::ROW)
+        .fill(theme.inset)
+        .border(1.0, theme.separator)
+        .child(
+            text(content.to_string())
+                .font(ts::MONO)
+                .color(theme.text_secondary)
+                .wrap(),
+        )
+}
+
+/// One tool call inside an opened group: a single-line header (status
+/// word + name + truncated target) over its detail sections. The header
+/// keeps the fixed hit::SM height the group header uses, so a status
+/// swap (çalışıyor to tamam) changes words inside the same box height
+/// instead of re-laying-out the row.
+fn tool_row(theme: &UiTheme, msg_id: &str, idx: usize, t: &ToolLine) -> El {
+    let status = tool_status_word(t.is_error, t.done);
+    let status_ink = if t.is_error {
+        theme.danger
+    } else if t.done {
+        theme.success
+    } else {
+        theme.accent
+    };
+    let thought = t.name == "thought";
+    let display_name = if thought { "Düşünme" } else { &t.name };
+    let mut accessible = format!("{display_name}, {status}");
+    if !thought && !t.target.is_empty() {
+        accessible.push_str(&format!(", {}", mono_preview(&t.target)));
+    }
+    let mut head = row()
+        .key(format!("tool-head-{msg_id}-{idx}"))
+        .w_full()
+        .min_w(0.0)
+        .h(hit::SM)
+        .center_y()
+        .gap(8.0)
+        .child(text(status).font(ts::LABEL).color(status_ink))
+        .child(
+            text(display_name.to_string())
+                .font(ts::MONO)
+                .color(theme.text),
+        );
+    if !thought && !t.target.is_empty() {
+        head = head.child(
+            col().grow(1.0).min_w(0.0).child(
+                text(t.target.clone())
+                    .font(ts::MONO)
+                    .color(theme.text_secondary)
+                    .truncate(),
+            ),
+        );
+    }
+    let mut out = col()
+        .key(format!("tool-row-{msg_id}-{idx}"))
+        .role("group")
+        .label(accessible)
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(head);
+    let waiting = || {
+        text("Sonuç bekleniyor…")
+            .key(format!("tool-waiting-{msg_id}-{idx}"))
+            .font(ts::CAPTION)
+            .color(theme.text_faint)
+            .wrap()
+    };
+    if thought {
+        // Folded reasoning fragments: the output IS the content here, and
+        // the target is always empty, so there is no argument section.
+        if !t.output.is_empty() {
+            out = out.child(mono_detail_box(
+                theme,
+                format!("tool-result-{msg_id}-{idx}"),
+                &mono_preview(&t.output),
+            ));
+        } else if !t.done {
+            out = out.child(waiting());
+        }
+        return out;
+    }
+    if !t.target.is_empty() {
+        out = out.child(tool_section(
+            theme,
+            "Argümanlar",
+            mono_detail_box(
+                theme,
+                format!("tool-args-{msg_id}-{idx}"),
+                &mono_preview(&t.target),
+            ),
+        ));
+    }
+    if !t.output.is_empty() {
+        out = out.child(tool_section(
+            theme,
+            "Sonuç",
+            mono_detail_box(
+                theme,
+                format!("tool-result-{msg_id}-{idx}"),
+                &mono_preview(&t.output),
+            ),
+        ));
+    } else if !t.done {
+        // No result yet: say so instead of leaving an empty gap. A done
+        // call with empty output (historical rows drop the result) shows
+        // no section — "bekleniyor" would claim a wait that is over.
+        out = out.child(tool_section(theme, "Sonuç", waiting()));
+    }
+    out
+}
+
+/// Worked-for group row: the run's tool calls under one summary header.
+/// Pattern adapted from affectUI's Tool Call Card (MIT,
+/// https://www.affectui.com/components/tool-call-card) to the data this
+/// timeline carries — ToolLine has no per-call duration or start time,
+/// so the only timer is the group's worked_secs; and AppState offers
+/// no tool retry or clipboard surface, so neither action is shown.
 fn worked_row(s: &AppState, theme: &UiTheme, m: &ChatMsg) -> El {
     let open = s.worked_open.contains(&m.id);
-    let secs = m.worked_secs;
-    let arrow = if open { "▾" } else { "▸" };
+    let any_running = m.tools.iter().any(|t| !t.done);
+    let error_count = m.tools.iter().filter(|t| t.is_error).count();
     let mut out = col()
         .key(format!("worked-{}", m.id))
         .w_full()
@@ -250,10 +458,12 @@ fn worked_row(s: &AppState, theme: &UiTheme, m: &ChatMsg) -> El {
         .child(
             row()
                 .role("button")
-                .label(match secs {
-                    Some(secs) => format!("{secs} sn çalıştı, {} araç çağrısı", m.tools.len()),
-                    None => format!("{} araç çağrısı", m.tools.len()),
-                })
+                .label(tool_group_accessible(
+                    m.worked_secs,
+                    m.tools.len(),
+                    any_running,
+                    error_count,
+                ))
                 .focusable(true)
                 .gap(8.0)
                 // A real hit target: the row used to be 16 pt of text with the
@@ -268,50 +478,20 @@ fn worked_row(s: &AppState, theme: &UiTheme, m: &ChatMsg) -> El {
                     move |st: &mut AppState| st.toggle_worked(&id)
                 })
                 .child(
-                    text(match secs {
-                        Some(secs) => format!("{arrow} {secs} sn çalıştı · {} araç çağrısı", m.tools.len()),
-                        None => format!("{arrow} {} araç çağrısı", m.tools.len()),
-                    })
-                        .font(ts::CAPTION)
-                        .color(theme.text_secondary),
+                    text(tool_group_label(
+                        m.worked_secs,
+                        m.tools.len(),
+                        any_running,
+                        error_count,
+                        open,
+                    ))
+                    .font(ts::CAPTION)
+                    .color(theme.text_secondary),
                 ),
         );
     if open {
-        for t in &m.tools {
-            let status = if t.is_error { "hata" } else if t.done { "tamam" } else { "çalışıyor" };
-            let ink = if t.is_error { theme.danger } else { theme.text };
-            let label = if t.name == "thought" {
-                format!("Düşünme · {status}")
-            } else {
-                format!("{} {} · {}", t.name, t.target, status)
-            };
-            let mut col2 = col()
-                .gap(4.0)
-                .child(
-                    text(label)
-                        .font(ts::MONO)
-                        .color(ink)
-                        .truncate(),
-                );
-            if !t.output.is_empty() {
-                let shown: String = t.output.chars().take(400).collect();
-                let suffix = if t.output.chars().count() > 400 { "…" } else { "" };
-                col2 = col2.child(
-                    col()
-                        .w_full()
-                        .padding(8.0)
-                        .radius(radius::ROW)
-                        .fill(theme.inset)
-                        .border(1.0, theme.separator)
-                        .child(
-                            text(format!("{shown}{suffix}"))
-                                .font(ts::MONO)
-                                .color(theme.text_secondary)
-                                .wrap(),
-                        ),
-                );
-            }
-            out = out.child(col2);
+        for (idx, t) in m.tools.iter().enumerate() {
+            out = out.child(tool_row(theme, &m.id, idx, t));
         }
     }
     out
