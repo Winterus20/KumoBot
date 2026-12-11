@@ -45,7 +45,7 @@ pub fn working_dot(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
 fn bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
     let selected = s.selected_bot.as_deref() == Some(bot.id.as_str());
     let fill = if selected {
-        with_alpha(slots::bot_identity_pair(bot).0, 0.18)
+        with_alpha(slots::bot_identity_pair(bot).0, 0.08)
     } else {
         with_alpha(theme.text, 0.0)
     };

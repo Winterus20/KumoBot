@@ -41,6 +41,9 @@ pub const RAIL_W_WIDE: f32 = SIDEBAR_MIN_W;
 const SIDEBAR_GRIP_W: f32 = 8.0;
 const SIDEBAR_STEP_W: f32 = 8.0;
 const BOT_BTN: f32 = 60.0;
+/// Selected-bot wash in every left-rail layout: a faint tint only,
+/// never an outline — selection must not shout (user pick).
+const BOT_SELECTED_WASH: f32 = 0.08;
 const BOT_AVATAR: f32 = 52.0;
 const ICON_W_WIDE: f32 = 60.0;
 const ROW_AVATAR: f32 = 44.0;
@@ -352,7 +355,7 @@ fn bot_secondary(id: String) -> impl Fn(&mut AppState, rune::PointerPress, &mut 
 fn bot_button(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
     let selected = s.selected_bot.as_deref() == Some(bot.id.as_str());
     let (ident, _ink) = bot_list::bot_identity_pair(bot);
-    let mut btn = el()
+    el()
         .key(format!("bot-{}", bot.id))
         .role("button")
         .label(bot.name.clone())
@@ -366,7 +369,7 @@ fn bot_button(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
         .shrink_by(0.0)
         .radius(radius::CARD)
         .fill(if selected {
-            with_alpha(ident, 0.12)
+            with_alpha(ident, BOT_SELECTED_WASH)
         } else {
             with_alpha(theme.text, 0.0)
         })
@@ -377,11 +380,7 @@ fn bot_button(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
         .center()
         .on_press(bot_press(bot.id.clone()))
         .on_secondary_press(bot_secondary(bot.id.clone()))
-        .child(avatar_wrap(bot, s, theme, BOT_AVATAR));
-    if selected {
-        btn = btn.border(1.0, with_alpha(ident, 0.22));
-    }
-    btn
+        .child(avatar_wrap(bot, s, theme, BOT_AVATAR))
 }
 
 /// Right-edge resize grip (wide layouts only; the narrow rail is fixed,
@@ -516,15 +515,16 @@ fn render_collapsed(s: &AppState, theme: &UiTheme, width: f32, win_w: f32) -> El
 
 /// Expanded-layout main-bot card (Grok/MausBot screenshots): big avatar
 /// and name, usually plain on the rail surface. Only when this bot is
-/// the active selection does it get a faint wash/hairline, so the pinned
-/// main bot never looks selected while another bot is active. Same
+/// the active selection does it get the faint BOT_SELECTED_WASH tint
+/// (no outline, like every other bot), so the pinned main bot never
+/// looks selected while another bot is active. Same
 /// bot-{id} key and press/menu semantics as every other bot entry; it
 /// replaces the main bot's row (never both at once).
 fn bot_card(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
     let (ident, _ink) = bot_list::bot_identity_pair(bot);
     let selected = s.selected_bot.as_deref() == Some(bot.id.as_str());
     let wrap = avatar_wrap(bot, s, theme, CARD_AVATAR);
-    let mut card = el()
+    el()
         .key(format!("bot-{}", bot.id))
         .role("button")
         .label(bot.name.clone())
@@ -538,7 +538,7 @@ fn bot_card(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
         .shrink_by(0.0)
         .radius(radius::CARD)
         .fill(if selected {
-            with_alpha(ident, 0.08)
+            with_alpha(ident, BOT_SELECTED_WASH)
         } else {
             with_alpha(theme.text, 0.0)
         })
@@ -559,11 +559,7 @@ fn bot_card(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
                         .center()
                         .child(text(bot.name.clone()).font(ts::TITLE).color(theme.text).truncate()),
                 ),
-        );
-    if selected {
-        card = card.border(1.0, with_alpha(ident, 0.18));
-    }
-    card
+        )
 }
 
 /// Expanded-layout bot row (the pre-merge bot-list row, compacted):
@@ -618,7 +614,7 @@ fn expanded_bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
         .gap(12.0)
         .radius(radius::ROW)
         .fill(if selected {
-            with_alpha(ident, 0.18)
+            with_alpha(ident, BOT_SELECTED_WASH)
         } else {
             with_alpha(theme.text, 0.0)
         })
