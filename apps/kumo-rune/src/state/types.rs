@@ -284,7 +284,7 @@ pub enum UiCommand {
     UpdateBot { bot_id: String, request: Box<UpdateBotRequest> },
     // Bot list "Yeni Bot" form (bot_create.rs): one-shot create via
     // kumo-client create_bot; the worker answers BotCreated/BotCreateFailed.
-    CreateBot { request: CreateBotRequest },
+    CreateBot { request: Box<CreateBotRequest> },
     SetPrimaryBot { bot_id: String },
     DeleteBot { bot_id: String, mode: BotDeleteMode },
     LoadArchivedBots,

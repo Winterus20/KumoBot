@@ -122,7 +122,7 @@ impl AppState {
             appearance: None,
         };
         self.bot_create.submitting = true;
-        self.send_command(UiCommand::CreateBot { request });
+        self.send_command(UiCommand::CreateBot { request: Box::new(request) });
         true
     }
 
