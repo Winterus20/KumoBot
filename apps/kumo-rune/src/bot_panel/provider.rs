@@ -95,6 +95,8 @@ pub(super) fn provider_section(s: &AppState, kit: &Kit, theme: &UiTheme, bot_id:
                 .radius(radius::ROW)
                 .fill(fill)
                 .border(1.0, border)
+                .hover(theme.hover_fill)
+                .token_hover_motion(mot::hover(), mot::hover())
                 .center_y();
             if available {
                 row_el = row_el.on_press(move |st: &mut AppState| {

@@ -251,6 +251,8 @@ pub(super) fn preview_state_chips(s: &AppState, theme: &UiTheme) -> El {
                 .px(8.0)
                 .radius(radius::CARD)
                 .fill(fill)
+                .hover(theme.hover_fill)
+                .token_hover_motion(mot::hover(), mot::hover())
                 .center()
                 .on_press(move |st: &mut AppState| {
                     st.appearance_preview_state = value;
@@ -311,6 +313,8 @@ pub(super) fn body_picker(s: &AppState, theme: &UiTheme) -> El {
                     .radius(radius::ROW)
                     .fill(fill)
                     .border(1.0, border)
+                    .hover(theme.hover_fill)
+                    .token_hover_motion(mot::hover(), mot::hover())
                     .center()
                     .on_press(move |st: &mut AppState| {
                         st.appearance_body_id = id_owned.clone();
@@ -348,6 +352,8 @@ pub(super) fn hue_picker(s: &AppState, theme: &UiTheme) -> El {
             .radius(radius::SHEET)
             .fill(if auto_selected { theme.selected_fill } else { theme.inset })
             .border(1.0, if auto_selected { theme.accent } else { theme.border })
+            .hover(theme.hover_fill)
+            .token_hover_motion(mot::hover(), mot::hover())
             .center()
             .on_press(|st: &mut AppState| {
                 st.appearance_hue = None;
@@ -428,6 +434,8 @@ pub(super) fn mood_picker(s: &AppState, theme: &UiTheme) -> El {
                 .px(12.0)
                 .radius(radius::CARD)
                 .fill(fill)
+                .hover(theme.hover_fill)
+                .token_hover_motion(mot::hover(), mot::hover())
                 .center()
                 .on_press(move |st: &mut AppState| {
                     st.appearance_mood = value.map(str::to_string);

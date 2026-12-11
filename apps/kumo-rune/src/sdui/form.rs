@@ -199,6 +199,8 @@ where
         .px(8.0)
         .radius(radius::CARD)
         .fill(fill)
+        .hover(theme.hover_fill)
+        .token_hover_motion(mot::hover(), mot::hover())
         .center()
         .on_press(on_press)
         .child(text(caption.to_string()).font(ts::LABEL).color(ink))

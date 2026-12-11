@@ -25,6 +25,7 @@ use rune_kit::{Button, ButtonVariant, Divider, Kit, Switch, TextArea, TextInput}
 
 use crate::gorunum_editoru;
 use crate::icons;
+use crate::mot;
 use crate::state::AppState;
 use crate::theme::{hit, radius, ts, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH, UiTheme};
 
@@ -218,6 +219,8 @@ pub(crate) fn chip(
         .radius(radius::ROW)
         .fill(fill)
         .border(1.0, border)
+        .hover(theme.hover_fill)
+        .token_hover_motion(mot::hover(), mot::hover())
         .center()
         .on_press(on_press)
         .child(text(label.to_string()).font(ts::LABEL).color(ink).truncate())

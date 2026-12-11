@@ -153,6 +153,8 @@ fn segment(s: &AppState, theme: &UiTheme) -> El {
             .px(10.0)
             .radius(radius::CARD)
             .fill(fill)
+            .hover(theme.hover_fill)
+            .token_hover_motion(mot::hover(), mot::hover())
             .center()
             .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
             .on_press(move |st: &mut AppState| st.approval_mode_auto = auto)

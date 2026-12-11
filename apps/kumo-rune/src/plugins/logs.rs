@@ -74,6 +74,8 @@ pub(super) fn log_panel(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .px(10.0)
                 .radius(radius::CARD)
                 .fill(fill)
+                .hover(theme.hover_fill)
+                .token_hover_motion(mot::hover(), mot::hover())
                 .center()
                 .on_press(move |st: &mut AppState| st.plugin_log_level = level)
                 .child(row().gap(6.0).center_y().child(icon(level_icon(level), 14.0).color(ink)).child(text(level.label()).font(ts::LABEL).color(ink))),

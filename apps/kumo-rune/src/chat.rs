@@ -462,6 +462,8 @@ pub fn model_menu_overlay(
                 .h(hit::SM)
                 .px(10.0)
                 .radius(radius::ROW)
+                .hover(theme.hover_fill)
+                .token_hover_motion(mot::hover(), mot::hover())
                 .border(
                     1.0,
                     if keyboard_selected {
@@ -598,6 +600,8 @@ pub fn model_menu_overlay(
                 .px(10.0)
                 .gap(8.0)
                 .radius(radius::ROW)
+                .hover(theme.hover_fill)
+                .token_hover_motion(mot::hover(), mot::hover())
                 .border(
                     1.0,
                     if keyboard_selected {
@@ -737,6 +741,8 @@ pub fn model_menu_overlay(
                     .radius(radius::ROW)
                     .fill(if selected { theme.selected_fill } else { theme.inset })
                     .border(1.0, if selected { theme.accent } else { theme.border })
+                    .hover(theme.hover_fill)
+                    .token_hover_motion(mot::hover(), mot::hover())
                     .center()
                     .on_press(move |st: &mut AppState| {
                         st.header_capability_filter = pick.clone();
@@ -825,6 +831,8 @@ pub fn model_menu_overlay(
                             theme.inset
                         })
                         .border(1.0, if selected { theme.accent } else { theme.border })
+                        .hover(theme.hover_fill)
+                        .token_hover_motion(mot::hover(), mot::hover())
                         .center()
                         .on_press(move |st: &mut AppState| {
                             if default_pick {

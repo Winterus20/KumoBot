@@ -136,6 +136,8 @@ fn theme_segment(s: &AppState, theme: &UiTheme) -> El {
             .px(10.0)
             .radius(radius::CARD)
             .fill(fill)
+            .hover(theme.hover_fill)
+            .token_hover_motion(mot::hover(), mot::hover())
             .center()
             .on_press(move |st: &mut AppState| st.theme_pref = pref)
             .child(row().gap(6.0).center_y().child(icon(theme_icon(pref), 14.0).color(ink)).child(text(pref.label()).font(ts::LABEL).color(ink)))

@@ -584,6 +584,8 @@ fn manual_models_block(
                 ))
                 .focusable(true)
                 .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                .hover(theme.hover_fill)
+                .token_hover_motion(mot::hover(), mot::hover())
                 .center()
                 .on_press(move |st: &mut AppState| {
                     if !busy {
@@ -1110,6 +1112,8 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
                                 .radius(radius::ROW)
                                 .fill(if selected { theme.selected_fill } else { theme.inset })
                                 .border(1.0, if selected { theme.accent } else { theme.border })
+                                .hover(theme.hover_fill)
+                                .token_hover_motion(mot::hover(), mot::hover())
                                 .center()
                                 .on_press(move |st: &mut AppState| {
                                     st.provider_capability_filter
@@ -1157,6 +1161,8 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
                                 .radius(radius::ROW)
                                 .fill(if selected { theme.selected_fill } else { theme.inset })
                                 .border(1.0, if selected { theme.accent } else { theme.border })
+                                .hover(theme.hover_fill)
+                                .token_hover_motion(mot::hover(), mot::hover())
                                 .center()
                                 .on_press(move |st: &mut AppState| {
                                     st.provider_view_filter.insert(chip_entry.clone(), value);

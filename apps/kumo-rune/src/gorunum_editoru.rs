@@ -253,6 +253,8 @@ pub fn render_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                     .radius(radius::SHEET)
                     .fill(theme.inset)
                     .border(1.0, theme.border)
+                    .hover(theme.hover_fill)
+                    .token_hover_motion(mot::hover(), mot::hover())
                     .center()
                     .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
                     .on_press(|_st: &mut AppState, tx: &mut rune::Tx| {

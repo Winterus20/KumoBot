@@ -669,6 +669,8 @@ fn thinking_block(b: ThinkingBlock<'_>) -> El {
                 .px(6.0)
                 .center_y()
                 .radius(radius::ROW)
+                .hover(theme.hover_fill)
+                .token_hover_motion(mot::hover(), mot::hover())
                 .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
                 .on_press({
                     let key = key.clone();

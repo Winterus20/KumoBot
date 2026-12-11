@@ -27,6 +27,7 @@ use rune_kit::{Button, ButtonVariant, Divider, Kit, TextField};
 
 use crate::state::{panel_form_key, AppState};
 use crate::theme::{radius, ts, with_alpha, FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, UiTheme};
+use crate::mot;
 
 mod blocks;
 mod form;
@@ -182,6 +183,8 @@ fn body(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme) -> El {
                     .px(10.0)
                     .radius(radius::CARD)
                     .fill(fill)
+                    .hover(theme.hover_fill)
+                    .token_hover_motion(mot::hover(), mot::hover())
                     .center()
                     .on_press(move |st: &mut AppState| st.select_panel(&id))
                     .child(text(panel.title.clone()).font(ts::LABEL).color(ink)),

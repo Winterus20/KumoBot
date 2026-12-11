@@ -16,6 +16,7 @@ use rune::{col, el, icon, row, text, El, MotionIntent, ScrollSpec};
 use rune_kit::{Button, ButtonVariant, Divider, Kit, TextInput};
 
 use crate::icons;
+use crate::mot;
 use crate::state::{AppState, PluginLogLevelFilter};
 use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, UiTheme};
 
@@ -272,6 +273,8 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             .radius(radius::ROW)
             .fill(theme.card)
             .border(1.0, theme.border)
+            .hover(theme.hover_fill)
+            .token_hover_motion(mot::hover(), mot::hover())
             .focus_within_ring(FOCUS_RING_WIDTH, 0.0, theme.focus_ring)
             .center_y()
             .child(
