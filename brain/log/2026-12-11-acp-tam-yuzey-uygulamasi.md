@@ -21,3 +21,8 @@
 
 - Faz 6 scheduler/trigger/webhook (yeni crate kararı onay bekler), Faz 7 SKILL.md/kanal, Faz 8 Connected apps OAuth, Faz 9 taşınabilir takım + prompt ile ajan kurma, Faz 10 bot başına bilgisayar/browser lane.
 - Bilinen sınırlar: elicitation form onayı Custom gate üzerinden (özel form UI yok); allow_always kaydı düz Approve + allow_always sunumu ile yazılır; fs confinement TOCTOU'ya karşı yazma öncesi yeniden resolve ile sınırlı.
+
+## Ek (aynı gün): takılı yazıyor düzeltmesi + edge incelemesi
+
+- **Belirti:** Rune'da cevap geldikten sonra yazıyor göstergesi takılı kaldı. **Kök neden:** external_turn döngüsü yalnız kanal kapanınca bitiyor; kalıcı ACP istemcisi reader'daki event sender clone'unu süreç yaşadıkça tutuyordu, kanal hiç kapanmıyordu. **Düzeltme:** AcpClient'a replaceable event sink slotu (set_event_sink); manager her tur başında sink'i bağlar, tur sonunda None yapar, kanal kapanır. Regresyon testi mock ACP testine eklendi (terminate etmeden kanal kapanışı). 64/64 + clippy temiz.
+- **Edge incelemesi:** dört avcı alt ajan da sistem hatasıyla düştü (sonuç üretmedi); incelemeyi lead kod yolundan yaptı. Bulgular: (1) DÜZELTİLDİ - taze spawn + session_load replay'i güncel tura tarihçe chunk'ı sızdırıyordu; load öncesi sink detach, prompt öncesi reattach. (2) Çıkış yollarının tamamı detach/terminate kapsıyor (denetlendi). (3) stored_session_id preset+cwd doğruluyor; süreç tur arası ölürse prompt hatası + tek taze retry. (4) Geç update'ler detach sonrası düşer; sonraki tura sızıntı yarışı pratik olarak kapalı (artık risk düşük). (5) allow_always kaydı düz Approve ile yazılıyor (bilinen sınır, pattern tam title). (6) Abort edilen turda sink bir sonraki tura kadar ölü kanala bağlı kalabilir (zararsız, send'ler sessiz düşer).

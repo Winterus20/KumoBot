@@ -371,6 +371,11 @@ impl ExternalAgentManager {
                         Err(err) => return Err(err),
                     };
                     spawned_fresh = true;
+                    // Detach before load: session/load replays history as
+                    // session/update notifications, and those must not leak
+                    // into this turn's event channel (the sink is re-attached
+                    // right before the prompt below).
+                    client.set_event_sink(None);
                     let stored_sid = self
                         .stored_session_id(kumo_bot_id, preset, &working_dir)
                         .await;
@@ -452,6 +457,7 @@ impl ExternalAgentManager {
                                 return Err(fresh_err);
                             }
                         };
+                        retry_client.set_event_sink(None);
                         let stored_sid = self
                             .stored_session_id(kumo_bot_id, preset, &working_dir)
                             .await;
@@ -466,6 +472,7 @@ impl ExternalAgentManager {
                                     return Err(load_err);
                                 }
                             };
+                        retry_client.set_event_sink(Some(tx.clone()));
                         match self
                             .run_acp_prompt(
                                 &retry_client,
