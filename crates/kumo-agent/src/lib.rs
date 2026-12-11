@@ -47,13 +47,12 @@ use reroute::{parse_rail_target, rail_target_for_bot};
 #[cfg(test)]
 use support::turn_usage_json;
 #[cfg(test)]
-use kumo_proto::{AcpPreset,ApprovalKind,ApprovalStatus,BotRole,EventKind,MessageRole,ProviderConfig,ProviderKind};
+use kumo_proto::{ApprovalKind,ApprovalStatus,BotRole,EventKind,MessageRole,ProviderKind};
 #[cfg(test)]
-use kumo_provider::{estimate_cost,ChatMessage,ChatToolDef,ProviderRequest,ProviderStreamChunk,ToolChoice,DEFAULT_ANTHROPIC_BASE_URL};
+use kumo_provider::{ChatMessage,ChatToolDef,ProviderRequest,ProviderStreamChunk,ToolChoice,DEFAULT_ANTHROPIC_BASE_URL};
 #[cfg(test)]
 use kumo_store::NewMessage;
 #[cfg(test)]
-use serde_json::json;
 #[cfg(test)]
 use tokio::sync::mpsc;
 #[cfg(test)]

@@ -1,9 +1,9 @@
 //! Dispatch of a single tool call (`execute_single_tool`).
 
+use serde_json::json;
 use kumo_proto::{ApprovalKind, BotRole, HookDecision, HookPoint, ToolCallDto};
 use kumo_bots::format_roster_update;
-use kumo_provider::ExternalToolProvider;
-use super::{AgentResult, TurnContext};
+use super::{AgentLoop, AgentResult, TurnContext};
 use super::support::{split_result, resolve_tool_timeout};
 use super::tools;
 

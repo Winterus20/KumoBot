@@ -16,7 +16,6 @@ const COPILOT_TURN_TIMEOUT: Duration = Duration::from_secs(300);
 const COPILOT_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub use manager::CopilotSdkManager;
-pub(crate) use models::parse_copilot_capi_models;
 pub use permission::{
     map_copilot_permission_kind, summarize_copilot_permission, KumoCopilotPermissionHandler,
 };

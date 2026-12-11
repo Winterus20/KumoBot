@@ -9,8 +9,8 @@ use kumo_provider::{
     DEFAULT_OPENAI_BASE_URL,
     TOKENHARBOR_OPENAI_BASE_URL,
 };
-use kumo_security::Vault;
 use kumo_store::QuotaObservation;
+use super::AgentLoop;
 
 impl AgentLoop {
     /// Host-side quota reroute for external rails.

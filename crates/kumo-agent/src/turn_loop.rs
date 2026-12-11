@@ -1,19 +1,19 @@
 //! The native-API turn loop: orchestration, cancellation handling, and
 //! thought flushing.
 
+use serde_json::json;
 use kumo_proto::{EventKind, HookDecision, HookPoint, MessageRole, ToolCallDto};
 use kumo_provider::{
     estimate_cost,
     is_external_provider,
     resolve_context_window,
     ChatMessage,
-    ModelProvider,
     ProviderRequest,
     ToolChoice,
 };
 use kumo_store::{NewMessage, QuotaView, UsageRecord};
 use super::usage_meter::{MeterSource, TurnUsage};
-use super::{AgentError, AgentResult, TurnContext, InterruptCause};
+use super::{AgentError, AgentLoop, AgentResult, TurnContext, InterruptCause};
 use super::support::{turn_usage_json, tool_batch_signature, estimate_tokens, journal_step_index};
 
 impl AgentLoop {

@@ -1,12 +1,12 @@
 //! Shared support for the loop phases: tool collection, provider resolution,
 //! secret lookup, system-update draining, event emission, and pure helpers.
 
+use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
 use chrono::Utc;
 use kumo_proto::{BotProfile, BotRole, EventEnvelope, EventKind, ProviderKind, ToolCallDto};
 use kumo_bots::primary_management_tool_defs;
-use kumo_external::ExternalAgentManager;
 use kumo_provider::{
     build_tokenharbor_provider,
     AnthropicProvider,
@@ -17,7 +17,7 @@ use kumo_provider::{
 };
 use super::usage_meter::TurnUsage;
 use super::tools::{ToolRegistry, ToolSource};
-use super::{AgentError, AgentResult};
+use super::{AgentError, AgentLoop, AgentResult};
 use super::tools;
 
 impl AgentLoop {

@@ -11,26 +11,30 @@ mod validation;
 #[cfg(test)]
 mod tests;
 
-pub use core::{
-    cap_tool_output, with_tool_timeout, DEFAULT_SHELL_TIMEOUT_SECS, DEFAULT_TOOL_OUTPUT_MAX_BYTES,
-};
-pub use defs::{
-    builtin_tool_defs, builtin_tool_defs_including_fs_edit, builtin_tool_schema, fs_edit_tool_def,
-    fs_glob_tool_def, fs_grep_tool_def, switch_model_tool_def,
-};
+pub use core::{cap_tool_output, with_tool_timeout, DEFAULT_TOOL_OUTPUT_MAX_BYTES};
+pub use defs::{builtin_tool_defs, builtin_tool_defs_including_fs_edit, builtin_tool_schema};
 pub use filesystem::{
-    exec_fs_edit, exec_fs_glob, exec_fs_grep, exec_fs_read, exec_fs_read_capped, exec_fs_write,
-    resolve_workspace_path,
+    exec_fs_edit, exec_fs_glob, exec_fs_grep, exec_fs_read_capped, exec_fs_write, resolve_workspace_path,
 };
 pub use jobs::{
-    current_boot_id, job_paths, kill_shell_job, new_job_id, pid_is_live, probe_shell_job,
-    proc_starttime, spawn_background_shell, JobProbe, JobProbeStatus, JobSpawn,
+    current_boot_id, job_paths, kill_shell_job, new_job_id, probe_shell_job, proc_starttime,
+    spawn_background_shell, JobProbe, JobProbeStatus,
 };
 pub use luau_plugin::exec_create_luau_plugin;
 pub use recall::exec_recall_history;
-pub use registry::{is_valid_tool_name, ToolRegistry, ToolSource};
-pub use shell::{
-    exec_shell_exec, exec_shell_exec_capped, is_sensitive_env_name, sanitized_shell_env,
-    shell_output_to_json, shell_output_to_json_capped, ShellOutput,
-};
+pub use registry::{ToolRegistry, ToolSource};
+pub use shell::{exec_shell_exec_capped, shell_output_to_json_capped};
 pub use validation::{validate_tool_args, validate_tool_args_for};
+
+#[cfg(test)]
+pub use defs::fs_edit_tool_def;
+#[cfg(test)]
+pub use filesystem::exec_fs_read;
+#[cfg(test)]
+pub use jobs::pid_is_live;
+#[cfg(test)]
+pub use registry::is_valid_tool_name;
+#[cfg(test)]
+pub use shell::{
+    exec_shell_exec, is_sensitive_env_name, shell_output_to_json, ShellOutput,
+};

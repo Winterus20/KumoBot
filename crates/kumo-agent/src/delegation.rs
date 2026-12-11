@@ -1,11 +1,11 @@
 //! `switch_model` execution/verification and `bot_delegate` sub-turns.
 
+use serde_json::json;
 use std::time::Duration;
 use kumo_proto::{AcpPreset, ApprovalKind, MessageRole, ProviderKind};
 use kumo_bots::validate_delegation;
 use kumo_provider::{fetch_anthropic_models, fetch_openai_models};
-use kumo_security::Vault;
-use super::{AgentError, TurnContext};
+use super::{AgentError, AgentLoop, TurnContext};
 use super::reroute::{
     RailTarget,
     rail_target_for_bot,

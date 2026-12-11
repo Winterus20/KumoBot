@@ -12,7 +12,7 @@ use kumo_provider::{
     StreamAccumulator,
 };
 use kumo_store::NewMessage;
-use super::{AgentError, AgentResult, TurnContext, InterruptCause};
+use super::{AgentError, AgentLoop, AgentResult, TurnContext, InterruptCause};
 use super::support::estimate_tokens;
 
 impl AgentLoop {

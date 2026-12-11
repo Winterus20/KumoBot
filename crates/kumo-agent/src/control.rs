@@ -14,7 +14,7 @@ use kumo_provider::{ExternalToolProvider, ModelProvider};
 use kumo_security::{ApprovalGate, Vault};
 use kumo_store::{Db, QuotaView};
 use super::usage_meter::{build_usage_meter_update, TurnUsage};
-use super::{AgentConfig, AgentResult, AgentLoopInner};
+use super::{AgentConfig, AgentLoop, AgentLoopInner, AgentResult};
 use super::reroute::rail_target_for_bot;
 use super::support::is_usage_meter_block;
 

@@ -3,7 +3,7 @@
 
 use kumo_proto::{ApprovalKind, ApprovalStatus, EventKind};
 use tokio::sync::broadcast;
-use super::{AgentError, AgentResult, TurnContext};
+use super::{AgentError, AgentLoop, AgentResult, TurnContext};
 
 impl AgentLoop {
     /// Records a durable "allow always" policy so the same action stops prompting.

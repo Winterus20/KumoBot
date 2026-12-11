@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use kumo_proto::{BotProfile, EventKind, MessageRole, SendMessageResponse};
 use uuid::Uuid;
 use kumo_store::{NewMessage, StoreError};
-use super::{AgentError, AgentResult, CancelToken, TurnContext, ActiveTurnGuard};
+use super::{AgentError, AgentLoop, AgentResult, CancelToken, TurnContext, ActiveTurnGuard};
 use super::support::estimate_tokens;
 
 impl AgentLoop {

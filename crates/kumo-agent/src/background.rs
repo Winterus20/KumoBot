@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::time::Duration;
 use chrono::Utc;
-use super::{AgentResult, TurnContext};
+use super::{AgentLoop, AgentResult, TurnContext};
 use super::support::json_tool_result;
 use super::tools;
 

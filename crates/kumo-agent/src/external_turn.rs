@@ -1,14 +1,14 @@
 //! External-agent (ACP/Copilot) turns and their terminal persistence.
 
+use serde_json::json;
 use chrono::Utc;
 use kumo_proto::{EventKind, HookDecision, HookPoint, MessageRole, ProviderKind, ToolCallDto};
 use tokio::sync::mpsc;
-use kumo_external::{ExternalAgentEvent, ExternalAgentManager};
-use kumo_memory::MemoryEngine;
+use kumo_external::ExternalAgentEvent;
 use kumo_provider::ProviderError;
 use kumo_store::{NewMessage, QuotaObservation, QuotaView, UsageRecord};
 use super::usage_meter::{MeterSource, TurnUsage};
-use super::{AgentError, AgentResult, TurnContext};
+use super::{AgentError, AgentLoop, AgentResult, TurnContext};
 use super::reroute::rail_target_for_bot;
 use super::support::{turn_usage_json, estimate_tokens};
 
