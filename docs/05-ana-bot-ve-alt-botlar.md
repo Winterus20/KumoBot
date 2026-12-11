@@ -1,5 +1,7 @@
 # Ana Bot ve Normal Botlar (Orkestrasyon)
 
+> **Durum (2026-12-11):** Tarihî tasarım belgesi (2026-12-07). Çekirdek ilkeler geçerlidir; güncel uygulama durumu için [brain/state.md](../brain/state.md).
+
 ## Temel Fikir
 
 Kullanıcı uygulamada birden fazla normal bot oluşturabilir (örneğin kod botu, araştırma botu, sosyal medya botu) ve bunlardan birini **ana bot** olarak atar. Ana bot kendisinin yönetici olduğunu bilir ve diğer normal botları yönetir.

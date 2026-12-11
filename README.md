@@ -1,115 +1,339 @@
-# KumoBot — Plugin-First Agent Bot Tasarım ve Mimari Notları
+<p align="center">
+  <img src="./scripts/web-assets/icon-512.png" width="120" alt="KumoBot">
+</p>
 
-Tarih: 2026-12-07
+<h1 align="center">KumoBot</h1>
 
-**KumoBot**, OpenBot / OpenMausBot, Grok Bot, ChatGPT Dots ve Claude Duet tarzı arka planda sürekli çalışan, ancak tamamen **self-hosted** (PC veya VPS) ve **eklenti odaklı** kişisel çoklu ajan uygulaması için tek kişilik ekip tasarım notları.
+<p align="center">
+  <strong>Self-hosted, eklenti odaklı kişisel çoklu-ajan uygulaması</strong><br>
+  İnce Rust mikro-çekirdek daemon · Native Rune arayüzü (masaüstü + wasm web) · Luau eklentileri · MCP/ACP standart kapısı
+</p>
 
-## Hızlı Başlangıç (Quickstart — Tek Kişilik Geliştirme & Çalıştırma)
+<p align="center">
+  <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
+  <img src="https://img.shields.io/badge/version-0.1.0-blue.svg" alt="Version: 0.1.0">
+  <img src="https://img.shields.io/badge/edition-2021-informational.svg" alt="Rust edition 2021">
+  <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20Web%20(wasm)-lightgrey.svg" alt="Platforms: Windows, Linux, Web (wasm)">
+</p>
 
-### 1. Ön Gereksinimler
+<p align="center">
+  <strong>Durum:</strong> v0.1.0 geliştirme sürümü · Güncel durum için <a href="./brain/state.md">brain/state.md</a>
+</p>
+
+---
+
+KumoBot; arka planda sürekli çalışan, çoklu bot kadrosunu yöneten ve tamamen **kendi donanımınızda** (PC veya VPS) koşan kişisel bir ajan platformudur. Çekirdek ince bir Rust daemon'undan (`kumod`) oluşur; arayüz aynı görünümleri native masaüstünde ve tarayıcıda (wasm32) sunar; özellikler gömülü Luau eklentileri ve standart MCP/ACP kapısıyla genişletilir. Hiçbir bulut hesabına, aboneliğe veya platform kilidine bağımlı değildir.
+
+## İçindekiler
+
+- [Özet](#özet)
+- [Özellikler](#özellikler)
+- [Hızlı Başlangıç](#hızlı-başlangıç)
+- [Mimari](#mimari)
+- [Workspace](#workspace)
+- [Yapılandırma](#yapılandırma)
+- [Sağlayıcılar](#sağlayıcılar)
+- [Eklentiler](#eklentiler)
+- [Dağıtım](#dağıtım)
+- [Geliştirme](#geliştirme)
+- [Dokümantasyon](#dokümantasyon)
+- [Katkıda Bulunma](#katkıda-bulunma)
+- [Lisans](#lisans)
+
+## Özet
+
+- **Tek daemon, çok istemci:** `kumod`, HTTP/WebSocket API'sini tek noktada sunar. Masaüstü uygulaması (`kumo-rune`), tarayıcı paketi ve `kumo` CLI'si aynı API'ye bağlanır; istemciler `event_id` imlecini izler, bağlantı kopup dönünce senkronize olur.
+- **Çoklu bot:** Birçok bot profili tanımlanır; biri **Ana Bot** olarak diğerlerini yönetir. Boş kurulumda daemon botsuz açılır — botlar CLI veya arayüzden eklenir.
+- **Açık standartlar:** Dış süreçler yalnızca stdio JSON-RPC 2.0 üzerinden, **MCP** (araçlar) ve **ACP** (CLI ajanları) ile bağlanır. Özel bir RPC protokolü icat edilmez.
+
+## Özellikler
+
+- **7/24 self-hosted çekirdek** — PC'de masaüstüyle veya VPS'te systemd servisi olarak sürekli çalışır.
+- **Çoklu sağlayıcı ve harici ajanlar** — TokenHarbor, Anthropic ve OpenAI-uyumlu API'ler (stateless `ModelProvider`) ile resmi GitHub Copilot SDK ve ACP CLI ajanları (OpenCode, Antigravity) aynı kadroda yan yana çalışır.
+- **Luau eklenti sistemi** — Her eklenti izole sandbox VM'de koşar; yetki manifesti + onay kapısı, bellek/CPU limitleri ve anlık hot-reload ile gelir. Örnek: [`plugins/sample-status-panel`](./plugins/sample-status-panel/kumo.toml).
+- **Güvenlik önce** — Sırlar şifreli Vault'ta durur (argon2 + chacha20poly1305). Luau eklentileri düz metin sır okuyamaz; sır, yalnızca izin verilen alanlara giden `kumo.http` isteğinde ağ sınırında enjekte edilir.
+- **Kalıcı hafıza** — SQLite'ta ham geçmiş asla silinmez; FTS5 ile hatırlama, erken budama ve sıkıştırma motoru kutudan gelir. Her model çağrısının ardından danışmanlık niteliğinde bir kullanım ölçeri bloğu üretilir (kota, USD'ye çevrilmez).
+- **Onay kapısı** — Riskli eylemler idempotent `approval_id` uçlarıyla onaya sunulur; kararlar konuşma akışı içinde kart olarak görünür.
+- **Native + web arayüz** — Aynı Rune görünümleri Windows/Linux masaüstünde ve wasm32 tarayıcı paketinde çalışır; dar ekranda (<600 pt) mobil düzen devreye girer.
+- **SDUI** — Eklentiler, arayüzlerini kod yerine hazır ekran bloklarıyla tanımlar; panel eylem döngüsü aynı istemciden akar.
+
+## Hızlı Başlangıç
+
+### Gereksinimler
+
 - **Rust toolchain** (`cargo` / `rustc`)
-- **Node.js 22+** ve **pnpm** (`apps/kumo-ui` derlemesi için)
+- Node.js/pnpm **gerekmez** (React arayüz silindi; tarayıcı paketi için `wasm32-unknown-unknown` hedefini `scripts/web-build.ps1` yönetir).
+- Betikler Windows PowerShell 5.1 içindir; Linux/macOS'ta aşağıdaki `cargo` komutları birebir çalışır.
 
-### 2. Tek Komutla Geliştirme ve Doğrulama (Windows PowerShell 5.1)
+### Daemon ve arayüzü çalıştırma
+
+İki terminalde:
+
 ```powershell
-# Web UI'yi derler ve kumod'u http://127.0.0.1:8787 üzerinde başlatır
-.\scripts\dev.ps1
+# 1) Daemon — http://127.0.0.1:8787
+cargo run -p kumod -- --host 127.0.0.1 --port 8787 --data-dir .kumo-data --plugins-dir plugins
 
-# Tam doğrulama paketi (cargo test + cargo clippy -D warnings + kumo-ui build)
-.\scripts\check.ps1
+# 2) Native masaüstü arayüzü (varsayılan olarak aynı adrese bağlanır)
+cargo run -p kumo-rune
 ```
 
-### 3. Doğrudan `kumod` ve `kumo` CLI Kullanımı
-`kumod` hem HTTP/WebSocket API'yi hem de derlenmiş `apps/kumo-ui/dist` Web UI/PWA arayüzünü tek binary üzerinden `http://127.0.0.1:8787` adresinde sunar:
+Ardından bir bot oluşturup Ana Bot yapın (yeni kurulum botsuz açılır):
+
 ```powershell
-cargo run --bin kumod -- --host 127.0.0.1 --port 8787 --data-dir .kumo-data --plugins-dir plugins --ui-dist apps/kumo-ui/dist
+cargo run --bin kumo -- bots create --name researcher --role worker --provider openai_compat --model gpt-4o-mini --system-prompt "Araştırma asistanı"
+cargo run --bin kumo -- bots primary <bot_id>
 ```
 
-Başka bir terminalden `kumo` CLI ile yönetim:
+Sağlayıcı anahtarını arayüzdeki **Sağlayıcılar** bölümünden veya CLI ile Vault'a kaydedin (`kumo vault set <key_name> "<secret>"`). Sohbete arayüzden ya da CLI'dan devam edin:
+
 ```powershell
 cargo run --bin kumo -- status
 cargo run --bin kumo -- chat --message "Merhaba KumoBot"
-cargo run --bin kumo -- approvals list
-cargo run --bin kumo -- approvals approve <approval_id>
-cargo run --bin kumo -- plugins list
-cargo run --bin kumo -- plugins reload sample-status-panel
-cargo run --bin kumo -- plugins approve <plugin_id>
-cargo run --bin kumo -- bots list
-cargo run --bin kumo -- bots create --name researcher --role worker --provider openai_compat --model gpt-4o-mini --system-prompt "Araştırma asistanı"
-cargo run --bin kumo -- bots primary <bot_id>
-cargo run --bin kumo -- vault set telegram_bot_token
-cargo run --bin kumo -- vault list
+cargo run --bin kumo -- chat            # etkileşimli REPL (varsayılan Ana Bot)
 ```
 
-### 4. Masaüstü Uygulaması (Opsiyonel Tauri v2)
-`apps/kumo-desktop/src-tauri` yerel `kumod` veya uzak VPS profiline bağlanan, sistem tepsisi ve bildirim destekli ince Tauri v2 kabuğudur:
+### Tarayıcıda çalıştırma (wasm, isteğe bağlı)
+
 ```powershell
-cargo check --manifest-path apps/kumo-desktop/src-tauri/Cargo.toml
-cargo run --manifest-path apps/kumo-desktop/src-tauri/Cargo.toml
+.\scripts\web-build.ps1                  # target/web altına wasm paketi + index.html
+$env:KUMO_UI_DIR = "target/web"          # kumod'a statik sunumu aç (opt-in)
+cargo run -p kumod -- --host 127.0.0.1 --port 8787 --data-dir .kumo-data --plugins-dir plugins
 ```
 
-### 5. VPS Dağıtımı (`deploy/`)
-- **Docker / Compose:** [deploy/Dockerfile](./deploy/Dockerfile) ve [deploy/docker-compose.yml](./deploy/docker-compose.yml)
-  ```bash
-  KUMO_MASTER_KEY="<32-byte-secret>" docker compose -f deploy/docker-compose.yml up -d --build
-  ```
-- **systemd (Linux VPS):** [deploy/kumod.service](./deploy/kumod.service) ve [deploy/kumod.env.example](./deploy/kumod.env.example)
+Tarayıcıda `http://127.0.0.1:8787` adresinden aynı arayüz açılır. Statik sunum varsayılan olarak **kapalıdır**.
 
-### 6. Dışarıya Açma (Tünel / LAN) — Kimlik Doğrulamalı Kapı
-`kumod` HTTP katmanında kimlik doğrulaması yapmaz: döngü tarafındaki `127.0.0.1` güvenlidir, ancak tünel, LAN bind'i veya VPS portu açıldığında `/api` ve `/ws` herkese açık olur. [scripts/kumo-auth-proxy.js](./scripts/kumo-auth-proxy.js) daemon'ın önüne oturum çerezi tabanlı bir kapı koyar (tarayıcı WebSocket el sıkışmasına `Authorization` başlığı ekleyemez, bu yüzden Basic auth tek başına yetmez):
+### CLI ile ilk adımlar
+
+| Komut | Açıklama |
+| :--- | :--- |
+| `kumo status` | Daemon sağlık, telemetri, bot, eklenti ve MCP özeti |
+| `kumo chat [--bot <id\|ad>] [-m "mesaj"] [--history]` | Botla sohbet veya etkileşimli REPL |
+| `kumo bots list \| create \| primary <id>` | Bot profillerini yönetin |
+| `kumo providers list \| models --provider <tür> \| test --provider <tür>` | Sağlayıcı kataloğu ve bağlantı testi |
+| `kumo approvals list \| approve <id> \| deny <id>` | Bekleyen onayları inceleyin ve karara bağlayın |
+| `kumo plugins list \| reload <id> \| approve <id> \| logs` | Luau eklentilerini yönetin |
+| `kumo vault list \| set <ad> [değer] \| delete <ad>` | Şifreli sır kasası (düz metin asla basılmaz) |
+
+Tüm komutlarda `--url` (veya `KUMO_URL` ortam değişkeni; varsayılan `http://127.0.0.1:8787`) ve `--json` bayrakları geçerlidir.
+
+## Mimari
+
+```mermaid
+graph LR
+    subgraph istemciler ["İstemciler"]
+        native["kumo-rune<br/>(native masaüstü)"]
+        web["kumo-rune<br/>(wasm32 web)"]
+        cli["kumo CLI"]
+    end
+    subgraph daemon ["kumod (daemon)"]
+        server["kumo-server<br/>HTTP + WebSocket API"]
+        agent["kumo-agent<br/>ajan döngüsü · araçlar · kullanım ölçeri"]
+        store[("kumo-store<br/>SQLite + FTS5 · şema v15")]
+        core["kumo-security · kumo-memory<br/>kumo-hooks · kumo-bots"]
+        luau["kumo-luau<br/>izole Luau VM'leri"]
+        provider["kumo-provider<br/>TokenHarbor · Anthropic · OpenAI-compat"]
+        external["kumo-external<br/>ACP CLI ajanları · Copilot SDK"]
+        mcp["kumo-mcp<br/>MCP istemcisi"]
+    end
+    native -->|"HTTP + WS · event_id imleci"| server
+    web -->|"HTTP + WS · event_id imleci"| server
+    cli --> server
+    server --> agent
+    agent --> store
+    agent --> core
+    agent --> luau
+    agent --> provider
+    agent --> external
+    external --> mcp
+```
+
+**Tasarım ilkeleri**
+
+1. **İnce mikro-çekirdek + override'lı kanca pipeline'ı:** Ajan döngüsü, ham SQLite deposu, güvenlik/onay kapısı ve süreç yöneticisi çekirdekte sabittir. Varsayılan hafıza, sıkıştırma ve temel araçlar %100 Rust ile gelir; kanca noktaları `override: true` ile durdurulup sıfırdan yazılabilir sürümlerle değiştirilebilir.
+2. **Prompt cache bütünlüğü:** Dinamik hafıza, eklenti listesi ve bot kadrosu system prompt başına **yazılmaz**; mesaj kuyruğunun sonuna `<system-update>` olarak eklenir. Sabit ön ek ve araç şemaları tur boyunca değişmez.
+3. **Tek eklenti dili: Luau:** Eklentiler tek binary'e gömülür — sıfır harici kurulum, anlık hot-reload. Her eklenti kendi izole VM/aktöründe çalışır (`sandbox(true)`, bellek/CPU limiti); VM'ler Tokio task'ları arasında paylaşılmaz.
+4. **Standart harici kapı:** MCP sunucuları ve ACP CLI ajanları yalnızca stdio JSON-RPC 2.0 ile bağlanır. Kendi döngüsünü süren harici ajanlar (`ExternalAgentRunner`) ile stateless LLM bağlantıları (`ModelProvider`) mimari olarak ayrı sözleşmelerdedir.
+5. **Ana Bot + normal botlar:** Kullanıcı birden fazla bot tanımlar, birini Ana Bot yaparak kadroyu yönettirir (prompt cache'i bozmayan kadro enjeksiyonuyla).
+6. **Dürüst durum:** Boş kurulum sahte veri göstermez; daemon ulaşılamazsa istemci çevrimdışı durumunda kalır. Canlı yüzeyi olmayan ekran sahte işlevsel gösterilmez.
+
+## Workspace
+
+16 üye: 15 crate + `apps/kumo-rune`. Binary'ler: `kumod` (daemon), `kumo` (CLI), `kumo-rune` (arayüz).
+
+| Crate | Görev |
+| :--- | :--- |
+| `kumo-proto` | Donmuş DTO'lar, olay zarfı (`event_id`) ve `ts-rs` çıktısı (`apps/kumo-ui/src/generated/` — bu dizin artık yalnızca üretilmiş tipleri taşır) |
+| `kumo-server` | Axum HTTP/WebSocket API sunucusu (opt-in `KUMO_UI_DIR` statik sunumu) |
+| `kumo-client` | `kumod` API istemci kütüphanesi (native + wasm32 transport; Rune UI ve CLI kullanır) |
+| `kumo-store` | SQLite deposu (migration v1–v15), FTS5 arama, olay imleç günlüğü |
+| `kumo-security` | Şifreli Vault (argon2 + chacha20poly1305) ve idempotent onay kapısı |
+| `kumo-agent` | Ajan döngüsü: streaming, iptal, araç dağıtımı, kullanım ölçeri |
+| `kumo-memory` | Varsayılan hafıza: erken budama, sıkıştırma motoru, FTS5 recall |
+| `kumo-hooks` | Override'lı kanca pipeline'ı, PluginManager, PluginScope yaşam döngüsü |
+| `kumo-luau` | Gömülü `mlua` (Luau) çalışma zamanı ve `kumo.*` Host API köprüsü |
+| `kumo-provider` | Stateless sağlayıcılar: TokenHarbor, Anthropic, OpenAI-uyumlu |
+| `kumo-external` | Harici ACP/CLI ajan koşucuları ve resmî Copilot SDK |
+| `kumo-bots` | Bot profilleri, Ana Bot orkestrasyonu, kadro bildirimleri |
+| `kumo-mcp` | Standart MCP stdio JSON-RPC 2.0 istemcisi ve izole süreç yöneticisi |
+| `kumod` | 7/24 arka plan daemon'ı (HTTP/WS API + yaşam döngüsü) |
+| `kumo-cli` | `kumo` terminal istemcisi |
+| `apps/kumo-rune` | Native Rune masaüstü uygulaması (pin `cb9bbfa`); aynı görünümler wasm32 paketi olarak da derlenir |
+
+> Eski tekil `kumo-core` crate'i 2026-12-09 modülerleştirmesiyle yukarıdaki crate'lere bölündü. React/PWA ve Tauri kabuğu 2026-12-10'da silindi; arayüz artık Rune'dur.
+
+## Yapılandırma
+
+### `kumod` bayrakları
+
+| Bayrak | Varsayılan | Açıklama |
+| :--- | :--- | :--- |
+| `--host` / `--port` | `127.0.0.1` / `8787` | Dinleme adresi |
+| `--data-dir` | `./data` | SQLite ve kalıcı veriler |
+| `--plugins-dir` | `./plugins` | Luau eklenti dizini |
+| `--max-iterations` | `25` | Tur başına azami araç çağrısı döngüsü |
+| `--max-tokens` | `4096` | Yanıt başına tamamlama bütçesi |
+| `--approval-timeout-secs` | `300` | Onay kapısının turu bekletme üst sınırı |
+| `--usage-budget-usd` / `--usage-budget-tokens` | — | Danışmanlık bütçesi (zorlanmaz, yalnızca ölçerde gösterilir) |
+| `--no-usage-meter` | kapalı | Kullanım ölçeri bloğunu kapatır |
+| `--no-quota-probe` | kapalı | Deneysel Copilot kota probunu atlar |
+
+### Ortam değişkenleri
+
+| Değişken | Açıklama |
+| :--- | :--- |
+| `KUMO_UI_DIR` | Tanımlıysa statik web UI bu dizinden sunulur (opt-in; örn. `target/web`) |
+| `KUMO_MASTER_KEY` | Başsız/VPS kurulumunda 32 baytlık Vault ana anahtarı (masaüstünde OS keyring kullanılır) |
+| `KUMO_URL` | `kumo` CLI'ın bağlanacağı daemon adresi |
+| `RUST_LOG` | `tracing` filtre düzeyi (örn. `info,kumo_luau=debug`) |
+
+## Sağlayıcılar
+
+| Sağlayıcı | Tür | Bağlantı |
+| :--- | :--- | :--- |
+| TokenHarbor | API anahtarı | Vault'ta `tokenharbor_api_key`; OpenAI veya Anthropic tel protokolü |
+| Anthropic | API anahtarı | Doğrudan Messages API |
+| OpenAI-uyumlu | API anahtarı + `base_url` | Herhangi bir OpenAI-uyumlu uç nokta |
+| GitHub Copilot | Resmî Rust `copilot-sdk` | Cihaz girişi (device flow) veya Vault token |
+| OpenCode | ACP CLI ajanı | `opencode acp` (kurulum + cihaz akışı arayüzden) |
+| Antigravity | ACP CLI ajanı | `agy acp` (kurulum + tarayıcı OAuth akışı arayüzden) |
+
+Model listeleri canlı katalogdan discovery ile gelir; model başına desteklenen `effort` düzeyleri ve varsayılanı sağlayıcının bildirdiği değerlerle sunulur. Kullanım ve abonelik kotaları ayrı eksendir: kota USD'ye çevrilmez.
+
+## Eklentiler
+
+Eklentiler, her biri kendi `kumo.toml` manifestiyle (yetki manifesti: kancalar, KV, bellek, HTTP alanları, sırlar, UI) tanımlanan Luau betiklerinden oluşur. Çekirdek, manifest dışındaki yetkiyi çalışma anında reddeder; eklenti onayı varsayılan olarak **kapalıdır** ve onaylanmadan etkinleşmez.
+
+- Örnek eklenti: [`plugins/sample-status-panel/kumo.toml`](./plugins/sample-status-panel/kumo.toml) — SDUI kart/liste/rozet blokları ve kalıcı KV kullanımı.
+- Sır sınırı: Luau düz metin sır okuyamaz. `{{secret:name}}` şablonu yalnızca manifestteki `http_domains` doğrulamasından sonra `kumo.http` ağ sınırında çözülür.
+- Hot-reload: `kumo plugins reload <id>` ile çalışan daemon yeniden başlatılmadan eklenti yenilenir.
+
+<details>
+<summary>Eklenti manifesti örneği (özet)</summary>
+
+```toml
+[plugin]
+id = "sample-status-panel"
+name = "Sample Status Panel"
+version = "0.1.0"
+entry = "init.luau"
+
+[limits]
+memory_mb = 16
+cpu_ms_per_call = 500
+
+[permissions]
+hooks = ["on_turn_end"]
+kv = "read_write"
+memory = "none"
+http_domains = []
+ui = true
+```
+
+</details>
+
+## Dağıtım
+
+### systemd (Linux VPS)
+
+[`deploy/kumod.service`](./deploy/kumod.service) ve [`deploy/kumod.env.example`](./deploy/kumod.env.example) (0600 izinli ortam dosyası; `KUMO_MASTER_KEY` buradan okunur).
+
+### Docker Compose
 
 ```bash
-# 8788 -> 8787 kimlik doğrulamalı proxy
-PROXY_PASS="<güçlü-parola>" node scripts/kumo-auth-proxy.js
-
-# Başka bir terminalde tünel (ör. Cloudflare Quick Tunnel)
-cloudflared tunnel --url http://127.0.0.1:8788
+KUMO_MASTER_KEY="<32-byte-secret>" docker compose -f deploy/docker-compose.yml up -d --build
 ```
 
-- `/` ve SPA istekleri giriş sayfasına düşer; doğru parola `HttpOnly` + `SameSite=Lax` `kumo_session` çerezi yazar, çerez `/api` ve `wss://.../ws` için de geçerlidir.
-- CLI/curl istemcileri `-u kumo:<parola>` ile Basic auth kullanabilir (`PROXY_USER` ile kullanıcı adı değişir).
-- `PROXY_PORT` ve `KUMO_UPSTREAM` (varsayılan `127.0.0.1:8787`) ile dinleme/upstream adresi değiştirilir; başarısız girişler IP başına 10 deneme / 10 dakika ile sınırlanır.
-- Quick Tunnel adresi geçicidir ve tünel kapandığında kaybolur; kalıcı erişim için adlandırılmış Cloudflare Tunnel veya yukarıdaki VPS dağıtımını kullan.
+> **Not (2026-12-11):** `deploy/Dockerfile` hâlâ silinen React UI'ı derlemeye çalıştığı için Docker build şu an **kırılmıştır**; düzeltilene kadar VPS'te `kumod` binary'sini doğrudan çalıştırın. Ayrıntı: [brain/state.md](./brain/state.md) Sıradaki Adımlar #6.
 
-## Netleşen Ana Kararlar
+### Dışa açma: kimlik doğrulamalı kapı
 
-1. **Çekirdek (İnce Rust Mikro-Çekirdek Daemon):** Çekirdek **Rust** ile masaüstünden bağımsız bir arka plan servisi olarak yazılır; VPS üzerinde 7/24 çalışabilir. Tauri masaüstü ve mobil uygulama bu servise bağlanan ince istemcilerdir.
-2. **Self-Hosted Konumlandırma:** Grok Bot / Dots / Duet deneyimini tek bir buluta veya aboneliğe hapsetmeden kullanıcının kendi donanımına taşımak (sıfır platform kilidi).
-3. **Çekirdek Sınırı (İnce Mikro-Çekirdek + Override'lı Kanca Pipeline):** İnce ajan döngüsü (state machine), ham SQLite oturum deposu, güvenlik/onay kapısı, sır kasası ve süreç yöneticisi çekirdekte sabit kalır. Varsayılan hafıza, sıkıştırma ve temel araçlar **%100 Rust** olarak kutudan çıkar; ancak durdurulabilir/ezilebilir (override) kanca noktalarıyla kullanıcı mevcut sisteme özellik ekleyebilir veya `override: true` ile komple kapatıp sıfırdan kendi sürümünü takabilir.
-4. **Sade Eklenti Mimarisi (`mlua`/Luau + Standart MCP/ACP):**
-   - **KumoBot'un Tek Eklenti Sistemi — Gömülü `mlua` (Luau) (`kumo-luau`, v0.1'den itibaren):** Tek Rust binary'sine auto-vendored gömülür; sıfır harici kurulum, anlık hot-reload, yerleşik `sandbox(true)` + bellek/CPU kesici + **Yetki Manifesti ve Onay Kapısı**. Hafıza, sıkıştırma (`override` dahil), kancalar, `kumo.ui` ekranları, REST araçları, hatta `kumo.http`/`kumo.ws` ile kanallar (Telegram, Discord, Webhook) ve özel HTTP provider'lar tek sistemde Luau ile yazılır.
-   - **Harici Süreç Kapısı — Yalnızca Standart `MCP` + `ACP` (JSON-RPC 2.0):** Özel bir dış süreç RPC protokolü (`remoc`, `mcp-bridge` veya özel `kumo/*` uzantısı) icat edilmez. Hazır MCP sunucuları (Playwright, Postgres vb.), ağır yerel/native araçlar (standart MCP sunucusu olarak) ve harici CLI ajanlar (ACP) doğrudan standart JSON-RPC 2.0 ile bağlanır.
-5. **Çoklu Provider ve Harici Ajan Ayrımı:** Stateless LLM bağlantıları (`ModelProvider`: resmi API key, OAuth) ile kendi döngüsünü süren harici ajanlar (`ExternalAgentRunner`: ACP, resmi CLI köprüsü) mimari olarak ayrı sözleşmelerde tutulur.
-6. **Ana Bot + Normal Botlar:** Kullanıcı birden fazla normal bot oluşturur ve istediği birini **ana bot** olarak atayarak diğerlerini yönettirir (prompt cache bütünlüğünü bozmayan kadro enjeksiyonuyla).
-7. **Hafıza ve Sonsuz Akış Hissi:** Ham geçmiş asla silinmez (SQLite); büyük araç çıktıları erken budanır, sıkıştırma öncesi kalıcı bilgiler hafızaya süzülür ve sabit özet şablonu korunur.
-8. **Mobil/PC Senkron UI:** Eklentiler merkez çekirdekte yaşar; arayüzlerini kod yerine hazır ekran blokları (gerekirse WebView) olarak tanımladıkları için PC ve mobilde ortak görünürler.
+`kumod` HTTP katmanında kimlik doğrulaması yapmaz: `127.0.0.1` döngü sınırı güvenlidir ancak tünel, LAN bind'i veya açık VPS portu `/api` ve `/ws` uçlarını herkese açar. [`scripts/kumo-auth-proxy.js`](./scripts/kumo-auth-proxy.js), daemon'ın önüne oturum çerezi tabanlı bir kapı koyar (tarayıcı WebSocket el sıkışması `Authorization` başlığı taşıyamadığı için Basic auth tek başına yetmez):
 
-## Adlandırma ve Workspace Standardı (`KumoBot`)
+```bash
+PROXY_PASS="<güçlü-parola>" node scripts/kumo-auth-proxy.js          # 8788 -> 8787 kapısı
+cloudflared tunnel --url http://127.0.0.1:8788                       # örnek tünel
+```
 
-- **Binary'ler:** `kumod` (7/24 arka plan Rust daemon'ı), `kumo` (CLI istemcisi).
-- **Ana Rust Crate'leri ve Arayüz:**
-  - `kumo-core`: İnce Rust mikro-çekirdek (ajan döngüsü, onay kapısı, sır kasası, SQLite oturum deposu, kanca/override yönlendiricisi, süreç yöneticisi, standart MCP/ACP istemcileri).
-  - `kumo-luau`: Gömülü `mlua` (Luau) çalışma zamanı, sandbox/limit yönetimi ve `kumo.*` Host API köprüsü (`kumo.kv`, `kumo.db`, `kumo.memory`, `kumo.http`, `kumo.ws`, `kumo.llm`, `kumo.ui`, `kumo.on`).
-  - `kumo-ui` + `kumo-desktop`: Tek ortak responsive React + TypeScript + Tailwind arayüzü (`ts-rs` ile Rust→TS otomatik tip üretimi); masaüstünde Tauri v2, web'de `kumod` Web UI, mobilde PWA / Tauri v2 Mobile.
-- **Namespace'ler:** KumoBot eklentileri için `kumo.*` Luau Host API; harici araç/ajan süreçleri için yalnızca standart **MCP** ve **ACP** (JSON-RPC 2.0).
+- Doğru parola `HttpOnly` + `SameSite=Lax` oturum çerezi yazar; çerez `/api` ve `wss://.../ws` için de geçerlidir. CLI/curl istemcileri `-u kumo:<parola>` ile Basic auth kullanabilir.
+- `PROXY_PORT` / `KUMO_UPSTREAM` ile dinleme ve upstream adresi değiştirilir; başarısız girişler IP başına 10 deneme / 10 dakika ile sınırlanır.
+- Quick Tunnel adresi geçicidir; kalıcı erişim için adlandırılmış Cloudflare Tunnel veya VPS dağıtımı kullanın.
 
-## Kalan Açık Başlıklar (Özet)
+## Geliştirme
 
-- **v0.1 MVP Dikey Kesiti:** Tek kişilik geliştiricide ilk çalışan sürüme girecek dar kapsamın kilitlenmesi.
-- **Mobil v1 Stratejisi ve Push Bildirimleri:** Arka planda uyuyan mobil WebSocket bağlantısına karşı ilk fazda Telegram/Discord + PWA mı, yoksa native mobil + push relay mi?
-- **WASM Sandbox Zamanlaması:** 3. parti güvenilmeyen dış araçlar için opsiyonel Wasmtime/WIT runner'ının v1 sonrası yol haritasındaki yeri.
-- Detaylar için bkz. [10-kararsiz-konular.md](./docs/10-kararsiz-konular.md) ve [07-acik-basliklar.md](./docs/07-acik-basliklar.md).
+```powershell
+cargo test -p kumo-proto            # donmuş sözleşme: alan değişince ts-rs çıktısı da yenilenir
+cargo check --workspace
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+.\scripts\check.ps1                          # tam kapı: test + clippy + generated drift
+.\scripts\check.ps1 -Fast -Package kumo-rune # düzenleme döngüsü: yalnız check (tek crate)
+.\scripts\check.ps1 -Medium                  # commit öncesi: check + test
+.\scripts\web-build.ps1 -Dev                 # hızlı wasm32 web derlemesi (target/web-dev)
+```
 
-## Not Dosyaları
+- **Katmanlı kapılar:** `-Fast` yalnız `cargo check`, `-Medium` check+test, varsayılan tam kapı (test+clippy+drift) yalnız push/teslim öncesi koşulur. Aynı anda tek cargo derlemesi çalıştırın (`Blocking waiting for file lock` görürseniz bekleyin).
+- **Test koşucusu:** `cargo nextest run -p <crate>` varsayılandır (doctestler nextest'te koşmaz; `kumo-proto` için ayrıca `cargo test -p kumo-proto` gerekir). Editörde `bacon [check|test|clippy]` izlemesi tanımlıdır.
+- **Bilinen eski betik:** `scripts/dev.ps1` silinen React UI'ını pnpm ile derlemeye çalışır ve güncel akışta kullanılmaz (bkz. [brain/state.md](./brain/state.md)).
 
-- [01-provider-baglantilari.md](./docs/01-provider-baglantilari.md) - `ModelProvider` vs `ExternalAgentRunner` ayrımı, API key, OAuth, ACP ve CLI bağlantıları, ban riski
-- [02-everything-is-plugin.md](./docs/02-everything-is-plugin.md) - DeepSeek Harness / Cordis / Pi / Goose dersleri ve kesinleşen Mikro-Çekirdek + Override'lı Kanca mimarisi
-- [03-dil-ve-mimari-tradeoff.md](./docs/03-dil-ve-mimari-tradeoff.md) - Rust daemon, Tauri, `mlua` (Luau) vs `rquickjs`/`boa`, Tek Hat JSON-RPC/MCP kararı ve neden `remoc`/WASM elendi
-- [04-kullanici-deneyimi.md](./docs/04-kullanici-deneyimi.md) - Son kullanıcı deneyimi, varsayılan kurulu paket ve gevşek bağımlılıklar
-- [05-ana-bot-ve-alt-botlar.md](./docs/05-ana-bot-ve-alt-botlar.md) - Ana bot ve normal botlar orkestrasyon tasarımı ve prompt cache bütünlüğü
-- [06-ajan-eklenti-uretimi.md](./docs/06-ajan-eklenti-uretimi.md) - Ajanların gömülü Luau (`mlua`) ile anlık eklenti üretimi, yetki manifesti, sandbox ve JSON-RPC/MCP katmanı
-- [07-acik-basliklar.md](./docs/07-acik-basliklar.md) - Kodlamaya geçmeden önce tasarlanacak açık teknik başlıklar
-- [08-mobil-ve-coklu-ekran-ui.md](./docs/08-mobil-ve-coklu-ekran-ui.md) - Mobil uygulama, çoklu cihaz senkronizasyonu, push bildirimi gerçeği ve eklenti GUI mimarisi
-- [09-vizyon-hafiza-ve-referanslar.md](./docs/09-vizyon-hafiza-ve-referanslar.md) - Grok Bot / Dots / Duet kıyası, hafıza-sıkıştırma tasarımı, açık kaynak Rust repoları ve Hermes dersleri
-- [10-kararsiz-konular.md](./docs/10-kararsiz-konular.md) - Karara bağlanan mimari ikilemlerin özeti ve kalan açık kararlar
-- [11-mvp-implementation-plan.md](./docs/11-mvp-implementation-plan.md) - KumoBot v0.1 MVP 6 haftalık dikey kesit uygulama planı, teknik sözleşmeler ve kabul kriterleri
+## Dokümantasyon
+
+| Belge | İçerik |
+| :--- | :--- |
+| [brain/state.md](./brain/state.md) | Güncel durum: aktif faz, doğrulama, açık kararlar (tek doğruluk kaynağı) |
+| [brain/decisions/](./brain/decisions/0004-prompt-cache-integrity-and-sqlite-raw-memory.md) | Mimari Karar Kayıtları ADR-0001…0004 |
+| [brain/specs/](./brain/specs/README.md) | Çekirdek sözleşmeler (kullanım ölçeri spec'i dahil) |
+| [apps/kumo-rune/DESIGN.md](./apps/kumo-rune/DESIGN.md) | Rune tasarım ilkeleri (malzeme, tipografi, motion, avatar) |
+| [rune-docs/00-index.md](./rune-docs/00-index.md) | Rune belge seti (pin `cb9bbfa` anlık görüntüsü, 2026-12-09) |
+| [AGENTS.md](./AGENTS.md) | Ajan/geliştirici çalışma kuralları ve teslim kriterleri |
+
+<details>
+<summary>Tasarım belgeleri (<code>docs/</code>, tarihî kayıtlar)</summary>
+
+- [01-provider-baglantilari.md](./docs/01-provider-baglantilari.md) — `ModelProvider` vs `ExternalAgentRunner` ayrımı, ban riski
+- [02-everything-is-plugin.md](./docs/02-everything-is-plugin.md) — Mikro-çekirdek + override'lı kanca mimarisi dersleri
+- [03-dil-ve-mimari-tradeoff.md](./docs/03-dil-ve-mimari-tradeoff.md) — Dil/yığın tradeoff'ları (Tauri kararı tarihîdir; güncel UI Rune'dur)
+- [04-kullanici-deneyimi.md](./docs/04-kullanici-deneyimi.md) — Son kullanıcı deneyimi
+- [05-ana-bot-ve-alt-botlar.md](./docs/05-ana-bot-ve-alt-botlar.md) — Ana bot orkestrasyonu ve prompt cache bütünlüğü
+- [06-ajan-eklenti-uretimi.md](./docs/06-ajan-eklenti-uretimi.md) — Canlı eklenti üretimi, yetki manifesti, sandbox
+- [07-acik-basliklar.md](./docs/07-acik-basliklar.md) — Açık teknik başlıkların ilk haritası
+- [08-mobil-ve-coklu-ekran-ui.md](./docs/08-mobil-ve-coklu-ekran-ui.md) — Mobil/çoklu ekran; PWA yaklaşımı tarihîdir (bugün wasm + dar ekran)
+- [09-vizyon-hafiza-ve-referanslar.md](./docs/09-vizyon-hafiza-ve-referanslar.md) — Vizyon, hafıza/sıkıştırma ve OSS referansları
+- [10-kararsiz-konular.md](./docs/10-kararsiz-konular.md) — Kapanan ve kalan mimari kararlar (2026-12-07)
+- [11-mvp-implementation-plan.md](./docs/11-mvp-implementation-plan.md) — v0.1 MVP uygulama planı (uygulandı ve aşıldı)
+- [12-modularization-plan.md](./docs/12-modularization-plan.md) — Modülerleştirme planı (uygulandı)
+- [13-provider-usage-plan.md](./docs/13-provider-usage-plan.md) — Provider Usage planı (uygulandı)
+- [14-motion-plan.md](./docs/14-motion-plan.md) — Hareket sistemi planı (uygulandı)
+- [15-icon-rail-tooltip-plan.md](./docs/15-icon-rail-tooltip-plan.md) — İkon rayı + tooltip planı (uygulandı)
+
+</details>
+
+## Katkıda Bulunma
+
+- Çalışma sınırı ve teslim kriterleri [AGENTS.md](./AGENTS.md) içindedir (tek bağlayıcı kaynak; burada tekrarlanmaz).
+- Oturum başında [brain/state.md](./brain/state.md), [brain/index.md](./brain/index.md) ve [brain/lessons.md](./brain/lessons.md) okunur; oturum sonunda durum, günlük ve indeks güncellenir.
+- Yeni workspace crate'i veya harici bağımlılık eklemeden önce onay alınır; `kumo-proto` sözleşmesi kırıcı değişikliğinde `ts-rs` çıktısı aynı turda yenilenir.
+- `brain/log/` ve `brain/decisions/` append-only'dir: geçmiş kayıtlar geriye dönük değiştirilmez.
+
+## Lisans
+
+[MIT](./LICENSE) — ayrıntılar için LICENSE dosyasına bakın.

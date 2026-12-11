@@ -1,5 +1,7 @@
 # Provider Bağlantıları ve Ban Riski
 
+> **Durum (2026-12-11):** Tarihî tasarım belgesi (2026-12-07). Çekirdek ilkeler geçerlidir; güncel uygulama durumu için [brain/state.md](../brain/state.md).
+
 ## Hedef
 
 Uygulamada tek bir bağlantı yöntemine bağlı kalmamak; her sağlayıcı (provider) için hangisi en uygun ve güvenliyse onunla bağlanmak:

@@ -2,7 +2,7 @@
 id: usage-meter
 status: active
 created: 2026-12-08
-updated: 2026-12-08
+updated: 2026-12-11
 related_adr: [0004]
 tags: [provider, core, memory, acp, ui]
 ---
@@ -21,7 +21,7 @@ Sözleşmenin sahibi olduğu sınır:
 - Abonelik kotasının gözlem olarak raporlanması ve **asla USD'ye çevrilmemesi**.
 - Bloğun mesaj kuyruğunun sonuna eklenmesi ve sabit system prompt ön ekinin değişmemesi.
 
-Sözleşmenin kapsamı dışında kalanlar: `GET /api/telemetry` uç noktası ve UI rozeti ([ChatView.tsx](../../apps/kumo-ui/src/components/ChatView.tsx)), SQLite şemasının kendisi, kanca (`hook`) pipeline'ının genel davranışı ve sağlayıcı adaptörlerinin HTTP/SSE ayrıntıları. Bunlar yalnızca bu sözleşmenin girdi/çıktıları olarak anılır.
+Sözleşmenin kapsamı dışında kalanlar: `GET /api/telemetry` uç noktası ve UI'daki Usage ekranı ([usage.rs](../../apps/kumo-rune/src/usage.rs)), SQLite şemasının kendisi, kanca (`hook`) pipeline'ının genel davranışı ve sağlayıcı adaptörlerinin HTTP/SSE ayrıntıları. Bunlar yalnızca bu sözleşmenin girdi/çıktıları olarak anılır.
 
 Bu sözleşme [ADR-0004](../decisions/0004-prompt-cache-integrity-and-sqlite-raw-memory.md) ile kilitlenen "dinamik veri system prompt başına yazılmaz, `<system-update>` olarak mesaj sonuna eklenir" kararının ölçer özelindeki uygulamasıdır.
 
@@ -37,7 +37,7 @@ Bu sözleşme [ADR-0004](../decisions/0004-prompt-cache-integrity-and-sqlite-raw
 | `agent_reported` | `AcpExternal`, `CopilotSdk` | ACP `usage_update` (`used`/`size`/`cost`), Copilot `quotaSnapshots` (`remainingPercentage`) + `assistant.usage` | Bağlam doluluk yüzdesi + kalan kota yüzdesi + ajan kendi maliyetini bildiriyorsa o maliyet |
 | `unpriced` | Bilinmeyen model kimliği veya özel `base_url` | Yalnızca token, ya da hiçbir şey | `est_cost=unknown` |
 
-Sağlayıcı sınıflandırması `ProviderKind` üzerinden yapılır ([bot.rs](../../crates/kumo-proto/src/bot.rs)): `AcpExternal` ve `CopilotSdk` harici ajan yolundadır ([catalog.rs](../../crates/kumo-core/src/provider/catalog.rs), `is_external_provider`), `Mock` ise **bilinen sıfır** maliyetlidir (faturalanmış çağrı yoktur).
+Sağlayıcı sınıflandırması `ProviderKind` üzerinden yapılır ([bot.rs](../../crates/kumo-proto/src/bot.rs)): `AcpExternal` ve `CopilotSdk` harici ajan yolundadır ([catalog.rs](../../crates/kumo-provider/src/catalog.rs), `is_external_provider`). Üretimde `Mock` sağlayıcı türü yoktur (`ProviderKind`'da yok); `MockProvider` yalnız testlerde (`test-util` feature) kullanılır ve faturalanmış çağrı olmadığı için **bilinen sıfır** maliyetlidir.
 
 ### 2. Blok dilbilgisi (birebir uygulanacak biçim)
 
@@ -99,15 +99,15 @@ Biçim kuralları:
 
 `session:` satırı: `calls`, `in`, `cache_read`, `cache_write`, `out`, `est_cost`.
 
-- `session` satırının sayaçları SQLite `usage_records` toplamından gelir. `cache_creation_tokens` kolonu **v3 migration'ından itibaren mevcuttur** ([schema.rs](../../crates/kumo-core/src/store/schema.rs), `usage_records`) ve `ProviderUsage::cache_creation_tokens` değerinden doldurulur ([agent/mod.rs](../../crates/kumo-core/src/agent/mod.rs), `record_usage` çağrısı); bu yüzden `session` satırı `cache_write` alanını toplam anlamlı olduğunda yazar. Örnek bloklar dondurulmuş biçimi gösterir; gerçek çıktıda `api_priced` oturum satırı `cache_write` taşır.
-- **v3 öncesi satırlar için `cache_creation_tokens = 0`'dır** çünkü bu sayaç o dönemde hiç kaydedilmiyordu. Dolayısıyla eski ve yeni satırları birlikte kapsayan bir oturum toplamı `cache_write` için bir **alt sınırdır** ve eski turların önbellek yazma maliyeti geriye dönük olarak yeniden kurulamaz.
+- `session` satırının sayaçları SQLite `usage_records` toplamından gelir. `cache_creation_tokens` kolonu **v5 migration'ından itibaren mevcuttur** (`usage_meter_and_quota_observations`, [schema.rs](../../crates/kumo-store/src/schema.rs), `usage_records`) ve `ProviderUsage::cache_creation_tokens` değerinden doldurulur ([lib.rs](../../crates/kumo-agent/src/lib.rs), `record_usage` çağrısı); bu yüzden `session` satırı `cache_write` alanını toplam anlamlı olduğunda yazar. Örnek bloklar dondurulmuş biçimi gösterir; gerçek çıktıda `api_priced` oturum satırı `cache_write` taşır.
+- **v5 öncesi satırlar için `cache_creation_tokens = 0`'dır** çünkü bu sayaç o dönemde hiç kaydedilmiyordu. Dolayısıyla eski ve yeni satırları birlikte kapsayan bir oturum toplamı `cache_write` için bir **alt sınırdır** ve eski turların önbellek yazma maliyeti geriye dönük olarak yeniden kurulamaz.
 - `usage_records` tablosunda `turn_id` kolonu yoktur; bu yüzden `turn` satırı SQLite'tan yeniden kurulamaz, tur boyunca bellekte biriktirilmelidir.
 - Harici ajan yolu da artık `record_usage` yazar: turda gelen `ExternalAgentEvent::Usage` sayaçları `meter_source = agent_reported` ve `cost_known = 0` ile kalıcılaşır, böylece `agent_reported` oturum sayaçları da SQLite toplamından gelir. `agent_reported` oturum satırı `cache_read` alanını hiç yazmaz; `cache_write` alanını ise yalnızca kaynak gerçekten bir değer bildirdiyse yazar (sıfır doldurulmaz).
 
 Ortak atlama kuralları:
 
 - Bir sayaç **gerçekten bilinmiyorsa** alan yazılmaz. Bilinen sıfır `0` olarak yazılır (ör. tamamen önbellekten okunan turda `in=0`).
-- `est_cost` asla atlanmaz; üç değerden biridir: `$x.yyyy` (bilinen maliyet), `$0.0000` (`Mock` gibi bilinen sıfır), `unknown` (fiyatı doğrulanmamış).
+- `est_cost` asla atlanmaz; üç değerden biridir: `$x.yyyy` (bilinen maliyet), `$0.0000` (bilinen sıfır; üretimde yalnız gerçekten faturalanmayan test double'ı `MockProvider` için), `unknown` (fiyatı doğrulanmamış).
 - `budget:` satırı bütçe yapılandırılmamışsa **tamamen atlanır**; `quota:` satırı kota kaynağı yoksa **tamamen atlanır**.
 - Geri düşüşle (aile/segment bazlı varsayımla) tahmin edilen bir satırın `est_cost` değeri hemen ardından `(~est)` son ekiyle işaretlenir: `est_cost=$0.0121(~est)`. Kesin model eşleşmesinden gelen değer bu eki taşımaz.
 
@@ -143,7 +143,7 @@ cache_write  = cache_creation_input_tokens
 out          = output_tokens
 ```
 
-Bu eşleme [anthropic.rs](../../crates/kumo-core/src/provider/anthropic.rs) içindeki SSE ayrıştırmasında birebir böyledir: `message_start.message.usage` → `input_tokens` / `cache_read_input_tokens` / `cache_creation_input_tokens`, `message_delta.usage.output_tokens` → `completion_tokens`.
+Bu eşleme [anthropic.rs](../../crates/kumo-provider/src/anthropic.rs) içindeki SSE ayrıştırmasında birebir böyledir: `message_start.message.usage` → `input_tokens` / `cache_read_input_tokens` / `cache_creation_input_tokens`, `message_delta.usage.output_tokens` → `completion_tokens`.
 
 **OpenAI uyumlu** (`prompt_tokens` önbelleği **içerir**):
 
@@ -154,11 +154,11 @@ cache_write = 0
 out         = completion_tokens
 ```
 
-Ayrıştırma [openai.rs](../../crates/kumo-core/src/provider/openai.rs) içindedir (`prompt_tokens_details.cached_tokens`, geri düşüş olarak `usage.cached_tokens`).
+Ayrıştırma [openai.rs](../../crates/kumo-provider/src/openai.rs) içindedir (`prompt_tokens_details.cached_tokens`, geri düşüş olarak `usage.cached_tokens`).
 
 **TokenHarbor** iki tel protokolünden birini seçer (`WireProtocol::OpenAi` / `WireProtocol::Anthropic`); normalizasyon seçilen protokole göre yapılır, sağlayıcı adına göre değil.
 
-**Bugünkü hata (bu sözleşmenin düzelttiği durum):** [agent/mod.rs](../../crates/kumo-core/src/agent/mod.rs) içindeki `record_usage` bloğu her sağlayıcıyı sabit `$3/MTok` girdi ve `$15/MTok` çıktı ile fiyatlar, `cache_creation_tokens` alanını tamamen yok sayar ve `cached_tokens`'ı `prompt_tokens`'ın **üstüne** ekler. Sonuç: Anthropic turları eksik sayılır (önbellek okuması gerçek girdinin büyük kısmıyken yalnızca küçük bir ek terimle temsil edilir), OpenAI uyumlu turlarda ise önbellek isabetleri iki kez faturalanır.
+**Bu sözleşmenin düzelttiği eski hata:** Sözleşme öncesinde `record_usage` bloğu her sağlayıcıyı sabit `$3/MTok` girdi ve `$15/MTok` çıktı ile fiyatlar, `cache_creation_tokens` alanını tamamen yok sayar ve `cached_tokens`'ı `prompt_tokens`'ın **üstüne** eklerdi. Sonuç: Anthropic turları eksik sayılır (önbellek okuması gerçek girdinin büyük kısmıyken yalnızca küçük bir ek terimle temsil edilir), OpenAI uyumlu turlarda ise önbellek isabetleri iki kez faturalanırdı. Güncel uygulama: `record_usage` maliyeti [pricing.rs](../../crates/kumo-provider/src/pricing.rs) içindeki `estimate_cost` ile hesaplar; sabit fiyat ve çift sayım yoktur.
 
 ### 6. Fiyatlandırma sözleşmesi
 
@@ -186,7 +186,7 @@ est_cost = (uncached_in * input_price
 ```
 
 - KumoBot istekleri `cache_control: {"type": "ephemeral"}` yazar, `ttl` alanı göndermez; bu nedenle **5 dakikalık** yazma kademesi geçerlidir ve tablonun 5 dk kolonu kullanılır. 1 saatlik (2×) kademe, istek `ttl: "1h"` taşıyan bir yol kazanana kadar kullanılmaz.
-- **Bilinmeyen bilinmeyen olarak yazılır:** model kimliği tabloda yoksa ya da `base_url` özel/doğrulanmamışsa `est_cost=unknown`. `$0.0`, `$0.0000` veya sessizce atlanmış maliyet **yasaktır**; `$0` yalnızca `Mock` gibi gerçekten faturalanmayan çağrılar için "bilinen sıfır"dır.
+- **Bilinmeyen bilinmeyen olarak yazılır:** model kimliği tabloda yoksa ya da `base_url` özel/doğrulanmamışsa `est_cost=unknown`. `$0.0`, `$0.0000` veya sessizce atlanmış maliyet **yasaktır**; `$0` yalnızca gerçekten faturalanmayan çağrılar (testlerde `MockProvider`) için "bilinen sıfır"dır.
 - USD limiti yapılandırılmışken maliyet bilinmiyorsa bütçe durumu `paused(price_unknown)` olur; limit sıfır varsayımıyla "aşıldı" sayılmaz.
 
 ### 7. Kota sözleşmesi (abonelik)
@@ -209,17 +209,17 @@ Kota kuralları:
 
 Anthropic önbellek ön eki sırayla `tools` → `system` → `messages` olarak kurulur; açık bir `cache_control` kırılma noktası yeniden kullanılabilir içeriğin sonunu işaretler ve kırılma noktasında veya **öncesinde** değişen her şey ondan sonrasını geçersiz kılar. Kural tek cümledir: önbellek bir **önek eşleşmesidir**; önekteki herhangi bir değişiklik sonrasını geçersiz kılar.
 
-KumoBot'un istek biçimi ([anthropic.rs](../../crates/kumo-core/src/provider/anthropic.rs)): system prompt ayrı üst düzey `system` alanıdır ve `cache_control: ephemeral` taşır; son araç tanımı da `cache_control: ephemeral` taşır; `messages[]` içindeki mesajlar ise `cache_control = false` ile üretilir ([memory/mod.rs](../../crates/kumo-core/src/memory/mod.rs), `build_context`). Yani açık kırılma noktaları `tools` ve `system` sonundadır; konuşma geçmişi bu noktaların **sonrasında** kalır.
+KumoBot'un istek biçimi ([anthropic.rs](../../crates/kumo-provider/src/anthropic.rs)): system prompt ayrı üst düzey `system` alanıdır ve `cache_control: ephemeral` taşır; son araç tanımı da `cache_control: ephemeral` taşır; `messages[]` içindeki mesajlar ise `cache_control = false` ile üretilir ([kumo-memory lib.rs](../../crates/kumo-memory/src/lib.rs), `build_context`). Yani açık kırılma noktaları `tools` ve `system` sonundadır; konuşma geçmişi bu noktaların **sonrasında** kalır.
 
 Bu nedenle ölçer bloğu kuyruğa eklenir, öne yazılmaz:
 
-1. `AgentLoop::push_system_update` bloğu oturum kuyruğuna bırakır ([agent/mod.rs](../../crates/kumo-core/src/agent/mod.rs)).
+1. `AgentLoop::push_system_update` bloğu oturum kuyruğuna bırakır ([kumo-agent lib.rs](../../crates/kumo-agent/src/lib.rs)).
 2. `MemoryEngine::build_context` kuyruğu boşaltır ve blokları `ChatMessage::system_update` olarak `messages[]`'in **sonuna** ekler; `tools`, üst düzey `system` ve mevcut mesajların baytlarına dokunmaz.
 3. Blok hiçbir zaman `append_message` ile **kalıcılaştırılmaz**. Yalnızca o isteğin gövdesinde yaşar; sonraki turlarda geçmişe geri sızmaz. Kalıcı kaynak `usage_records`'tur ve blok her turda oradan yeniden türetilir.
 
-Değişmez: **sabit system prompt ön eki asla değiştirilmez.** `ProviderRequest.system_prompt` her çağrıda `bot.system_prompt`'un bayt bayt aynısıdır ([agent/mod.rs](../../crates/kumo-core/src/agent/mod.rs), istek kurulumu); ölçer, hafıza geri çağırması, eklenti listesi veya kadro değişikliği bu alana yazılmaz.
+Değişmez: **sabit system prompt ön eki asla değiştirilmez.** `ProviderRequest.system_prompt` her çağrıda `bot.system_prompt`'un bayt bayt aynısıdır ([kumo-agent lib.rs](../../crates/kumo-agent/src/lib.rs), istek kurulumu); ölçer, hafıza geri çağırması, eklenti listesi veya kadro değişikliği bu alana yazılmaz.
 
-Tel üzerindeki bir ayrıntı kayda değer: Anthropic gövdesinde `MessageRole::System` mesajları `{"role": "user"}` olarak serileştirilir ([anthropic.rs](../../crates/kumo-core/src/provider/anthropic.rs)). Yani bu rotada ölçer, geçmişin ardına eklenen bir **kullanıcı rolü** metnidir; önbellek güvenliği "geçmişte system rolü özel davranır" varsayımından değil, **ön ekin önüne hiçbir şey yazılmamasından** gelir. OpenAI uyumlu rotada aynı mesaj `{"role": "system"}` olarak gider ([openai.rs](../../crates/kumo-core/src/provider/openai.rs)), yani orada geçmişin ortasında bir system mesajı oluşur.
+Tel üzerindeki bir ayrıntı kayda değer: Anthropic gövdesinde `MessageRole::System` mesajları `{"role": "user"}` olarak serileştirilir ([anthropic.rs](../../crates/kumo-provider/src/anthropic.rs)). Yani bu rotada ölçer, geçmişin ardına eklenen bir **kullanıcı rolü** metnidir; önbellek güvenliği "geçmişte system rolü özel davranır" varsayımından değil, **ön ekin önüne hiçbir şey yazılmamasından** gelir. OpenAI uyumlu rotada aynı mesaj `{"role": "system"}` olarak gider ([openai.rs](../../crates/kumo-provider/src/openai.rs)), yani orada geçmişin ortasında bir system mesajı oluşur.
 
 ### 9. Danışmanlık sözleşmesi
 
@@ -252,10 +252,10 @@ Gerekçe: Claude'un kendi ajan döngüsündeki sunucu taraflı görev bütçesi 
 - **Harici ajan `usage_update` göndermiyor:** Kota satırı yazılmaz, ölçer `unpriced` davranışına düşer; bu bir hata değil, bilinen boşluktur.
 - **`size == 0`:** Yüzde hesaplanmaz, `remaining=0.0%` yazılır; sıfıra bölme ve `NaN`/`inf` yasak.
 - **USD dışı `cost.currency`:** `$` alanına yazılmaz, dönüştürülmez; USD ekseni `unknown`.
-- **v3 öncesi satırlar:** `cache_creation_tokens` kolonu bu satırlarda `0`'dır çünkü değer hiç kaydedilmiyordu; eski ve yeni satırları kapsayan oturum toplamı `cache_write` için alt sınırdır, geriye dönük yeniden kurulamaz.
+- **v5 öncesi satırlar:** `cache_creation_tokens` kolonu bu satırlarda `0`'dır çünkü değer hiç kaydedilmiyordu; eski ve yeni satırları kapsayan oturum toplamı `cache_write` için alt sınırdır, geriye dönük yeniden kurulamaz.
 - **İlk tur / kullanım yok:** `session` satırı sıfır sayaçlarla yazılabilir; bütçe yapılandırılmışsa `status=none` olur, `over` değil.
 - **Bütçe aşıldı:** Yalnızca `status=over` yazılır; tur devam eder.
-- **`Mock` sağlayıcısı:** `est_cost=$0.0000` (bilinen sıfır), `unknown` değil.
+- **Test double'ı `MockProvider`:** `est_cost=$0.0000` (bilinen sıfır), `unknown` değil. Üretimde `Mock` sağlayıcı türü yoktur.
 - **Bozuk harici yük (parse hatası):** Ölçer üretimi sessizce `unpriced`'a düşer; hiçbir koşulda tur hatasına dönüşmez, panik üretmez.
 - **Düzeltme öncesi satırlar:** `usage_records` içindeki eski kayıtlar karma sayaç semantiği taşır ve geriye dönük yeniden normalleştirilmez; ölçer bunları düzeltilmiş saymaz, `provider` kolonuyla ayrıştırır.
 

@@ -1,5 +1,7 @@
 # Mobil Uygulama ve Çoklu Ekran UI Senkronizasyonu
 
+> **Durum (2026-12-11):** Tarihî tasarım belgesi (2026-12-07). PWA/Tauri mobil yaklaşımı yerine bugün Rune wasm32 web paketi + dar ekran (<600 pt) düzeni çalışıyor; native mobil uygulama ve push hâlâ açık başlıktır. Güncel durum için [brain/state.md](../brain/state.md).
+
 ## Problem
 
 Kullanıcı PC'de bir eklentiyle arayüze yeni bir özellik veya panel eklediğinde, telefondaki mobil uygulamaya geçtiğinde aynı eklemeyi nasıl görecek?

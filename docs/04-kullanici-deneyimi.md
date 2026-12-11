@@ -1,5 +1,7 @@
 # Son Kullanıcı Deneyimi (UX)
 
+> **Durum (2026-12-11):** Tarihî tasarım belgesi (2026-12-07). Çekirdek ilkeler geçerlidir; güncel uygulama durumu için [brain/state.md](../brain/state.md).
+
 ## Artılar
 
 1. **Hafif ve temiz kurulum:** Kullanıcı kullanmadığı özelliklerin yükünü taşımaz; ihtiyacı oldukça yeni eklenti açar.

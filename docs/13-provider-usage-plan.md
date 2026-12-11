@@ -1,6 +1,6 @@
 # Provider Usage (Limit) Bölümü — Uygulama Planı
 
-**Durum:** draft (kullanıcı onayı bekliyor)
+**Durum:** uygulandı (2026-12-09) — bkz. [brain/log/2026-12-09-provider-usage-app.md](../brain/log/2026-12-09-provider-usage-app.md); Usage sonradan Providers alt-bölümünden ayrı sekmeye taşındı.
 **Tarih:** 2026-12-09
 **İlgili sözleşmeler:** brain/specs/usage-meter.md, brain/decisions/0004-prompt-cache-integrity-and-sqlite-raw-memory.md
 **Kapsam:** Providers sekmesine, bağlı provider'lar için kalan limit/kullanım alt-bölümü. Provider'lar: TokenHarbor, OpenCode (Zen free + Go), Antigravity, Copilot.

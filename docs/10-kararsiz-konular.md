@@ -1,5 +1,7 @@
 # Mimari Karar Durumu: Kapanan Konular ve Kalan Açık Kararlar
 
+> **Durum (2026-12-11):** Tarihî tasarım belgesi (2026-12-07). UI yığını kararı sonrasında değişti (React/Tauri → Rune, 2026-12-10); kalan açık kararlar için [brain/state.md](../brain/state.md) esas alınır.
+
 Tarih: 2026-12-07
 
 Önceki turda açık kalan 4 ana mimari ikilemin tamamı tasarım görüşmesiyle netleştirildi. Aşağıda **karara bağlanan maddeler** ile kodlama öncesi netleştirilmesi gereken **kalan açık başlıklar** yer alıyor.

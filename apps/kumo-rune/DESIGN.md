@@ -100,8 +100,15 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
 - CommandPalette (Ctrl+K): üst ortada en çok 560 overlay kart, Popover malzeme,
   tek birincil odak arama alanında; klavye gezintisi oklar/Enter/Escape,
   Escape odağı çağıran öğeye geri verir.
-- Sağ panel kalıcı kolon değildir: işe özel açılan yuva. Geniş pencerede dock
-  (1240+), altında overlay; sohbet 420 altına sıkışmaz.
+- Sağ panel kalıcı kolon değildir: işe özel açılan yuva. Geniş pencerede dock,
+  dar ekranda (<600 pt) tutamaçsız tam ekran çekmece. Genişlik sürüklenerek
+  ayarlanır: 344 pt varsayılan, 280–560 pt aralığı, sohbet kolonu 360 pt'nin
+  altına sıkışmaz; çift tık varsayılana döner, tutamaç `separator` rolüyle
+  klavye ok/Page/Home-End ile de sürülür (genişlik oturum içi, kayıtlı değil).
+- Provider kartı (Sağlayıcılar): kart içi model arama, görünüm-kapsamlı
+  "hepsini seç/gizle" (arama aktifken eşleşenler üstünde), geri al şeridi,
+  yetenek + görünüm çipleri, satırda "yeni" rozeti. Seçim kaydı
+  include-semantiğindedir ("hepsini seç" kaydı siler, yeni modeller görünür kalır).
 - Dürüst placeholder: olmayan ekran sahte işlevsel gösterilmez (spec 3.1).
 - Bağlantı durumu: nokta tek başına anlam taşımaz; aynı bilgi ince durum
   şeridinde metinle de söylenir.

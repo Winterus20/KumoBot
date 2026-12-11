@@ -1,5 +1,7 @@
 # Sıradaki Açık Teknik Başlıklar
 
+> **Durum (2026-12-11):** Tarihî tasarım belgesi (2026-12-07). Başlıkların güncel durumu için bkz. [10-kararsiz-konular.md](./10-kararsiz-konular.md) ve [brain/state.md](../brain/state.md).
+
 Kesinleşen mimari kararlar ve kalan açık karar noktaları için bkz. [10-kararsiz-konular.md](./10-kararsiz-konular.md). Kodlamaya geçmeden önce tasarlanması gereken teknik başlıklar:
 
 1. **Eklenti sözleşmesi, Luau Host API ve Yetki Manifesti (yüksek öncelik):**

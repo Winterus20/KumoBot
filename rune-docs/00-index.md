@@ -5,7 +5,8 @@
 **Anlık görüntü tarihi:** 2026-12-09  
 **Referans upstream rev:** `cb9bbfab079b3efd5c377e088d2ba1a425f671c7` (`dev` dalı, 2026-12-09T20:38:21Z — "fix(macos): handle non-exhaustive LinkEffect match in display_link (#5078)")  
 **Lisans:** MIT (Anomaly)  
-**Durum:** Rune pre-release'tir; `dev` dalı never rewritten olduğu için rev pinlenir. Kod yazmaya başlamadan önce rev hâlâ güncel mi kontrol et (bkz. 02).
+**Durum:** Rune pre-release'tir; `dev` dalı never rewritten olduğu için rev pinlenir. Kod yazmaya başlamadan önce rev hâlâ güncel mi kontrol et (bkz. 02).  
+**Repo durumu notu (2026-12-11):** Bu set 2026-12-09 anlık görüntüsüdür; Rune pin (`cb9bbfa`) hâlâ günceldir ancak `09`/`10` belgelerindeki repo-içi yollar geçiş öncesi ağaca işaret eder (ör. silinen `apps/kumo-ui/...`, `apps/kumo-desktop/...`). Geçiş 2026-12-10'da tamamlandı; güncel durum için [brain/state.md](../brain/state.md).
 
 ---
 

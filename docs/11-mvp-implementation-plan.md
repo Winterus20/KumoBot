@@ -1,5 +1,7 @@
 # KumoBot v0.1 MVP Uygulama Planı (Implementation Plan)
 
+> **Durum (2026-12-11):** Bu plan uygulandı ve aşıldı (MVP çekirdeği + modülerleşme + Rune geçişi). Güncel durum için [brain/state.md](../brain/state.md); belge tarihî kayıt olarak korunur.
+
 Tarih: 2026-12-07
 
 Bu belge, `docs/` klasöründeki tasarım kararlarını **tek kişilik geliştiricinin (solo developer) 6 haftada günlük kullanılabilir bir v0.1 dikey kesitine** dönüştürmek için somut mimari sözleşmeleri, klasör yapısını, modüler geliştirme hatlarını ve doğrulama kriterlerini tanımlar.

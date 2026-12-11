@@ -1,5 +1,7 @@
 # Vizyon, Hafıza/Sıkıştırma ve Açık Kaynak Referanslar
 
+> **Durum (2026-12-11):** Tarihî tasarım belgesi (2026-12-07). Çekirdek ilkeler geçerlidir; güncel uygulama durumu için [brain/state.md](../brain/state.md).
+
 ## 1. Ürün Vizyonu: Self-Hosted Grok Bot / Dots / Duet
 
 2026 sonbaharında Grok Bot (xAI ve Cursor), ChatGPT Dots (OpenAI) ve Claude Duet (Anthropic) klasik sohbet penceresinden çıkıp **kendi sürekli açık bilgisayarıyla arka planda 7/24 çalışan dijital asistan** modeline geçti. Bizim hedefimiz bu deneyimi tek şirketin bulutuna ve aboneliğine kilitlemeden **self-hosted** (kullanıcının kendi PC'si veya VPS'i) ve **eklenti açıklığıyla** sunmak.

@@ -1,5 +1,7 @@
 # Ajanlarla Canlı Özellik ve Eklenti Ekleme
 
+> **Durum (2026-12-11):** Tarihî tasarım belgesi (2026-12-07). Çekirdek ilkeler geçerlidir; güncel uygulama durumu için [brain/state.md](../brain/state.md).
+
 ## Temel Gerçek: Kullanıcı Makinesinde Sıfır Derleme Yükü
 
 - Derlenmiş Rust uygulaması kurulduğunda kullanıcının bilgisayarında `rustc`, `cargo` veya Windows'taki ağır C++ Build Tools (linker) hazır kurulu gelmez.

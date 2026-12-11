@@ -1,5 +1,7 @@
 # Dil ve Mimari Tradeoff'ları (Rust Daemon + Tauri + `mlua`/Luau + Tek Hat JSON-RPC)
 
+> **Durum (2026-12-11):** Tarihî tasarım belgesi (2026-12-07). Burada anlatılan Tauri + React UI yığını 2026-12-10'da native Rune (`apps/kumo-rune`) ile değiştirildi; Rust daemon + Luau + tek hat JSON-RPC kararları geçerlidir. Güncel durum için [brain/state.md](../brain/state.md).
+
 ## Kesinleşen Mimari Yığın
 
 - **Çekirdek (Daemon):** Rust ile yazılmış, arayüzden bağımsız arka plan servisi. VPS üzerinde 7/24 çalışabilir; PC, web ve mobil istemciler buna bağlanır.

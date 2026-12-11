@@ -2,7 +2,7 @@
 
 Tüm ajanlar için tek bağlayıcı kural kaynağıdır. Uzun vadeli hafıza `brain/` altında yaşar; ayrıntılar burada tekrarlanmaz.
 
-**Proje Aşaması:** v0.1 MVP çekirdeği (`9181464`: 5 Rust crate, `kumo-ui` React PWA, Tauri v2 kabuğu, 2 Luau eklentisi); güncel çalışma ağacı durumu için [brain/state.md](brain/state.md) esas alınır.
+**Proje Aşaması:** v0.1 MVP çekirdeği (`9181464`) üzerine çoklu-provider kataloğu, modüler crate yapısı (2026-12-09) ve native Rune geçişi (2026-12-10) uygulandı; güncel durum için [brain/state.md](brain/state.md) esas alınır.
 
 ## Oturum Başı Okuma Rotası (30 sn)
 1. [brain/state.md](brain/state.md) — aktif faz, doğrulama durumu, açık kararlar.
@@ -12,16 +12,16 @@ Tüm ajanlar için tek bağlayıcı kural kaynağıdır. Uzun vadeli hafıza `br
 5. Yalnızca görevle ilgili `brain/decisions/`, `brain/specs/` ve `brain/research/` dosyaları.
 
 ## Mimari Özet ve Katı Kısıtlar
-- **Workspace:** `crates/kumo-proto` (donmuş DTO + `ts-rs` -> `apps/kumo-ui/src/generated/`), `crates/kumo-luau` (`mlua` Luau sandbox + `kumo.*`), `crates/kumo-core` (mikro-çekirdek), `crates/kumod` (7/24 daemon), `crates/kumo-cli` (`kumo`), `apps/kumo-ui` (Web/PWA/Tauri UI).
+- **Workspace (16 üye):** `crates/kumo-proto` (donmuş DTO + `ts-rs` -> `apps/kumo-ui/src/generated/`), `crates/kumo-luau`, `crates/kumo-store`, `crates/kumo-security`, `crates/kumo-provider`, `crates/kumo-bots`, `crates/kumo-mcp`, `crates/kumo-hooks`, `crates/kumo-memory`, `crates/kumo-external`, `crates/kumo-agent`, `crates/kumo-server`, `crates/kumo-client`, `crates/kumod`, `crates/kumo-cli`, `apps/kumo-rune` (native UI). Ayrıntı: [README.md](README.md).
 - **Frozen Contract:** `kumo-proto` alan/serde değişikliğinde `cargo test -p kumo-proto` ile `apps/kumo-ui/src/generated/` yenilenir.
-- **Tauri Exclusion:** `apps/kumo-desktop/src-tauri` kök `Cargo.toml` dışında tutulur.
+- **UI Gerçeği:** React/PWA ve Tauri silindi; tek UI `apps/kumo-rune`'dur (native + opt-in wasm32 web). `apps/kumo-ui/` altında yalnız `ts-rs` çıktısı (`src/generated/`) yaşar, uygulama kodu yazılmaz.
 - **Prompt Cache Integrity:** Dinamik hafıza, eklenti listesi veya bot kadrosu system prompt başına yazılmaz; `<system-update>` olarak mesaj sonuna eklenir.
 - **Secret Boundary:** Luau düz metin sır okumaz; `{{secret:name}}` yalnızca `http_domains` doğrulaması sonrası `kumo.http` ağ sınırında enjekte edilir.
 - **Luau Isolation:** Her eklenti kendi izole `mlua::Lua` VM/aktöründe çalışır (`sandbox(true)`, bellek/CPU limiti); VM Tokio task'ları arasında paylaşılmaz.
 - **External Gate & SSOT:** Harici araç/CLI ajanları yalnızca standart stdio JSON-RPC 2.0 (`MCP`/`ACP`) kullanır; istemciler `kumod` üzerindeki `event_id` cursor ve idempotent `approval_id`/`action_id` uçlarını izler.
 
 ## Frontend Skill Kuralı
-- `apps/kumo-ui` altında herhangi bir frontend değişikliği yapmadan **önce** şu 4 skill'i tek tek yükle ve kurallarına uy: `frontend-design`, `vercel-react-best-practices`, `web-design-guidelines`, `ui-ux-pro-max` (kaynak: `.agents/skills/`).
+- `apps/kumo-rune` altında herhangi bir frontend değişikliği yapmadan **önce** şu 3 skill'i tek tek yükle ve [apps/kumo-rune/DESIGN.md](apps/kumo-rune/DESIGN.md) ilkelerine uy: `frontend-design`, `ui-ux-pro-max`, `web-design-guidelines` (kaynak: `.agents/skills/`). `vercel-react-best-practices` kural dışıdır (React UI silindi; skill dizinde durur).
 
 ## Komutlar (Windows PowerShell 5.1)
 PowerShell 5.1'de `;` kullanın ve `$LASTEXITCODE` kontrol edin.
@@ -30,7 +30,7 @@ cargo test -p kumo-proto
 cargo check --workspace
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-pnpm --dir apps/kumo-ui build
+.\scripts\web-build.ps1 -Dev   # isteğe bağlı wasm32 web derlemesi (pnpm gerekmez)
 .\scripts\check.ps1
 ```
 

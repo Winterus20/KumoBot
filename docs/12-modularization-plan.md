@@ -1,6 +1,6 @@
 # KumoBot Repo Geneli Modülerleştirme Planı
 
-**Durum:** Onaylandı (2026-12-09, kullanıcı onayı). **Yöntem:** Seçenek B — Strangler (artımlı yaprak çıkarma).
+**Durum:** uygulandı — tranş 1-3 tamam (2026-12-09, kullanıcı onayı 2026-12-09). **Yöntem:** Seçenek B — Strangler (artımlı yaprak çıkarma).
 **Kararlar:** (1) kumo-protoya dokunulmaz; generated değişmez. Kopya DTOlar (CancelSessionResponse üç yerde) bu planın borcu olarak kalır. (2) Uygulama 3 tranş halinde ilerler; her tranş sonunda doğrulama raporu sunulur. (3) plugins çalışma-anı sınırı ve apps/kumo-desktop workspace excludeu (Cargo.toml:10) aynen korunur.
 
 ## 1. Mevcut durum (araştırma kanıtı)

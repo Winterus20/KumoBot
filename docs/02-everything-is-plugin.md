@@ -1,5 +1,7 @@
 # Everything is Plugin Felsefesi ve Kesinleşen Çekirdek Sınırı
 
+> **Durum (2026-12-11):** Tarihî tasarım belgesi (2026-12-07). Çekirdek ilkeler geçerlidir; güncel uygulama durumu için [brain/state.md](../brain/state.md).
+
 ## Referanslar: DeepSeek Harness, Cordis, Pi ve Goose
 
 - **DeepSeek Harness (`dsh`) & Cordis (Koishi v4 çekirdeği):** TypeScript tabanlı, küçük çekirdekli meta-çatı. En güçlü fikri yan etki ve kapsam (`Context`) takibi: bir eklentinin açtığı timer, olay dinleyicisi ve bağlantılar kendi kapsamına kaydedilir; eklenti kapatılınca tüm izleri sıfır sızıntıyla temizlenir. Tamamen TypeScript olduğu için doğrudan seçilmedi ancak **otomatik kapsam temizliği** ilkesi Rust çekirdeğimize alınır.
