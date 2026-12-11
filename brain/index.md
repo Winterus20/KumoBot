@@ -69,7 +69,8 @@ Toplam 53 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 141 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 142 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-11** — [2026-12-11 — Tool Card v3: sentetik çıktı kutuları gizlendi](log/2026-12-11-tool-card-v3.md)
 - **2026-12-11** — [2026-12-11 — ACP tam yüzey + rakip desenleri planı (openbot.run dahil güncellemesi)](log/2026-12-11-acp-rakip-desenleri-plani.md)
 - **2026-12-11** — [2026-12-11 — Timeline görüntü düzeltmesi: sıralı segmentler](log/2026-12-11-tool-card-duzeltme.md)
 - **2026-12-11** — [2026-12-11 — Tool Call Card timeline'a uyarlandı](log/2026-12-11-tool-call-card.md)
@@ -84,7 +85,6 @@ Toplam 141 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-11** — [Avatar hareketi ayarı (kalıcı aç/kapa) (2026-12-11)](log/2026-12-11-avatar-motion-setting.md)
 - **2026-12-11** — [Hızlı kazançlar: hover blink, tık popu, çalışan noktası, merak bakışı (2026-12-11)](log/2026-12-11-avatar-quick-wins.md)
 - **2026-12-11** — [Hareket büyütüldü (daha görünür bakış) (2026-12-11)](log/2026-12-11-avatar-motion-boost.md)
-- **2026-12-11** — [Takip yalnız avatarın üzerindeyken (2026-12-11)](log/2026-12-11-avatar-hover-zone.md)
 <!-- END GENERATED:log -->
 
 ---
