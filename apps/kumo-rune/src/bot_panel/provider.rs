@@ -1,0 +1,450 @@
+use super::*;
+
+pub(super) fn provider_section(s: &AppState, kit: &Kit, theme: &UiTheme, bot_id: &str) -> El {
+    let mut out = col()
+        .key("bot-provider")
+        .w_full()
+        .gap(12.0)
+        .child(section_header(
+            "Sağlayıcı",
+            "Sağlayıcı ve model seçimi. Model listesi yüklenemezse serbest metin kullanın.",
+            theme,
+        ));
+
+    // Provider picker: catalog rows when loaded (kind + ACP preset come
+    // from the entry), ProviderKind chips as the honest fallback.
+    let mut picker = col().key("bot-provider-picker").w_full().gap(6.0);
+    if s.providers.is_empty() {
+        let kinds = [
+            ProviderKind::OpenAiCompat,
+            ProviderKind::Anthropic,
+            ProviderKind::TokenHarbor,
+            ProviderKind::AcpExternal,
+            ProviderKind::CopilotSdk,
+        ];
+        for (ri, chunk) in kinds.chunks(2).enumerate() {
+            let mut r = row()
+                .key(format!("bot-provider-kind-row-{ri}"))
+                .w_full()
+                .gap(6.0);
+            for kind in chunk {
+                let kind = *kind;
+                let selected = s.bot_edit.provider == kind;
+                let preset = if kind == ProviderKind::AcpExternal {
+                    s.bot_edit.acp_preset
+                } else {
+                    None
+                };
+                r = r.child(chip(
+                    format!("bot-provider-kind-{kind:?}"),
+                    provider_kind_label(kind),
+                    selected,
+                    theme,
+                    move |st: &mut AppState| select_provider(st, kind, preset),
+                ));
+            }
+            picker = picker.child(r);
+        }
+    } else {
+        for entry in &s.providers {
+            let selected =
+                s.bot_edit.provider == entry.provider && s.bot_edit.acp_preset == entry.acp_preset;
+            let (kind, preset, label) = (entry.provider, entry.acp_preset, entry.label.clone());
+            let available = entry.available;
+            let fill = if selected {
+                theme.selected_fill
+            } else {
+                theme.inset
+            };
+            let ink = if selected {
+                theme.accent
+            } else if available {
+                theme.text_secondary
+            } else {
+                theme.text_faint
+            };
+            let border = if selected { theme.accent } else { theme.border };
+            // Unavailable providers stay visible with the reason but take
+            // no press (header-menu parity: badge + detail, no action).
+            let visible_label = if available {
+                label.clone()
+            } else {
+                match &entry.status_detail {
+                    Some(detail) if !detail.is_empty() => {
+                        format!("{label} · kullanılamıyor: {detail}")
+                    }
+                    _ => format!("{label} · kullanılamıyor"),
+                }
+            };
+            let a11y_label = if selected {
+                format!("{label}, seçili")
+            } else if available {
+                label.clone()
+            } else {
+                format!("{label}, kullanılamıyor")
+            };
+            let mut row_el = el()
+                .key(format!("bot-provider-{}", entry.id))
+                .role("button")
+                .label(a11y_label)
+                .focusable(true)
+                .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                .w_full()
+                .h(hit::SM)
+                .px(10.0)
+                .radius(radius::ROW)
+                .fill(fill)
+                .border(1.0, border)
+                .center_y();
+            if available {
+                row_el = row_el.on_press(move |st: &mut AppState| {
+                    select_provider(st, kind, preset)
+                });
+            }
+            picker = picker.child(
+                row_el.child(text(visible_label).font(ts::LABEL).color(ink).truncate()),
+            );
+        }
+    }
+    out = out.child(picker);
+    if let Some(err) = error_line(s, "provider", theme) {
+        out = out.child(err);
+    }
+
+    out = out.child(text_field(
+        s,
+        kit,
+        theme,
+        bot_id,
+        "base_url",
+        "Base URL (isteğe bağlı)",
+        "https://…",
+    ));
+    out = out.child(text_field(
+        s,
+        kit,
+        theme,
+        bot_id,
+        "model",
+        "Model",
+        "örn. gpt-4o-mini",
+    ));
+
+    // Model list picker (cache key bot:{bot_id}): loading busy state,
+    // load failure and the free-text fallback stay visible together.
+    let rail_id = format!("bot:{bot_id}");
+    let busy = s.provider_busy_label(&rail_id).is_some();
+    let open = s.provider_models_open.contains(&rail_id);
+    let load_label = if busy {
+        "Modeller yükleniyor…"
+    } else if open {
+        "Model listesini gizle"
+    } else {
+        "Modelleri yükle"
+    };
+    let rail_press = rail_id.clone();
+    out = out.child(
+        Button::new(load_label)
+            .variant(ButtonVariant::Ghost)
+            .disabled(busy)
+            .on_press(move |st: &mut AppState| {
+                if st.provider_models_open.contains(&rail_press) {
+                    st.provider_models_open.remove(&rail_press);
+                } else {
+                    st.request_bot_models(&rail_press);
+                }
+            })
+            .build(kit),
+    );
+    if let Some(err) = s.provider_errors.get(&rail_id) {
+        out = out.child(
+            text(err.clone())
+                .key("bot-models-error")
+                .font(ts::LABEL)
+                .color(theme.danger)
+                .wrap(),
+        );
+    }
+    if open {
+        match s.provider_models.get(&rail_id) {
+            Some(models) if !models.is_empty() => {
+                let mut list = col().key("bot-models-list").w_full().gap(4.0);
+                for model in models.iter() {
+                    let selected = s.bot_edit.model == model.id;
+                    let ink = if selected { theme.accent } else { theme.text };
+                    let fill = if selected {
+                        theme.selected_fill
+                    } else {
+                        theme.inset
+                    };
+                    let id_owned = model.id.clone();
+                    let mut line = model.id.clone();
+                    if let Some(name) = &model.display_name {
+                        line.push_str(&format!(" · {name}"));
+                    }
+                    if model.is_free {
+                        line.push_str(" · ücretsiz");
+                    }
+                    line.push_str(&crate::state::model_price_suffix(model));
+                    line.push_str(&crate::state::model_capability_suffix(model));
+                    list = list.child(
+                        el()
+                            .key(format!("bot-model-{}", model.id))
+                            .role("button")
+                            .label(if selected {
+                                format!("{}, seçili", model.id)
+                            } else {
+                                model.id.clone()
+                            })
+                            .focusable(true)
+                            .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                            .w_full()
+                            .h(hit::SM)
+                            .px(10.0)
+                            .radius(radius::ROW)
+                            .fill(fill)
+                            .center_y()
+                            .on_press(move |st: &mut AppState| {
+                                st.bot_edit.model = id_owned.clone();
+                                // Keep the bridge edit in step (the model
+                                // field may still be the focused one, and
+                                // ensure_bot_edits never overwrites it).
+                                if let Some(bot) = st.selected_bot.clone() {
+                                    let k = edit_key(&bot, "model");
+                                    if let Some(edit) = st.form_edits.get_mut(&k) {
+                                        edit.text = id_owned.clone();
+                                        let end = edit.text.len();
+                                        edit.anchor = end;
+                                        edit.focus = end;
+                                    }
+                                }
+                                st.bot_edit_commit("model");
+                            })
+                            .child(text(line).font(ts::MONO).color(ink).truncate()),
+                    );
+                }
+                out = out.child(
+                    text(format!("Modeller ({})", models.len()))
+                        .font(ts::LABEL)
+                        .color(theme.text_secondary),
+                );
+                out = out.child(list);
+            }
+            Some(_) => {
+                out = out.child(
+                    text("Model bulunamadı; yukarıda serbest metin kullanın.")
+                        .font(ts::LABEL)
+                        .color(theme.text_secondary)
+                        .wrap(),
+                );
+            }
+            None if !busy => {
+                out = out.child(
+                    text("Model listesi yüklenemedi; yukarıda serbest metin kullanın.")
+                        .font(ts::LABEL)
+                        .color(theme.text_secondary)
+                        .wrap(),
+                );
+            }
+            None => {}
+        }
+    }
+    // Dynamic effort chips for the drafted model (all providers, not
+    // only ACP): cached supported levels, pick saves immediately. The
+    // ACP free-text field in Gelişmiş stays for agent-specific values.
+    if let Some(choices) = s.draft_effort_choices() {
+        let mut seg = col()
+            .key("bot-effort")
+            .w_full()
+            .gap(6.0)
+            .child(field_label("Efor", theme));
+        for (row_idx, chunk) in choices.supported.chunks(3).enumerate() {
+            let mut chip_row = row()
+                .key(format!("bot-effort-row-{row_idx}"))
+                .w_full()
+                .gap(6.0);
+            for level in chunk {
+                let selected = choices.selected.as_deref() == Some(level.as_str());
+                let level_pick = level.clone();
+                chip_row = chip_row.child(chip(
+                    format!("bot-effort-{level}"),
+                    level.as_str(),
+                    selected,
+                    theme,
+                    move |st: &mut AppState| {
+                        st.select_draft_effort(&level_pick);
+                    },
+                ));
+            }
+            seg = seg.child(chip_row);
+        }
+        out = out.child(seg);
+    }
+    out
+}
+
+pub(super) fn advanced_section(s: &AppState, kit: &Kit, theme: &UiTheme, bot_id: &str) -> El {
+    let open = s.bot_edit.advanced_open;
+    let mut out = col()
+        .key("bot-advanced")
+        .w_full()
+        .gap(12.0)
+        .child(
+            el()
+                .key("bot-advanced-toggle")
+                .role("button")
+                .label("Gelişmiş")
+                .focusable(true)
+                .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                .w_full()
+                .h(36.0)
+                .radius(radius::ROW)
+                .center_y()
+                .on_press(|st: &mut AppState| {
+                    st.bot_edit.advanced_open = !st.bot_edit.advanced_open;
+                })
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .gap(2.0)
+                                .child(text("Gelişmiş").font(ts::TITLE).color(theme.text))
+                                .child(
+                                    text("Sağlayıcıya özel bağlantı ve ACP alanları.")
+                                        .font(ts::LABEL)
+                                        .color(theme.text_secondary),
+                                ),
+                        )
+                        .child(
+                            icon(
+                                if open {
+                                    &icons::CHEVRON_DOWN
+                                } else {
+                                    &icons::PLUS
+                                },
+                                16.0,
+                            )
+                            .color(theme.text_secondary),
+                        ),
+                ),
+        );
+
+    if let Some(err) = error_line(s, "provider_config", theme) {
+        out = out.child(err);
+    }
+    if !open {
+        return out;
+    }
+
+    let provider = s.bot_edit.provider;
+    let mut any = false;
+
+    if provider == ProviderKind::TokenHarbor {
+        any = true;
+        let mut seg = row().key("bot-wire-row").w_full().gap(6.0);
+        let options: [(Option<WireProtocol>, &str, &str); 3] = [
+            (None, "wire-none", "Otomatik"),
+            (Some(WireProtocol::OpenAi), "wire-openai", "OpenAI"),
+            (Some(WireProtocol::Anthropic), "wire-anthropic", "Anthropic"),
+        ];
+        for (value, key, label) in options {
+            let selected = s.bot_edit.wire_protocol == value;
+            seg = seg.child(chip(
+                format!("bot-{key}"),
+                label,
+                selected,
+                theme,
+                move |st: &mut AppState| {
+                    st.bot_edit.wire_protocol = value;
+                    st.commit_provider_config();
+                },
+            ));
+        }
+        out = out.child(
+            col()
+                .key("bot-wire-field")
+                .w_full()
+                .gap(6.0)
+                .child(field_label("Wire protokolü", theme))
+                .child(seg),
+        );
+    }
+
+    if provider == ProviderKind::AcpExternal {
+        any = true;
+        let mut seg = row().key("bot-acp-preset-row").w_full().gap(6.0);
+        let options: [(Option<AcpPreset>, &str, &str); 4] = [
+            (None, "preset-none", "Otomatik"),
+            (Some(AcpPreset::OpenCode), "preset-opencode", "OpenCode"),
+            (Some(AcpPreset::Antigravity), "preset-antigravity", "Antigravity"),
+            (Some(AcpPreset::Custom), "preset-custom", "Özel"),
+        ];
+        for (value, key, label) in options {
+            let selected = s.bot_edit.acp_preset == value;
+            seg = seg.child(chip(
+                format!("bot-{key}"),
+                label,
+                selected,
+                theme,
+                move |st: &mut AppState| {
+                    st.bot_edit.acp_preset = value;
+                    st.commit_provider_config();
+                },
+            ));
+        }
+        out = out.child(
+            col()
+                .key("bot-acp-preset-field")
+                .w_full()
+                .gap(6.0)
+                .child(field_label("ACP ön ayarı", theme))
+                .child(seg),
+        );
+        out = out.child(text_field(s, kit, theme, bot_id, "acp_command", "Komut", "örn. opencode"));
+        out = out.child(text_field(
+            s,
+            kit,
+            theme,
+            bot_id,
+            "acp_args_text",
+            "Argümanlar",
+            "virgülle ayırın, örn. --foo, bar",
+        ));
+        out = out.child(text_field(s, kit, theme, bot_id, "acp_agent", "Ajan", "örn. build"));
+        out = out.child(text_field(s, kit, theme, bot_id, "acp_effort", "Efor", "örn. high"));
+        out = out.child(switch_row(
+            "bot-acp-sandbox",
+            "Kum havuzu (sandbox)",
+            "ACP ajanı kum havuzunda çalışır.",
+            SwitchRowState { checked: s.bot_edit.acp_sandbox, disabled: false },
+            kit,
+            theme,
+            |st: &mut AppState| {
+                st.bot_edit.acp_sandbox = !st.bot_edit.acp_sandbox;
+                st.commit_provider_config();
+            },
+        ));
+        out = out.child(text_field(
+            s,
+            kit,
+            theme,
+            bot_id,
+            "working_dir",
+            "Çalışma dizini",
+            "örn. C:\\projeler\\demo",
+        ));
+    }
+
+    if !any {
+        out = out.child(
+            text("Bu sağlayıcı için gelişmiş alan yok.")
+                .font(ts::LABEL)
+                .color(theme.text_secondary),
+        );
+    }
+    out
+}
