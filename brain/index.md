@@ -51,7 +51,8 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. **Oturum başında tam m
 
 <!-- BEGIN GENERATED:research -->
 - [research/README.md](research/README.md) — araştırma standardı ve kök docs/ köprüsü; tam harita ve docs listesi orada.
-Toplam 52 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+Toplam 53 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+- [OpenCode bağlantısı: ACP stdio mu, server/SDK mı? (2026-12-11)](research/2026-12-11-opencode-acp-vs-server.md)
 - [Component Adayları — A Grubu (2026-12-11)](research/2026-12-11-component-adaylari-a-grubu.md)
 - [Component Adayları — Kısa Liste (2026-12-11)](research/2026-12-11-component-adaylari.md)
 - [Component Adayları — B Grubu (2026-12-11)](research/2026-12-11-component-adaylari-b-grubu.md)
@@ -61,7 +62,6 @@ Toplam 52 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 - [Frontend İlhamı — A Grubu (2026-12-11)](research/2026-12-11-frontend-ilham-a-grubu.md)
 - [Provider Model Kartı — Toplu Seçim ve Arama Planı](research/2026-12-11-provider-model-toplu-secim-arama-plani.md)
 - [Avatar Uygulama Planı (WP-A..WP-F)](research/2026-12-11-avatar-uygulama-plani.md)
-- [Avatar İyileştirme Planı](research/2026-12-11-avatar-iyilestirme-plani.md)
 <!-- END GENERATED:research -->
 
 ---
@@ -69,7 +69,8 @@ Toplam 52 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 137 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 138 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-11** — [2026-12-11 — OpenCode ACP vs server araştırması](log/2026-12-11-opencode-acp-vs-server.md)
 - **2026-12-11** — [2026-12-11 — Component aday linkleri kısa listesi](log/2026-12-11-component-linkleri.md)
 - **2026-12-11** — [2026-12-11 — Frontend ilham siteleri ve Rune sentezi](log/2026-12-11-frontend-ilham-siteleri.md)
 - **2026-12-11** — [2026-12-11 — Brain İnceltme: state/index Şişmesi](log/2026-12-11-brain-inceltme.md)
@@ -84,7 +85,6 @@ Toplam 137 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-11** — [Mutlu yüzde de bakışı uyguluyor (2026-12-11)](log/2026-12-11-avatar-happy-gaze.md)
 - **2026-12-11** — [Çift göz dönüşümü kaldırıldı (2026-12-11)](log/2026-12-11-avatar-eye-fix.md)
 - **2026-12-11** — [Gözler de bakış yönüne dönüyor (2026-12-11)](log/2026-12-11-avatar-eye-turn.md)
-- **2026-12-11** — [Tam imleç bakışı + Görünüm önizlemesi takibi (2026-12-11)](log/2026-12-11-avatar-exact-gaze.md)
 <!-- END GENERATED:log -->
 
 ---
