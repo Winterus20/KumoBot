@@ -10,6 +10,68 @@ pub(crate) fn bot_create_key(field: &str) -> String {
     format!("bot-create:{field}")
 }
 
+/// Bot identity colors (design/tokens.md, `avatar-bot-color-index`):
+/// Rune `tok::accent` slots in order -- blue, purple, pink, orange,
+/// green, graphite. Each chromatic slot maps to the representative
+/// `kumo_proto::APPEARANCE_HUE_PRESETS` value for its OKLCH angle
+/// (blue 256 -> 255, purple 300 -> 290, pink 357 -> 320, orange 58 -> 55,
+/// green 152 -> 145). Graphite is achromatic (chroma ~0.01), which no
+/// hue preset can express, so that slot rides `custom_color` with the
+/// gallery gray instead of a hue.
+const BOT_COLOR_PALETTE: [(&str, Option<u16>, Option<&str>); 6] = [
+    ("blue", Some(255), None),
+    ("purple", Some(290), None),
+    ("pink", Some(320), None),
+    ("orange", Some(55), None),
+    ("green", Some(145), None),
+    ("graphite", None, Some("#7a7a7a")),
+];
+
+/// One deterministic pick: catalog body, palette hue (None on the
+/// graphite slot), and palette custom color (Some only on graphite).
+/// The name is trimmed first (the stored bot name is trimmed too); an
+/// empty name still hashes stably (FNV offset basis), so no special
+/// fallback case is needed -- submit validation rejects empty names
+/// before this ever runs in practice.
+fn deterministic_pick(name: &str) -> (&'static str, Option<u16>, Option<&'static str>) {
+    let hash = crate::avatar::definition::hash_string(name.trim());
+    let body_id =
+        kumo_proto::APPEARANCE_BODY_IDS[(hash as usize) % kumo_proto::APPEARANCE_BODY_IDS.len()];
+    let (_slot, hue, custom_color) =
+        BOT_COLOR_PALETTE[(hash as usize) % BOT_COLOR_PALETTE.len()];
+    (body_id, hue, custom_color)
+}
+
+/// Deterministic appearance for a new bot name: same name always yields
+/// the same `(body_id, hue)`. The body comes from the proto catalog
+/// (`APPEARANCE_BODY_IDS`) by name hash; the hue is the
+/// `BOT_COLOR_PALETTE` slot at hash % 6 (None for the graphite slot,
+/// which `apply_deterministic_appearance` realizes as a custom color).
+pub(crate) fn deterministic_appearance(name: &str) -> (&'static str, Option<u16>) {
+    let (body_id, hue, _custom_color) = deterministic_pick(name);
+    (body_id, hue)
+}
+
+/// Fill only the unset appearance fields from the deterministic pick
+/// for `name`: an empty `body_id` gets the picked body, and a missing
+/// hue (with no custom color set either) gets the picked hue -- or the
+/// graphite custom color on that slot. Explicit user choices are
+/// never overwritten, and re-running on a filled appearance is a no-op.
+pub(crate) fn apply_deterministic_appearance(name: &str, appearance: &mut BotAppearance) {
+    let (body_id, hue, custom_color) = deterministic_pick(name);
+    if appearance.body_id.trim().is_empty() {
+        appearance.body_id = body_id.to_string();
+    }
+    let custom_unset = appearance
+        .custom_color
+        .as_deref()
+        .is_none_or(|c| c.trim().is_empty());
+    if appearance.hue.is_none() && custom_unset {
+        appearance.hue = hue;
+        appearance.custom_color = custom_color.map(str::to_string);
+    }
+}
+
 impl AppState {
     /// Open the create form (bot list "Yeni Bot" button / empty-list CTA).
     /// Re-opening an in-progress form keeps its draft; field errors and
@@ -104,8 +166,15 @@ impl AppState {
             return false;
         }
         let base_url = self.bot_create.base_url.trim();
+        let name = self.bot_create.name.trim().to_string();
+        // The create form has no appearance pickers yet, so the bot
+        // gets the deterministic name-hash appearance; the apply
+        // helper only fills unset fields, so an explicit choice
+        // (today: none possible here) would survive untouched.
+        let mut appearance = BotAppearance::default();
+        apply_deterministic_appearance(&name, &mut appearance);
         let request = CreateBotRequest {
-            name: self.bot_create.name.trim().to_string(),
+            name,
             role: None,
             provider: self.bot_create.provider,
             model: self.bot_create.model.trim().to_string(),
@@ -119,7 +188,7 @@ impl AppState {
             is_primary: None,
             enabled_plugins: None,
             max_delegation_depth: None,
-            appearance: None,
+            appearance: Some(appearance),
         };
         self.bot_create.submitting = true;
         self.send_command(UiCommand::CreateBot { request: Box::new(request) });

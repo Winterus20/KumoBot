@@ -1079,6 +1079,122 @@ fn bot_create_submit_validates_base_url_and_guards_double_submit() {
 }
 
 #[test]
+fn deterministic_appearance_is_stable_for_same_name() {
+    use crate::state::bot_create::deterministic_appearance;
+    assert_eq!(deterministic_appearance("Alpha"), deterministic_appearance("Alpha"));
+    assert_eq!(deterministic_appearance("  Alpha  "), deterministic_appearance("Alpha"));
+    // Empty (or whitespace-only) names hash stably too: the same
+    // fallback pick every time, never a panic or a random body.
+    assert_eq!(deterministic_appearance(""), deterministic_appearance(""));
+    assert_eq!(deterministic_appearance("   "), deterministic_appearance(""));
+}
+
+#[test]
+fn deterministic_appearance_varies_body_and_stays_in_catalog() {
+    use crate::state::bot_create::deterministic_appearance;
+    use std::collections::HashSet;
+    let names = ["Alpha", "Beta", "Gamma", "Delta", "Nova", "Atlas", "Lyra", "Orion"];
+    let bodies: HashSet<&str> = names.iter().map(|n| deterministic_appearance(n).0).collect();
+    assert!(bodies.len() >= 3, "expected varied bodies over 8 names, got {bodies:?}");
+    for name in names.iter().chain([""].iter()) {
+        let (body, hue) = deterministic_appearance(name);
+        assert!(kumo_proto::APPEARANCE_BODY_IDS.contains(&body), "{body} not in catalog");
+        if let Some(h) = hue {
+            assert!(kumo_proto::APPEARANCE_HUE_PRESETS.contains(&h), "hue {h} not a preset");
+        }
+    }
+}
+
+#[test]
+fn deterministic_appearance_uses_token_palette_slots() {
+    use crate::state::bot_create::deterministic_appearance;
+    // hash(name) % 6 over blue, purple, pink, orange, green, graphite
+    // (design/tokens.md avatar-bot-color-index), nearest preset hues.
+    assert_eq!(deterministic_appearance("Orion").1, Some(255), "blue slot");
+    assert_eq!(deterministic_appearance("Nova").1, Some(290), "purple slot");
+    assert_eq!(deterministic_appearance("Atlas").1, Some(320), "pink slot");
+    assert_eq!(deterministic_appearance("Alpha").1, Some(55), "orange slot");
+    assert_eq!(deterministic_appearance("Gamma").1, Some(145), "green slot");
+    assert_eq!(deterministic_appearance("Beta").1, None, "graphite slot has no hue");
+}
+
+#[test]
+fn apply_deterministic_appearance_fills_only_unset_fields() {
+    use crate::state::bot_create::apply_deterministic_appearance;
+    // Neither field set: both filled (Alpha -> chat / orange 55).
+    let mut a = BotAppearance::default();
+    apply_deterministic_appearance("Alpha", &mut a);
+    assert_eq!(a.body_id, "chat");
+    assert_eq!(a.hue, Some(55));
+    // Re-running on a filled appearance changes nothing.
+    let once = a.clone();
+    apply_deterministic_appearance("Alpha", &mut a);
+    assert_eq!(a, once);
+    // Explicit body + hue are never overwritten.
+    let mut a = BotAppearance {
+        body_id: "cat".to_string(),
+        hue: Some(205),
+        ..BotAppearance::default()
+    };
+    apply_deterministic_appearance("Alpha", &mut a);
+    assert_eq!(a.body_id, "cat");
+    assert_eq!(a.hue, Some(205));
+    // Explicit body only: body kept, hue filled.
+    let mut a = BotAppearance { body_id: "cat".to_string(), ..BotAppearance::default() };
+    apply_deterministic_appearance("Alpha", &mut a);
+    assert_eq!(a.body_id, "cat");
+    assert_eq!(a.hue, Some(55));
+    // Explicit hue only: hue kept, body filled.
+    let mut a = BotAppearance { hue: Some(205), ..BotAppearance::default() };
+    apply_deterministic_appearance("Alpha", &mut a);
+    assert_eq!(a.body_id, "chat");
+    assert_eq!(a.hue, Some(205));
+    // Explicit custom color: kept, and no hue is layered under it.
+    let mut a = BotAppearance {
+        custom_color: Some("#112233".to_string()),
+        ..BotAppearance::default()
+    };
+    apply_deterministic_appearance("Alpha", &mut a);
+    assert_eq!(a.body_id, "chat");
+    assert_eq!(a.hue, None);
+    assert_eq!(a.custom_color.as_deref(), Some("#112233"));
+    // Graphite slot (Beta -> rocket): the gray rides custom_color.
+    let mut a = BotAppearance::default();
+    apply_deterministic_appearance("Beta", &mut a);
+    assert_eq!(a.body_id, "rocket");
+    assert_eq!(a.hue, None);
+    assert_eq!(a.custom_color.as_deref(), Some("#7a7a7a"));
+}
+
+#[test]
+fn bot_create_submit_assigns_deterministic_appearance_to_profile() {
+    let mut s = avatar_test_state();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    s.cmd_tx = Some(tx);
+    s.open_bot_create();
+    s.bot_create_text("name", "Alpha".to_string());
+    s.bot_create_text("model", "gpt-4o-mini".to_string());
+    assert!(s.submit_bot_create());
+    let cmd = rx.try_recv().expect("create command sent to worker");
+    let UiCommand::CreateBot { request } = cmd else {
+        panic!("expected a CreateBot command");
+    };
+    assert_eq!(request.name, "Alpha");
+    let appearance = request.appearance.clone().expect("appearance assigned at submit");
+    assert_eq!(appearance.body_id, "chat");
+    assert_eq!(appearance.hue, Some(55));
+    // The profile the server echoes back (store persists
+    // req.appearance into BotProfile.appearance) keeps the pick.
+    let mut profile = demo_bot("bot-new", &request.name, false);
+    profile.appearance = appearance;
+    s.bot_create_succeeded(profile);
+    let stored = s.selected_bot_profile().expect("new bot selected");
+    assert_eq!(stored.id, "bot-new");
+    assert_eq!(stored.appearance.body_id, "chat");
+    assert_eq!(stored.appearance.hue, Some(55));
+}
+
+#[test]
 fn bot_create_success_selects_new_bot_and_closes_form() {
     let mut s = avatar_test_state();
     let profile = s.bots[0].clone();
