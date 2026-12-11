@@ -28,6 +28,7 @@ pub mod follow;
 pub mod live;
 pub mod marks;
 pub mod motion;
+pub mod path;
 pub mod photo;
 pub mod render;
 pub mod ribbons;
