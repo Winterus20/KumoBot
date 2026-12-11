@@ -21,7 +21,9 @@ pub use router::{build_router, serve_with_shutdown};
 pub use state::{AppState, QuotaRefresher, ServerLimits, MAX_REQUEST_BODY_BYTES};
 pub use static_ui::UI_DIR_ENV_VAR;
 
+#[cfg(test)]
 pub(crate) use middleware::{handle_timeout_error, limit_concurrency, origin_allowed};
+#[cfg(test)]
 pub(crate) use router::build_router_with_static_dir;
 #[cfg(test)]
 pub(crate) use static_ui::parse_static_ui_dir;

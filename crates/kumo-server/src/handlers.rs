@@ -12,24 +12,33 @@ mod vault;
 #[cfg(test)]
 mod tests;
 
-pub use approvals::{decide_approval, list_approvals, ApprovalsQuery};
+pub use approvals::{decide_approval, list_approvals};
 pub use bots::{
     cancel_bot, clear_bot, create_bot, delete_archived_bot, delete_archived_messages, delete_bot,
     list_archived_bots, list_bot_memories, list_bots, set_primary_bot, update_bot,
     update_memory_pin, CancelBotResponse,
 };
 pub use error::ApiError;
-pub use health::{api_not_found, get_health, list_events, EventsQuery};
+pub use health::{api_not_found, get_health, list_events};
 pub use mcp::{list_mcp_servers, upsert_mcp_server};
 pub use messages::{
-    cleanup_unbound_uploads, list_messages, send_message, upload_attachment, ListMessagesQuery,
+    cleanup_unbound_uploads, list_messages, send_message, upload_attachment,
 };
 pub use plugins::{
     approve_plugin, dispatch_ui_action, list_plugin_logs, list_plugins, list_ui_panels,
-    reload_plugin, PluginLogsQuery,
+    reload_plugin,
 };
 pub use providers::{
     install_provider, list_provider_models, list_providers, provider_login, test_provider,
 };
 pub use telemetry::{get_telemetry, refresh_telemetry};
 pub use vault::{delete_vault_key, list_vault_keys, set_vault_key, DeleteVaultKeyResponse};
+
+#[cfg(test)]
+pub use approvals::ApprovalsQuery;
+#[cfg(test)]
+pub use health::EventsQuery;
+#[cfg(test)]
+pub use messages::ListMessagesQuery;
+#[cfg(test)]
+pub use plugins::PluginLogsQuery;
