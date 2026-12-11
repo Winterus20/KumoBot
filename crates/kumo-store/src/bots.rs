@@ -1,0 +1,630 @@
+//! Bot profiles, appearance/provider config, archival, and compaction state.
+
+use chrono::Utc;
+use kumo_proto::{
+    ArchivedBotSummary, BotAppearance, BotProfile, BotRole, CreateBotRequest, ProviderConfig,
+    ProviderKind, UpdateBotRequest, APPEARANCE_BODY_IDS, APPEARANCE_HUE_PRESETS,
+    APPEARANCE_IMAGE_MAX_CHARS,
+};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use super::{enum_to_str, Db, StoreError, StoreResult};
+
+/// Compaction state of a bot's chat, stored on the bots row itself
+/// (compaction_summary / compacted_up_to_message_id columns).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotCompactionState {
+    pub bot_id: String,
+    pub summary_markdown: Option<String>,
+    pub compacted_up_to_message_id: Option<String>,
+}
+
+impl Db {
+    // -------------------------------------------------------------------------
+    // Bots CRUD
+    // -------------------------------------------------------------------------
+
+    pub async fn create_bot(&self, req: CreateBotRequest) -> StoreResult<BotProfile> {
+        self.call(move |conn| create_bot_sync(conn, req)).await
+    }
+
+    pub async fn get_bot(&self, id: &str) -> StoreResult<Option<BotProfile>> {
+        let id = id.to_string();
+        self.call(move |conn| get_bot_sync(conn, &id)).await
+    }
+
+    pub async fn get_primary_bot(&self) -> StoreResult<Option<BotProfile>> {
+        self.call(get_primary_bot_sync).await
+    }
+
+    pub async fn list_bots(&self) -> StoreResult<Vec<BotProfile>> {
+        self.call(list_bots_sync).await
+    }
+
+    pub async fn update_bot(
+        &self,
+        id: &str,
+        req: UpdateBotRequest,
+    ) -> StoreResult<Option<BotProfile>> {
+        let id = id.to_string();
+        self.call(move |conn| update_bot_sync(conn, &id, req)).await
+    }
+
+    pub async fn set_primary_bot(&self, id: &str) -> StoreResult<Option<BotProfile>> {
+        let id = id.to_string();
+        self.call(move |conn| {
+            update_bot_sync(
+                conn,
+                &id,
+                UpdateBotRequest {
+                    is_primary: Some(true),
+                    ..Default::default()
+                },
+            )
+        })
+        .await
+    }
+
+    pub async fn delete_bot(&self, id: &str) -> StoreResult<bool> {
+        let id = id.to_string();
+        self.call(move |conn| {
+            let primary: Option<i64> = conn
+                .query_row(
+                    "SELECT is_primary FROM bots WHERE id = ?1",
+                    params![id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(is_primary) = primary else {
+                return Ok(false);
+            };
+            if is_primary != 0 {
+                return Err(StoreError::CannotDeletePrimary(id));
+            }
+            let changed = conn.execute("DELETE FROM bots WHERE id = ?1", params![id])?;
+            Ok(changed > 0)
+        })
+        .await
+    }
+
+    /// Soft-deletes a bot: stamps deleted_at, archives its unarchived
+    /// messages, returns how many messages were archived by this call.
+    /// Primary bots are refused.
+    pub async fn archive_bot(&self, bot_id: &str) -> StoreResult<u32> {
+        let bot_id = bot_id.to_string();
+        self.call(move |conn| archive_bot_sync(conn, &bot_id)).await
+    }
+
+    /// Permanently deletes a bot: all of its messages, its memories, and
+    /// the bot row. Returns the archived-message count measured before
+    /// deletion (for the delete response). Primary bots are refused.
+    pub async fn hard_delete_bot(&self, bot_id: &str) -> StoreResult<u32> {
+        let bot_id = bot_id.to_string();
+        self.call(move |conn| hard_delete_bot_sync(conn, &bot_id))
+            .await
+    }
+
+    /// Lists soft-deleted bots with their archived-message counts,
+    /// most recently deleted first.
+    pub async fn list_archived_bots(&self) -> StoreResult<Vec<ArchivedBotSummary>> {
+        self.call(list_archived_bots_sync).await
+    }
+
+    // -------------------------------------------------------------------------
+    // Bot compaction state (stored on the bots row)
+    // -------------------------------------------------------------------------
+
+    /// Returns the compaction state of a bot's chat (summary + cutoff message),
+    /// or None when no such bot exists. A bot that was never compacted returns
+    /// a state whose fields are both None.
+    pub async fn get_bot_compaction_state(
+        &self,
+        bot_id: &str,
+    ) -> StoreResult<Option<BotCompactionState>> {
+        let bot_id = bot_id.to_string();
+        self.call(move |conn| get_bot_compaction_state_sync(conn, &bot_id))
+            .await
+    }
+
+    /// Replaces a bot's compaction state. Passing None for both fields resets
+    /// compaction (the clear flow calls this after archiving messages);
+    /// passing Some values records a fresh compaction. Returns the new state,
+    /// or None when no such bot exists.
+    pub async fn update_bot_compaction(
+        &self,
+        bot_id: &str,
+        summary_markdown: Option<&str>,
+        compacted_up_to_message_id: Option<&str>,
+    ) -> StoreResult<Option<BotCompactionState>> {
+        let bot_id = bot_id.to_string();
+        let summary_markdown = summary_markdown.map(str::to_string);
+        let compacted_up_to_message_id = compacted_up_to_message_id.map(str::to_string);
+        self.call(move |conn| {
+            let now = Utc::now().to_rfc3339();
+            let changed = conn.execute(
+                "UPDATE bots SET compaction_summary = ?1, compacted_up_to_message_id = ?2, updated_at = ?3 WHERE id = ?4",
+                params![summary_markdown, compacted_up_to_message_id, now, bot_id],
+            )?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            get_bot_compaction_state_sync(conn, &bot_id)
+        })
+        .await
+    }
+}
+
+fn serialize_provider_config(cfg: &Option<ProviderConfig>) -> StoreResult<String> {
+    match cfg {
+        Some(c) => Ok(serde_json::to_string(c)?),
+        None => Ok("{}".to_string()),
+    }
+}
+
+fn deserialize_provider_config(raw: &str) -> Result<Option<ProviderConfig>, serde_json::Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "{}" || trimmed == "null" {
+        return Ok(None);
+    }
+    let cfg: ProviderConfig = serde_json::from_str(trimmed)?;
+    if cfg == ProviderConfig::default() {
+        Ok(None)
+    } else {
+        Ok(Some(cfg))
+    }
+}
+
+fn serialize_appearance(appearance: &BotAppearance) -> StoreResult<String> {
+    Ok(serde_json::to_string(appearance)?)
+}
+
+fn deserialize_appearance(raw: &str) -> Result<BotAppearance, serde_json::Error> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "{}" || trimmed == "null" {
+        return Ok(BotAppearance::default());
+    }
+    serde_json::from_str(trimmed)
+}
+
+/// Validate and normalize a bot appearance payload before persistence.
+fn validate_appearance(mut appearance: BotAppearance) -> StoreResult<BotAppearance> {
+    let body = appearance.body_id.trim().to_string();
+    if body.is_empty() {
+        appearance.body_id = String::new();
+    } else if APPEARANCE_BODY_IDS.contains(&body.as_str()) {
+        appearance.body_id = body;
+    } else {
+        return Err(StoreError::Validation(format!(
+            "unknown appearance body_id '{body}'"
+        )));
+    }
+
+    if let Some(hue) = appearance.hue {
+        if !APPEARANCE_HUE_PRESETS.contains(&hue) {
+            return Err(StoreError::Validation(format!(
+                "appearance hue {hue} is not in the preset whitelist"
+            )));
+        }
+    }
+
+    if let Some(color) = appearance.custom_color.as_mut() {
+        let normalized = color.trim().to_ascii_lowercase();
+        if normalized.is_empty() {
+            appearance.custom_color = None;
+        } else {
+            let hex_ok = normalized.len() == 7
+                && normalized.starts_with('#')
+                && normalized[1..].chars().all(|c| c.is_ascii_hexdigit());
+            if !hex_ok {
+                return Err(StoreError::Validation(format!(
+                    "appearance custom_color must be lowercase #rrggbb, got '{color}'"
+                )));
+            }
+            *color = normalized;
+        }
+    }
+
+    if let Some(mood) = appearance.mood.as_mut() {
+        let normalized = mood.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "" => appearance.mood = None,
+            "neutral" | "happy" => *mood = normalized,
+            other => {
+                return Err(StoreError::Validation(format!(
+                    "appearance mood must be 'neutral' or 'happy', got '{other}'"
+                )));
+            }
+        }
+    }
+
+    if let Some(url) = appearance.image_data_url.as_mut() {
+        let trimmed = url.trim();
+        if trimmed.is_empty() {
+            appearance.image_data_url = None;
+        } else {
+            if trimmed.len() > APPEARANCE_IMAGE_MAX_CHARS {
+                return Err(StoreError::Validation(format!(
+                    "appearance image_data_url exceeds {APPEARANCE_IMAGE_MAX_CHARS} characters"
+                )));
+            }
+            let ok_mime = trimmed.starts_with("data:image/png;base64,")
+                || trimmed.starts_with("data:image/jpeg;base64,")
+                || trimmed.starts_with("data:image/jpg;base64,")
+                || trimmed.starts_with("data:image/webp;base64,")
+                || trimmed.starts_with("data:image/gif;base64,");
+            if !ok_mime {
+                return Err(StoreError::Validation(
+                    "appearance image_data_url must be a raster data URL (png/jpeg/webp/gif)"
+                        .into(),
+                ));
+            }
+            *url = trimmed.to_string();
+        }
+    }
+
+    Ok(appearance)
+}
+
+fn create_bot_sync(conn: &mut Connection, req: CreateBotRequest) -> StoreResult<BotProfile> {
+    let tx = conn.transaction()?;
+    let id = format!("bot_{}", Uuid::new_v4().simple());
+    let now = Utc::now().to_rfc3339();
+    let role = req.role.unwrap_or(BotRole::Worker);
+    let is_primary = req.is_primary.unwrap_or(role == BotRole::Primary);
+    let enabled_plugins = req.enabled_plugins.unwrap_or_default();
+    let max_delegation_depth = req.max_delegation_depth.unwrap_or(3);
+
+    if is_primary {
+        tx.execute("UPDATE bots SET is_primary = 0 WHERE is_primary = 1", [])?;
+    }
+
+    let role_str = enum_to_str(&role)?;
+    let provider_str = enum_to_str(&req.provider)?;
+    let plugins_json = serde_json::to_string(&enabled_plugins)?;
+    let provider_config_json = serialize_provider_config(&req.provider_config)?;
+    let appearance = validate_appearance(req.appearance.unwrap_or_default())?;
+    let appearance_json = serialize_appearance(&appearance)?;
+
+    tx.execute(
+        r#"
+        INSERT INTO bots (
+            id, name, role, provider, model, base_url, provider_config_json, system_prompt,
+            is_primary, enabled_plugins_json, max_delegation_depth, appearance_json,
+            created_at, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+        "#,
+        params![
+            id,
+            req.name,
+            role_str,
+            provider_str,
+            req.model,
+            req.base_url,
+            provider_config_json,
+            req.system_prompt,
+            if is_primary { 1 } else { 0 },
+            plugins_json,
+            max_delegation_depth as i64,
+            appearance_json,
+            now,
+            now
+        ],
+    )?;
+    tx.commit()?;
+
+    get_bot_sync(conn, &id)?
+        .ok_or_else(|| StoreError::NotFound(format!("bot {id} missing after insert")))
+}
+
+fn row_to_bot(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotProfile> {
+    let role_str: String = row.get(2)?;
+    let provider_str: String = row.get(3)?;
+    let provider_config_json: String = row.get(6)?;
+    let is_primary_int: i64 = row.get(8)?;
+    let plugins_json: String = row.get(9)?;
+    let max_depth: i64 = row.get(10)?;
+    let appearance_json: String = row.get(11)?;
+
+    let role: BotRole =
+        serde_json::from_value(serde_json::Value::String(role_str)).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(2, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+    let provider: ProviderKind = serde_json::from_value(serde_json::Value::String(provider_str))
+        .map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(3, rusqlite::types::Type::Text, Box::new(e))
+        })?;
+    let provider_config = deserialize_provider_config(&provider_config_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(6, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let enabled_plugins: Vec<String> = serde_json::from_str(&plugins_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(9, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+    let appearance = deserialize_appearance(&appearance_json).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, Box::new(e))
+    })?;
+
+    Ok(BotProfile {
+        id: row.get(0)?,
+        name: row.get(1)?,
+        role,
+        provider,
+        model: row.get(4)?,
+        base_url: row.get(5)?,
+        provider_config,
+        system_prompt: row.get(7)?,
+        is_primary: is_primary_int != 0,
+        enabled_plugins,
+        max_delegation_depth: max_depth.max(0) as u32,
+        appearance,
+        created_at: row.get(12)?,
+        updated_at: row.get(13)?,
+    })
+}
+
+const BOT_SELECT_COLUMNS: &str = r#"
+    id, name, role, provider, model, base_url, provider_config_json, system_prompt,
+    is_primary, enabled_plugins_json, max_delegation_depth, appearance_json,
+    created_at, updated_at
+"#;
+
+fn get_bot_sync(conn: &mut Connection, id: &str) -> StoreResult<Option<BotProfile>> {
+    conn.query_row(
+        &format!("SELECT {BOT_SELECT_COLUMNS} FROM bots WHERE id = ?1 AND deleted_at IS NULL"),
+        params![id],
+        row_to_bot,
+    )
+    .optional()
+    .map_err(StoreError::from)
+}
+
+fn get_primary_bot_sync(conn: &mut Connection) -> StoreResult<Option<BotProfile>> {
+    conn.query_row(
+        &format!(
+            "SELECT {BOT_SELECT_COLUMNS} FROM bots WHERE is_primary = 1 AND deleted_at IS NULL
+             ORDER BY created_at ASC LIMIT 1"
+        ),
+        [],
+        row_to_bot,
+    )
+    .optional()
+    .map_err(StoreError::from)
+}
+
+fn list_bots_sync(conn: &mut Connection) -> StoreResult<Vec<BotProfile>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {BOT_SELECT_COLUMNS} FROM bots WHERE deleted_at IS NULL
+         ORDER BY is_primary DESC, created_at ASC"
+    ))?;
+    let rows = stmt.query_map([], row_to_bot)?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
+
+fn update_bot_sync(
+    conn: &mut Connection,
+    id: &str,
+    req: UpdateBotRequest,
+) -> StoreResult<Option<BotProfile>> {
+    let Some(mut bot) = get_bot_sync(conn, id)? else {
+        return Ok(None);
+    };
+
+    let provider_changed = req.provider.is_some_and(|p| p != bot.provider);
+    if provider_changed {
+        if req.base_url.is_none() {
+            bot.base_url = None;
+        }
+        if req.provider_config.is_none() {
+            bot.provider_config = None;
+        }
+    }
+
+    if let Some(name) = req.name {
+        bot.name = name;
+    }
+    if let Some(role) = req.role {
+        bot.role = role;
+    }
+    if let Some(provider) = req.provider {
+        bot.provider = provider;
+    }
+    if let Some(model) = req.model {
+        bot.model = model;
+    }
+    if let Some(base_url) = req.base_url {
+        let trimmed = base_url.trim();
+        bot.base_url = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+    }
+    if let Some(provider_config) = req.provider_config {
+        bot.provider_config = if provider_config == ProviderConfig::default() {
+            None
+        } else {
+            Some(provider_config)
+        };
+    }
+    if let Some(system_prompt) = req.system_prompt {
+        bot.system_prompt = system_prompt;
+    }
+    if let Some(is_primary) = req.is_primary {
+        bot.is_primary = is_primary;
+    }
+    if let Some(enabled_plugins) = req.enabled_plugins {
+        bot.enabled_plugins = enabled_plugins;
+    }
+    if let Some(max_depth) = req.max_delegation_depth {
+        bot.max_delegation_depth = max_depth;
+    }
+    if let Some(appearance) = req.appearance {
+        bot.appearance = validate_appearance(appearance)?;
+    }
+    bot.updated_at = Utc::now().to_rfc3339();
+
+    let role_str = enum_to_str(&bot.role)?;
+    let provider_str = enum_to_str(&bot.provider)?;
+    let plugins_json = serde_json::to_string(&bot.enabled_plugins)?;
+    let provider_config_json = serialize_provider_config(&bot.provider_config)?;
+    let appearance_json = serialize_appearance(&bot.appearance)?;
+
+    let tx = conn.transaction()?;
+    if bot.is_primary {
+        tx.execute(
+            "UPDATE bots SET is_primary = 0 WHERE is_primary = 1 AND id != ?1",
+            params![id],
+        )?;
+    }
+    tx.execute(
+        r#"
+        UPDATE bots SET
+            name = ?1,
+            role = ?2,
+            provider = ?3,
+            model = ?4,
+            base_url = ?5,
+            provider_config_json = ?6,
+            system_prompt = ?7,
+            is_primary = ?8,
+            enabled_plugins_json = ?9,
+            max_delegation_depth = ?10,
+            appearance_json = ?11,
+            updated_at = ?12
+        WHERE id = ?13
+        "#,
+        params![
+            bot.name,
+            role_str,
+            provider_str,
+            bot.model,
+            bot.base_url,
+            provider_config_json,
+            bot.system_prompt,
+            if bot.is_primary { 1 } else { 0 },
+            plugins_json,
+            bot.max_delegation_depth as i64,
+            appearance_json,
+            bot.updated_at,
+            id
+        ],
+    )?;
+    tx.commit()?;
+
+    get_bot_sync(conn, id)
+}
+
+fn get_bot_compaction_state_sync(
+    conn: &mut Connection,
+    bot_id: &str,
+) -> StoreResult<Option<BotCompactionState>> {
+    conn.query_row(
+        "SELECT id, compaction_summary, compacted_up_to_message_id FROM bots WHERE id = ?1 AND deleted_at IS NULL",
+        params![bot_id],
+        |row| {
+            Ok(BotCompactionState {
+                bot_id: row.get(0)?,
+                summary_markdown: row.get(1)?,
+                compacted_up_to_message_id: row.get(2)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(StoreError::from)
+}
+
+/// Loads a bot row regardless of soft-delete state, with its deleted_at.
+/// row_to_bot reads the BOT_SELECT_COLUMNS prefix (indices 0..=13); the
+/// deleted_at value rides along at index 14.
+fn get_bot_including_deleted_sync(
+    conn: &Connection,
+    bot_id: &str,
+) -> StoreResult<Option<(BotProfile, Option<String>)>> {
+    conn.query_row(
+        &format!("SELECT {BOT_SELECT_COLUMNS}, deleted_at FROM bots WHERE id = ?1"),
+        params![bot_id],
+        |row| {
+            let bot = row_to_bot(row)?;
+            let deleted_at: Option<String> = row.get(14)?;
+            Ok((bot, deleted_at))
+        },
+    )
+    .optional()
+    .map_err(StoreError::from)
+}
+
+fn archive_bot_sync(conn: &mut Connection, bot_id: &str) -> StoreResult<u32> {
+    let Some((bot, deleted_at)) = get_bot_including_deleted_sync(conn, bot_id)? else {
+        return Err(StoreError::NotFound(format!("bot {bot_id} not found")));
+    };
+    if bot.is_primary || bot.role == BotRole::Primary {
+        return Err(StoreError::CannotDeletePrimary(bot_id.to_string()));
+    }
+    if deleted_at.is_some() {
+        return Err(StoreError::NotFound(format!("bot {bot_id} not found")));
+    }
+    let now = Utc::now().to_rfc3339();
+    let tx = conn.transaction()?;
+    tx.execute(
+        "UPDATE bots SET deleted_at = ?1 WHERE id = ?2",
+        params![now, bot_id],
+    )?;
+    let archived = tx.execute(
+        "UPDATE messages SET archived_at = ?1 WHERE bot_id = ?2 AND archived_at IS NULL",
+        params![now, bot_id],
+    )?;
+    tx.commit()?;
+    Ok(u32::try_from(archived).unwrap_or(u32::MAX))
+}
+
+fn hard_delete_bot_sync(conn: &mut Connection, bot_id: &str) -> StoreResult<u32> {
+    let Some((bot, _deleted_at)) = get_bot_including_deleted_sync(conn, bot_id)? else {
+        return Err(StoreError::NotFound(format!("bot {bot_id} not found")));
+    };
+    if bot.is_primary || bot.role == BotRole::Primary {
+        return Err(StoreError::CannotDeletePrimary(bot_id.to_string()));
+    }
+    let tx = conn.transaction()?;
+    let archived_messages: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM messages WHERE bot_id = ?1 AND archived_at IS NOT NULL",
+        params![bot_id],
+        |row| row.get(0),
+    )?;
+    tx.execute("DELETE FROM messages WHERE bot_id = ?1", params![bot_id])?;
+    tx.execute("DELETE FROM memories WHERE bot_id = ?1", params![bot_id])?;
+    tx.execute("DELETE FROM bots WHERE id = ?1", params![bot_id])?;
+    tx.commit()?;
+    Ok(u32::try_from(archived_messages).unwrap_or(u32::MAX))
+}
+
+fn list_archived_bots_sync(conn: &mut Connection) -> StoreResult<Vec<ArchivedBotSummary>> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT b.id, b.name, b.deleted_at,
+               (SELECT COUNT(*) FROM messages m
+                WHERE m.bot_id = b.id AND m.archived_at IS NOT NULL)
+        FROM bots b
+        WHERE b.deleted_at IS NOT NULL
+        ORDER BY b.deleted_at DESC
+        "#,
+    )?;
+    let rows = stmt.query_map([], |row| {
+        let archived_raw: i64 = row.get(3)?;
+        Ok(ArchivedBotSummary {
+            id: row.get(0)?,
+            name: row.get(1)?,
+            deleted_at: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            archived_messages: u32::try_from(archived_raw).unwrap_or(u32::MAX),
+        })
+    })?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r?);
+    }
+    Ok(out)
+}
