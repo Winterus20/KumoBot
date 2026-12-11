@@ -9,6 +9,7 @@ use crate::avatar::color::{auto_eye_color, shade, tint, to_rune_color, Rgb};
 use crate::avatar::definition::{hash_string, AvatarDefinition, AvatarMood};
 use crate::avatar::eyes::{eye_outline, mouth_outline, EyeSpot, Pt};
 use crate::avatar::marks;
+use crate::avatar::path;
 use crate::avatar::ribbons;
 use crate::avatar::motion::{compute_pose, AvatarState, Pose, PoseInput};
 
@@ -62,6 +63,102 @@ fn path_from_points(pts: &[Pt]) -> Path {
     p.close()
 }
 
+/// Combine flattened subpaths into one compound Rune Path. Subpaths the
+/// parser closed (first point repeated at the end) get `close()`; a
+/// single compound fill keeps NonZero hole semantics (e.g. mug handle).
+fn path_from_subpaths(subs: &[Vec<Pt>]) -> Path {
+    let mut p = Path::new();
+    for sub in subs {
+        if sub.is_empty() {
+            continue;
+        }
+        for (i, pt) in sub.iter().enumerate() {
+            p = if i == 0 { p.move_to(*pt) } else { p.line_to(*pt) };
+        }
+        if sub.len() > 1 && sub[0] == sub[sub.len() - 1] {
+            p = p.close();
+        }
+    }
+    p
+}
+
+/// Dome depth of the contour projection, in viewBox units: points bulge
+/// toward the viewer by a spherical cap over the silhouette plane.
+const DOME_DEPTH: f32 = 16.0;
+/// Dome radius in the depth falloff `sqrt(1 - (X/R)^2 - (Y/R)^2)`.
+const DOME_RADIUS: f32 = 52.0;
+/// |yaw|/|pitch| below this (radians) reads as "at rest": the flat SVG
+/// body is used verbatim instead of a flattened projection.
+const CONTOUR_EPS: f32 = 0.005;
+
+/// Contour-projection angles from the pose: yaw reuses `turn_for_pose`
+/// (single source for the gaze-to-yaw mapping), pitch is gaze_y * 0.3.
+fn contour_angles(pose: &Pose) -> (f32, f32) {
+    let (yaw, _, _) = turn_for_pose(pose);
+    let gy = if pose.gaze_y.is_finite() { pose.gaze_y.clamp(-1.0, 1.0) } else { 0.0 };
+    (yaw, gy * 0.3)
+}
+
+/// The single contour-vs-SVG decision point: `Some` when the body path
+/// parses AND the pose turns enough to notice. Both `avatar_shape_inner`
+/// (which bakes the projection) and `bot_avatar_live_el` (which must not
+/// re-apply the El-level turn on top) key off this one result, so a frame
+/// never mixes the two paths.
+fn contour_projection(def: &AvatarDefinition, pose: &Pose) -> Option<(f32, f32, Vec<Vec<Pt>>)> {
+    let (yaw, pitch) = contour_angles(pose);
+    if yaw.abs() <= CONTOUR_EPS && pitch.abs() <= CONTOUR_EPS {
+        return None;
+    }
+    let subs = path::parse_path(&def.body_path)?;
+    Some((yaw, pitch, subs))
+}
+
+/// Bbox centre over all subpath points (the projection pivot).
+fn contour_bbox_center(subs: &[Vec<Pt>]) -> Option<Pt> {
+    let mut min = [f32::INFINITY, f32::INFINITY];
+    let mut max = [f32::NEG_INFINITY, f32::NEG_INFINITY];
+    for p in subs.iter().flatten() {
+        if p[0].is_finite() && p[1].is_finite() {
+            min[0] = min[0].min(p[0]);
+            min[1] = min[1].min(p[1]);
+            max[0] = max[0].max(p[0]);
+            max[1] = max[1].max(p[1]);
+        }
+    }
+    if min[0].is_finite() && max[0].is_finite() {
+        Some([(min[0] + max[0]) / 2.0, (min[1] + max[1]) / 2.0])
+    } else {
+        None
+    }
+}
+
+/// Orthographically project one silhouette point onto the view plane.
+/// `X`/`Y` are pivot-relative; `z` is the dome depth at that point,
+/// so the turn foreshortens the outline instead of rotating a flat card.
+fn project_contour_point(pt: Pt, centre: Pt, yaw: f32, pitch: f32) -> Pt {
+    let x = pt[0] - centre[0];
+    let y = pt[1] - centre[1];
+    let dome = (1.0 - (x / DOME_RADIUS).powi(2) - (y / DOME_RADIUS).powi(2)).max(0.0);
+    let z = DOME_DEPTH * dome.sqrt();
+    let (sin_yaw, cos_yaw) = yaw.sin_cos();
+    let (sin_pitch, cos_pitch) = pitch.sin_cos();
+    [
+        centre[0] + cos_yaw * x + sin_yaw * z,
+        centre[1] + sin_yaw * sin_pitch * x + cos_pitch * y - cos_yaw * sin_pitch * z,
+    ]
+}
+
+/// Project every subpath point around the shared bbox centre.
+fn project_subpaths(subs: &[Vec<Pt>], yaw: f32, pitch: f32) -> Vec<Vec<Pt>> {
+    match contour_bbox_center(subs) {
+        Some(centre) => subs
+            .iter()
+            .map(|sub| sub.iter().map(|p| project_contour_point(*p, centre, yaw, pitch)).collect())
+            .collect(),
+        None => subs.to_vec(),
+    }
+}
+
 fn eye_spots_sized(def: &AvatarDefinition, pose: &Pose, lod: f32) -> [EyeSpot; 2] {
     let s = def.eyes.scale * if lod.is_finite() && lod > 0.0 { lod } else { 1.0 };
     let w = EYE_W * s;
@@ -70,8 +167,9 @@ fn eye_spots_sized(def: &AvatarDefinition, pose: &Pose, lod: f32) -> [EyeSpot; 2
     let dx = (pose.gaze_x * GAZE_X * s).clamp(10.0 - centers[0][0], 90.0 - centers[1][0]);
     let dy = (pose.gaze_y * GAZE_Y * s).clamp(8.0 - centers[0][1], 92.0 - centers[0][1]);
     let lift = lift_dy(pose);
-    // Eyes ride the El-level body yaw; inside the shape they only
-    // parallax (dx/dy above) at constant size. A second internal
+    // Eyes ride the body turn (El-level on the SVG fallback, baked
+    // into the silhouette on the contour path); inside the shape they
+    // only parallax (dx/dy above) at constant size. A second internal
     // foreshortening on top of the frame turn read uncanny
     // (user-verified 2026-12-11), so widths stay untouched.
     let mk = |c: Pt, squint: f32| {
@@ -97,6 +195,13 @@ pub fn avatar_shape(def: &AvatarDefinition, pose: &Pose, body: Rgb, time_secs: f
 }
 
 fn avatar_shape_at_size(def: &AvatarDefinition, pose: &Pose, body: Rgb, time_secs: f64, still: bool, size: Option<f32>) -> Shape {
+    avatar_shape_inner(def, pose, body, time_secs, still, size).0
+}
+
+/// Shape builder plus the contour decision it made, so
+/// `bot_avatar_live_el` never re-derives (and possibly disagrees with)
+/// whether the silhouette turn is already baked into the points.
+fn avatar_shape_inner(def: &AvatarDefinition, pose: &Pose, body: Rgb, time_secs: f64, still: bool, size: Option<f32>) -> (Shape, bool) {
     let lod = size.map(eye_lod_factor).unwrap_or(1.0);
     let body_color = to_rune_color(body);
     let eye_color = to_rune_color(auto_eye_color(body));
@@ -107,7 +212,24 @@ fn avatar_shape_at_size(def: &AvatarDefinition, pose: &Pose, body: Rgb, time_sec
     // Visible in still poses too; stroke widths stay in points, hence the
     // size-aware width.
     let shade_color = to_rune_color(shade(body, 0.35));
-    let mut shape = Shape::new().stroke_svg(&def.body_path, volume_width(size), LineCap::Round, shade_color).fill_svg(&def.body_path, body_color);
+    // Body silhouette: when the pose actually turns and the path parses,
+    // project the flattened outline itself (dome depth + yaw/pitch). The
+    // volume ring strokes the same projected compound path, then one
+    // NonZero fill keeps holes/hollow parts intact. Anything else (rest
+    // pose, unparseable path) keeps the flat SVG body verbatim.
+    let contour = contour_projection(def, pose);
+    let contoured = contour.is_some();
+    let mut shape = Shape::new();
+    if let Some((yaw, pitch, subs)) = contour {
+        let projected_path = path_from_subpaths(&project_subpaths(&subs, yaw, pitch));
+        shape = shape
+            .stroke_path(&projected_path, volume_width(size), LineCap::Round, shade_color)
+            .fill_path(&projected_path, body_color);
+    } else {
+        shape = shape
+            .stroke_svg(&def.body_path, volume_width(size), LineCap::Round, shade_color)
+            .fill_svg(&def.body_path, body_color);
+    }
     let lift = lift_dy(pose);
     if !still {
         let centre: Pt = [def.eyes.x, def.eyes.y - 4.0];
@@ -154,7 +276,7 @@ fn avatar_shape_at_size(def: &AvatarDefinition, pose: &Pose, body: Rgb, time_sec
         let mouth_pts = mouth_outline(mouth_centre, mouth_w, pose.mouth);
         shape = shape.fill_path(&path_from_points(&mouth_pts), eye_color);
     }
-    shape.view_box(100.0, 100.0)
+    (shape.view_box(100.0, 100.0), contoured)
 }
 
 /// Still pose (reduced motion at t=0), matching BotAvatar.tsx defaults:
@@ -198,9 +320,13 @@ fn turn_for_pose(pose: &Pose) -> (f32, f32, f32) {
 
 /// Live avatar element for one frame. The UI line steps LiveAvatar per poll
 /// frame and rebuilds this element (shapes-example poll/view pattern).
-/// The whole frame turns with the gaze (yaw + perspective + pitch
-/// squash + lean) whenever the pose looks anywhere; at rest no
-/// transform is applied, so no isolated layer is forced.
+/// Exactly one turn path runs per frame, decided inside the shape
+/// builder: when the contour projection baked yaw/pitch into the
+/// silhouette points, the El must not rotate_y/perspective/scale_xy on
+/// top (that would turn the already-turned outline a second time) —
+/// only lean stays, because it is a screen-plane roll the projection
+/// never applies. Unparseable bodies keep the legacy flat-SVG body plus
+/// the El-level turn. At rest no transform is applied at all.
 pub fn bot_avatar_live_el(
     def: &AvatarDefinition,
     size: f32,
@@ -209,10 +335,14 @@ pub fn bot_avatar_live_el(
     time_secs: f64,
     still: bool,
 ) -> El {
-    let shape = avatar_shape_at_size(def, pose, body, time_secs, still, Some(size));
+    let (shape, contoured) = avatar_shape_inner(def, pose, body, time_secs, still, Some(size));
     let (yaw, sy, lean) = turn_for_pose(pose);
     let mut el = canvas(shape).size(size, size);
-    if yaw.abs() > 0.005 || (sy - 1.0).abs() > 0.005 || lean.abs() > 0.005 {
+    if contoured {
+        if lean.abs() > 0.005 {
+            el = el.rotate(lean);
+        }
+    } else if yaw.abs() > 0.005 || (sy - 1.0).abs() > 0.005 || lean.abs() > 0.005 {
         el = el
             .rotate(lean)
             .rotate_y(yaw)
@@ -345,5 +475,64 @@ mod tests {
         let live_with_flag = avatar_shape(&def, &ribbon_pose, [255, 106, 26], 3.0, false);
         assert_eq!(still_with_flag.ops.len(), shape.ops.len(), "still gate must suppress ribbons");
         assert_eq!(live_with_flag.ops.len(), shape.ops.len() + 1, "live adds exactly the working sweep");
+    }
+
+    fn bbox_of(subs: &[Vec<Pt>]) -> (f32, f32, f32, f32) {
+        let mut min = [f32::INFINITY, f32::INFINITY];
+        let mut max = [f32::NEG_INFINITY, f32::NEG_INFINITY];
+        for p in subs.iter().flatten() {
+            min[0] = min[0].min(p[0]);
+            min[1] = min[1].min(p[1]);
+            max[0] = max[0].max(p[0]);
+            max[1] = max[1].max(p[1]);
+        }
+        (min[0], min[1], max[0], max[1])
+    }
+
+    #[test]
+    fn contour_projection_is_identity_at_rest() {
+        let subs = vec![vec![[10.0, 20.0], [90.0, 20.0], [90.0, 80.0], [10.0, 80.0], [10.0, 20.0]]];
+        assert_eq!(project_subpaths(&subs, 0.0, 0.0), subs);
+    }
+
+    #[test]
+    fn contour_projection_yaw_narrows_width_preserves_height() {
+        // Rectangle corners only: pitch=0 keeps Y verbatim, yaw foreshortens X.
+        let subs = vec![vec![[10.0, 20.0], [90.0, 20.0], [90.0, 80.0], [10.0, 80.0], [10.0, 20.0]]];
+        let (x0, y0, x1, y1) = bbox_of(&subs);
+        let (w0, h0) = (x1 - x0, y1 - y0);
+        let turned = project_subpaths(&subs, 0.5, 0.0);
+        let (tx0, ty0, tx1, ty1) = bbox_of(&turned);
+        let (tw, th) = (tx1 - tx0, ty1 - ty0);
+        assert!(tw < w0 * 0.97, "yaw 0.5 narrows width: {tw} < {w0}");
+        assert!(tw > w0 * 0.80, "width does not collapse: {tw} vs {w0}");
+        assert!((th - h0).abs() < 0.01, "pitch 0 preserves height: {th} vs {h0}");
+        for p in turned.iter().flatten() {
+            assert!(p[0].is_finite() && p[1].is_finite(), "finite projected point {p:?}");
+        }
+    }
+
+    #[test]
+    fn contour_angles_reuse_yaw_and_scale_pitch() {
+        let (yaw, pitch) = contour_angles(&Pose { gaze_x: 1.0, gaze_y: 1.0, ..Pose::default() });
+        let (turn_yaw, _, _) = turn_for_pose(&Pose { gaze_x: 1.0, ..Pose::default() });
+        assert_eq!(yaw, turn_yaw, "yaw comes straight from turn_for_pose");
+        assert!((pitch - 0.3).abs() < 1e-6, "down gaze pitches 0.3: {pitch}");
+        let (_, up_pitch) = contour_angles(&Pose { gaze_y: -1.0, ..Pose::default() });
+        assert!((up_pitch + 0.3).abs() < 1e-6, "up gaze pitches -0.3: {up_pitch}");
+    }
+
+    #[test]
+    fn contour_decision_needs_parseable_path_and_notable_turn() {
+        let def = fallback_cloud();
+        assert!(contour_projection(&def, &Pose::default()).is_none(), "rest pose stays flat SVG");
+        let gaze = Pose { gaze_x: 1.0, gaze_y: 1.0, ..Pose::default() };
+        assert!(contour_projection(&def, &gaze).is_some(), "turning gaze projects the cloud");
+        let mut broken = def.clone();
+        broken.body_path = "M10".to_string();
+        assert!(contour_projection(&broken, &gaze).is_none(), "unparseable body falls back to SVG");
+        // Both element constructors still build under a turning gaze.
+        let _ = bot_avatar_el(&def, 40.0, [20, 179, 165], AvatarState::Idle, AvatarMood::Happy);
+        let _ = bot_avatar_live_el(&def, 40.0, [20, 179, 165], &gaze, 1.0, false);
     }
 }
