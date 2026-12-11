@@ -1,0 +1,549 @@
+use super::manager::{is_model_unavailable, requested_model};
+use super::models::{parse_copilot_capi_models, with_auto_model};
+use super::permission::{
+    map_copilot_permission_kind, summarize_copilot_permission, KumoCopilotPermissionHandler,
+};
+use super::usage::{
+    parse_copilot_assistant_usage, parse_copilot_quota_snapshots, parse_copilot_session_metrics,
+};
+use crate::ExternalError;
+use copilot_sdk::handler::PermissionHandler;
+use copilot_sdk::types::{PermissionRequestData, PermissionRequestKind, RequestId};
+use copilot_sdk::PermissionDecision;
+use kumo_proto::{ApprovalDecision, DecideApprovalRequest, EventEnvelope, EventKind};
+use kumo_proto::{ApprovalKind, BotProfile, ProviderModelInfo};
+use kumo_security::ApprovalGate;
+use serde_json::json;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::broadcast;
+use tokio::sync::Notify;
+
+use kumo_store::Db;
+
+#[test]
+fn maps_copilot_permission_kinds_and_summarizes() {
+    assert_eq!(
+        map_copilot_permission_kind(Some(&PermissionRequestKind::Shell)),
+        ApprovalKind::ShellExec
+    );
+    assert_eq!(
+        map_copilot_permission_kind(Some(&PermissionRequestKind::Write)),
+        ApprovalKind::FsWrite
+    );
+    assert_eq!(
+        map_copilot_permission_kind(Some(&PermissionRequestKind::Read)),
+        ApprovalKind::Custom
+    );
+
+    let req = PermissionRequestData {
+        kind: Some(PermissionRequestKind::Shell),
+        tool_call_id: Some("tc_1".into()),
+        managed_approval_required: None,
+        managed_settings_enabled: false,
+        extra: json!({ "fullCommandText": "cargo test --workspace" }),
+    };
+    let summary = summarize_copilot_permission(&req);
+    assert!(summary.contains("shell"));
+    assert!(summary.contains("cargo test --workspace"));
+}
+
+#[tokio::test]
+async fn copilot_permission_handler_bridges_approve_and_deny_via_approval_gate() {
+    let db = Db::open_in_memory().unwrap();
+    let (event_tx, mut event_rx) = broadcast::channel::<EventEnvelope>(32);
+    let gate = ApprovalGate::with_broadcaster(db, event_tx);
+
+    let gate_for_decider = gate.clone();
+    let decider = tokio::spawn(async move {
+        let mut count = 0;
+        while let Ok(env) = event_rx.recv().await {
+            if let EventKind::ApprovalRequested { approval } = env.kind {
+                count += 1;
+                let decision = if count == 1 {
+                    ApprovalDecision::Approve
+                } else {
+                    ApprovalDecision::Deny
+                };
+                gate_for_decider
+                    .decide(
+                        &approval.id,
+                        DecideApprovalRequest {
+                            decision,
+                            decided_by: "reviewer".into(),
+                            reason: None,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                if count == 2 {
+                    break;
+                }
+            }
+        }
+    });
+
+    let handler = KumoCopilotPermissionHandler {
+        approval_gate: gate,
+        bot_id: "bot_cp".into(),
+        timeout: Duration::from_secs(10),
+        event_tx: None,
+        cancel_notify: Arc::new(Notify::new()),
+    };
+
+    let req = PermissionRequestData {
+        kind: Some(PermissionRequestKind::Shell),
+        tool_call_id: None,
+        managed_approval_required: None,
+        managed_settings_enabled: false,
+        extra: json!({ "command": "ls" }),
+    };
+
+    let res1 = handler
+        .handle("cp_sess".into(), RequestId::from("req_1"), req.clone())
+        .await;
+    assert!(matches!(
+        res1,
+        PermissionResult::Decision {
+            decision: PermissionDecision::ApproveOnce(_),
+            ..
+        }
+    ));
+
+    let res2 = handler
+        .handle("cp_sess".into(), RequestId::from("req_2"), req)
+        .await;
+    assert!(matches!(
+        res2,
+        PermissionResult::Decision {
+            decision: PermissionDecision::Reject(_),
+            ..
+        }
+    ));
+
+    let _ = decider.await;
+}
+
+#[test]
+fn parse_copilot_capi_models_filters_chat_enabled_and_extracts_efforts() {
+    let payload = json!({
+        "data": [
+            {
+                "id": "claude-opus-5.5",
+                "name": "Claude Opus 5.5",
+                "policy": { "state": "disabled" },
+                "capabilities": {
+                    "type": "chat",
+                    "limits": { "max_context_window_tokens": 200000 },
+                    "supports": { "reasoning_effort": ["low", "medium", "high", "xhigh", "max"] }
+                }
+            },
+            {
+                "id": "gpt-5.6-luna",
+                "name": "GPT-5.6 Luna",
+                "policy": { "state": "enabled" },
+                "billing": { "multiplier": 0.0 },
+                "capabilities": {
+                    "type": "chat",
+                    "limits": { "max_context_window_tokens": 328000 },
+                    "supports": {
+                        "reasoning_effort": ["none", "low", "medium", "high", "xhigh", "max"],
+                        "default_reasoning_effort": "medium"
+                    }
+                }
+            },
+            {
+                "id": "gpt-5.6-luna-utility",
+                "name": "Utility",
+                "capabilities": { "type": "chat" }
+            },
+            {
+                "id": "copilot-search-a",
+                "name": "Search A",
+                "capabilities": { "type": "chat" }
+            },
+            {
+                "id": "text-embedding-3-small",
+                "name": "Embedding",
+                "capabilities": { "type": "embeddings" }
+            },
+            {
+                "id": "gpt-6-luna-decisions",
+                "name": "Decisions",
+                "capabilities": { "type": "decisions" }
+            },
+            {
+                "id": "gpt-4.1",
+                "name": "GPT-4.1",
+                "policy": { "state": "enabled" },
+                "capabilities": {
+                    "type": "chat",
+                    "limits": { "max_context_window_tokens": 128000 },
+                    "supports": {}
+                }
+            }
+        ]
+    });
+
+    let parsed = parse_copilot_capi_models(&payload);
+    assert_eq!(parsed.len(), 2);
+
+    assert_eq!(parsed[0].id, "gpt-5.6-luna");
+    assert_eq!(parsed[0].display_name.as_deref(), Some("GPT-5.6 Luna"));
+    assert!(parsed[0].is_free);
+    assert_eq!(parsed[0].context_window, Some(328_000));
+    assert_eq!(
+        parsed[0].supported_efforts,
+        vec!["none", "low", "medium", "high", "xhigh", "max"]
+    );
+    assert_eq!(parsed[0].default_effort.as_deref(), Some("medium"));
+
+    assert_eq!(parsed[1].id, "gpt-4.1");
+    assert!(!parsed[1].is_free);
+    assert_eq!(parsed[1].context_window, Some(128_000));
+    assert!(parsed[1].supported_efforts.is_empty());
+    assert_eq!(parsed[1].default_effort, None);
+}
+
+#[test]
+fn parse_copilot_assistant_usage_normalizes_tokens_and_quota() {
+    // Fixture mirrors a real `assistant.usage` payload: inputTokens INCLUDES both
+    // cache-read and cache-write tokens.
+    let payload = json!({
+        "inputTokens": 12000,
+        "outputTokens": 340,
+        "cacheReadTokens": 9000,
+        "cacheWriteTokens": 500,
+        "maxPromptTokens": 200000,
+        "quotaSnapshots": {
+            "premium_interactions": {
+                "entitlementRequests": 100000,
+                "usedRequests": 37500,
+                "remainingPercentage": 62.5,
+                "resetDate": "2027-01-01T00:00:00Z",
+                "isUnlimitedEntitlement": false
+            }
+        }
+    });
+
+    let report = parse_copilot_assistant_usage(&payload).expect("usage report");
+    assert_eq!(report.normalized.uncached_input, 2_500);
+    assert_eq!(report.normalized.cache_read, 9_000);
+    assert_eq!(report.normalized.cache_write, 500);
+    assert_eq!(report.normalized.output, 340);
+    // Uncached + reads + writes must reconstruct the provider's inputTokens exactly.
+    assert_eq!(report.normalized.total_input(), 12_000);
+
+    assert_eq!(report.used_context, Some(12_000));
+    assert_eq!(report.context_size, Some(200_000));
+    assert_eq!(report.remaining_pct, Some(62.5));
+    assert_eq!(report.used, Some(37_500));
+    assert_eq!(report.size, Some(100_000));
+    assert_eq!(report.reset_at.as_deref(), Some("2027-01-01T00:00:00Z"));
+    assert_eq!(report.unlimited, Some(false));
+
+    // A payload without token counts is not a usage event at all.
+    assert!(parse_copilot_assistant_usage(&json!({ "model": "gpt-5.6-luna" })).is_none());
+
+    // Missing cache fields still work (they are optional in the wire record).
+    let simple = json!({ "inputTokens": 100, "outputTokens": 10 });
+    let report = parse_copilot_assistant_usage(&simple).unwrap();
+    assert_eq!(report.normalized.uncached_input, 100);
+    assert_eq!(report.normalized.cache_read, 0);
+    assert_eq!(report.remaining_pct, None);
+}
+
+#[test]
+fn parse_copilot_assistant_usage_falls_back_to_the_first_quota_snapshot() {
+    let payload = json!({
+        "inputTokens": 10,
+        "outputTokens": 2,
+        "quotaSnapshots": {
+            "chat": {
+                "entitlementRequests": -1,
+                "usedRequests": 7,
+                "remainingPercentage": 99.0,
+                "isUnlimitedEntitlement": true
+            }
+        }
+    });
+    let report = parse_copilot_assistant_usage(&payload).unwrap();
+    assert_eq!(report.used, Some(7));
+    assert_eq!(report.size, None);
+    assert_eq!(report.unlimited, Some(true));
+}
+
+#[test]
+fn parse_copilot_quota_snapshots_prefers_premium_interactions() {
+    let raw = json!({
+        "quotaSnapshots": {
+            "chat": {
+                "entitlementRequests": 1000,
+                "usedRequests": 10,
+                "remainingPercentage": 99.0,
+                "isUnlimitedEntitlement": false
+            },
+            "premium_interactions": {
+                "entitlementRequests": 300,
+                "usedRequests": 150,
+                "remainingPercentage": 50.0,
+                "resetDate": "2027-02-01T00:00:00Z",
+                "isUnlimitedEntitlement": false
+            }
+        }
+    });
+    let view = parse_copilot_quota_snapshots(&raw).expect("quota view");
+    assert_eq!(view.remaining_pct, Some(50.0));
+    assert_eq!(view.used, Some(150));
+    assert_eq!(view.size, Some(300));
+    assert_eq!(view.reset_at.as_deref(), Some("2027-02-01T00:00:00Z"));
+    assert!(!view.unlimited);
+
+    // Unlimited entitlements carry no meaningful percentage.
+    let unlimited = json!({
+        "quotaSnapshots": {
+            "premium_interactions": {
+                "entitlementRequests": -1,
+                "usedRequests": 4,
+                "remainingPercentage": 100.0,
+                "isUnlimitedEntitlement": true
+            }
+        }
+    });
+    let view = parse_copilot_quota_snapshots(&unlimited).unwrap();
+    assert!(view.unlimited);
+    assert_eq!(view.remaining_pct, None);
+    assert_eq!(view.size, None);
+    assert_eq!(view.used, Some(4));
+
+    // A quota error / malformed body yields no observation instead of failing a turn.
+    assert!(parse_copilot_quota_snapshots(&json!({ "error": { "code": -32601 } })).is_none());
+    assert!(parse_copilot_quota_snapshots(&json!({ "quotaSnapshots": {} })).is_none());
+}
+
+#[test]
+fn quota_error_never_fails_the_turn() {
+    // The probe is best-effort: a malformed quota payload maps to `None` rather than an
+    // error, so `execute_external_turn` proceeds and simply records no observation.
+    assert!(parse_copilot_quota_snapshots(&json!([
+        { "jsonrpc": "2.0", "id": 1, "error": { "code": -32601, "message": "Method not found" } }
+    ]))
+    .is_none());
+    assert!(parse_copilot_quota_snapshots(&json!(null)).is_none());
+}
+
+#[test]
+fn sdk_quota_result_serializes_into_the_shape_we_parse() {
+    // `quota_snapshot()` round-trips the typed SDK result through `serde_json` before
+    // parsing it, so the wire key names must match our reader exactly.
+    use std::collections::HashMap;
+
+    let mut snapshots = HashMap::new();
+    snapshots.insert(
+        "premium_interactions".to_string(),
+        copilot_sdk::rpc::AccountQuotaSnapshot {
+            entitlement_requests: 300,
+            used_requests: 150,
+            remaining_percentage: 50.0,
+            reset_date: Some("2027-02-01T00:00:00Z".into()),
+            is_unlimited_entitlement: false,
+            ..Default::default()
+        },
+    );
+    let result = copilot_sdk::rpc::AccountGetQuotaResult {
+        quota_snapshots: snapshots,
+    };
+    let raw = serde_json::to_value(&result).unwrap();
+
+    let view = parse_copilot_quota_snapshots(&raw).expect("quota view from SDK types");
+    assert_eq!(view.remaining_pct, Some(50.0));
+    assert_eq!(view.used, Some(150));
+    assert_eq!(view.size, Some(300));
+    assert_eq!(view.reset_at.as_deref(), Some("2027-02-01T00:00:00Z"));
+    assert!(!view.unlimited);
+
+    // An empty snapshot map (a valid response for some account types) is no observation.
+    let empty = copilot_sdk::rpc::AccountGetQuotaResult {
+        quota_snapshots: HashMap::new(),
+    };
+    assert!(parse_copilot_quota_snapshots(&serde_json::to_value(&empty).unwrap()).is_none());
+}
+
+#[test]
+fn sdk_assistant_usage_struct_serializes_into_the_keys_we_read() {
+    // The forwarding loop reads `event.data` as raw JSON; these are the exact keys the
+    // SDK's own `AssistantUsageData` uses on the wire (camelCase, inputTokens includes
+    // cache). Deserializing into the SDK type and back proves the key names we read.
+    let wire = json!({
+        "inputTokens": 12000,
+        "outputTokens": 340,
+        "cacheReadTokens": 9000,
+        "cacheWriteTokens": 500,
+        "maxPromptTokens": 200000,
+        "model": "claude-sonnet-4-6"
+    });
+    let typed: copilot_sdk::session_events::AssistantUsageData =
+        serde_json::from_value(wire.clone()).expect("SDK accepts the payload shape");
+    let raw = serde_json::to_value(&typed).unwrap();
+    assert_eq!(raw["inputTokens"], json!(12_000));
+    assert_eq!(raw["cacheReadTokens"], json!(9_000));
+    assert_eq!(raw["cacheWriteTokens"], json!(500));
+
+    let report = parse_copilot_assistant_usage(&wire).expect("usage report");
+    assert_eq!(report.normalized.uncached_input, 2_500);
+    assert_eq!(report.normalized.total_input(), 12_000);
+    assert_eq!(report.context_size, Some(200_000));
+}
+
+#[test]
+fn parse_copilot_session_metrics_converts_nano_aiu_and_skips_unavailable() {
+    let raw = json!({
+        "totalNanoAiu": 2_500_000_000.0,
+        "aiCreditsStatus": "complete"
+    });
+    // 2.5e9 nano-AIU is 2.5 credits; the fractional credit is truncated.
+    assert_eq!(parse_copilot_session_metrics(&raw), Some(2));
+
+    let snake = json!({ "total_nano_aiu": 1_000_000_000.0 });
+    assert_eq!(parse_copilot_session_metrics(&snake), Some(1));
+
+    let unavailable = json!({
+        "totalNanoAiu": 0.0,
+        "aiCreditsStatus": "unavailable"
+    });
+    assert_eq!(parse_copilot_session_metrics(&unavailable), None);
+
+    assert_eq!(parse_copilot_session_metrics(&json!({})), None);
+    assert_eq!(
+        parse_copilot_session_metrics(&json!({ "totalNanoAiu": -5.0 })),
+        None
+    );
+}
+
+#[test]
+fn sdk_usage_metrics_serializes_into_the_keys_we_read() {
+    let result = copilot_sdk::session_events::UsageGetMetricsResult {
+        total_nano_aiu: Some(3_000_000_000.0),
+        ai_credits_status: Some(copilot_sdk::session_events::AiCreditsStatus::Complete),
+        ..Default::default()
+    };
+    let raw = serde_json::to_value(&result).unwrap();
+    assert_eq!(raw["totalNanoAiu"], json!(3_000_000_000.0));
+    assert_eq!(parse_copilot_session_metrics(&raw), Some(3));
+
+    let unavailable = copilot_sdk::session_events::UsageGetMetricsResult {
+        total_nano_aiu: Some(0.0),
+        ai_credits_status: Some(copilot_sdk::session_events::AiCreditsStatus::Unavailable),
+        ..Default::default()
+    };
+    let raw = serde_json::to_value(&unavailable).unwrap();
+    assert_eq!(parse_copilot_session_metrics(&raw), None);
+}
+
+#[test]
+fn with_auto_model_leads_the_list_and_dedupes() {
+    let given = vec![
+        ProviderModelInfo {
+            id: "gpt-4.1".into(),
+            display_name: Some("GPT-4.1".into()),
+            is_free: false,
+            context_window: Some(128_000),
+            supported_efforts: vec!["low".into()],
+            default_effort: Some("low".into()),
+            ..Default::default()
+        },
+        ProviderModelInfo {
+            id: "auto".into(),
+            display_name: Some("stale auto".into()),
+            is_free: true,
+            context_window: Some(1),
+            supported_efforts: vec!["bogus".into()],
+            default_effort: Some("bogus".into()),
+            ..Default::default()
+        },
+    ];
+
+    let out = with_auto_model(given);
+    assert_eq!(out.len(), 2);
+    assert_eq!(out[0].id, "auto");
+    assert_eq!(
+        out[0].display_name.as_deref(),
+        Some("Auto (Copilot routing)")
+    );
+    // Routing target varies per turn, so auto must not carry capability claims.
+    assert!(out[0].supported_efforts.is_empty());
+    assert_eq!(out[0].default_effort, None);
+    assert_eq!(out[0].context_window, None);
+    // Remaining models keep their order and data.
+    assert_eq!(out[1].id, "gpt-4.1");
+    assert_eq!(out[1].context_window, Some(128_000));
+}
+
+#[test]
+fn with_auto_model_only_adds_one_entry() {
+    let out = with_auto_model(Vec::new());
+    assert_eq!(out.len(), 1);
+    assert_eq!(out[0].id, "auto");
+
+    let out = with_auto_model(out);
+    assert_eq!(out.len(), 1);
+}
+
+fn bot_with_model(model: &str) -> BotProfile {
+    BotProfile {
+        id: "bot_cp".into(),
+        name: "Copilot".into(),
+        role: kumo_proto::BotRole::Primary,
+        provider: kumo_proto::ProviderKind::CopilotSdk,
+        model: model.into(),
+        base_url: None,
+        provider_config: None,
+        system_prompt: String::new(),
+        is_primary: false,
+        enabled_plugins: Vec::new(),
+        max_delegation_depth: 3,
+        appearance: kumo_proto::BotAppearance::default(),
+        created_at: "2026-12-07T00:00:00Z".into(),
+        updated_at: "2026-12-07T00:00:00Z".into(),
+    }
+}
+
+#[test]
+fn requested_model_skips_runtime_managed_values() {
+    assert_eq!(requested_model(&bot_with_model("")), None);
+    assert_eq!(requested_model(&bot_with_model("  ")), None);
+    assert_eq!(requested_model(&bot_with_model("auto")), None);
+    assert_eq!(requested_model(&bot_with_model("AUTO")), None);
+    assert_eq!(requested_model(&bot_with_model("default")), None);
+    assert_eq!(
+        requested_model(&bot_with_model(" gpt-4.1 ")),
+        Some("gpt-4.1".to_string())
+    );
+    assert_eq!(
+        requested_model(&bot_with_model("mai-code-2-flash")),
+        Some("mai-code-2-flash".to_string())
+    );
+}
+
+#[test]
+fn is_model_unavailable_matches_runtime_rejections() {
+    let unavailable = ExternalError::ProcessFailed {
+        code: None,
+        message:
+            "Copilot turn failed: Execution failed: Model \"mai-code-2-flash\" is not available."
+                .into(),
+    };
+    assert!(is_model_unavailable(&unavailable));
+
+    let not_supported = ExternalError::ProcessFailed {
+        code: Some(400),
+        message: "Copilot CAPI /models HTTP 400: {\"code\":\"model_not_supported\"}".into(),
+    };
+    assert!(is_model_unavailable(&not_supported));
+
+    let unrelated = ExternalError::ProcessFailed {
+        code: None,
+        message: "Copilot session error: rate limit exceeded".into(),
+    };
+    assert!(!is_model_unavailable(&unrelated));
+}
