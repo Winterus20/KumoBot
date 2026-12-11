@@ -7,7 +7,7 @@ use super::usage::{
     parse_copilot_assistant_usage, parse_copilot_quota_snapshots, parse_copilot_session_metrics,
 };
 use crate::ExternalError;
-use copilot_sdk::handler::PermissionHandler;
+use copilot_sdk::handler::{PermissionHandler, PermissionResult};
 use copilot_sdk::types::{PermissionRequestData, PermissionRequestKind, RequestId};
 use copilot_sdk::PermissionDecision;
 use kumo_proto::{ApprovalDecision, DecideApprovalRequest, EventEnvelope, EventKind};

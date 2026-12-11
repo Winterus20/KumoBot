@@ -8,6 +8,7 @@ use axum::Extension;
 use axum::Router;
 use tokio::net::TcpListener;
 use tower::ServiceBuilder;
+use tower::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
 use tracing::warn;
 
