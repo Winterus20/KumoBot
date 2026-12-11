@@ -115,13 +115,13 @@ fn section_header(title: &str, desc: &str, theme: &UiTheme) -> El {
         )
 }
 
-fn field_label(label: &str, theme: &UiTheme) -> El {
+pub(crate) fn field_label(label: &str, theme: &UiTheme) -> El {
     text(label.to_string())
         .font(ts::LABEL)
         .color(theme.text_secondary)
 }
 
-fn field_shell(key: &str, theme: &UiTheme, input: El) -> El {
+pub(crate) fn field_shell(key: &str, theme: &UiTheme, input: El) -> El {
     row()
         .key(key.to_string())
         .w_full()
@@ -188,7 +188,7 @@ fn switch_row(
 }
 
 /// One selectable chip (role / wire protocol / ACP preset segments).
-fn chip(
+pub(crate) fn chip(
     key: String,
     label: &str,
     selected: bool,

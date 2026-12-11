@@ -371,6 +371,16 @@ pub(crate) async fn client_worker_loop(
                                     }
                                 }
                             }
+                            Some(UiCommand::CreateBot { request }) => {
+                                match api.create_bot(&request).await {
+                                    Ok(profile) => {
+                                        let _ = ev_tx.send(ClientEvent::BotCreated(profile));
+                                    }
+                                    Err(e) => {
+                                        let _ = ev_tx.send(ClientEvent::BotCreateFailed(e.to_string()));
+                                    }
+                                }
+                            }
                             Some(UiCommand::SetPrimaryBot { bot_id }) => {
                                 let payload = kumo_proto::UpdateBotRequest {
                                     is_primary: Some(true),

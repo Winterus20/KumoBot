@@ -163,6 +163,7 @@ impl AppState {
             provider_new_model_ids: HashMap::new(),
             bulk_restore: None,
             bot_edit: BotEditState::default(),
+            bot_create: BotCreateState::default(),
             archived_bots: Vec::new(),
             archived_requested: false,
             bot_delete_inflight: false,

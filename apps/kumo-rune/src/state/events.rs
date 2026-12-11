@@ -372,6 +372,12 @@ impl AppState {
                     }
                 }
             }
+            ClientEvent::BotCreated(profile) => {
+                self.bot_create_succeeded(profile);
+            }
+            ClientEvent::BotCreateFailed(message) => {
+                self.bot_create_failed(message);
+            }
             ClientEvent::BotUpdateFailed { field, message } => {
                 let was_appearance_saving = self.appearance_saving;
                 self.appearance_saving = false;

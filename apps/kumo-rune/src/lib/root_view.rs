@@ -1,5 +1,5 @@
 use super::*;
-use crate::{bot_list, chat, command_palette, mot, plugins, providers, rail, sdui, settings};
+use crate::{bot_create, bot_list, chat, command_palette, mot, plugins, providers, rail, sdui, settings};
 
 fn placeholder_tab(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     col()
@@ -68,7 +68,13 @@ pub(super) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let safe = cx.safe_area();
     let (safe_top, safe_bottom) = (safe[0], safe[2]);
     let main_pane = match s.tab {
-        RailTab::Chat => chat::column(s, &kit, &theme, narrow, main_width, safe_top, safe_bottom),
+        RailTab::Chat => {
+            if s.bot_create.open {
+                bot_create::view(s, &kit, &theme)
+            } else {
+                chat::column(s, &kit, &theme, narrow, main_width, safe_top, safe_bottom)
+            }
+        }
         RailTab::Providers => providers::render(s, &kit, &theme),
         RailTab::Panels => sdui::render(s, &kit, &theme),
         RailTab::Usage => usage::render(s, &kit, &theme),

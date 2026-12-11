@@ -45,7 +45,7 @@ impl AppState {
         }
     }
 
-    fn bot_base_url_is_valid(value: &str) -> bool {
+    pub(super) fn bot_base_url_is_valid(value: &str) -> bool {
         let v = value.trim();
         if v.is_empty() {
             return true;
