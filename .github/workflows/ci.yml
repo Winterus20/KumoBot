@@ -210,10 +210,11 @@ jobs:
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
 
+      # No cache-workspace-crates here: measured clippy step is ~14s
+      # on the dependencies-only snapshot; the multi-GB workspace
+      # snapshot is only worth its cache space on the test job.
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
-        with:
-          cache-workspace-crates: "true"
 
       - name: cargo clippy (full workspace)
         if: needs.changes.outputs.full == 'true'
