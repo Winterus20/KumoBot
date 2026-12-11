@@ -2417,6 +2417,7 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "copilot-sdk",
+ "kumo-mcp",
  "kumo-proto",
  "kumo-provider",
  "kumo-security",

@@ -141,6 +141,40 @@ impl ApprovalGate {
         Ok(self.db.list_approvals(status_filter).await?)
     }
 
+    /// True when a durable tool policy already permits this action for the bot,
+    /// so no approval prompt is needed.
+    ///
+    /// Resolution mirrors the store precedence (chat-scoped, then bot-scoped
+    /// `always`, then global `always`). A policy without a pattern permits
+    /// every candidate; a patterned policy permits only candidates starting
+    /// with the stored prefix (the same semantics the native tool gate uses
+    /// for command/path arguments). Store errors fail closed (`false`): the
+    /// caller falls back to prompting instead of silently allowing.
+    pub async fn tool_policy_allows(&self, bot_id: &str, tool_name: &str, pattern: &str) -> bool {
+        let policy = match self.db.find_tool_policy(Some(bot_id), tool_name).await {
+            Ok(Some(policy)) => policy,
+            _ => return false,
+        };
+        match policy.pattern.as_deref() {
+            None => true,
+            Some(needle) => pattern.starts_with(needle),
+        }
+    }
+
+    /// Records a durable bot-scoped `always` grant for `(tool_name, pattern)`.
+    /// Re-granting the same combination refreshes the stored pattern.
+    pub async fn record_tool_policy(
+        &self,
+        bot_id: &str,
+        tool_name: &str,
+        pattern: &str,
+    ) -> SecurityResult<()> {
+        self.db
+            .upsert_tool_policy(Some(bot_id), tool_name, "always", Some(pattern))
+            .await?;
+        Ok(())
+    }
+
     /// Create a pending approval request and wait until it is resolved, cancelled, or times out.
     #[allow(clippy::too_many_arguments)]
     pub async fn request_and_wait(
@@ -226,5 +260,47 @@ impl ApprovalGate {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn tool_policy_record_then_allows_with_prefix_match() {
+        let db = Db::open_in_memory().unwrap();
+        let gate = ApprovalGate::new(db);
+
+        // No policy recorded yet: never allows.
+        assert!(!gate.tool_policy_allows("bot_1", "execute", "Running cargo test").await);
+
+        gate.record_tool_policy("bot_1", "execute", "Running cargo test")
+            .await
+            .unwrap();
+
+        // Exact title and longer candidates carrying the stored prefix allow.
+        assert!(gate.tool_policy_allows("bot_1", "execute", "Running cargo test").await);
+        assert!(gate
+            .tool_policy_allows("bot_1", "execute", "Running cargo test --release")
+            .await);
+        // A different command from the same family does not match the prefix.
+        assert!(!gate.tool_policy_allows("bot_1", "execute", "Running cargo build").await);
+        // Other tools and other bots are not covered by the bot-scoped grant.
+        assert!(!gate.tool_policy_allows("bot_1", "edit", "Running cargo test").await);
+        assert!(!gate.tool_policy_allows("bot_2", "execute", "Running cargo test").await);
+    }
+
+    #[tokio::test]
+    async fn tool_policy_without_pattern_allows_any_candidate() {
+        let db = Db::open_in_memory().unwrap();
+        let gate = ApprovalGate::new(db.clone());
+
+        db.upsert_tool_policy(Some("bot_1"), "read", "always", None)
+            .await
+            .unwrap();
+
+        assert!(gate.tool_policy_allows("bot_1", "read", "Reading any file").await);
+        assert!(!gate.tool_policy_allows("bot_1", "write", "Reading any file").await);
     }
 }

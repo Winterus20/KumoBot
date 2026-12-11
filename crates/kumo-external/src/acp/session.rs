@@ -1,9 +1,9 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use kumo_proto::ProviderModelInfo;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tracing::{debug, warn};
 
 use crate::{ExternalError, ExternalResult};
@@ -14,65 +14,389 @@ use super::transport::{
     AcpClient, ACP_HANDSHAKE_TIMEOUT, ACP_PROMPT_TIMEOUT, ACP_PROTOCOL_VERSION,
 };
 
-/// Session metadata returned by ACP `session/new`.
+/// Parsed initialize response: negotiated version, advertised agent
+/// capabilities, authentication methods, and the raw result object.
+#[derive(Debug, Clone, Default)]
+pub struct InitializeInfo {
+    pub protocol_version: u64,
+    pub agent_capabilities: Value,
+    pub auth_methods: Vec<Value>,
+    pub raw: Value,
+}
+
+/// Operating modes advertised by the agent for one session.
+#[derive(Debug, Clone, Default)]
+pub struct AcpModeInfo {
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+}
+
+/// Parameters shared by session/new, session/load, session/resume, session/fork.
+#[derive(Debug, Clone, Default)]
+pub struct SessionNewParams {
+    pub cwd: PathBuf,
+    pub mcp_servers: Vec<Value>,
+    pub additional_directories: Vec<PathBuf>,
+}
+
+impl SessionNewParams {
+    pub fn new(cwd: impl Into<PathBuf>) -> Self {
+        Self {
+            cwd: cwd.into(),
+            mcp_servers: Vec::new(),
+            additional_directories: Vec::new(),
+        }
+    }
+
+    /// Build lifecycle params. additionalDirectories is sent only when
+    /// non-empty, per the rule that it must be omitted otherwise.
+    fn lifecycle_params(&self, session_id: Option<&str>) -> Value {
+        let mut obj = Map::new();
+        if let Some(id) = session_id {
+            obj.insert("sessionId".to_string(), Value::String(id.to_string()));
+        }
+        obj.insert(
+            "cwd".to_string(),
+            Value::String(
+                normalize_absolute_cwd(&self.cwd)
+                    .to_string_lossy()
+                    .to_string(),
+            ),
+        );
+        if !self.additional_directories.is_empty() {
+            let dirs: Vec<Value> = self
+                .additional_directories
+                .iter()
+                .map(|d| Value::String(normalize_absolute_cwd(d).to_string_lossy().to_string()))
+                .collect();
+            obj.insert("additionalDirectories".to_string(), Value::Array(dirs));
+        }
+        obj.insert("mcpServers".to_string(), json!(self.mcp_servers));
+        Value::Object(obj)
+    }
+}
+
+/// Session metadata returned by session/new and lifecycle peers.
 #[derive(Debug, Clone, Default)]
 pub struct AcpSessionInfo {
     pub session_id: String,
     pub models: Vec<ProviderModelInfo>,
     pub model_config_id: Option<String>,
     pub effort_config_id: Option<String>,
+    pub current_mode_id: Option<String>,
+    pub modes: Vec<AcpModeInfo>,
+}
+
+/// Outcome of a session/prompt turn.
+#[derive(Debug, Clone, Default)]
+pub struct PromptOutcome {
+    pub stop_reason: Option<String>,
+    pub usage: Option<Value>,
+}
+
+pub(super) fn parse_initialize_info(res: Value) -> InitializeInfo {
+    let protocol_version = res
+        .get("protocolVersion")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let agent_capabilities = res
+        .get("agentCapabilities")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let auth_methods = res
+        .get("authMethods")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    InitializeInfo {
+        protocol_version,
+        agent_capabilities,
+        auth_methods,
+        raw: res,
+    }
+}
+
+fn parse_mode_item(item: &Value) -> Option<AcpModeInfo> {
+    let id = item
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let name = item
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| id.clone());
+    let description = item
+        .get("description")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(AcpModeInfo {
+        id,
+        name,
+        description,
+    })
+}
+
+/// Extract (current_mode_id, available_modes). Supports the canonical
+/// modes object, a bare modes array, and top-level availableModes.
+pub(super) fn extract_modes(res: &Value) -> (Option<String>, Vec<AcpModeInfo>) {
+    let mut current_mode_id: Option<String> = res
+        .get("currentModeId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut modes: Vec<AcpModeInfo> = Vec::new();
+    fn parse_array(arr: &[Value], out: &mut Vec<AcpModeInfo>) {
+        for item in arr {
+            if let Some(mode) = parse_mode_item(item) {
+                out.push(mode);
+            }
+        }
+    }
+    if let Some(modes_val) = res.get("modes") {
+        if let Some(obj) = modes_val.as_object() {
+            if let Some(cur) = obj
+                .get("currentModeId")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                current_mode_id = Some(cur.to_string());
+            }
+            if let Some(arr) = obj.get("availableModes").and_then(|v| v.as_array()) {
+                parse_array(arr, &mut modes);
+            }
+        } else if let Some(arr) = modes_val.as_array() {
+            parse_array(arr, &mut modes);
+        }
+    }
+    if modes.is_empty() {
+        if let Some(arr) = res.get("availableModes").and_then(|v| v.as_array()) {
+            parse_array(arr, &mut modes);
+        }
+    }
+    (current_mode_id, modes)
+}
+
+pub(super) fn parse_prompt_outcome(res: &Value) -> PromptOutcome {
+    let stop_reason = res
+        .get("stopReason")
+        .or_else(|| res.get("stop_reason"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let usage = res.get("usage").filter(|v| !v.is_null()).cloned();
+    PromptOutcome { stop_reason, usage }
+}
+
+/// Build AcpSessionInfo from a lifecycle response. fallback_id is used
+/// when the response omits sessionId (session/load, session/resume).
+pub(super) fn parse_session_info(res: &Value, fallback_id: &str) -> ExternalResult<AcpSessionInfo> {
+    let session_id = res
+        .get("sessionId")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| fallback_id.to_string());
+    if session_id.is_empty() {
+        return Err(ExternalError::ProcessFailed {
+            code: None,
+            message: "ACP session response missing sessionId".to_string(),
+        });
+    }
+    let (models, model_config_id, effort_config_id) = extract_models_from_session_new(res);
+    let (current_mode_id, modes) = extract_modes(res);
+    Ok(AcpSessionInfo {
+        session_id,
+        models,
+        model_config_id,
+        effort_config_id,
+        current_mode_id,
+        modes,
+    })
+}
+
+fn is_unknown_session_error(err: &ExternalError) -> bool {
+    err.to_string().contains("jsonrpc(-32002)")
 }
 
 impl AcpClient {
-    pub async fn initialize(&self) -> ExternalResult<Value> {
+    pub async fn initialize(&self) -> ExternalResult<InitializeInfo> {
+        // Capability shapes follow the official initialization schema:
+        // elicitation.form, plan, session.compaction, session.notices are {} objects.
+        let res = self
+            .request(
+                "initialize",
+                json!({
+                    "protocolVersion": ACP_PROTOCOL_VERSION,
+                    "clientCapabilities": {
+                        "fs": { "readTextFile": true, "writeTextFile": true },
+                        "terminal": true,
+                        "auth": { "terminal": true },
+                        "elicitation": { "form": {} },
+                        "plan": {},
+                        "session": { "compaction": {}, "notices": {} }
+                    },
+                    "clientInfo": { "name": "KumoBot", "version": env!("CARGO_PKG_VERSION") }
+                }),
+                ACP_HANDSHAKE_TIMEOUT,
+            )
+            .await?;
+        Ok(parse_initialize_info(res))
+    }
+
+    pub async fn session_new(&self, params: &SessionNewParams) -> ExternalResult<AcpSessionInfo> {
+        let res = self
+            .request(
+                "session/new",
+                params.lifecycle_params(None),
+                ACP_HANDSHAKE_TIMEOUT,
+            )
+            .await?;
+        parse_session_info(&res, "")
+    }
+
+    /// Load an existing session, replaying history via session/update.
+    pub async fn session_load(
+        &self,
+        session_id: &str,
+        params: &SessionNewParams,
+    ) -> ExternalResult<AcpSessionInfo> {
+        let res = self
+            .request(
+                "session/load",
+                params.lifecycle_params(Some(session_id)),
+                ACP_HANDSHAKE_TIMEOUT,
+            )
+            .await?;
+        parse_session_info(&res, session_id)
+    }
+
+    /// Resume an existing session without replaying history.
+    pub async fn session_resume(
+        &self,
+        session_id: &str,
+        params: &SessionNewParams,
+    ) -> ExternalResult<AcpSessionInfo> {
+        let res = self
+            .request(
+                "session/resume",
+                params.lifecycle_params(Some(session_id)),
+                ACP_HANDSHAKE_TIMEOUT,
+            )
+            .await?;
+        parse_session_info(&res, session_id)
+    }
+
+    /// Close an active session. Official schema defines session/close as a
+    /// request/response method; -32002 (unknown session) counts as success.
+    pub async fn session_close(&self, session_id: &str) -> ExternalResult<()> {
+        match self
+            .request(
+                "session/close",
+                json!({ "sessionId": session_id }),
+                ACP_HANDSHAKE_TIMEOUT,
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(err) if is_unknown_session_error(&err) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Delete a session from agent history; -32002 counts as success.
+    pub async fn session_delete(&self, session_id: &str) -> ExternalResult<()> {
+        match self
+            .request(
+                "session/delete",
+                json!({ "sessionId": session_id }),
+                ACP_HANDSHAKE_TIMEOUT,
+            )
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(err) if is_unknown_session_error(&err) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
+    pub async fn session_fork(
+        &self,
+        session_id: &str,
+        params: &SessionNewParams,
+    ) -> ExternalResult<AcpSessionInfo> {
+        let res = self
+            .request(
+                "session/fork",
+                params.lifecycle_params(Some(session_id)),
+                ACP_HANDSHAKE_TIMEOUT,
+            )
+            .await?;
+        parse_session_info(&res, "")
+    }
+
+    /// List known sessions. Returns raw session objects plus nextCursor.
+    pub async fn session_list(
+        &self,
+        cwd: Option<&Path>,
+        cursor: Option<&str>,
+    ) -> ExternalResult<(Vec<Value>, Option<String>)> {
+        let mut obj = Map::new();
+        if let Some(cwd) = cwd {
+            obj.insert(
+                "cwd".to_string(),
+                Value::String(normalize_absolute_cwd(cwd).to_string_lossy().to_string()),
+            );
+        }
+        if let Some(cursor) = cursor.map(str::trim).filter(|s| !s.is_empty()) {
+            obj.insert("cursor".to_string(), Value::String(cursor.to_string()));
+        }
+        let res = self
+            .request("session/list", Value::Object(obj), ACP_HANDSHAKE_TIMEOUT)
+            .await?;
+        let sessions = res
+            .get("sessions")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let next_cursor = res
+            .get("nextCursor")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        Ok((sessions, next_cursor))
+    }
+
+    pub async fn set_mode(&self, session_id: &str, mode_id: &str) -> ExternalResult<Value> {
         self.request(
-            "initialize",
-            json!({
-                "protocolVersion": ACP_PROTOCOL_VERSION,
-                "clientCapabilities": {},
-                "clientInfo": {
-                    "name": "KumoBot",
-                    "version": env!("CARGO_PKG_VERSION"),
-                }
-            }),
+            "session/set_mode",
+            json!({ "sessionId": session_id, "modeId": mode_id }),
             ACP_HANDSHAKE_TIMEOUT,
         )
         .await
     }
 
-    pub async fn session_new(&self, cwd: &Path) -> ExternalResult<AcpSessionInfo> {
-        let abs_cwd = normalize_absolute_cwd(cwd);
-        let cwd_str = abs_cwd.to_string_lossy().to_string();
-        let res = self
-            .request(
-                "session/new",
-                json!({
-                    "cwd": cwd_str,
-                    "mcpServers": []
-                }),
-                ACP_HANDSHAKE_TIMEOUT,
-            )
-            .await?;
-
-        let session_id = res
-            .get("sessionId")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        if session_id.is_empty() {
-            return Err(ExternalError::ProcessFailed {
-                code: None,
-                message: "ACP session/new response missing sessionId".to_string(),
-            });
-        }
-
-        let (models, model_config_id, effort_config_id) = extract_models_from_session_new(&res);
-        Ok(AcpSessionInfo {
-            session_id,
-            models,
-            model_config_id,
-            effort_config_id,
-        })
+    /// Protocol-driven authentication for one advertised method id.
+    /// Terminal-type methods must not be sent here.
+    pub async fn authenticate(&self, method_id: &str) -> ExternalResult<Value> {
+        self.request(
+            "authenticate",
+            json!({ "methodId": method_id }),
+            ACP_HANDSHAKE_TIMEOUT,
+        )
+        .await
     }
 
     pub async fn set_config_option(
@@ -83,11 +407,7 @@ impl AcpClient {
     ) -> ExternalResult<Value> {
         self.request(
             "session/set_config_option",
-            json!({
-                "sessionId": session_id,
-                "configId": config_id,
-                "value": value,
-            }),
+            json!({ "sessionId": session_id, "configId": config_id, "value": value }),
             ACP_HANDSHAKE_TIMEOUT,
         )
         .await
@@ -106,48 +426,28 @@ impl AcpClient {
             && !model_trimmed.eq_ignore_ascii_case("default")
         {
             let cfg_id = info.model_config_id.as_deref().unwrap_or("model");
-            let set_cfg = self
+            if let Err(err) = self
                 .set_config_option(&info.session_id, cfg_id, model_trimmed)
-                .await;
-            if let Err(err) = set_cfg {
-                debug!(
-                    acp = %self.inner.label,
-                    error = %err,
-                    "session/set_config_option failed; falling back to session/set_model"
-                );
+                .await
+            {
+                debug!(acp = %self.inner.label, error = %err, "session/set_config_option failed; falling back to session/set_model");
                 if let Err(fallback_err) = self
                     .request(
                         "session/set_model",
-                        json!({
-                            "sessionId": info.session_id,
-                            "modelId": model_trimmed,
-                        }),
+                        json!({ "sessionId": info.session_id, "modelId": model_trimmed }),
                         ACP_HANDSHAKE_TIMEOUT,
                     )
                     .await
                 {
-                    warn!(
-                        acp = %self.inner.label,
-                        model = %model_trimmed,
-                        error = %fallback_err,
-                        "ACP agent ignored model selection; continuing with session default"
-                    );
-                    warnings.push(format!(
-                        "Model '{model_trimmed}' seçimi ACP ajanı tarafından yok sayıldı; oturum varsayılanı kullanıldı."
-                    ));
+                    warn!(acp = %self.inner.label, model = %model_trimmed, error = %fallback_err, "ACP agent ignored model selection; continuing with session default");
+                    warnings.push(format!("Model '{model_trimmed}' seçimi ACP ajanı tarafından yok sayıldı; oturum varsayılanı kullanıldı."));
                 }
             }
         }
-
         if let Some(eff) = effort.map(str::trim).filter(|s| !s.is_empty()) {
             if let Some(cfg_id) = info.effort_config_id.as_deref() {
                 if let Err(err) = self.set_config_option(&info.session_id, cfg_id, eff).await {
-                    warn!(
-                        acp = %self.inner.label,
-                        effort = %eff,
-                        error = %err,
-                        "ACP agent ignored effort setting"
-                    );
+                    warn!(acp = %self.inner.label, error = %err, "ACP agent ignored effort setting");
                     warnings.push(format!(
                         "Effort '{eff}' ayarı ACP ajanı tarafından yok sayıldı."
                     ));
@@ -157,14 +457,29 @@ impl AcpClient {
         warnings
     }
 
-    pub async fn prompt(&self, session_id: &str, prompt_text: &str) -> ExternalResult<Value> {
-        self.request(
-            "session/prompt",
-            json!({
-                "sessionId": session_id,
-                "prompt": [{ "type": "text", "text": prompt_text }]
-            }),
-            ACP_PROMPT_TIMEOUT,
+    pub async fn prompt_blocks(
+        &self,
+        session_id: &str,
+        blocks: Vec<Value>,
+    ) -> ExternalResult<PromptOutcome> {
+        let res = self
+            .request(
+                "session/prompt",
+                json!({ "sessionId": session_id, "prompt": blocks }),
+                ACP_PROMPT_TIMEOUT,
+            )
+            .await?;
+        Ok(parse_prompt_outcome(&res))
+    }
+
+    pub async fn prompt(
+        &self,
+        session_id: &str,
+        prompt_text: &str,
+    ) -> ExternalResult<PromptOutcome> {
+        self.prompt_blocks(
+            session_id,
+            vec![json!({ "type": "text", "text": prompt_text })],
         )
         .await
     }
@@ -178,6 +493,16 @@ impl AcpClient {
         self.terminate().await;
     }
 
+    /// Soft cancel for persistent sessions: wakes anything blocked on the
+    /// permission bridge and ends the active prompt, but keeps the process
+    /// and the session alive for the next turn.
+    pub async fn cancel_soft(&self, session_id: &str) {
+        self.inner.cancel_notify.notify_waiters();
+        let _ = self
+            .notify("session/cancel", json!({ "sessionId": session_id }))
+            .await;
+    }
+
     pub async fn terminate(&self) {
         self.inner.alive.store(false, Ordering::SeqCst);
         self.inner.cancel_notify.notify_waiters();
@@ -186,5 +511,98 @@ impl AcpClient {
             let _ = child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_initialize_info_extracts_version_capabilities_and_auth_methods() {
+        let res = json!({ "protocolVersion": 1, "agentCapabilities": { "loadSession": true }, "authMethods": [{ "id": "agent-login", "name": "Agent login" }], "agentInfo": { "name": "mock" } });
+        let info = parse_initialize_info(res.clone());
+        assert_eq!(info.protocol_version, 1);
+        assert_eq!(info.agent_capabilities["loadSession"], json!(true));
+        assert_eq!(info.auth_methods.len(), 1);
+        assert_eq!(info.auth_methods[0]["id"], json!("agent-login"));
+        assert_eq!(info.raw, res);
+        let bare = parse_initialize_info(json!({ "protocolVersion": 1 }));
+        assert!(bare.auth_methods.is_empty());
+        assert_eq!(bare.agent_capabilities, json!({}));
+    }
+
+    #[test]
+    fn extract_modes_parses_canonical_modes_object() {
+        let res = json!({ "sessionId": "sess_1", "modes": { "currentModeId": "ask", "availableModes": [{ "id": "ask", "name": "Ask", "description": "Request permission first" }, { "id": "code", "name": "Code" }] } });
+        let (current, modes) = extract_modes(&res);
+        assert_eq!(current.as_deref(), Some("ask"));
+        assert_eq!(modes.len(), 2);
+        assert_eq!(modes[0].id, "ask");
+        assert_eq!(
+            modes[0].description.as_deref(),
+            Some("Request permission first")
+        );
+        assert_eq!(modes[1].description, None);
+    }
+
+    #[test]
+    fn extract_modes_returns_empty_when_agent_advertises_no_modes() {
+        let res = json!({ "sessionId": "sess_1" });
+        let (current, modes) = extract_modes(&res);
+        assert_eq!(current, None);
+        assert!(modes.is_empty());
+        let bare_array = json!({ "modes": [{ "id": "plan" }], "currentModeId": "plan" });
+        let (current, modes) = extract_modes(&bare_array);
+        assert_eq!(current.as_deref(), Some("plan"));
+        assert_eq!(modes.len(), 1);
+        assert_eq!(modes[0].name, "plan");
+    }
+
+    #[test]
+    fn parse_prompt_outcome_reads_stop_reason_and_usage() {
+        let res = json!({ "stopReason": "end_turn", "usage": { "inputTokens": 1200, "outputTokens": 340, "totalTokens": 1540 } });
+        let outcome = parse_prompt_outcome(&res);
+        assert_eq!(outcome.stop_reason.as_deref(), Some("end_turn"));
+        assert_eq!(
+            outcome.usage.expect("usage present")["totalTokens"],
+            json!(1540)
+        );
+        let plain = parse_prompt_outcome(&json!({ "stopReason": "cancelled" }));
+        assert_eq!(plain.stop_reason.as_deref(), Some("cancelled"));
+        assert_eq!(plain.usage, None);
+        let empty = parse_prompt_outcome(&json!({}));
+        assert_eq!(empty.stop_reason, None);
+        assert_eq!(empty.usage, None);
+    }
+
+    #[test]
+    fn parse_session_info_falls_back_to_passed_session_id() {
+        let info = parse_session_info(&json!({}), "sess_kept").unwrap();
+        assert_eq!(info.session_id, "sess_kept");
+        assert!(info.modes.is_empty());
+        assert!(parse_session_info(&json!({}), "").is_err());
+    }
+
+    #[test]
+    fn lifecycle_params_omit_empty_additional_directories() {
+        // Use the current dir: normalize on a non-existent path still yields an absolute path.
+        let params = SessionNewParams::new(".");
+        let value = params.lifecycle_params(None);
+        assert!(value["cwd"].as_str().map(|s| s.len() > 1).unwrap_or(false));
+        assert_eq!(value["mcpServers"], json!([]));
+        assert!(value.get("additionalDirectories").is_none());
+        assert!(value.get("sessionId").is_none());
+        let with_extras = SessionNewParams {
+            cwd: PathBuf::from("."),
+            mcp_servers: vec![json!({ "name": "fs" })],
+            additional_directories: vec![PathBuf::from(".")],
+        };
+        let value = with_extras.lifecycle_params(Some("sess_9"));
+        assert_eq!(value["sessionId"], json!("sess_9"));
+        assert_eq!(
+            value["additionalDirectories"].as_array().map(|a| a.len()),
+            Some(1)
+        );
     }
 }

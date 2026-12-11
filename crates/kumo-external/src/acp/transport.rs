@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -15,6 +15,7 @@ use crate::{ExternalAgentEvent, ExternalError, ExternalResult};
 
 use super::command::spawn_acp_child;
 use super::permission::{handle_permission_request, AcpPermissionContext};
+use super::reverse::{handle_reverse_request, is_reverse_method, ReverseContext};
 use super::updates::parse_session_update_events;
 
 pub(super) const ACP_PROTOCOL_VERSION: u64 = 1;
@@ -67,6 +68,7 @@ pub struct AcpClient {
 
 impl AcpClient {
     /// Spawn the ACP process and wire stdout/stderr readers + reverse permission handler.
+    #[allow(clippy::too_many_arguments)]
     pub async fn spawn(
         label: impl Into<String>,
         binary: &Path,
@@ -75,6 +77,7 @@ impl AcpClient {
         env: &BTreeMap<String, String>,
         event_tx: Option<tokio::sync::mpsc::Sender<ExternalAgentEvent>>,
         permission_ctx: Option<AcpPermissionContext>,
+        workspace_root: PathBuf,
     ) -> ExternalResult<Self> {
         let label = label.into();
         let mut child = spawn_acp_child(binary, args, working_dir, env).map_err(|e| {
@@ -105,6 +108,9 @@ impl AcpClient {
         let alive = Arc::new(AtomicBool::new(true));
         let cancel_notify = Arc::new(Notify::new());
 
+        let reverse_ctx =
+            ReverseContext::new(permission_ctx.clone(), workspace_root, event_tx.clone());
+        let reader_reverse_ctx = reverse_ctx.clone();
         let reader_pending = Arc::clone(&pending);
         let reader_alive = Arc::clone(&alive);
         let reader_label = label.clone();
@@ -155,6 +161,42 @@ impl AcpClient {
                                         });
                                         let _ = write_json_line(&stdin_ref, &resp).await;
                                     });
+                                } else if is_reverse_method(method_name) {
+                                    let stdin_ref = Arc::clone(&reader_stdin);
+                                    let method_owned = method_name.to_string();
+                                    let ctx_ref = reader_reverse_ctx.clone();
+                                    let cancel_ref = Arc::clone(&reader_cancel);
+                                    tokio::spawn(async move {
+                                        let resp = match handle_reverse_request(
+                                            &ctx_ref,
+                                            &method_owned,
+                                            params,
+                                            &cancel_ref,
+                                        )
+                                        .await
+                                        {
+                                            Ok(result) => json!({
+                                                "jsonrpc": "2.0",
+                                                "id": req_id,
+                                                "result": result,
+                                            }),
+                                            Err(err) => {
+                                                let mut error = json!({
+                                                    "code": err.code,
+                                                    "message": err.message,
+                                                });
+                                                if let Some(data) = err.data {
+                                                    error["data"] = data;
+                                                }
+                                                json!({
+                                                    "jsonrpc": "2.0",
+                                                    "id": req_id,
+                                                    "error": error,
+                                                })
+                                            }
+                                        };
+                                        let _ = write_json_line(&stdin_ref, &resp).await;
+                                    });
                                 } else {
                                     let stdin_ref = Arc::clone(&reader_stdin);
                                     let method_owned = method_name.to_string();
@@ -198,7 +240,14 @@ impl AcpClient {
                                         .and_then(|m| m.as_str())
                                         .unwrap_or("ACP JSON-RPC error")
                                         .to_string();
-                                    let _ = tx.send(Err(format!("jsonrpc({code}): {message}")));
+                                    let data_suffix =
+                                        match err_obj.get("data").filter(|d| !d.is_null()) {
+                                            Some(data) => format!(" data={data}"),
+                                            None => String::new(),
+                                        };
+                                    let _ = tx.send(Err(format!(
+                                        "jsonrpc({code}): {message}{data_suffix}"
+                                    )));
                                 } else {
                                     let result = msg.get("result").cloned().unwrap_or(Value::Null);
                                     let _ = tx.send(Ok(result));

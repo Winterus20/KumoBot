@@ -3,6 +3,7 @@
 mod approvals;
 mod bots;
 mod events;
+mod external_sessions;
 mod journal;
 mod kv;
 mod memories;
@@ -16,6 +17,7 @@ mod usage;
 mod tests;
 
 pub use bots::BotCompactionState;
+pub use external_sessions::ExternalSessionRecord;
 pub use journal::JournalEntry;
 pub use memories::NewMemory;
 pub use messages::{NewAttachment, NewMessage};

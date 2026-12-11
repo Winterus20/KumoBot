@@ -2,6 +2,8 @@
 
 Önceki hüküm: [ACP vs server araştırması](../brain/research/2026-12-11-opencode-acp-vs-server.md). Bu plan o hükmün üstüne: kullanılabilir her şeyi çıkarır, rakip ürün desenlerini eler, KumoBot'a uyarlanmış sıralı fazları verir.
 
+**Durum (2026-12-11):** Faz 1-5 uygulandı (dal feat/acp-full-surface; bkz. günlük). Faz 6-10 planda duruyor.
+
 ## İki OpenBot ayrımı (karıştırma)
 
 | Ürün | Ne | Durum |

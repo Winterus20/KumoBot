@@ -129,7 +129,7 @@ fn fresh_database_reaches_the_newest_version_with_every_table() {
             r.get(0)
         })
         .unwrap();
-    assert_eq!(latest, 15);
+    assert_eq!(latest, 16);
 
     // A second boot must not re-apply anything or duplicate a column.
     run_migrations(&mut conn).unwrap();
@@ -189,7 +189,7 @@ fn database_from_the_diverged_v3_branch_gains_both_schemas() {
         )
         .unwrap();
     assert_eq!(v3_name, "turn_journal_and_tool_policies");
-    assert_eq!(latest, 15);
+    assert_eq!(latest, 16);
     assert!(
         column_names(&conn, "bots")
             .iter()
@@ -272,7 +272,7 @@ fn v6_database_with_mock_provider_row_is_migrated_to_open_ai_compat() {
             r.get(0)
         })
         .unwrap();
-    assert_eq!(latest, 15);
+    assert_eq!(latest, 16);
 
     // Re-running stays a no-op for the migrated row.
     run_migrations(&mut conn).unwrap();
@@ -347,7 +347,7 @@ fn v7_database_gains_quota_window_columns_and_index() {
             r.get(0)
         })
         .unwrap();
-    assert_eq!(latest, 15);
+    assert_eq!(latest, 16);
 
     // Re-running stays a no-op and never duplicates a column.
     run_migrations(&mut conn).unwrap();
@@ -614,7 +614,7 @@ fn v12_database_upgrades_to_bot_single_chat_preserving_bots_and_policies() {
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .unwrap();
-    assert_eq!(latest, 15);
+    assert_eq!(latest, 16);
     assert_eq!(v13_name, "bot_single_chat");
 
     // Re-running is a no-op: preserved rows stay preserved.

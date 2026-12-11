@@ -446,4 +446,25 @@ CREATE INDEX IF NOT EXISTS idx_attachments_message_id ON attachments(message_id)
 "#,
         add_columns: &[],
     },
+    Migration {
+        version: 16,
+        name: "external_sessions",
+        // One persistent ACP session per bot: the daemon remembers which
+        // ACP-side session belongs to which bot so a restarted daemon (or a
+        // respawned ACP process) can reload it instead of starting the
+        // external agent cold. Keyed by bot with cascade delete, mirroring
+        // the one-chat-per-bot shape of the rest of the schema.
+        sql: r#"
+CREATE TABLE IF NOT EXISTS external_sessions (
+    bot_id TEXT PRIMARY KEY REFERENCES bots(id) ON DELETE CASCADE,
+    preset TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    model TEXT NOT NULL,
+    effort TEXT,
+    updated_at TEXT NOT NULL
+);
+"#,
+        add_columns: &[],
+    },
 ];

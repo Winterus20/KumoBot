@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use crate::{ExternalError, ExternalResult};
 
 use super::command::{build_acp_command, build_os_command, normalize_absolute_cwd};
+use super::session::SessionNewParams;
 use super::transport::{AcpClient, ACP_HANDSHAKE_TIMEOUT};
 
 /// Probe live models advertised by an ACP preset (`initialize` -> `session/new` -> terminate).
@@ -29,11 +30,14 @@ pub async fn probe_acp_models(
         env,
         None,
         None,
+        abs_cwd.clone(),
     )
     .await?;
 
     let _init = client.initialize().await?;
-    let session = client.session_new(&abs_cwd).await?;
+    let session = client
+        .session_new(&SessionNewParams::new(abs_cwd.clone()))
+        .await?;
     client.terminate().await;
 
     if !session.models.is_empty() {
@@ -70,11 +74,14 @@ pub async fn probe_acp_model_efforts(
         env,
         None,
         None,
+        abs_cwd.clone(),
     )
     .await?;
 
     let _init = client.initialize().await?;
-    let session = client.session_new(&abs_cwd).await?;
+    let session = client
+        .session_new(&SessionNewParams::new(abs_cwd.clone()))
+        .await?;
     let cfg_id = session.model_config_id.as_deref().unwrap_or("model");
 
     let mut supported_efforts = Vec::new();

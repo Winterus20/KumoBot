@@ -119,6 +119,17 @@ impl AgentLoop {
         let mut used_context: Option<u64> = None;
         let mut context_size: Option<u64> = None;
         let mut received_usage = false;
+        // ToolActivity summaries are truncated at parse time; plan/compaction
+        // summaries are built in the event loop below, so apply the same
+        // 240-char bound locally before emitting them.
+        let truncate_preview = |s: &str| -> String {
+            if s.chars().count() <= 240 {
+                s.to_string()
+            } else {
+                let head: String = s.chars().take(240).collect();
+                format!("{head}...")
+            }
+        };
 
         loop {
             tokio::select! {
@@ -254,6 +265,150 @@ impl AgentLoop {
                             self.push_system_update(
                                 &ctx.bot_id,
                                 format!("<system-update>Harici ajan uyarısı: {message}</system-update>"),
+                            );
+                        }
+                        // Plan/Compaction surface through the tool-activity channel:
+                        // they describe agent work in progress, like a tool call,
+                        // and must not pollute the assistant transcript.
+                        // Notice/Retry use the warning system-update channel below:
+                        // transient user-facing signals the next turn should know,
+                        // exactly like Warning events.
+                        Some(ExternalAgentEvent::Plan { entries }) => {
+                            self.flush_thought(&ctx, &mut thought_buf, &mut tool_seq).await;
+                            let summary = if entries.is_empty() {
+                                "plan cleared".to_string()
+                            } else {
+                                let joined = entries
+                                    .iter()
+                                    .map(|entry| {
+                                        let priority = entry
+                                            .priority
+                                            .as_deref()
+                                            .map(|p| format!(" ({p})"))
+                                            .unwrap_or_default();
+                                        format!("[{}] {}{}", entry.status, entry.content, priority)
+                                    })
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                truncate_preview(&joined)
+                            };
+                            tool_seq += 1;
+                            let call_id = format!("ext_tool_{tool_seq}");
+                            self.emit_persisted_event(
+                                Some(&ctx.bot_id),
+                                &EventKind::ToolCallStart {
+                                    turn_id: ctx.turn_id.clone(),
+                                    tool_call: ToolCallDto {
+                                        id: call_id.clone(),
+                                        name: "plan".to_string(),
+                                        arguments: serde_json::json!({ "summary": summary.clone() }),
+                                    },
+                                },
+                            )
+                            .await;
+                            self.emit_persisted_event(
+                                Some(&ctx.bot_id),
+                                &EventKind::ToolCallResult {
+                                    turn_id: ctx.turn_id.clone(),
+                                    tool_call_id: call_id,
+                                    tool_name: "plan".to_string(),
+                                    output_preview: summary,
+                                    is_error: false,
+                                },
+                            )
+                            .await;
+                        }
+                        Some(ExternalAgentEvent::Compaction { summary }) => {
+                            self.flush_thought(&ctx, &mut thought_buf, &mut tool_seq).await;
+                            let summary = truncate_preview(
+                                summary.as_deref().unwrap_or("compaction in progress"),
+                            );
+                            tool_seq += 1;
+                            let call_id = format!("ext_tool_{tool_seq}");
+                            self.emit_persisted_event(
+                                Some(&ctx.bot_id),
+                                &EventKind::ToolCallStart {
+                                    turn_id: ctx.turn_id.clone(),
+                                    tool_call: ToolCallDto {
+                                        id: call_id.clone(),
+                                        name: "compaction".to_string(),
+                                        arguments: serde_json::json!({ "summary": summary.clone() }),
+                                    },
+                                },
+                            )
+                            .await;
+                            self.emit_persisted_event(
+                                Some(&ctx.bot_id),
+                                &EventKind::ToolCallResult {
+                                    turn_id: ctx.turn_id.clone(),
+                                    tool_call_id: call_id,
+                                    tool_name: "compaction".to_string(),
+                                    output_preview: summary,
+                                    is_error: false,
+                                },
+                            )
+                            .await;
+                        }
+                        Some(ExternalAgentEvent::Notice { message }) => {
+                            tracing::warn!(
+                                bot_id = %ctx.bot_id,
+                                %message,
+                                "external agent notice"
+                            );
+                            self.push_system_update(
+                                &ctx.bot_id,
+                                format!("<system-update>Harici ajan bildirimi: {message}</system-update>"),
+                            );
+                        }
+                        Some(ExternalAgentEvent::Retry { message }) => {
+                            tracing::warn!(
+                                bot_id = %ctx.bot_id,
+                                %message,
+                                "external agent retry"
+                            );
+                            self.push_system_update(
+                                &ctx.bot_id,
+                                format!("<system-update>Harici ajan uyarısı: {message}</system-update>"),
+                            );
+                        }
+                        // Session-state mirrors below have no transcript/UI surface
+                        // yet; log at debug level instead of dropping silently.
+                        Some(ExternalAgentEvent::AvailableCommands { commands }) => {
+                            tracing::debug!(
+                                bot_id = %ctx.bot_id,
+                                count = commands.len(),
+                                "external available_commands_update ignored"
+                            );
+                        }
+                        Some(ExternalAgentEvent::ModeChanged { mode_id }) => {
+                            tracing::debug!(
+                                bot_id = %ctx.bot_id,
+                                %mode_id,
+                                "external current_mode_update ignored"
+                            );
+                        }
+                        Some(ExternalAgentEvent::ConfigChanged { config_id, value }) => {
+                            tracing::debug!(
+                                bot_id = %ctx.bot_id,
+                                %config_id,
+                                %value,
+                                "external config_option_update ignored"
+                            );
+                        }
+                        Some(ExternalAgentEvent::SessionInfo { title }) => {
+                            tracing::debug!(
+                                bot_id = %ctx.bot_id,
+                                title = ?title,
+                                "external session_info_update ignored"
+                            );
+                        }
+                        Some(ExternalAgentEvent::UserMessage { text }) => {
+                            // Replayed user chunks arrive during session/load; they
+                            // are history, not live turn input, and must never render.
+                            tracing::debug!(
+                                bot_id = %ctx.bot_id,
+                                len = text.len(),
+                                "external user_message_chunk ignored"
                             );
                         }
                         Some(ExternalAgentEvent::Started { .. })

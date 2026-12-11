@@ -3,7 +3,7 @@ use super::command::normalize_absolute_cwd;
 use super::models::extract_models_from_session_new;
 use super::permission::AcpPermissionContext;
 use super::updates::parse_session_update_events;
-use super::AcpClient;
+use super::{AcpClient, SessionNewParams};
 use crate::ExternalAgentEvent;
 use kumo_proto::{AcpPreset, ProviderConfig};
 use kumo_proto::{ApprovalDecision, DecideApprovalRequest, EventEnvelope};
@@ -202,13 +202,18 @@ rl.on("line", (line) => {
             approval_gate: gate.clone(),
             bot_id: "bot_acp_1".into(),
             timeout: Duration::from_secs(10),
+            workspace_root: temp_dir.clone(),
         }),
+        temp_dir.clone(),
     )
     .await
     .unwrap();
 
     let _init = client.initialize().await.unwrap();
-    let sess = client.session_new(&temp_dir).await.unwrap();
+    let sess = client
+        .session_new(&SessionNewParams::new(temp_dir.clone()))
+        .await
+        .unwrap();
     assert_eq!(sess.models.len(), 2);
     assert!(sess.models[0].is_free);
 
@@ -262,11 +267,15 @@ rl.on("line", (line) => {
         &BTreeMap::new(),
         None,
         None,
+        temp_dir.clone(),
     )
     .await
     .unwrap();
     let _ = client2.initialize().await.unwrap();
-    let sess2 = client2.session_new(&temp_dir).await.unwrap();
+    let sess2 = client2
+        .session_new(&SessionNewParams::new(temp_dir.clone()))
+        .await
+        .unwrap();
     let c2_clone = client2.clone();
     let sid2 = sess2.session_id.clone();
     let prompt_handle = tokio::spawn(async move { c2_clone.prompt(&sid2, "slow").await });
