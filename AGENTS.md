@@ -54,10 +54,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 - Bölme sorumluluğa göre yapılır; `pub use` facade ile public yollar aynı kalır, davranış değişmez (refactor dalı + PR).
 
 ## Derleme/Test Hızı (ajan kuralları)
-- **Önce dara:** Düzenleme döngüsünde `-Fast -Package <crate>` (yalnız check); commit öncesi `-Medium` (check+test); tam kapı (`check.ps1` varsayılanı: test+clippy+drift) yalnız push/teslim öncesi.
+- **Önce dara:** Düzenleme döngüsünde `-Fast -Package <crate>` (yalnız check); commit öncesi `-Medium` (check+test); tam kapı (`check.ps1` varsayılanı: test+clippy+drift) yalnız push/teslim öncesi. Telefonda `-Medium`/tam kapı koşulmaz; yalnız hedefli tek-crate check (bkz. CI maddesindeki ayrım).
 - **Test koşucusu:** `cargo nextest run -p <crate>` varsayılan (paralel, yavaş-test raporu `.config/nextest.toml`); **doctestler nextest'te koşmaz** → `cargo test -p kumo-proto` ayrıca.
-- **CI:** Push/PR'da GitHub Actions koşar (Linux: `cargo test --workspace` + clippy + generated drift; wasm32'de `kumo-rune` check) — belge-only push'lar (`*.md`, `brain/**`, `docs/**`, `rune-docs/**`, `LICENSE`) CI'ı tetiklemez; kırmızı CI ile merge yok. Cache temizliği günlük `cache-cleanup` workflow'u ile otomatik silinir (kullanılmayan/eski snapshot'lar; `scripts/ci/prune_caches.py`). Yerel/CI ayrımı: sıcak artifact'la tek-crate check, Python script testleri ve kumod smoke'u yerelde (saniyeler); soğuk derleme, wasm32 derlemesi, release paketleri ve full doğrulama CI'da (merge hükmü CI'ındır). Yerel `cargo check -p <crate>` yalnız hızlı ön elemedir; merge hükmü GitHub CI'ındır. Telefon/Termux'ta tam workspace derlemesi koşulmaz (ısıtma/pil) — ağır doğrulama GitHub CI'a bırakılır, yerelde yalnız hedefli tek-crate kontrolü.
-- **İzleme:** Editörde `bacon [check|test|clippy]` (`bacon.toml`); manuel komut beklemeden hata/test sonucu.
+- **CI:** Push/PR'da GitHub Actions koşar (Linux: `cargo test --workspace` + clippy + generated drift; wasm32'de `kumo-rune` check) — belge-only push'lar (`*.md`, `brain/**`, `docs/**`, `rune-docs/**`, `LICENSE`) CI'ı tetiklemez; kırmızı CI ile merge yok. Cache temizliği günlük `cache-cleanup` workflow'u ile otomatik silinir (kullanılmayan/eski snapshot'lar; `scripts/ci/prune_caches.py`). Yerel/CI ayrımı: sıcak artifact'la tek-crate check, Python script testleri ve kumod smoke'u yerelde (saniyeler); soğuk derleme, wasm32 derlemesi, release paketleri ve full doğrulama CI'da. Telefon/Termux'ta tam workspace derlemesi koşulmaz (ısıtma/pil); yerel sonuç yalnız ön elemedir, merge hükmü her durumda GitHub CI'ındır.
+- **İzleme (masaüstünde):** Editörde `bacon [check|test|clippy]` (`bacon.toml`); manuel komut beklemeden hata/test sonucu.
 - **Erken patlatma:** Aynı anda yalnız **bir** cargo derlemesi; kuyruk (`Blocking waiting for file lock`) görürsen bekle, paralel cargo başlatma. `kumo-client`/`kumo-rune` derlemeleri `target/.cargo-lock`'ta seri.
 - **İncremental disiplini:** `kumo-proto`'ya `mtime` dokunuşu bile tüm workspace test binary'lerini yeniden linkler (ölçüldü: 60,1 sn → şimdi 27,8 sn); DS'yu yalnız alan değişince derle, ayrıca `cargo` komutunu tekrar koşmada ısrar etme.
 - **Profil/linker (değiştirme):** `Cargo.toml` `[profile.dev] debug=1` + bağımlılıkta `debug=false` + `split-debuginfo="unpacked"` + `build-override opt-level=3`; `.cargo/config.toml` MSVC `linker=rust-lld`; makine geneli sccache (`~/.cargo/config.toml`) — bu ayarlar fingerprint'e bağlı, biri değişince tek tam derleme kaçınılmaz.
@@ -71,7 +71,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## Definition of Done
 - [ ] Değişiklik kapsam içinde tamamlandı ve tasarım/kod gerçekliği çarpıtılmadı.
-- [ ] İlgili teknik doğrulamalar çalıştırıldı (`cargo test`/`clippy`, UI build veya belge link/`git status` kontrolü).
+- [ ] İlgili teknik doğrulamalar çalıştırıldı (yerel: hedefli tek-crate check/test, script testleri, kumod smoke'u; hüküm: CI koşusu; belge-only ise link/`git status` kontrolü).
 - [ ] `brain/state.md` güncel durumu yansıtıyor.
 - [ ] `brain/log/YYYY-MM-DD-<konu>.md` eklendi ve `brain/index.md` güncellendi.
 
