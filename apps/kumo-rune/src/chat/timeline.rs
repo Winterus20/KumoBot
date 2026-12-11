@@ -97,7 +97,7 @@ fn empty_state(s: &AppState, theme: &UiTheme) -> El {
         .motion(mot::travel())
         .motion_intent(MotionIntent::CUT | MotionIntent::STEP);
     if let Some(p) = s.selected_bot_profile() {
-        inner = inner.child(avatar_slot_pose(p, s, theme, 64.0));
+        inner = inner.child(avatar_slot(p, s, theme, 64.0));
         inner = inner.child(sentence("Bu bota bir görev verin…"));
     } else if s.connection == ConnectionStatus::Connecting {
         inner = inner.child(sentence("Bağlanıyor…"));
@@ -233,7 +233,7 @@ fn assistant_row(s: &AppState, kit: &Kit, theme: &UiTheme, m: &ChatMsg) -> El {
         .w_full()
         .gap(10.0);
     if let Some(p) = s.selected_bot_profile() {
-        r = r.child(avatar_slot_pose(p, s, theme, 28.0));
+        r = r.child(avatar_slot(p, s, theme, 28.0));
     }
     r.child(body)
 }

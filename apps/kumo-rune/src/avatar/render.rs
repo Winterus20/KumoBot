@@ -163,6 +163,7 @@ pub fn still_pose(state: AvatarState, mood: AvatarMood) -> Pose {
         state_age: None,
         gaze: None,
         reduced_motion: true,
+        idle_motion: false,
     })
 }
 
@@ -172,8 +173,23 @@ pub fn bot_avatar_el(def: &AvatarDefinition, size: f32, body: Rgb, state: Avatar
     canvas(avatar_shape_at_size(def, &pose, body, 0.0, true, Some(size))).size(size, size)
 }
 
+/// Body turn from the final pose gaze: (yaw, vertical squash, lean),
+/// all radians/factors. Rune has El::rotate_y + perspective (true yaw
+/// foreshortening) but no rotate_x, so pitch reads as a slight
+/// vertical squash; lean is MausBot's ~3deg tilt toward the look.
+/// The eyes additionally parallax inside the shape via GAZE travel,
+/// which is what sells the depth on top of the flat silhouette.
+fn turn_for_pose(pose: &Pose) -> (f32, f32, f32) {
+    let gx = if pose.gaze_x.is_finite() { pose.gaze_x.clamp(-1.0, 1.0) } else { 0.0 };
+    let gy = if pose.gaze_y.is_finite() { pose.gaze_y.clamp(-1.0, 1.0) } else { 0.0 };
+    (gx * 0.5, 1.0 - gy.abs() * 0.09, gx * 0.05)
+}
+
 /// Live avatar element for one frame. The UI line steps LiveAvatar per poll
 /// frame and rebuilds this element (shapes-example poll/view pattern).
+/// The whole frame turns with the gaze (yaw + perspective + pitch
+/// squash + lean) whenever the pose looks anywhere; at rest no
+/// transform is applied, so no isolated layer is forced.
 pub fn bot_avatar_live_el(
     def: &AvatarDefinition,
     size: f32,
@@ -182,7 +198,17 @@ pub fn bot_avatar_live_el(
     time_secs: f64,
     still: bool,
 ) -> El {
-    canvas(avatar_shape_at_size(def, pose, body, time_secs, still, Some(size))).size(size, size)
+    let shape = avatar_shape_at_size(def, pose, body, time_secs, still, Some(size));
+    let (yaw, sy, lean) = turn_for_pose(pose);
+    let mut el = canvas(shape).size(size, size);
+    if yaw.abs() > 0.005 || (sy - 1.0).abs() > 0.005 || lean.abs() > 0.005 {
+        el = el
+            .rotate(lean)
+            .rotate_y(yaw)
+            .perspective((size * 6.0).max(120.0))
+            .scale_xy(1.0, sy);
+    }
+    el
 }
 
 /// Convenience: seed for a LiveAvatar from a definition id.
@@ -246,6 +272,20 @@ mod tests {
         for spot in full.iter().chain(back.iter()) {
             assert!(spot.x > 5.0 && spot.x < 95.0 && spot.y > 3.0 && spot.y < 97.0, "eye stays in box: {spot:?}");
         }
+    }
+
+    #[test]
+    fn turn_for_pose_turns_with_gaze_and_rests_at_zero() {
+        let (yaw, sy, lean) = turn_for_pose(&Pose::default());
+        assert_eq!((yaw, sy, lean), (0.0, 1.0, 0.0), "rest pose: no turn");
+        let look = Pose { gaze_x: 1.0, gaze_y: 1.0, ..Pose::default() };
+        let (yaw, sy, lean) = turn_for_pose(&look);
+        assert!(yaw > 0.4 && yaw < 0.6, "full right gaze yaws ~0.5rad: {yaw}");
+        assert!(sy < 0.95 && sy > 0.85, "full down gaze squashes: {sy}");
+        assert!(lean > 0.03 && lean < 0.07, "lean ~3deg at full gaze: {lean}");
+        let left = Pose { gaze_x: -1.0, gaze_y: 0.0, ..Pose::default() };
+        let (yaw, _, lean) = turn_for_pose(&left);
+        assert!(yaw < -0.4 && lean < -0.03, "left gaze turns left: {yaw} {lean}");
     }
 
     #[test]

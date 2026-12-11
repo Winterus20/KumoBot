@@ -43,6 +43,7 @@ pub(super) fn preview_pose(
         state_age: None,
         gaze: None,
         reduced_motion,
+        idle_motion: true,
     })
 }
 

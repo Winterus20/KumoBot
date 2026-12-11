@@ -63,8 +63,9 @@ impl AppState {
     /// Advance live avatars one poll step. Called from poll_app only
     /// (never from view): view reads live_poses as-is. Ticks the selected
     /// bot, the busy bot, bots with pending approvals and the
-    /// pointer-hovered bot; pointer gaze applies to the selected bot
-    /// and the hovered bot (root + slot handlers in
+    /// pointer-hovered bot; pointer gaze applies to the hovered bot
+    /// only (left-panel rows; header/gutter/empty slots render still;
+    /// root + slot handlers in
     /// main::view / bot_list::avatar_slot_pose store the window pointer
     /// and per-bot boxes; cleared when either is unknown). A
     /// Thinking/Working -> Idle edge stamps a 4 s Done pulse
@@ -110,8 +111,12 @@ impl AppState {
                 crate::avatar::live::LiveAvatar::new_for_bot(&bot_id, &def.id, mood, now_secs)
             });
             live.reduced_motion = reduced;
-            let follows_pointer = self.selected_bot.as_deref() == Some(bot_id.as_str())
-                || self.avatar_hover_bot.as_deref() == Some(bot_id.as_str());
+            // Follow is left-panel only (user call 2026-12-11): the
+            // chat/header avatars never move, and an unhovered Idle bot
+            // rests still instead of wandering its gaze around.
+            let follows_pointer = self.avatar_hover_bot.as_deref() == Some(bot_id.as_str());
+            live.idle_rest = effective_state == crate::avatar::motion::AvatarState::Idle
+                && !follows_pointer;
             if follows_pointer {
                 match (self.pointer_window, self.avatar_boxes.get(&bot_id).copied()) {
                     (Some(pointer), Some(box_)) => {
