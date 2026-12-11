@@ -152,7 +152,7 @@ fn dart_at(seed: u32, t: f64) -> (f32, f32) {
     (mix(target(si - 1), target(si), e), mix(target_y(si - 1), target_y(si), e))
 }
 
-const LOOK_EYES: f32 = 0.85;
+const LOOK_EYES: f32 = 0.7;
 
 /// Seconds the Done celebration rings stay visible (fade 1 -> 0).
 pub const RIBBON_DONE_SECS: f64 = 4.0;
@@ -348,7 +348,7 @@ mod tests {
         let mut i = input(AvatarState::Idle, AvatarMood::Neutral);
         i.gaze = Some((1.0, 0.0, 1.0));
         let p = compute_pose(&i);
-        assert!((p.gaze_x - 0.85).abs() < 1e-6, "gaze_x={}", p.gaze_x);
+        assert!((p.gaze_x - 0.7).abs() < 1e-6, "gaze_x={}", p.gaze_x);
     }
     #[test]
     fn deterministic() {
