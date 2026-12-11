@@ -43,7 +43,7 @@ Malzeme üç bölgede kullanılır, her yerde değil:
 | Bölge | Malzeme | Düz karşılık |
 | :--- | :--- | :--- |
 | Pencere zemini | WindowBackdrop (Mica) | canvas |
-| Rail ve BotList | Sidebar malzemesi | surface |
+| Rail (geniş: botlar + sekmeler; dar: sekmeler + bot çekmecesi listesi) | Sidebar malzemesi | surface |
 | Menü, palet, overlay paneller | Popover malzemesi | overlay + gölge |
 | Sohbet kolonu ve kartlar | malzeme yok | raised / inset |
 | Composer | malzeme yok | composer_fill |
@@ -81,10 +81,10 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
 - Radius dört adımdır (FLUSH dahil gerçek bir adımdır: kenara dayanan paneller
   bilinçli köşesizdir). Ölçek dışı değer yazılmaz. Nokta/rozet gibi daireler
   kare kutuda ROW yarıçapıyla çizilir, beşinci değer icat edilmez.
-- Sabit iskelet: rail 56, BotList 280, sohbet header 48 tek satır, sağ panel
+- Sabit iskelet: genişte tek rail 80 (üstte Ara/Yeni Bot/Botları yenile ikonları, ortada kayan bot avatarları — seçili bot kimlik yıkaması + kenarlık, meşgul noktası ve onay rozeti avatar köşesinde; altta bölüm sekmeleri, en altta Ayarlar + bağlantı noktası), darde (<600) rail 56 + 280'lik bot listesi çekmecesi; sohbet header 48 tek satır, sağ panel
   koşullu 320-400 (varsayılan 344), pencere asgari 960x640, okuma ölçüsü en
   fazla 760 ve ortalanmış. Ayrıntılar design/spec.md §2.
-- Dar kırılım (600 altı): bot listesi düşer, sohbet kolonunu sıkıştırmaz.
+- Dar kırılım (600 altı): bot avatarları düşer, liste header hapından açılan çekmecede yaşar; sohbet kolonu sıkışmaz.
 - İkon düğmeleri etiketsiz bırakılmaz; rail düğmeleri 40x40 vuruş alanında
   20 ikon taşır. İkonlar src/icons.rs tek kaynağından, currentColor ile.
 

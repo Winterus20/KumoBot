@@ -27,7 +27,7 @@ pub use slots::avatar_slot_live;
 /// Busy presence dot (design tokens: avatar-working-dot): 8pt success
 /// dot pinned at the avatar's bottom-right corner, breathing while
 /// the bot works; static while avatar motion is off.
-fn working_dot(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
+pub fn working_dot(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
     let alpha = if s.avatar_motion_off() {
         0.8
     } else {
@@ -227,6 +227,21 @@ fn clear_confirm(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                         .build(kit),
                 ),
         )
+}
+
+/// Wide-layout clear-confirm host: since the 2026-12-11 rail merge the
+/// 280pt bot list renders only as the narrow drawer, so the confirm card
+/// the context menu (and palette) starts needs a wide home. It floats as
+/// a card by the rail (80pt) + 12pt margin, bottom-anchored above the
+/// composer zone; narrow layouts keep the in-list card (drawer render).
+pub fn clear_confirm_overlay(s: &AppState, kit: &Kit, theme: &UiTheme, win_w: f32, win_h: f32) -> El {
+    let _ = win_w;
+    let y = (win_h - 196.0).max(64.0);
+    col()
+        .key("clear-confirm-overlay")
+        .absolute(92.0, y)
+        .w(320.0)
+        .child(clear_confirm(s, kit, theme))
 }
 
 /// Bot-row context menu overlay (header model-menu pattern: full-window

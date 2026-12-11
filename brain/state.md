@@ -2,13 +2,13 @@
 
 > **Canlı snapshot.** Bu dosya yalnız güncel durumu taşır; bütçe **≤20 KB**. Tarihli kayıtlar [archive/state-history-2026-12.md](archive/state-history-2026-12.md) ve [log/](log/) altındadır; buraya changelog maddesi eklenmez. Ayrıntı ilgili günlüğe yazılır, buradaki satır güncellenir.
 
-**Son güncelleme:** 2026-12-11 (frontend ilham siteleri sentezi; bkz. [günlük](log/2026-12-11-frontend-ilham-siteleri.md))
+**Son güncelleme:** 2026-12-11 (sol panel tek ray; bkz. [günlük](log/2026-12-11-sol-panel-rail.md))
 
 ## Aktif Faz
 
 - **pre-alpha, ağır geliştirme altında** — `v0.1.0-pre-alpha.4` telefonda webden çalışıyor (tag `347f01f`).
-- **Dal:** `feat/avatar-exact-gaze` (HEAD `6498225`); odak avatar bakış/hareket düzeltmeleri ve Rune UI ince ayarları. Son işler: Onaylar sekmesi kaldırıldı (rail 6 sekmeye indi; onaylar sohbet kartları + satır rozetiyle sürüyor), ikon butonlar + bot satırı sağ-tık temizleme menüsü, avatar hareket pürüzlülüğü düzeltmesi.
-- **Doğrulama:** son kod maddelerinde Rune testleri `163 passed + clippy temiz`; görsel onayların çoğu kullanıcıda bekliyor. Tam workspace hükmü her durumda GitHub CI koşusudur.
+- **Dal:** `feat/sol-panel-rail` (ayrıldığı HEAD `979e694` üzerine yeni dal); odak sol panelin tek dar ray olması (80px geniş: Ara/Yeni/Yenile + bot avatarları + sekmeler + Ayarlar; 56px dar + bot çekmecesi). Son işler: Onaylar sekmesi kaldırıldı (rail 6 sekmeye indi; onaylar sohbet kartları + satır rozetiyle sürüyor), ikon butonlar + bot satırı sağ-tık temizleme menüsü, avatar hareket pürüzlülüğü düzeltmesi.
+- **Doğrulama:** sol panel işinde Rune testleri `174 passed + clippy temiz` (2 yeni ray testi); görsel onayların çoğu kullanıcıda bekliyor. Tam workspace hükmü her durumda GitHub CI koşusudur.
 - **GitHub:** yalnız yerel commit otomatik; push/PR/merge/tag/release oturum sonunda onayla yapılır ([AGENTS.md](../AGENTS.md) Otomatik Commit). Bekleyen onaylar: dal push/PR, `.8` tag/release.
 
 ## Mevcut Gerçeklik (özet)
