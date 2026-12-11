@@ -116,6 +116,7 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. Oturum başında [state.
 | :--- | :--- | :--- |
 | [2026-12-11](log/2026-12-11-github-commit-politikasi.md) | GitHub Politikası: Yalnız Commit Otomatik | Kullanıcı isteğiyle: yerel commit sormadan atılır, diğer GitHub işlemleri (push/PR/merge/tag/release, Dependabot kararı) her oturum sonunda tek soruda sorulur; repo otomasyonları onaylı akışta kalır. |
 | [2026-12-11](log/2026-12-11-avatar-motion-boost.md) | Hareket Büyütüldü | Reach 0.85× boyut (köşe bakışı %70), göz gezintisi 5.0/3.5, LOOK_EYES 0.85, yaw 0.55; attention hover spring'i. |
+| [2026-12-11](log/2026-12-11-avatar-motion-setting.md) | Avatar Hareketi Ayarı (Kalıcı Aç/Kapa) | Subagent işi entegre: avatar_motion_enabled tercihi + birleşik avatar_motion_off kapısı; kapalıyken tüm yüzeyler durağan. |
 | [2026-12-11](log/2026-12-11-avatar-quick-wins.md) | Hızlı Kazançlar: Blink, Pop, Çalışma Noktası, Merak Bakışı | Hover giriş blink palsı, seçim pop damgası, nefes alan çalışan noktası, 1.8sn sabit imleçte glance; devam işleri subagentlara dağıtıldı. |
 | [2026-12-11](log/2026-12-11-avatar-hover-zone.md) | Takip Yalnız Avatarın Üzerindeyken | 2× hover bölgesi + her zaman-açık editör koşulu kaldırıldı; takip kutu+8pt içinde, dışı spring ile dine dönüyor. |
 | [2026-12-11](log/2026-12-11-avatar-happy-gaze.md) | Mutlu Yüzde de Bakışı Uyguluyor | Bakış payı (1-arc) mutlu yayda sıfırlanıyordu; artık arc*0.45 ile %55 güçle uygulanıyor, gövde dönüşü de mutlu yüzde çalışıyor. |
