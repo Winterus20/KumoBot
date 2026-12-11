@@ -1,0 +1,282 @@
+//! Shared support for the loop phases: tool collection, provider resolution,
+//! secret lookup, system-update draining, event emission, and pure helpers.
+
+use serde_json::json;
+use std::sync::Arc;
+use std::time::Duration;
+use chrono::Utc;
+use kumo_proto::{BotProfile, BotRole, EventEnvelope, EventKind, ProviderKind, ToolCallDto};
+use kumo_bots::primary_management_tool_defs;
+use kumo_provider::{
+    build_tokenharbor_provider,
+    AnthropicProvider,
+    ChatToolDef,
+    ModelProvider,
+    OpenAiCompatProvider,
+    ProviderError,
+};
+use super::usage_meter::TurnUsage;
+use super::tools::{ToolRegistry, ToolSource};
+use super::{AgentError, AgentLoop, AgentResult};
+use super::tools;
+
+impl AgentLoop {
+    pub(crate) async fn collect_tools_for_bot(&self, bot: &BotProfile) -> Vec<ChatToolDef> {
+        let mut registry = ToolRegistry::new();
+
+        for def in tools::builtin_tool_defs_including_fs_edit() {
+            // A malformed builtin name is a programming error, not a runtime condition.
+            let _ = registry.insert(def, ToolSource::Builtin);
+        }
+
+        if bot.role == BotRole::Primary {
+            for def in primary_management_tool_defs() {
+                let _ = registry.insert(def, ToolSource::Management);
+            }
+        }
+
+        let plugin_tools = self.inner.plugin_manager.list_plugin_tools().await;
+        for pt in plugin_tools {
+            let allowed = bot.enabled_plugins.is_empty()
+                || bot.enabled_plugins.iter().any(|p| p == &pt.plugin_id);
+            if !allowed {
+                continue;
+            }
+            let source = ToolSource::Plugin(pt.plugin_id.clone());
+            if let Err(reason) = registry.insert(
+                ChatToolDef {
+                    name: pt.name,
+                    description: pt.description,
+                    input_schema: pt.parameters,
+                },
+                source,
+            ) {
+                tracing::warn!(
+                    plugin = %pt.plugin_id,
+                    reason = %reason,
+                    "skipping plugin tool that collides with another tool"
+                );
+            }
+        }
+
+        let ext = self
+            .inner
+            .external_tools
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        if let Some(provider) = ext {
+            for def in provider.list_tools().await {
+                if let Err(reason) = registry.insert(def, ToolSource::Mcp("mcp".to_string())) {
+                    tracing::warn!(reason = %reason, "skipping MCP tool that collides");
+                }
+            }
+        }
+
+        // Sorted output keeps the serialized tool block byte-stable across iterations,
+        // which is what lets the provider's prompt cache hit on the prefix.
+        if registry.is_empty() {
+            tracing::warn!(bot_id = %bot.id, "bot has no tools registered");
+        } else {
+            tracing::debug!(bot_id = %bot.id, tools = registry.len(), "resolved tool set");
+        }
+        registry.into_sorted_vec()
+    }
+
+    pub(crate) fn resolve_provider(&self, bot: &BotProfile) -> AgentResult<Arc<dyn ModelProvider>> {
+        if let Ok(guard) = self.inner.custom_providers.read() {
+            if let Some(p) = guard.get(&bot.id) {
+                return Ok(Arc::clone(p));
+            }
+        }
+
+        match bot.provider {
+            ProviderKind::OpenAiCompat => {
+                let api_key = self.find_first_secret(&[
+                    &format!("bot_{}", bot.id),
+                    "openai_api_key",
+                    "openrouter_api_key",
+                    "deepseek_api_key",
+                    "openai",
+                ])?;
+                let is_local = bot
+                    .base_url
+                    .as_deref()
+                    .map(|u| u.contains("localhost") || u.contains("127.0.0.1"))
+                    .unwrap_or(false);
+                let key = match api_key {
+                    Some(k) => k,
+                    None if is_local => String::new(),
+                    None => {
+                        return Err(AgentError::MissingProviderKey("openai_api_key".to_string()));
+                    }
+                };
+                Ok(Arc::new(OpenAiCompatProvider::new(
+                    key,
+                    bot.base_url.clone(),
+                )))
+            }
+            ProviderKind::Anthropic => {
+                let api_key = self
+                    .find_first_secret(&[
+                        &format!("bot_{}", bot.id),
+                        "anthropic_api_key",
+                        "anthropic",
+                    ])?
+                    .ok_or_else(|| {
+                        AgentError::MissingProviderKey("anthropic_api_key".to_string())
+                    })?;
+                Ok(Arc::new(AnthropicProvider::new(
+                    api_key,
+                    bot.base_url.clone(),
+                )))
+            }
+            ProviderKind::TokenHarbor => {
+                let api_key = self
+                    .find_first_secret(&[
+                        &format!("bot_{}", bot.id),
+                        "tokenharbor_api_key",
+                        "tokenharbor",
+                    ])?
+                    .ok_or_else(|| {
+                        AgentError::MissingProviderKey("tokenharbor_api_key".to_string())
+                    })?;
+                Ok(build_tokenharbor_provider(
+                    api_key,
+                    bot.base_url.as_deref(),
+                    bot.provider_config.as_ref(),
+                ))
+            }
+            ProviderKind::AcpExternal | ProviderKind::CopilotSdk => {
+                Err(AgentError::Provider(ProviderError::External(format!(
+                    "provider {:?} is executed by ExternalAgentManager, not ModelProvider",
+                    bot.provider
+                ))))
+            }
+        }
+    }
+
+    pub(crate) fn find_first_secret(&self, candidates: &[&str]) -> AgentResult<Option<String>> {
+        for key in candidates {
+            if let Some(val) = self.inner.vault.get_secret(key)? {
+                return Ok(Some(val));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn drain_system_updates(&self, bot_id: &str) -> Vec<String> {
+        let Ok(mut guard) = self.inner.system_updates.lock() else {
+            return Vec::new();
+        };
+        let Some(queue) = guard.get_mut(bot_id) else {
+            return Vec::new();
+        };
+        // The usage meter deliberately goes last so the model reads live spend after any
+        // other update, and so the tail block is always the freshest meter.
+        let (mut rest, mut meters): (Vec<String>, Vec<String>) = queue
+            .drain(..)
+            .partition(|update| !is_usage_meter_block(update));
+        rest.append(&mut meters);
+        rest
+    }
+
+    pub(crate) fn emit_ephemeral_event(&self, bot_id: Option<String>, kind: EventKind) {
+        let _ = self.inner.event_tx.send(EventEnvelope {
+            event_id: 0,
+            bot_id,
+            kind,
+            created_at: Utc::now().to_rfc3339(),
+        });
+    }
+
+    pub(crate) async fn emit_persisted_event(&self, bot_id: Option<&str>, kind: &EventKind) {
+        if let Ok(env) = self.inner.db.append_event(bot_id, kind).await {
+            let _ = self.inner.event_tx.send(env);
+        }
+    }
+}
+
+/// True when a queued system update is a usage-meter block (and so may be replaced).
+pub(crate) fn is_usage_meter_block(text: &str) -> bool {
+    text.trim_start()
+        .starts_with("<system-update type=\"usage_meter\">")
+}
+
+/// Hook payload shape for turn usage. Plain JSON so Luau meters need no `kumo-proto` change.
+pub(crate) fn turn_usage_json(turn: &TurnUsage) -> serde_json::Value {
+    json!({
+        "prompt": turn.normalized.uncached_input,
+        "completion": turn.normalized.output,
+        "cached": turn.normalized.cache_read,
+        "cache_creation": turn.normalized.cache_write,
+        "normalized": {
+            "uncached_input": turn.normalized.uncached_input,
+            "cache_read": turn.normalized.cache_read,
+            "cache_write": turn.normalized.cache_write,
+            "output": turn.normalized.output,
+        },
+        "est_cost_usd": turn.est_cost_usd,
+        "estimated": turn.estimated,
+        "calls": turn.calls,
+        "source": turn.source.as_str(),
+    })
+}
+
+pub(crate) fn tool_batch_signature(calls: &[ToolCallDto]) -> String {
+    serde_json::to_string(
+        &calls
+            .iter()
+            .map(|c| (&c.name, &c.arguments))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap_or_default()
+}
+
+pub(crate) fn estimate_tokens(text: &str) -> u32 {
+    let chars = text.chars().count();
+    chars.div_ceil(4).max(1) as u32
+}
+
+/// Serializes a tool result, mapping a serialization failure into the tool's error channel.
+pub(crate) fn json_tool_result(value: serde_json::Value) -> Result<String, String> {
+    serde_json::to_string_pretty(&value).map_err(|e| e.to_string())
+}
+
+/// Maps a tool's `Result<String, String>` onto the dispatcher's `(output, is_error)` pair.
+pub(crate) fn split_result(result: Result<String, String>) -> (String, bool) {
+    match result {
+        Ok(out) => (out, false),
+        Err(err) => (err, true),
+    }
+}
+
+/// Resolves the deadline for one tool call.
+///
+/// A tool may pass `timeout_seconds` to extend or shorten its own limit — this is how a
+/// model asks for enough time to run a real build without every other call inheriting that
+/// budget. The request is clamped to `max_tool_timeout` rather than rejected, so a model
+/// asking for something unreasonably large still gets a usable call instead of an error it
+/// would only retry.
+pub(crate) fn resolve_tool_timeout(
+    args: &serde_json::Value,
+    default_timeout: Duration,
+    max_timeout: Duration,
+) -> Duration {
+    let requested = args
+        .get("timeout_seconds")
+        .and_then(|v| v.as_u64())
+        .filter(|secs| *secs > 0)
+        .map(Duration::from_secs);
+
+    match requested {
+        Some(d) => d.min(max_timeout.max(Duration::from_secs(1))),
+        None => default_timeout.min(max_timeout.max(Duration::from_secs(1))),
+    }
+}
+
+/// Journal step numbering: 1000 slots per iteration so a tool batch can be recorded
+/// without renumbering later steps.
+pub(crate) fn journal_step_index(iteration: usize, slot: usize) -> i64 {
+    (iteration as i64) * 1000 + slot as i64
+}

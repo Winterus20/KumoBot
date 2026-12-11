@@ -1,0 +1,449 @@
+/// One schema migration.
+///
+/// `sql` may contain `CREATE ... IF NOT EXISTS` statements and is re-runnable, but
+/// `ALTER TABLE ... ADD COLUMN` is not, so every such column is declared in `add_columns`
+/// instead and applied only when `PRAGMA table_info` says it is missing. That makes the
+/// whole migration re-appliable for a database whose recorded schema drifted.
+pub(crate) struct Migration {
+    pub(crate) version: i64,
+    pub(crate) name: &'static str,
+    pub(crate) sql: &'static str,
+    /// `(table, column, column definition)` triples applied idempotently around `sql`:
+    /// first for tables that already exist (so `sql` may index a new column), then
+    /// again after `sql` for tables `sql` itself creates.
+    pub(crate) add_columns: &'static [(&'static str, &'static str, &'static str)],
+}
+
+pub(crate) const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        name: "initial_v1_schema",
+        sql: r#"
+CREATE TABLE IF NOT EXISTS bots (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    role TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    base_url TEXT,
+    system_prompt TEXT NOT NULL,
+    is_primary INTEGER NOT NULL DEFAULT 0,
+    enabled_plugins_json TEXT NOT NULL DEFAULT '[]',
+    max_delegation_depth INTEGER NOT NULL DEFAULT 3,
+    provider_config_json TEXT NOT NULL DEFAULT '{}',
+    appearance_json TEXT NOT NULL DEFAULT '{}',
+    compaction_summary TEXT,
+    compacted_up_to_message_id TEXT,
+    deleted_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_bots_is_primary ON bots(is_primary);
+
+CREATE TABLE IF NOT EXISTS messages (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    content_text TEXT NOT NULL,
+    tool_calls_json TEXT NOT NULL DEFAULT '[]',
+    tool_call_id TEXT,
+    token_count INTEGER NOT NULL DEFAULT 0,
+    is_pruned INTEGER NOT NULL DEFAULT 0,
+    raw_artifact_path TEXT,
+    archived_at TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_messages_bot_id ON messages(bot_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+    message_id UNINDEXED,
+    bot_id UNINDEXED,
+    content_text
+);
+
+CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts (message_id, bot_id, content_text)
+    VALUES (new.id, new.bot_id, new.content_text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_au AFTER UPDATE OF content_text, bot_id ON messages BEGIN
+    DELETE FROM messages_fts WHERE message_id = old.id;
+    INSERT INTO messages_fts (message_id, bot_id, content_text)
+    VALUES (new.id, new.bot_id, new.content_text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+    DELETE FROM messages_fts WHERE message_id = old.id;
+END;
+
+CREATE TABLE IF NOT EXISTS memories (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL REFERENCES bots(id) ON DELETE CASCADE,
+    scope TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    content TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    pinned INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE INDEX IF NOT EXISTS idx_memories_bot_id ON memories(bot_id);
+CREATE INDEX IF NOT EXISTS idx_memories_scope ON memories(bot_id, scope);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+    memory_id UNINDEXED,
+    bot_id UNINDEXED,
+    content
+);
+
+CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+    INSERT INTO memories_fts (memory_id, bot_id, content)
+    VALUES (new.id, new.bot_id, new.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE OF content, bot_id ON memories BEGIN
+    DELETE FROM memories_fts WHERE memory_id = old.id;
+    INSERT INTO memories_fts (memory_id, bot_id, content)
+    VALUES (new.id, new.bot_id, new.content);
+END;
+
+CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+    DELETE FROM memories_fts WHERE memory_id = old.id;
+END;
+
+CREATE TABLE IF NOT EXISTS approvals (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT,
+    kind TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    decided_by TEXT,
+    decided_at TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(status);
+CREATE INDEX IF NOT EXISTS idx_approvals_bot_id ON approvals(bot_id);
+
+CREATE TABLE IF NOT EXISTS events (
+    event_id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bot_id TEXT,
+    kind TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_events_bot_id ON events(bot_id);
+
+CREATE TABLE IF NOT EXISTS plugin_kv (
+    plugin_id TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (plugin_id, key)
+);
+
+CREATE TABLE IF NOT EXISTS usage_records (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bot_id TEXT,
+    provider TEXT NOT NULL,
+    model TEXT NOT NULL,
+    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+    completion_tokens INTEGER NOT NULL DEFAULT 0,
+    cached_tokens INTEGER NOT NULL DEFAULT 0,
+    cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+    estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
+    cost_known INTEGER NOT NULL DEFAULT 1,
+    usage_estimated INTEGER NOT NULL DEFAULT 0,
+    meter_source TEXT NOT NULL DEFAULT 'api_priced',
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_usage_records_bot_id ON usage_records(bot_id);
+"#,
+        add_columns: &[],
+    },
+    Migration {
+        version: 2,
+        name: "add_bot_provider_config",
+        sql: "",
+        add_columns: &[("bots", "provider_config_json", "TEXT NOT NULL DEFAULT '{}'")],
+    },
+    Migration {
+        version: 3,
+        name: "turn_journal_and_tool_policies",
+        sql: r#"
+CREATE TABLE IF NOT EXISTS turn_journal (
+    turn_id      TEXT NOT NULL,
+    bot_id       TEXT NOT NULL,
+    step_index   INTEGER NOT NULL,
+    kind         TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    created_at   TEXT NOT NULL,
+    PRIMARY KEY (turn_id, step_index)
+);
+
+CREATE INDEX IF NOT EXISTS idx_turn_journal_bot ON turn_journal(bot_id, step_index);
+CREATE INDEX IF NOT EXISTS idx_turn_journal_open ON turn_journal(kind);
+
+CREATE TABLE IF NOT EXISTS turns (
+    turn_id     TEXT PRIMARY KEY,
+    bot_id      TEXT NOT NULL,
+    status      TEXT NOT NULL,
+    stop_reason TEXT,
+    started_at  TEXT NOT NULL,
+    ended_at    TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_turns_status ON turns(status);
+
+CREATE TABLE IF NOT EXISTS tool_policies (
+    id         TEXT PRIMARY KEY,
+    bot_id     TEXT,
+    tool_name  TEXT NOT NULL,
+    scope      TEXT NOT NULL,
+    pattern    TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_tool_policies_lookup ON tool_policies(tool_name, bot_id);
+"#,
+        // This column lives in `add_columns` rather than inline in `sql` so the migration
+        // stays re-appliable: `verify_and_apply_migration` re-runs a version whose recorded
+        // name drifted, and a bare `ALTER TABLE ... ADD COLUMN` would then fail with
+        // "duplicate column name" instead of converging.
+        add_columns: &[(
+            "usage_records",
+            "cache_creation_tokens",
+            "INTEGER NOT NULL DEFAULT 0",
+        )],
+    },
+    Migration {
+        version: 4,
+        name: "background_jobs",
+        sql: r#"
+CREATE TABLE IF NOT EXISTS shell_jobs (
+    job_id        TEXT PRIMARY KEY,
+    bot_id        TEXT,
+    turn_id       TEXT,
+    command       TEXT NOT NULL,
+    cwd           TEXT NOT NULL,
+    pid           INTEGER,
+    pgid          INTEGER,
+    boot_id       TEXT,                 -- /proc/sys/kernel/random/boot_id at spawn
+    proc_starttime INTEGER,             -- /proc/<pid>/stat field 22, guards PID reuse
+    status        TEXT NOT NULL,        -- 'running' | 'exited' | 'killed' | 'lost'
+    exit_code     INTEGER,
+    output_path   TEXT NOT NULL,
+    sentinel_path TEXT NOT NULL,        -- '<output_path>.exit' written by the wrapper
+    started_at    TEXT NOT NULL,
+    ended_at      TEXT,
+    last_seen_at  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_shell_jobs_status ON shell_jobs(status);
+CREATE INDEX IF NOT EXISTS idx_shell_jobs_bot ON shell_jobs(bot_id);
+CREATE INDEX IF NOT EXISTS idx_shell_jobs_turn ON shell_jobs(turn_id);
+"#,
+        add_columns: &[],
+    },
+    Migration {
+        version: 5,
+        name: "usage_meter_and_quota_observations",
+        // Every default preserves the meaning of rows written before these columns existed.
+        // Rows created earlier keep their original `estimated_cost_usd` (computed from the old
+        // provider-agnostic $3/$15 table) and are marked `cost_known = 1` because that price
+        // was always present; the per-turn cache split those rows were billed on was never
+        // stored, so it cannot be re-derived here - they stay as written rather than being
+        // retro-priced with a different formula. Pre-existing rows also carry
+        // `cache_creation_tokens = 0` because the value was never recorded, so any bot
+        // total spanning old and new rows is a lower bound.
+        //
+        // `usage_quota_observations` is deliberately a separate table: a subscription quota
+        // snapshot is an observation of remaining entitlement, not a charge, and mixing it
+        // into `usage_records` would double-count it in every totals query.
+        sql: r#"
+CREATE TABLE IF NOT EXISTS usage_quota_observations (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    bot_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    source TEXT NOT NULL,
+    remaining_percentage REAL,
+    used INTEGER,
+    size INTEGER,
+    reset_at TEXT,
+    is_unlimited INTEGER NOT NULL DEFAULT 0,
+    raw_json TEXT NOT NULL DEFAULT '{}',
+    observed_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_usage_quota_observations_bot_id
+    ON usage_quota_observations(bot_id, observed_at);
+"#,
+        // `cache_creation_tokens` is NOT new here: the agent-loop branch's v3 already adds it,
+        // and it is listed below only so a database that ran our pre-rebase draft (which had
+        // all four columns but recorded them under version 3 with our old migration name)
+        // converges on the same schema. The name check in `verify_and_apply_migration`
+        // re-applies v3 and v4 on such a database, then this migration adds the three
+        // remaining columns and skips the one already present. Every entry is guarded by
+        // `PRAGMA table_info`, so both paths end up identical.
+        add_columns: &[
+            ("usage_records", "cost_known", "INTEGER NOT NULL DEFAULT 1"),
+            (
+                "usage_records",
+                "usage_estimated",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+            (
+                "usage_records",
+                "meter_source",
+                "TEXT NOT NULL DEFAULT 'api_priced'",
+            ),
+            (
+                "usage_records",
+                "cache_creation_tokens",
+                "INTEGER NOT NULL DEFAULT 0",
+            ),
+        ],
+    },
+    Migration {
+        version: 6,
+        name: "bot_appearance_json",
+        // Empty `{}` keeps existing bots on UI-automatic appearance (cloud body +
+        // hue from bot id hash). Validation of body_id / hue / image lives in the
+        // store CRUD path, not in SQL.
+        sql: "",
+        add_columns: &[("bots", "appearance_json", "TEXT NOT NULL DEFAULT '{}'")],
+    },
+    Migration {
+        version: 7,
+        name: "mock_provider_to_open_ai_compat",
+        // The Mock provider kind was removed; bots recorded with the legacy
+        // 'mock' provider string move to open_ai_compat so their stored rows
+        // keep deserializing. The UPDATE is idempotent and re-runnable.
+        sql: "UPDATE bots SET provider = 'open_ai_compat' WHERE provider = 'mock';",
+        add_columns: &[],
+    },
+    Migration {
+        version: 8,
+        name: "quota_window_label_and_wallet",
+        // One provider can report several quota windows at once (a 5h allowance, a
+        // weekly allowance, a wallet balance), so an observation now carries the
+        // window it describes. `window_label` defaults to the legacy 'quota' so
+        // rows written before this migration keep reading as the single global
+        // window they were recorded under; `wallet_usd` stays NULL unless the
+        // provider reported a wallet balance. The index is created in `sql` and
+        // runs after the `add_columns` pass in `verify_and_apply_migration`, so
+        // it can reference the columns this migration adds.
+        sql: r#"
+CREATE INDEX IF NOT EXISTS idx_usage_quota_observations_provider_window
+    ON usage_quota_observations(provider, window_label, observed_at);
+"#,
+        add_columns: &[
+            (
+                "usage_quota_observations",
+                "window_label",
+                "TEXT NOT NULL DEFAULT 'quota'",
+            ),
+            ("usage_quota_observations", "wallet_usd", "REAL"),
+        ],
+    },
+    Migration {
+        version: 9,
+        name: "session_lifecycle",
+        // Retired by migration v13 (bot_single_chat): the sessions table no
+        // longer exists, so the lifecycle columns this migration used to add
+        // have nowhere to land. The version and name are kept so databases
+        // recorded at v9+ still match and skip this step; the body is a no-op
+        // (an add_columns entry against the dropped table would also break
+        // the final structural pass in run_migrations).
+        sql: "",
+        add_columns: &[],
+    },
+    Migration {
+        version: 10,
+        name: "session_kind_parent",
+        // Retired by migration v13 (bot_single_chat) together with v9: side
+        // chats and parent links lived on the sessions table, which no longer
+        // exists. Version and name are kept for recorded-database matching;
+        // the body is a no-op.
+        sql: "",
+        add_columns: &[],
+    },
+    Migration {
+        version: 11,
+        name: "message_archive",
+        // Clearing a bot's chat archives its messages instead of deleting them:
+        // they leave the active conversation but stay searchable in the
+        // per-bot vault until the bot owner permanently deletes the archive.
+        sql: r#"
+CREATE INDEX IF NOT EXISTS idx_messages_archived ON messages(archived_at);
+"#,
+        add_columns: &[("messages", "archived_at", "TEXT")],
+    },
+    Migration {
+        version: 12,
+        name: "memory_pinned",
+        // Pinned memories are always recalled into context ahead of
+        // relevance-ranked recall for their bot.
+        sql: r#"
+CREATE INDEX IF NOT EXISTS idx_memories_bot_pinned ON memories(bot_id, pinned);
+"#,
+        add_columns: &[("memories", "pinned", "INTEGER NOT NULL DEFAULT 0")],
+    },
+    Migration {
+        version: 13,
+        name: "bot_single_chat",
+        // The bot itself is the chat: there is exactly one conversation per
+        // bot and no separate session entity. This migration is destructive
+        // by design - every table that keyed rows by chat identity is wiped
+        // and rebuilt in its final bot-keyed shape (see
+        // apply_bot_single_chat, which runs inside this migration's
+        // transaction). Bots (including provider config), the plugin KV
+        // store and tool policies are preserved; tool policies keep their
+        // rows and only lose the obsolete per-session column.
+        sql: "",
+        add_columns: &[
+            ("bots", "compaction_summary", "TEXT"),
+            ("bots", "compacted_up_to_message_id", "TEXT"),
+        ],
+    },
+    Migration {
+        version: 14,
+        name: "bot_deleted_at",
+        // Soft-delete for bots: archiving a bot stamps deleted_at and
+        // archives its messages; the row stays so the archived list and
+        // the vault remain queryable until a permanent (complete) delete.
+        sql: r#"
+CREATE INDEX IF NOT EXISTS idx_bots_deleted_at ON bots(deleted_at);
+"#,
+        add_columns: &[("bots", "deleted_at", "TEXT")],
+    },
+    Migration {
+        version: 15,
+        name: "message_attachments",
+        // Files uploaded from the composer live on disk under the workspace
+        // (artifacts/uploads/<id>/<filename>); this table only carries the
+        // metadata and the binding to the user message that referenced the
+        // upload. Unbound rows (message_id NULL) are orphans from drafts
+        // that were never sent and are swept at startup.
+        sql: r#"
+CREATE TABLE IF NOT EXISTS attachments (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT REFERENCES bots(id) ON DELETE CASCADE,
+    message_id TEXT REFERENCES messages(id) ON DELETE CASCADE,
+    filename TEXT NOT NULL,
+    rel_path TEXT NOT NULL,
+    content_type TEXT,
+    size_bytes INTEGER NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_attachments_bot_id ON attachments(bot_id);
+CREATE INDEX IF NOT EXISTS idx_attachments_message_id ON attachments(message_id);
+"#,
+        add_columns: &[],
+    },
+];

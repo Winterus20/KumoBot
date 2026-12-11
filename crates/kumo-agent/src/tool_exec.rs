@@ -1,0 +1,385 @@
+//! Dispatch of a single tool call (`execute_single_tool`).
+
+use serde_json::json;
+use kumo_proto::{ApprovalKind, BotRole, HookDecision, HookPoint, ToolCallDto};
+use kumo_bots::format_roster_update;
+use super::{AgentLoop, AgentResult, TurnContext};
+use super::support::{split_result, resolve_tool_timeout};
+use super::tools;
+
+impl AgentLoop {
+    pub(crate) async fn execute_single_tool(
+        &self,
+        ctx: &TurnContext,
+        tc: &ToolCallDto,
+    ) -> AgentResult<(String, bool)> {
+        // on_before_tool hook
+        let before_payload = serde_json::json!({
+            "bot_id": ctx.bot_id,
+            "bot_id": ctx.bot.id,
+            "tool_name": tc.name,
+            "arguments": tc.arguments,
+        });
+        let mut effective_args = tc.arguments.clone();
+        match self
+            .inner
+            .plugin_manager
+            .invoke_hook_pipeline(HookPoint::OnBeforeTool, before_payload, |_p| async {
+                Ok(HookDecision::Continue)
+            })
+            .await?
+        {
+            HookDecision::Continue => {}
+            HookDecision::Block { reason } => {
+                return Ok((format!("Blocked by on_before_tool hook: {reason}"), true));
+            }
+            HookDecision::Modify { payload } => {
+                if let Some(args) = payload.get("arguments") {
+                    effective_args = args.clone();
+                }
+            }
+        }
+
+        // Validate after hooks, so a plugin's rewritten arguments are checked too, and
+        // return the failure as a tool result the model can correct from — a malformed
+        // call must not become a confusing "missing argument" deep inside the executor.
+        let plugin_schema = if tools::builtin_tool_schema(&tc.name).is_none() {
+            self.inner
+                .plugin_manager
+                .list_plugin_tools()
+                .await
+                .into_iter()
+                .find(|t| t.name == tc.name)
+                .map(|t| t.parameters)
+        } else {
+            None
+        };
+        let schema = tools::builtin_tool_schema(&tc.name).or(plugin_schema);
+        if let Some(schema) = schema {
+            if let Err(reason) = tools::validate_tool_args_for(&tc.name, &schema, &effective_args) {
+                return Ok((reason, true));
+            }
+        }
+
+        // The model may extend a call's deadline when it knows the work is slow (a build, a
+        // test suite, a large search). Resolved once here so every arm honours the same
+        // request; clamped to `max_tool_timeout` so one call cannot outlive the process.
+        let shell_default = self.inner.config.shell_timeout;
+        let tool_deadline = resolve_tool_timeout(
+            &effective_args,
+            if tc.name == "shell_exec" {
+                shell_default
+            } else {
+                self.inner.config.tool_timeout
+            },
+            self.inner.config.max_tool_timeout,
+        );
+
+        let (mut output, mut is_error) = match tc.name.as_str() {
+            "fs_grep" => {
+                let root = self.inner.workspace_root.clone();
+                let args = effective_args.clone();
+                let out = tools::with_tool_timeout("fs_grep", tool_deadline, async move {
+                    tokio::task::spawn_blocking(move || tools::exec_fs_grep(&root, &args))
+                        .await
+                        .map_err(|join| format!("fs_grep task failed: {join}"))?
+                })
+                .await;
+                split_result(out)
+            }
+            "fs_glob" => {
+                let root = self.inner.workspace_root.clone();
+                let args = effective_args.clone();
+                let out = tools::with_tool_timeout("fs_glob", tool_deadline, async move {
+                    tokio::task::spawn_blocking(move || tools::exec_fs_glob(&root, &args))
+                        .await
+                        .map_err(|join| format!("fs_glob task failed: {join}"))?
+                })
+                .await;
+                split_result(out)
+            }
+            "fs_read" => {
+                let root = self.inner.workspace_root.clone();
+                let args = effective_args.clone();
+                let out = tools::with_tool_timeout("fs_read", tool_deadline, async move {
+                    tools::exec_fs_read_capped(&root, &args, tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES)
+                        .await
+                })
+                .await;
+                split_result(out)
+            }
+            "fs_write" => {
+                let path_preview = effective_args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("<unknown>");
+                match self
+                    .require_tool_approval(
+                        ctx,
+                        "fs_write",
+                        ApprovalKind::FsWrite,
+                        format!("Write file '{path_preview}'"),
+                        effective_args.clone(),
+                    )
+                    .await?
+                {
+                    Ok(()) => {
+                        let root = self.inner.workspace_root.clone();
+                        let args = effective_args.clone();
+                        let out = tools::with_tool_timeout("fs_write", tool_deadline, async move {
+                            tools::exec_fs_write(&root, &args).await
+                        })
+                        .await;
+                        split_result(out)
+                    }
+                    Err(denial) => (denial, true),
+                }
+            }
+            "fs_edit" => {
+                let path_preview = effective_args
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("<unknown>");
+                match self
+                    .require_tool_approval(
+                        ctx,
+                        "fs_edit",
+                        ApprovalKind::FsWrite,
+                        format!("Edit file '{path_preview}'"),
+                        effective_args.clone(),
+                    )
+                    .await?
+                {
+                    Ok(()) => {
+                        let root = self.inner.workspace_root.clone();
+                        let args = effective_args.clone();
+                        match tokio::task::spawn_blocking(move || tools::exec_fs_edit(&root, &args))
+                            .await
+                        {
+                            Ok(Ok(out)) => (out, false),
+                            Ok(Err(e)) => (e, true),
+                            Err(join) => (format!("fs_edit task failed: {join}"), true),
+                        }
+                    }
+                    Err(denial) => (denial, true),
+                }
+            }
+            "shell_exec" => {
+                let cmd_preview = effective_args
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("<unknown>");
+                match self
+                    .require_tool_approval(
+                        ctx,
+                        "shell_exec",
+                        ApprovalKind::ShellExec,
+                        format!("Run shell command: {cmd_preview}"),
+                        effective_args.clone(),
+                    )
+                    .await?
+                {
+                    Ok(()) => split_result(
+                        self.run_shell_exec(ctx, &effective_args, tool_deadline)
+                            .await,
+                    ),
+                    Err(denial) => (denial, true),
+                }
+            }
+            "shell_job" => split_result(
+                self.run_shell_job(ctx, &effective_args, tool_deadline)
+                    .await,
+            ),
+            "recall_history" => {
+                let memory = self.inner.memory.clone();
+                let bot_id = ctx.bot_id.clone();
+                let args = effective_args.clone();
+                let out = tools::with_tool_timeout(
+                    "recall_history",
+                    self.inner.config.tool_timeout,
+                    async move {
+                        let out = tools::exec_recall_history(&memory, &bot_id, &args).await?;
+                        Ok(tools::cap_tool_output(
+                            out,
+                            tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES,
+                        ))
+                    },
+                )
+                .await;
+                split_result(out)
+            }
+            "create_luau_plugin" => {
+                let plugins = self.inner.plugin_manager.clone();
+                let args = effective_args.clone();
+                let out = tools::with_tool_timeout(
+                    "create_luau_plugin",
+                    self.inner.config.tool_timeout,
+                    async move { tools::exec_create_luau_plugin(&plugins, &args).await },
+                )
+                .await;
+                split_result(out)
+            }
+            "bot_list" => {
+                if ctx.bot.role != BotRole::Primary {
+                    ("bot_list is restricted to Primary bots".to_string(), true)
+                } else {
+                    match self.inner.bot_manager.list_bots().await {
+                        Ok(bots) => (serde_json::to_string_pretty(&bots)?, false),
+                        Err(e) => (e.to_string(), true),
+                    }
+                }
+            }
+            "bot_delegate" => {
+                if ctx.bot.role != BotRole::Primary && ctx.delegation_depth == 0 {
+                    (
+                        "bot_delegate is restricted to Primary bots".to_string(),
+                        true,
+                    )
+                } else {
+                    let this = self.clone();
+                    let ctx_owned = ctx.clone();
+                    let args = effective_args.clone();
+                    // A delegated turn runs its own loop, so it needs the same bound as any
+                    // other tool rather than being able to stall the parent indefinitely.
+                    let out = tools::with_tool_timeout(
+                        "bot_delegate",
+                        self.inner.config.tool_timeout,
+                        async move { this.exec_bot_delegate(&ctx_owned, &args).await },
+                    )
+                    .await;
+                    split_result(out)
+                }
+            }
+            "bot_stop" => {
+                if ctx.bot.role != BotRole::Primary {
+                    ("bot_stop is restricted to Primary bots".to_string(), true)
+                } else {
+                    let target_bot = effective_args
+                        .get("bot_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let stopped = self.cancel_turn(target_bot);
+                    (
+                        json!({ "bot_id": target_bot, "cancelled": stopped }).to_string(),
+                        false,
+                    )
+                }
+            }
+            "bot_set_primary" => {
+                if ctx.bot.role != BotRole::Primary {
+                    (
+                        "bot_set_primary is restricted to Primary bots".to_string(),
+                        true,
+                    )
+                } else {
+                    let needle = effective_args
+                        .get("bot_id")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    match self.inner.bot_manager.find_bot_by_id_or_name(needle).await {
+                        Ok(Some(target)) => {
+                            match self.inner.bot_manager.set_primary(&target.id).await {
+                                Ok(promoted) => {
+                                    if let Ok(roster) = self.inner.bot_manager.list_bots().await {
+                                        self.push_system_update(
+                                            &ctx.bot_id,
+                                            format_roster_update(&roster),
+                                        );
+                                    }
+                                    (serde_json::to_string_pretty(&promoted)?, false)
+                                }
+                                Err(e) => (e.to_string(), true),
+                            }
+                        }
+                        Ok(None) => (format!("bot '{needle}' not found"), true),
+                        Err(e) => (e.to_string(), true),
+                    }
+                }
+            }
+            "switch_model" => split_result(self.exec_switch_model(ctx, &effective_args).await),
+            other => {
+                // Check dynamic Luau plugin tools first, then ExternalToolProvider (MCP).
+                let plugin_tools = self.inner.plugin_manager.list_plugin_tools().await;
+                if plugin_tools.iter().any(|t| t.name == other) {
+                    let plugins = self.inner.plugin_manager.clone();
+                    let name = other.to_string();
+                    let args = effective_args.clone();
+                    let out = tools::with_tool_timeout(
+                        other,
+                        self.inner.config.tool_timeout,
+                        async move {
+                            let val = plugins
+                                .invoke_plugin_tool(&name, args)
+                                .await
+                                .map_err(|e| format!("plugin tool '{name}' error: {e}"))?;
+                            let text = serde_json::to_string_pretty(&val).map_err(|e| {
+                                format!("plugin tool '{name}' returned unserializable value: {e}")
+                            })?;
+                            Ok(tools::cap_tool_output(
+                                text,
+                                tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES,
+                            ))
+                        },
+                    )
+                    .await;
+                    split_result(out)
+                } else {
+                    let ext = self
+                        .inner
+                        .external_tools
+                        .read()
+                        .ok()
+                        .and_then(|g| g.clone());
+                    if let Some(provider) = ext {
+                        let name = other.to_string();
+                        let args = effective_args.clone();
+                        let out = tools::with_tool_timeout(
+                            other,
+                            self.inner.config.tool_timeout,
+                            async move {
+                                let text = provider
+                                    .call_tool(&name, args)
+                                    .await
+                                    .map_err(|e| format!("external tool '{name}' error: {e}"))?;
+                                Ok(tools::cap_tool_output(
+                                    text,
+                                    tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES,
+                                ))
+                            },
+                        )
+                        .await;
+                        split_result(out)
+                    } else {
+                        (format!("unknown tool '{other}'"), true)
+                    }
+                }
+            }
+        };
+
+        // on_after_tool hook
+        let after_payload = serde_json::json!({
+            "bot_id": ctx.bot_id,
+            "bot_id": ctx.bot.id,
+            "tool_name": tc.name,
+            "output": output,
+            "is_error": is_error,
+        });
+        if let Ok(HookDecision::Modify { payload }) = self
+            .inner
+            .plugin_manager
+            .invoke_hook_pipeline(HookPoint::OnAfterTool, after_payload, |_p| async {
+                Ok(HookDecision::Continue)
+            })
+            .await
+        {
+            if let Some(new_out) = payload.get("output").and_then(|v| v.as_str()) {
+                output = new_out.to_string();
+            }
+            if let Some(err_flag) = payload.get("is_error").and_then(|v| v.as_bool()) {
+                is_error = err_flag;
+            }
+        }
+
+        Ok((output, is_error))
+    }
+}
