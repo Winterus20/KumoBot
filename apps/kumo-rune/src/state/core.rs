@@ -86,6 +86,8 @@ impl AppState {
             right_panel_tab: 0,
             right_panel_width: crate::chat::RIGHT_PANEL_WIDTH,
             panel_resizing: false,
+            sidebar_width: crate::rail::SIDEBAR_MIN_W,
+            sidebar_resizing: false,
             seq: 0,
             bench_note: None,
             cmd_tx: None,

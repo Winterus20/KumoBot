@@ -1,17 +1,22 @@
 //! Left rail — ONE narrow column (wide layout, 2026-12-11 merge of the
-//! old 56pt tab rail + 280pt bot list, Grok/MausBot pattern): utility icons
-//! (search palette, new bot, refresh) on top, the bot stack as avatar
-//! buttons in the middle (selected bot wears an identity wash, busy bots
-//! breathe a working dot, pending approvals badge the corner), section
-//! tabs below, Settings and the connection dot anchored at the bottom.
-//! Full labels ride in the hover/focus tooltip (Side::Right) and the
-//! accessible name; the selected bot's name + preview + time live in its
-//! button tooltip, and the chat header pill always names the selection.
+//! old 56pt tab rail + 280pt bot list, Grok/MausBot pattern), resizable
+//! by dragging its right edge (2026-12-11 expansion): collapsed it is the
+//! 80pt avatar rail — utility icons (search palette, new bot, refresh) on
+//! top, the bot stack as avatar buttons in the middle, section tabs below,
+//! Settings and the connection dot at the foot. Dragged wider it switches
+//! to the expanded layout of the Grok/MausBot screenshots: header icons +
+//! full-width bot search, the selected bot as a big centered card, the
+//! other bots as name+preview rows, section tabs in a row, Settings and
+//! the status dot along the bottom. Full labels ride in the hover/focus
+//! tooltip (Side::Right) and the accessible name; the selected bot's
+//! name, preview and time live in its button tooltip, and the chat
+//! header pill always names the selection.
 //! Narrow (<600pt): the old 56pt tab-only rail; bots live in the drawer.
 //! Icon bodies: crate::icons (docs/15-icon-rail-tooltip-plan.md).
 
 use kumo_proto::BotProfile;
-use rune::{col, el, icon, row, text, El, MotionIntent, ScrollSpec, Side, SystemMaterial, Transition};
+use rune::{col, el, icon, row, text, Cursor, Drag, El, MotionIntent, Phase, ScrollSpec, Side, SystemMaterial, Transition, Tx};
+use rune_kit::{Button, ButtonVariant, Kit, TextInput};
 
 use crate::bot_list;
 use crate::icons;
@@ -19,16 +24,52 @@ use crate::mot;
 use crate::state::{AppState, BotContextMenu, ConnectionStatus, RailTab, UiCommand};
 use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, UiTheme};
 
-/// Wide rail width: 60pt content (bot buttons) + 2x10pt padding. The
-/// collapsed-rail band research (56-72pt icon rails) plus the 52pt bot
-/// avatar kap lands here; root_view subtracts exactly this.
-pub const RAIL_W_WIDE: f32 = 80.0;
 /// Narrow rail width (tab icons only; bots in the drawer overlay).
 pub const RAIL_W_NARROW: f32 = 56.0;
+/// Collapsed sidebar width (the avatar rail) and the drag floor. The
+/// collapsed-rail band research (56-72pt icon rails) plus the 52pt bot
+/// avatar kap lands here; root_view subtracts exactly the live width.
+pub const SIDEBAR_MIN_W: f32 = 80.0;
+/// Drag ceiling for the expanded layout (chat keeps >=360pt).
+pub const SIDEBAR_MAX_W: f32 = 480.0;
+/// The layout/snap threshold: releases below it collapse fully to
+/// SIDEBAR_MIN_W; at/above it the rail rests at the exact dragged width.
+pub const SIDEBAR_EXPAND_AT: f32 = 260.0;
+/// Backwards-compatible name for the collapsed width.
+pub const RAIL_W_WIDE: f32 = SIDEBAR_MIN_W;
 
+const SIDEBAR_GRIP_W: f32 = 8.0;
+const SIDEBAR_STEP_W: f32 = 8.0;
 const BOT_BTN: f32 = 60.0;
 const BOT_AVATAR: f32 = 52.0;
 const ICON_W_WIDE: f32 = 60.0;
+const ROW_AVATAR: f32 = 44.0;
+const CARD_AVATAR: f32 = 88.0;
+
+/// Live sidebar width clamped to the drag limits and to the room the
+/// chat column keeps (360pt, the right-panel minimum): a 700pt window
+/// caps the rail at 340pt so the chat never starves.
+pub fn sidebar_width(s: &AppState, win_w: f32) -> f32 {
+    clamp_sidebar_width(s.sidebar_width, win_w)
+}
+
+pub fn clamp_sidebar_width(w: f32, win_w: f32) -> f32 {
+    let room = (win_w - 360.0).clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W);
+    let base = if w.is_finite() { w } else { SIDEBAR_MIN_W };
+    base.clamp(SIDEBAR_MIN_W, room)
+}
+
+/// Snap a released drag (or a keyboard step) into a resting width:
+/// below the threshold the rail collapses fully; at/above it the exact
+/// dragged width sticks — no minimum-width jump.
+pub fn snap_sidebar_width(w: f32, win_w: f32) -> f32 {
+    let w = clamp_sidebar_width(w, win_w);
+    if w < SIDEBAR_EXPAND_AT {
+        SIDEBAR_MIN_W
+    } else {
+        w
+    }
+}
 
 fn status_color(s: &AppState, theme: &UiTheme) -> rune::Color {
     match s.connection {
@@ -184,9 +225,9 @@ fn tab_button(
     btn.child(icon(tab_icon(tab), 20.0).color(ink))
 }
 
-fn status_block(s: &AppState, theme: &UiTheme) -> El {
+fn status_dot(s: &AppState, theme: &UiTheme) -> El {
     let status_text = status_help(s);
-    let dot = el()
+    el()
         .key("rail-status-dot")
         .role("img")
         .label(status_text.clone())
@@ -194,28 +235,24 @@ fn status_block(s: &AppState, theme: &UiTheme) -> El {
         .help_side(Side::Right)
         .size(8.0, 8.0)
         .radius(radius::ROW)
-        .fill(status_color(s, theme));
+        .fill(status_color(s, theme))
+}
+
+fn status_block(s: &AppState, theme: &UiTheme) -> El {
     el()
         .key("rail-status")
         .w_full()
         .h(8.0)
         .center()
-        .child(dot)
+        .child(status_dot(s, theme))
 }
 
-/// Wide-layout bot button: the avatar stack entry (Grok/MausBot bot
-/// rail). Same key/label/press semantics as the old bot-list row
-/// (bot-{id}): press selects the bot AND lands on the chat tab (the
-/// avatar IS the chat entry now); secondary press opens the same
-/// row context menu. Tooltip carries name + state + preview + time.
-fn bot_button(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
-    let selected = s.selected_bot.as_deref() == Some(bot.id.as_str());
-    let (ident, _ink) = bot_list::bot_identity_pair(bot);
-    let busy = s.is_bot_busy(&bot.id);
-    let pending = s.pending_approval_count(Some(&bot.id));
-
+/// Tooltip words for a bot entry in any rail layout: name, working word
+/// or last-message preview + time, pending approvals. Colour alone
+/// never carries the state (the dot/label here say it in words too).
+fn bot_help(bot: &BotProfile, s: &AppState) -> String {
     let mut help = bot.name.clone();
-    if busy {
+    if s.is_bot_busy(&bot.id) {
         help.push_str(" · Çalışıyor…");
     } else {
         let preview = s.last_preview(&bot.id);
@@ -227,40 +264,79 @@ fn bot_button(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
             }
         }
     }
+    let pending = s.pending_approval_count(Some(&bot.id));
     if pending > 0 {
         help.push_str(&format!(" · {pending} onay bekliyor"));
     }
+    help
+}
 
+fn approval_badge(bot: &BotProfile, pending: usize, theme: &UiTheme) -> El {
+    el()
+        .key(format!("bot-approval-badge-{}", bot.id))
+        .pin(None, Some(-4.0), Some(-4.0), None)
+        .size(18.0, 18.0)
+        .radius(radius::ROW)
+        .fill(theme.danger)
+        .center()
+        .transition(Transition::opacity().springs(mot::pair(mot::settle())))
+        .child(
+            text(format!("{pending}"))
+                .font(ts::CAPTION)
+                .color(theme.card),
+        )
+}
+
+/// Avatar wrap with the live corner signals: busy dot bottom-right,
+/// approval badge top-right (pin order is left, top, right, bottom).
+fn avatar_wrap(bot: &BotProfile, s: &AppState, theme: &UiTheme, size: f32) -> El {
     let mut wrap = el()
         .key(format!("avatar-wrap-{}", bot.id))
-        .size(BOT_AVATAR, BOT_AVATAR)
-        .child(bot_list::avatar_slot_pose(bot, s, theme, BOT_AVATAR));
-    if busy {
+        .size(size, size)
+        .child(bot_list::avatar_slot_pose(bot, s, theme, size));
+    if s.is_bot_busy(&bot.id) {
         wrap = wrap.child(bot_list::working_dot(bot, s, theme));
     }
+    let pending = s.pending_approval_count(Some(&bot.id));
     if pending > 0 {
-        wrap = wrap.child(
-            el()
-                .key(format!("bot-approval-badge-{}", bot.id))
-                .pin(None, Some(-4.0), Some(-4.0), None)
-                .size(18.0, 18.0)
-                .radius(radius::ROW)
-                .fill(theme.danger)
-                .center()
-                .transition(Transition::opacity().springs(mot::pair(mot::settle())))
-                .child(
-                    text(format!("{pending}"))
-                        .font(ts::CAPTION)
-                        .color(theme.card),
-                ),
-        );
+        wrap = wrap.child(approval_badge(bot, pending, theme));
     }
+    wrap
+}
 
+fn bot_press(id: String) -> impl Fn(&mut AppState) {
+    move |st: &mut AppState| {
+        st.select_bot(&id);
+        st.tab = RailTab::Chat;
+        // Choosing a bot dismisses the narrow drawer (no-op wide).
+        st.bot_drawer_open = false;
+    }
+}
+
+fn bot_secondary(id: String) -> impl Fn(&mut AppState, rune::PointerPress, &mut Tx) {
+    move |st: &mut AppState, p, tx| {
+        st.bot_context_menu = Some(BotContextMenu {
+            bot_id: id.clone(),
+            x: p.x,
+            y: p.y,
+        });
+        tx.focus_when_shown("bot-context-menu-clear", false);
+    }
+}
+
+/// Collapsed-layout bot button: the avatar stack entry (Grok/MausBot bot
+/// rail). Same key/label/press semantics as the old bot-list row
+/// (bot-{id}): press selects the bot AND lands on the chat tab (the
+/// avatar IS the chat entry now); secondary press opens the same
+/// row context menu.
+fn bot_button(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
+    let selected = s.selected_bot.as_deref() == Some(bot.id.as_str());
+    let (ident, _ink) = bot_list::bot_identity_pair(bot);
     let mut btn = el()
         .key(format!("bot-{}", bot.id))
         .role("button")
         .label(bot.name.clone())
-        .help(help)
+        .help(bot_help(bot, s))
         .help_side(Side::Right)
         .focusable(true)
         .w(BOT_BTN)
@@ -279,38 +355,83 @@ fn bot_button(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
         .hover(theme.hover_fill)
         .token_hover_motion(mot::hover(), mot::hover())
         .center()
-        .on_press({
-            let id = bot.id.clone();
-            move |st: &mut AppState| {
-                st.select_bot(&id);
-                st.tab = RailTab::Chat;
-                // Choosing a bot dismisses the narrow drawer (no-op wide).
-                st.bot_drawer_open = false;
-            }
-        })
-        .on_secondary_press({
-            let id = bot.id.clone();
-            move |st: &mut AppState, p, tx| {
-                st.bot_context_menu = Some(BotContextMenu {
-                    bot_id: id.clone(),
-                    x: p.x,
-                    y: p.y,
-                });
-                tx.focus_when_shown("bot-context-menu-clear", false);
-            }
-        })
-        .child(wrap);
+        .on_press(bot_press(bot.id.clone()))
+        .on_secondary_press(bot_secondary(bot.id.clone()))
+        .child(avatar_wrap(bot, s, theme, BOT_AVATAR));
     if selected {
         btn = btn.border(1.0, with_alpha(ident, 0.45));
     }
     btn
 }
 
-/// Wide layout: ONE 80pt rail — utilities, bot stack, sections,
-/// Settings and status at the foot. The bot stack scrolls in a
-/// grow/min_h(0) viewport (the timeline pattern), so sections
-/// stay anchored however many bots exist.
-fn render_wide(s: &AppState, theme: &UiTheme) -> El {
+/// Right-edge resize grip (wide layouts only; the narrow rail is fixed,
+/// like the right-panel drawer gets no grip). Mirrors the right panel's
+/// grip: drag to resize, double-press back to collapsed, on_step gives
+/// the kit slider keyboard (arrows by one step — crossing the layout
+/// switch jumps modes — Home/End at the limits), role separator names it
+/// to a screen reader. Last child, so its hover layer paints above the
+/// rail surface; released drags snap (snap_sidebar_width).
+fn resize_handle(s: &AppState, theme: &UiTheme, win_w: f32) -> El {
+    let width = sidebar_width(s, win_w);
+    el()
+        .key("rail-resize")
+        .role("separator")
+        .label(format!("Sol panel genişliği {width:.0} pt"))
+        .help("Sürükle: genişliği ayarla · Çift tıkla: daralt")
+        // Inside the rail's right padding strip, stretched top to bottom:
+        // no layout space taken, full-height target on the edge.
+        .pin(None, Some(0.0), Some(0.0), Some(0.0))
+        .w(SIDEBAR_GRIP_W)
+        .cursor(Cursor::ResizeEw)
+        .fill(if s.sidebar_resizing {
+            with_alpha(theme.accent, 0.55)
+        } else {
+            with_alpha(theme.text, 0.0)
+        })
+        .hover(theme.hover_fill)
+        .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+        .transition(Transition::none())
+        .on_drag(move |st: &mut AppState, d: &mut Drag, _tx: &mut Tx| match d.phase {
+            Phase::Down => {
+                d.data = sidebar_width(st, win_w);
+                st.sidebar_resizing = true;
+            }
+            Phase::Move => {
+                st.sidebar_width = clamp_sidebar_width(d.data + d.dx, win_w);
+            }
+            Phase::Up => {
+                st.sidebar_width = snap_sidebar_width(st.sidebar_width, win_w);
+                st.sidebar_resizing = false;
+            }
+        })
+        .on_double_press(|st: &mut AppState, _tx: &mut Tx| {
+            st.sidebar_width = SIDEBAR_MIN_W;
+        })
+        .on_step(move |st: &mut AppState, steps: i32, _tx: &mut Tx| {
+            let cur = sidebar_width(st, win_w);
+            let next = if steps > 0 && cur < SIDEBAR_EXPAND_AT {
+                SIDEBAR_EXPAND_AT
+            } else if steps < 0 && cur <= SIDEBAR_EXPAND_AT + SIDEBAR_STEP_W {
+                SIDEBAR_MIN_W
+            } else {
+                cur + steps as f32 * SIDEBAR_STEP_W
+            };
+            st.sidebar_width = snap_sidebar_width(next, win_w);
+        })
+        .on_step_limit(move |st: &mut AppState, to_max: bool, _tx: &mut Tx| {
+            st.sidebar_width = if to_max {
+                clamp_sidebar_width(SIDEBAR_MAX_W, win_w)
+            } else {
+                SIDEBAR_MIN_W
+            };
+        })
+}
+
+/// Collapsed wide layout: utilities, scrolling bot avatar stack, section
+/// tabs, Settings + status at the foot. Width follows the drag between
+/// 80 and the expand threshold; dynamic side padding keeps the 60pt
+/// content centered at every drag width.
+fn render_collapsed(s: &AppState, theme: &UiTheme, width: f32, win_w: f32) -> El {
     let (ident_fill, ident_ink) = s.selected_bot_profile().map(bot_list::bot_identity_pair)
         .unwrap_or((theme.accent, theme.accent_fg));
     let icon_h = hit::MD;
@@ -329,10 +450,11 @@ fn render_wide(s: &AppState, theme: &UiTheme) -> El {
         }
     }
 
-    let mut out = shell(RAIL_W_WIDE, 10.0, theme)
+    let px = ((width - BOT_BTN) / 2.0).max(10.0);
+    shell(width, px, theme)
         .child(
             icon_btn("rail-search", "Ara", "Ara (Ctrl+K)", &icons::MAGNIFYING_GLASS, theme, ICON_W_WIDE, icon_h)
-                .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
+                .on_press(|st: &mut AppState, tx: &mut Tx| {
                     // Same open path as Ctrl+K (root_view palette_shortcut):
                     // the palette input takes focus as the card mounts.
                     st.palette_open = true;
@@ -363,19 +485,297 @@ fn render_wide(s: &AppState, theme: &UiTheme) -> El {
                 .scroll(ScrollSpec::default())
                 .child(bots),
         )
-        .child(divider(theme));
-    for tab in [RailTab::Chat, RailTab::Providers, RailTab::Usage, RailTab::Plugins, RailTab::Panels] {
-        out = out.child(tab_button(tab, s, theme, ICON_W_WIDE, icon_h, ident_fill, ident_ink));
-    }
-    out.child(el().key("rail-spacer").grow(1.0))
+        .child(divider(theme))
+        .child(tab_button(RailTab::Chat, s, theme, ICON_W_WIDE, icon_h, ident_fill, ident_ink))
+        .child(tab_button(RailTab::Providers, s, theme, ICON_W_WIDE, icon_h, ident_fill, ident_ink))
+        .child(tab_button(RailTab::Usage, s, theme, ICON_W_WIDE, icon_h, ident_fill, ident_ink))
+        .child(tab_button(RailTab::Plugins, s, theme, ICON_W_WIDE, icon_h, ident_fill, ident_ink))
+        .child(tab_button(RailTab::Panels, s, theme, ICON_W_WIDE, icon_h, ident_fill, ident_ink))
+        .child(el().key("rail-spacer").grow(1.0))
         .child(tab_button(RailTab::Settings, s, theme, ICON_W_WIDE, icon_h, ident_fill, ident_ink))
         .child(status_block(s, theme))
         .child(row().h(4.0))
+        .child(resize_handle(s, theme, win_w))
+}
+
+/// Expanded-layout selected-bot card (Grok/MausBot screenshots): big
+/// avatar, name under it, centered in a rounded identity-washed tile.
+/// Same bot-{id} key and press/menu semantics as every other bot entry;
+/// it replaces the selected bot's row (never both at once).
+fn bot_card(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
+    let (ident, _ink) = bot_list::bot_identity_pair(bot);
+    el()
+        .key(format!("bot-{}", bot.id))
+        .role("button")
+        .label(bot.name.clone())
+        .help(bot_help(bot, s))
+        .help_side(Side::Right)
+        .focusable(true)
+        .w(168.0)
+        .h(152.0)
+        .min_w(168.0)
+        .max_w(168.0)
+        .shrink_by(0.0)
+        .radius(radius::CARD)
+        .fill(with_alpha(ident, 0.18))
+        .border(1.0, with_alpha(ident, 0.45))
+        .focus_ring(FOCUS_RING_WIDTH, -FOCUS_RING_OFFSET, theme.focus_ring)
+        .transition(Transition::opacity().springs(mot::pair(mot::settle())))
+        .hover(theme.hover_fill)
+        .token_hover_motion(mot::hover(), mot::hover())
+        .center()
+        .on_press(bot_press(bot.id.clone()))
+        .on_secondary_press(bot_secondary(bot.id.clone()))
+        .child(
+            col()
+                .gap(8.0)
+                .child(el().w_full().center().child(avatar_wrap(bot, s, theme, CARD_AVATAR)))
+                .child(
+                    el()
+                        .w_full()
+                        .center()
+                        .child(text(bot.name.clone()).font(ts::TITLE).color(theme.text).truncate()),
+                ),
+        )
+}
+
+/// Expanded-layout bot row (the pre-merge bot-list row, compacted):
+/// 44pt avatar, name over preview + time, approval badge, hover chevron.
+/// Visible name/preview instead of a tooltip-only entry because the
+/// expanded panel is the reading layout.
+fn expanded_bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
+    let selected = s.selected_bot.as_deref() == Some(bot.id.as_str());
+    let (ident, _ink) = bot_list::bot_identity_pair(bot);
+    let busy = s.is_bot_busy(&bot.id);
+    let pending = s.pending_approval_count(Some(&bot.id));
+
+    let mut name_col = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(text(bot.name.clone()).font(ts::TITLE).color(theme.text).truncate());
+    let preview = if busy {
+        "Çalışıyor…".to_string()
+    } else {
+        s.last_preview(&bot.id)
+    };
+    if !preview.is_empty() {
+        let time_label = if busy { String::new() } else { s.last_time_label(&bot.id) };
+        let mut prow = row()
+            .gap(6.0)
+            .center_y()
+            .child(
+                el().grow(1.0).min_w(0.0).child(
+                    text(preview)
+                        .font(ts::CAPTION)
+                        .color(if busy { theme.accent } else { theme.text_secondary })
+                        .truncate(),
+                ),
+            );
+        if !time_label.is_empty() {
+            prow = prow.child(text(time_label).font(ts::CAPTION).color(theme.text_faint));
+        }
+        name_col = name_col.child(prow);
+    }
+
+    row()
+        .key(format!("bot-{}", bot.id))
+        .role("button")
+        .label(bot.name.clone())
+        .help(bot_help(bot, s))
+        .help_side(Side::Right)
+        .focusable(true)
+        .w_full()
+        .h(60.0)
+        .px(10.0)
+        .gap(12.0)
+        .radius(radius::ROW)
+        .fill(if selected {
+            with_alpha(ident, 0.18)
+        } else {
+            with_alpha(theme.text, 0.0)
+        })
+        .focus_ring(FOCUS_RING_WIDTH, -FOCUS_RING_OFFSET, theme.focus_ring)
+        .transition(Transition::opacity().springs(mot::pair(mot::settle())))
+        .hover(theme.hover_fill)
+        .token_hover_motion(mot::hover(), mot::hover())
+        .hover_group()
+        .center_y()
+        .on_press(bot_press(bot.id.clone()))
+        .on_secondary_press(bot_secondary(bot.id.clone()))
+        .child(avatar_wrap(bot, s, theme, ROW_AVATAR))
+        .child(name_col)
+        .child(
+            el()
+                .key(format!("bot-approval-badge-{}", bot.id))
+                .size(20.0, 20.0)
+                .radius(radius::ROW)
+                .fill(if pending > 0 { theme.danger } else { with_alpha(theme.text, 0.0) })
+                .center()
+                .transition(Transition::opacity().springs(mot::pair(mot::settle())))
+                .child(
+                    text(if pending > 0 { format!("{pending}") } else { String::new() })
+                        .font(ts::CAPTION)
+                        .color(theme.card),
+                ),
+        )
+        .child(
+            icon(&icons::CHEVRON_DOWN, 14.0)
+                .color(theme.text_faint)
+                .icon_rotation(-std::f32::consts::FRAC_PI_2)
+                .group_opacity(0.0, 1.0)
+                .group_motion(mot::hover(), mot::hover()),
+        )
+}
+
+/// Expanded wide layout (at/above the 260pt threshold; a release
+/// above it keeps the exact dragged width):
+/// right-aligned header icons, full-width bot search (the old bot-list
+/// filter: name + last preview), selected-bot card, scrolling bot rows,
+/// section tab row, Settings + status at the foot.
+fn render_expanded(s: &AppState, kit: &Kit, theme: &UiTheme, width: f32, win_w: f32) -> El {
+    let (ident_fill, ident_ink) = s.selected_bot_profile().map(bot_list::bot_identity_pair)
+        .unwrap_or((theme.accent, theme.accent_fg));
+
+    let q = s.search_query.trim().to_lowercase();
+    let filtered: Vec<&BotProfile> = s
+        .bots
+        .iter()
+        .filter(|b| {
+            q.is_empty()
+                || b.name.to_lowercase().contains(&q)
+                || s.last_preview(&b.id).to_lowercase().contains(&q)
+        })
+        .collect();
+    let selected_id = s.selected_bot.clone();
+    let card_bot = if q.is_empty() {
+        selected_id
+            .as_deref()
+            .and_then(|id| s.bots.iter().find(|b| b.id == id))
+    } else {
+        None
+    };
+
+    let mut rows = col().key("rail-bot-rows").w_full().gap(4.0);
+    if s.bots.is_empty() {
+        rows = rows
+            .child(text("Henüz bot yok").font(ts::LABEL).color(theme.text_secondary))
+            .child(
+                Button::new("İlk botu oluştur")
+                    .variant(ButtonVariant::Submit)
+                    .on_press(|st: &mut AppState| {
+                        st.open_bot_create();
+                    })
+                    .build(kit)
+                    .key("bot-list-create-empty"),
+            );
+    } else if filtered.is_empty() {
+        rows = rows
+            .child(text("Sonuç bulunamadı").font(ts::LABEL).color(theme.text_secondary))
+            .child(
+                Button::new("Aramayı temizle")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|st: &mut AppState| {
+                        st.search_edit.text.clear();
+                        st.search_edit.anchor = 0;
+                        st.search_edit.focus = 0;
+                        st.search_query.clear();
+                    })
+                    .build(kit),
+            );
+    } else {
+        for bot in &filtered {
+            if card_bot.map(|c| c.id == bot.id).unwrap_or(false) {
+                continue;
+            }
+            rows = rows.child(expanded_bot_row(bot, s, theme));
+        }
+    }
+
+    let mut out = shell(width, 12.0, theme)
+        .child(
+            row()
+                .key("rail-header")
+                .w_full()
+                .h(hit::MD)
+                .gap(6.0)
+                .center_y()
+                .child(el().grow(1.0))
+                .child(
+                    icon_btn("bot-list-refresh", "Botları yenile", "Botları yenile", &icons::REFRESH, theme, hit::MD, hit::MD)
+                        .on_press(|st: &mut AppState| {
+                            st.send_command(UiCommand::LoadBots);
+                        }),
+                )
+                .child(
+                    icon_btn("bot-list-create", "Yeni Bot", "Yeni Bot", &icons::PLUS, theme, hit::MD, hit::MD)
+                        .on_press(|st: &mut AppState| st.open_bot_create()),
+                ),
+        )
+        .child(
+            row()
+                .key("bot-search-row")
+                .w_full()
+                .h(hit::SM)
+                .px(10.0)
+                .radius(radius::ROW)
+                .fill(theme.surface)
+                .border(1.0, theme.border)
+                .focus_within_ring(FOCUS_RING_WIDTH, 0.0, theme.focus_ring)
+                .center_y()
+                .gap(8.0)
+                .child(icon(&icons::MAGNIFYING_GLASS, 16.0).color(theme.text_faint))
+                .child(
+                    TextInput::new(&s.search_edit)
+                        .width(None)
+                        .placeholder("Bot ara…")
+                        .label("Bot ara")
+                        .on_edit(|st: &mut AppState| &mut st.search_edit)
+                        .on_change(|st: &mut AppState, _tx: &mut Tx| {
+                            st.search_query = st.search_edit.text.clone();
+                        })
+                        .build(kit)
+                        .key("bot-search-input")
+                        .min_w(0.0)
+                        .shrink(),
+                ),
+        );
+    if let Some(bot) = card_bot {
+        out = out
+            .child(el().w_full().center().child(bot_card(bot, s, theme)))
+            .child(divider(theme));
+    }
+    out = out.child(
+        col()
+            .key("rail-bots-scroll")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .scroll(ScrollSpec::default())
+            .child(rows),
+    );
+    // gap 4: 5x44 + 4x4 = 236pt fits the 260pt threshold content box exactly.
+    let mut section_row = row().key("rail-sections").gap(4.0);
+    for tab in [RailTab::Chat, RailTab::Providers, RailTab::Usage, RailTab::Plugins, RailTab::Panels] {
+        section_row = section_row.child(tab_button(tab, s, theme, hit::MD, hit::MD, ident_fill, ident_ink));
+    }
+    out.child(el().w_full().center().child(section_row))
+        .child(
+            row()
+                .key("rail-foot")
+                .w_full()
+                .h(hit::MD)
+                .center_y()
+                .child(tab_button(RailTab::Settings, s, theme, hit::MD, hit::MD, ident_fill, ident_ink))
+                .child(el().grow(1.0))
+                .child(el().size(44.0, 44.0).center().child(status_dot(s, theme))),
+        )
+        .child(resize_handle(s, theme, win_w))
 }
 
 /// Narrow layout: the pre-merge 56pt tab rail (bots in the drawer).
 /// Buttons are hit::MD squares; horizontal padding 6pt makes the content
-/// box exactly 44pt wide.
+/// box exactly 44pt wide. No grip: a fixed drawer rail does not resize.
 fn render_narrow(s: &AppState, theme: &UiTheme) -> El {
     let (ident_fill, ident_ink) = s.selected_bot_profile().map(bot_list::bot_identity_pair)
         .unwrap_or((theme.accent, theme.accent_fg));
@@ -388,11 +788,16 @@ fn render_narrow(s: &AppState, theme: &UiTheme) -> El {
         .child(row().h(4.0))
 }
 
-pub fn render(s: &AppState, theme: &UiTheme, narrow: bool) -> El {
+pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, win_w: f32) -> El {
     if narrow {
         render_narrow(s, theme)
     } else {
-        render_wide(s, theme)
+        let width = sidebar_width(s, win_w);
+        if width >= SIDEBAR_EXPAND_AT {
+            render_expanded(s, kit, theme, width, win_w)
+        } else {
+            render_collapsed(s, theme, width, win_w)
+        }
     }
 }
 
@@ -436,8 +841,9 @@ mod tests {
 
     fn rail_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         let theme = UiTheme::new(s.theme_pref.is_dark(cx.system_dark()));
+        let kit = std::sync::Arc::new(theme.kit());
         let (win_w, _win_h) = cx.window_size();
-        render(s, &theme, win_w < 600.0)
+        render(s, &kit, &theme, win_w < 600.0, win_w)
     }
 
     fn find(rt: &Runtime<AppState>, key: &str) -> ElementInfo {
@@ -459,6 +865,12 @@ mod tests {
         rt.frame(1.0 / 60.0);
     }
 
+    fn settle(rt: &mut Runtime<AppState>) {
+        for _ in 0..30 {
+            tick(rt);
+        }
+    }
+
     fn click(rt: &mut Runtime<AppState>, (x, y): (f32, f32)) {
         rt.pointer_move(x, y);
         rt.pointer_down(x, y);
@@ -466,11 +878,42 @@ mod tests {
         tick(rt);
     }
 
+    /// Six intermediate moves, so every Move lands on its own frame as it does live.
+    fn drag(rt: &mut Runtime<AppState>, (x0, y0): (f32, f32), (x1, y1): (f32, f32)) {
+        rt.pointer_move(x0, y0);
+        rt.pointer_down(x0, y0);
+        tick(rt);
+        for k in 1..=6 {
+            let f = k as f32 / 6.0;
+            rt.pointer_move(x0 + (x1 - x0) * f, y0 + (y1 - y0) * f);
+            tick(rt);
+        }
+        rt.pointer_up(x1, y1);
+        tick(rt);
+    }
+
+    #[test]
+    fn width_clamps_snaps_and_keeps_chat_room() {
+        assert_eq!(clamp_sidebar_width(10.0, 1280.0), SIDEBAR_MIN_W);
+        assert_eq!(clamp_sidebar_width(1000.0, 1280.0), SIDEBAR_MAX_W);
+        // 700pt window: chat keeps 360pt, so the rail caps at 340pt.
+        assert_eq!(clamp_sidebar_width(1000.0, 700.0), 340.0);
+        assert_eq!(snap_sidebar_width(100.0, 1280.0), SIDEBAR_MIN_W);
+        // Below the threshold a release collapses fully...
+        assert_eq!(snap_sidebar_width(200.0, 1280.0), SIDEBAR_MIN_W);
+        assert_eq!(snap_sidebar_width(SIDEBAR_EXPAND_AT - 1.0, 1280.0), SIDEBAR_MIN_W);
+        // ...at/above it the exact dragged width sticks.
+        assert_eq!(snap_sidebar_width(SIDEBAR_EXPAND_AT, 1280.0), SIDEBAR_EXPAND_AT);
+        assert_eq!(snap_sidebar_width(280.0, 1280.0), 280.0);
+        assert_eq!(snap_sidebar_width(400.0, 1280.0), 400.0);
+        assert_eq!(clamp_sidebar_width(f32::NAN, 1280.0), SIDEBAR_MIN_W);
+    }
+
     #[test]
     fn wide_rail_carries_bots_utilities_and_tabs() {
         let mut rt = Runtime::new(two_bots(), rail_view, (1280.0, 800.0), Env::new(true, 1.0));
         tick(&mut rt);
-        for key in ["bot-bot-1", "bot-bot-2", "bot-list-create", "bot-list-refresh", "rail-search", "rail-Sohbet", "rail-Ayarlar"] {
+        for key in ["bot-bot-1", "bot-bot-2", "bot-list-create", "bot-list-refresh", "rail-search", "rail-Sohbet", "rail-Ayarlar", "rail-resize"] {
             assert!(key_present(&rt, key), "wide rail mounts {key}");
         }
         assert_eq!(find(&rt, "bot-bot-1").label.as_deref(), Some("Alpha"));
@@ -488,10 +931,47 @@ mod tests {
     }
 
     #[test]
-    fn narrow_rail_hides_bot_stack() {
+    fn dragging_the_grip_expands_the_rail_and_snaps() {
+        let mut rt = Runtime::new(two_bots(), rail_view, (1280.0, 800.0), Env::new(true, 1.0));
+        tick(&mut rt);
+        settle(&mut rt);
+        let grip = find(&rt, "rail-resize");
+        let rail = find(&rt, "rail");
+        assert_eq!(grip.role, "separator");
+        assert!((grip.rect[0] + grip.rect[2] - (rail.rect[0] + rail.rect[2])).abs() < 1.0, "grip hugs the rail right edge: grip {:?} rail {:?}", grip.rect, rail.rect);
+        let (x, y) = centre(&grip);
+        drag(&mut rt, (x, y), (x + 260.0, y));
+        settle(&mut rt);
+        // 80 + 260 = 340, above the threshold: stays at the dragged width.
+        assert!((rt.state.sidebar_width - 340.0).abs() < 1.0, "dragged width sticks: {}", rt.state.sidebar_width);
+        // Expanded layout: search field, selected bot card, other bot row.
+        assert!(key_present(&rt, "bot-search-input"), "expanded search field mounts");
+        assert!(key_present(&rt, "bot-bot-1"), "selected bot card mounts");
+        assert!(key_present(&rt, "bot-bot-2"), "unselected bot row mounts");
+        // Drag back under the threshold: the rail fully collapses on release.
+        let grip = find(&rt, "rail-resize");
+        let (x, y) = centre(&grip);
+        drag(&mut rt, (x, y), (x - 200.0, y));
+        settle(&mut rt);
+        assert!((rt.state.sidebar_width - SIDEBAR_MIN_W).abs() < 1.0, "fully collapsed: {}", rt.state.sidebar_width);
+        assert!(key_present(&rt, "rail-search"), "collapsed rail is back");
+        assert!(!key_present(&rt, "bot-search-input"), "expanded search field unmounted");
+        // Past the threshold the exact dragged width sticks (80 + 200 = 280,
+        // no jump to a minimum expanded width).
+        let grip = find(&rt, "rail-resize");
+        let (x, y) = centre(&grip);
+        drag(&mut rt, (x, y), (x + 200.0, y));
+        settle(&mut rt);
+        assert!((rt.state.sidebar_width - 280.0).abs() < 1.0, "exact dragged width sticks: {}", rt.state.sidebar_width);
+        assert!(key_present(&rt, "bot-search-input"), "expanded layout at 280");
+    }
+
+    #[test]
+    fn narrow_rail_hides_bot_stack_and_grip() {
         let mut rt = Runtime::new(two_bots(), rail_view, (412.0, 800.0), Env::new(true, 1.0));
         tick(&mut rt);
         assert!(!key_present(&rt, "bot-bot-1"), "narrow rail has no bot buttons (drawer instead)");
+        assert!(!key_present(&rt, "rail-resize"), "narrow rail has no resize grip");
         assert!(key_present(&rt, "rail-Sohbet"), "narrow rail keeps the tab buttons");
     }
 }

@@ -19,7 +19,7 @@ use rune::{Cx, ElementInfo, Env, Runtime};
 fn chat_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let (win_w, _win_h) = cx.window_size();
     let narrow = win_w < 600.0;
-    let main_width = (win_w - if narrow { 56.0 } else { 80.0 }).max(0.0);
+    let main_width = (win_w - if narrow { 56.0 } else { crate::rail::sidebar_width(s, win_w) }).max(0.0);
     let theme = UiTheme::new(s.theme_pref.is_dark(cx.system_dark()));
     let kit = Arc::new(theme.kit());
     let safe = cx.safe_area();

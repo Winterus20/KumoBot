@@ -81,7 +81,7 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
 - Radius dört adımdır (FLUSH dahil gerçek bir adımdır: kenara dayanan paneller
   bilinçli köşesizdir). Ölçek dışı değer yazılmaz. Nokta/rozet gibi daireler
   kare kutuda ROW yarıçapıyla çizilir, beşinci değer icat edilmez.
-- Sabit iskelet: genişte tek rail 80 (üstte Ara/Yeni Bot/Botları yenile ikonları, ortada kayan bot avatarları — seçili bot kimlik yıkaması + kenarlık, meşgul noktası ve onay rozeti avatar köşesinde; altta bölüm sekmeleri, en altta Ayarlar + bağlantı noktası), darde (<600) rail 56 + 280'lik bot listesi çekmecesi; sohbet header 48 tek satır, sağ panel
+- Sabit iskelet: genişte sürüklenebilir tek rail (varsayılan dar 80: üstte Ara/Yeni Bot/Botları yenile ikonları, ortada kayan bot avatarları — seçili bot kimlik yıkaması + kenarlık, meşgul noktası ve onay rozeti avatar köşesinde; altta bölüm sekmeleri, en altta Ayarlar + bağlantı noktası; sağ kenardan 260pt eşiğinin üstüne çekilince bırakılan tam genişlikte geniş düzen: arama alanı + seçili bot kartı + bot satırları, tavan 480; eşiğin altında bırakmak 80'e tam daraltır), darde (<600) rail 56 + 280'lik bot listesi çekmecesi; sohbet header 48 tek satır, sağ panel
   koşullu 320-400 (varsayılan 344), pencere asgari 960x640, okuma ölçüsü en
   fazla 760 ve ortalanmış. Ayrıntılar design/spec.md §2.
 - Dar kırılım (600 altı): bot avatarları düşer, liste header hapından açılan çekmecede yaşar; sohbet kolonu sıkışmaz.
@@ -113,6 +113,7 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
   ayarlanır: 344 pt varsayılan, 280–560 pt aralığı, sohbet kolonu 360 pt'nin
   altına sıkışmaz; çift tık varsayılana döner, tutamaç `separator` rolüyle
   klavye ok/Page/Home-End ile de sürülür (genişlik oturum içi, kayıtlı değil).
+- Sol rail sürüklenebilir bir bölücüdür: sağ kenardaki tutamaç 80-480pt arası sürüklenir (separator rolü; klavye okları adım atar ve düzen sınırında modu değiştirir, Home/End uçlar, çift tık 80'e döner; sohbet 360pt altına sıkışmaz). Eşik 260pt'dir: sürükleme bu eşiği geçince geniş düzene geçer; altında bırakmak 80pt'ye tam daraltır, üstünde bırakılan genişlik aynen kalır (ara genişliğe sıçrama yok). Sürükleme boyu kök spring düşer. Genişlik oturum içidir (sağ panel gibi kayıtlı değil).
 - Provider kartı (Sağlayıcılar): kart içi model arama, görünüm-kapsamlı
   "hepsini seç/gizle" (arama aktifken eşleşenler üstünde), geri al şeridi,
   yetenek + görünüm çipleri, satırda "yeni" rozeti. Seçim kaydı
@@ -146,7 +147,7 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
 
 ## 8. Avatar ilkeleri (2026-12-11 güncellemesi)
 
-- Kap ölçüleri sabit: bot satırı 52, header hapı 28, boş durum 64. Kap, motor
+- Kap ölçüleri sabit: dar rail bot düğmesi 52, geniş düzen satırı 44, seçili bot kartı 88, header hapı 28, boş durum 64. Kap, motor
   bulunamazsa durağan yedekle de aynıdır; sohbet yerleşimi motora bağımlı değişmez.
 - Gövde kataloğu 30 tanımdır (16 galeri + 7 starter + 7 soyut şekil), tek JSON
   spec: gövde path'i + göz konumu. Tanımlanamayan id cloud'a düşer.

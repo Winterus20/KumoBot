@@ -36,7 +36,7 @@ Kanıt zinciri: OpenBot'un iki katmanlı sohbet ayrımı ve FIFO kuyruğu yerel 
 
 | Öğe | Değer | Gerekçe |
 | :--- | :--- | :--- |
-| Rail genişliği | 80px geniş / 56px dar | Geniş: Grok/MausBot tek-sütun deseni — 60px bot düğmesi (52px avatar kapı) + 10px yan boşluk; darda eski sekme rayı. Araştırma: dar ikon rayları 56-72px bandında (setproduct sidebar teardown'ları) |
+| Rail genişliği | 80-480px sürüklenebilir geniş / 56px dar | Geniş: Grok/MausBot tek-sütun deseni; varsayılan 80px dar avatar rayı (60px bot düğmesi, 52px avatar kapı), sağ kenardan 260px eşiğinin üstüne çekilince bırakılan tam genişlikte geniş düzen (arama + seçili kart + satırlar), altında bırakmak 80px'e tam daraltır, tavan sohbetin 360px altına inmeyecek şekilde; darda eski sekme rayı |
 | Bot listesi | genişte rail avatarları; darde çekmece içinde 280px | Eski 280px BotList genişte kalktı (rail+liste = 336px chrome); liste yalnız <600px çekmecesinde yaşar |
 | Sohbet okuma ölçüsü | en fazla 760px, ortalanmış | Uzun satır yorgunluğunu azaltır; Grok'un sınırlı okuma genişliği gözlemiyle aynı yön |
 | Sağ panel | 344px (320-400 arası sürüklenebilir) | Koşullu panel; kalıcı değildir |
@@ -49,7 +49,7 @@ Mobil kırılımı yoktur. Uygulama yalnız masaüstü Windows hedefler (plan D6
 
 ### 3.1 Rail
 
-Tek dikey ray, pencerenin en solunda, Mica malzemenin üzerinde durur (2026-12-11: eski 56px sekme rayı + 280px BotList tek sütunda birleşti; desen Grok Bot ve MausBot ekranlarındaki gibi bot avatarlarının rayın kendisi olduğu düzendir). Geniş düzende üstten aşağıda: Ara (komut paleti), Yeni Bot, Botları yenile ikonları; ayraç; kayan bot avatarları (seçili bot kimlik yıkaması + kenarlık taşır, meşgul botun çalışma noktası ve onay rozeti avatar köşesindedir; bot adı/önizleme/saat tooltip'te, seçim her zaman header hapında görünür); ayraç; Sohbet, Sağlayıcılar, Kullanım, Eklentiler, Paneller sekmeleri; en altta ayrı Ayarlar ve bağlantı noktası. Dar düzende (<600px) yalnız sekme rayı kalır (56px), botlar çekmeceden seçilir (§3.2).
+Tek dikey ray, pencerenin en solunda, Mica malzemenin üzerinde durur (2026-12-11: eski 56px sekme rayı + 280px BotList tek sütunda birleşti; desen Grok Bot ve MausBot ekranlarındaki gibi bot avatarlarının rayın kendisi olduğu düzendir). Geniş düzende üstten aşağıda: Ara (komut paleti), Yeni Bot, Botları yenile ikonları; ayraç; kayan bot avatarları (seçili bot kimlik yıkaması + kenarlık taşır, meşgul botun çalışma noktası ve onay rozeti avatar köşesindedir; bot adı/önizleme/saat tooltip'te, seçim her zaman header hapında görünür); ayraç; Sohbet, Sağlayıcılar, Kullanım, Eklentiler, Paneller sekmeleri; en altta ayrı Ayarlar ve bağlantı noktası. Dar düzende (<600px) yalnız sekme rayı kalır (56px), botlar çekmeceden seçilir (§3.2). Geniş düzende rail sağ kenarından sürüklenerek büyütülür: eşik 260px'dir: altında bırakmak 80px'e tam daraltır, üstünde bırakılan genişlik aynen kalır (tavan 480px, sohbet 360px altına sıkışmaz); tutamaç klavyeyle de sürülür (oklar/Home/End, çift tık daraltır).
 
 - Her düğme 40x40px vuruş alanına sahip 20px ikon taşır ve erişilebilir adı vardır. İkon-only düğme etiketsiz bırakılmaz; Rune tarafında label karşılığı ui hattınca doğrulanır.
 - Aktif sekme, seçili botun kimlik renginde dolu hap ile ayrılır (görsel yenileme 2026-12-11; hap tüm sekmelerde aynı anda tek öğedir, matched uçuş sürer); pasif öğe hover ve press dolgularını alır.

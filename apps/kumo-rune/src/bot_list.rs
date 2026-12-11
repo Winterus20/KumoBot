@@ -235,11 +235,12 @@ fn clear_confirm(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
 /// a card by the rail (80pt) + 12pt margin, bottom-anchored above the
 /// composer zone; narrow layouts keep the in-list card (drawer render).
 pub fn clear_confirm_overlay(s: &AppState, kit: &Kit, theme: &UiTheme, win_w: f32, win_h: f32) -> El {
-    let _ = win_w;
     let y = (win_h - 196.0).max(64.0);
+    // Rail width + 12pt margin (80 collapsed -> x=92, follows the drag).
+    let x = crate::rail::sidebar_width(s, win_w) + 12.0;
     col()
         .key("clear-confirm-overlay")
-        .absolute(92.0, y)
+        .absolute(x, y)
         .w(320.0)
         .child(clear_confirm(s, kit, theme))
 }

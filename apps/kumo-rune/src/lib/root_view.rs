@@ -37,7 +37,7 @@ pub(super) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     // resizing across the breakpoint rebuilds this view on the next commit.
     let (win_w, win_h) = cx.window_size();
     let narrow = win_w < 600.0;
-    let rail_w = if narrow { rail::RAIL_W_NARROW } else { rail::RAIL_W_WIDE };
+    let rail_w = if narrow { rail::RAIL_W_NARROW } else { rail::sidebar_width(s, win_w) };
     let main_width = (win_w - rail_w).max(0.0);
     // Safe-area insets [top,right,bottom,left] (`Cx::safe_area`, cx.rs):
     // browser/Android host insets, zero on desktop. Only top (header) and
@@ -81,9 +81,14 @@ pub(super) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .key("root")
         .w_full()
         .h_full()
-        .motion(mot::root())
         .fill(root_fill)
-        .child(rail::render(s, &theme, narrow).shrink_by(0.0));
+        .child(rail::render(s, &kit, &theme, narrow, win_w).shrink_by(0.0));
+    // While the rail grip is held its width changes every frame; the root
+    // layout spring would trail the pointer, so it drops for the drag and
+    // returns on release (right-panel grip pattern, chat.rs).
+    if !s.sidebar_resizing {
+        root = root.motion(mot::root());
+    }
     // Wide: the rail itself carries the bot stack (rail.rs), so no
     // separate bot-list column mounts. Narrow: no bot-list child either —
     // the 280pt list lives in the drawer overlay below (bot_drawer_open).
@@ -93,7 +98,7 @@ pub(super) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         // (plugins, providers, usage, settings, sdui, chat)
         // opens with `.w_full()`, i.e. width 100% of this row: without `grow`
         // that resolves against the whole window, so the pane runs off the
-        // right edge by the fixed rail width (56pt narrow / 80pt wide). Measured on `plugins-screen`:
+        // right edge by the rail width (56pt narrow / 80-480pt wide, user-dragged). Measured on `plugins-screen`:
         // box [336,0,1280,800] with `plugin-search-input` at x 1314 — outside
         // the 1280 pt window, untappable (--script: "not shown ... outside what
         // is drawn of the window").

@@ -140,6 +140,17 @@ pub struct AppState {
     /// for the duration, otherwise every frame of the drag would be sprung and
     /// the panel would trail the pointer instead of following it.
     pub panel_resizing: bool,
+    /// Left rail width (pt) as left by the rail's right-edge grip
+    /// (`rail::resize_handle`): 80 collapsed (avatar stack), at/above
+    /// the 260pt threshold expanded at the exact dragged width
+    /// (selected-bot card + bot rows + search field), 80..480 while
+    /// dragging. Kept unclamped here; `rail::sidebar_width` clamps
+    /// and `rail::snap_sidebar_width` snaps on release. Session-only,
+    /// like the right panel width.
+    pub sidebar_width: f32,
+    /// True while the rail grip is held: the root row drops its layout
+    /// spring for the duration so the rail follows the pointer.
+    pub sidebar_resizing: bool,
     /// Narrow-mode bot drawer (overlay replacing the inline bot list under
     /// 600pt): opened from the header bot pill, closed by scrim tap, the
     /// drawer close button, or a bot selection. Wide layouts never read it.
