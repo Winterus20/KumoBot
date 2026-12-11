@@ -12,7 +12,7 @@ use rune::{
 use rune_kit::{Button, ButtonVariant, Divider, Kit, Markdown, MarkdownStyle, TextInput};
 
 use crate::approval_card;
-use crate::bot_list::avatar_slot;
+use crate::bot_list::{avatar_slot, avatar_slot_pose};
 use crate::bot_panel;
 use crate::composer;
 use crate::icons;
@@ -174,7 +174,7 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_top: f32)
             }
         });
     if let Some(p) = profile {
-        pill = pill.child(avatar_slot(p, s, theme, 28.0));
+        pill = pill.child(avatar_slot_pose(p, s, theme, 28.0));
     }
     pill = pill
         .child(

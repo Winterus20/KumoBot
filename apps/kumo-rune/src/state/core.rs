@@ -70,6 +70,7 @@ impl AppState {
             live_poses: HashMap::new(),
             pointer_window: None,
             avatar_boxes: HashMap::new(),
+            avatar_hover_bot: None,
             reduced_motion_system: false,
             avatar_done_until: HashMap::new(),
             avatar_blocked_until: HashMap::new(),

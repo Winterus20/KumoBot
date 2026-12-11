@@ -4,8 +4,11 @@
 use super::*;
 
 impl AppState {
-    /// Bots ticked live each poll: the selected bot, the busy bot and
-    /// every bot with a pending approval (deduped, selection first).
+    /// Bots ticked live each poll: the selected bot, the busy bot,
+    /// every bot with a pending approval, the bot whose avatar slot
+    /// the pointer hovers (MausBot hover-gaze: hovering wakes an idle
+    /// mascot), and any bot whose follow attention is still settling
+    /// back to rest (deduped, selection first).
     fn tick_target_bot_ids(&self) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         let push = |id: &str, out: &mut Vec<String>| {
@@ -26,13 +29,42 @@ impl AppState {
                 }
             }
         }
+        if let Some(id) = &self.avatar_hover_bot {
+            push(id, &mut out);
+        }
+        for (id, live) in &self.live_avatars {
+            if live.follow().attention > 0.002 {
+                push(id, &mut out);
+            }
+        }
         out
+    }
+
+    /// MausBot hover-gaze parity (PR #6689, POINTER_REACH = 2): the
+    /// hovered bot keeps following only while the window pointer
+    /// stays inside its slot box expanded by twice the slot size;
+    /// outside that (or no pointer / no known box) the hover clears
+    /// and the follow spring eases the look back to rest on later
+    /// ticks (the settling bot stays a tick target until it rests).
+    fn sync_avatar_hover(&mut self) {
+        let Some(id) = self.avatar_hover_bot.clone() else { return };
+        let keep = match (self.pointer_window, self.avatar_boxes.get(&id).copied()) {
+            (Some((x, y)), Some((left, top, w, h))) => {
+                let m = w.max(h) * 2.0;
+                x >= left - m && x <= left + w + m && y >= top - m && y <= top + h + m
+            }
+            _ => false,
+        };
+        if !keep {
+            self.avatar_hover_bot = None;
+        }
     }
 
     /// Advance live avatars one poll step. Called from poll_app only
     /// (never from view): view reads live_poses as-is. Ticks the selected
-    /// bot, the busy bot and bots with pending approvals; pointer gaze
-    /// applies to the selected bot only (root + slot handlers in
+    /// bot, the busy bot, bots with pending approvals and the
+    /// pointer-hovered bot; pointer gaze applies to the selected bot
+    /// and the hovered bot (root + slot handlers in
     /// main::view / bot_list::avatar_slot_pose store the window pointer
     /// and per-bot boxes; cleared when either is unknown). A
     /// Thinking/Working -> Idle edge stamps a 4 s Done pulse
@@ -44,6 +76,7 @@ impl AppState {
 
         let dt = (now_secs - self.last_poll_secs).clamp(0.0, 0.1);
         self.last_poll_secs = now_secs;
+        self.sync_avatar_hover();
         self.sync_reduced_motion_from_view();
         self.sync_photo_cache();
         let reduced = self.effective_reduced_motion();
@@ -77,7 +110,9 @@ impl AppState {
                 crate::avatar::live::LiveAvatar::new_for_bot(&bot_id, &def.id, mood, now_secs)
             });
             live.reduced_motion = reduced;
-            if self.selected_bot.as_deref() == Some(bot_id.as_str()) {
+            let follows_pointer = self.selected_bot.as_deref() == Some(bot_id.as_str())
+                || self.avatar_hover_bot.as_deref() == Some(bot_id.as_str());
+            if follows_pointer {
                 match (self.pointer_window, self.avatar_boxes.get(&bot_id).copied()) {
                     (Some(pointer), Some(box_)) => {
                         let gaze = live.gaze_for_pointer(&def, pointer, box_);
@@ -99,6 +134,12 @@ impl AppState {
             self.live_poses.insert(bot_id.clone(), pose);
             self.live_avatars.insert(bot_id, live);
             any_changed = any_changed || changed;
+        }
+        // While an avatar is hovered the frame loop stays awake
+        // (MausBot wakes its mascot on hover): blink/breath need
+        // frames even with the pointer still.
+        if !reduced && self.avatar_hover_bot.is_some() && self.pointer_window.is_some() {
+            any_changed = true;
         }
         any_changed
     }
