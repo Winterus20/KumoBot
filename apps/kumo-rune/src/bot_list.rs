@@ -16,7 +16,7 @@ use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_WIDTH, FOCUS_RING_OFF
 
 mod slots;
 
-pub use slots::{avatar_slot, avatar_slot_pose, bot_avatar_state, tick_live_avatar};
+pub use slots::{avatar_slot_pose, bot_avatar_state, tick_live_avatar};
 #[allow(unused_imports)]
 pub use slots::avatar_slot_live;
 
@@ -29,19 +29,9 @@ fn bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
         with_alpha(theme.text, 0.0)
     };
     let pending = s.pending_approval_count(Some(&bot.id));
-    let busy = s.is_bot_busy(&bot.id);
-    let mut preview = s.last_preview(&bot.id);
-    if busy && !preview.is_empty() {
-        preview = format!("{preview} · çalışıyor");
-    }
-    if preview.is_empty() && busy {
-        preview = "çalışıyor…".to_string();
-    }
+    // Single-line row (user call 2026-12-11): name only — no last-message
+    // preview, no clock. Busy state rides the avatar's own animation.
     let mut right = col().gap(4.0);
-    let time = s.last_time_label(&bot.id);
-    if !time.is_empty() {
-        right = right.child(text(time).font(ts::CAPTION).color(theme.text_faint));
-    }
     if pending > 0 {
         right = right.child(
             el()
@@ -95,31 +85,24 @@ fn bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
                 st.bot_drawer_open = false;
             }
         })
-        .child(avatar_slot_pose(bot, s, theme, 32.0))
+        .child(avatar_slot_pose(bot, s, theme, 44.0))
         .child(
             col()
                 .grow(1.0)
                 // Taffy's automatic min-width (the truncated texts' own
                 // min-content) would hold this column at its widest line and
-                // push the time/approval column past the row fill onto the
+                // push the approval badge past the row fill onto the
                 // canvas; the explicit zero restores the shrink so the name
-                // and preview ellipsize inside the row instead.
+                // ellipsizes inside the row instead.
                 .min_w(0.0)
-                .gap(2.0)
-                .child(text(bot.name.clone()).font(ts::TITLE).color(theme.text).truncate())
-                .child(
-                    text(preview)
-                        .font(ts::LABEL)
-                        .color(theme.text_secondary)
-                        .truncate(),
-                ),
+                .child(text(bot.name.clone()).font(ts::TITLE).color(theme.text).truncate()),
         )
         .child(right)
         // Trailing disclosure chevron: invisible at rest, it fades in on the
         // row hover token while the row is hovered or keyboard-focused
         // (group_opacity/group_motion on the hover_group above); the down
         // glyph turns to point right, into the chat. It always reserves its
-        // 14pt box, so the reveal never reflows the time/badge column.
+        // 14pt box, so the reveal never reflows the badge column.
         .child(
             icon(&icons::CHEVRON_DOWN, 14.0)
                 .color(theme.text_faint)
@@ -418,3 +401,83 @@ pub fn drawer_overlay(s: &AppState, kit: &Kit, theme: &UiTheme, win_w: f32, win_
                 ),
         )
 }
+
+#[cfg(test)]
+mod avatar_hover_tests {
+    use super::*;
+    use rune::{Cx, Env, Runtime};
+    use std::sync::Arc;
+
+    fn list_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+        let theme = UiTheme::new(s.theme_pref.is_dark(cx.system_dark()));
+        let kit = Arc::new(theme.kit());
+        render(s, &kit, &theme)
+    }
+
+    fn test_bot() -> BotProfile {
+        BotProfile {
+            id: "bot-1".to_string(),
+            name: "Alpha".to_string(),
+            role: kumo_proto::BotRole::Primary,
+            provider: kumo_proto::ProviderKind::OpenAiCompat,
+            model: "demo-model".to_string(),
+            base_url: None,
+            provider_config: None,
+            system_prompt: String::new(),
+            is_primary: true,
+            enabled_plugins: Vec::new(),
+            max_delegation_depth: 1,
+            appearance: kumo_proto::BotAppearance {
+                body_id: "cloud".to_string(),
+                hue: None,
+                custom_color: None,
+                mood: None,
+                image_data_url: None,
+            },
+            created_at: "2026-12-09T09:00:00".to_string(),
+            updated_at: "2026-12-09T09:12:00".to_string(),
+        }
+    }
+
+    /// Pointer-level regression (user-verified miss): hovering an idle,
+    /// unselected bot's slot must feed box+hover through the real handler
+    /// (the still fallback slot used to drop the handler entirely), and
+    /// the hovered bot must then follow the pointer on tick.
+    #[test]
+    fn hover_over_slot_wakes_idle_bot_and_gaze_follows() {
+        let mut s = AppState::new();
+        s.bots.push(test_bot());
+        let mut rt = Runtime::new(s, list_view, (280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        let rect = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("avatar-live-bot-1"))
+            .expect("avatar slot laid out")
+            .rect;
+        let (cx, cy) = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        rt.pointer_move(cx, cy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.avatar_hover_bot.as_deref(),
+            Some("bot-1"),
+            "slot handler set hover"
+        );
+        let box_ = rt.state.avatar_boxes["bot-1"];
+        assert!(
+            (box_.2 - 44.0).abs() < 1.0 && (box_.3 - 44.0).abs() < 1.0,
+            "slot box {box_:?}"
+        );
+        // Pointer slides right inside the 2x reach. The harness Runtime
+        // carries no poll hook, so ticks are driven manually (Rune's own
+        // poll scheduling is core-tested); the window pointer feed is
+        // set here because this slim view has no root handler.
+        rt.state.pointer_window = Some((cx + 80.0, cy));
+        for i in 0..=20 {
+            rt.state.tick_live_avatars(40.0 + f64::from(i) * 0.05);
+        }
+        let pose = rt.state.live_poses["bot-1"];
+        assert!(pose.gaze_x > 0.2, "hovered idle bot gazes right: {}", pose.gaze_x);
+    }
+}
+

@@ -1,44 +1,5 @@
 use super::*;
 
-/// Avatar slot: calls the avatar line's still renderer
-/// (crate::avatar::render::bot_avatar_el). Body/color/mood resolution uses
-/// the avatar line's resolve_* helpers over BotAppearance fields.
-pub fn avatar_slot(bot: &BotProfile, s: &AppState, theme: &UiTheme, size: f32) -> El {
-    let body_id = if bot.appearance.body_id.is_empty() {
-        None
-    } else {
-        Some(bot.appearance.body_id.as_str())
-    };
-    let def = crate::avatar::definition::resolve_body(body_id);
-    let hue = bot.appearance.hue.map(|h| h as f32);
-    let rgb = crate::avatar::definition::resolve_body_color_ex(
-            bot.appearance.custom_color.as_deref(),
-            hue,
-            &def.id,
-            &bot.id,
-        );
-    if slot_has_photo(bot) {
-        if let Some(img) = s.photo_image(&bot.id) {
-            return el()
-                .key(format!("avatar-{}", bot.id))
-                .size(size, size)
-                .radius(radius::SHEET)
-                .pixels_fit(img.pixels(), rune::SurfaceFit::Fill);
-        }
-        return slot_photo_tile(bot, rgb, size, format!("avatar-{}", bot.id));
-    }
-    let mood = crate::avatar::definition::AvatarMood::resolve(bot.appearance.mood.as_deref());
-    let state = bot_avatar_state(bot, s);
-    el()
-        .key(format!("avatar-{}", bot.id))
-        .size(size, size)
-        // A squircle, not a circle: one radius token for every avatar size.
-        .radius(radius::SHEET)
-        .fill(theme.inset)
-        .center()
-        .child(crate::avatar::render::bot_avatar_el(&def, size, rgb, state, mood))
-}
-
 /// Interim photo stand-in (WP-F replaces it with the decoded image): a bot
 /// with a stored data URL shows its initial on the body color instead of
 /// the generated body.
@@ -105,17 +66,18 @@ pub fn avatar_slot_pose(bot: &BotProfile, s: &AppState, theme: &UiTheme, size: f
         }
         return slot_photo_tile(bot, rgb, size, format!("avatar-live-{}", bot.id));
     }
-    let Some(pose) = s.live_poses.get(&bot.id) else {
-        return avatar_slot(bot, s, theme, size);
-    };
-    let pose = *pose;
-    // Reduced motion: render the still pose (no animated marks/blink) even
-    // though a live pose exists; the tick also freezes LiveAvatar poses.
-    let body = if s.effective_reduced_motion() {
-        let mood = crate::avatar::definition::AvatarMood::resolve(bot.appearance.mood.as_deref());
-        crate::avatar::render::bot_avatar_el(&def, size, rgb, bot_avatar_state(bot, s), mood)
-    } else {
-        crate::avatar::render::bot_avatar_live_el(&def, size, rgb, &pose, s.last_poll_secs, false)
+    // No live pose yet (idle, unselected bot) or reduced motion: render
+    // the still frame in this same slot el so the pointer handler below
+    // still reports hover+box — falling back to avatar_slot drops the
+    // handler, and an idle bot could then never wake on hover.
+    let body = match s.live_poses.get(&bot.id) {
+        Some(pose) if !s.effective_reduced_motion() => {
+            crate::avatar::render::bot_avatar_live_el(&def, size, rgb, pose, s.last_poll_secs, false)
+        }
+        _ => {
+            let mood = crate::avatar::definition::AvatarMood::resolve(bot.appearance.mood.as_deref());
+            crate::avatar::render::bot_avatar_el(&def, size, rgb, bot_avatar_state(bot, s), mood)
+        }
     };
     el()
         .key(format!("avatar-live-{}", bot.id))

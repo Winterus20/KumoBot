@@ -63,7 +63,7 @@ Dikey ikon rayı, pencerenin en solunda, Mica malzemenin üzerinde durur. Üstte
 - Üstte arama alanı: solda arama ikonu, yer tutucu metni örnek kalıpla biter ("Bot ara…"). Arama bot adı ve son mesaj metninde çalışır; sonuçsuz durumda tek satır boş durum ve "Aramayı temizle" düğmesi görünür.
 - Arama altında birincil "Yeni sohbet" hapı tam genişliktedir.
 - Bölüm başlıkları küçük ve sessizdir: "Botlar" ve "Araçlar". Başlıklar süs değildir; satırların ait olduğu grubu söyler.
-- Bot satırı iki satırlıdır ve 52px yüksekliktedir: solda 32px canlı avatar kabı, ortada bot adı (yarı kalın, tek satır kesme) ve altında son mesaj önizlemesi (ikincil metin, tek satır kesme), sağda saat (tabular rakamlarla) ve varsa onay ya da okunmamış rozeti.
+- Bot satırı tek satırlıdır ve 52px yüksekliktedir: solda 44px canlı avatar kabı ve ortada bot adı (yarı kalın, tek satır kesme); sağda varsa onay rozeti. Son mesaj önizlemesi ve saat gösterilmez (kullanıcı kararı 2026-12-11).
 - Çalışmakta olan botun satırında avatar kabının yanında küçük çalışan göstergesi görünür. Renk tek başına durum bildirmez; göstergenin yanında metin karşılığı da satır önizlemesinde yer tutar.
 - Botun altında thread satırları girintili durur: "Ana" rozetli ana konuşma ve yan sohbet satırları. Seçili thread aynı seçili dolgusunu alır.
 - Satır eylemleri: temizle, ikon düğmesiyle açılır ve her zaman onay ister. Doğrudan silme yoktur; onay küçük bir diyalog kartında, yıkıcı düğme danger rengiyle ve fiili açık yazar ("Konuşmayı temizle").
@@ -138,7 +138,7 @@ Panel kalıcı bir üçüncü kolon değildir; işe özel açılan bir yuvadır.
 
 ### 3.10 Canlı avatar yerleşimi
 
-Avatar, BotList satırında 32px, header bot hapında 28px ve boş durumda 64px kapta görünür. Kabın kendisi bu tasarım hattının konusudur; içindeki göz ve mood davranışı avatar hattının konusudur (yazma alanı apps/kumo-rune/src/avatar). Tasarım hattı avatarın içini tanımlamaz.
+Avatar, BotList satırında 44px, header bot hapında 28px ve boş durumda 64px kapta görünür. Kabın kendisi bu tasarım hattının konusudur; içindeki göz ve mood davranışı avatar hattının konusudur (yazma alanı apps/kumo-rune/src/avatar). Tasarım hattı avatarın içini tanımlamaz.
 
 - Durağan yedek: canlı motor eşdeğeri bulunamazsa aynı kaplarda durağan SVG yolu gösterilir ve fark listesi §4 kabulü gereği rapora yazılır. Kap ölçüleri her iki durumda da aynıdır; sohbet yerleşimi avatar motoruna bağımlı değişmez.
 - Avatarın hareketi konuşmanın odak bandında değildir. Azaltılmış hareket açıkken avatar devinimsiz son duruşunda kalır.

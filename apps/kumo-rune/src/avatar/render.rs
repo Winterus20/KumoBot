@@ -12,9 +12,14 @@ use crate::avatar::marks;
 use crate::avatar::ribbons;
 use crate::avatar::motion::{compute_pose, AvatarState, Pose, PoseInput};
 
-/// Max gaze travel at scale 1 (vendor validate.ts GAZE_X / GAZE_Y).
-const GAZE_X: f32 = 1.5;
-const GAZE_Y: f32 = 1.1;
+/// Max gaze travel in viewBox units at scale 1. The vendor cap
+/// (validate.ts 1.5/1.1) rides a 3D volume turn this flat port does
+/// not have: at 28-44px slots the eyes moved under a pixel and the
+/// follow read as frozen (user-verified). MausBot's CursorAvatar
+/// travels far wider; 6.0/3.5 puts full-gaze travel at ~2-3px on
+/// small slots (LOD multiplies on top), clamped inside the box.
+const GAZE_X: f32 = 6.0;
+const GAZE_Y: f32 = 3.5;
 const EYE_W: f32 = 4.0;
 const EYE_H: f32 = 11.0;
 /// Lift units -> viewBox units for the face features (no Shape transform
@@ -60,9 +65,9 @@ fn eye_spots_sized(def: &AvatarDefinition, pose: &Pose, lod: f32) -> [EyeSpot; 2
     let s = def.eyes.scale * if lod.is_finite() && lod > 0.0 { lod } else { 1.0 };
     let w = EYE_W * s;
     let h = EYE_H * s;
-    let dx = pose.gaze_x * GAZE_X * s;
-    let dy = pose.gaze_y * GAZE_Y * s;
     let centers = def.eye_centers();
+    let dx = (pose.gaze_x * GAZE_X * s).clamp(10.0 - centers[0][0], 90.0 - centers[1][0]);
+    let dy = (pose.gaze_y * GAZE_Y * s).clamp(8.0 - centers[0][1], 92.0 - centers[0][1]);
     let lift = lift_dy(pose);
     let mk = |c: Pt, squint: f32| {
         let open = h * (1.0 - pose.blink.clamp(0.0, 1.0)) * (1.0 - 0.55 * squint.clamp(0.0, 1.0));
@@ -226,6 +231,23 @@ mod tests {
         assert!((small[0].h / base[0].h - 1.5).abs() < 1e-6);
         assert_eq!(small[0].x, base[0].x, "centres (no gaze) unchanged by LOD");
     }
+    #[test]
+    fn gaze_travel_is_visible_and_stays_in_box() {
+        let def = fallback_cloud();
+        let rest = eye_spots_sized(&def, &Pose::default(), 1.0);
+        let full = eye_spots_sized(&def, &Pose { gaze_x: 1.0, gaze_y: 1.0, ..Pose::default() }, 1.0);
+        assert!(
+            full[0].x - rest[0].x > 4.0,
+            "full gaze travels {} units (28px slot: ~2px min)",
+            full[0].x - rest[0].x
+        );
+        assert!(full[0].y - rest[0].y > 2.0, "vertical travel {}", full[0].y - rest[0].y);
+        let back = eye_spots_sized(&def, &Pose { gaze_x: -1.0, gaze_y: -1.0, ..Pose::default() }, 1.5);
+        for spot in full.iter().chain(back.iter()) {
+            assert!(spot.x > 5.0 && spot.x < 95.0 && spot.y > 3.0 && spot.y < 97.0, "eye stays in box: {spot:?}");
+        }
+    }
+
     #[test]
     fn render_smoke_still_and_live_every_state() {
         let def = fallback_cloud();
