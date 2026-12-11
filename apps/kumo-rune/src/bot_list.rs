@@ -472,12 +472,12 @@ mod avatar_hover_tests {
         // carries no poll hook, so ticks are driven manually (Rune's own
         // poll scheduling is core-tested); the window pointer feed is
         // set here because this slim view has no root handler.
-        rt.state.pointer_window = Some((cx + 80.0, cy));
+        rt.state.pointer_window = Some((cx + 24.0, cy));
         for i in 0..=20 {
             rt.state.tick_live_avatars(40.0 + f64::from(i) * 0.05);
         }
         let pose = rt.state.live_poses["bot-1"];
-        assert!(pose.gaze_x > 0.2, "hovered idle bot gazes right: {}", pose.gaze_x);
+        assert!(pose.gaze_x > 0.15, "hovered idle bot gazes right: {}", pose.gaze_x);
     }
 }
 

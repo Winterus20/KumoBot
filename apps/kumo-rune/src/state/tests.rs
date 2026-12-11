@@ -930,16 +930,16 @@ fn tick_covers_busy_and_approval_bots() {
 fn hovered_idle_bot_ticks_and_follows_pointer() {
     let mut s = avatar_test_state();
     // bot-2 idle, not selected/busy: only the hover wakes it.
-    s.avatar_boxes.insert("bot-2".to_string(), (100.0, 100.0, 32.0, 32.0));
+    s.avatar_boxes.insert("bot-2".to_string(), (100.0, 100.0, 52.0, 52.0));
     s.avatar_hover_bot = Some("bot-2".to_string());
-    s.pointer_window = Some((190.0, 116.0));
+    s.pointer_window = Some((150.0, 126.0));
     s.tick_live_avatars(40.0);
     assert!(s.live_poses.contains_key("bot-2"), "hovered idle bot ticked");
     for i in 1..=20 {
         s.tick_live_avatars(40.0 + f64::from(i) * 0.05);
     }
     let pose = s.live_poses["bot-2"];
-    assert!(pose.gaze_x > 0.25, "gaze follows pointer right: {}", pose.gaze_x);
+    assert!(pose.gaze_x > 0.15, "gaze follows pointer right: {}", pose.gaze_x);
     assert!(
         pose.gaze_y.abs() < 0.35,
         "pointer level with the eyes: {}",
@@ -950,9 +950,9 @@ fn hovered_idle_bot_ticks_and_follows_pointer() {
 #[test]
 fn pointer_leaving_reach_clears_hover_and_eases_back() {
     let mut s = avatar_test_state();
-    s.avatar_boxes.insert("bot-2".to_string(), (100.0, 100.0, 32.0, 32.0));
+    s.avatar_boxes.insert("bot-2".to_string(), (100.0, 100.0, 52.0, 52.0));
     s.avatar_hover_bot = Some("bot-2".to_string());
-    s.pointer_window = Some((190.0, 116.0));
+    s.pointer_window = Some((150.0, 126.0));
     for i in 0..=20 {
         s.tick_live_avatars(40.0 + f64::from(i) * 0.05);
     }
@@ -984,7 +984,7 @@ fn appearance_tab_selected_bot_follows_pointer() {
     let mut s = avatar_test_state();
     s.appearance_bot_id = Some("bot-1".to_string());
     s.avatar_boxes.insert("bot-1".to_string(), (100.0, 100.0, 104.0, 104.0));
-    s.pointer_window = Some((260.0, 152.0));
+    s.pointer_window = Some((200.0, 148.0));
     for i in 0..=20 {
         s.tick_live_avatars(40.0 + f64::from(i) * 0.05);
     }

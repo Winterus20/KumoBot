@@ -40,17 +40,18 @@ impl AppState {
         out
     }
 
-    /// MausBot hover-gaze parity (PR #6689, POINTER_REACH = 2): the
-    /// hovered bot keeps following only while the window pointer
-    /// stays inside its slot box expanded by twice the slot size;
-    /// outside that (or no pointer / no known box) the hover clears
-    /// and the follow spring eases the look back to rest on later
-    /// ticks (the settling bot stays a tick target until it rests).
+    /// Strict on-avatar follow (user call 2026-12-11): the hovered
+    /// bot keeps following only while the window pointer is over its
+    /// slot box (+8pt tolerance). The MausBot 2x reach zone made the
+    /// avatar track the pointer from anywhere in the panel. Outside
+    /// the box (or no pointer / no known box) the hover clears and
+    /// the follow spring eases the look back to rest on later ticks
+    /// (the settling bot stays a tick target until it rests).
     fn sync_avatar_hover(&mut self) {
         let Some(id) = self.avatar_hover_bot.clone() else { return };
         let keep = match (self.pointer_window, self.avatar_boxes.get(&id).copied()) {
             (Some((x, y)), Some((left, top, w, h))) => {
-                let m = w.max(h) * 2.0;
+                let m = 8.0;
                 x >= left - m && x <= left + w + m && y >= top - m && y <= top + h + m
             }
             _ => false,
@@ -116,8 +117,15 @@ impl AppState {
             // appearance_bot_id while the editor is open; user call
             // 2026-12-11): the chat/header avatars never move, and an
             // unhovered Idle bot rests still instead of wandering.
-            let follows_pointer = self.avatar_hover_bot.as_deref() == Some(bot_id.as_str())
-                || self.appearance_bot_id.as_deref() == Some(bot_id.as_str());
+            let appearance_follow = self.appearance_bot_id.as_deref() == Some(bot_id.as_str())
+                && match (self.pointer_window, self.avatar_boxes.get(&bot_id).copied()) {
+                    (Some((x, y)), Some((l, t, w, h))) => {
+                        x >= l - 8.0 && x <= l + w + 8.0 && y >= t - 8.0 && y <= t + h + 8.0
+                    }
+                    _ => false,
+                };
+            let follows_pointer =
+                self.avatar_hover_bot.as_deref() == Some(bot_id.as_str()) || appearance_follow;
             live.idle_rest = effective_state == crate::avatar::motion::AvatarState::Idle
                 && !follows_pointer;
             if follows_pointer {
