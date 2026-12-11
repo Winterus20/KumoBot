@@ -5,8 +5,8 @@ Tüm ajanlar için tek bağlayıcı kural kaynağıdır. Uzun vadeli hafıza `br
 **Proje Aşaması:** v0.1 MVP çekirdeği (`9181464`) üzerine çoklu-provider kataloğu, modüler crate yapısı (2026-12-09) ve native Rune geçişi (2026-12-10) uygulandı; uygulama **pre-alpha** düzeyindedir (henüz alpha değil, ağır geliştirme altında, kararlılık garantisi yok); güncel durum için [brain/state.md](brain/state.md) esas alınır.
 
 ## Oturum Başı Okuma Rotası (30 sn)
-1. [brain/state.md](brain/state.md) — aktif faz, doğrulama durumu, açık kararlar. Her işe başlamadan önce `git fetch` + `git status` ile local↔GitHub senkronunu doğrula; ahead/behind veya beklenmedik kirli ağaç varsa işe başlamadan önce bildir.
-2. [brain/index.md](brain/index.md) — tüm ADR, spec, araştırma ve günlük kayıtları.
+1. [brain/state.md](brain/state.md) — aktif faz, doğrulama durumu, açık kararlar (≤20 KB bütçe; aşılırsa eski maddeler `brain/archive/` altına taşınır, changelog maddesi eklenmez). Her işe başlamadan önce `git fetch` + `git status` ile local↔GitHub senkronunu doğrula; ahead/behind veya beklenmedik kirli ağaç varsa işe başlamadan önce bildir.
+2. [brain/index.md](brain/index.md) — **tam metni okuma**; yalnız görevle ilgili bölümü ara/outline ile aç (üretilmiş tablolar `scripts/brain-index.ps1` ile yenilenir).
 3. `AGENTS.md` — bağlayıcı kurallar ve teslim kriterleri (bu dosya).
 4. [brain/lessons.md](brain/lessons.md) — tekrar edilmemesi gereken dersler.
 5. Yalnızca görevle ilgili `brain/decisions/`, `brain/specs/` ve `brain/research/` dosyaları.
@@ -65,7 +65,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 - **Sistem (C paketi, uygulanmadı — kullanıcı/admin):** Defender istisnası veya Dev Drive; ayrı kayıt `brain/log/2026-12-10-derleme-hizi-arastirmasi.md`.
 
 ## Çalışma Sınırları (3-Tier Boundaries)
-- **Always do:** Oturum başında `brain/state.md` oku; sonunda `brain/state.md` güncelle, `brain/log/YYYY-MM-DD-<konu>.md` ekle ve `brain/index.md` tazele. Yeni hata/mimari dersi `brain/lessons.md` sonuna ekle. Epistemik sınırı koru; dış iddialarda birincil kaynak URL/dosya yolu ver.
+- **Always do:** Oturum başında `brain/state.md` oku; sonunda `brain/state.md` güncelle, `brain/log/YYYY-MM-DD-<konu>.md` ekle ve `scripts/brain-index.ps1` koşarak `brain/index.md` tazele (elle tablo tutma). `brain/state.md` ≤20 KB ve `brain/index.md` ≤15 KB bütçesini koru; aşılırsa eski içeriği aynı oturumda `brain/archive/` altına aynen taşı. Yeni hata/mimari dersi `brain/lessons.md` sonuna ekle. Epistemik sınırı koru; dış iddialarda birincil kaynak URL/dosya yolu ver.
 - **Ask first:** Yeni workspace crate'i veya harici bağımlılık ekleme; `brain/decisions/` altına `status: accepted` ADR yazma veya mevcut kararı supersede etme; kırıcı `kumo-proto` API değişikliği veya `AGENTS.md` kapsam genişletmesi.
 - **Never do:** `brain/decisions/` ve `brain/log/` dosyalarını geriye dönük değiştirme/silme (append-only); çalıştırılmamış testi geçti diye raporlama; `AGENTS.md`'yi şişirme — yeni kural eklerken özlülüğü koru (eskisini güncelle/sadeleştir); sert satır sınırı yok.
 
@@ -73,7 +73,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 - [ ] Değişiklik kapsam içinde tamamlandı ve tasarım/kod gerçekliği çarpıtılmadı.
 - [ ] İlgili teknik doğrulamalar çalıştırıldı (yerel: hedefli tek-crate check/test, script testleri, kumod smoke'u; hüküm: CI koşusu; belge-only ise link/`git status` kontrolü).
 - [ ] `brain/state.md` güncel durumu yansıtıyor.
-- [ ] `brain/log/YYYY-MM-DD-<konu>.md` eklendi ve `brain/index.md` güncellendi.
+- [ ] `brain/log/YYYY-MM-DD-<konu>.md` eklendi, `scripts/brain-index.ps1` koşuldu, `brain/state.md` ≤20 KB / `brain/index.md` ≤15 KB bütçesi içinde.
 
 ## Hızlı Harita
 - [README.md](README.md) · [docs/11-mvp-implementation-plan.md](docs/11-mvp-implementation-plan.md) · [brain/state.md](brain/state.md) · [brain/index.md](brain/index.md) · [brain/README.md](brain/README.md)
