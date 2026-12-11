@@ -11,6 +11,7 @@
 
 <p align="center">
   <a href="./LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue.svg" alt="License: MIT"></a>
+  <a href="https://github.com/Winterus20/KumoBot/actions/workflows/ci.yml"><img src="https://github.com/Winterus20/KumoBot/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/version-0.1.0-blue.svg" alt="Version: 0.1.0">
   <img src="https://img.shields.io/badge/edition-2021-informational.svg" alt="Rust edition 2021">
   <img src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20Web%20(wasm)-lightgrey.svg" alt="Platforms: Windows, Linux, Web (wasm)">

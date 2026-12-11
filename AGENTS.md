@@ -37,6 +37,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 ## Derleme/Test Hızı (ajan kuralları)
 - **Önce dara:** Düzenleme döngüsünde `-Fast -Package <crate>` (yalnız check); commit öncesi `-Medium` (check+test); tam kapı (`check.ps1` varsayılanı: test+clippy+drift) yalnız push/teslim öncesi.
 - **Test koşucusu:** `cargo nextest run -p <crate>` varsayılan (paralel, yavaş-test raporu `.config/nextest.toml`); **doctestler nextest'te koşmaz** → `cargo test -p kumo-proto` ayrıca.
+- **CI:** Push/PR'da GitHub Actions koşar (Linux: `cargo test --workspace` + clippy + generated drift; wasm32'de `kumo-rune` check) — kırmızı CI ile merge yok; koşuyu `gh run list` ile izle.
 - **İzleme:** Editörde `bacon [check|test|clippy]` (`bacon.toml`); manuel komut beklemeden hata/test sonucu.
 - **Erken patlatma:** Aynı anda yalnız **bir** cargo derlemesi; kuyruk (`Blocking waiting for file lock`) görürsen bekle, paralel cargo başlatma. `kumo-client`/`kumo-rune` derlemeleri `target/.cargo-lock`'ta seri.
 - **İncremental disiplini:** `kumo-proto`'ya `mtime` dokunuşu bile tüm workspace test binary'lerini yeniden linkler (ölçüldü: 60,1 sn → şimdi 27,8 sn); DS'yu yalnız alan değişince derle, ayrıca `cargo` komutunu tekrar koşmada ısrar etme.
