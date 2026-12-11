@@ -197,16 +197,17 @@ pub fn bot_avatar_state(bot: &BotProfile, s: &AppState) -> AvatarState {
 /// AppState::tick_live_avatars (poll), which first maps the stored window
 /// pointer + this bot's avatar slot box (reported by the slot's
 /// on_pointer_move_local handler in avatar_slot_pose) through
-/// LiveAvatar::gaze_for_pointer + set_pointer_gaze.
+/// LiveAvatar::gaze_for_pointer + set_pointer_gaze. State and mood arrive
+/// precomputed so the poll path needs no BotProfile borrow (or clone) held
+/// across its map mutations.
 pub fn tick_live_avatar(
     live: &mut LiveAvatar,
-    bot: &BotProfile,
-    s: &AppState,
+    state: AvatarState,
+    mood: crate::avatar::definition::AvatarMood,
     now_secs: f64,
     dt_secs: f32,
 ) -> Pose {
-    let mood = AvatarMood::resolve(bot.appearance.mood.as_deref());
-    live.transition_to(bot_avatar_state(bot, s), mood, now_secs);
+    live.transition_to(state, mood, now_secs);
     live.step(dt_secs, now_secs)
 }
 
@@ -234,7 +235,8 @@ pub fn avatar_slot_live(
             &def.id,
             &bot.id,
         );
-    let pose = tick_live_avatar(live, bot, s, now_secs, dt_secs);
+    let mood = crate::avatar::definition::AvatarMood::resolve(bot.appearance.mood.as_deref());
+    let pose = tick_live_avatar(live, bot_avatar_state(bot, s), mood, now_secs, dt_secs);
     el()
         .key(format!("avatar-live-{}", bot.id))
         .size(size, size)

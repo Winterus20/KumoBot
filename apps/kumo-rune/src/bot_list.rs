@@ -6,7 +6,6 @@ use kumo_proto::BotProfile;
 use rune::{col, el, icon, row, text, El, Side, SystemMaterial, Transition};
 use rune_kit::{Button, ButtonVariant, Kit, TextInput};
 
-use crate::avatar::definition::AvatarMood;
 use crate::avatar::live::LiveAvatar;
 use crate::avatar::motion::{AvatarState, Pose};
 use crate::icons;

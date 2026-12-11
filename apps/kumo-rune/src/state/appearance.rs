@@ -153,29 +153,42 @@ impl AppState {
     /// avatar size; undecodable URLs simply never enter the cache and the
     /// slot falls back to the initial tile.
     pub fn sync_photo_cache(&mut self) {
-        let urls: Vec<(String, String)> = self
+        // Fast path first, without cloning data URLs: a poll tick used to copy
+        // every bot's full image_data_url (potentially hundreds of KB) into a
+        // Vec just to compare lengths. Retain by (id, length) on references;
+        // only stale entries pay the clone + decode below.
+        self.photo_images.retain(|id, (len, _)| {
+            self.bots.iter().any(|b| {
+                &b.id == id
+                    && b.appearance
+                        .image_data_url
+                        .as_deref()
+                        .filter(|u| !u.trim().is_empty())
+                        .is_some_and(|u| u.len() == *len)
+            })
+        });
+        let stale: Vec<(String, String)> = self
             .bots
             .iter()
             .filter_map(|b| {
-                b.appearance
+                let url = b
+                    .appearance
                     .image_data_url
                     .as_deref()
-                    .filter(|u| !u.trim().is_empty())
-                    .map(|u| (b.id.clone(), u.to_string()))
+                    .filter(|u| !u.trim().is_empty())?;
+                let fresh = self
+                    .photo_images
+                    .get(&b.id)
+                    .map(|(len, _)| *len == url.len())
+                    .unwrap_or(false);
+                if fresh {
+                    None
+                } else {
+                    Some((b.id.clone(), url.to_string()))
+                }
             })
             .collect();
-        self.photo_images.retain(|id, (len, _)| {
-            urls.iter().any(|(bid, u)| bid == id && u.len() == *len)
-        });
-        for (bot_id, url) in urls {
-            let fresh = self
-                .photo_images
-                .get(&bot_id)
-                .map(|(len, _)| *len == url.len())
-                .unwrap_or(false);
-            if fresh {
-                continue;
-            }
+        for (bot_id, url) in stale {
             if self.photo_cache.is_none() {
                 self.photo_cache = Some(crate::avatar::photo::new_cache());
             }

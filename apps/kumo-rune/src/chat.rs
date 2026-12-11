@@ -125,15 +125,22 @@ pub fn column(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme, narrow: bool, main_
     // While the panel grip is held its width changes every frame; the layout
     // spring would trail the pointer by its response time, so it is dropped for
     // the duration of the drag and returns on release (AppState::panel_resizing).
+    // The subtree springs on mot::panel() rather than the inherited root spring
+    // so the layout travel and the panel's own move_edge entrance below ride
+    // ONE curve: on two springs the chat edge and the panel edge drift apart
+    // mid-flight (a gap/overlap wedge), which reads as judder even at a
+    // perfect frame rate. Enter and exit keep the same spring for the same
+    // reason; the usual exit-shortening would reopen the wedge on close.
     if !s.panel_resizing {
-        root = root.animate_layout();
+        root = root.animate_layout().motion(mot::panel());
     }
     root = root.child(main);
     if panel_open {
         root = root.child(
             // `mot::panel()` (0.34 s, no bounce) rather than the OPEN spring: the
             // panel on a bouncy spring overshoots its rest by 13.7 pt (gate:
-            // `overshoot` on `right-panel`).
+            // `overshoot` on `right-panel`). Same spring the chat-column root
+            // carries above, so the slide and the layout travel stay flush.
             right_panel(s, kit, theme, panel_w, false, main_width).transition(
                 Transition::move_edge(Edge::Trailing)
                     .combined(Transition::opacity())

@@ -90,30 +90,45 @@ impl AppState {
             !reduced && self.avatar_hover_bot.is_some() && self.pointer_window.is_some();
         let mut any_changed = false;
         for bot_id in self.tick_target_bot_ids() {
-            let Some(bot) = self.bots.iter().find(|b| b.id == bot_id).cloned() else {
+            // Phase 1: derive state/mood/body from borrowed facts, in scopes
+            // that drop the borrow before any map mutation. The poll used to
+            // clone the whole BotProfile per tick target (photo data URLs
+            // included) just to free the borrow for the inserts below.
+            let Some(computed) = self
+                .bots
+                .iter()
+                .find(|b| b.id == bot_id)
+                .map(|bot| crate::bot_list::bot_avatar_state(bot, self))
+            else {
                 continue;
             };
             // Done pulse on the busy -> idle edge; re-derive so this
             // frame already renders Done.
-            let computed = crate::bot_list::bot_avatar_state(&bot, self);
             let prev_state = self.avatar_last_state.get(&bot_id).copied();
             let effective_state = if avatar_done_pulse(prev_state, computed) {
                 self.avatar_done_until.insert(bot_id.clone(), now_secs + 4.0);
-                crate::bot_list::bot_avatar_state(&bot, self)
+                self.bots
+                    .iter()
+                    .find(|b| b.id == bot_id)
+                    .map_or(computed, |bot| crate::bot_list::bot_avatar_state(bot, self))
             } else {
                 computed
             };
             self.avatar_last_state.insert(bot_id.clone(), effective_state);
-            let body_id = if bot.appearance.body_id.is_empty() {
-                None
-            } else {
-                Some(bot.appearance.body_id.as_str())
+            let (body_id, mood) = match self.bots.iter().find(|b| b.id == bot_id) {
+                Some(bot) => {
+                    let body_id = if bot.appearance.body_id.is_empty() {
+                        None
+                    } else {
+                        Some(bot.appearance.body_id.clone())
+                    };
+                    (body_id, AvatarMood::resolve(bot.appearance.mood.as_deref()))
+                }
+                None => continue,
             };
-            let def = crate::avatar::definition::resolve_body(body_id);
-            let mood = AvatarMood::resolve(bot.appearance.mood.as_deref());
-            // Take the avatar out so tick_live_avatar can read &AppState
-            // facts (bot_avatar_state) without a borrow conflict, then
-            // put it back. Seed is per bot+body (WP-B new_for_bot contract).
+            let def = crate::avatar::definition::resolve_body(body_id.as_deref());
+            // Take the avatar out to step it locally, then put it back.
+            // Seed is per bot+body (WP-B new_for_bot contract).
             let mut live = self.live_avatars.remove(&bot_id).unwrap_or_else(|| {
                 crate::avatar::live::LiveAvatar::new_for_bot(&bot_id, &def.id, mood, now_secs)
             });
@@ -151,8 +166,13 @@ impl AppState {
                 live.clear_pointer();
             }
             let prev_pose = self.live_poses.get(&bot_id).copied();
-            let pose =
-                crate::bot_list::tick_live_avatar(&mut live, &bot, self, now_secs, dt as f32);
+            let pose = crate::bot_list::tick_live_avatar(
+                &mut live,
+                effective_state,
+                mood,
+                now_secs,
+                dt as f32,
+            );
             let changed = live.is_blending()
                 || match &prev_pose {
                     None => true,
