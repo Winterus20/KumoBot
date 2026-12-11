@@ -17,7 +17,7 @@ use rune::time::Instant;
 
 use kumo_proto::{
     AcpPreset, ApprovalDecision, ApprovalRequest, ApprovalStatus, ArchivedBotSummary, AttachmentDto,
-    BotAppearance, BotDeleteMode, BotProfile, BotRole,
+    BotAppearance, BotDeleteMode, BotProfile, BotRole, CreateBotRequest,
     EventEnvelope, EventKind, HealthResponse, McpServerSummary, MessageDto, MessageRole, PluginLogEntry, PluginPermissions,
     PluginStatus, PluginSummary, ProviderConfig, ProviderKind, UiActionResponse, UiBadgeTone, UiBlock,
     ProviderUsageSummary, QuotaSummary, QuotaWindowSummary, TelemetrySummary, UiFormField,
@@ -31,6 +31,9 @@ use crate::avatar::motion::AvatarState;
 use tokio::sync::mpsc::UnboundedSender;
 
 mod appearance;
+mod bot_create;
+
+pub(crate) use bot_create::bot_create_key;
 mod bot_edit;
 mod catalog;
 mod chat;
@@ -52,7 +55,7 @@ pub use helpers::{
     model_search_matches, panel_form_key, pose_changed, time_label,
 };
 pub use types::{
-    BotEditState, BulkRestore, ChatMsg, ClientEvent, ConnectionStatus,
+    BotCreateState, BotEditState, BulkRestore, ChatMsg, ClientEvent, ConnectionStatus,
     DraftAttachStatus, DraftAttachment, DraftSource, FailedSend, HeaderEffort,
     HeaderModelGroup, PaletteAction, PaletteItem, PluginLogLevelFilter,
     ProviderViewFilter, QueuedDraft, RailTab, ThemePref, TimelineItem, ToolLine,
@@ -288,6 +291,9 @@ pub struct AppState {
     // bot change; archived list for the Settings archive section is loaded
     // once via ensure_settings_loaded (archived_requested guard).
     pub bot_edit: BotEditState,
+    /// "Yeni Bot" create-form draft (bot list header button opens it;
+    /// the form replaces the chat pane while open).
+    pub bot_create: BotCreateState,
     pub archived_bots: Vec<ArchivedBotSummary>,
     pub archived_requested: bool,
     pub bot_delete_inflight: bool,

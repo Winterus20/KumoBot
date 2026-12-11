@@ -958,3 +958,47 @@ fn pose_changed_epsilon_covers_new_fields() {
     d.lift = 0.01;
     assert!(pose_changed(&a, &d));
 }
+
+#[test]
+fn bot_create_submit_requires_name_and_model() {
+    let mut s = avatar_test_state();
+    s.open_bot_create();
+    assert!(s.bot_create.open);
+    assert!(!s.submit_bot_create());
+    assert!(s.bot_create.field_errors.contains_key("name"));
+    assert!(s.bot_create.field_errors.contains_key("model"));
+    assert!(!s.bot_create.submitting);
+    assert!(s.bot_create.open, "form stays open on validation failure");
+}
+
+#[test]
+fn bot_create_submit_validates_base_url_and_guards_double_submit() {
+    let mut s = avatar_test_state();
+    s.open_bot_create();
+    s.bot_create_text("name", "Asistanım".to_string());
+    s.bot_create_text("model", "gpt-4o-mini".to_string());
+    s.bot_create_text("base_url", "api.example.com".to_string());
+    assert!(!s.submit_bot_create(), "scheme-less base URL is rejected");
+    assert!(s.bot_create.field_errors.contains_key("base_url"));
+    assert!(!s.bot_create.submitting);
+
+    s.bot_create_text("base_url", "https://api.example.com/v1".to_string());
+    assert!(s.submit_bot_create());
+    assert!(s.bot_create.submitting);
+    assert!(!s.submit_bot_create(), "second submit while in flight is a no-op");
+}
+
+#[test]
+fn bot_create_success_selects_new_bot_and_closes_form() {
+    let mut s = avatar_test_state();
+    let profile = s.bots[0].clone();
+    let created_id = profile.id.clone();
+    s.open_bot_create();
+    s.bot_create_text("name", "Geçici".to_string());
+    s.bot_create_succeeded(profile);
+    assert!(!s.bot_create.open);
+    assert_eq!(s.selected_bot.as_deref(), Some(created_id.as_str()));
+    assert!(s.bot_create.name.is_empty(), "draft resets after success");
+    assert!(!s.form_edits.contains_key("bot-create:name"));
+    assert_eq!(s.bots.iter().filter(|b| b.id == created_id).count(), 1);
+}

@@ -282,6 +282,9 @@ pub enum UiCommand {
     // PATCH via kumo-client update_bot; primary switch-on goes through the
     // dedicated SetPrimaryBot command (POST /api/bots/{id}/primary).
     UpdateBot { bot_id: String, request: Box<UpdateBotRequest> },
+    // Bot list "Yeni Bot" form (bot_create.rs): one-shot create via
+    // kumo-client create_bot; the worker answers BotCreated/BotCreateFailed.
+    CreateBot { request: Box<CreateBotRequest> },
     SetPrimaryBot { bot_id: String },
     DeleteBot { bot_id: String, mode: BotDeleteMode },
     LoadArchivedBots,
@@ -305,6 +308,8 @@ pub enum ClientEvent {
     PluginUpdated(PluginSummary),
     PluginsFailed(String),
     BotUpdated(BotProfile),
+    BotCreated(BotProfile),
+    BotCreateFailed(String),
     BotUpdateFailed { field: Option<String>, message: String },
     BotDeleted { bot_id: String },
     ArchivedBotsLoaded(Vec<ArchivedBotSummary>),
@@ -329,6 +334,38 @@ pub enum ClientEvent {
     ProviderModelsLoaded { rail_id: String, models: Vec<ProviderModelInfo> },
     ProviderVaultDone { rail_id: String, key_name: String, deleted: bool },
     ProviderActionFailed { rail_id: Option<String>, message: String },
+}
+
+/// Draft for the "Yeni Bot" create form (bot_create view + state).
+/// Text values mirror into `form_edits` under `bot-create:<field>`
+/// keys, like the bot editor's per-bot keys.
+#[derive(Debug, Clone)]
+pub struct BotCreateState {
+    pub open: bool,
+    pub name: String,
+    pub provider: ProviderKind,
+    pub model: String,
+    pub base_url: String,
+    pub system_prompt: String,
+    pub submitting: bool,
+    pub error: Option<String>,
+    pub field_errors: HashMap<String, String>,
+}
+
+impl Default for BotCreateState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            name: String::new(),
+            provider: ProviderKind::OpenAiCompat,
+            model: String::new(),
+            base_url: String::new(),
+            system_prompt: "Yardımcı bir asistansın.".to_string(),
+            submitting: false,
+            error: None,
+            field_errors: HashMap::new(),
+        }
+    }
 }
 
 /// Per-bot settings autosave draft for the right-panel Bot tab (approved

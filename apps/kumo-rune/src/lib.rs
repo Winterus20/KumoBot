@@ -14,6 +14,7 @@
 
 mod approval_card;
 mod avatar;
+mod bot_create;
 mod bot_list;
 mod bot_panel;
 mod chat;

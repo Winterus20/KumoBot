@@ -262,6 +262,15 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .child(text("Botlar").font(ts::MICRO).color(theme.text_secondary))
                 .child(el().grow(1.0))
                 .child(
+                    Button::new("Yeni Bot")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|st: &mut AppState| {
+                            st.open_bot_create();
+                        })
+                        .build(kit)
+                        .key("bot-list-create"),
+                )
+                .child(
                     Button::new("Botları yenile")
                         .variant(ButtonVariant::Ghost)
                         .on_press(|st: &mut AppState| {
@@ -272,7 +281,23 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 ),
         );
 
-    if filtered.is_empty() {
+    if filtered.is_empty() && s.bots.is_empty() {
+        out = out
+            .child(
+                text("Henüz bot yok")
+                    .font(ts::LABEL)
+                    .color(theme.text_secondary),
+            )
+            .child(
+                Button::new("İlk botu oluştur")
+                    .variant(ButtonVariant::Submit)
+                    .on_press(|st: &mut AppState| {
+                        st.open_bot_create();
+                    })
+                    .build(kit)
+                    .key("bot-list-create-empty"),
+            );
+    } else if filtered.is_empty() {
         out = out
             .child(
                 text("Sonuç bulunamadı")
