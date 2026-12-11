@@ -16,10 +16,10 @@ use crate::avatar::motion::{compute_pose, AvatarState, Pose, PoseInput};
 /// (validate.ts 1.5/1.1) rides a 3D volume turn this flat port does
 /// not have: at 28-44px slots the eyes moved under a pixel and the
 /// follow read as frozen (user-verified). MausBot's CursorAvatar
-/// travels far wider; 6.0/3.5 puts full-gaze travel at ~2-3px on
+/// travels far wider; 9.0/5.5 puts full-gaze travel at ~3-4px on
 /// small slots (LOD multiplies on top), clamped inside the box.
-const GAZE_X: f32 = 6.0;
-const GAZE_Y: f32 = 3.5;
+const GAZE_X: f32 = 9.0;
+const GAZE_Y: f32 = 5.5;
 const EYE_W: f32 = 4.0;
 const EYE_H: f32 = 11.0;
 /// Lift units -> viewBox units for the face features (no Shape transform
@@ -69,18 +69,25 @@ fn eye_spots_sized(def: &AvatarDefinition, pose: &Pose, lod: f32) -> [EyeSpot; 2
     let dx = (pose.gaze_x * GAZE_X * s).clamp(10.0 - centers[0][0], 90.0 - centers[1][0]);
     let dy = (pose.gaze_y * GAZE_Y * s).clamp(8.0 - centers[0][1], 92.0 - centers[0][1]);
     let lift = lift_dy(pose);
-    let mk = |c: Pt, squint: f32| {
+    // The far eye foreshortens as the face turns toward the gaze and
+    // the near eye widens a touch (user call 2026-12-11: the eyes turn
+    // with the body, not just slide inside it).
+    let turn = pose.gaze_x.clamp(-1.0, 1.0);
+    let mk = |c: Pt, squint: f32, w_scale: f32| {
         let open = h * (1.0 - pose.blink.clamp(0.0, 1.0)) * (1.0 - 0.55 * squint.clamp(0.0, 1.0));
         EyeSpot {
             x: c[0] + dx,
             y: c[1] + dy + lift,
-            w,
+            w: w * w_scale.clamp(0.55, 1.3),
             h,
             open: open.max(0.05),
             shift: (h - open) * 0.3,
         }
     };
-    [mk(centers[0], pose.squint_l), mk(centers[1], pose.squint_r)]
+    [
+        mk(centers[0], pose.squint_l, 1.0 - 0.22 * turn),
+        mk(centers[1], pose.squint_r, 1.0 + 0.22 * turn),
+    ]
 }
 
 /// Build one frame as a Rune Shape in the 100x100 vendor space.
@@ -294,6 +301,17 @@ mod tests {
         let left = Pose { gaze_x: -1.0, gaze_y: 0.0, ..Pose::default() };
         let (yaw, _, lean) = turn_for_pose(&left);
         assert!(yaw < -0.3 && lean < -0.03, "left gaze turns left: {yaw} {lean}");
+    }
+
+    #[test]
+    fn far_eye_foreshortens_when_turning() {
+        let def = fallback_cloud();
+        let rest = eye_spots_sized(&def, &Pose::default(), 1.0);
+        let right = eye_spots_sized(&def, &Pose { gaze_x: 1.0, ..Pose::default() }, 1.0);
+        assert!(right[0].w < rest[0].w * 0.85, "far (left) eye narrows: {} vs {}", right[0].w, rest[0].w);
+        assert!(right[1].w > rest[1].w, "near (right) eye widens: {} vs {}", right[1].w, rest[1].w);
+        let left = eye_spots_sized(&def, &Pose { gaze_x: -1.0, ..Pose::default() }, 1.0);
+        assert!(left[1].w < rest[1].w * 0.85, "far (right) eye narrows looking left");
     }
 
     #[test]
