@@ -114,6 +114,7 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. Oturum başında [state.
 
 | Tarih | Başlık | Özet |
 | :--- | :--- | :--- |
+| [2026-12-11](log/2026-12-11-bot-olusturma-ui.md) | Rune'da Bot Oluşturma Arayüzü (PR #17) | Taze kurulumda bot oluşturma yolu yoktu (yalnız CLI/API); Yeni Bot butonu + form + boş-liste CTA'sı eklendi, telefonda yeni wasm paketiyle doğrulandı. |
 | [2026-12-11](log/2026-12-11-cache-katmani.md) | CI Cache Katmanı + Otomatik Temizlik | `cache-workspace-crates` (test job'ı) + sccache + günlük `cache-cleanup` prune (aile başına 1 snapshot, 7g/14g sweep); sıcak full 11dk48sn -> 2dk16sn; cache tepesi 8.571 MB ve 10 GB politikası. |
 | [2026-12-11](log/2026-12-11-ilk-release-ve-ci-hizi.md) | İlk Release, Dependabot Politikası v2, CI Hızı | `v0.1.0-pre-alpha.1` yayınlandı; Dependabot #12-16 merge (toml major değerlendirmesiyle), allowlist'li major otomasyonu; CI: lockfile-aware affected, nextest, mold, paralel clippy. |
 | [2026-12-11](log/2026-12-11-provider-model-toplu-secim-uygulama.md) | Provider Model Kartı Uygulaması (T1-T3) | Ekip pipeline'ı: T1 state.rs +1002 (+7 test), T2 providers.rs +445, T3 KABUL 4/4 kapı kusursuz; nextest 103/103, clippy 0, wasm 0; görsel kontrol kullanıcıda. |

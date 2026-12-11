@@ -40,3 +40,18 @@ kurulumda bot oluşturmanın yolu yoktu (yalnız CLI `kumo bots create`).
 Anlamlı UI özelliği merge'ü sonrası `v0.1.0-pre-alpha.2` etiketi
 atıldı (workspace sürümü `0.1.0` kaldı); release workflow'u
 Windows/Linux/wasm paketlerini üretiyor.
+
+## Doğrulama güncellemesi (canlı, telefon)
+
+Yukarıdaki "Canlı" satırındaki yer tutucu bu ekle kapanmıştır:
+
+- Release koşusu `48748838924`'ün web job artifact'ı (`16503011953`)
+  indirilip `target/web-ui2`'ye açıldı; VERSION damgası
+  `v0.1.0-pre-alpha.2`, wasm içinde `bot-create-submit` anahtarı ve
+  "İlk botu oluştur" metni doğrulandı.
+- kumod aynı veri klasörüyle (Deneme Bot dahil) yeni arayüzle
+  yeniden başlatıldı; `/api/health` ok, `/api/bots` listesi restart
+  sonrası da aynı. İndirilen tar.gz 10.496.957 bayt (~10 MB),
+  açılmış wasm 31.168.840 bayt; açılmış toplam paket ~32 MB.
+- Kayıt anında release'in windows/linux build'leri hâlâ sürüyordu;
+  web paketi publish adımı beklenmeden artifact üzerinden alındı.
