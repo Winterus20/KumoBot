@@ -67,7 +67,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 ## Çalışma Sınırları (3-Tier Boundaries)
 - **Always do:** Oturum başında `brain/state.md` oku; sonunda `brain/state.md` güncelle, `brain/log/YYYY-MM-DD-<konu>.md` ekle ve `brain/index.md` tazele. Yeni hata/mimari dersi `brain/lessons.md` sonuna ekle. Epistemik sınırı koru; dış iddialarda birincil kaynak URL/dosya yolu ver.
 - **Ask first:** Yeni workspace crate'i veya harici bağımlılık ekleme; `brain/decisions/` altına `status: accepted` ADR yazma veya mevcut kararı supersede etme; kırıcı `kumo-proto` API değişikliği veya `AGENTS.md` kapsam genişletmesi.
-- **Never do:** `brain/decisions/` ve `brain/log/` dosyalarını geriye dönük değiştirme/silme (append-only); çalıştırılmamış testi geçti diye raporlama; `AGENTS.md` dosyasını 80 satır üstüne şişirme.
+- **Never do:** `brain/decisions/` ve `brain/log/` dosyalarını geriye dönük değiştirme/silme (append-only); çalıştırılmamış testi geçti diye raporlama; `AGENTS.md`'yi şişirme — yeni kural eklerken özlülüğü koru (eskisini güncelle/sadeleştir); sert satır sınırı yok.
 
 ## Definition of Done
 - [ ] Değişiklik kapsam içinde tamamlandı ve tasarım/kod gerçekliği çarpıtılmadı.
