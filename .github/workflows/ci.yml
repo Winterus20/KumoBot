@@ -3,7 +3,22 @@ name: CI
 on:
   push:
     branches: [main]
+    # Documentation-only pushes must not burn a full CI run (user
+    # preference, 2026-12-11). Code, workflow and lockfile changes
+    # still trigger the workflow.
+    paths-ignore:
+      - '*.md'
+      - 'LICENSE'
+      - 'brain/**'
+      - 'docs/**'
+      - 'rune-docs/**'
   pull_request:
+    paths-ignore:
+      - '*.md'
+      - 'LICENSE'
+      - 'brain/**'
+      - 'docs/**'
+      - 'rune-docs/**'
   workflow_dispatch:
 
 concurrency:
