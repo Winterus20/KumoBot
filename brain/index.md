@@ -69,7 +69,8 @@ Toplam 53 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 139 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 140 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-11** — [2026-12-11 — ACP tam yüzey + rakip desenleri uygulama planı](log/2026-12-11-acp-rakip-desenleri-plani.md)
 - **2026-12-11** — [2026-12-11 — Tool Call Card timeline'a uyarlandı](log/2026-12-11-tool-call-card.md)
 - **2026-12-11** — [2026-12-11 — Component aday linkleri kısa listesi](log/2026-12-11-component-linkleri.md)
 - **2026-12-11** — [2026-12-11 — OpenCode ACP vs server araştırması](log/2026-12-11-opencode-acp-vs-server.md)
@@ -84,7 +85,6 @@ Toplam 139 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-11** — [Hareket büyütüldü (daha görünür bakış) (2026-12-11)](log/2026-12-11-avatar-motion-boost.md)
 - **2026-12-11** — [Takip yalnız avatarın üzerindeyken (2026-12-11)](log/2026-12-11-avatar-hover-zone.md)
 - **2026-12-11** — [Mutlu yüzde de bakışı uyguluyor (2026-12-11)](log/2026-12-11-avatar-happy-gaze.md)
-- **2026-12-11** — [Çift göz dönüşümü kaldırıldı (2026-12-11)](log/2026-12-11-avatar-eye-fix.md)
 <!-- END GENERATED:log -->
 
 ---
