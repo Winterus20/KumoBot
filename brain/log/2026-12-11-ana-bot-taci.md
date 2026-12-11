@@ -14,3 +14,7 @@ Sol panelde ana botun başının sol üstünde taç olsun; asset internetten bak
 
 - cargo nextest run -p kumo-rune: **181 test geçti** (dar yığında ve geniş kartta taç varlığı, ana olmayan botta yokluğu, yıldızın sol panelden kalktığı). Clippy temiz.
 - Görsel onay kullanıcıda; wasm32 hükmü CI.
+
+## Düzeltme
+
+Kullanıcı düzeltmesi: taç sol üstte değil **sağ üstte**, onay rozetinin yerinde durur. Ana botta onay sayacı rozeti artık çizilmez (sayı tooltip metninde sürer); öteki botlarda rozet sağ üstte aynen kalır.

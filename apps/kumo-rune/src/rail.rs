@@ -288,7 +288,8 @@ fn approval_badge(bot: &BotProfile, pending: usize, theme: &UiTheme) -> El {
 }
 
 /// Avatar wrap with the live corner signals: busy dot bottom-right,
-/// approval badge top-right, and the main bot's crown disc top-left
+/// main bot's crown disc top-right (in place of the approval badge),
+/// approval badge top-right on other bots
 /// (pin order is left, top, right, bottom).
 fn avatar_wrap(bot: &BotProfile, s: &AppState, theme: &UiTheme, size: f32) -> El {
     let mut wrap = el()
@@ -299,17 +300,19 @@ fn avatar_wrap(bot: &BotProfile, s: &AppState, theme: &UiTheme, size: f32) -> El
         wrap = wrap.child(bot_list::working_dot(bot, s, theme));
     }
     let pending = s.pending_approval_count(Some(&bot.id));
-    if pending > 0 {
+    // The crown replaces the approval badge on the main bot (user pick):
+    // its pending count still rides in the tooltip words.
+    if pending > 0 && !bot.is_primary {
         wrap = wrap.child(approval_badge(bot, pending, theme));
     }
     if bot.is_primary {
         // Main-bot crown (user pick, Grok-style corner badge): identity
-        // disc at the avatar's top-left, pair-ink crown glyph.
+        // disc at the avatar's top-right, pair-ink crown glyph.
         let (ident, ink) = bot_list::bot_identity_pair(bot);
         wrap = wrap.child(
             el()
                 .key(format!("bot-primary-crown-{}", bot.id))
-                .pin(Some(-4.0), Some(-4.0), None, None)
+                .pin(None, Some(-4.0), Some(-4.0), None)
                 .size(20.0, 20.0)
                 .radius(radius::ROW)
                 .fill(ident)
@@ -946,6 +949,10 @@ mod tests {
         assert!(!key_present(&rt, "bot-list-refresh"), "refresh button removed from the rail");
         assert!(!key_present(&rt, "rail-Sağlayıcılar"), "providers is not a rail tab anymore");
         assert!(key_present(&rt, "bot-primary-crown-bot-1"), "main bot wears its crown on the collapsed stack");
+        let crown = find(&rt, "bot-primary-crown-bot-1");
+        let wrap = find(&rt, "avatar-wrap-bot-1");
+        assert!(crown.rect[0] + crown.rect[2] / 2.0 > wrap.rect[0] + wrap.rect[2] / 2.0, "crown sits on the right half");
+        assert!(crown.rect[1] < wrap.rect[1], "crown sits above the avatar top");
         assert!(!key_present(&rt, "bot-primary-crown-bot-2"), "non-primary bots wear no crown");
         assert!(!key_present(&rt, "bot-primary-star-bot-1"), "left panel marker is the crown, not the star");
         assert_eq!(find(&rt, "bot-bot-1").label.as_deref(), Some("Alpha"));
