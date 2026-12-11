@@ -9,11 +9,13 @@
 //!
 //! UI-line integration (src/main.rs owns the module decl):
 //!
-//!     mod avatar;
-//!     let def = avatar::definition::resolve_body(Some(&bot.appearance.body_id));
-//!     let rgb = avatar::definition::resolve_body_color(bot.appearance.hue.map(|h| h as f32), &def.id, &bot.id);
-//!     let mood = avatar::definition::AvatarMood::resolve(bot.appearance.mood.as_deref());
-//!     let el = avatar::render::bot_avatar_el(&def, 32.0, rgb, avatar::motion::AvatarState::Idle, mood);
+//! ```text
+//! mod avatar;
+//! let def = avatar::definition::resolve_body(Some(&bot.appearance.body_id));
+//! let rgb = avatar::definition::resolve_body_color(bot.appearance.hue.map(|h| h as f32), &def.id, &bot.id);
+//! let mood = avatar::definition::AvatarMood::resolve(bot.appearance.mood.as_deref());
+//! let el = avatar::render::bot_avatar_el(&def, 32.0, rgb, avatar::motion::AvatarState::Idle, mood);
+//! ```
 //!
 //! Live (editor/preview): keep one avatar::live::LiveAvatar in UI state, feed it
 //! pointer gaze via gaze_for_pointer + set_pointer_gaze, step it on the poll
