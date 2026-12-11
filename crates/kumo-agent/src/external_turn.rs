@@ -133,6 +133,7 @@ impl AgentLoop {
 
         loop {
             tokio::select! {
+                biased;
                 _ = ctx.cancel.cancelled() => {
                     mgr.cancel_turn(&ctx.bot_id);
                     ext_task.abort();

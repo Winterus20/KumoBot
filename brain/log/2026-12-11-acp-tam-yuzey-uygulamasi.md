@@ -26,3 +26,15 @@
 
 - **Belirti:** Rune'da cevap geldikten sonra yazıyor göstergesi takılı kaldı. **Kök neden:** external_turn döngüsü yalnız kanal kapanınca bitiyor; kalıcı ACP istemcisi reader'daki event sender clone'unu süreç yaşadıkça tutuyordu, kanal hiç kapanmıyordu. **Düzeltme:** AcpClient'a replaceable event sink slotu (set_event_sink); manager her tur başında sink'i bağlar, tur sonunda None yapar, kanal kapanır. Regresyon testi mock ACP testine eklendi (terminate etmeden kanal kapanışı). 64/64 + clippy temiz.
 - **Edge incelemesi:** dört avcı alt ajan da sistem hatasıyla düştü (sonuç üretmedi); incelemeyi lead kod yolundan yaptı. Bulgular: (1) DÜZELTİLDİ - taze spawn + session_load replay'i güncel tura tarihçe chunk'ı sızdırıyordu; load öncesi sink detach, prompt öncesi reattach. (2) Çıkış yollarının tamamı detach/terminate kapsıyor (denetlendi). (3) stored_session_id preset+cwd doğruluyor; süreç tur arası ölürse prompt hatası + tek taze retry. (4) Geç update'ler detach sonrası düşer; sonraki tura sızıntı yarışı pratik olarak kapalı (artık risk düşük). (5) allow_always kaydı düz Approve ile yazılıyor (bilinen sınır, pattern tam title). (6) Abort edilen turda sink bir sonraki tura kadar ölü kanala bağlı kalabilir (zararsız, send'ler sessiz düşer).
+
+## Ek 2 (aynı gün): Muse Ember CLI denetimi + düzeltmeler
+
+Not: DSH subagent rotalarında Muse Ember yok (5 provider, hiçbiri içermiyor); model opencode CLI ile subagent olarak çağrıldı (opencode/muse-ember-1.1-free#max). Önceki avcı alt ajanlarının tamamı (9 deneme) sistem hatasıyla düştü; CLI yolu çalıştı.
+
+Bulgular ve lead düzeltmeleri:
+- KRİTİK allow_always: tek onay sessizce kalıcı izne dönüşüyor, kısa/jenerik başlık deseni genişliyordu. Düzeltme: desen için en az 8 karakter + jenerik başlık yasağı (kayıt ve fast-path), boş desen eşleşmez, kayıt hatasında warn + allow_once'a düşme.
+- KRİTİK hata çıkışlarında detach yoktu. Düzeltme: tüm hata kollarında önce set_event_sink(None) sonra terminate; preset/cwd uyumsuzluğunda evict+terminate; taze spawn detach'li başlar; sink kilit zehirlenmesi warn.
+- YÜKSEK session_load sızıntı pencereleri: reader'a aktif oturum filtresi eklendi (sessionId eşleşmeyen update düşer; child-session _meta istisnası korunur). Replay detach'i zaten vardı.
+- ORTA cancel biased: external_turn select'ine biased eklendi (cancel her turda önce yoklanır).
+- Kalan riskler: DB yazımlarına timeout yok (kilitlenme durumunda iptal gecikebilir), döngüde görev-bitişi dalı yok (detach garantisi yeterli görülüyor), allow_always kayıt semantiği (düz onay = kalıcı) UI'da gerçek always kararı olmadan sürüyor - desen sertleştirildi ama kök semantik Faz 4 UI işine kaldı.
+- Doğrulama: cargo test kumo-external 64/64 + kumo-security 6/6; clippy değişen crate'lerde temiz (kumo-agent lib-test'teki 2 unused import önceden var).

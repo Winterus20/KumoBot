@@ -263,7 +263,9 @@ impl AcpClient {
                 ACP_HANDSHAKE_TIMEOUT,
             )
             .await?;
-        parse_session_info(&res, "")
+        let info = parse_session_info(&res, "")?;
+        self.set_active_session(Some(info.session_id.clone()));
+        Ok(info)
     }
 
     /// Load an existing session, replaying history via session/update.
@@ -279,7 +281,9 @@ impl AcpClient {
                 ACP_HANDSHAKE_TIMEOUT,
             )
             .await?;
-        parse_session_info(&res, session_id)
+        let info = parse_session_info(&res, session_id)?;
+        self.set_active_session(Some(info.session_id.clone()));
+        Ok(info)
     }
 
     /// Resume an existing session without replaying history.
@@ -295,7 +299,9 @@ impl AcpClient {
                 ACP_HANDSHAKE_TIMEOUT,
             )
             .await?;
-        parse_session_info(&res, session_id)
+        let info = parse_session_info(&res, session_id)?;
+        self.set_active_session(Some(info.session_id.clone()));
+        Ok(info)
     }
 
     /// Close an active session. Official schema defines session/close as a
@@ -343,7 +349,9 @@ impl AcpClient {
                 ACP_HANDSHAKE_TIMEOUT,
             )
             .await?;
-        parse_session_info(&res, "")
+        let info = parse_session_info(&res, "")?;
+        self.set_active_session(Some(info.session_id.clone()));
+        Ok(info)
     }
 
     /// List known sessions. Returns raw session objects plus nextCursor.

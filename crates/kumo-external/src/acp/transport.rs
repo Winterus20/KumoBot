@@ -9,7 +9,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::{oneshot, Mutex, Notify};
 use tokio::task::JoinHandle;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::{ExternalAgentEvent, ExternalError, ExternalResult};
 
@@ -47,6 +47,7 @@ pub(super) struct AcpClientInner {
     pub(super) stderr_task: StdMutex<Option<JoinHandle<()>>>,
     pub(super) cancel_notify: Arc<Notify>,
     pub(super) event_sink: EventSink,
+    pub(super) active_session: Arc<StdMutex<Option<String>>>,
 }
 
 impl Drop for AcpClientInner {
@@ -130,6 +131,8 @@ impl AcpClient {
         let reader_stdin = Arc::clone(&stdin);
         let reader_cancel = Arc::clone(&cancel_notify);
         let reader_sink = Arc::clone(&event_sink);
+        let active_session: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
+        let reader_active_session = Arc::clone(&active_session);
 
         let reader_task = tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
@@ -229,8 +232,27 @@ impl AcpClient {
                             } else if method_name == "session/update" {
                                 if let Some(tx) = current_event_sink(&reader_sink) {
                                     let params = msg.get("params").unwrap_or(&Value::Null);
-                                    for ev in parse_session_update_events(params) {
-                                        let _ = tx.send(ev).await;
+                                    let active = reader_active_session
+                                        .lock()
+                                        .ok()
+                                        .and_then(|guard| guard.clone());
+                                    let update_session = params
+                                        .get("sessionId")
+                                        .and_then(|v| v.as_str());
+                                    let is_child_session = params
+                                        .get("_meta")
+                                        .and_then(|m| m.get("opencode/child-session"))
+                                        .is_some();
+                                    let belongs_here = match (active.as_deref(), update_session) {
+                                        (Some(expected), Some(actual)) => {
+                                            expected == actual || is_child_session
+                                        }
+                                        _ => true,
+                                    };
+                                    if belongs_here {
+                                        for ev in parse_session_update_events(params) {
+                                            let _ = tx.send(ev).await;
+                                        }
                                     }
                                 }
                             }
@@ -316,6 +338,7 @@ impl AcpClient {
                 stderr_task: StdMutex::new(stderr_task),
                 cancel_notify,
                 event_sink,
+                active_session,
             }),
         })
     }
@@ -325,8 +348,19 @@ impl AcpClient {
     /// so turn loops waiting on it can finish while the process stays alive
     /// for reuse; the next turn attaches a fresh sender.
     pub fn set_event_sink(&self, tx: Option<tokio::sync::mpsc::Sender<ExternalAgentEvent>>) {
-        if let Ok(mut guard) = self.inner.event_sink.lock() {
-            *guard = tx;
+        match self.inner.event_sink.lock() {
+            Ok(mut guard) => *guard = tx,
+            Err(_) => warn!(acp = %self.inner.label, "event sink lock poisoned; sink update skipped"),
+        }
+    }
+
+    /// Mark the session whose updates belong to the live turn. Updates for
+    /// other sessions are dropped by the reader (late replay from a timed-out
+    /// load, or a previous session on a reused process), except subagent
+    /// child-session updates, which carry their own session id by design.
+    pub fn set_active_session(&self, session_id: Option<String>) {
+        if let Ok(mut guard) = self.inner.active_session.lock() {
+            *guard = session_id;
         }
     }
 

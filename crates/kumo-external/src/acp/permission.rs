@@ -7,6 +7,8 @@ use tokio::sync::Notify;
 
 use kumo_security::ApprovalGate;
 
+use tracing::warn;
+
 use crate::ExternalAgentEvent;
 
 use super::transport::ACP_APPROVAL_TIMEOUT;
@@ -51,8 +53,13 @@ pub(super) async fn handle_permission_request(
     // Durable allow-always identity: ACP kind (fallback: tool name) grants
     // only titles carrying the stored title prefix. See ApprovalGate
     // tool_policy_allows / record_tool_policy for the matching semantics.
+    // A durable grant is only meaningful for a specific title: short or
+    // generic titles (including the fallback label) must never be recorded
+    // or matched, because the prefix rule would widen them to future calls.
     let policy_tool = policy_tool_name(tool_call, kind_str);
     let policy_pattern = title.clone();
+    let policy_usable = policy_pattern.chars().count() >= 8
+        && policy_pattern != "External agent tool action";
 
     let Some(ctx) = perm_ctx else {
         if let Some(tx) = &event_tx {
@@ -69,10 +76,11 @@ pub(super) async fn handle_permission_request(
     // Fast path: a stored grant already covers this action, so the gate is
     // skipped entirely (no ApprovalNeeded event, no prompt). The durable
     // scope is honored by preferring allow_always over allow_once.
-    if ctx
-        .approval_gate
-        .tool_policy_allows(&ctx.bot_id, &policy_tool, &policy_pattern)
-        .await
+    if policy_usable
+        && ctx
+            .approval_gate
+            .tool_policy_allows(&ctx.bot_id, &policy_tool, &policy_pattern)
+            .await
     {
         return choose_permission_outcome(&options, true, true);
     }
@@ -107,15 +115,21 @@ pub(super) async fn handle_permission_request(
 
     let approved = status == ApprovalStatus::Approved;
     let mut prefer_always = false;
-    if approved && has_allow_always_option(&options) {
+    if approved && policy_usable && has_allow_always_option(&options) {
         // The gate currently has no separate always choice, so an approval
         // while the agent offers allow_always is recorded as a durable
-        // grant and honored with the always scope below.
-        let _ = ctx
+        // grant and honored with the always scope below. A failed record
+        // must not pretend durability: fall back to the once scope.
+        match ctx
             .approval_gate
             .record_tool_policy(&ctx.bot_id, &policy_tool, &policy_pattern)
-            .await;
-        prefer_always = true;
+            .await
+        {
+            Ok(()) => prefer_always = true,
+            Err(err) => {
+                warn!(error = %err, bot_id = %ctx.bot_id, "failed to record allow-always policy; falling back to allow-once");
+            }
+        }
     }
     choose_permission_outcome(&options, approved, prefer_always)
 }

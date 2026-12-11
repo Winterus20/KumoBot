@@ -157,7 +157,7 @@ impl ApprovalGate {
         };
         match policy.pattern.as_deref() {
             None => true,
-            Some(needle) => pattern.starts_with(needle),
+            Some(needle) => !needle.is_empty() && pattern.starts_with(needle),
         }
     }
 

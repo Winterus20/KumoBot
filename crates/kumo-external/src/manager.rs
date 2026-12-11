@@ -146,6 +146,9 @@ impl ExternalAgentManager {
             self.workspace_root.clone(),
         )
         .await?;
+        // Start detached: nothing may flow into a turn channel before the
+        // manager explicitly attaches it right before the prompt.
+        client.set_event_sink(None);
         let _init = client.initialize().await?;
         Ok(client)
     }
@@ -352,6 +355,10 @@ impl ExternalAgentManager {
                         resolved = Some((cached.client.clone(), cached.info.clone()));
                     } else {
                         self.evict_cached_acp(kumo_bot_id);
+                        // Eviction must not leave the stale process alive
+                        // behind other clones: detach and terminate it.
+                        cached.client.set_event_sink(None);
+                        cached.client.terminate().await;
                     }
                 }
                 if resolved.is_none() {
@@ -382,6 +389,7 @@ impl ExternalAgentManager {
                     match load_or_new_session(&client, &params, stored_sid.as_deref()).await {
                         Ok(info) => resolved = Some((client, info)),
                         Err(err) => {
+                            client.set_event_sink(None);
                             client.terminate().await;
                             return Err(err);
                         }
@@ -427,6 +435,7 @@ impl ExternalAgentManager {
                         if spawned_fresh {
                             // Already a fresh process: retrying would just
                             // repeat the failure. Clean up and surface it.
+                            client.set_event_sink(None);
                             client.terminate().await;
                             debug!(error = %err, "ACP prompt failed on a fresh client");
                             return Err(err);
@@ -453,6 +462,7 @@ impl ExternalAgentManager {
                         {
                             Ok(client) => client,
                             Err(fresh_err) => {
+                                client.set_event_sink(None);
                                 client.terminate().await;
                                 return Err(fresh_err);
                             }
@@ -467,6 +477,8 @@ impl ExternalAgentManager {
                             {
                                 Ok(info) => info,
                                 Err(load_err) => {
+                                    retry_client.set_event_sink(None);
+                                    client.set_event_sink(None);
                                     retry_client.terminate().await;
                                     client.terminate().await;
                                     return Err(load_err);
@@ -496,10 +508,13 @@ impl ExternalAgentManager {
                                     &retry_info,
                                 )
                                 .await;
+                                client.set_event_sink(None);
                                 client.terminate().await;
                                 Ok(())
                             }
                             Err(retry_err) => {
+                                retry_client.set_event_sink(None);
+                                client.set_event_sink(None);
                                 retry_client.terminate().await;
                                 client.terminate().await;
                                 Err(retry_err)
