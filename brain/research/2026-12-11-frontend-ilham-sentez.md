@@ -1,10 +1,10 @@
 # Frontend İlham Siteleri — Kumo Rune Sentezi (2026-12-11)
 
-> Kullanıcının verdiği 10 site, ekip analizi ve lead sentezi.
+> Kullanıcının verdiği 11 site, ekip analizi ve lead sentezi (bklit sonradan eklendi).
 > Ayrıntılar: [a-grubu (1-5)](2026-12-11-frontend-ilham-a-grubu.md) ·
 > [b-grubu (6-10)](2026-12-11-frontend-ilham-b-grubu.md) ·
 > [yerel audit](2026-12-11-yerel-frontend-audit.md)
-> Yöntem: 10/10 site `web_fetch` ile HTTP 200 döndü; kanıt metin çıkarımıdır, piksel/renk ölçümü yoktur.
+> Yöntem: ilk 10 site ekip analizinde `web_fetch` ile HTTP 200 döndü; bklit ayrıca fetch ile doğrulandı. Kanıt metin çıkarımıdır, piksel/renk ölçümü yoktur.
 
 ## Kaynak site listesi (kalıcı kayıt)
 
@@ -20,6 +20,7 @@
 | 8 | uiarc | http://uiarc.dev | [b-grubu](2026-12-11-frontend-ilham-b-grubu.md) §8 |
 | 9 | kobra | http://kobra.systems | [b-grubu](2026-12-11-frontend-ilham-b-grubu.md) §9 |
 | 10 | evilcharts | http://evilcharts.com | [b-grubu](2026-12-11-frontend-ilham-b-grubu.md) §10 |
+| 11 | bklit | https://bklit.com/docs/components | henüz analiz edilmedi — React grafik bileşenleri (area/bar/line/pie/heatmap/sankey…); usage/grafik yüzeyi için aday |
 
 ## Ana yargı
 
