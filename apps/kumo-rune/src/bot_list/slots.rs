@@ -36,11 +36,6 @@ pub fn avatar_slot(bot: &BotProfile, s: &AppState, theme: &UiTheme, size: f32) -
         .radius(radius::SHEET)
         .fill(theme.inset)
         .center()
-        .child(
-            canvas(crate::avatar::gloss::gloss_shape(size, gloss_color(rgb), (-0.08 * size, -0.08 * size)))
-            .size(size, size)
-            .absolute(0.0, 0.0),
-        )
         .child(crate::avatar::render::bot_avatar_el(&def, size, rgb, state, mood))
 }
 
@@ -81,11 +76,6 @@ fn slot_photo_tile(
                     crate::avatar::color::auto_eye_color(rgb),
                 )),
         )
-}
-
-/// Gloss tinted from the bot body: body rgb mixed 25% toward white.
-fn gloss_color(rgb: crate::avatar::color::Rgb) -> rune::Color {
-    crate::avatar::color::to_rune_color(crate::avatar::color::mix(rgb, [255, 255, 255], 0.25))
 }
 
 /// Poll-ticked pose variant: renders the pose stored by
@@ -144,11 +134,6 @@ pub fn avatar_slot_pose(bot: &BotProfile, s: &AppState, theme: &UiTheme, size: f
             }
         })
         .center()
-        .child(
-            canvas(crate::avatar::gloss::gloss_shape(size, gloss_color(rgb), (-0.08 * size, -0.08 * size)))
-            .size(size, size)
-            .absolute(0.0, 0.0),
-        )
         .child(body)
 }
 

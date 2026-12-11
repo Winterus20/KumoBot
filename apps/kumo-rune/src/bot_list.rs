@@ -3,7 +3,7 @@
 //! clear-chat confirmation card (destructive actions always ask first).
 
 use kumo_proto::BotProfile;
-use rune::{canvas, col, el, icon, row, text, El, SystemMaterial, Transition};
+use rune::{col, el, icon, row, text, El, SystemMaterial, Transition};
 use rune_kit::{Button, ButtonVariant, Kit, TextInput};
 
 use crate::avatar::definition::AvatarMood;

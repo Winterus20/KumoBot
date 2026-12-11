@@ -114,6 +114,7 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. Oturum başında [state.
 
 | Tarih | Başlık | Özet |
 | :--- | :--- | :--- |
+| [2026-12-11](log/2026-12-11-avatar-gloss-kaldirma.md) | Avatar Arkası Gloss Kaldırıldı | Bot avatarının arkasındaki 12 loblu scallop gloss (güneş-benzeri) silindi: gloss.rs + iki slot canvas katmanı + gloss_color; DESIGN §8 güncellendi; check/test 105/clippy temiz, görsel onay kullanıcıda. |
 | [2026-12-11](log/2026-12-11-bot-olusturma-ui.md) | Rune'da Bot Oluşturma Arayüzü (PR #17) | Taze kurulumda bot oluşturma yolu yoktu (yalnız CLI/API); Yeni Bot butonu + form + boş-liste CTA'sı eklendi, telefonda yeni wasm paketiyle doğrulandı. |
 | [2026-12-11](log/2026-12-11-cache-katmani.md) | CI Cache Katmanı + Otomatik Temizlik | `cache-workspace-crates` (test job'ı) + sccache + günlük `cache-cleanup` prune (aile başına 1 snapshot, 7g/14g sweep); sıcak full 11dk48sn -> 2dk16sn; cache tepesi 8.571 MB ve 10 GB politikası. |
 | [2026-12-11](log/2026-12-11-ilk-release-ve-ci-hizi.md) | İlk Release, Dependabot Politikası v2, CI Hızı | `v0.1.0-pre-alpha.1` yayınlandı; Dependabot #12-16 merge (toml major değerlendirmesiyle), allowlist'li major otomasyonu; CI: lockfile-aware affected, nextest, mold, paralel clippy. |

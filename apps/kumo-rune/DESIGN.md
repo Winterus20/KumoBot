@@ -141,8 +141,8 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
 - Yüz: gözler + ağız. Ağız mood/state ile değişir (mutlu büyür, beklerken düzleşir).
 - Durumlar gerçek olaylardan beslenir: Thinking/Working (akış), Waiting (onay),
   Blocked (red), Done (bitiş pulse). Mood yalnız nötr/mutlu; ifade yükü state+ağızda.
-- Hacim hissi stroke halkası + gloss katmanıyla verilir (gloss gövde tonundadır);
-  canlı shader yok. Ribbons yalnız Working/Done'da, gövde tonlarında çizilir.
+- Hacim hissi stroke halkasıyla verilir; canlı shader yok. Ribbons yalnız
+  Working/Done'da, gövde tonlarında çizilir.
 - Bakış izleme spring hızıyla çalışır: yarıda kesilen hareket momentumunu korur.
   Canlı avatar seçili bot + meşgul/onaylı botlarda yaşar; dinlenmede poll uyur.
 - Fotoğraf (varsa) üretilen gövdenin yerine geçer; çözülemezse baş harf döşemesi.
