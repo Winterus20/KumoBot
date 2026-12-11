@@ -4,6 +4,21 @@ use super::*;
 /// whole chat pane the panel shares: the resize grip clamps drags against it.
 /// The narrow drawer reuses the same content at its own fixed width and gets no
 /// grip (a drawer that can be dragged wider is not a drawer).
+fn panel_card(key: &str, theme: &UiTheme) -> El {
+    col()
+        .key(key.to_string())
+        .w_full()
+        .padding(12.0)
+        .gap(8.0)
+        .radius(radius::CARD)
+        .fill(theme.raised)
+        .border(1.0, theme.border)
+}
+
+fn panel_section_header(title: &str, theme: &UiTheme) -> El {
+    text(title.to_string()).font(ts::LABEL).color(theme.text_secondary)
+}
+
 pub(super) fn right_panel(s: &AppState, kit: &Kit, theme: &UiTheme, width: f32, drawer: bool, main_width: f32) -> El {
     // Approved design: two tabs -- Bot (selected bot's autosave form,
     // bot_panel) and İş (the activity feed that used to be tab 0). The
@@ -63,8 +78,107 @@ pub(super) fn right_panel(s: &AppState, kit: &Kit, theme: &UiTheme, width: f32, 
         bodywrap = bodywrap.child(bot_panel::render(s, kit, theme));
     } else {
         // İş tab: the selected bot's tool activity feed (unchanged).
-        let mut body = col().key("panel-work-body").w_full().gap(8.0);
+        let mut body = col().key("panel-work-body").w_full().gap(14.0);
         let bot_id = s.selected_bot.clone().unwrap_or_default();
+        // Screenshot sections (MausBot/Grok activity tab), filled only with
+        // real data: conversation summary, daemon/computer status, and
+        // composer-prefill prompts. No routines or threads are faked — the
+        // model has neither (one conversation per bot).
+        let busy_now = s.is_bot_busy(&bot_id);
+        let preview_text = if busy_now {
+            "Çalışıyor…".to_string()
+        } else {
+            let p = s.last_preview(&bot_id);
+            if p.is_empty() { "Henüz mesaj yok".to_string() } else { p }
+        };
+        let time_text = if busy_now { String::new() } else { s.last_time_label(&bot_id) };
+        body = body
+            .child(panel_section_header("Konuşma", theme))
+            .child(
+                panel_card("panel-conversation", theme).child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            el().grow(1.0).min_w(0.0).child(
+                                text(preview_text)
+                                    .font(ts::LABEL)
+                                    .color(if busy_now { theme.accent } else { theme.text })
+                                    .truncate(),
+                            ),
+                        )
+                        .child(text(time_text).font(ts::CAPTION).color(theme.text_faint)),
+                ),
+            );
+        let kv = |label: &str, value: String| {
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    el().w(84.0).shrink_by(0.0).child(
+                        text(label.to_string()).font(ts::CAPTION).color(theme.text_secondary),
+                    ),
+                )
+                .child(
+                    el().grow(1.0).min_w(0.0).child(
+                        text(value).font(ts::LABEL).color(theme.text).truncate(),
+                    ),
+                )
+        };
+        let daemon_value = if let Some(h) = &s.daemon_health {
+            format!("{} · uptime {} sn", h.status, h.uptime_secs)
+        } else if s.daemon_health_error.is_some() {
+            "ulaşılamadı".to_string()
+        } else {
+            "—".to_string()
+        };
+        body = body
+            .child(panel_section_header("Bilgisayar", theme))
+            .child(
+                panel_card("panel-computer", theme)
+                    .child(kv("Durum", s.connection.label().to_string()))
+                    .child(kv("Son senkron", s.last_sync_hhmm.clone().unwrap_or_else(|| "henüz yok".to_string())))
+                    .child(kv("Daemon", daemon_value)),
+            );
+        let prompts = [
+            "Son yaptığın işi özetle",
+            "Bu projede ilgili dosyaları bul ve açıkla",
+            "Şu hatayı araştır: ",
+        ];
+        let mut dene_card = panel_card("panel-try-asking", theme);
+        for (i, prompt) in prompts.iter().enumerate() {
+            let prompt_text = prompt.to_string();
+            dene_card = dene_card.child(
+                el()
+                    .key(format!("right-panel-prompt-{i}"))
+                    .role("button")
+                    .label(prompt_text.clone())
+                    .focusable(true)
+                    .w_full()
+                    .h(44.0)
+                    .px(10.0)
+                    .radius(radius::ROW)
+                    .fill(with_alpha(theme.text, 0.0))
+                    .hover(theme.hover_fill)
+                    .token_hover_motion(mot::hover(), mot::hover())
+                    .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                    .center_y()
+                    .on_press(move |st: &mut AppState, tx: &mut Tx| {
+                        st.draft.text = prompt_text.clone();
+                        let n = st.draft.text.chars().count();
+                        st.draft.anchor = n;
+                        st.draft.focus = n;
+                        tx.focus_when_shown("composer-input", false);
+                    })
+                    .child(text(prompt.to_string()).font(ts::LABEL).color(theme.text).truncate()),
+            );
+        }
+        body = body
+            .child(panel_section_header("Dene", theme))
+            .child(dene_card)
+            .child(panel_section_header("Aktivite", theme));
         let mut any = false;
         for m in s.messages.iter().filter(|m| m.bot_id == bot_id) {
             for t in &m.tools {
@@ -95,8 +209,106 @@ pub(super) fn right_panel(s: &AppState, kit: &Kit, theme: &UiTheme, width: f32, 
                     .color(theme.text_faint),
             );
         }
-        bodywrap = bodywrap.child(body);
+        bodywrap = bodywrap.child(
+            col()
+                .key("panel-work-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(body),
+        );
     }
+
+    // Panel header (docked only; the drawer keeps its tab-row close):
+    // gear jumps to the Bot settings tab, X closes the panel.
+    let header_row = row()
+        .key("right-panel-header")
+        .w_full()
+        .h(hit::MD)
+        .center_y()
+        .child(
+            el()
+                .key("right-panel-gear")
+                .role("button")
+                .label("Bot ayarları")
+                .help("Bot ayarları")
+                .focusable(true)
+                .size(hit::MD, hit::MD)
+                .radius(radius::ROW)
+                .fill(with_alpha(theme.text, 0.0))
+                .hover(theme.hover_fill)
+                .token_hover_motion(mot::hover(), mot::hover())
+                .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                .center()
+                .on_press(|st: &mut AppState| st.right_panel_tab = 0)
+                .child(icon(&icons::SETTINGS, 18.0).color(theme.text_secondary)),
+        )
+        .child(el().grow(1.0))
+        .child(
+            el()
+                .key("right-panel-close")
+                .role("button")
+                .label("Paneli kapat")
+                .help("Paneli kapat")
+                .focusable(true)
+                .size(hit::MD, hit::MD)
+                .radius(radius::ROW)
+                .fill(with_alpha(theme.text, 0.0))
+                .hover(theme.hover_fill)
+                .token_hover_motion(mot::hover(), mot::hover())
+                .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                .center()
+                .on_press(|st: &mut AppState| st.right_panel_open = false)
+                .child(icon(&icons::CIRCLE_X, 18.0).color(theme.text_secondary)),
+        );
+    // Identity block (both screenshots): big avatar, name, model line;
+    // the main bot wears its star disc like the rail card.
+    let identity_block = s.selected_bot_profile().map(|bot| {
+        let (ident, ink) = crate::bot_list::bot_identity_pair(bot);
+        let mut wrap = el()
+            .key(format!("avatar-wrap-{}", bot.id))
+            .size(64.0, 64.0)
+            .child(crate::bot_list::avatar_slot_pose(bot, s, theme, 64.0));
+        if s.is_bot_busy(&bot.id) {
+            wrap = wrap.child(crate::bot_list::working_dot(bot, s, theme));
+        }
+        if bot.is_primary {
+            wrap = wrap.child(
+                el()
+                    .key(format!("bot-primary-star-{}", bot.id))
+                    .pin(None, None, Some(3.0), Some(3.0))
+                    .size(20.0, 20.0)
+                    .radius(radius::ROW)
+                    .fill(ident)
+                    .border(1.5, theme.surface)
+                    .center()
+                    .child(icon(&icons::STAR, 11.0).color(ink)),
+            );
+        }
+        col()
+            .key("right-panel-identity")
+            .w_full()
+            .gap(4.0)
+            .child(el().w_full().center().child(wrap))
+            .child(
+                el().w_full().center().child(
+                    text(bot.name.clone())
+                        .key("right-panel-bot-name")
+                        .font(ts::DOC)
+                        .color(theme.text)
+                        .truncate(),
+                ),
+            )
+            .child(
+                el().w_full().center().child(
+                    text(format!("{} · {}", crate::bot_panel::provider_kind_label(bot.provider), bot.model))
+                        .font(ts::MONO)
+                        .color(theme.text_secondary)
+                        .truncate(),
+                ),
+            )
+    });
 
     let mut panel = col()
         .key("right-panel")
@@ -109,9 +321,14 @@ pub(super) fn right_panel(s: &AppState, kit: &Kit, theme: &UiTheme, width: f32, 
         .fill(theme.overlay)
         .system_material(SystemMaterial::Popover)
         .border_sides([1.0, 0.0, 0.0, 0.0], theme.border)
-        .shadow(-8.0, 28.0, theme.shadow_color())
-        .child(tab_row)
-        .child(bodywrap);
+        .shadow(-8.0, 28.0, theme.shadow_color());
+    if !drawer {
+        panel = panel.child(header_row);
+    }
+    if let Some(identity) = identity_block {
+        panel = panel.child(identity);
+    }
+    panel = panel.child(tab_row).child(bodywrap);
     if !drawer {
         // Last child, so the grip's hover layer paints above the panel surface.
         panel = panel.child(panel_resize_handle(s, theme, main_width));

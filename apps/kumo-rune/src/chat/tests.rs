@@ -106,6 +106,53 @@ fn panel_width_clamps_to_the_limits_and_the_chat_minimum() {
 }
 
 #[test]
+fn panel_header_identity_gear_and_close() {
+    let mut rt = runtime();
+    rt.update(|s: &mut AppState, _tx| s.load_demo());
+    tick(&mut rt);
+    open_panel(&mut rt);
+    // Identity block + header buttons mount (screenshots layout).
+    find(&rt, "right-panel-identity");
+    find(&rt, "right-panel-bot-name");
+    find(&rt, "right-panel-gear");
+    // Gear jumps back to the Bot tab from the work tab.
+    let work_tab = centre(&find(&rt, "rptab-1"));
+    click(&mut rt, work_tab);
+    assert_eq!(rt.state.right_panel_tab, 1);
+    let gear = centre(&find(&rt, "right-panel-gear"));
+    click(&mut rt, gear);
+    assert_eq!(rt.state.right_panel_tab, 0, "gear returns to bot settings");
+    // Close unmounts the panel.
+    let close = centre(&find(&rt, "right-panel-close"));
+    click(&mut rt, close);
+    // The panel leaves on its 0.34s exit transition; let it land.
+    for _ in 0..40 {
+        tick(&mut rt);
+    }
+    assert!(
+        !rt.elements().iter().any(|e| e.key.as_deref() == Some("right-panel")),
+        "close hides the panel"
+    );
+}
+
+#[test]
+fn try_asking_prompt_fills_the_composer() {
+    let mut rt = runtime();
+    open_panel(&mut rt);
+    let work_tab = centre(&find(&rt, "rptab-1"));
+    click(&mut rt, work_tab);
+    for _ in 0..5 {
+        tick(&mut rt);
+    }
+    // Real sections mount above the activity feed.
+    find(&rt, "panel-conversation");
+    find(&rt, "panel-computer");
+    let prompt = centre(&find(&rt, "right-panel-prompt-0"));
+    click(&mut rt, prompt);
+    assert_eq!(rt.state.draft.text, "Son yaptığın işi özetle", "prompt prefills the composer draft");
+}
+
+#[test]
 fn the_grip_sits_on_the_panel_edge_at_the_full_height() {
     let mut rt = runtime();
     open_panel(&mut rt);

@@ -93,7 +93,7 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
 - Timeline: gün ayırıcıları, kullanıcı balonu botun kimlik renginde dolu ve sağda, asistan cevabı raised blokta (düşünme/araç izi balonsuz üstte),
   Worked for katlı satırı, araç çağrı satırları. Timeline sanallaştırılır.
 - Ekran dili (2026-12-11 genişletme): sayfa başlıkları DOC adımında; istatistik değerleri DOC; içerik kartları CARD radius + raised dolgu + hairline kenarlık (aynı ölçü her ekranda: sağlayıcı, eklenti, ayarlar, kullanım, SDUI). Simge karosu dolu kimlik yüzeyidir; durum rozetleri semantik renkte hap kalır.
-- Sağ panel: Bot/İş sekmeleri kimlik dolgulu; İş akışı satırında durum işareti semantik renkli (✓ success, ! danger, … accent), araç adı ve hedefi ikincil mono tek satır.
+- Sağ panel: Bot/İş sekmeleri kimlik dolgulu; İş akışı satırında durum işareti semantik renkli (✓ success, ! danger, … accent), araç adı ve hedefi ikincil mono tek satır. Panel üstünde dişli (Bot sekmesi) + kapat başlığı ve kimlik bloğu (büyük avatar, ad, sağlayıcı·model satırı; ana botta yıldız) durur; İş sekmesi Aktivite listesinin üstünde Konuşma özeti, Bilgisayar (bağlantı/son senkron/daemon) kartı ve composer taslağını dolduran Dene önerileri taşır — rutinler/konular gibi bizde olmayan veriler uydurulmaz.
 - SDUI blokları chat kart diliyle aynıdır: liste işareti kimlik renginde, tablo başlığı dolgulu bant değil ikincil metin + hairline, kartlar raised + gölge.
 - Boş/yükleniyor/hata yüzeyleri dürüst kalır: sahte işlev üretilmez, hiyerarşi DOC/TITLE/LABEL basamaklarıyla korunur.
 - Onay: modal değil. Karar konuşma içinde, tam karar noktasında kart olarak
