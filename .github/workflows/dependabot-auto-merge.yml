@@ -1,8 +1,19 @@
 name: Dependabot auto-merge
 
-# Policy (2026-12-11): Dependabot minor/patch PRs merge automatically
-# once CI is green. Major bumps are NOT auto-merged (owner reviews).
-# Bypassing: close/reopen or neither — majors simply wait for a human.
+# Policy (2026-12-11, owner-authorized): the agent evaluates Dependabot
+# updates itself and automates the decision — the owner is informed in
+# the session report, not asked beforehand.
+# - minor/patch: auto-merge once required CI is green.
+# - major: auto-merge only if every bumped dependency is in
+#   MAJOR_ALLOWLIST below. A crate joins the allowlist after an agent
+#   evaluation (usage surface + upstream changelog + CI green on the
+#   rebased branch), recorded in brain/log/. Non-allowlisted majors
+#   wait for that evaluation; the agent then merges + allowlists, or
+#   closes the PR with a rationale comment (@dependabot ignore ...).
+# Evaluated: toml (0.8.23 -> 1.2.3+spec-1.1.0, 2026-12-11 — only
+# toml::from_str + toml::de::Error are used, in kumo-luau; the 0.9
+# breaking changes touch Serializer/Value/Deserializer, not that
+# surface; rebased CI green).
 
 on:
   pull_request:
@@ -11,9 +22,14 @@ permissions:
   contents: write
   pull-requests: write
 
+env:
+  # Space-separated crate names whose MAJOR bumps are pre-approved
+  # (see header). Keep in sync with brain/log/ evaluations.
+  MAJOR_ALLOWLIST: " toml "
+
 jobs:
   auto-merge:
-    name: enable auto-merge (minor/patch)
+    name: enable auto-merge (dependabot policy)
     if: github.actor == 'dependabot[bot]'
     runs-on: ubuntu-latest
     steps:
@@ -22,8 +38,36 @@ jobs:
         with:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Enable auto-merge for minor/patch updates
-        if: steps.metadata.outputs.update-type != 'semver-major'
+      - id: decide
+        name: Decide (minor/patch always; major only if allowlisted)
+        env:
+          UPDATE_TYPE: ${{ steps.metadata.outputs.update-type }}
+          DEP_NAMES: ${{ steps.metadata.outputs.dependency-names }}
+        run: |
+          set -eu
+          echo "update-type=$UPDATE_TYPE dependency-names=$DEP_NAMES allowlist=$MAJOR_ALLOWLIST"
+          # fetch-metadata reports e.g. "version-update:semver-major";
+          # match the substring, never the whole string.
+          case "$UPDATE_TYPE" in
+            *semver-major*)
+              for d in $(echo "$DEP_NAMES" | tr ',' ' '); do
+                case "$MAJOR_ALLOWLIST" in
+                  *" $d "*)
+                    echo "major bump for $d is allowlisted (agent-evaluated)"
+                    ;;
+                  *)
+                    echo "enable=false" >> "$GITHUB_OUTPUT"
+                    echo "::notice::major bump for $d is not allowlisted; awaiting agent evaluation"
+                    exit 0
+                    ;;
+                esac
+              done
+              ;;
+          esac
+          echo "enable=true" >> "$GITHUB_OUTPUT"
+
+      - name: Enable auto-merge
+        if: steps.decide.outputs.enable == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           PR_URL: ${{ github.event.pull_request.html_url }}

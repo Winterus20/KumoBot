@@ -40,7 +40,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 - Pratik: büyük işte PR'ı draft erken aç (görünürlük + CI geri bildirimi); devasa işi stacked PR'lara böl. `[skip ci]` yalnız belge/ara kayıt commit'lerinde kullanılır.
 
 ## Otomatik Commit/Push (ajan yetkisi)
-- Agent, görevi doğrulanmış mantıksal adımı tamamlayınca commit + push'u **sormadan** yapar: küçük iş `main`'e; büyük/riskli iş branch'e + PR (draft erken, CI yeşilinde auto-merge). Oturum sonunda doğrulanmış yarım iş bırakılmaz; engel varsa yapılır değil raporlanır.
+- Agent, görevi doğrulanmış mantıksal adımı tamamlayınca commit + push'u **sormadan** yapar: küçük iş `main`'e; büyük/riskli iş branch'e + PR (draft erken, CI yeşilinde auto-merge). Oturum sonunda doğrulanmış yarım iş bırakılmaz; engel varsa yapılır değil raporlanır. Dependabot major bump'larında karar agentındır: kullanım yüzeyi + changelog + rebase'li CI yeşili geçerse merge eder (değerlendirilen crate workflow allowlist'ine girer, `.github/workflows/dependabot-auto-merge.yml`), geçmezse gerekçeyle kapatır; sahibe önceden sorulmaz, oturum raporunda bildirilir.
 - Ön şart: diff gözden geçirilmiş, ilgisiz değişiklik süpürülmemiş, sır/artefakt yok; koşulmamış test "geçti" sayılmaz. Yarım/bozuk durum yalnız feature branch'ine commitlenir, `main`'e asla.
 - Sormadan yapılmaz: force-push, yeni bağımlılık/crate, kırıcı proto değişikliği, `accepted` ADR, başkasının dalını silme, sonek düşürme/1.0.0 (ADR'a aykırı bayat PR gerekçeli yorumla kapatılabilir). Tag + sürüm artışı otomatik kapsamdadır (bkz. Sürümleme).
 
