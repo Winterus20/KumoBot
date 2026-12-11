@@ -1,0 +1,274 @@
+use std::fmt;
+
+use async_trait::async_trait;
+use futures_util::StreamExt;
+use kumo_proto::{MessageRole, ProviderKind};
+use serde_json::{json, Value};
+
+use tokio::sync::mpsc;
+
+use crate::shared_client;
+use crate::types::{
+    parse_retry_after, truncate_err, ModelProvider, ProviderError, ProviderRequest, ProviderResult,
+    ProviderStreamChunk, ToolChoice,
+};
+
+use super::sse::OpenAiSseParser;
+
+const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+
+/// OpenAI-compatible Chat Completions SSE streaming provider (OpenAI, OpenRouter, TokenHarbor, Ollama, DeepSeek).
+#[derive(Clone)]
+pub struct OpenAiCompatProvider {
+    kind: ProviderKind,
+    name: String,
+    base_url: String,
+    api_key: String,
+    extra_headers: Vec<(String, String)>,
+    send_stream_options: bool,
+    client: reqwest::Client,
+}
+
+impl fmt::Debug for OpenAiCompatProvider {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenAiCompatProvider")
+            .field("kind", &self.kind)
+            .field("name", &self.name)
+            .field("base_url", &self.base_url)
+            .field("api_key", &"[REDACTED]")
+            .field("send_stream_options", &self.send_stream_options)
+            .finish()
+    }
+}
+
+impl OpenAiCompatProvider {
+    pub fn new(api_key: impl Into<String>, base_url: Option<String>) -> Self {
+        let base_url = base_url
+            .filter(|u| !u.trim().is_empty())
+            .unwrap_or_else(|| DEFAULT_OPENAI_BASE_URL.to_string())
+            .trim_end_matches('/')
+            .to_string();
+        Self {
+            kind: ProviderKind::OpenAiCompat,
+            name: "openai-compat".to_string(),
+            base_url,
+            api_key: api_key.into(),
+            extra_headers: Vec::new(),
+            send_stream_options: true,
+            // Cloning a `reqwest::Client` shares the underlying connection pool.
+            client: shared_client().clone(),
+        }
+    }
+
+    /// Replace the HTTP client (primarily for tests that need a custom timeout).
+    pub fn with_client(mut self, client: reqwest::Client) -> Self {
+        self.client = client;
+        self
+    }
+
+    pub fn with_kind(mut self, kind: ProviderKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
+    pub fn with_name(mut self, name: impl Into<String>) -> Self {
+        self.name = name.into();
+        self
+    }
+
+    pub fn with_header(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.extra_headers.push((key.into(), value.into()));
+        self
+    }
+
+    pub fn with_stream_options(mut self, enabled: bool) -> Self {
+        self.send_stream_options = enabled;
+        self
+    }
+}
+
+#[async_trait]
+impl ModelProvider for OpenAiCompatProvider {
+    fn kind(&self) -> ProviderKind {
+        self.kind
+    }
+
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    async fn stream_chat(
+        &self,
+        req: ProviderRequest,
+        tx: mpsc::Sender<ProviderStreamChunk>,
+    ) -> ProviderResult<()> {
+        let url = format!("{}/chat/completions", self.base_url);
+        let body = build_openai_request_body(&req, self.send_stream_options);
+
+        let mut builder = self.client.post(&url).json(&body);
+        if !self.api_key.is_empty() {
+            builder = builder.bearer_auth(&self.api_key);
+        }
+        for (k, v) in &self.extra_headers {
+            builder = builder.header(k, v);
+        }
+
+        let resp = builder.send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            // Read `Retry-After` before consuming the body: `text()` moves `resp`.
+            let retry_after = parse_retry_after(resp.headers());
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(ProviderError::from_http_status(
+                status.as_u16(),
+                truncate_err(&err_text),
+                retry_after,
+            ));
+        }
+
+        let mut parser = OpenAiSseParser::default();
+        let mut byte_stream = resp.bytes_stream();
+        while let Some(item) = byte_stream.next().await {
+            let bytes = item?;
+            for chunk in parser.push_bytes(&bytes)? {
+                if tx.send(chunk).await.is_err() {
+                    return Err(ProviderError::ChannelClosed);
+                }
+            }
+        }
+        for chunk in parser.finish()? {
+            if tx.send(chunk).await.is_err() {
+                return Err(ProviderError::ChannelClosed);
+            }
+        }
+        parser.verify_complete()?;
+        Ok(())
+    }
+}
+
+/// Build the OpenAI-compatible `/chat/completions` JSON payload.
+pub fn build_openai_request_body(req: &ProviderRequest, send_stream_options: bool) -> Value {
+    let mut messages = Vec::new();
+    if !req.system_prompt.is_empty() {
+        messages.push(json!({
+            "role": "system",
+            "content": req.system_prompt,
+        }));
+    }
+
+    for msg in &req.messages {
+        match msg.role {
+            MessageRole::System => {
+                messages.push(json!({
+                    "role": "system",
+                    "content": msg.content,
+                }));
+            }
+            MessageRole::User => {
+                messages.push(json!({
+                    "role": "user",
+                    "content": msg.content,
+                }));
+            }
+            MessageRole::Assistant => {
+                if msg.tool_calls.is_empty() {
+                    messages.push(json!({
+                        "role": "assistant",
+                        "content": msg.content,
+                    }));
+                } else {
+                    let tcs: Vec<Value> = msg
+                        .tool_calls
+                        .iter()
+                        .map(|tc| {
+                            let args_str = match &tc.arguments {
+                                Value::String(s) => s.clone(),
+                                other => other.to_string(),
+                            };
+                            json!({
+                                "id": tc.id,
+                                "type": "function",
+                                "function": {
+                                    "name": tc.name,
+                                    "arguments": args_str,
+                                }
+                            })
+                        })
+                        .collect();
+                    let content_val = if msg.content.is_empty() {
+                        Value::Null
+                    } else {
+                        Value::String(msg.content.clone())
+                    };
+                    messages.push(json!({
+                        "role": "assistant",
+                        "content": content_val,
+                        "tool_calls": tcs,
+                    }));
+                }
+            }
+            MessageRole::Tool => {
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": msg.tool_call_id.as_deref().unwrap_or(""),
+                    "content": msg.content,
+                }));
+            }
+        }
+    }
+
+    let mut body = json!({
+        "model": req.model,
+        "messages": messages,
+        "stream": true,
+    });
+
+    if send_stream_options {
+        body["stream_options"] = json!({ "include_usage": true });
+    }
+    if let Some(max_tokens) = req.max_tokens {
+        body["max_tokens"] = json!(max_tokens);
+    }
+    if let Some(temp) = req.temperature {
+        body["temperature"] = json!(temp);
+    }
+    if let Some(effort) = req
+        .reasoning_effort
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        body["reasoning_effort"] = json!(effort);
+    }
+    if !req.tools.is_empty() {
+        let tools: Vec<Value> = req
+            .tools
+            .iter()
+            .map(|t| {
+                json!({
+                    "type": "function",
+                    "function": {
+                        "name": t.name,
+                        "description": t.description,
+                        "parameters": t.input_schema,
+                    }
+                })
+            })
+            .collect();
+        body["tools"] = Value::Array(tools);
+    }
+
+    if let Some(choice) = &req.tool_choice {
+        body["tool_choice"] = match choice {
+            ToolChoice::Auto => json!("auto"),
+            ToolChoice::None => json!("none"),
+            ToolChoice::Required => json!("required"),
+            ToolChoice::Tool { name } => json!({
+                "type": "function",
+                "function": { "name": name },
+            }),
+        };
+    }
+
+    body
+}
