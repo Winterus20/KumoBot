@@ -114,6 +114,7 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. Oturum başında [state.
 | Tarih | Başlık | Özet |
 | :--- | :--- | :--- |
 | [2026-12-11](log/2026-12-11-provider-model-toplu-secim-uygulama.md) | Provider Model Kartı Uygulaması (T1-T3) | Ekip pipeline'ı: T1 state.rs +1002 (+7 test), T2 providers.rs +445, T3 KABUL 4/4 kapı kusursuz; nextest 103/103, clippy 0, wasm 0; görsel kontrol kullanıcıda. |
+| [2026-12-11](log/2026-12-11-react-ui-karari.md) | Karar: React UI Geri Gelmeyecek | Kullanıcı kararı (2026-12-11): tek UI Rune; dev.ps1/Dockerfile React varsayımları geri dönüşle değil Rune/wasm'a çevirerek veya emekliye ayırarak onarılacak; ADR açılmadı (onay gerekir). |
 | [2026-12-11](log/2026-12-11-readme-standard.md) | README Standart Yenilemesi | README büyük-repo standardına çekildi (ikon/rozet/içindekiler/mermaid/tablolar); eksik `LICENSE` (MIT) eklendi; sahte CI rozeti/ekran görüntüsü eklenmedi; link+anchor denetimi kırık 0. |
 | [2026-12-11](log/2026-12-11-dokumantasyon-guncellemesi.md) | Dokümantasyon Güncellemesi | Yaşayan belgeler (README/CLAUDE/AGENTS/brain/docs/DESIGN) Rune + modülerleşme sonrası gerçekliğe çekildi; tarihî log/decisions dokunulmadan bırakıldı; link denetimi + `git status`, cargo koşulmadı. |
 | [2026-12-11](log/2026-12-11-ui-resync-uygulama.md) | UI Resync Planı Uygulandı (3 Dalga) | Connected'da resync + cursor-reset reconnect + poll fallback; kumod açılışında roster emit; son-senkron göstergesi + yenile düğmeleri; workspace check + etkilenen 149 test yeşil, canlı açılışta ilk olay `bot_roster_updated`. |

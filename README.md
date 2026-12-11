@@ -179,7 +179,7 @@ graph LR
 | `kumo-cli` | `kumo` terminal istemcisi |
 | `apps/kumo-rune` | Native Rune masaüstü uygulaması (pin `cb9bbfa`); aynı görünümler wasm32 paketi olarak da derlenir |
 
-> Eski tekil `kumo-core` crate'i 2026-12-09 modülerleştirmesiyle yukarıdaki crate'lere bölündü. React/PWA ve Tauri kabuğu 2026-12-10'da silindi; arayüz artık Rune'dur.
+> Eski tekil `kumo-core` crate'i 2026-12-09 modülerleştirmesiyle yukarıdaki crate'lere bölündü. React/PWA ve Tauri kabuğu 2026-12-10'da silindi ve geri gelmeyecek; tek arayüz Rune'dur.
 
 ## Yapılandırma
 

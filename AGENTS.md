@@ -14,7 +14,7 @@ Tüm ajanlar için tek bağlayıcı kural kaynağıdır. Uzun vadeli hafıza `br
 ## Mimari Özet ve Katı Kısıtlar
 - **Workspace (16 üye):** `crates/kumo-proto` (donmuş DTO + `ts-rs` -> `apps/kumo-ui/src/generated/`), `crates/kumo-luau`, `crates/kumo-store`, `crates/kumo-security`, `crates/kumo-provider`, `crates/kumo-bots`, `crates/kumo-mcp`, `crates/kumo-hooks`, `crates/kumo-memory`, `crates/kumo-external`, `crates/kumo-agent`, `crates/kumo-server`, `crates/kumo-client`, `crates/kumod`, `crates/kumo-cli`, `apps/kumo-rune` (native UI). Ayrıntı: [README.md](README.md).
 - **Frozen Contract:** `kumo-proto` alan/serde değişikliğinde `cargo test -p kumo-proto` ile `apps/kumo-ui/src/generated/` yenilenir.
-- **UI Gerçeği:** React/PWA ve Tauri silindi; tek UI `apps/kumo-rune`'dur (native + opt-in wasm32 web). `apps/kumo-ui/` altında yalnız `ts-rs` çıktısı (`src/generated/`) yaşar, uygulama kodu yazılmaz.
+- **UI Gerçeği:** React/PWA ve Tauri silindi ve geri gelmeyecek; tek UI `apps/kumo-rune`'dur (native + opt-in wasm32 web). `apps/kumo-ui/` altında yalnız `ts-rs` çıktısı (`src/generated/`) yaşar, uygulama kodu yazılmaz.
 - **Prompt Cache Integrity:** Dinamik hafıza, eklenti listesi veya bot kadrosu system prompt başına yazılmaz; `<system-update>` olarak mesaj sonuna eklenir.
 - **Secret Boundary:** Luau düz metin sır okumaz; `{{secret:name}}` yalnızca `http_domains` doğrulaması sonrası `kumo.http` ağ sınırında enjekte edilir.
 - **Luau Isolation:** Her eklenti kendi izole `mlua::Lua` VM/aktöründe çalışır (`sandbox(true)`, bellek/CPU limiti); VM Tokio task'ları arasında paylaşılmaz.

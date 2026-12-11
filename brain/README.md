@@ -20,7 +20,7 @@ Destekleyici indeks ve şablonlar: [index.md](index.md) (tüm `brain/` belleğin
 
 Ayrıntılar, commit temeli ve çalışma ağacı WIP ayrımı için [state.md](state.md) ve [index.md](index.md) esas alınır:
 - **Workspace:** 16 üye — 15 Rust crate'i (`kumo-proto`, `kumo-luau`, `kumo-store`, `kumo-security`, `kumo-provider`, `kumo-bots`, `kumo-mcp`, `kumo-hooks`, `kumo-memory`, `kumo-external`, `kumo-agent`, `kumo-server`, `kumo-client`, `kumod`, `kumo-cli`) + `apps/kumo-rune` (eski `kumo-core` 2026-12-09'da bölündü).
-- **UI & Masaüstü:** `apps/kumo-rune` native Rune masaüstü UI (+ opt-in wasm32 web paketi). React/PWA ve Tauri silindi (2026-12-10); `apps/kumo-ui/` altında yalnız `ts-rs` generated tipleri kaldı.
+- **UI & Masaüstü:** `apps/kumo-rune` native Rune masaüstü UI (+ opt-in wasm32 web paketi). React/PWA ve Tauri silindi (2026-12-10) ve geri gelmeyecek; `apps/kumo-ui/` altında yalnız `ts-rs` generated tipleri kaldı.
 - **Eklentiler & Dağıtım:** 1 varsayılan Luau eklentisi (`plugins/sample-status-panel`; `channel-telegram` 2026-12-09'da silindi), `docs/` (15 tasarım/plan belgesi) ve `deploy/` (`Dockerfile`, `docker-compose.yml`, `kumod.service`, `kumod.env.example`).
 
 ---
