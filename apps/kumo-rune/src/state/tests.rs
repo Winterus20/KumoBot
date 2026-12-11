@@ -927,6 +927,49 @@ fn tick_covers_busy_and_approval_bots() {
 }
 
 #[test]
+fn hovered_idle_bot_ticks_and_follows_pointer() {
+    let mut s = avatar_test_state();
+    // bot-2 idle, not selected/busy: only the hover wakes it.
+    s.avatar_boxes.insert("bot-2".to_string(), (100.0, 100.0, 32.0, 32.0));
+    s.avatar_hover_bot = Some("bot-2".to_string());
+    s.pointer_window = Some((190.0, 116.0));
+    s.tick_live_avatars(40.0);
+    assert!(s.live_poses.contains_key("bot-2"), "hovered idle bot ticked");
+    for i in 1..=20 {
+        s.tick_live_avatars(40.0 + f64::from(i) * 0.05);
+    }
+    let pose = s.live_poses["bot-2"];
+    assert!(pose.gaze_x > 0.25, "gaze follows pointer right: {}", pose.gaze_x);
+    assert!(
+        pose.gaze_y.abs() < 0.35,
+        "pointer level with the eyes: {}",
+        pose.gaze_y
+    );
+}
+
+#[test]
+fn pointer_leaving_reach_clears_hover_and_eases_back() {
+    let mut s = avatar_test_state();
+    s.avatar_boxes.insert("bot-2".to_string(), (100.0, 100.0, 32.0, 32.0));
+    s.avatar_hover_bot = Some("bot-2".to_string());
+    s.pointer_window = Some((190.0, 116.0));
+    for i in 0..=20 {
+        s.tick_live_avatars(40.0 + f64::from(i) * 0.05);
+    }
+    assert!(s.live_avatars["bot-2"].follow().attention > 0.5, "following");
+    s.pointer_window = Some((900.0, 900.0));
+    s.tick_live_avatars(41.1);
+    assert_eq!(s.avatar_hover_bot, None, "hover cleared outside 2x reach");
+    for i in 1..=30 {
+        s.tick_live_avatars(41.1 + f64::from(i) * 0.1);
+    }
+    assert!(
+        s.live_avatars["bot-2"].follow().attention < 0.01,
+        "eased back to rest"
+    );
+}
+
+#[test]
 fn denied_approval_stamps_blocked_six_seconds() {
     let mut s = avatar_test_state();
     s.last_poll_secs = 50.0;

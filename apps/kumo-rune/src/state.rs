@@ -154,6 +154,11 @@ pub struct AppState {
     /// Last laid-out avatar slot box (left, top, width, height) in window
     /// points per bot, fed by avatar_slot_pose's on_pointer_move_local.
     pub avatar_boxes: HashMap<String, (f32, f32, f32, f32)>,
+    /// Bot whose avatar slot the pointer currently hovers (fed by
+    /// avatar_slot_pose's on_pointer_move_local alongside the box);
+    /// cleared by tick_live_avatars once the pointer leaves the slot
+    /// box expanded by 2x its size, or leaves the window.
+    pub avatar_hover_bot: Option<String>,
     /// OS reduced-motion preference as last seen by view
     /// (`Cx::is_reduced_motion`); synced from the view note each poll tick.
     pub reduced_motion_system: bool,

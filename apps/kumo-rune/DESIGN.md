@@ -152,7 +152,7 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
 - Hacim hissi stroke halkasıyla verilir; canlı shader yok. Ribbons yalnız
   Working/Done'da, gövde tonlarında çizilir.
 - Bakış izleme spring hızıyla çalışır: yarıda kesilen hareket momentumunu korur.
-  Canlı avatar seçili bot + meşgul/onaylı botlarda yaşar; dinlenmede poll uyur.
+  Canlı avatar seçili bot + meşgul/onaylı botlarda ve imleç avatarın üzerindeyken yaşar; dinlenmede poll uyur. Hover imleci yalnız avatarın 2× boyutu menzilinde izler, ayrılınca bakış spring hızıyla dine döner (MausBot hover-gaze deseni).
 - Fotoğraf (varsa) üretilen gövdenin yerine geçer; çözülemezse baş harf döşemesi.
   Özel renk (#rrggbb) ton/galeri rengini ezer.
 - Azaltılmış hareket OS tercihine bağlıdır (Cx::is_reduced_motion): canlı poz

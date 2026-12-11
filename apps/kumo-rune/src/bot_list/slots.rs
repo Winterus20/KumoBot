@@ -129,6 +129,7 @@ pub fn avatar_slot_pose(bot: &BotProfile, s: &AppState, theme: &UiTheme, size: f
                     bot_id.clone(),
                     (p.window_x - p.x, p.window_y - p.y, p.w, p.h),
                 );
+                s.avatar_hover_bot = Some(bot_id.clone());
                 tx.live_only();
                 tx.request_poll();
             }
