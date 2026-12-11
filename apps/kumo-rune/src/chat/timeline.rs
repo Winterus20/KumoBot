@@ -281,7 +281,13 @@ fn assistant_row(s: &AppState, kit: &Kit, theme: &UiTheme, m: &ChatMsg) -> El {
                 .key(format!("tools-{}-{start}", m.id))
                 .w_full()
                 .min_w(0.0)
-                .gap(4.0);
+                .gap(4.0)
+                .child(
+                    text(format!("Araç çağrıları · {}", tools.len()))
+                        .key(format!("tools-label-{msg}-{start}", msg = m.id))
+                        .font(ts::CAPTION)
+                        .color(theme.text_secondary),
+                );
             for (tool_seg, t) in &tools {
                 block = block.child(tool_row(theme, &m.id, tool_idx_of[*tool_seg], t));
             }
@@ -440,22 +446,46 @@ pub(super) fn worked_summary_label(secs: Option<u32>, any_running: bool) -> Stri
     }
 }
 
-/// Synthetic placeholder summaries emitted by some runtimes in place of
-/// real arguments/output: {"summary":"<tool> [pending]"} and kin. Returns
-/// the cleaned summary text (state suffix stripped) when the value is
-/// exactly that shape, so callers can hide the boxes and show the clean
-/// words instead of raw JSON. Real payloads return None.
-pub(super) fn synthetic_summary(s: &str) -> Option<String> {
-    let value: serde_json::Value = serde_json::from_str(s.trim()).ok()?;
-    let summary = value.get("summary")?.as_str()?;
+/// Synthetic placeholder text emitted by some runtimes in place of real
+/// arguments/output, in two shapes: the JSON form
+/// {"summary":"<tool> [pending]"} and the plain-text form
+/// "<tool> [pending]" (also the call-id form "call_01x [completed]").
+/// Returns the cleaned head (state suffix stripped) for both. The plain
+/// form only matches when the head is a single token, so a real
+/// multi-word sentence ending in a bracketed state is never mistaken
+/// for a placeholder. Real payloads return None.
+pub(super) fn synthetic_status_text(s: &str) -> Option<String> {
+    let trimmed = s.trim();
+    // JSON form.
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        let summary = value.get("summary")?.as_str()?;
+        for state in ["pending", "in_progress", "completed", "failed"] {
+            let suffix = format!(" [{state}]");
+            if let Some(clean) = summary.strip_suffix(&suffix) {
+                return Some(clean.trim().to_string());
+            }
+        }
+        return None;
+    }
+    // Plain-text form: "<single-token> [state]".
     for state in ["pending", "in_progress", "completed", "failed"] {
         let suffix = format!(" [{state}]");
-        if let Some(clean) = summary.strip_suffix(&suffix) {
-            return Some(clean.trim().to_string());
+        if let Some(head) = trimmed.strip_suffix(&suffix) {
+            let head = head.trim();
+            if !head.is_empty() && !head.chars().any(char::is_whitespace) {
+                return Some(head.to_string());
+            }
+            return None;
         }
     }
     None
 }
+
+/// Compatibility name for synthetic_status_text (earlier callers/tests).
+pub(super) fn synthetic_summary(s: &str) -> Option<String> {
+    synthetic_status_text(s)
+}
+
 
 /// Header name for one call: thoughts read as thinking, and a raw
 /// "call_..." id (some runtimes name the call, not the tool) reads as a
@@ -470,16 +500,35 @@ pub(super) fn tool_display_name(name: &str) -> String {
     }
 }
 
-/// The target words shown in a tool-row header: a synthetic summary is
-/// cleaned (and dropped when it only repeats the tool name), real
+/// Header name for an actual call row: a "call_..." id never shows. When
+/// the cleaned synthetic head (from the target, else the output) is a
+/// real tool name, the row is named by it ("webfetch [pending]" shows as
+/// webfetch); otherwise the generic label stands.
+pub(super) fn tool_display_name_for(t: &ToolLine) -> String {
+    if t.name.starts_with("call_") {
+        let cleaned =
+            synthetic_status_text(&t.target).or_else(|| synthetic_status_text(&t.output));
+        if let Some(head) = cleaned {
+            if !head.is_empty() && !head.starts_with("call_") {
+                return head;
+            }
+        }
+    }
+    tool_display_name(&t.name)
+}
+
+
+/// The target words shown in a tool-row header: a synthetic target (JSON
+/// or plain form) is cleaned and dropped when it only repeats the shown
+/// tool name, so raw "[pending]" text never reaches the header; real
 /// arguments keep the raw text the header always truncated.
 fn clean_header_target(t: &ToolLine) -> String {
     if t.name == "thought" {
         return String::new();
     }
-    match synthetic_summary(&t.target) {
+    match synthetic_status_text(&t.target) {
         Some(clean) => {
-            if clean.is_empty() || clean == t.name {
+            if clean.is_empty() || clean == t.name || clean == tool_display_name_for(t) {
                 String::new()
             } else {
                 clean
@@ -488,6 +537,7 @@ fn clean_header_target(t: &ToolLine) -> String {
         None => t.target.clone(),
     }
 }
+
 
 /// Thinking text carried by a segment: a Thinking segment, or a legacy
 /// thought Tool segment (its output is the reasoning text).
@@ -653,7 +703,7 @@ fn tool_row(theme: &UiTheme, msg_id: &str, idx: usize, t: &ToolLine) -> El {
     } else {
         theme.accent
     };
-    let display_name = tool_display_name(&t.name);
+    let display_name = tool_display_name_for(t);
     let clean_target = clean_header_target(t);
     let mut accessible = format!("{display_name}, {status}");
     if !clean_target.is_empty() {
@@ -701,7 +751,7 @@ fn tool_row(theme: &UiTheme, msg_id: &str, idx: usize, t: &ToolLine) -> El {
         // Legacy guard: segments normally carry thinking as Thinking text;
         // a thought arriving as a Tool segment renders its output as plain
         // secondary text, never as a mono box.
-        if !t.output.is_empty() && synthetic_summary(&t.output).is_none() {
+        if !t.output.is_empty() && synthetic_status_text(&t.output).is_none() {
             out = out.child(
                 text(t.output.clone())
                     .key(format!("tool-result-{msg_id}-{idx}"))
@@ -709,16 +759,16 @@ fn tool_row(theme: &UiTheme, msg_id: &str, idx: usize, t: &ToolLine) -> El {
                     .color(theme.text_secondary)
                     .wrap(),
             );
-        } else if !t.done && synthetic_summary(&t.output).is_none() {
+        } else if !t.done && synthetic_status_text(&t.output).is_none() {
             out = out.child(waiting());
         }
         return out;
     }
-    // Synthetic placeholder payloads ({"summary":"<tool> [pending]"} and
-    // kin) render no detail boxes at all: the header status word carries
-    // the state and the cleaned summary already shows in the header.
-    // Real arguments/output keep the mono boxes below.
-    if !t.target.is_empty() && synthetic_summary(&t.target).is_none() {
+    // Synthetic placeholder payloads (JSON {"summary":"<tool> [pending]"}
+    // or plain "<tool> [pending]") render no detail boxes at all: the
+    // header status word carries the state and the cleaned head already
+    // shows in the header. Real arguments/output keep the mono boxes.
+    if !t.target.is_empty() && synthetic_status_text(&t.target).is_none() {
         out = out.child(tool_section(
             theme,
             "Argümanlar",
@@ -730,7 +780,7 @@ fn tool_row(theme: &UiTheme, msg_id: &str, idx: usize, t: &ToolLine) -> El {
         ));
     }
     if !t.output.is_empty() {
-        if synthetic_summary(&t.output).is_none() {
+        if synthetic_status_text(&t.output).is_none() {
             out = out.child(tool_section(
                 theme,
                 "Sonuç",

@@ -6,8 +6,8 @@
 
 use super::*;
 use super::timeline::{
-    mono_preview, synthetic_summary, thinking_accessible, thinking_label, tool_display_name,
-    tool_status_word, worked_summary_label,
+    mono_preview, synthetic_status_text, synthetic_summary, thinking_accessible, thinking_label,
+    tool_display_name, tool_display_name_for, tool_status_word, worked_summary_label,
 };
 use crate::state::{MsgSegment, ToolLine};
 use rune::{Cx, ElementInfo, Env, Runtime};
@@ -324,6 +324,49 @@ fn tool_status_thinking_and_worked_words() {
     assert_eq!(synthetic_summary("{\"path\":\"x\"}"), None);
     assert_eq!(synthetic_summary("cargo test"), None);
     assert_eq!(synthetic_summary("{\"summary\":\"sıradan özet\"}"), None);
+    // Plain-text placeholders (the shape runtimes actually emit in the
+    // output field) clean the same way; a real multi-word sentence that
+    // merely ends with a bracketed state is not a placeholder.
+    assert_eq!(
+        synthetic_status_text("edit [pending]"),
+        Some("edit".to_string())
+    );
+    assert_eq!(
+        synthetic_status_text("call_01a266964c [completed]"),
+        Some("call_01a266964c".to_string())
+    );
+    assert_eq!(
+        synthetic_status_text("webfetch [in_progress]"),
+        Some("webfetch".to_string())
+    );
+    assert_eq!(
+        synthetic_status_text("  edit [failed]  "),
+        Some("edit".to_string())
+    );
+    assert_eq!(synthetic_status_text("görev tamamlandı [completed]"), None);
+    assert_eq!(synthetic_status_text("tamamdır."), None);
+    // A call_... row is named by the cleaned real tool name when there is
+    // one, and by the generic label otherwise; the id never shows.
+    assert_eq!(
+        tool_display_name_for(&ToolLine {
+            name: "call_01a266964c".to_string(),
+            target: "webfetch [pending]".to_string(),
+            output: String::new(),
+            is_error: false,
+            done: false,
+        }),
+        "webfetch"
+    );
+    assert_eq!(
+        tool_display_name_for(&ToolLine {
+            name: "call_01a266964c".to_string(),
+            target: String::new(),
+            output: "call_01a266964c [completed]".to_string(),
+            is_error: false,
+            done: true,
+        }),
+        "Araç çağrısı"
+    );
 }
 
 /// The demo turn m2 carries one finished shell call (target = the
@@ -563,5 +606,81 @@ fn synthetic_pending_placeholder_renders_no_detail_boxes() {
             .iter()
             .all(|e| e.text.as_deref() != Some(synthetic)),
         "raw synthetic JSON reached the tree"
+    );
+}
+
+/// Plain-text placeholders in the output field ("edit [pending]") are
+/// not content: no result/args box and no waiting line, while a row with
+/// real output keeps its mono box. A thinking-less tool run carries its
+/// calm section label.
+#[test]
+fn plain_synthetic_output_renders_no_boxes() {
+    let edit_pending = ToolLine {
+        name: "edit".to_string(),
+        target: "edit [pending]".to_string(),
+        output: "edit [pending]".to_string(),
+        is_error: false,
+        done: false,
+    };
+    let read_real = ToolLine {
+        name: "read".to_string(),
+        target: "rapor.txt".to_string(),
+        output: "gerçek içerik".to_string(),
+        is_error: false,
+        done: true,
+    };
+    let mut rt = runtime();
+    rt.update(|s: &mut AppState, _tx| {
+        s.load_demo();
+        s.messages.clear();
+        s.messages.push(segment_msg(
+            "syn2",
+            vec![
+                MsgSegment::Thinking("dosyayı düzenliyorum".to_string()),
+                MsgSegment::Tool(edit_pending.clone()),
+                MsgSegment::Tool(read_real.clone()),
+            ],
+            vec![edit_pending, read_real],
+            "",
+        ));
+        s.messages.push(segment_msg(
+            "plain1",
+            vec![MsgSegment::Tool(read_tool_line())],
+            vec![read_tool_line()],
+            "",
+        ));
+        s.rebuild_timeline();
+    });
+    for _ in 0..60 {
+        tick(&mut rt);
+    }
+    // Standalone run (no thinking): labelled, rows visible unopened.
+    find(&rt, "tools-label-plain1-0");
+    find(&rt, "tool-row-plain1-0");
+    // Inside the thinking block: open it, then the pending edit row is
+    // box-less while the real read row keeps its boxes.
+    let head = find(&rt, "thinking-syn2-0");
+    click(&mut rt, centre(&head));
+    for _ in 0..30 {
+        tick(&mut rt);
+    }
+    find(&rt, "tool-row-syn2-0");
+    find(&rt, "tool-row-syn2-1");
+    assert!(!exists(&rt, "tool-args-syn2-0"), "plain synthetic args box rendered");
+    assert!(
+        !exists(&rt, "tool-result-syn2-0"),
+        "plain synthetic result box rendered"
+    );
+    assert!(
+        !exists(&rt, "tool-waiting-syn2-0"),
+        "plain synthetic waiting line rendered"
+    );
+    find(&rt, "tool-args-syn2-1");
+    find(&rt, "tool-result-syn2-1");
+    assert!(
+        rt.elements()
+            .iter()
+            .all(|e| e.text.as_deref() != Some("edit [pending]")),
+        "raw plain synthetic placeholder reached the tree"
     );
 }
