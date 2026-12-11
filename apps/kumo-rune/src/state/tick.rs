@@ -77,6 +77,7 @@ impl AppState {
         use crate::avatar::definition::AvatarMood;
 
         let dt = (now_secs - self.last_poll_secs).clamp(0.0, 0.1);
+        self.refresh_preview_cache();
         self.last_poll_secs = now_secs;
         self.sync_avatar_hover();
         self.avatar_pop_at.retain(|_, t| now_secs - *t < 1.0);

@@ -59,6 +59,8 @@ impl AppState {
             draft_attachments: Vec::new(),
             parked_drafts: HashMap::new(),
             parked_attachments: HashMap::new(),
+            preview_cache: HashMap::new(),
+            preview_stamp: (0, String::new(), 0),
             busy_bot: None,
             busy_turn: None,
             approval_mode_auto: false,
@@ -314,6 +316,46 @@ impl AppState {
                 path,
                 avatar_motion_pref_value(self.avatar_motion_enabled).to_string(),
             );
+        }
+    }
+
+    /// Rebuild the per-bot preview/time cache when the message tail
+    /// fingerprint moved. Called from the poll tick (never from view):
+    /// renders read O(1) entries instead of rescanning per bot.
+    pub fn refresh_preview_cache(&mut self) {
+        let (len, last_id, last_len) = match self.messages.last() {
+            Some(m) => (self.messages.len(), m.id.as_str(), m.text.len()),
+            None => (0, "", 0),
+        };
+        if len == self.preview_stamp.0
+            && last_id == self.preview_stamp.1.as_str()
+            && last_len == self.preview_stamp.2
+        {
+            return;
+        }
+        self.preview_stamp = (len, last_id.to_string(), last_len);
+        let ids: Vec<String> = self.bots.iter().map(|b| b.id.clone()).collect();
+        self.preview_cache.clear();
+        for id in ids {
+            let preview = self.last_preview(&id);
+            let time_label = self.last_time_label(&id);
+            self.preview_cache.insert(id, (preview, time_label));
+        }
+    }
+
+    /// Cached preview (tick-refreshed); falls back to the scan when the
+    /// cache has no entry yet (tests render without a poll tick).
+    pub fn cached_preview(&self, bot_id: &str) -> String {
+        match self.preview_cache.get(bot_id) {
+            Some((preview, _)) => preview.clone(),
+            None => self.last_preview(bot_id),
+        }
+    }
+
+    pub fn cached_time_label(&self, bot_id: &str) -> String {
+        match self.preview_cache.get(bot_id) {
+            Some((_, time_label)) => time_label.clone(),
+            None => self.last_time_label(bot_id),
         }
     }
 

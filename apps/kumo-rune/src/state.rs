@@ -91,6 +91,11 @@ pub struct AppState {
     /// included — unsent text never lands in another bot's chat.
     pub parked_drafts: HashMap<String, TextEdit>,
     pub parked_attachments: HashMap<String, Vec<DraftAttachment>>,
+    /// Per-bot last-message preview + time cache, rebuilt in tick when
+    /// the message fingerprint changes: rail rows read it per rebuild
+    /// instead of rescanning the whole timeline per bot per frame.
+    pub preview_cache: HashMap<String, (String, String)>,
+    pub preview_stamp: (usize, String, usize),
     pub busy_bot: Option<String>,
     pub busy_turn: Option<String>,
     pub approval_mode_auto: bool,

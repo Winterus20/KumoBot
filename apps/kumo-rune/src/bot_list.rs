@@ -98,10 +98,10 @@ fn bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
     let preview = if busy {
         "Çalışıyor…".to_string()
     } else {
-        s.last_preview(&bot.id)
+        s.cached_preview(&bot.id)
     };
     if !preview.is_empty() {
-        let time_label = if busy { String::new() } else { s.last_time_label(&bot.id) };
+        let time_label = if busy { String::new() } else { s.cached_time_label(&bot.id) };
         let mut prow = row()
             .gap(6.0)
             .center_y()
@@ -336,7 +336,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .filter(|b| {
             q.is_empty()
                 || b.name.to_lowercase().contains(&q)
-                || s.last_preview(&b.id).to_lowercase().contains(&q)
+                || s.cached_preview(&b.id).to_lowercase().contains(&q)
         })
         .collect();
 

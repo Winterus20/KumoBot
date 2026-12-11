@@ -258,10 +258,10 @@ fn bot_help(bot: &BotProfile, s: &AppState) -> String {
     if s.is_bot_busy(&bot.id) {
         help.push_str(" · Çalışıyor…");
     } else {
-        let preview = s.last_preview(&bot.id);
+        let preview = s.cached_preview(&bot.id);
         if !preview.is_empty() {
             help.push_str(&format!(" · {preview}"));
-            let time_label = s.last_time_label(&bot.id);
+            let time_label = s.cached_time_label(&bot.id);
             if !time_label.is_empty() {
                 help.push_str(&format!(" · {time_label}"));
             }
@@ -580,10 +580,10 @@ fn expanded_bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
     let preview = if busy {
         "Çalışıyor…".to_string()
     } else {
-        s.last_preview(&bot.id)
+        s.cached_preview(&bot.id)
     };
     if !preview.is_empty() {
-        let time_label = if busy { String::new() } else { s.last_time_label(&bot.id) };
+        let time_label = if busy { String::new() } else { s.cached_time_label(&bot.id) };
         let mut prow = row()
             .gap(6.0)
             .center_y()
@@ -667,7 +667,7 @@ fn render_expanded(s: &AppState, kit: &Kit, theme: &UiTheme, width: f32, win_w: 
         .filter(|b| {
             q.is_empty()
                 || b.name.to_lowercase().contains(&q)
-                || s.last_preview(&b.id).to_lowercase().contains(&q)
+                || s.cached_preview(&b.id).to_lowercase().contains(&q)
         })
         .collect();
     let selected_id = s.selected_bot.clone();

@@ -93,10 +93,10 @@ pub(super) fn right_panel(s: &AppState, kit: &Kit, theme: &UiTheme, width: f32, 
         let preview_text = if busy_now {
             "Çalışıyor…".to_string()
         } else {
-            let p = s.last_preview(&bot_id);
+            let p = s.cached_preview(&bot_id);
             if p.is_empty() { "Henüz mesaj yok".to_string() } else { p }
         };
-        let time_text = if busy_now { String::new() } else { s.last_time_label(&bot_id) };
+        let time_text = if busy_now { String::new() } else { s.cached_time_label(&bot_id) };
         body = body
             .child(panel_section_header("Konuşma", theme))
             .child(
