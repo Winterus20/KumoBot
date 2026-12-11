@@ -15,7 +15,7 @@ use rune_kit::{Button, ButtonVariant, Kit, Switch, TextInput};
 
 use crate::icons;
 use crate::mot;
-use crate::state::{AppState, ThemePref, UiCommand};
+use crate::state::{AppState, RailTab, ThemePref, UiCommand};
 use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, UiTheme};
 
 mod archive;
@@ -358,6 +358,25 @@ fn daemon_section(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) -> El 
 
 
 
+/// Providers live inside Settings (no rail tab): this card pushes the
+/// full providers screen (its own loading/login flows and poll gate key
+/// off RailTab::Providers); the providers header carries the way back.
+fn providers_section(kit: &Kit, theme: &UiTheme) -> El {
+    card("settings-providers", theme)
+        .child(section_header(
+            "Sağlayıcılar",
+            "Model sağlayıcıları, kurulum ve girişler. Bağlı her sağlayıcının modelleri sohbet model menüsünde seçilebilir.",
+            theme,
+        ))
+        .child(
+            Button::new("Sağlayıcıları yönet")
+                .variant(ButtonVariant::Submit)
+                .on_press(|st: &mut AppState| st.tab = RailTab::Providers)
+                .build(kit)
+                .key("settings-open-providers"),
+        )
+}
+
 pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) -> El {
     let header = col()
         .key("settings-header")
@@ -368,7 +387,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) -> El {
         .fill(theme.card)
         .child(text("Ayarlar").font(ts::DOC).color(theme.text))
         .child(
-            text("Görünüm, daemon bağlantısı, MCP sunucuları, Vault anahtarları ve arşiv.")
+            text("Görünüm, sağlayıcılar, daemon bağlantısı, MCP sunucuları, Vault anahtarları ve arşiv.")
                 .font(ts::LABEL)
                 .color(theme.text_secondary),
         );
@@ -403,6 +422,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) -> El {
                                 .py(16.0)
                                 .gap(20.0)
                                 .child(appearance_section(s, kit, theme))
+                                .child(providers_section(kit, theme))
                                 .child(daemon_section(s, kit, theme, narrow))
                                 .child(mcp_section(s, kit, theme))
                                 .child(vault_section(s, kit, theme))
@@ -411,3 +431,61 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) -> El {
                 ),
         )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Cx, ElementInfo, Env, Runtime};
+
+    fn settings_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+        let theme = UiTheme::new(s.theme_pref.is_dark(cx.system_dark()));
+        let kit = std::sync::Arc::new(theme.kit());
+        let (win_w, _win_h) = cx.window_size();
+        render(s, &kit, &theme, win_w < 600.0)
+    }
+
+    fn providers_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+        let theme = UiTheme::new(s.theme_pref.is_dark(cx.system_dark()));
+        let kit = std::sync::Arc::new(theme.kit());
+        crate::providers::render(s, &kit, &theme)
+    }
+
+    fn find(rt: &Runtime<AppState>, key: &str) -> ElementInfo {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("no element with key {key}"))
+    }
+
+    fn centre(e: &ElementInfo) -> (f32, f32) {
+        (e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0)
+    }
+
+    fn click(rt: &mut Runtime<AppState>, (x, y): (f32, f32)) {
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn settings_card_pushes_providers_screen() {
+        let mut rt = Runtime::new(AppState::new(), settings_view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        let btn = centre(&find(&rt, "settings-open-providers"));
+        click(&mut rt, btn);
+        assert_eq!(rt.state.tab, RailTab::Providers, "providers open from inside Settings");
+    }
+
+    #[test]
+    fn providers_back_button_returns_to_settings() {
+        let mut s = AppState::new();
+        s.tab = RailTab::Providers;
+        let mut rt = Runtime::new(s, providers_view, (1280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        let back = centre(&find(&rt, "providers-back"));
+        click(&mut rt, back);
+        assert_eq!(rt.state.tab, RailTab::Settings, "back returns to Settings");
+    }
+}
+

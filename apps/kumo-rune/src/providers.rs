@@ -24,7 +24,7 @@ use rune_kit::{Button, ButtonVariant, Divider, Kit, TextInput};
 
 use crate::icons;
 use crate::mot;
-use crate::state::{AppState, ProviderViewFilter};
+use crate::state::{AppState, ProviderViewFilter, RailTab};
 use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH, UiTheme};
 
 fn auth_label(kind: ProviderAuthKind) -> &'static str {
@@ -1361,6 +1361,26 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .py(12.0)
                 .gap(10.0)
                 .center_y()
+                .child(
+                    el()
+                        .key("providers-back")
+                        .role("button")
+                        .label("Ayarlara dön")
+                        .help("Ayarlara dön")
+                        .focusable(true)
+                        .size(hit::MD, hit::MD)
+                        .radius(radius::ROW)
+                        .fill(with_alpha(theme.text, 0.0))
+                        .hover(theme.hover_fill)
+                        .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                        .center()
+                        .on_press(|st: &mut AppState| st.tab = RailTab::Settings)
+                        .child(
+                            icon(&icons::CHEVRON_DOWN, 18.0)
+                                .color(theme.text_secondary)
+                                .icon_rotation(std::f32::consts::FRAC_PI_2),
+                        ),
+                )
                 .child(
                     col()
                         .grow(1.0)

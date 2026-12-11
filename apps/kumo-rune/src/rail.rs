@@ -21,7 +21,7 @@ use rune_kit::{Button, ButtonVariant, Kit, TextInput};
 use crate::bot_list;
 use crate::icons;
 use crate::mot;
-use crate::state::{AppState, BotContextMenu, ConnectionStatus, RailTab, UiCommand};
+use crate::state::{AppState, BotContextMenu, ConnectionStatus, RailTab};
 use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, UiTheme};
 
 /// Narrow rail width (tab icons only; bots in the drawer overlay).
@@ -469,12 +469,6 @@ fn render_collapsed(s: &AppState, theme: &UiTheme, width: f32, win_w: f32) -> El
             icon_btn("bot-list-create", "Yeni Bot", "Yeni Bot", &icons::PLUS, theme, ICON_W_WIDE, icon_h)
                 .on_press(|st: &mut AppState| st.open_bot_create()),
         )
-        .child(
-            icon_btn("bot-list-refresh", "Botları yenile", "Botları yenile", &icons::REFRESH, theme, ICON_W_WIDE, icon_h)
-                .on_press(|st: &mut AppState| {
-                    st.send_command(UiCommand::LoadBots);
-                }),
-        )
         .child(divider(theme))
         .child(
             col()
@@ -486,13 +480,14 @@ fn render_collapsed(s: &AppState, theme: &UiTheme, width: f32, win_w: f32) -> El
                 .child(bots),
         )
         .child(divider(theme))
-        // No Sohbet tab: the bot stack above IS the chat entry (a press
-        // selects the bot and lands on RailTab::Chat).
-        .child(tab_button(RailTab::Providers, s, theme, ICON_W_WIDE, icon_h, ident_fill, ident_ink))
-        .child(tab_button(RailTab::Usage, s, theme, ICON_W_WIDE, icon_h, ident_fill, ident_ink))
-        .child(tab_button(RailTab::Plugins, s, theme, ICON_W_WIDE, icon_h, ident_fill, ident_ink))
+        // Bottom stack (user order): Panels, Plugins, Usage, Settings —
+        // Usage sits directly above Settings, Plugins above Usage. No
+        // Sohbet or Sağlayıcılar tab: bots are the chat entries and
+        // providers live inside Settings. The bot scroll's grow anchors
+        // this stack at the foot.
         .child(tab_button(RailTab::Panels, s, theme, ICON_W_WIDE, icon_h, ident_fill, ident_ink))
-        .child(el().key("rail-spacer").grow(1.0))
+        .child(tab_button(RailTab::Plugins, s, theme, ICON_W_WIDE, icon_h, ident_fill, ident_ink))
+        .child(tab_button(RailTab::Usage, s, theme, ICON_W_WIDE, icon_h, ident_fill, ident_ink))
         .child(tab_button(RailTab::Settings, s, theme, ICON_W_WIDE, icon_h, ident_fill, ident_ink))
         .child(status_block(s, theme))
         .child(row().h(4.0))
@@ -504,7 +499,22 @@ fn render_collapsed(s: &AppState, theme: &UiTheme, width: f32, win_w: f32) -> El
 /// Same bot-{id} key and press/menu semantics as every other bot entry;
 /// it replaces the selected bot's row (never both at once).
 fn bot_card(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
-    let (ident, _ink) = bot_list::bot_identity_pair(bot);
+    let (ident, ink) = bot_list::bot_identity_pair(bot);
+    let mut wrap = avatar_wrap(bot, s, theme, CARD_AVATAR);
+    if bot.is_primary {
+        // Main-bot star (Grok/MausBot top cards): identity disc, pair-ink star.
+        wrap = wrap.child(
+            el()
+                .key(format!("bot-primary-star-{}", bot.id))
+                .pin(None, None, Some(3.0), Some(3.0))
+                .size(20.0, 20.0)
+                .radius(radius::ROW)
+                .fill(ident)
+                .border(1.5, theme.surface)
+                .center()
+                .child(icon(&icons::STAR, 11.0).color(ink)),
+        );
+    }
     el()
         .key(format!("bot-{}", bot.id))
         .role("button")
@@ -530,7 +540,7 @@ fn bot_card(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
         .child(
             col()
                 .gap(8.0)
-                .child(el().w_full().center().child(avatar_wrap(bot, s, theme, CARD_AVATAR)))
+                .child(el().w_full().center().child(wrap))
                 .child(
                     el()
                         .w_full()
@@ -649,10 +659,15 @@ fn render_expanded(s: &AppState, kit: &Kit, theme: &UiTheme, width: f32, win_w: 
         })
         .collect();
     let selected_id = s.selected_bot.clone();
+    // Expanded top card = always the main (primary) bot, like the starred
+    // top cards in the Grok/MausBot screenshots; falls back to the
+    // selected bot when no primary exists.
     let card_bot = if q.is_empty() {
-        selected_id
-            .as_deref()
-            .and_then(|id| s.bots.iter().find(|b| b.id == id))
+        s.bots.iter().find(|b| b.is_primary).or_else(|| {
+            selected_id
+                .as_deref()
+                .and_then(|id| s.bots.iter().find(|b| b.id == id))
+        })
     } else {
         None
     };
@@ -703,12 +718,6 @@ fn render_expanded(s: &AppState, kit: &Kit, theme: &UiTheme, width: f32, win_w: 
                 .center_y()
                 .child(el().grow(1.0))
                 .child(
-                    icon_btn("bot-list-refresh", "Botları yenile", "Botları yenile", &icons::REFRESH, theme, hit::MD, hit::MD)
-                        .on_press(|st: &mut AppState| {
-                            st.send_command(UiCommand::LoadBots);
-                        }),
-                )
-                .child(
                     icon_btn("bot-list-create", "Yeni Bot", "Yeni Bot", &icons::PLUS, theme, hit::MD, hit::MD)
                         .on_press(|st: &mut AppState| st.open_bot_create()),
                 ),
@@ -755,22 +764,22 @@ fn render_expanded(s: &AppState, kit: &Kit, theme: &UiTheme, width: f32, win_w: 
             .scroll(ScrollSpec::default())
             .child(rows),
     );
-    // gap 4: 4x44 + 3x4 = 188pt, fits the 260pt threshold content box easily.
-    // No Sohbet tab here either: the card/rows above are the chat entries.
-    let mut section_row = row().key("rail-sections").gap(4.0);
-    for tab in [RailTab::Providers, RailTab::Usage, RailTab::Plugins, RailTab::Panels] {
-        section_row = section_row.child(tab_button(tab, s, theme, hit::MD, hit::MD, ident_fill, ident_ink));
-    }
-    out.child(el().w_full().center().child(section_row))
+    // Bottom-left stack (same order as collapsed): Panels, Plugins, Usage,
+    // Settings, then the status dot under them. No Sohbet/Sağlayıcılar
+    // tab: the card/rows above are the chat entries, providers live in
+    // Settings.
+    out.child(divider(theme))
+        .child(tab_button(RailTab::Panels, s, theme, hit::MD, hit::MD, ident_fill, ident_ink))
+        .child(tab_button(RailTab::Plugins, s, theme, hit::MD, hit::MD, ident_fill, ident_ink))
+        .child(tab_button(RailTab::Usage, s, theme, hit::MD, hit::MD, ident_fill, ident_ink))
+        .child(tab_button(RailTab::Settings, s, theme, hit::MD, hit::MD, ident_fill, ident_ink))
         .child(
-            row()
-                .key("rail-foot")
+            el()
+                .key("rail-status-left")
                 .w_full()
-                .h(hit::MD)
-                .center_y()
-                .child(tab_button(RailTab::Settings, s, theme, hit::MD, hit::MD, ident_fill, ident_ink))
-                .child(el().grow(1.0))
-                .child(el().size(44.0, 44.0).center().child(status_dot(s, theme))),
+                .h(8.0)
+                .px(18.0)
+                .child(status_dot(s, theme)),
         )
         .child(resize_handle(s, theme, win_w))
 }
@@ -788,10 +797,14 @@ fn render_narrow(s: &AppState, theme: &UiTheme) -> El {
         icon_btn("rail-bots", "Botlar", "Botlar", &icons::CHAT, theme, hit::MD, hit::MD)
             .on_press(|st: &mut AppState| st.bot_drawer_open = true),
     );
-    for tab in [RailTab::Providers, RailTab::Usage, RailTab::Plugins, RailTab::Panels, RailTab::Settings] {
-        out = out.child(tab_button(tab, s, theme, hit::MD, hit::MD, ident_fill, ident_ink));
-    }
-    out.child(el().key("rail-spacer").grow(1.0))
+    // Same bottom order as wide: Panels under the Botlar entry, spacer,
+    // then Plugins, Usage, Settings at the foot.
+    out
+        .child(tab_button(RailTab::Panels, s, theme, hit::MD, hit::MD, ident_fill, ident_ink))
+        .child(el().key("rail-spacer").grow(1.0))
+        .child(tab_button(RailTab::Plugins, s, theme, hit::MD, hit::MD, ident_fill, ident_ink))
+        .child(tab_button(RailTab::Usage, s, theme, hit::MD, hit::MD, ident_fill, ident_ink))
+        .child(tab_button(RailTab::Settings, s, theme, hit::MD, hit::MD, ident_fill, ident_ink))
         .child(status_block(s, theme))
         .child(row().h(4.0))
 }
@@ -921,13 +934,15 @@ mod tests {
     fn wide_rail_carries_bots_utilities_and_tabs() {
         let mut rt = Runtime::new(two_bots(), rail_view, (1280.0, 800.0), Env::new(true, 1.0));
         tick(&mut rt);
-        for key in ["bot-bot-1", "bot-bot-2", "bot-list-create", "bot-list-refresh", "rail-search", "rail-Ayarlar", "rail-resize"] {
+        for key in ["bot-bot-1", "bot-bot-2", "bot-list-create", "rail-search", "rail-Ayarlar", "rail-resize"] {
             assert!(key_present(&rt, key), "wide rail mounts {key}");
         }
         assert!(!key_present(&rt, "rail-Sohbet"), "no Sohbet tab: bots are the chat entries");
+        assert!(!key_present(&rt, "bot-list-refresh"), "refresh button removed from the rail");
+        assert!(!key_present(&rt, "rail-Sağlayıcılar"), "providers is not a rail tab anymore");
+        assert!(!key_present(&rt, "bot-primary-star-bot-1"), "no main-bot star on the collapsed stack");
         assert_eq!(find(&rt, "bot-bot-1").label.as_deref(), Some("Alpha"));
         assert_eq!(find(&rt, "bot-list-create").label.as_deref(), Some("Yeni Bot"));
-        assert_eq!(find(&rt, "bot-list-refresh").label.as_deref(), Some("Botları yenile"));
         // Bot press: selects AND lands on the chat tab.
         let bot2 = centre(&find(&rt, "bot-bot-2"));
         click(&mut rt, bot2);
@@ -955,7 +970,8 @@ mod tests {
         assert!((rt.state.sidebar_width - 340.0).abs() < 1.0, "dragged width sticks: {}", rt.state.sidebar_width);
         // Expanded layout: search field, selected bot card, other bot row.
         assert!(key_present(&rt, "bot-search-input"), "expanded search field mounts");
-        assert!(key_present(&rt, "bot-bot-1"), "selected bot card mounts");
+        assert!(key_present(&rt, "bot-bot-1"), "main bot card mounts at the top");
+        assert!(key_present(&rt, "bot-primary-star-bot-1"), "main bot card wears its star");
         assert!(key_present(&rt, "bot-bot-2"), "unselected bot row mounts");
         // Drag back under the threshold: the rail fully collapses on release.
         let grip = find(&rt, "rail-resize");
@@ -983,5 +999,6 @@ mod tests {
         assert!(!key_present(&rt, "rail-resize"), "narrow rail has no resize grip");
         assert!(key_present(&rt, "rail-bots"), "narrow rail carries the Botlar drawer entry");
         assert!(!key_present(&rt, "rail-Sohbet"), "no Sohbet tab in narrow either");
+        assert!(!key_present(&rt, "rail-Sağlayıcılar"), "providers is not a rail tab in narrow either");
     }
 }
