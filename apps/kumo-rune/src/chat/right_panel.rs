@@ -43,7 +43,7 @@ pub(super) fn right_panel(s: &AppState, kit: &Kit, theme: &UiTheme, width: f32, 
                     .label("Paneli kapat")
                     .help("Paneli kapat")
                     .focusable(true)
-                    .size(30.0, 30.0)
+                    .size(hit::MD, hit::MD)
                     .radius(radius::CARD)
                     .center()
                     .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
@@ -174,6 +174,11 @@ fn panel_resize_handle(s: &AppState, theme: &UiTheme, main_width: f32) -> El {
 /// keeps the inline side slot instead.
 pub fn right_panel_drawer(s: &AppState, kit: &Kit, theme: &UiTheme, win_w: f32, win_h: f32) -> El {
     let drawer_w = (win_w - 48.0).clamp(0.0, 380.0);
+    // The scrim covers only the strip the panel does NOT cover: a
+    // full-window scrim underneath the panel let taps on the panel's
+    // non-interactive areas (labels, padding, gaps) fall through to
+    // the scrim's close handler and dismiss the drawer mid-use.
+    let scrim_w = (win_w - drawer_w).max(0.0);
     col()
         .key("right-panel-drawer-overlay")
         .absolute(0.0, 0.0)
@@ -183,7 +188,7 @@ pub fn right_panel_drawer(s: &AppState, kit: &Kit, theme: &UiTheme, win_w: f32, 
             el()
                 .key("right-panel-drawer-scrim")
                 .absolute(0.0, 0.0)
-                .size(win_w, win_h)
+                .size(scrim_w, win_h)
                 .fill(rune::Color { r: 0.0, g: 0.0, b: 0.0, a: 0.45 })
                 .on_press(|st: &mut AppState| st.right_panel_open = false),
         )
@@ -193,6 +198,10 @@ pub fn right_panel_drawer(s: &AppState, kit: &Kit, theme: &UiTheme, win_w: f32, 
                 .absolute((win_w - drawer_w).max(0.0), 0.0)
                 .w(drawer_w)
                 .h_full()
+                // Swallow presses that land on the anchor but on no
+                // interactive child, so they can never reach a layer
+                // beneath the panel even if the geometry changes.
+                .on_press(|_st: &mut AppState| {})
                 .child(right_panel(s, kit, theme, drawer_w, true, win_w)),
         )
 }

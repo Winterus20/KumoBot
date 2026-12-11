@@ -201,3 +201,67 @@ fn double_click_restores_the_default_width() {
     tick(&mut rt);
     assert_eq!(state_width(&mut rt), RIGHT_PANEL_WIDTH);
 }
+
+/// Narrow right-panel drawer on its own (412 pt phone width): the
+/// drawer fn is the unit under test, so no root-view globals bend.
+fn right_drawer_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    let (win_w, win_h) = cx.window_size();
+    let theme = UiTheme::new(s.theme_pref.is_dark(cx.system_dark()));
+    let kit = Arc::new(theme.kit());
+    right_panel_drawer(s, &kit, &theme, win_w, win_h)
+}
+
+fn bot_drawer_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    let (win_w, win_h) = cx.window_size();
+    let theme = UiTheme::new(s.theme_pref.is_dark(cx.system_dark()));
+    let kit = Arc::new(theme.kit());
+    crate::bot_list::drawer_overlay(s, &kit, &theme, win_w, win_h)
+}
+
+#[test]
+fn narrow_right_drawer_panel_tap_keeps_open_scrim_tap_closes() {
+    let mut rt = Runtime::new(AppState::new(), right_drawer_view, (412.0, 800.0), Env::new(true, 1.0));
+    rt.frame(1.0 / 60.0);
+    rt.update(|s: &mut AppState, _tx| {
+        s.load_demo();
+        s.right_panel_open = true;
+    });
+    for _ in 0..30 {
+        tick(&mut rt);
+    }
+    let panel = find(&rt, "right-panel");
+    // Inside the panel's own padding: no interactive child lives
+    // there, so the tap used to fall through to the full-window
+    // scrim and dismiss the drawer mid-use.
+    click(&mut rt, (panel.rect[0] + 3.0, panel.rect[1] + 3.0));
+    let mut open = false;
+    rt.update(|s: &mut AppState, _tx| open = s.right_panel_open);
+    assert!(open, "tap inside the panel must not close it");
+
+    // The uncovered strip on the left is the scrim: tap closes.
+    click(&mut rt, (16.0, 400.0));
+    rt.update(|s: &mut AppState, _tx| open = s.right_panel_open);
+    assert!(!open, "tap on the scrim strip closes the drawer");
+}
+
+#[test]
+fn narrow_bot_drawer_panel_tap_keeps_open_scrim_tap_closes() {
+    let mut rt = Runtime::new(AppState::new(), bot_drawer_view, (412.0, 800.0), Env::new(true, 1.0));
+    rt.frame(1.0 / 60.0);
+    rt.update(|s: &mut AppState, _tx| {
+        s.load_demo();
+        s.bot_drawer_open = true;
+    });
+    for _ in 0..30 {
+        tick(&mut rt);
+    }
+    let panel = find(&rt, "bot-drawer-panel");
+    click(&mut rt, (panel.rect[0] + 3.0, panel.rect[1] + 3.0));
+    let mut open = false;
+    rt.update(|s: &mut AppState, _tx| open = s.bot_drawer_open);
+    assert!(open, "tap inside the panel must not close it");
+
+    click(&mut rt, (412.0 - 16.0, 400.0));
+    rt.update(|s: &mut AppState, _tx| open = s.bot_drawer_open);
+    assert!(!open, "tap on the scrim strip closes the drawer");
+}

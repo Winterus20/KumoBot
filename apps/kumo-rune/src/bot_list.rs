@@ -355,6 +355,10 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
 /// inside closes it (bot_row on_press). Wide layouts keep the inline list.
 pub fn drawer_overlay(s: &AppState, kit: &Kit, theme: &UiTheme, win_w: f32, win_h: f32) -> El {
     let drawer_w = (win_w - 48.0).clamp(0.0, 320.0);
+    // Scrim only outside the panel's footprint (see the right-panel
+    // drawer): a full-window scrim under the panel closed the drawer
+    // on taps anywhere in its non-interactive areas.
+    let scrim_w = (win_w - drawer_w).max(0.0);
     col()
         .key("bot-drawer-overlay")
         .absolute(0.0, 0.0)
@@ -363,8 +367,8 @@ pub fn drawer_overlay(s: &AppState, kit: &Kit, theme: &UiTheme, win_w: f32, win_
         .child(
             el()
                 .key("bot-drawer-scrim")
-                .absolute(0.0, 0.0)
-                .size(win_w, win_h)
+                .absolute(drawer_w, 0.0)
+                .size(scrim_w, win_h)
                 .fill(rune::Color { r: 0.0, g: 0.0, b: 0.0, a: 0.45 })
                 .on_press(|st: &mut AppState| st.bot_drawer_open = false),
         )
@@ -379,6 +383,7 @@ pub fn drawer_overlay(s: &AppState, kit: &Kit, theme: &UiTheme, win_w: f32, win_
                 .fill(theme.overlay)
                 .border_sides([0.0, 1.0, 0.0, 0.0], theme.border)
                 .shadow(8.0, 32.0, theme.shadow_color())
+                .on_press(|_st: &mut AppState| {})
                 .child(
                     row()
                         .key("bot-drawer-header")
