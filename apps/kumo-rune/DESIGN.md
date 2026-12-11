@@ -82,8 +82,8 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
   bilinçli köşesizdir). Ölçek dışı değer yazılmaz. Nokta/rozet gibi daireler
   kare kutuda ROW yarıçapıyla çizilir, beşinci değer icat edilmez.
 - Sabit iskelet: rail 56, BotList 280, sohbet header 48 tek satır, sağ panel
-  koşullu 320-400 (varsayılan 344), pencere asgari 960x640, sohbet okuma ölçüsü en
-  fazla 1080 ve ortalanmış (form/ayar sayfası 760'ta kalır; 2026-12-11 kararı). Ayrıntılar design/spec.md §2.
+  koşullu 320-400 (varsayılan 344), pencere asgari 960x640, okuma ölçüsü en
+  fazla 760 ve ortalanmış. Ayrıntılar design/spec.md §2.
 - Dar kırılım (600 altı): bot listesi düşer, sohbet kolonunu sıkıştırmaz.
 - İkon düğmeleri etiketsiz bırakılmaz; rail düğmeleri 40x40 vuruş alanında
   20 ikon taşır. İkonlar src/icons.rs tek kaynağından, currentColor ile.

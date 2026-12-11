@@ -69,7 +69,8 @@ Toplam 54 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 150 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 151 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-11** — [Genişlik geri alındı — sohbet ölçüsü 1080 -> 760 (2026-12-11)](log/2026-12-11-genislik-geri-alma.md)
 - **2026-12-11** — [Kaydırma alanı düzeltmesi — boşluklardan da kaydırma (2026-12-11)](log/2026-12-11-kaydirma-alani-duzeltmesi.md)
 - **2026-12-11** — [Sohbet ölçüsü 1080 geniş ölçü (2026-12-11)](log/2026-12-11-sohbet-olcusu-1080.md)
 - **2026-12-11** — [2026-12-11 — bklit.com ilham sitelerine eklendi](log/2026-12-11-bklit-ekleme.md)
@@ -84,7 +85,6 @@ Toplam 150 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-11** — [2026-12-11 — Tool Call Card timeline'a uyarlandı](log/2026-12-11-tool-call-card.md)
 - **2026-12-11** — [2026-12-11 — Component aday linkleri kısa listesi](log/2026-12-11-component-linkleri.md)
 - **2026-12-11** — [2026-12-11 — OpenCode ACP vs server araştırması](log/2026-12-11-opencode-acp-vs-server.md)
-- **2026-12-11** — [2026-12-11 — Frontend ilham siteleri ve Rune sentezi](log/2026-12-11-frontend-ilham-siteleri.md)
 <!-- END GENERATED:log -->
 
 ---
