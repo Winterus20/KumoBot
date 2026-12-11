@@ -36,7 +36,22 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## Branch/PR Stratejisi (hibrit)
 - Küçük iş (docs, küçük fix): doğrudan `main`. Riskli/büyük iş (yeni crate/bağımlılık, proto/şema değişikliği, büyük refactor): `<feat|fix|docs|refactor|chore>/<konu>` dalı + PR. Dış katkılar her zaman fork PR + CI yeşili + sahip onayı.
-- Merge yöntemi squash (repo ayarı), dallar otomatik silinir. `main` koruması PR merge'ünde CI check'lerini şart koşar (docs-only PR'da check koşmaz; sahip admin bypass uygular).
+- Merge yöntemi squash + auto-merge (repo ayarı; CI yeşil olunca PR otomatik girer), dallar otomatik silinir. `main` koruması PR merge'ünde CI check'lerini şart koşar (docs-only PR'da check koşmaz; sahip admin bypass uygular).
+- Pratik: büyük işte PR'ı draft erken aç (görünürlük + CI geri bildirimi); devasa işi stacked PR'lara böl. `[skip ci]` yalnız belge/ara kayıt commit'lerinde kullanılır.
+
+## Otomatik Commit/Push (ajan yetkisi)
+- Agent, görevi doğrulanmış mantıksal adımı tamamlayınca commit + push'u **sormadan** yapar: küçük iş `main`'e; büyük/riskli iş branch'e + PR (draft erken, CI yeşilinde auto-merge). Oturum sonunda doğrulanmış yarım iş bırakılmaz; engel varsa yapılır değil raporlanır.
+- Ön şart: diff gözden geçirilmiş, ilgisiz değişiklik süpürülmemiş, sır/artefakt yok; koşulmamış test "geçti" sayılmaz. Yarım/bozuk durum yalnız feature branch'ine commitlenir, `main`'e asla.
+- Sormadan yapılmaz: force-push, tag/sürüm artışı, yeni bağımlılık/crate, kırıcı proto değişikliği, `accepted` ADR, başkasının dalını silme (ADR'a aykırı bayat PR gerekçeli yorumla kapatılabilir).
+
+## Sürümleme
+- Tek kaynak kök `Cargo.toml` `workspace.package.version`; üyeler miras alır. Sürüm yalnız etiketlenecek durumda artar: PATCH uyumlu düzeltme, MINOR kırıcı değişiklik/büyük paket (0.x'te kırıcı = MINOR), saf refactor artırmaz.
+- Etiketler: `v<versiyon>-pre-alpha.N` (şimdi) → alpha kriteri tutunca `-alpha.N` → stabilde soneksiz. `1.0.0` yalnız proto sözleşmesi + şema sürekliliği sözü verildiğinde.
+- DB şema sürümü ve Rune pin'i uygulama sürümünden bağımsızdır; biri artarken ötekiler artmak zorunda değildir.
+
+## Modül Bölme Eşiği
+- Tetikleyici impl satırıdır (testler ayrı sayılır): 800+ satırda bölmeyi sor, 1200+ satırda planlı böl. `lib.rs` kökü ince kalır (<300 satır; mod + re-export). Veri/tablo dosyaları (ikon kataloğu, fiyat tablosu, migration listesi) istisnadır.
+- Bölme sorumluluğa göre yapılır; `pub use` facade ile public yollar aynı kalır, davranış değişmez (refactor dalı + PR).
 
 ## Derleme/Test Hızı (ajan kuralları)
 - **Önce dara:** Düzenleme döngüsünde `-Fast -Package <crate>` (yalnız check); commit öncesi `-Medium` (check+test); tam kapı (`check.ps1` varsayılanı: test+clippy+drift) yalnız push/teslim öncesi.
