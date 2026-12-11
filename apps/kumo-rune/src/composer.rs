@@ -283,6 +283,12 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_botto
                     .focusable(true)
                     .size(hit::SM, hit::SM)
                     .radius(radius::SHEET)
+                    // Hover makes the attach target obvious under the
+                    // pointer (send-button pattern): tint fades in on the
+                    // hover token instead of the glyph sitting inert.
+                    .fill(with_alpha(theme.text, 0.0))
+                    .hover(theme.hover_fill)
+                    .token_hover_motion(mot::hover(), mot::hover())
                     .center()
                     .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
                     .on_press(|_st: &mut AppState, tx: &mut rune::Tx| {
