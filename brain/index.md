@@ -114,6 +114,7 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. Oturum başında [state.
 
 | Tarih | Başlık | Özet |
 | :--- | :--- | :--- |
+| [2026-12-11](log/2026-12-11-ci-hizlandirma.md) | CI Affected Adımı Tek Çağrıya İndirildi | PR #19'un 11dk44sn'lik test işinin kök nedeni per-crate döngü churn'ü; toplu `-p` tek cargo çağrısı (job context'leri aynı), ölçüm PR CI'ında. |
 | [2026-12-11](log/2026-12-11-saglayicilar-duzeltme.md) | Sağlayıcılar Denetimi + Düzeltme Paketi | 2 subagent (kod + internet) denetimi; 4 P1 (anahtar rotasyonu ölü dalı, CLI güncelle düğmesi, ACP tam liste+prob merge, base_url/bot paritesi) ve P2 kümesi düzeltildi; yerel provider 82/server 44/client 36/rune 111 + clippy temiz, hüküm PR CI. |
 | [2026-12-11](log/2026-12-11-pre-alpha4-telefonda.md) | pre-alpha.4 Tag + Telefonda Web | Gloss kaldırma `347f01f` üzerine `v0.1.0-pre-alpha.4` tag; web wasm CI artifact'ından web-ui4, kumod 127.0.0.1:8787'de koşuyor (VERSION/wasm boyutu curled doğrulandı); pkill -x Termux tuzağı PID kill ile aşıldı. |
 | [2026-12-11](log/2026-12-11-avatar-gloss-kaldirma.md) | Avatar Arkası Gloss Kaldırıldı | Bot avatarının arkasındaki 12 loblu scallop gloss (güneş-benzeri) silindi: gloss.rs + iki slot canvas katmanı + gloss_color; DESIGN §8 güncellendi; check/test 105/clippy temiz, görsel onay kullanıcıda. |
