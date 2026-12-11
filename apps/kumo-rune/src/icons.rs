@@ -77,6 +77,7 @@ pub static SUN: Icon = Icon { name: "sun", view: 24.0, body: r#"<circle cx="12" 
 /// `moon` — theme segment: Koyu. Authored locally (simple geometry, 24 grid).
 pub static MOON: Icon = Icon { name: "moon", view: 24.0, body: r#"<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"# };
 /// `zap` — composer segment: Auto. Authored locally (bolt silhouette, 24 grid).
+pub static CROWN: Icon = Icon { name: "crown", view: 16.0, body: r#"<path d="M2.8 13.2L3.6 6l2.8 3L8 4.2l1.6 4.8 2.8-3 .8 7.2z" fill="currentColor"/>"# };
 pub static STAR: Icon = Icon { name: "star", view: 16.0, body: r#"<path d="M8 1.6l1.9 4 4.4.6-3.2 3.1.7 4.4L8 11.8l-3.8 2-.7-4.4-3.2-3.1 4.4-.6z" fill="currentColor"/>"# };
 pub static ZAP: Icon = Icon { name: "zap", view: 24.0, body: r#"<path d="M13 2 4.5 13.5H11L9.5 22 19 10h-6.5L13 2Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"# };
 

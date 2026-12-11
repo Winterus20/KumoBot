@@ -69,7 +69,8 @@ Toplam 54 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 156 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 157 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-11** — [2026-12-11 — Ana bot tacı (sol panel, sol üst köşe)](log/2026-12-11-ana-bot-taci.md)
 - **2026-12-11** — [2026-12-11 — Sağ panel: kimlik bloğu + İş bölümleri (MausBot/Grok dili)](log/2026-12-11-sag-panel-kimlik.md)
 - **2026-12-11** — [2026-12-11 — Rail alt sırası, Sağlayıcılar Ayarlar içinde, ana bot kartı](log/2026-12-11-rail-alt-sira-saglayicilar.md)
 - **2026-12-11** — [2026-12-11 — Sohbet sekmesi kalktı; her bot kendi sohbeti](log/2026-12-11-sohbet-sekmesi-kalkti.md)
@@ -84,7 +85,6 @@ Toplam 156 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-11** — [Görsel yenileme uygulaması — bot kimlik rengi, cevap bloğu, sessiz şerit (2026-12-11)](log/2026-12-11-gorsel-yenileme.md)
 - **2026-12-11** — [2026-12-11 — ACP tam yüzey uygulaması (Faz 1-5, ekip işi)](log/2026-12-11-acp-tam-yuzey-uygulamasi.md)
 - **2026-12-11** — [Görsel rakip karşılaştırması araştırması (2026-12-11)](log/2026-12-11-gorsel-rakip-karsilastirma.md)
-- **2026-12-11** — [2026-12-11 — Tool Card v3: sentetik çıktı kutuları gizlendi](log/2026-12-11-tool-card-v3.md)
 <!-- END GENERATED:log -->
 
 ---

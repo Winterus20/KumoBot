@@ -288,7 +288,8 @@ fn approval_badge(bot: &BotProfile, pending: usize, theme: &UiTheme) -> El {
 }
 
 /// Avatar wrap with the live corner signals: busy dot bottom-right,
-/// approval badge top-right (pin order is left, top, right, bottom).
+/// approval badge top-right, and the main bot's crown disc top-left
+/// (pin order is left, top, right, bottom).
 fn avatar_wrap(bot: &BotProfile, s: &AppState, theme: &UiTheme, size: f32) -> El {
     let mut wrap = el()
         .key(format!("avatar-wrap-{}", bot.id))
@@ -300,6 +301,22 @@ fn avatar_wrap(bot: &BotProfile, s: &AppState, theme: &UiTheme, size: f32) -> El
     let pending = s.pending_approval_count(Some(&bot.id));
     if pending > 0 {
         wrap = wrap.child(approval_badge(bot, pending, theme));
+    }
+    if bot.is_primary {
+        // Main-bot crown (user pick, Grok-style corner badge): identity
+        // disc at the avatar's top-left, pair-ink crown glyph.
+        let (ident, ink) = bot_list::bot_identity_pair(bot);
+        wrap = wrap.child(
+            el()
+                .key(format!("bot-primary-crown-{}", bot.id))
+                .pin(Some(-4.0), Some(-4.0), None, None)
+                .size(20.0, 20.0)
+                .radius(radius::ROW)
+                .fill(ident)
+                .border(1.5, theme.surface)
+                .center()
+                .child(icon(&icons::CROWN, 12.0).color(ink)),
+        );
     }
     wrap
 }
@@ -499,22 +516,8 @@ fn render_collapsed(s: &AppState, theme: &UiTheme, width: f32, win_w: f32) -> El
 /// Same bot-{id} key and press/menu semantics as every other bot entry;
 /// it replaces the selected bot's row (never both at once).
 fn bot_card(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
-    let (ident, ink) = bot_list::bot_identity_pair(bot);
-    let mut wrap = avatar_wrap(bot, s, theme, CARD_AVATAR);
-    if bot.is_primary {
-        // Main-bot star (Grok/MausBot top cards): identity disc, pair-ink star.
-        wrap = wrap.child(
-            el()
-                .key(format!("bot-primary-star-{}", bot.id))
-                .pin(None, None, Some(3.0), Some(3.0))
-                .size(20.0, 20.0)
-                .radius(radius::ROW)
-                .fill(ident)
-                .border(1.5, theme.surface)
-                .center()
-                .child(icon(&icons::STAR, 11.0).color(ink)),
-        );
-    }
+    let (ident, _ink) = bot_list::bot_identity_pair(bot);
+    let wrap = avatar_wrap(bot, s, theme, CARD_AVATAR);
     el()
         .key(format!("bot-{}", bot.id))
         .role("button")
@@ -855,7 +858,9 @@ mod tests {
     fn two_bots() -> AppState {
         let mut s = AppState::new();
         s.bots.push(test_bot("bot-1", "Alpha"));
-        s.bots.push(test_bot("bot-2", "Beta"));
+        let mut beta = test_bot("bot-2", "Beta");
+        beta.is_primary = false;
+        s.bots.push(beta);
         s.selected_bot = Some("bot-1".to_string());
         s
     }
@@ -940,7 +945,9 @@ mod tests {
         assert!(!key_present(&rt, "rail-Sohbet"), "no Sohbet tab: bots are the chat entries");
         assert!(!key_present(&rt, "bot-list-refresh"), "refresh button removed from the rail");
         assert!(!key_present(&rt, "rail-Sağlayıcılar"), "providers is not a rail tab anymore");
-        assert!(!key_present(&rt, "bot-primary-star-bot-1"), "no main-bot star on the collapsed stack");
+        assert!(key_present(&rt, "bot-primary-crown-bot-1"), "main bot wears its crown on the collapsed stack");
+        assert!(!key_present(&rt, "bot-primary-crown-bot-2"), "non-primary bots wear no crown");
+        assert!(!key_present(&rt, "bot-primary-star-bot-1"), "left panel marker is the crown, not the star");
         assert_eq!(find(&rt, "bot-bot-1").label.as_deref(), Some("Alpha"));
         assert_eq!(find(&rt, "bot-list-create").label.as_deref(), Some("Yeni Bot"));
         // Bot press: selects AND lands on the chat tab.
@@ -971,7 +978,8 @@ mod tests {
         // Expanded layout: search field, selected bot card, other bot row.
         assert!(key_present(&rt, "bot-search-input"), "expanded search field mounts");
         assert!(key_present(&rt, "bot-bot-1"), "main bot card mounts at the top");
-        assert!(key_present(&rt, "bot-primary-star-bot-1"), "main bot card wears its star");
+        assert!(key_present(&rt, "bot-primary-crown-bot-1"), "main bot card wears its top-left crown");
+        assert!(!key_present(&rt, "bot-primary-star-bot-1"), "expanded card crown replaces the star");
         assert!(key_present(&rt, "bot-bot-2"), "unselected bot row mounts");
         // Drag back under the threshold: the rail fully collapses on release.
         let grip = find(&rt, "rail-resize");
