@@ -29,8 +29,71 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Change-aware gate: maps the diff to affected crates (changed crates
+  # plus transitive dependents, derived from the path-dependency graph
+  # in the Cargo.toml manifests by scripts/ci/affected.py) and decides
+  # whether the full workspace, the generated-drift gate and the wasm32
+  # check are needed. A wrong/failed calculation must fail loudly here
+  # rather than silently narrowing the test scope, so the script
+  # exiting non-zero fails this job (and therefore the PR).
+  changes:
+    name: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      crates: ${{ steps.calc.outputs.crates }}
+      full: ${{ steps.calc.outputs.full }}
+      drift: ${{ steps.calc.outputs.drift }}
+      wasm: ${{ steps.calc.outputs.wasm }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Compute affected crates
+        id: calc
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BRANCH_NAME: ${{ github.ref_name }}
+          # push payload: before/after SHAs (before is all-zero on a
+          # new-branch push, which the script treats as a full run).
+          SHA_BEFORE: ${{ github.event.before }}
+          SHA_AFTER: ${{ github.event.after }}
+          # pull_request payload: base/head SHAs of the PR itself.
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            base="$PR_BASE_SHA"
+            head="$PR_HEAD_SHA"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            base="$SHA_BEFORE"
+            head="$SHA_AFTER"
+          else
+            # workflow_dispatch: no diff range; the script forces full.
+            base=""
+            head=""
+          fi
+          out="$(python3 scripts/ci/affected.py \
+            --base "$base" --head "$head" \
+            --event "$EVENT_NAME" --branch "$BRANCH_NAME" \
+            --repo-root .)"
+          echo "$out" | jq .
+          echo "crates=$(printf '%s' "$out" | jq -c '.crates')" >> "$GITHUB_OUTPUT"
+          echo "full=$(printf '%s' "$out" | jq -r '.full')" >> "$GITHUB_OUTPUT"
+          echo "drift=$(printf '%s' "$out" | jq -r '.drift')" >> "$GITHUB_OUTPUT"
+          echo "wasm=$(printf '%s' "$out" | jq -r '.wasm')" >> "$GITHUB_OUTPUT"
+
+  # Job-shape note (branch protection): this stays a single non-matrix
+  # job named exactly "test + clippy (Linux)", looping over the affected
+  # crates sequentially in bash. A matrix would rename every leg's
+  # check to "test + clippy (Linux) (<crate>)", which would no longer
+  # match the required check context configured on main. The sequential
+  # loop shares one warm rust-cache and keeps the check name stable.
   workspace:
     name: test + clippy (Linux)
+    needs: changes
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -51,16 +114,47 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
 
-      - name: cargo test --workspace
-        run: cargo test --workspace --locked
+      # Full runs (push to main, workflow_dispatch, root-manifest /
+      # lockfile / workflow changes, unusable diff base): unchanged
+      # whole-workspace behaviour.
+      - name: cargo test + clippy (full workspace)
+        if: needs.changes.outputs.full == 'true'
+        run: |
+          cargo test --workspace --locked
+          cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: cargo clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Affected-crate runs: only the changed crates and their
+      # transitive dependents, tested and linted one by one. An empty
+      # affected list (e.g. a docs-only diff that slipped past
+      # paths-ignore) succeeds without running cargo, so the required
+      # check still reports green instead of hanging as "expected".
+      - name: cargo test + clippy (affected crates)
+        if: needs.changes.outputs.full != 'true'
+        env:
+          CRATES_JSON: ${{ needs.changes.outputs.crates }}
+        run: |
+          set -euo pipefail
+          echo "Affected crates: $CRATES_JSON"
+          crates="$(printf '%s' "$CRATES_JSON" | jq -r '.[]')"
+          if [ -z "$crates" ]; then
+            echo "No crates affected; nothing to test."
+            exit 0
+          fi
+          while IFS= read -r crate; do
+            [ -n "$crate" ] || continue
+            echo "=== cargo test -p $crate ==="
+            cargo test -p "$crate" --locked
+            echo "=== cargo clippy -p $crate ==="
+            cargo clippy -p "$crate" --all-targets --locked -- -D warnings
+          done <<< "$crates"
 
       # Same drift gate as scripts/check.ps1 (full tier): the ts-rs output
       # under apps/kumo-ui/src/generated is frozen and regenerated by the
-      # kumo-proto tests above; any diff against git fails the job.
+      # kumo-proto tests above; any diff against git fails the job. Runs
+      # exactly when kumo-proto was tested (full run, or kumo-proto in
+      # the affected set), which is the `drift` output of the changes job.
       - name: generated drift check (kumo-proto frozen)
+        if: needs.changes.outputs.drift == 'true'
         run: |
           drift="$(git status --porcelain -- apps/kumo-ui/src/generated)"
           if [ -n "$drift" ]; then
@@ -71,6 +165,10 @@ jobs:
 
   wasm:
     name: wasm32 check (kumo-rune)
+    needs: changes
+    # Runs when kumo-rune, kumo-client or kumo-proto is affected, and
+    # on every full run (workflow_dispatch, push to main, ...).
+    if: needs.changes.outputs.wasm == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
