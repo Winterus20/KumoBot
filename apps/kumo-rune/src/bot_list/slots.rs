@@ -106,12 +106,12 @@ pub fn avatar_slot_pose(bot: &BotProfile, s: &AppState, theme: &UiTheme, size: f
         }
         return slot_photo_tile(bot, rgb, size, format!("avatar-live-{}", bot.id));
     }
-    // No live pose yet (idle, unselected bot) or reduced motion: render
+    // No live pose yet (idle, unselected bot) or avatar motion off: render
     // the still frame in this same slot el so the pointer handler below
     // still reports hover+box — falling back to avatar_slot drops the
     // handler, and an idle bot could then never wake on hover.
     let body = match s.live_poses.get(&bot.id) {
-        Some(pose) if !s.effective_reduced_motion() => {
+        Some(pose) if !s.avatar_motion_off() => {
             crate::avatar::render::bot_avatar_live_el(&def, size, rgb, pose, s.last_poll_secs, false)
         }
         _ => {

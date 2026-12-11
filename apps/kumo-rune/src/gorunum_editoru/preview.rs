@@ -166,7 +166,18 @@ pub(super) fn preview(s: &AppState, theme: &UiTheme) -> El {
             _ => None,
         };
         let avatar: El = if let Some(state) = s.appearance_preview_state {
-            let pose = preview_pose(&bot_id, &def.id, state, mood, s.last_poll_secs, s.reduced_motion_system, chip_gaze);
+            // Motion off (OS reduced or the persisted Avatar hareketi
+            // switch): still pose for the chipped state, no pointer gaze.
+            let motion_off = s.avatar_motion_off();
+            let pose = preview_pose(
+                &bot_id,
+                &def.id,
+                state,
+                mood,
+                s.last_poll_secs,
+                motion_off,
+                if motion_off { None } else { chip_gaze },
+            );
             crate::avatar::render::bot_avatar_live_el(&def, 104.0, rgb, &pose, s.last_poll_secs, false)
         } else if let Some(pose) = s.live_poses.get(&bot_id) {
             crate::avatar::render::bot_avatar_live_el(&def, 104.0, rgb, pose, s.last_poll_secs, false)

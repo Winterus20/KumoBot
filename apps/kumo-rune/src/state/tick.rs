@@ -82,7 +82,7 @@ impl AppState {
         self.avatar_pop_at.retain(|_, t| now_secs - *t < 1.0);
         self.sync_reduced_motion_from_view();
         self.sync_photo_cache();
-        let reduced = self.effective_reduced_motion();
+        let reduced = self.avatar_motion_off();
         let mut any_changed = false;
         for bot_id in self.tick_target_bot_ids() {
             let Some(bot) = self.bots.iter().find(|b| b.id == bot_id).cloned() else {
@@ -125,8 +125,11 @@ impl AppState {
                     }
                     _ => false,
                 };
-            let follows_pointer =
-                self.avatar_hover_bot.as_deref() == Some(bot_id.as_str()) || appearance_follow;
+            // Motion off also stops the look: no pointer gaze is fed, so
+            // the follow springs settle at rest instead of snapping over.
+            let follows_pointer = !reduced
+                && (self.avatar_hover_bot.as_deref() == Some(bot_id.as_str())
+                    || appearance_follow);
             live.idle_rest = effective_state == crate::avatar::motion::AvatarState::Idle
                 && !follows_pointer;
             live.note_follow(follows_pointer, now_secs);

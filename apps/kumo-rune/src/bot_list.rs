@@ -23,9 +23,9 @@ pub use slots::avatar_slot_live;
 
 /// Busy presence dot (design tokens: avatar-working-dot): 8pt success
 /// dot pinned at the avatar's bottom-right corner, breathing while
-/// the bot works; static under reduced motion.
+/// the bot works; static while avatar motion is off.
 fn working_dot(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
-    let alpha = if s.effective_reduced_motion() {
+    let alpha = if s.avatar_motion_off() {
         0.8
     } else {
         (0.62 + 0.28 * (s.last_poll_secs * 2.856).sin()) as f32

@@ -157,6 +157,11 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
   Özel renk (#rrggbb) ton/galeri rengini ezer.
 - Azaltılmış hareket OS tercihine bağlıdır (Cx::is_reduced_motion): canlı poz
   durur, işaretler donar, ribbons çizilmez.
+- Kullanıcı tercihi "Avatar hareketi" (Ayarlar > Görünüm, varsayılan açık;
+  native'de `avatar-motion-prefs.json` ile kalıcı, wasm'de oturum içi) kapalıyken
+  aynı birleşik bayrak (OS azaltılmış hareketi VEYA tercih kapalı) canlı pozu,
+  bakış takibini ve çalışan noktası nabzını durdurur. Durağan durum şekilleri
+  (noktalar, ünlem, kısık gözler) çip önizlemelerinde ve durağan yedekte korunur.
 - Avatar konuşmanın odak bandında değildir; dikkat çeken öğe avatar değil,
   konuşmadaki iş ve karardır. (Kullanıcı kararı 2026-12-11: avatar sahnesinde
   canlı/kutlama efektleri serbesttir; bu bölüm davranışsal çerçeveyi tutar.)

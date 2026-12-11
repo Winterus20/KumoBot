@@ -6,7 +6,8 @@
 //! (name input, masked secret with show/hide, save state, saved list).
 //! Data flows through state UiCommand/ClientEvent against kumo-client
 //! (get_health, list_mcp_servers, list_vault_keys, set_vault_key,
-//! delete_vault_key, set_base_url); appearance prefs are session-local.
+//! delete_vault_key, set_base_url); appearance prefs are session-local
+//! except avatar motion, which persists natively (state/core.rs).
 
 use kumo_proto::{ArchivedBotSummary, McpServerStatus, McpServerSummary, VaultKeyEntry};
 use rune::{col, el, icon, row, text, El, MotionIntent, ScrollSpec};
@@ -193,6 +194,15 @@ fn appearance_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             kit,
             theme,
             |st: &mut AppState| st.show_compaction = !st.show_compaction,
+        ))
+        .child(switch_row(
+            "settings-avatar-motion",
+            "Avatar hareketi",
+            "Kapalıyken avatarlar her yerde durağan görünür.",
+            s.avatar_motion_enabled,
+            kit,
+            theme,
+            |st: &mut AppState| st.toggle_avatar_motion(),
         ))
 }
 

@@ -913,6 +913,70 @@ fn tick_reduced_flag_reaches_live_avatar() {
 }
 
 #[test]
+fn avatar_motion_defaults_on_and_toggle_flips_off_flag() {
+    let mut s = avatar_test_state();
+    assert!(s.avatar_motion_enabled, "avatar motion defaults on");
+    s.toggle_avatar_motion();
+    assert!(!s.avatar_motion_enabled);
+    assert!(
+        s.avatar_motion_off(),
+        "switch-off stops motion regardless of the OS pref"
+    );
+    s.toggle_avatar_motion();
+    assert!(s.avatar_motion_enabled);
+}
+
+#[test]
+fn avatar_motion_pref_json_roundtrip() {
+    use super::core::{avatar_motion_pref_value, parse_avatar_motion_pref};
+    for enabled in [true, false] {
+        let raw = avatar_motion_pref_value(enabled).to_string();
+        assert_eq!(parse_avatar_motion_pref(&raw), Some(enabled));
+    }
+    // Missing/garbled bodies parse to None, which keeps the default (on).
+    assert_eq!(parse_avatar_motion_pref("{}"), None);
+    assert_eq!(parse_avatar_motion_pref("not json"), None);
+    assert_eq!(
+        parse_avatar_motion_pref("{\"avatar_motion_enabled\":\"x\"}"),
+        None
+    );
+}
+
+#[test]
+fn avatar_motion_off_rests_tick_pose_even_when_hovered() {
+    let mut s = avatar_test_state();
+    // Hover the selected bot-1 with the pointer inside its slot.
+    s.avatar_boxes
+        .insert("bot-1".to_string(), (100.0, 100.0, 52.0, 52.0));
+    s.avatar_hover_bot = Some("bot-1".to_string());
+    s.pointer_window = Some((150.0, 126.0));
+    for i in 0..=20 {
+        s.tick_live_avatars(40.0 + f64::from(i) * 0.05);
+    }
+    let live_pose = s.live_poses["bot-1"];
+    assert!(
+        live_pose.gaze_x > 0.15,
+        "hover follows the pointer while on: {}",
+        live_pose.gaze_x
+    );
+    // Toggle off through the same setter the Settings switch calls.
+    s.set_avatar_motion_enabled(false);
+    assert!(s.avatar_motion_off());
+    for i in 1..=10 {
+        s.tick_live_avatars(41.0 + f64::from(i) * 0.05);
+    }
+    assert!(
+        s.live_avatars["bot-1"].reduced_motion,
+        "combined flag reaches the live avatar"
+    );
+    let pose = s.live_poses["bot-1"];
+    assert_eq!(pose.gaze_x, 0.0, "no gaze while off");
+    assert_eq!(pose.gaze_y, 0.0, "no gaze while off");
+    assert_eq!(pose.blink, 0.0, "no blink while off");
+    assert_eq!(pose.lift, 0.0, "no breath/pop lift while off");
+}
+
+#[test]
 fn tick_covers_busy_and_approval_bots() {
     let mut s = avatar_test_state();
     s.busy_bot = Some("bot-2".to_string());

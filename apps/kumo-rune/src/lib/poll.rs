@@ -93,6 +93,7 @@ fn ensure_client(s: &mut AppState) {
 pub(super) fn poll_app(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     ensure_client(s);
     s.ensure_header_model_prefs_loaded();
+    s.ensure_avatar_motion_pref_loaded();
     // Web: no worker thread exists, so the poll hook also drives the
     // current-thread runtime hosting the worker loop (see the wasm
     // spawn_client_worker). Native keeps its dedicated thread.

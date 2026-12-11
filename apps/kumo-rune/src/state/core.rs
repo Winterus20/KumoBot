@@ -15,6 +15,30 @@ static REDUCED_MOTION_SEEN: std::sync::atomic::AtomicBool =
 static REDUCED_MOTION_VALUE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// On-disk shape of the avatar-motion pref (the header-prefs pattern: a
+/// `serde_json::Value` object written verbatim to
+/// cursor_dir/avatar-motion-prefs.json).
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(super) fn avatar_motion_pref_value(enabled: bool) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "avatar_motion_enabled".to_string(),
+        serde_json::Value::Bool(enabled),
+    );
+    serde_json::Value::Object(map)
+}
+
+/// Parse the avatar-motion pref file body; None keeps the default (on).
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(super) fn parse_avatar_motion_pref(raw: &str) -> Option<bool> {
+    match serde_json::from_slice::<serde_json::Value>(raw.as_bytes()) {
+        Ok(serde_json::Value::Object(map)) => {
+            map.get("avatar_motion_enabled").and_then(|v| v.as_bool())
+        }
+        _ => None,
+    }
+}
+
 impl AppState {
     pub fn new() -> Self {
         AppState {
@@ -115,6 +139,9 @@ impl AppState {
             theme_pref: ThemePref::System,
             mobile_preview: false,
             show_compaction: true,
+            avatar_motion_enabled: true,
+            avatar_motion_path: None,
+            avatar_motion_loaded: false,
             settings_requested: false,
             daemon_base_url_edit: edit_with(&crate::base_url()),
             daemon_base_url: crate::base_url(),
@@ -224,6 +251,64 @@ impl AppState {
         use std::sync::atomic::Ordering::Relaxed;
         if REDUCED_MOTION_SEEN.load(Relaxed) {
             self.reduced_motion_system = REDUCED_MOTION_VALUE.load(Relaxed);
+        }
+    }
+
+    /// Combined avatar-motion stop flag: the OS reduced-motion preference
+    /// or the user's "Avatar hareketi" switch-off. Every live surface
+    /// (tick, slot still branch, editor preview, working dot) reads this
+    /// one flag.
+    pub fn avatar_motion_off(&self) -> bool {
+        self.effective_reduced_motion() || !self.avatar_motion_enabled
+    }
+
+    /// Set the persisted avatar-motion pref (Settings switch handler).
+    pub fn set_avatar_motion_enabled(&mut self, enabled: bool) {
+        self.avatar_motion_enabled = enabled;
+        self.persist_avatar_motion_pref();
+    }
+
+    /// Flip the avatar-motion pref and persist the new value.
+    pub fn toggle_avatar_motion(&mut self) {
+        let next = !self.avatar_motion_enabled;
+        self.set_avatar_motion_enabled(next);
+    }
+
+    /// Load the persisted avatar-motion pref once (native only:
+    /// cursor_dir/avatar-motion-prefs.json, next to the header prefs).
+    /// Runs from poll_app; on wasm the pref stays in-memory (default on).
+    pub fn ensure_avatar_motion_pref_loaded(&mut self) {
+        if self.avatar_motion_loaded {
+            return;
+        }
+        self.avatar_motion_loaded = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let path = crate::cursor_dir().join("avatar-motion-prefs.json");
+            self.avatar_motion_path = Some(path.clone());
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Some(enabled) = parse_avatar_motion_pref(&raw) {
+                    self.avatar_motion_enabled = enabled;
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = &self.avatar_motion_path;
+    }
+
+    /// Persist the avatar-motion pref next to the header prefs (native
+    /// only; wasm keeps it in-session).
+    fn persist_avatar_motion_pref(&self) {
+        let _ = &self.avatar_motion_path;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(path) = &self.avatar_motion_path {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(
+                path,
+                avatar_motion_pref_value(self.avatar_motion_enabled).to_string(),
+            );
         }
     }
 

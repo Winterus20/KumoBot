@@ -222,11 +222,18 @@ pub struct AppState {
     pub appearance_saving: bool,
     pub appearance_error: Option<String>,
     pub appearance_saved_note: Option<String>,
-    // Settings screen (task-26, D16): appearance prefs are session-local;
+    // Settings screen (task-26, D16): theme/mobile/compaction prefs are
+    // session-local; avatar_motion_enabled below persists natively.
     // Daemon/MCP/Vault data lands via the ClientEvent settings variants.
     pub theme_pref: ThemePref,
     pub mobile_preview: bool,
     pub show_compaction: bool,
+    /// Avatar motion on/off (Settings > Appearance). Default on; persisted
+    /// natively to cursor_dir/avatar-motion-prefs.json (the header-prefs
+    /// pattern; wasm keeps it in-session), so `false` survives restarts.
+    pub avatar_motion_enabled: bool,
+    avatar_motion_path: Option<PathBuf>,
+    avatar_motion_loaded: bool,
     pub settings_requested: bool,
     pub daemon_base_url_edit: TextEdit,
     pub daemon_base_url: String,
