@@ -1,0 +1,172 @@
+name: Release
+
+# Automatic versioning (AGENTS.md "Surumleme"): pushing a version tag
+# builds native binaries (Windows + Linux) and the wasm web bundle,
+# then publishes a GitHub Release with assets + SHA256SUMS.txt.
+# Pre-release tags (containing '-') are marked as GitHub pre-releases.
+# Manual runs (workflow_dispatch) build a release for a given tag.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing tag to build a release for (e.g. v0.1.0-pre-alpha.1)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows-x86_64
+            ext: .exe
+          - os: ubuntu-latest
+            platform: linux-x86_64
+            ext: ''
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.platform }}
+
+      - name: cargo build --release (locked)
+        run: cargo build --release --locked --bin kumod --bin kumo --bin kumo-rune
+
+      - name: Stage binaries
+        shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+          EXT: ${{ matrix.ext }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -eu
+          mkdir -p dist
+          cp "target/release/kumod${EXT}" dist/
+          cp "target/release/kumo${EXT}" dist/
+          cp "target/release/kumo-rune${EXT}" dist/
+          echo "$TAG" > dist/VERSION
+          echo "ASSET=kumobot-${TAG}-${PLATFORM}" >> "$GITHUB_ENV"
+
+      - name: Package (zip, Windows)
+        if: matrix.platform == 'windows-x86_64'
+        shell: pwsh
+        run: Compress-Archive -Path dist\* -DestinationPath "${env:ASSET}.zip"
+
+      - name: Package (tar.gz, Linux)
+        if: matrix.platform == 'linux-x86_64'
+        shell: bash
+        run: tar -czf "${ASSET}.tar.gz" -C dist .
+
+      - name: Upload asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ASSET }}
+          path: ${{ env.ASSET }}.*
+
+  web:
+    name: build (web wasm)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+
+      - name: Install Rust (stable, wasm32 target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: wasm-release
+
+      # wasm-bindgen CLI pinned to Cargo.lock (same rule as Dockerfile
+      # and scripts/web-build.ps1): ARG version + tarball sha256.
+      - name: Install wasm-bindgen (locked)
+        env:
+          WASM_BINDGEN_VERSION: '0.2.130'
+          WASM_BINDGEN_SHA256: '9687f3bb551b9f66f37ed32a40d7913a00f7962db653054e56857bc306c3227f'
+        run: |
+          set -eu
+          LOCKED="$(awk '/^name = "wasm-bindgen"$/{getline; gsub(/"/, "", $3); print $3; exit}' Cargo.lock)"
+          if [ "$LOCKED" != "$WASM_BINDGEN_VERSION" ]; then
+            echo "Cargo.lock pins wasm-bindgen $LOCKED, workflow pin is $WASM_BINDGEN_VERSION -- bump both" >&2
+            exit 1
+          fi
+          curl -fsSL -o /tmp/wasm-bindgen.tar.gz "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$WASM_BINDGEN_VERSION/wasm-bindgen-$WASM_BINDGEN_VERSION-x86_64-unknown-linux-musl.tar.gz"
+          echo "$WASM_BINDGEN_SHA256  /tmp/wasm-bindgen.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/wasm-bindgen.tar.gz -C /tmp
+          install -m 0755 "/tmp/wasm-bindgen-$WASM_BINDGEN_VERSION-x86_64-unknown-linux-musl/wasm-bindgen" /usr/local/bin/wasm-bindgen
+
+      - name: Build wasm bundle
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -eu
+          cargo build --release --locked -p kumo-rune --target wasm32-unknown-unknown
+          mkdir -p web-dist
+          wasm-bindgen --target web --out-dir web-dist target/wasm32-unknown-unknown/release/kumo_rune.wasm
+          cp scripts/web-assets/index.html scripts/web-assets/manifest.webmanifest \
+             scripts/web-assets/icon-192.png scripts/web-assets/icon-512.png \
+             scripts/web-assets/apple-touch-icon.png web-dist/
+          find "${CARGO_HOME:-$HOME/.cargo}/git/checkouts" -path '*/assets/web/Inter-*.ttf' -exec cp {} web-dist/ \; || true
+          echo "$TAG" > web-dist/VERSION
+          tar -czf "kumobot-${TAG}-web-wasm.tar.gz" -C web-dist .
+
+      - name: Upload web asset
+        uses: actions/upload-artifact@v4
+        with:
+          name: kumobot-${{ inputs.tag || github.ref_name }}-web-wasm
+          path: kumobot-*.tar.gz
+
+  release:
+    name: publish release
+    needs: [build, web]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download all assets
+        uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+
+      - name: Checksums + publish
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          set -eu
+          cd assets
+          sha256sum kumobot-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          EXTRA=""
+          case "$TAG" in *-*) EXTRA="--prerelease" ;; esac
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber ./*
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "$TAG" --generate-notes $EXTRA ./*
+          fi
