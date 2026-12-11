@@ -10,7 +10,7 @@
 | :--- | :--- | :--- | :--- |
 | **1. Oturum Katmanı** | `brain/log/` | Her çalışma oturumunun ham izi, alınan kararlar ve doğrulama kanıtları | **Append-only** (ekle, eskileri değiştirme) |
 | **2. Çalışma Katmanı** | [state.md](state.md), [lessons.md](lessons.md), [specs/](specs/README.md), [research/](research/README.md), `brain/decisions/` (`draft`/`proposed`) | Aktif durum, öğrenilen dersler, çekirdek sözleşmeleri ve teknik araştırmalar | Görev sonunda güncellenir / yeni belge eklenir |
-| **3. Kalıcı Katman** | `brain/decisions/` (`accepted`) + kök [AGENTS.md](../AGENTS.md) | Kilitlenmiş mimari kararlar (`ADR-0001..0004`) ve bağlayıcı çalışma kuralları | Karar değişirse eski ADR'a dokunulmaz; `supersedes` ile yeni ADR açılır |
+| **3. Kalıcı Katman** | `brain/decisions/` (`accepted`) + kök [AGENTS.md](../AGENTS.md) | Kilitlenmiş mimari kararlar (`ADR-0001..0005`) ve bağlayıcı çalışma kuralları | Karar değişirse eski ADR'a dokunulmaz; `supersedes` ile yeni ADR açılır |
 
 Destekleyici indeks ve şablonlar: [index.md](index.md) (tüm `brain/` belleğinin tek sayfa rotası) ve `_templates/` ([karar.md](_templates/karar.md), [spec.md](_templates/spec.md), [arastirma.md](_templates/arastirma.md), [gunluk.md](_templates/gunluk.md)).
 
