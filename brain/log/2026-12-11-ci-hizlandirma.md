@@ -11,3 +11,4 @@ Doğrulama: YAML ayrıştırma yerel OK; asıl ölçüm bu PR'ın kendi CI koşu
 - **test (Linux): 11dk44sn -> 4dk50sn**, **clippy (Linux): 6dk32sn -> 3dk19sn**, wasm32 check 26sn. Hepsi yeşil.
 - Not: ci.yml değişimi full-run tetiklediği için bu koşu tüm workspace'i tek çağrıyla koştu (nextest adımı 4dk05sn) — PR #19'un etkilenen-küme döngüsünün (11dk05sn) yarısından kısa sürede, üstelik daha geniş kümeyle. Affected koşular bundan sonra bu tavanın altında kalmalı.
 - Merge sırasında `main`'deki dağıtım kaydı (`807ca14`, brain-only) ile çakışma çıktı; iki state maddesi de korunarak çözüldü.
+- PR #20 merge oldu (`f64edc2`). Merge öncesi ikinci CI koşusunda süreler daha da düştü: test **3dk14sn**, clippy **3dk25sn** (etkilenen küme koşusu). Workflow değişimi uygulama kodu olmadığı için yeni tag atılmadı; web paketi pre-alpha.5'te güncel.
