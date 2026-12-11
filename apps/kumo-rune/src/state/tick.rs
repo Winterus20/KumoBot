@@ -83,6 +83,10 @@ impl AppState {
         self.sync_reduced_motion_from_view();
         self.sync_photo_cache();
         let reduced = self.avatar_motion_off();
+        // While an avatar is hovered the frame loop stays awake (see the
+        // keep-alive at the end): every ticked pose commits then.
+        let keep_alive =
+            !reduced && self.avatar_hover_bot.is_some() && self.pointer_window.is_some();
         let mut any_changed = false;
         for bot_id in self.tick_target_bot_ids() {
             let Some(bot) = self.bots.iter().find(|b| b.id == bot_id).cloned() else {
@@ -153,14 +157,22 @@ impl AppState {
                     None => true,
                     Some(prev) => pose_changed(prev, &pose),
                 };
-            self.live_poses.insert(bot_id.clone(), pose);
+            // Store only poses that commit. live_poses is what the view
+            // presents, so comparing the next tick against it measures
+            // drift from the presented frame: a slow tail moving less
+            // than EPS per poll still accumulates past EPS and commits.
+            // (Replacing the stored pose every poll swallowed those
+            // sub-EPS steps frame-to-frame and froze the tail.)
+            if changed || keep_alive {
+                self.live_poses.insert(bot_id.clone(), pose);
+            }
             self.live_avatars.insert(bot_id, live);
             any_changed = any_changed || changed;
         }
         // While an avatar is hovered the frame loop stays awake
         // (MausBot wakes its mascot on hover): blink/breath need
         // frames even with the pointer still.
-        if !reduced && self.avatar_hover_bot.is_some() && self.pointer_window.is_some() {
+        if keep_alive {
             any_changed = true;
         }
         any_changed

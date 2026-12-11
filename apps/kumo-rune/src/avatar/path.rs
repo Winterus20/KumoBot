@@ -10,6 +10,9 @@
 
 use crate::avatar::eyes::Pt;
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
 /// Curve flatness tolerance in viewBox units for subdivision.
 const FLAT_TOL: f64 = 0.15;
 /// Recursion cap for curve subdivision (at most 256 leaves per curve).
@@ -454,6 +457,48 @@ pub fn parse_path(d: &str) -> Option<Vec<Vec<Pt>>> {
     Some(out)
 }
 
+/// Shared flattened subpaths for one body (see cached_subpaths).
+pub(crate) type CachedSubpaths = Arc<Vec<Vec<Pt>>>;
+
+/// Per-body-path parse cache for the render loop: a live avatar that turns
+/// used to re-run the full scanner and curve flattening on every frame.
+/// Bodies are static definitions, so the flattened subpaths for a given
+/// path string never change; misses (including parse failures) are kept so
+/// a broken body also pays the parse only once. Bounded by the finite
+/// gallery of body definitions.
+fn parse_cache() -> &'static Mutex<HashMap<String, Option<CachedSubpaths>>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, Option<CachedSubpaths>>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+// Actual parses performed through cached_subpaths (cache misses) on this
+// thread. Per-thread so tests can assert hit/miss counts deterministically
+// while other tests parse on their own threads; the render loop runs on
+// one thread, where this is the frame-thread total.
+thread_local! {
+    static PARSE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// How many real parses cached_subpaths has run; used by tests to prove
+/// repeat frames hit the cache instead of reparsing.
+#[cfg(test)]
+pub(crate) fn parse_call_count() -> usize {
+    PARSE_CALLS.with(|c| c.get())
+}
+
+/// Cached parse_path: identical result, shared allocation after the first
+/// call for a given path string.
+pub fn cached_subpaths(d: &str) -> Option<CachedSubpaths> {
+    let mut cache = parse_cache().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = cache.get(d) {
+        return hit.clone();
+    }
+    PARSE_CALLS.with(|c| c.set(c.get() + 1));
+    let parsed = parse_path(d).map(Arc::new);
+    cache.insert(d.to_string(), parsed.clone());
+    parsed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -532,6 +577,18 @@ mod tests {
                 assert!(p[0].is_finite() && p[1].is_finite(), "{id} finite: {p:?}");
             }
         }
+    }
+
+    #[test]
+    fn cached_subpaths_parses_once_per_body() {
+        // Unique path string: no other test parses it through the cache.
+        let d = "M13 17 L29 17 L29 31 L13 31 Z";
+        let first = cached_subpaths(d).expect("unique test path parses");
+        let calls_after_first = parse_call_count();
+        let second = cached_subpaths(d).expect("still parses");
+        assert!(Arc::ptr_eq(&first, &second), "second call shares the cached allocation");
+        assert_eq!(parse_call_count(), calls_after_first, "no reparse on hit");
+        assert_eq!(*first, parse_path(d).expect("direct parse agrees"));
     }
 
     #[test]

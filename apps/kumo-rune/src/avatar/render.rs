@@ -92,11 +92,14 @@ const DOME_RADIUS: f32 = 52.0;
 const CONTOUR_EPS: f32 = 0.005;
 
 /// Contour-projection angles from the pose: yaw reuses `turn_for_pose`
-/// (single source for the gaze-to-yaw mapping), pitch is gaze_y * 0.3.
+/// (single source for the gaze-to-yaw mapping). Pitch is negated:
+/// projecting the dome point (0, 0, z) gives y' = -sin(pitch) * z, so a
+/// downward gaze (gy > 0) needs pitch < 0 for the face normal to tilt
+/// down with the eyes instead of up against them.
 fn contour_angles(pose: &Pose) -> (f32, f32) {
     let (yaw, _, _) = turn_for_pose(pose);
     let gy = if pose.gaze_y.is_finite() { pose.gaze_y.clamp(-1.0, 1.0) } else { 0.0 };
-    (yaw, gy * 0.3)
+    (yaw, -gy * 0.3)
 }
 
 /// The single contour-vs-SVG decision point: `Some` when the body path
@@ -104,12 +107,14 @@ fn contour_angles(pose: &Pose) -> (f32, f32) {
 /// (which bakes the projection) and `bot_avatar_live_el` (which must not
 /// re-apply the El-level turn on top) key off this one result, so a frame
 /// never mixes the two paths.
-fn contour_projection(def: &AvatarDefinition, pose: &Pose) -> Option<(f32, f32, Vec<Vec<Pt>>)> {
+fn contour_projection(def: &AvatarDefinition, pose: &Pose) -> Option<(f32, f32, path::CachedSubpaths)> {
     let (yaw, pitch) = contour_angles(pose);
     if yaw.abs() <= CONTOUR_EPS && pitch.abs() <= CONTOUR_EPS {
         return None;
     }
-    let subs = path::parse_path(&def.body_path)?;
+    // Cached per body: a turning live avatar must not re-run the full
+    // path scanner and curve flattening on every frame.
+    let subs = path::cached_subpaths(&def.body_path)?;
     Some((yaw, pitch, subs))
 }
 
@@ -517,11 +522,24 @@ mod tests {
         let (yaw, pitch) = contour_angles(&Pose { gaze_x: 1.0, gaze_y: 1.0, ..Pose::default() });
         let (turn_yaw, _, _) = turn_for_pose(&Pose { gaze_x: 1.0, ..Pose::default() });
         assert_eq!(yaw, turn_yaw, "yaw comes straight from turn_for_pose");
-        assert!((pitch - 0.3).abs() < 1e-6, "down gaze pitches 0.3: {pitch}");
+        assert!((pitch + 0.3).abs() < 1e-6, "down gaze pitches -0.3 (normal tilts down): {pitch}");
         let (_, up_pitch) = contour_angles(&Pose { gaze_y: -1.0, ..Pose::default() });
-        assert!((up_pitch + 0.3).abs() < 1e-6, "up gaze pitches -0.3: {up_pitch}");
+        assert!((up_pitch - 0.3).abs() < 1e-6, "up gaze pitches 0.3: {up_pitch}");
     }
 
+    /// The dome apex (face centre) must move WITH the gaze vertically:
+    /// down gaze moves it down, up gaze moves it up. The projection used
+    /// to negate this, tilting the silhouette against the eyes.
+    #[test]
+    fn contour_pitch_tilts_dome_with_the_gaze() {
+        let subs = vec![vec![[50.0, 50.0]]];
+        let (_, down_pitch) = contour_angles(&Pose { gaze_y: 1.0, ..Pose::default() });
+        let down = project_subpaths(&subs, 0.0, down_pitch);
+        assert!(down[0][0][1] > 50.0, "down gaze: apex moves down to {}", down[0][0][1]);
+        let (_, up_pitch) = contour_angles(&Pose { gaze_y: -1.0, ..Pose::default() });
+        let up = project_subpaths(&subs, 0.0, up_pitch);
+        assert!(up[0][0][1] < 50.0, "up gaze: apex moves up to {}", up[0][0][1]);
+    }
     #[test]
     fn contour_decision_needs_parseable_path_and_notable_turn() {
         let def = fallback_cloud();

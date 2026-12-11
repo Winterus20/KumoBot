@@ -34,7 +34,7 @@ pub(super) fn preview_pose(
     mood: AvatarMood,
     time_secs: f64,
     reduced_motion: bool,
-    gaze: Option<(f32, f32)>,
+    gaze: Option<(f32, f32, f32)>,
 ) -> Pose {
     compute_pose(&PoseInput {
         seed: preview_seed(bot_id, body_id),
@@ -42,7 +42,7 @@ pub(super) fn preview_pose(
         state,
         mood,
         state_age: None,
-        gaze: gaze.map(|(x, y)| (x, y, 1.0)),
+        gaze,
         reduced_motion,
         idle_motion: true,
     })
@@ -157,13 +157,28 @@ pub(super) fn preview(s: &AppState, theme: &UiTheme) -> El {
         // Canlı önizleme sırası: çip sabiti > WP-C canlı pozu > still.
         // The chip pose takes the same pointer gaze the live path
         // springs toward, so the preview tracks the mouse in every mode.
-        let chip_gaze = match (s.pointer_window, s.avatar_boxes.get(&bot_id).copied()) {
-            (Some(pointer), Some(box_)) => Some(crate::avatar::follow::pointer_gaze(
-                pointer,
-                box_,
-                (def.eyes.x / 100.0, def.eyes.y / 100.0),
-            )),
-            _ => None,
+        // Sprung chip gaze: reuse the live avatar follow springs (they
+        // already ease toward this pointer via appearance_follow in
+        // tick) instead of the raw OS pointer gaze, which jumped with
+        // every pointer event and made the preview shake. Raw gaze is
+        // only a first-frame fallback before any tick created the live
+        // avatar.
+        // When a live avatar exists its sprung output is authoritative
+        // even at rest (None): falling back to raw gaze whenever the
+        // springs rest would snap the chip pose at the tile edge.
+        let chip_gaze = match s.live_avatars.get(&bot_id) {
+            Some(live) => crate::avatar::follow::follow_gaze(live.follow()),
+            None => match (s.pointer_window, s.avatar_boxes.get(&bot_id).copied()) {
+                (Some(pointer), Some(box_)) => {
+                    let (x, y) = crate::avatar::follow::pointer_gaze(
+                        pointer,
+                        box_,
+                        (def.eyes.x / 100.0, def.eyes.y / 100.0),
+                    );
+                    Some((x, y, 1.0))
+                }
+                _ => None,
+            },
         };
         let avatar: El = if let Some(state) = s.appearance_preview_state {
             // Motion off (OS reduced or the persisted Avatar hareketi

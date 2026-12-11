@@ -1113,6 +1113,34 @@ fn pose_changed_epsilon_covers_new_fields() {
     assert!(pose_changed(&a, &d));
 }
 
+/// Sub-EPS drift must accumulate against the presented (committed) pose,
+/// not against last poll's stored pose: storing every poll swallowed
+/// slow spring tails frame-to-frame and froze them until an unrelated
+/// commit jumped the accumulated motion in one frame.
+#[test]
+fn slow_pose_drift_commits_against_presented_frame() {
+    let mut s = avatar_test_state();
+    s.busy_bot = Some("bot-1".to_string());
+    // Thinking bot: gaze and squint are slow sines; settle the blend.
+    for i in 0..=40 {
+        s.tick_live_avatars(40.0 + f64::from(i) * 0.05);
+    }
+    let committed = s.live_poses["bot-1"];
+    assert_eq!(committed.blink, 0.0, "window must start blink-free");
+    let mut first_commit = None;
+    for i in 1..=200 {
+        if s.tick_live_avatars(42.0 + f64::from(i) * 0.001) {
+            first_commit = Some(i);
+            break;
+        }
+    }
+    let i = first_commit.expect("drift accumulates past EPS within 0.2 s");
+    assert!(i >= 2, "first sub-EPS polls must not commit: tick {i}");
+    let presented = s.live_poses["bot-1"];
+    assert!(pose_changed(&committed, &presented), "presented pose actually moved");
+    assert_eq!(presented.blink, 0.0, "no blink inside the window");
+}
+
 #[test]
 fn bot_create_submit_requires_name_and_model() {
     let mut s = avatar_test_state();

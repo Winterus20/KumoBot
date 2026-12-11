@@ -38,6 +38,16 @@ fn gorunum_preview_pose_deterministic() {
     assert_ne!(preview_seed("bot-1", "cloud"), preview_seed("bot-2", "cloud"));
 }
 
+/// Chip gaze weight is honoured: a half-weight sprung gaze (live follow
+/// mid-flight) blends halfway instead of snapping to the full look.
+#[test]
+fn gorunum_preview_pose_honours_gaze_weight() {
+    let full = preview_pose("bot-1", "cloud", AvatarState::Idle, AvatarMood::Neutral, 3.0, false, Some((1.0, 0.0, 1.0)));
+    let half = preview_pose("bot-1", "cloud", AvatarState::Idle, AvatarMood::Neutral, 3.0, false, Some((1.0, 0.0, 0.5)));
+    assert!((full.gaze_x - 0.85).abs() < 1e-6, "full weight reaches look share: {}", full.gaze_x);
+    assert!(half.gaze_x < full.gaze_x - 0.1, "half weight lags: {} vs {}", half.gaze_x, full.gaze_x);
+}
+
 #[test]
 fn gorunum_preview_state_chips_set_field() {
     assert_eq!(PREVIEW_STATE_CHIPS.len(), 7);
