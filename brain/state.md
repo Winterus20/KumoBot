@@ -30,7 +30,7 @@
 
 ## Son Oturum Bağlantısı
 
-- [2026-12-11 — Frontend ilham siteleri (10 site, ekip analizi)](log/2026-12-11-frontend-ilham-siteleri.md): 10 site kaydedildi ve analiz edildi; [sentez](research/2026-12-11-frontend-ilham-sentez.md) P0/P1/P2 yol haritasını verir (kod taşınmaz, desen taşınır; en ucuz kazanç TR katlaması + belge-kod sürüklenmesi kapatma).
+- [2026-12-11 — Frontend ilham siteleri (10 site, ekip analizi)](log/2026-12-11-frontend-ilham-siteleri.md): 10 site kaydedildi ve analiz edildi; [sentez](research/2026-12-11-frontend-ilham-sentez.md) P0/P1/P2 yol haritasını verir (kod taşınmaz, desen taşınır; en ucuz kazanç TR katlaması + belge-kod sürüklenmesi kapatma). [Component adayları](research/2026-12-11-component-adaylari.md) kısa listesi kullanıcı onayında bekliyor.
 - [2026-12-11 — Brain inceltme (state/index şişmesi)](log/2026-12-11-brain-inceltme.md): `state.md` canlı snapshot'a indi (≤20 KB), tarihli maddeler [arşive](archive/state-history-2026-12.md) taşındı, `index.md` üretilmiş bölümlerle ≤15 KB'a indi.
 - En yeni günlükler [index.md](index.md) içindeki üretilmiş Log bölümünden izlenir; tam liste `brain/log/*.md` glob'udur (oturum başında envanter okunmaz).
 
