@@ -3,8 +3,10 @@ use super::*;
 /// Still avatar slot for surfaces that must not move (header pill,
 /// message gutter, empty state): still renderer, no pointer handler,
 /// no live pose. Body/color/mood resolution uses the avatar line's
-/// resolve_* helpers over BotAppearance fields.
-pub fn avatar_slot(bot: &BotProfile, s: &AppState, theme: &UiTheme, size: f32) -> El {
+/// resolve_* helpers over BotAppearance fields. No plate fill: the body
+/// floats on the surface behind it (the dark inset squircle was removed
+/// at user request, Grok/MausBot style); photo/initial tiles keep theirs.
+pub fn avatar_slot(bot: &BotProfile, s: &AppState, _theme: &UiTheme, size: f32) -> El {
     let body_id = if bot.appearance.body_id.is_empty() {
         None
     } else {
@@ -35,7 +37,6 @@ pub fn avatar_slot(bot: &BotProfile, s: &AppState, theme: &UiTheme, size: f32) -
         .size(size, size)
         // A squircle, not a circle: one radius token for every avatar size.
         .radius(radius::SHEET)
-        .fill(theme.inset)
         .center()
         .child(crate::avatar::render::bot_avatar_el(&def, size, rgb, state, mood))
 }
@@ -110,7 +111,7 @@ fn slot_photo_tile(
 /// Poll-ticked pose variant: renders the pose stored by
 /// AppState::tick_live_avatars (state.live_poses) without stepping;
 /// falls back to the still slot when no pose exists yet.
-pub fn avatar_slot_pose(bot: &BotProfile, s: &AppState, theme: &UiTheme, size: f32) -> El {
+pub fn avatar_slot_pose(bot: &BotProfile, s: &AppState, _theme: &UiTheme, size: f32) -> El {
     let body_id = if bot.appearance.body_id.is_empty() {
         None
     } else {
@@ -151,7 +152,6 @@ pub fn avatar_slot_pose(bot: &BotProfile, s: &AppState, theme: &UiTheme, size: f
         .key(format!("avatar-live-{}", bot.id))
         .size(size, size)
         .radius(radius::SHEET)
-        .fill(theme.inset)
         .on_pointer_move_local({
             let bot_id = bot.id.clone();
             move |s: &mut AppState, p, tx| {
@@ -215,7 +215,7 @@ pub fn tick_live_avatar(
 pub fn avatar_slot_live(
     bot: &BotProfile,
     s: &AppState,
-    theme: &UiTheme,
+    _theme: &UiTheme,
     size: f32,
     live: &mut LiveAvatar,
     now_secs: f64,
@@ -239,7 +239,6 @@ pub fn avatar_slot_live(
         .key(format!("avatar-live-{}", bot.id))
         .size(size, size)
         .radius(radius::SHEET)
-        .fill(theme.inset)
         .center()
         .child(crate::avatar::render::bot_avatar_live_el(
             &def, size, rgb, &pose, now_secs, live.reduced_motion,

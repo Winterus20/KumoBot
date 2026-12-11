@@ -147,7 +147,8 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
 
 ## 8. Avatar ilkeleri (2026-12-11 güncellemesi)
 
-- Kap ölçüleri sabit: dar rail bot düğmesi 52, geniş düzen satırı 44, seçili bot kartı 88, header hapı 28, boş durum 64. Kap, motor
+- Kap ölçüleri sabit: dar rail bot düğmesi 52, geniş düzen satırı 44, seçili bot kartı 88, header hapı 28, boş durum 64.
+- Gövde plakasız durur: slot'un koyu inset zemini kalktı (2026-12-11); gövde bulunduğu yüzeyde yüzer. Fotoğraf ve harf-döşeme kapıları kendi dolgularını korur. Kap, motor
   bulunamazsa durağan yedekle de aynıdır; sohbet yerleşimi motora bağımlı değişmez.
 - Gövde kataloğu 30 tanımdır (16 galeri + 7 starter + 7 soyut şekil), tek JSON
   spec: gövde path'i + göz konumu. Tanımlanamayan id cloud'a düşer.
