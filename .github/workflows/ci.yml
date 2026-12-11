@@ -165,13 +165,21 @@ jobs:
             echo "No crates affected; nothing to test."
             exit 0
           fi
+          # One invocation with every affected -p: cargo unifies
+          # features across the set and builds the dependency graph
+          # once in parallel. The old per-crate loop re-selected
+          # features per crate, so fingerprints churned and shared
+          # deps recompiled again and again (PR #19: an 11-minute
+          # affected step for foundational crates).
+          packages=()
           while IFS= read -r crate; do
             [ -n "$crate" ] || continue
-            echo "=== cargo nextest run -p $crate ==="
-            cargo nextest run -p "$crate" --locked
-            echo "=== cargo test -p $crate --doc ==="
-            cargo test -p "$crate" --doc --locked
+            packages+=( -p "$crate" )
           done <<< "$crates"
+          echo "=== cargo nextest run ${packages[*]} ==="
+          cargo nextest run --locked "${packages[@]}"
+          echo "=== cargo test --doc ${packages[*]} ==="
+          cargo test --locked --doc "${packages[@]}"
 
       - name: sccache stats
         run: ${SCCACHE_PATH:-sccache} --show-stats
@@ -232,11 +240,16 @@ jobs:
             echo "No crates affected; nothing to lint."
             exit 0
           fi
+          # Single invocation, same reason as the test job: one
+          # feature-unified graph build instead of per-crate
+          # re-selection churn.
+          packages=()
           while IFS= read -r crate; do
             [ -n "$crate" ] || continue
-            echo "=== cargo clippy -p $crate ==="
-            cargo clippy -p "$crate" --all-targets --locked -- -D warnings
+            packages+=( -p "$crate" )
           done <<< "$crates"
+          echo "=== cargo clippy ${packages[*]} ==="
+          cargo clippy --locked "${packages[@]}" --all-targets -- -D warnings
 
   wasm:
     name: wasm32 check (kumo-rune)
