@@ -115,6 +115,7 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. Oturum başında [state.
 | Tarih | Başlık | Özet |
 | :--- | :--- | :--- |
 | [2026-12-11](log/2026-12-11-provider-model-toplu-secim-uygulama.md) | Provider Model Kartı Uygulaması (T1-T3) | Ekip pipeline'ı: T1 state.rs +1002 (+7 test), T2 providers.rs +445, T3 KABUL 4/4 kapı kusursuz; nextest 103/103, clippy 0, wasm 0; görsel kontrol kullanıcıda. |
+| [2026-12-11](log/2026-12-11-ci-kurulumu.md) | CI Kurulumu ve İlk Yeşil Koşu | GitHub Actions: Linux test+clippy+drift ve wasm32 check; ilk koşu concurrency iptali, ikinci koşu tamamen yeşil (8dk12s + 3dk34s); README CI rozeti gerçek. |
 | [2026-12-11](log/2026-12-11-adr-0005-react-karari.md) | ADR-0005 Yazıldı: React UI Kalıcı Emekliliği | React/Tauri emekliliği + tek UI Rune kararı `accepted` ADR olarak kalıcılaştırıldı (0001'in UI maddesini kısmen supersede eder); brain farkı: state/log değişen akış, ADR değişmez gerekçe kaydı. |
 | [2026-12-11](log/2026-12-11-docker-dev-onarimi.md) | Docker/dev.ps1 Onarımı (React Varsayımları Temizlendi) | Dockerfile çok aşamalı Rune/wasm akışına çevrildi (wasm-bindgen ARG+sha256 sabitli), dev.ps1 sadeleşti, ölü `--ui-dist`/pnpm adımları ve bayat log filtresi temizlendi; statik denetim, ilk gerçek build kullanıcıda. |
 | [2026-12-11](log/2026-12-11-pre-alpha-durumu.md) | Durum Düzeltmesi: Pre-Alpha | Kullanıcı beyanı (2026-12-11): uygulama alpha bile değil, ağır geliştirme altında; yaşayan belgeler pre-alpha çerçevesine çekildi, README'ye uyarı bloğu eklendi; 0.1.0 kararlılık iddiası değildir. |
