@@ -83,7 +83,7 @@ Gerekçe: native Windows kart dili 8px etrafında kurulur; araştırma ürünler
 | header-height | 48px | Sohbet başlığı |
 | chat-measure | 760px | Timeline okuma ölçüsü |
 | bot-row-height | 52px | Bot satırı (avatar + iki metin satırı) |
-| avatar-size-list | 32px | BotList satır kabı |
+| avatar-size-list | 44px | BotList satır kabı |
 | avatar-size-header | 28px | Header bot hapı kabı |
 | avatar-size-empty | 64px | Boş durum kabı |
 | icon-button-size | 32px | Standart ikon düğmesi vuruş alanı |

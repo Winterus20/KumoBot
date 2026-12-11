@@ -12,7 +12,7 @@ use rune::{
 use rune_kit::{Button, ButtonVariant, Divider, Kit, Markdown, MarkdownStyle, TextInput};
 
 use crate::approval_card;
-use crate::bot_list::{avatar_slot, avatar_slot_pose};
+use crate::bot_list::avatar_slot_pose;
 use crate::bot_panel;
 use crate::composer;
 use crate::icons;

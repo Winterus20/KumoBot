@@ -114,6 +114,7 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. Oturum başında [state.
 
 | Tarih | Başlık | Özet |
 | :--- | :--- | :--- |
+| [2026-12-11](log/2026-12-11-avatar-follow-fix.md) | Avatar Takip Düzeltmesi + Bot Satırı Sadeleştirme | Görsel geri bildirim: bakış mesafesi görünür yapıldı, handlersız fallback kaldırıldı (runtime pointer testi), bot satırı tek satır 44px avatar + isim. |
 | [2026-12-11](log/2026-12-11-avatar-hover-gaze.md) | Avatar Hover-Gaze: Idle Avatarlar İmleci Takip Ediyor | open-bot-avatar follow deseni + OpenMausBot PR #136/PR #6689 araştırması; bakış artık seçili bot + hover'daki botta, header/boş-durum canlı poza geçti. |
 | [2026-12-11](log/2026-12-11-ci-hizlandirma.md) | CI Affected Adımı Tek Çağrıya İndirildi | PR #19'un 11dk44sn'lik test işinin kök nedeni per-crate döngü churn'ü; toplu `-p` tek cargo çağrısı (job context'leri aynı), ölçüm PR CI'ında. |
 | [2026-12-11](log/2026-12-11-saglayicilar-duzeltme.md) | Sağlayıcılar Denetimi + Düzeltme Paketi | 2 subagent (kod + internet) denetimi; 4 P1 (anahtar rotasyonu ölü dalı, CLI güncelle düğmesi, ACP tam liste+prob merge, base_url/bot paritesi) ve P2 kümesi düzeltildi; yerel provider 82/server 44/client 36/rune 111 + clippy temiz, hüküm PR CI. |

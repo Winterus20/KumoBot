@@ -233,7 +233,7 @@ fn assistant_row(s: &AppState, kit: &Kit, theme: &UiTheme, m: &ChatMsg) -> El {
         .w_full()
         .gap(10.0);
     if let Some(p) = s.selected_bot_profile() {
-        r = r.child(avatar_slot(p, s, theme, 28.0));
+        r = r.child(avatar_slot_pose(p, s, theme, 28.0));
     }
     r.child(body)
 }
