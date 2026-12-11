@@ -1,0 +1,42 @@
+# Rune'da Bot Oluşturma Arayüzü (2026-12-11, PR #17)
+
+## Sorun (kullanıcı bildirimi)
+
+Telefonda kumod + web arayüzü ilk kez açıldığında bot listesi boştu ve
+**bot oluşturma seçeneği de yoktu**. Kök neden: `create_bot` istemcisi,
+API ve CLI'da vardı ama Rune arayüzü hiçbir yerde çağırmıyordu — taze
+kurulumda bot oluşturmanın yolu yoktu (yalnız CLI `kumo bots create`).
+
+## Çözüm (PR #17, `feat/bot-olusturma-ui`)
+
+- Bot listesi başlığına **Yeni Bot** butonu; bot hiç yokken listede
+  "Henüz bot yok" + **İlk botu oluştur** CTA'sı (arama-boş durumu
+  "Sonuç bulunamadı"dan ayrıldı).
+- Ana alanda oluşturma formu: İsim, Sağlayıcı (mevcut editörün chip
+  deseni), Model, isteğe bağlı Base URL, Sistem promptu. Alan
+  hataları alan altında; API anahtarı bilinçli olarak formda yok
+  (Vault anahtarları Sağlayıcılar ekranının işi, formda notu var).
+- Akış: `UiCommand::CreateBot { Box<CreateBotRequest> }` -> worker ->
+  `BotCreated` (yeni bot seçilir, form kapanır, taslak temizlenir) /
+  `BotCreateFailed` (form + taslak açık kalır, mesaj formda).
+  Validation editörle aynı kurallar (isim/model boş olamaz, base URL
+  scheme+host zorunlu — `bot_base_url_is_valid` paylaşımlı).
+- İlk CI denemesinde `large_enum_variant` (368 bayt) clippy'yi
+  düşürdü; mevcut `Box<UpdateBotRequest>` desenine çevrildi.
+
+## Doğrulama
+
+- Yerel (Termux): `cargo check -p kumo-rune` temiz; 3 yeni
+  `bot_create_*` validation testi geçti; `cargo clippy -p kumo-rune
+  --all-targets -- -D warnings` temiz.
+- CI (PR koşusu `48748414068`): test affected 2dk03sn yeşil
+  (sccache %100 hit, 94/94), clippy yeşil, wasm32 yeşil; auto-merge
+  squash ile `2ff97ae` olarak birleşti.
+- Canlı: DERLEME-SONRASI-DOLDURULACAK (yeni wasm paketi telefonda
+  sunuldu, Yeni Bot butonu doğrulandı).
+
+## Sürüm
+
+Anlamlı UI özelliği merge'ü sonrası `v0.1.0-pre-alpha.2` etiketi
+atıldı (workspace sürümü `0.1.0` kaldı); release workflow'u
+Windows/Linux/wasm paketlerini üretiyor.
