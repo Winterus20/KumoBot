@@ -66,7 +66,7 @@ clap = { version = "4", features = ["derive", "env"] }
 toml = "0.8"
 async-trait = "0.1"
 futures-util = "0.3"
-base64 = "0.22"
+base64 = "0.23"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 copilot-sdk = "2.0.9"
 regex = "1"
