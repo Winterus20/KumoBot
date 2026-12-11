@@ -1,0 +1,330 @@
+//! Pure free helpers shared across the state impl modules: avatar
+//! pose edges, form keys, DTO conversion, Turkish date/time labels,
+//! model search/price/capability suffixes, wall-clock stamps, demo data.
+
+use super::*;
+
+/// Done pulse edge: a busy look (Thinking/Working) settling into Idle
+/// stamps the 4 s Done window in tick_live_avatars.
+pub fn avatar_done_pulse(prev: Option<AvatarState>, computed: AvatarState) -> bool {
+    computed == AvatarState::Idle
+        && matches!(prev, Some(AvatarState::Thinking) | Some(AvatarState::Working))
+}
+
+/// Pose equality at epsilon: every rendered field within 1e-3 counts as
+/// unchanged (idle-stop for the poll tick).
+pub fn pose_changed(a: &crate::avatar::motion::Pose, b: &crate::avatar::motion::Pose) -> bool {
+    const EPS: f32 = 1e-3;
+    (a.gaze_x - b.gaze_x).abs() > EPS
+        || (a.gaze_y - b.gaze_y).abs() > EPS
+        || (a.blink - b.blink).abs() > EPS
+        || (a.squint_l - b.squint_l).abs() > EPS
+        || (a.squint_r - b.squint_r).abs() > EPS
+        || (a.eyes.arc - b.eyes.arc).abs() > EPS
+        || (a.eyes.slit - b.eyes.slit).abs() > EPS
+        || (a.dots - b.dots).abs() > EPS
+        || (a.bang - b.bang).abs() > EPS
+        || (a.mouth - b.mouth).abs() > EPS
+        || (a.lift - b.lift).abs() > EPS
+        || (a.ribbon_working - b.ribbon_working).abs() > EPS
+        || (a.ribbon_done - b.ribbon_done).abs() > EPS
+}
+
+/// State key for one SDUI form field edit: `{panel_id}:{field_name}`.
+pub fn panel_form_key(panel_id: &str, field_name: &str) -> String {
+    format!("{panel_id}:{field_name}")
+}
+
+pub(super) fn collect_form_defaults(panel_id: &str, blocks: &[UiBlock], out: &mut Vec<(String, String)>) {
+    for block in blocks {
+        match block {
+            UiBlock::Card { children, .. } => collect_form_defaults(panel_id, children, out),
+            UiBlock::Form { fields, .. } => {
+                for field in fields {
+                    out.push((
+                        panel_form_key(panel_id, &field.name),
+                        field.default_value.clone().unwrap_or_default(),
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Extracts the plain reasoning text from a thought tool call's JSON
+/// arguments (`{"summary": "..."}`); falls back to the raw target.
+pub(super) fn thought_summary(target: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(target)
+        .ok()
+        .and_then(|v| v.get("summary").and_then(|s| s.as_str()).map(str::to_string))
+        .unwrap_or_else(|| target.to_string())
+}
+
+pub(super) fn dto_to_msg(d: MessageDto) -> ChatMsg {
+    ChatMsg {
+        id: d.id.clone(),
+        bot_id: d.bot_id.clone(),
+        role: d.role,
+        text: d.content_text.clone(),
+        streaming: false,
+        turn_id: None,
+        tools: d
+            .tool_calls
+            .iter()
+            .map(|t| {
+                if t.name == "thought" {
+                    ToolLine {
+                        name: t.name.clone(),
+                        target: String::new(),
+                        output: thought_summary(&t.arguments.to_string()),
+                        is_error: false,
+                        done: true,
+                    }
+                } else {
+                    ToolLine {
+                        name: t.name.clone(),
+                        target: t.arguments.to_string(),
+                        output: String::new(),
+                        is_error: false,
+                        done: true,
+                    }
+                }
+            })
+            .collect(),
+        worked_secs: None,
+        summary: None,
+        attachments: d.attachments.clone(),
+        created_at: d.created_at.clone(),
+        send_error: None,
+    }
+}
+
+/// Day separator label in Turkish locale (design/spec.md:166: date formats
+/// are produced with the Turkish locale, never a fixed ISO pattern).
+/// "2026-12-10T16:19:00" -> "10 Aralık 2026"; unparsable input falls back
+/// to the raw first 10 characters.
+pub fn day_label(ts: &str) -> String {
+    const AY_ADLARI: [&str; 12] = [
+        "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz",
+        "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık",
+    ];
+    let raw = ts.get(..10).unwrap_or("");
+    let mut parts = raw.split('-');
+    let (y, m, d) = (parts.next(), parts.next(), parts.next());
+    match (y, m, d) {
+        (Some(y), Some(m), Some(d)) if m.len() == 2 && d.len() == 2 => {
+            // Turkish style drops the leading zero on the day: "9 Aralık 2026".
+            match (m.parse::<usize>(), d.parse::<u32>()) {
+                (Ok(mi), Ok(dn)) if (1..=12).contains(&mi) => {
+                    format!("{dn} {} {y}", AY_ADLARI[mi - 1])
+                }
+                _ => raw.to_string(),
+            }
+        }
+        _ => raw.to_string(),
+    }
+}
+
+pub fn time_label(ts: &str) -> String {
+    if ts.len() >= 16 {
+        ts.get(11..16).unwrap_or("").to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn format_micro_price(micro: u64) -> String {
+    format!("${}.{:02}", micro / 1_000_000, (micro % 1_000_000) / 10_000)
+}
+
+/// Price suffix for a model row (" · $1.50/$6.00"), empty when the
+/// endpoint reported no pricing — prices are never estimated.
+/// Shared model-search matcher for the header menu and the provider
+/// card: id + display_name case-insensitive substring, plus an alias
+/// pass where separators are ignored ("gpt5" finds "gpt-5"). An empty
+/// query matches everything.
+pub fn model_search_matches(model_id: &str, display_name: Option<&str>, query: &str) -> bool {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return true;
+    }
+    if model_id.to_lowercase().contains(&query) {
+        return true;
+    }
+    if display_name.is_some_and(|n| n.to_lowercase().contains(&query)) {
+        return true;
+    }
+    let norm = |s: &str| {
+        s.to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+    };
+    let q = norm(&query);
+    !q.is_empty() && norm(model_id).contains(&q)
+}
+
+pub fn model_price_suffix(info: &ProviderModelInfo) -> String {
+    match (
+        info.price_input_micro_per_mtok,
+        info.price_output_micro_per_mtok,
+    ) {
+        (Some(input), Some(output)) => {
+            format!(" · {}/{}", format_micro_price(input), format_micro_price(output))
+        }
+        (Some(input), None) => format!(" · {}/…", format_micro_price(input)),
+        (None, Some(output)) => format!(" · …/{}", format_micro_price(output)),
+        (None, None) => String::new(),
+    }
+}
+
+/// Capability suffix for a model row, empty when nothing is reported.
+pub fn model_capability_suffix(info: &ProviderModelInfo) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    if info.supports_vision == Some(true) {
+        parts.push("görüntü");
+    }
+    if info.supports_tools == Some(true) {
+        parts.push("araç");
+    }
+    if info.supports_reasoning || !info.supported_efforts.is_empty() {
+        parts.push("düşünme");
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", parts.join(" · "))
+    }
+}
+
+pub(super) fn now_hhmm() -> String {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let iso = js_sys::Date::new_0()
+            .to_iso_string()
+            .as_string()
+            .unwrap_or_default();
+        iso.get(11..16).unwrap_or_default().to_string()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        chrono::Local::now().format("%H:%M").to_string()
+    }
+}
+
+pub(super) fn now_stamp() -> String {
+    // Optimistic local rows must carry a real stamp: the timeline groups
+    // and sorts by `created_at`, and server history uses UTC RFC3339, so
+    // mint the same shape here. The old fixed demo stamp grouped every
+    // live message under the demo day.
+    #[cfg(target_arch = "wasm32")]
+    {
+        js_sys::Date::new_0()
+            .to_iso_string()
+            .as_string()
+            .unwrap_or_default()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        chrono::Utc::now().to_rfc3339()
+    }
+}
+
+pub(super) fn demo_bot(id: &str, name: &str, primary: bool) -> BotProfile {
+    BotProfile {
+        id: id.to_string(),
+        name: name.to_string(),
+        role: BotRole::Primary,
+        provider: ProviderKind::OpenAiCompat,
+        model: "demo-model".to_string(),
+        base_url: None,
+        provider_config: None,
+        system_prompt: String::new(),
+        is_primary: primary,
+        enabled_plugins: Vec::new(),
+        max_delegation_depth: 1,
+        appearance: BotAppearance {
+            body_id: "cloud".to_string(),
+            hue: None,
+            custom_color: None,
+            mood: None,
+            image_data_url: None,
+        },
+        created_at: "2026-12-09T09:00:00".to_string(),
+        updated_at: "2026-12-09T09:12:00".to_string(),
+    }
+}
+
+/// Demo SDUI panel covering all eight UiBlock variants (task-28), for
+/// headless snapshots of the Panels tab. Not product data.
+pub(super) fn demo_panel() -> UiPanel {
+    UiPanel {
+        id: "demo-panel".to_string(),
+        plugin_id: "demo".to_string(),
+        title: "Örnek Panel".to_string(),
+        updated_at: "2026-12-10T00:20:00".to_string(),
+        blocks: vec![
+            UiBlock::Card {
+                title: "Genel Bakış".to_string(),
+                subtitle: Some("SDUI demo içeriği".to_string()),
+                children: vec![
+                    UiBlock::Stat {
+                        label: "Aktif görev".to_string(),
+                        value: "12".to_string(),
+                        hint: Some("bugün".to_string()),
+                        tone: Some(UiBadgeTone::Success),
+                    },
+                    UiBlock::Badge {
+                        label: "Hazır".to_string(),
+                        tone: UiBadgeTone::Success,
+                    },
+                    UiBlock::Markdown {
+                        content: "**Kalın** metin ve liste:\n\n- elma\n- armut".to_string(),
+                    },
+                ],
+            },
+            UiBlock::List {
+                items: vec!["Birinci madde".to_string(), "İkinci madde".to_string()],
+                ordered: true,
+            },
+            UiBlock::Table {
+                headers: vec!["Konu".to_string(), "Durum".to_string()],
+                rows: vec![
+                    vec!["Rapor".to_string(), "Tamam".to_string()],
+                    vec!["Yedek".to_string(), "Bekliyor".to_string()],
+                ],
+            },
+            UiBlock::Form {
+                action_id: "demo_save".to_string(),
+                submit_label: "Kaydet".to_string(),
+                fields: vec![
+                    UiFormField {
+                        name: "title".to_string(),
+                        label: "Başlık".to_string(),
+                        field_type: "text".to_string(),
+                        placeholder: Some("Başlık yazın".to_string()),
+                        default_value: Some("Demo başlık".to_string()),
+                        required: true,
+                        options: Vec::new(),
+                    },
+                    UiFormField {
+                        name: "kind".to_string(),
+                        label: "Tür".to_string(),
+                        field_type: "select".to_string(),
+                        placeholder: None,
+                        default_value: None,
+                        required: false,
+                        options: vec!["Günlük".to_string(), "Önemli".to_string()],
+                    },
+                ],
+            },
+            UiBlock::Button {
+                action_id: "demo_refresh".to_string(),
+                label: "Yenile".to_string(),
+                tone: Some(UiBadgeTone::Info),
+                payload: Some(serde_json::json!({"src": "demo"})),
+            },
+        ],
+    }
+}

@@ -1,0 +1,414 @@
+//! Right-panel bot editor autosave: debounced text commits, immediate
+//! selector commits, validation, delete/archived requests.
+
+use super::*;
+
+impl AppState {
+    // Ask the worker to refresh telemetry usage (kumo-client
+    // refresh_telemetry_usage, then get_telemetry). No-op while a refresh
+    // is already in flight so double presses cannot stack requests.
+
+    // -- Bot editor autosave (right panel) --
+    // Text fields debounce ~700 ms (bot_edit_text arms the deadline,
+    // tick_bot_edit commits when poll_app passes it); selectors, toggles
+    // and steppers commit immediately via commit_bot_update. Validation
+    // failures never reach the worker: they land in bot_edit.field_errors
+    // under the field key and the typed value stays put for the next edit.
+
+    fn bot_text_value(&self, field: &str) -> Option<String> {
+        match field {
+            "name" => Some(self.bot_edit.name.clone()),
+            "model" => Some(self.bot_edit.model.clone()),
+            "base_url" => Some(self.bot_edit.base_url.clone()),
+            "system_prompt" => Some(self.bot_edit.system_prompt.clone()),
+            "acp_command" => Some(self.bot_edit.acp_command.clone()),
+            "acp_args_text" => Some(self.bot_edit.acp_args_text.clone()),
+            "acp_agent" => Some(self.bot_edit.acp_agent.clone()),
+            "acp_effort" => Some(self.bot_edit.acp_effort.clone()),
+            "working_dir" => Some(self.bot_edit.working_dir.clone()),
+            _ => None,
+        }
+    }
+
+    fn bot_set_text_value(&mut self, field: &str, value: String) {
+        match field {
+            "name" => self.bot_edit.name = value,
+            "model" => self.bot_edit.model = value,
+            "base_url" => self.bot_edit.base_url = value,
+            "system_prompt" => self.bot_edit.system_prompt = value,
+            "acp_command" => self.bot_edit.acp_command = value,
+            "acp_args_text" => self.bot_edit.acp_args_text = value,
+            "acp_agent" => self.bot_edit.acp_agent = value,
+            "acp_effort" => self.bot_edit.acp_effort = value,
+            "working_dir" => self.bot_edit.working_dir = value,
+            _ => {}
+        }
+    }
+
+    fn bot_base_url_is_valid(value: &str) -> bool {
+        let v = value.trim();
+        if v.is_empty() {
+            return true;
+        }
+        let Some(rest) = v
+            .strip_prefix("https://")
+            .or_else(|| v.strip_prefix("http://"))
+        else {
+            return false;
+        };
+        if rest.chars().any(char::is_whitespace) {
+            return false;
+        }
+        let authority = rest
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or("");
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        let host = host_port.split(':').next().unwrap_or("");
+        !host.is_empty()
+    }
+
+    fn bot_validation_error(&self, field: &str) -> Option<String> {
+        match field {
+            "name" if self.bot_edit.name.trim().is_empty() => {
+                Some("İsim boş olamaz.".to_string())
+            }
+            "model" if self.bot_edit.model.trim().is_empty() => {
+                Some("Model boş olamaz.".to_string())
+            }
+            "base_url" if !Self::bot_base_url_is_valid(&self.bot_edit.base_url) => Some(
+                "Base URL http:// veya https:// ile başlamalı ve host içermeli.".to_string(),
+            ),
+            _ => None,
+        }
+    }
+
+    /// Seed the autosave draft from the selected profile. On a same-bot
+    /// server echo (BotUpdated) the focused text field keeps its in-progress
+    /// value and delete_confirm survives; on a bot switch both reset.
+    pub fn sync_bot_edit(&mut self) {
+        let Some(profile) = self.selected_bot_profile().cloned() else {
+            if self.bot_edit.bot_id.is_some() {
+                let advanced_open = self.bot_edit.advanced_open;
+                self.bot_edit = BotEditState::default();
+                self.bot_edit.advanced_open = advanced_open;
+            }
+            return;
+        };
+        let old = std::mem::take(&mut self.bot_edit);
+        let same_bot = old.bot_id.as_deref() == Some(profile.id.as_str());
+        let focused = if same_bot { old.focused_field.clone() } else { None };
+        let focused_value = focused.as_deref().and_then(|f| {
+            match f {
+                "name" => Some(old.name.clone()),
+                "model" => Some(old.model.clone()),
+                "base_url" => Some(old.base_url.clone()),
+                "system_prompt" => Some(old.system_prompt.clone()),
+                "acp_command" => Some(old.acp_command.clone()),
+                "acp_args_text" => Some(old.acp_args_text.clone()),
+                "acp_agent" => Some(old.acp_agent.clone()),
+                "acp_effort" => Some(old.acp_effort.clone()),
+                "working_dir" => Some(old.working_dir.clone()),
+                _ => None,
+            }
+        });
+        let cfg = profile.provider_config.clone().unwrap_or_default();
+        let acp_args = cfg.acp_args.clone().unwrap_or_default();
+        self.bot_edit = BotEditState {
+            name: profile.name.clone(),
+            role: profile.role,
+            provider: profile.provider,
+            model: profile.model.clone(),
+            base_url: profile.base_url.clone().unwrap_or_default(),
+            system_prompt: profile.system_prompt.clone(),
+            enabled_plugins: profile.enabled_plugins.clone(),
+            max_delegation_depth: profile.max_delegation_depth,
+            wire_protocol: cfg.wire_protocol,
+            acp_preset: cfg.acp_preset,
+            acp_command: cfg.acp_command.clone().unwrap_or_default(),
+            acp_args_text: acp_args.join(", "),
+            acp_agent: cfg.acp_agent.clone().unwrap_or_default(),
+            acp_effort: cfg.acp_effort.clone().unwrap_or_default(),
+            acp_sandbox: cfg.acp_sandbox.unwrap_or(false),
+            working_dir: cfg.working_dir.clone().unwrap_or_default(),
+            advanced_open: old.advanced_open,
+            focused_field: focused.clone(),
+            field_errors: if same_bot { old.field_errors.clone() } else { HashMap::new() },
+            delete_confirm: same_bot && old.delete_confirm,
+            delete_complete: false,
+            bot_pending_field: if same_bot { old.bot_pending_field.clone() } else { None },
+            bot_pending_deadline: if same_bot { old.bot_pending_deadline } else { None },
+            bot_id: Some(profile.id.clone()),
+        };
+        if let (Some(field), Some(value)) = (focused.as_deref(), focused_value) {
+            self.bot_set_text_value(field, value);
+        }
+    }
+
+    /// Record a text edit and (re)arm the ~700 ms debounce deadline.
+    /// poll_app must call tick_bot_edit every poll for the commit to fire.
+    pub fn bot_edit_text(&mut self, field: &str, value: String) {
+        self.bot_set_text_value(field, value);
+        self.bot_edit.focused_field = Some(field.to_string());
+        self.bot_edit.bot_pending_field = Some(field.to_string());
+        self.bot_edit.bot_pending_deadline =
+            Some(Instant::now() + std::time::Duration::from_millis(700));
+    }
+
+    /// Immediate commit for blur/Enter: validates, then sends a
+    /// single-field UpdateBotRequest (provider-config text fields go
+    /// through commit_provider_config; primary switch-on uses
+    /// SetPrimaryBot). Invalid values stay in the draft with the error
+    /// recorded under field and no command is sent.
+    pub fn bot_edit_commit(&mut self, field: &str) {
+        self.bot_edit.bot_pending_deadline = None;
+        self.bot_edit.bot_pending_field = Some(field.to_string());
+        if let Some(err) = self.bot_validation_error(field) {
+            self.bot_edit.field_errors.insert(field.to_string(), err);
+            return;
+        }
+        match field {
+            "name" => {
+                let v = self.bot_edit.name.trim().to_string();
+                self.commit_bot_update(field, UpdateBotRequest { name: Some(v), ..Default::default() });
+            }
+            "model" => {
+                let v = self.bot_edit.model.trim().to_string();
+                if let Some(entry_id) = self
+                    .providers
+                    .iter()
+                    .find(|e| {
+                        e.provider == self.bot_edit.provider
+                            && e.acp_preset == self.bot_edit.acp_preset
+                    })
+                    .map(|e| e.id.clone())
+                {
+                    self.record_header_recent(&entry_id, &v);
+                }
+                // Panel/header parity: a model with a cached effort list
+                // stores its default effort (provider_config commit
+                // first, same order as select_header_model); a model
+                // missing from the cache leaves acp_effort untouched.
+                if let Some(effort) = self.draft_model_default_effort(&v) {
+                    self.bot_edit.acp_effort = effort.clone();
+                    if let Some(bot_id) = self.selected_bot.clone() {
+                        if let Some(edit) = self
+                            .form_edits
+                            .get_mut(&format!("bot:{bot_id}:acp_effort"))
+                        {
+                            edit.text = effort;
+                            let end = edit.text.len();
+                            edit.anchor = end;
+                            edit.focus = end;
+                        }
+                    }
+                    self.commit_provider_config();
+                }
+                self.commit_bot_update(field, UpdateBotRequest { model: Some(v), ..Default::default() });
+            }
+            "base_url" => {
+                let v = self.bot_edit.base_url.trim().to_string();
+                self.commit_bot_update(field, UpdateBotRequest { base_url: Some(v), ..Default::default() });
+            }
+            "system_prompt" => {
+                let v = self.bot_edit.system_prompt.clone();
+                self.commit_bot_update(field, UpdateBotRequest { system_prompt: Some(v), ..Default::default() });
+            }
+            "role" => {
+                let v = self.bot_edit.role;
+                self.commit_bot_update(field, UpdateBotRequest { role: Some(v), ..Default::default() });
+            }
+            "provider" => {
+                let v = self.bot_edit.provider;
+                self.commit_bot_update(field, UpdateBotRequest { provider: Some(v), ..Default::default() });
+            }
+            "plugins" | "enabled_plugins" => {
+                let v = self.bot_edit.enabled_plugins.clone();
+                self.commit_bot_update(field, UpdateBotRequest { enabled_plugins: Some(v), ..Default::default() });
+            }
+            "delegation" | "max_delegation_depth" => {
+                let v = self.bot_edit.max_delegation_depth;
+                self.commit_bot_update(field, UpdateBotRequest { max_delegation_depth: Some(v), ..Default::default() });
+            }
+            "primary" => {
+                let already = self
+                    .selected_bot_profile()
+                    .map(|p| p.is_primary)
+                    .unwrap_or(false);
+                if !already {
+                    if let Some(bot_id) = self.selected_bot.clone() {
+                        self.bot_edit.field_errors.remove(field);
+                        self.send_command(UiCommand::SetPrimaryBot { bot_id });
+                    }
+                }
+            }
+            "appearance" => self.commit_appearance_now(),
+            "provider_config" | "wire_protocol" | "acp_preset" | "acp_command"
+            | "acp_args_text" | "acp_agent" | "acp_effort" | "acp_sandbox" | "working_dir" => {
+                self.commit_provider_config()
+            }
+            _ => {}
+        }
+    }
+
+    /// Immediate commit helper for selectors/toggles/steppers. A request
+    /// with is_primary = Some(true) is rerouted to the dedicated
+    /// SetPrimaryBot command. Name/model/base_url payloads are validated
+    /// client-side first; invalid payloads record field_errors[field]
+    /// and send nothing.
+    pub fn commit_bot_update(&mut self, field: &str, req: UpdateBotRequest) {
+        if let Some(name) = req.name.as_deref() {
+            if name.trim().is_empty() {
+                self.bot_edit
+                    .field_errors
+                    .insert(field.to_string(), "İsim boş olamaz.".to_string());
+                return;
+            }
+        }
+        if let Some(model) = req.model.as_deref() {
+            if model.trim().is_empty() {
+                self.bot_edit
+                    .field_errors
+                    .insert(field.to_string(), "Model boş olamaz.".to_string());
+                return;
+            }
+        }
+        if let Some(base_url) = req.base_url.as_deref() {
+            if !Self::bot_base_url_is_valid(base_url) {
+                self.bot_edit.field_errors.insert(
+                    field.to_string(),
+                    "Base URL http:// veya https:// ile başlamalı ve host içermeli.".to_string(),
+                );
+                return;
+            }
+        }
+        let Some(bot_id) = self.selected_bot.clone() else {
+            return;
+        };
+        self.bot_edit.field_errors.remove(field);
+        self.bot_edit.bot_pending_field = Some(field.to_string());
+        self.bot_edit.bot_pending_deadline = None;
+        if req.is_primary == Some(true) {
+            self.send_command(UiCommand::SetPrimaryBot { bot_id });
+            return;
+        }
+        self.send_command(UiCommand::UpdateBot { bot_id, request: Box::new(req) });
+    }
+
+    pub(super) fn provider_config_draft(&self) -> ProviderConfig {
+        fn non_empty(value: &str) -> Option<String> {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        let args: Vec<String> = self
+            .bot_edit
+            .acp_args_text
+            .split(',')
+            .map(|a| a.trim().to_string())
+            .filter(|a| !a.is_empty())
+            .collect();
+        ProviderConfig {
+            wire_protocol: self.bot_edit.wire_protocol,
+            acp_preset: self.bot_edit.acp_preset,
+            acp_command: non_empty(&self.bot_edit.acp_command),
+            acp_args: if args.is_empty() { None } else { Some(args) },
+            acp_agent: non_empty(&self.bot_edit.acp_agent),
+            acp_effort: non_empty(&self.bot_edit.acp_effort),
+            acp_sandbox: Some(self.bot_edit.acp_sandbox),
+            working_dir: non_empty(&self.bot_edit.working_dir),
+        }
+    }
+
+    /// Build the full ProviderConfig from the draft fields and commit it
+    /// under the provider_config error key.
+    pub fn commit_provider_config(&mut self) {
+        let cfg = self.provider_config_draft();
+        self.commit_bot_update(
+            "provider_config",
+            UpdateBotRequest { provider_config: Some(cfg), ..Default::default() },
+        );
+    }
+
+    /// Autosave the appearance draft now (existing save_appearance path);
+    /// validation/server errors also mirror into field_errors["appearance"].
+    pub fn commit_appearance_now(&mut self) {
+        self.bot_edit.bot_pending_field = Some("appearance".to_string());
+        self.bot_edit.bot_pending_deadline = None;
+        self.save_appearance();
+        if let Some(err) = self.appearance_error.clone() {
+            self.bot_edit
+                .field_errors
+                .insert("appearance".to_string(), err);
+        }
+    }
+
+    /// Fire the debounced commit once its deadline has passed. Must be
+    /// called every poll from poll_app (lib.rs, after poll_client).
+    pub fn tick_bot_edit(&mut self) {
+        let Some(field) = self.bot_edit.bot_pending_field.clone() else {
+            return;
+        };
+        let due = matches!(self.bot_edit.bot_pending_deadline.as_ref(), Some(d) if Instant::now() >= *d);
+        if due {
+            self.bot_edit_commit(&field);
+        }
+    }
+
+    /// Load the live model list for the selected bot into the
+    /// provider_models cache under rail_id ("bot:{bot_id}"), reusing the
+    /// LoadProviderModels worker command with the draft provider/model.
+    pub fn request_bot_models(&mut self, rail_id: &str) {
+        let Some(bot_id) = self.selected_bot.clone() else {
+            return;
+        };
+        if !self.begin_provider_action(rail_id, "Modeller yükleniyor…") {
+            return;
+        }
+        let base_url = {
+            let trimmed = self.bot_edit.base_url.trim().to_string();
+            if trimmed.is_empty() { None } else { Some(trimmed) }
+        };
+        let model = {
+            let trimmed = self.bot_edit.model.trim().to_string();
+            if trimmed.is_empty() { None } else { Some(trimmed) }
+        };
+        self.send_command(UiCommand::LoadProviderModels {
+            rail_id: rail_id.to_string(),
+            provider: self.bot_edit.provider,
+            acp_preset: self.bot_edit.acp_preset,
+            base_url,
+            bot_id: Some(bot_id),
+            model,
+        });
+    }
+
+    pub fn request_bot_delete(&mut self, mode: BotDeleteMode) {
+        if self.bot_delete_inflight {
+            return;
+        }
+        let Some(bot_id) = self.selected_bot.clone() else {
+            return;
+        };
+        self.bot_delete_inflight = true;
+        self.bot_edit.field_errors.remove("delete");
+        self.send_command(UiCommand::DeleteBot { bot_id, mode });
+    }
+
+    pub fn request_archived_bot_delete(&mut self, bot_id: &str) {
+        self.archived_delete_confirm = None;
+        self.archived_error = None;
+        self.send_command(UiCommand::DeleteArchivedBot {
+            bot_id: bot_id.to_string(),
+        });
+    }
+
+    pub fn refresh_archived_bots(&mut self) {
+        self.archived_requested = true;
+        self.archived_error = None;
+        self.send_command(UiCommand::LoadArchivedBots);
+    }
+}

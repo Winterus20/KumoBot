@@ -1,0 +1,445 @@
+//! Shared state types: connection/theme/rail enums, chat & draft rows,
+//! UiCommand/ClientEvent wire enums and the bot-edit draft. Pure data;
+//! behaviour lives in the sibling `state::*` impl modules.
+
+use super::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConnectionStatus {
+    Connecting,
+    Live,
+    Offline,
+}
+
+impl ConnectionStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            ConnectionStatus::Connecting => "Bağlanıyor…",
+            ConnectionStatus::Live => "Bağlı",
+            ConnectionStatus::Offline => "Bağlantı koptu, yeniden deneniyor…",
+        }
+    }
+}
+
+/// Appearance preference (SettingsView parity: system/dark/light). The
+/// resolved light/dark choice is applied in main.rs view over
+/// cx.system_dark(); the preference itself is session-local (no
+/// persistence seam exists in the Rune slice yet).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemePref {
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePref {
+    pub fn label(self) -> &'static str {
+        match self {
+            ThemePref::System => "Sistem",
+            ThemePref::Light => "Açık",
+            ThemePref::Dark => "Koyu",
+        }
+    }
+
+    pub fn is_dark(self, system_dark: bool) -> bool {
+        match self {
+            ThemePref::System => system_dark,
+            ThemePref::Light => false,
+            ThemePref::Dark => true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RailTab {
+    Chat,
+    Providers,
+    Usage,
+    Approvals,
+    Plugins,
+    Panels,
+    Settings,
+}
+
+impl RailTab {
+    pub const ALL: [RailTab; 7] = [
+        RailTab::Chat,
+        RailTab::Providers,
+        RailTab::Usage,
+        RailTab::Approvals,
+        RailTab::Plugins,
+        RailTab::Panels,
+        RailTab::Settings,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RailTab::Chat => "Sohbet",
+            RailTab::Providers => "Sağlayıcılar",
+            RailTab::Usage => "Kullanım",
+            RailTab::Approvals => "Onaylar",
+            RailTab::Plugins => "Eklentiler",
+            RailTab::Panels => "Paneller",
+            RailTab::Settings => "Ayarlar",
+        }
+    }
+
+}
+
+#[derive(Debug, Clone)]
+pub struct ToolLine {
+    pub name: String,
+    pub target: String,
+    pub output: String,
+    pub is_error: bool,
+    pub done: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ChatMsg {
+    pub id: String,
+    pub bot_id: String,
+    pub role: MessageRole,
+    pub text: String,
+    pub streaming: bool,
+    pub turn_id: Option<String>,
+    pub tools: Vec<ToolLine>,
+    pub worked_secs: Option<u32>,
+    pub summary: Option<String>,
+    pub attachments: Vec<AttachmentDto>,
+    pub created_at: String,
+    /// Some(error) when an optimistic send failed at the worker (HTTP
+    /// error, e.g. daemon unreachable): the row renders an error chip and
+    /// the retry payload lives in AppState::failed_sends.
+    pub send_error: Option<String>,
+}
+
+/// Where a draft attachment's bytes come from: a platform file handle
+/// (picker/drag-drop/native clipboard paths) or raw bytes (pasted image).
+/// Retained with the chip so a failed upload can be retried.
+#[derive(Clone)]
+pub enum DraftSource {
+    Handle(FileHandle),
+    Bytes(Vec<u8>),
+}
+
+/// Upload lifecycle of one composer chip.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DraftAttachStatus {
+    Uploading,
+    Ready,
+    Failed(String),
+}
+
+/// One file riding on the composer draft, uploaded eagerly on attach.
+#[derive(Clone)]
+pub struct DraftAttachment {
+    pub local_id: String,
+    pub filename: String,
+    pub size_bytes: Option<u64>,
+    pub content_type: Option<String>,
+    pub status: DraftAttachStatus,
+    pub upload_id: Option<String>,
+    pub source: DraftSource,
+}
+
+/// A queued (busy-bot) draft: text plus its already-uploaded attachments.
+#[derive(Clone)]
+pub struct QueuedDraft {
+    pub text: String,
+    pub attachments: Vec<DraftAttachment>,
+}
+
+/// A send the worker could not deliver (SendMessage HTTP error). Keeps the
+/// retry payload (bot + content + attachment ids) plus the optimistic
+/// local row it belongs to, mirroring retry_draft_attachment's retention.
+#[derive(Debug, Clone)]
+pub struct FailedSend {
+    pub bot_id: String,
+    pub content: String,
+    pub attachment_ids: Vec<String>,
+    pub error: String,
+    pub message_id: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum TimelineItem {
+    Day(String),
+    User(usize),
+    Assistant(usize),
+    Worked(usize),
+    Approval(usize),
+}
+
+impl TimelineItem {
+    pub fn key(&self, s: &AppState) -> String {
+        match self {
+            TimelineItem::Day(d) => format!("day:{d}"),
+            TimelineItem::User(i) => format!("msg:{}", s.messages[*i].id),
+            TimelineItem::Assistant(i) => format!("msg:{}", s.messages[*i].id),
+            TimelineItem::Worked(i) => format!("worked:{}", s.messages[*i].id),
+            TimelineItem::Approval(i) => format!("approval:{}", s.approvals[*i].id),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum PaletteAction {
+    SwitchBot(String),
+    NewChat,
+    ToggleRightPanel,
+    OpenBotPanel,
+    Reconnect,
+    ClearChat(String),
+    GoTab(RailTab),
+    SelectModel(String, String),
+}
+
+#[derive(Debug, Clone)]
+pub struct PaletteItem {
+    pub label: String,
+    pub hint: String,
+    pub action: PaletteAction,
+}
+
+/// Plugin-log level filter (kumo-proto PluginLogEntry.level is a free
+/// string; matching is lowercase substring: err -> Error, warn -> Warn,
+/// info -> Info, anything else only shows under All).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PluginLogLevelFilter {
+    #[default]
+    All,
+    Info,
+    Warn,
+    Error,
+}
+
+impl PluginLogLevelFilter {
+    pub const ALL: [PluginLogLevelFilter; 4] = [
+        PluginLogLevelFilter::All,
+        PluginLogLevelFilter::Info,
+        PluginLogLevelFilter::Warn,
+        PluginLogLevelFilter::Error,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PluginLogLevelFilter::All => "Tümü",
+            PluginLogLevelFilter::Info => "Info",
+            PluginLogLevelFilter::Warn => "Warn",
+            PluginLogLevelFilter::Error => "Error",
+        }
+    }
+
+    pub fn matches(self, level: &str) -> bool {
+        let l = level.to_lowercase();
+        match self {
+            PluginLogLevelFilter::All => true,
+            PluginLogLevelFilter::Info => l.contains("info"),
+            PluginLogLevelFilter::Warn => l.contains("warn"),
+            PluginLogLevelFilter::Error => l.contains("err"),
+        }
+    }
+}
+
+/// Commands UI -> worker thread (executed against kumo-client in main.rs).
+/// No `Debug`: `FileHandle` (upload sources) does not implement it.
+#[derive(Clone)]
+pub enum UiCommand {
+    SendMessage { bot_id: String, content: String, attachment_ids: Vec<String> },
+    UploadDraftFile { local_id: String, filename: String, content_type: Option<String>, source: DraftSource },
+    CancelBot { bot_id: String },
+    DecideApproval { id: String, decision: ApprovalDecision, always: bool },
+    ClearChat { bot_id: String },
+    LoadBotMessages { bot_id: String },
+    LoadBots,
+    RefreshUsage,
+    Reconnect,
+    LoadPlugins,
+    ApprovePlugin { plugin_id: String },
+    ReloadPlugin { plugin_id: String },
+    UpdateAppearance { bot_id: String, appearance: BotAppearance },
+    LoadPanels,
+    PanelAction { panel_id: String, action_id: String, payload: serde_json::Value },
+    // Settings screen (Phase 3, D16): Daemon / MCP / Vault, executed against
+    // KumoApiClient + KumoWsClient in main.rs (get_health / list_mcp_servers /
+    // list_vault_keys / set_vault_key / delete_vault_key / set_base_url).
+    LoadDaemonStatus,
+    SetDaemonBaseUrl { base_url: String },
+    ResetDaemonCursor,
+    LoadMcpServers,
+    LoadVaultKeys,
+    SetVaultKey { key_name: String, secret_value: String },
+    DeleteVaultKey { key_name: String },
+    LoadProviders,
+    ProviderLogin { rail_id: String, action: ProviderLoginAction, session_id: Option<String>, auth_code: Option<String> },
+    InstallProvider { rail_id: String, action: ProviderInstallAction },
+    TestProvider { rail_id: String, provider: ProviderKind, acp_preset: Option<kumo_proto::AcpPreset>, base_url: Option<String>, model: Option<String> },
+    LoadProviderModels { rail_id: String, provider: ProviderKind, acp_preset: Option<kumo_proto::AcpPreset>, base_url: Option<String>, bot_id: Option<String>, model: Option<String> },
+    SetProviderVaultKey { rail_id: String, key_name: String, secret_value: String },
+    DeleteProviderVaultKey { rail_id: String, key_name: String },
+    // Bot editor autosave (right panel, no Kaydet button): single-field
+    // PATCH via kumo-client update_bot; primary switch-on goes through the
+    // dedicated SetPrimaryBot command (POST /api/bots/{id}/primary).
+    UpdateBot { bot_id: String, request: Box<UpdateBotRequest> },
+    SetPrimaryBot { bot_id: String },
+    DeleteBot { bot_id: String, mode: BotDeleteMode },
+    LoadArchivedBots,
+    DeleteArchivedBot { bot_id: String },
+}
+
+/// Events worker thread -> UI state (drained by poll_app in main.rs).
+#[derive(Debug, Clone)]
+pub enum ClientEvent {
+    BotsLoaded(Vec<BotProfile>),
+    MessagesLoaded { bot_id: String, messages: Vec<MessageDto> },
+    UploadFinished { local_id: String, result: Result<AttachmentDto, String> },
+    TurnStarted { bot_id: String, turn_id: String },
+    SendFailed { bot_id: String, content: String, attachment_ids: Vec<String>, error: String },
+    Envelope(Box<EventEnvelope>),
+    WsStatus(ConnectionStatus),
+    Failed(String),
+    TelemetryLoaded(TelemetrySummary),
+    TelemetryFailed(String),
+    PluginsLoaded(Vec<PluginSummary>),
+    PluginUpdated(PluginSummary),
+    PluginsFailed(String),
+    BotUpdated(BotProfile),
+    BotUpdateFailed { field: Option<String>, message: String },
+    BotDeleted { bot_id: String },
+    ArchivedBotsLoaded(Vec<ArchivedBotSummary>),
+    ArchivedBotsFailed(String),
+    ArchivedBotDeleted { bot_id: String },
+    PanelsLoaded(Vec<UiPanel>),
+    PanelActionResult { panel_id: String, response: UiActionResponse },
+    PanelsFailed(String),
+    DaemonStatusLoaded { health: Result<HealthResponse, String>, cursor: i64, base_url: String },
+    DaemonHealth(HealthResponse),
+    DaemonBaseUrlApplied(String),
+    DaemonCursorReset,
+    McpServersLoaded(Result<Vec<McpServerSummary>, String>),
+    VaultKeysLoaded(Result<Vec<VaultKeyEntry>, String>),
+    VaultKeySaved(Result<VaultKeyEntry, String>),
+    VaultKeyDeleted(Result<String, String>),
+    ProvidersLoaded(Vec<ProviderCatalogEntry>),
+    ProvidersFailed(String),
+    ProviderLoginDone { rail_id: String, response: ProviderLoginResponse },
+    ProviderInstallDone { rail_id: String, response: ProviderInstallResponse },
+    ProviderTestDone { rail_id: String, response: ProviderTestResponse },
+    ProviderModelsLoaded { rail_id: String, models: Vec<ProviderModelInfo> },
+    ProviderVaultDone { rail_id: String, key_name: String, deleted: bool },
+    ProviderActionFailed { rail_id: Option<String>, message: String },
+}
+
+/// Per-bot settings autosave draft for the right-panel Bot tab (approved
+/// design: no Kaydet button). Text fields are plain Strings seeded by
+/// sync_bot_edit from the selected BotProfile; every edit autosaves
+/// (debounced text, immediate selectors/toggles/steppers). Validation
+/// failures land in field_errors and never reach the worker; server
+/// failures land there too via ClientEvent::BotUpdateFailed.
+///
+/// bot_pending_field doubles as the last-committed field so a
+/// BotUpdated/BotUpdateFailed can clear/map the right error slot;
+/// bot_pending_deadline is Some only while a debounced text commit is
+/// armed. bot_id tracks which profile the draft was seeded from (same
+/// pattern as appearance_bot_id) so focus/delete-confirm preservation can
+/// tell a bot switch from a same-bot server echo.
+#[derive(Debug, Clone)]
+pub struct BotEditState {
+    pub name: String,
+    pub role: BotRole,
+    pub provider: ProviderKind,
+    pub model: String,
+    pub base_url: String,
+    pub system_prompt: String,
+    pub enabled_plugins: Vec<String>,
+    pub max_delegation_depth: u32,
+    pub wire_protocol: Option<WireProtocol>,
+    pub acp_preset: Option<AcpPreset>,
+    pub acp_command: String,
+    pub acp_args_text: String,
+    pub acp_agent: String,
+    pub acp_effort: String,
+    pub acp_sandbox: bool,
+    pub working_dir: String,
+    pub advanced_open: bool,
+    pub focused_field: Option<String>,
+    pub field_errors: HashMap<String, String>,
+    pub delete_confirm: bool,
+    pub delete_complete: bool,
+    pub bot_pending_field: Option<String>,
+    pub bot_pending_deadline: Option<Instant>,
+    pub bot_id: Option<String>,
+}
+
+impl Default for BotEditState {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            role: BotRole::Worker,
+            provider: ProviderKind::OpenAiCompat,
+            model: String::new(),
+            base_url: String::new(),
+            system_prompt: String::new(),
+            enabled_plugins: Vec::new(),
+            max_delegation_depth: 1,
+            wire_protocol: None,
+            acp_preset: None,
+            acp_command: String::new(),
+            acp_args_text: String::new(),
+            acp_agent: String::new(),
+            acp_effort: String::new(),
+            acp_sandbox: false,
+            working_dir: String::new(),
+            advanced_open: false,
+            focused_field: None,
+            field_errors: HashMap::new(),
+            delete_confirm: false,
+            delete_complete: false,
+            bot_pending_field: None,
+            bot_pending_deadline: None,
+            bot_id: None,
+        }
+    }
+}
+
+/// One provider group of the header model menu: catalog entry + its
+/// cached live model list (query-filtered), selection/busy/error state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderModelGroup {
+    pub entry_id: String,
+    pub label: String,
+    pub available: bool,
+    pub status_detail: Option<String>,
+    pub is_current: bool,
+    pub busy: bool,
+    pub error: Option<String>,
+    pub models: Vec<ProviderModelInfo>,
+}
+
+/// Dynamic effort choices for the header menu's effort row: the cached
+/// supported_efforts of the selected bot's current model plus the
+/// effective selection. The row renders only when this is Some.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderEffort {
+    pub supported: Vec<String>,
+    pub selected: Option<String>,
+}
+
+/// Visibility chip of a provider card: which slice of the allowlist the
+/// card shows (the card's bulk actions operate on that slice).
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderViewFilter {
+    #[default]
+    All,
+    VisibleOnly,
+    HiddenOnly,
+}
+
+/// Single-shot undo snapshot for a bulk select/hide on a provider card:
+/// the card's record before the action (None = implicit all-visible).
+#[derive(Debug, Clone)]
+pub struct BulkRestore {
+    pub entry_id: String,
+    pub record: Option<HashSet<String>>,
+}
