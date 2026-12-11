@@ -69,7 +69,8 @@ Toplam 54 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 166 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 167 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-12** — [2026-12-12 — UI akıcılık düzeltmesi (panel yayı, tekerlek eğrisi, poll işi)](log/2026-12-12-akicilik-duzeltmesi.md)
 - **2026-12-12** — [2026-12-12 — UI akıcılık hissi araştırması (panel + sohbet kaydırma)](log/2026-12-12-ui-akicilik-arastirmasi.md)
 - **2026-12-12** — [2026-12-12 — Kaydırma akıcılığı: önizleme önbelleği](log/2026-12-12-kaydirma-akisligi-onbellek.md)
 - **2026-12-11** — [2026-12-11 — ACP tam yüzey uygulaması (Faz 1-5, ekip işi)](log/2026-12-11-acp-tam-yuzey-uygulamasi.md)
@@ -84,7 +85,6 @@ Toplam 166 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-11** — [2026-12-11 — Sağ panel: kimlik bloğu + İş bölümleri (MausBot/Grok dili)](log/2026-12-11-sag-panel-kimlik.md)
 - **2026-12-11** — [2026-12-11 — Rail alt sırası, Sağlayıcılar Ayarlar içinde, ana bot kartı](log/2026-12-11-rail-alt-sira-saglayicilar.md)
 - **2026-12-11** — [2026-12-11 — Sohbet sekmesi kalktı; her bot kendi sohbeti](log/2026-12-11-sohbet-sekmesi-kalkti.md)
-- **2026-12-11** — [2026-12-11 — Sol panel kenardan sürüklenebilir genişletme](log/2026-12-11-sol-panel-genisletme.md)
 <!-- END GENERATED:log -->
 
 ---

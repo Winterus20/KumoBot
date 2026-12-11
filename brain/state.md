@@ -2,7 +2,7 @@
 
 > **Canlı snapshot.** Bu dosya yalnız güncel durumu taşır; bütçe **≤20 KB**. Tarihli kayıtlar [archive/state-history-2026-12.md](archive/state-history-2026-12.md) ve [log/](log/) altındadır; buraya changelog maddesi eklenmez. Ayrıntı ilgili günlüğe yazılır, buradaki satır güncellenir.
 
-**Son güncelleme:** 2026-12-12 (UI akıcılık araştırması; bkz. [günlük](log/2026-12-12-ui-akicilik-arastirmasi.md))
+**Son güncelleme:** 2026-12-12 (akıcılık düzeltmesi uygulandı; bkz. [günlük](log/2026-12-12-akicilik-duzeltmesi.md))
 
 ## Aktif Faz
 
@@ -30,6 +30,7 @@
 
 ## Son Oturum Bağlantısı
 
+- [2026-12-12 — Akıcılık düzeltmesi uygulandı](log/2026-12-12-akicilik-duzeltmesi.md): tekerlek FastStart yayına geçti; sağ panel yerleşimi artık tek `mot::panel()` yayından sürülüyor (gate izinde kenar aralığı −6,8/+16,7 pt → 0,00 pt; kare CPU p95 6,11 → 4,66 ms, bütçe aşan kare 7 → 2); poll yolundan bot klonu + fotoğraf url kopyası + gövde JSON tekrar ayrıştırması kaldırıldı. nextest 181/181 + clippy temiz. Görsel his (tekerlek/panel) kullanıcı onayı bekliyor; uzun sohbet kaydırma maliyeti için sıradaki iş canlı frame-profile + release karşılaştırması.
 - [2026-12-12 — UI akıcılık araştırması](log/2026-12-12-ui-akicilik-arastirmasi.md): kod değişmedi. Ana şüpheliler sırayla: debug derlemeyle günlük çalıştırma (144 Hz'de 6,9 ms bütçe → vsync kaçırma/düzensiz kadans), Rune tekerlek glide varsayılanı (Chromium eğrisi; ilk kare ölü + yavaş başlangıç, uygulamada ezilmemiş), sağ panelde çift yay uyumsuzluğu (kayma yayı + kök yerleşim yayı), sanal satırların geri dönüşte yeniden kurulumu. Uygulama önerileri onay bekliyor (release karşılaştırması → tekerlek eğrisi → tek yay → frame-profile ölçümü).
 - [2026-12-11 — Frontend ilham siteleri (11 site, ekip analizi)](log/2026-12-11-frontend-ilham-siteleri.md): 11 site kaydedildi (bklit grafik bileşenleri sonradan eklendi, analiz bekliyor) ve eskiler analiz edildi; [sentez](research/2026-12-11-frontend-ilham-sentez.md) P0/P1/P2 yol haritasını verir (kod taşınmaz, desen taşınır; en ucuz kazanç TR katlaması + belge-kod sürüklenmesi kapatma).
 - [2026-12-11 — Görsel rakip karşılaştırması](log/2026-12-11-gorsel-rakip-karsilastirma.md): rakipler güzel çünkü bot rengi+balon+anlatım+az chrome taşıyor; bizde iskelet var, giydirme eksik (tablo varsayılanı, sarı şerit, ham model id, boş sidebar). P0/P1/P2 planı [araştırmada](../research/2026-12-11-gorsel-rakip-karsilastirma.md); uygulama onay bekliyor.
