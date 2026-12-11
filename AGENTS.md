@@ -34,6 +34,10 @@ cargo clippy --workspace --all-targets -- -D warnings
 .\scripts\check.ps1
 ```
 
+## Branch/PR Stratejisi (hibrit)
+- Küçük iş (docs, küçük fix): doğrudan `main`. Riskli/büyük iş (yeni crate/bağımlılık, proto/şema değişikliği, büyük refactor): `<feat|fix|docs|refactor|chore>/<konu>` dalı + PR. Dış katkılar her zaman fork PR + CI yeşili + sahip onayı.
+- Merge yöntemi squash (repo ayarı), dallar otomatik silinir. `main` koruması PR merge'ünde CI check'lerini şart koşar (docs-only PR'da check koşmaz; sahip admin bypass uygular).
+
 ## Derleme/Test Hızı (ajan kuralları)
 - **Önce dara:** Düzenleme döngüsünde `-Fast -Package <crate>` (yalnız check); commit öncesi `-Medium` (check+test); tam kapı (`check.ps1` varsayılanı: test+clippy+drift) yalnız push/teslim öncesi.
 - **Test koşucusu:** `cargo nextest run -p <crate>` varsayılan (paralel, yavaş-test raporu `.config/nextest.toml`); **doctestler nextest'te koşmaz** → `cargo test -p kumo-proto` ayrıca.

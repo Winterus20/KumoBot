@@ -115,6 +115,7 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. Oturum başında [state.
 | Tarih | Başlık | Özet |
 | :--- | :--- | :--- |
 | [2026-12-11](log/2026-12-11-provider-model-toplu-secim-uygulama.md) | Provider Model Kartı Uygulaması (T1-T3) | Ekip pipeline'ı: T1 state.rs +1002 (+7 test), T2 providers.rs +445, T3 KABUL 4/4 kapı kusursuz; nextest 103/103, clippy 0, wasm 0; görsel kontrol kullanıcıda. |
+| [2026-12-11](log/2026-12-11-branch-pr-stratejisi.md) | Branch/PR Stratejisi: Hibrit Model | Kullanıcı kararı uygulandı: küçük iş main'e, riskli iş ve dış katkı PR ile; squash-only merge, auto-delete branch, main koruması (CI şartı, admin bypass'lı). Politika AGENTS.md'de. |
 | [2026-12-11](log/2026-12-11-pr10-reddi.md) | PR #10 Reddedildi (React Redesign) | 2026-12-09 tarihli React redesign PR'ı (23 dosya, tamamı silinen kumo-ui altında, CONFLICTING) ADR-0005 gereği gerekçeli yorumla kapatıldı; Rune'a katkı daveti bırakıldı. |
 | [2026-12-11](log/2026-12-11-ci-belge-atlama.md) | CI Belge-Only Push'larda Koşmayacak | Kullanıcı isteğiyle `ci.yml`'e `paths-ignore` (md/brain/docs/rune-docs/LICENSE); belge commit'iyle tetiklenen koşu iptal edildi; kod değişiklikleri hâlâ koşuyu tetikler. |
 | [2026-12-11](log/2026-12-11-ci-kurulumu.md) | CI Kurulumu ve İlk Yeşil Koşu | GitHub Actions: Linux test+clippy+drift ve wasm32 check; ilk koşu concurrency iptali, ikinci koşu tamamen yeşil (8dk12s + 3dk34s); README CI rozeti gerçek. |
