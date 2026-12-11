@@ -5,3 +5,9 @@ Kullanıcı sorusu üzerine: PR #19'un test işi 11dk44sn sürdü; adım sürele
 Düzeltme: affected test ve clippy adımları artık tek cargo çağrısında toplu `-p` listesiyle çalışıyor — feature birleşimi tek, bağımlılık grafı tek paralel geçişte kuruluyor, cache fingerprint'leri ana dal koşularıyla uyumlu kalıyor. Job adları/context'leri aynı (`test (Linux)`, `clippy (Linux)`; branch protection'a dokunulmadı), matrix yok.
 
 Doğrulama: YAML ayrıştırma yerel OK; asıl ölçüm bu PR'ın kendi CI koşusunda (adım süreleri PR #19 ile karşılaştırılacak). Not: sccache hit oranı düşüklüğü (kayıtlardaki %12) değişen temel crate'lerin downstream'ini doğası gereği kaçırdığı için bu desenle birlikte ayrıca izlenmeli; named-context'li shard'lı matrix branch-protection bağlamlarını değiştirdiği için bilinçli olarak alınmadı.
+
+## Ölçüm (PR #20 CI'ı)
+
+- **test (Linux): 11dk44sn -> 4dk50sn**, **clippy (Linux): 6dk32sn -> 3dk19sn**, wasm32 check 26sn. Hepsi yeşil.
+- Not: ci.yml değişimi full-run tetiklediği için bu koşu tüm workspace'i tek çağrıyla koştu (nextest adımı 4dk05sn) — PR #19'un etkilenen-küme döngüsünün (11dk05sn) yarısından kısa sürede, üstelik daha geniş kümeyle. Affected koşular bundan sonra bu tavanın altında kalmalı.
+- Merge sırasında `main`'deki dağıtım kaydı (`807ca14`, brain-only) ile çakışma çıktı; iki state maddesi de korunarak çözüldü.

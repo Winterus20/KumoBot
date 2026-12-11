@@ -38,3 +38,11 @@ Kullanıcı isteğiyle `apps/kumo-rune/DESIGN.md` başına "kesin talimatlar de�
 - `kumo-provider` 82 passed (yeni Anthropic sayfa/capability testleri dahil), `kumo-server` 44 (ACP merge 3 + vault alias 1 yeni), `kumo-client` 36 (silme cevabı testi yeni), `kumo-rune` 111 (6 yeni test: kart otomatik açılışı, pin gizleme, manuel toggle, Varsayılan efor, fiyat/context, vault input yaşam döngüsü).
 - `cargo clippy -p kumo-provider -p kumo-server -p kumo-client -p kumo-rune --all-targets -- -D warnings` temiz.
 - Görsel kontrol kullanıcıda (yeni wasm paketiyle). Merge hükmü: PR CI'ı.
+
+## Telefonda dağıtım (aynı gün)
+
+- PR #19 CI'ı tamamen yeşil (test 11dk44sn, clippy 6dk32sn, wasm32 check) ve squash merge ile `main`'e girdi (`f78b7c9`); `v0.1.0-pre-alpha.5` anotasyonlu tag atıldı.
+- Release workflow'unun web wasm artifact'ı (`kumobot-v0.1.0-pre-alpha.5-web-wasm.tar.gz`, wasm 31.166.559 B) `target/web-ui5`'e çıkarıldı; kumod güncel koddan yeniden derlendi.
+- Eski süreç PID kill ile kapatılıp kumod `KUMO_UI_DIR=target/web-ui5` ile `127.0.0.1:8787`'de yeniden başlatıldı.
+- Canlı doğrulama: `/` 200 text/html, `/VERSION` → `v0.1.0-pre-alpha.5`, wasm HEAD 200/`application/wasm`/31.166.559 B (diskle birebir), `/api/health` ok. ACP düzeltmesi canlıda kanıtlı: `GET /api/providers/models?provider=acp_external&acp_preset=opencode&model=opencode/big-pickle` artık **12 modellerlik tam liste** dönüyor (düzeltme öncesi tek elemanlı prob).
+- Görsel onay kullanıcıda (sayfayı yenilemesi gerekir; wasm cache'liyse hard refresh).
