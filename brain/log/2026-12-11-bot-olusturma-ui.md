@@ -55,3 +55,22 @@ Yukarıdaki "Canlı" satırındaki yer tutucu bu ekle kapanmıştır:
   açılmış wasm 31.168.840 bayt; açılmış toplam paket ~32 MB.
 - Kayıt anında release'in windows/linux build'leri hâlâ sürüyordu;
   web paketi publish adımı beklenmeden artifact üzerinden alındı.
+
+## Drawer tıklama düzeltmesi (PR #18, aynı gün)
+
+Kullanıcı bildirimi: telefonda sağ panelde bazı yerlere tıklayınca
+panel kendiliğinden kapanıyor.
+
+- Kök neden: dar ekrandaki iki drawer'da da tam-pencere scrim
+  panelin altında duruyordu; panelin etkileşimsiz alanlarına
+  (etiket/padding/boşluk) tıklamalar arkadaki scrim'in kapatma
+  işleyicisine düşüyordu.
+- Düzeltme: scrim yalnız panelin dışında kalan şeridi kaplıyor;
+  panel anchor'ı stray tıklamaları yutuyor; sağ drawer kapatma
+  butonu 30pt -> `hit::MD` (44pt). Bot-listesi drawer'ına aynı
+  düzeltme uygulandı.
+- Doğrulama: yeni regresyon testleri eski kodda FAIL / düzeltmede
+  PASS çalıştırılarak kanıtlandı; CI yeşil, auto-merge (`b544f5b`).
+- Canlı: `v0.1.0-pre-alpha.3` web paketi (artifact `16504850601`)
+  telefona alındı; kumod yeni arayüzle yeniden başlatıldı,
+  `/VERSION` ve `/api/bots` (Deneme Bot) doğrulandı.
