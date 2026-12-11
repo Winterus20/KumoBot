@@ -70,8 +70,8 @@ Toplam 53 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 
 <!-- BEGIN GENERATED:log -->
 Toplam 141 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-11** — [2026-12-11 — ACP tam yüzey + rakip desenleri planı (openbot.run dahil güncellemesi)](log/2026-12-11-acp-rakip-desenleri-plani.md)
 - **2026-12-11** — [2026-12-11 — Timeline görüntü düzeltmesi: sıralı segmentler](log/2026-12-11-tool-card-duzeltme.md)
-- **2026-12-11** — [2026-12-11 — ACP tam yüzey + rakip desenleri uygulama planı](log/2026-12-11-acp-rakip-desenleri-plani.md)
 - **2026-12-11** — [2026-12-11 — Tool Call Card timeline'a uyarlandı](log/2026-12-11-tool-call-card.md)
 - **2026-12-11** — [2026-12-11 — Component aday linkleri kısa listesi](log/2026-12-11-component-linkleri.md)
 - **2026-12-11** — [2026-12-11 — OpenCode ACP vs server araştırması](log/2026-12-11-opencode-acp-vs-server.md)

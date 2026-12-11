@@ -8,6 +8,7 @@
 |---|---|---|
 | CopilotKit/OpenBot | Kurumsal AI coworker workspace (AG-UI + MCP, Cedar politika, Routines) | Aktif gelişim; Intelligence ayrı lisanslı |
 | meetopenbot/openbot | Küçük local-first event harness (Melony event-bus, AGENT.md ajanları) | HEAD minimal MIT snapshot (v0.5.3, 2026-07-07); sonrası bu repoda yayınlanmıyor |
+| nightly-labs/OpenBot (openbot.run) | Masaüstü çoklu-ajan workspace: kalıcı agent ekipleri, ACP + 14 provider, shared channel, routine/workflow | Aktif gelişim (günlük release, 16,2k star); PolyForm Noncommercial, ticari kullanım lisanslı |
 
 İkisi de tek daemon + çok bot + harici araç kapısı deseninde birleşir. KumoBot çekirdeği (kumod, çoklu bot, MCP/ACP, ApprovalGate, Vault, SQLite FTS5) zaten taşır; fark ürün katmanlarındadır.
 
@@ -63,6 +64,18 @@
 | Gateway resolve -> policy -> audit -> act, initiator fact'i | CopilotKit | ApprovalGate üstüne audit (Faz 6) |
 | Hybrid memory ranking (FTS5 + vector + MMR) | OpenClaw | Mevcut FTS5 üstüne (ayrı iş paketi) |
 | Kalıcı lazy client (ensure_client) deseni | KumoBot Copilot yolu | ACP kalıcı sürecine taşınır (Faz 2) |
+| Provider session thread'den ayrı: agent kimliği/workspace/geçmiş provider'dan bağımsız, provider değişince korunur | nightly-labs OpenBot | Faz 2'nin sözleşmesi: bot kimliği sabit, ACP session yenilenebilir |
+| FIFO mesaj kuyruğu: pause/resume/cancel + crash-safe kalıcılık | nightly-labs OpenBot | Bot başına kuyruk (Faz 2); turn journal temel olur |
+| Yedek model geçişi: limit/aşırı yük/kesintide başka provider'a geçer, workspace+geçmiş korunur, geçiş sohbete not düşülür | nightly-labs OpenBot | Mevcut quota reroute'un genişletilmişi (Faz 2) |
+| Quiet routine + check-script kapısı: sessiz koşu; ucuz ön-kontrol wakeAgent:false dönerse pahalı model turu koşmaz | nightly-labs OpenBot | Scheduler economisi (Faz 6) |
+| Webhook routine: HMAC secret, deliveryId dedup, receipt, event verisi external data işaretli (onay atlayamaz) | nightly-labs OpenBot | Webhook güven şablonu (Faz 6) |
+| Shared channel görev sahipliği: tek owner, açık delegasyon, Reassign/Stop/Continue/Archive kartları | nightly-labs OpenBot | Ana Bot delegasyonunun kanal modeli (Faz 7) |
+| Deferred tool discovery: tool_search -> tool_describe -> tool_call, bağlam bütçesi kapısı | nightly-labs OpenBot | Araç listesi büyürse prompt şişmesini önler (Faz 4) |
+| Background memory review: her 10/20/40 turda profil+konuşma gözden geçirme, kullanıcı belleğine dokunmama | nightly-labs OpenBot | Kendini güncelleyen hafıza katmanı (Faz 7) |
+| Redact-at-exit: log/export/crash çıktısı tek çıkışta redakte edilir | nightly-labs OpenBot | Diagnostics/export disiplini (Faz 1 notu) |
+| Per-agent izin kademeleri: Workspace only / Ask first / Full access | nightly-labs OpenBot | ApprovalGate'e kademe (Faz 4); gevşek yanları alınmaz |
+| ACP registry + presetler + kurulu agent/model-server algılama | nightly-labs OpenBot | Katalog genişletme (Faz 3) |
+| Prompt ile ajan kurma: tek prompt -> talimat/avatar taslağı, bölüm incelemesiyle kaydet | nightly-labs OpenBot | Kurulum sihirbazı (Faz 9) |
 
 ### Alınmayacaklar
 
@@ -74,6 +87,8 @@
 - meetopenbot'un cursor'suz SSE'si ve run bitene kadar bekleyen POST'u: KumoBot'un event_id cursor + idempotent uçları üstündür.
 - meetopenbot'un silinmiş eski plug-in kodu (bash, delegation...): HEAD ağacında yok, lisans zinciri doğrulanmadı; varsayılan alınmaz.
 - MausBot'un düz metin config.json sır düzeni: yalnız write-only UI deseni alınır.
+- nightly-labs'ın varsayılan danger-full-access + approvalPolicy:never düzeni: kendisi güvenlik sınırı olmadığını belgeliyor; KumoBot ApprovalGate omurgası korunur, yalnız ilk-açılış açık onay çerçevesi UX olarak not edilir.
+- nightly-labs'ın Electron+Cloudflare account/hosted altyapısı, PolyForm lisansı ve CLI indirme/pinleme+saatlik oto-güncelleme düzeni: tek-daemon ve MIT ilkeleriyle çelişir, alınmaz.
 
 ## Fazlar
 
@@ -96,12 +111,16 @@
 - Tur başına spawn kalkar: ölçülen ~2,4 sn tur başı kazanç.
 - Render kuralı (meetopenbot SSE dersi): kısmi tur metni geçici buffer; durable mesaj yalnız temiz kapanışta veya completed durumunda. KumoBot turn journal + event_id cursor bunu zaten taşır; UI tarafında buffer kuralı açıkça yazılır.
 - Risk: aynı anda tek prompt kuralı -> bot başına session kilidi.
+- Sözleşme (nightly-labs deseni): bot kimliği, workspace ve thread KumoBot tarafında kalıcı; ACP session'ı yenilenebilir iç durumdur. Provider değişse bile bot aynı geçmişle yeni session'a geçer.
+- FIFO kuyruk: meşgul ajana mesaj bekler; pause/resume/cancel + crash-safe kalıcılık (turn journal üstüne kalıcı kuyruk tablosu).
+- Yedek model: plan limiti, aşırı yük veya provider çökmesinde bot yedek provider/modele geçer; geçiş sohbete not düşülür. Mevcut quota reroute (yüzde 5 eşiği) bu sözleşmeye genişletilir.
 
 ### Faz 3 — MCP passthrough + kapsam (M)
 
 - McpServerConfig -> ACP mcpServers dönüşümü (alanlar birebir: id/name/command/args/env). HTTP MCP header'ları Vault'tan; süreç env'ine düz metin yazılmaz.
 - ExternalAgentManager'a McpManager bağı; bot profili opt-in (hangi MCP'ler hangi bota).
 - additionalDirectories + systemPrompt append modu (düz metin ön eki yerine).
+- ACP registry ve presetler: bilinen ACP ajanları (Goose, Qwen Code, Pi türevleri) için hazır başlangıç komutları; kurulu agent algılama (PATH tarama zaten var, UI kataloğuna taşınır); yerel model sunucuları (Ollama, LM Studio) algılama.
 - Bu faz Connected apps'in (Faz 8) temelidir: MCP server = connected app.
 
 ### Faz 4 — Zengin içerik + onay kartı (M)
@@ -109,6 +128,8 @@
 - Prompt: image/resource_link/embeddedContext blokları.
 - tool_call içerik tipleri: diff/terminal/konum alanları; onay kartında diff önizleme.
 - allow_always: ApprovalGate'de kalıcı politika kaydı (bot + kind + desen); kritik eylem türleri (gönder/öde/sil) her zaman sorar.
+- Per-agent izin kademeleri: Workspace only / Ask first / Full access ayrımı ApprovalGate politikasına kademe olarak eklenir; nightly-labs'ın gevşek yanları (okuma/ağ sınırı yok) alınmaz.
+- Deferred tool discovery: araç kataloğu büyürse tool_search -> tool_describe -> tool_call üçlüsü; özet satırları system-update ile, bağlam bütçesi için ölçüm kapısı (prompt cache bütünlüğüyle uyumlu).
 - Widget kalıbı (meetopenbot ui): form/çoktan seçmeli etkileşim, yanıtı origin bota yönlendirme; mevcut idempotent approval_id uçlarıyla birleşir.
 
 ### Faz 5 — Kimlik doğrulama (M)
@@ -124,6 +145,9 @@
 - trigger bot aracı: tur içinde kurulum; UI kartında Edit/Pause/Undo.
 - Webhook girişi (meetopenbot deseni): ince host route ham gövdeyi saklar; imza doğrulama hedef plug-in'de/policy'de; bot secret'ı hiç görmez; yanıt ilk http-response yield'i olur.
 - Delivery: chat (varsayılan), webhook, yok.
+- Quiet routine: routine_no_update ile sessiz koşu (bildirim/okunmamış yok); check-script kapısı: ucuz ön-kontrol scripti wakeAgent:false dönerse model turu hiç koşmaz (kota ekonomisi).
+- Webhook routine güveni: routine başına HMAC secret, deliveryId dedup, receipt kaydı; event verisi external data işaretli, onay adımını atlayamaz. En çok 64 webhook routine sınırı.
+- Workflows: çok adımlı süreç (ajanlar + modeller + onay adımları zinciri) routine'den ayrı kavram; tek ajan tekrarı routine, çok adımlı süreç workflow. İkisi de pause destekli.
 - Her routine run'ı initiator.kind=routine fact'iyle ApprovalGate'e girer; resolve -> policy -> audit -> act zinciri buraya takılır.
 - Karar notu: yeni crate AGENTS gereği onay ister (Ask first). Alternatif: kumod içinde modül, crate şişerse böl.
 
@@ -132,6 +156,8 @@
 - Skill dizini: precedence workspace > proje > kişisel > yönetilen > gömülü; load-time filter (env/config/binary varlığı).
 - Özet satırları <system-update> ile (prompt cache bozulmaz); tam metin araçla çekilir.
 - Kanal plug-in'leri Luau deseninde: binding routing (kanal hesabı -> bot), DM pairing kodu, grup allowlist + mention gate, sticky respondingAgent (thread'de bağlanan bot). (channel-telegram 2026-12-09'da silindi; desen ve plug-in sözleşmesiyle geri gelir, eski kod değil.)
+- Shared channel görev modeli: kanalda tek görev sahibi (owner), açık delegasyon, lead koordinatör rolü; Stop/Continue/Reassign/Cancel/Archive/Restore kartları. Her ajanın private thread'i korunur, bellekler birleşmez.
+- Background memory review: her 10/20/40 turda (ayarlanabilir) profil+konuşma gözden geçirilip bellek/skill önerisi üretilir; kullanıcı yazımı belleklere dokunulmaz, öneri onaysız yazılmaz.
 
 ### Faz 8 — Connected apps OAuth (M-L)
 
@@ -143,6 +169,7 @@
 
 - Bot profili + kadro tek Markdown dosyası (YAML frontmatter + playbook): review ekranı zorunlu, connection'lar kapalı, routine'ler paused, sır/mesaj/geçmiş taşınmaz. Biçim AGENT.md şemasından (name/description/plugins listesi + gövde).
 - Sınırlı inbound MCP server: dış agent bot listeleme/iş gönderme/tur bekleme/transcript sayfalama yapabilir; approval/credential/silme/bilgisayar ASLA expose edilmez.
+- Prompt ile ajan kurma: kullanıcı tek prompt yazar, sistem talimat/avatar taslağı üretir, bölüm incelemesiyle kaydedilir (masaüstü+mobil deseni).
 - Headless CLI: kumo team apply / run --wait --export (mevcut CLI üstüne).
 
 ### Faz 10 — Bot başına bilgisayar (L, opsiyonel, en son)
@@ -150,7 +177,8 @@
 - Supervisor deseni: bot başına container (kendi workspace'i, login'leri); shared mod uyarıyla, sandbox varsayılan.
 - Canlı ekran preview + takeover UI (Rune).
 - Host kontrolü: yalnız platform güvenlik sınırı sertifikalıysa açık opt-in; Wayland'da fail-closed.
-- Önce container katmanı; cloud desktop provider arayüzü sonra. Karar: ayrı ADR gerekir.
+- Computer Use ayrı bir switch ve ayrı izin; ekran kontrolü sürücüsü (cua-driver deseni) child process olarak başlar, her provider'a verilir.
+- Önce gömülü tarayıcı lane'i: bot başına kalıcı browser paneli (aç/inspect/kontrol), sonra container katmanı; cloud desktop provider arayüzü en sonra. Karar: ayrı ADR gerekir.
 
 ## Sıralama gerekçesi
 
@@ -170,5 +198,6 @@
 - ACP: https://agentclientprotocol.com/protocol/v1/overview ve https://opencode.ai/docs/cli/acp/
 - CopilotKit OpenBot: https://github.com/CopilotKit/openbot (docs: architecture, routines, approvals)
 - meetopenbot OpenBot: https://github.com/meetopenbot/openbot (docs: architecture, agents, plugins) ve https://github.com/meetopenbot/plugin-sdk
+- nightly-labs OpenBot (openbot.run): https://github.com/nightly-labs/openbot ve https://openbot.run/guides, https://openbot.run/providers/custom-agents
 - MausBot: https://github.com/milind-soni/OpenMausBot ve https://mausbot.com
 - OpenClaw: https://github.com/openclaw/openclaw ve https://docs.openclaw.ai (architecture, multi-agent, skills, cron, memory, security)
