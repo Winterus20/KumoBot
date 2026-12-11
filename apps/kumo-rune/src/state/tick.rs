@@ -111,10 +111,13 @@ impl AppState {
                 crate::avatar::live::LiveAvatar::new_for_bot(&bot_id, &def.id, mood, now_secs)
             });
             live.reduced_motion = reduced;
-            // Follow is left-panel only (user call 2026-12-11): the
-            // chat/header avatars never move, and an unhovered Idle bot
-            // rests still instead of wandering its gaze around.
-            let follows_pointer = self.avatar_hover_bot.as_deref() == Some(bot_id.as_str());
+            // Follow runs on the left-panel rows (hover) and in the
+            // appearance editor preview (its bot is seeded in
+            // appearance_bot_id while the editor is open; user call
+            // 2026-12-11): the chat/header avatars never move, and an
+            // unhovered Idle bot rests still instead of wandering.
+            let follows_pointer = self.avatar_hover_bot.as_deref() == Some(bot_id.as_str())
+                || self.appearance_bot_id.as_deref() == Some(bot_id.as_str());
             live.idle_rest = effective_state == crate::avatar::motion::AvatarState::Idle
                 && !follows_pointer;
             if follows_pointer {

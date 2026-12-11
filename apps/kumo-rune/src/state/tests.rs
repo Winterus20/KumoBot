@@ -980,6 +980,20 @@ fn idle_unhovered_bot_rests_still() {
 }
 
 #[test]
+fn appearance_tab_selected_bot_follows_pointer() {
+    let mut s = avatar_test_state();
+    s.appearance_bot_id = Some("bot-1".to_string());
+    s.avatar_boxes.insert("bot-1".to_string(), (100.0, 100.0, 104.0, 104.0));
+    s.pointer_window = Some((260.0, 152.0));
+    for i in 0..=20 {
+        s.tick_live_avatars(40.0 + f64::from(i) * 0.05);
+    }
+    let pose = s.live_poses["bot-1"];
+    assert!(pose.gaze_x > 0.2, "appearance preview gazes at pointer: {}", pose.gaze_x);
+    assert!(!s.live_avatars["bot-1"].idle_rest, "preview bot never rests in its tab");
+}
+
+#[test]
 fn denied_approval_stamps_blocked_six_seconds() {
     let mut s = avatar_test_state();
     s.last_poll_secs = 50.0;

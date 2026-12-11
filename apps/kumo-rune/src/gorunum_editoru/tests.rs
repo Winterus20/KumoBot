@@ -30,8 +30,8 @@ fn gorunum_preview_builds_for_preview_states() {
 
 #[test]
 fn gorunum_preview_pose_deterministic() {
-    let a = preview_pose("bot-1", "cloud", AvatarState::Thinking, AvatarMood::Neutral, 3.0, false);
-    let b = preview_pose("bot-1", "cloud", AvatarState::Thinking, AvatarMood::Neutral, 3.0, false);
+    let a = preview_pose("bot-1", "cloud", AvatarState::Thinking, AvatarMood::Neutral, 3.0, false, None);
+    let b = preview_pose("bot-1", "cloud", AvatarState::Thinking, AvatarMood::Neutral, 3.0, false, None);
     assert_eq!(a, b);
     assert_eq!(a.dots, 1.0);
     assert_ne!(preview_seed("bot-1", "cloud"), preview_seed("bot-1", "cat"));

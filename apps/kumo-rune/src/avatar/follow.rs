@@ -16,8 +16,13 @@ pub struct FollowState {
 
 pub const REST: FollowState = FollowState { x: 0.0, y: 0.0, attention: 0.0 };
 
-const REACH: f32 = 1.0;
-const MIN_SIZE: f32 = 160.0;
+/// Reach in avatar sizes: the look saturates (tanh) at this distance
+/// from the eyes. Kept close to the slot (user call 2026-12-11: the
+/// gaze must point AT the pointer — bottom-left mouse, bottom-left
+/// look); the vendor 160px floor diluted a corner pointer on a 52px
+/// slot to ~35% deflection.
+const REACH: f32 = 1.25;
+const MIN_SIZE: f32 = 64.0;
 
 /// Look direction (-1..1, x right, y down) toward a point, from the box.
 /// origin is where the look starts as a fraction of the box (the eyes).
@@ -104,6 +109,13 @@ mod tests {
     fn saturates_gently() {
         let g = pointer_gaze((500.0, 100.0), (0.0, 0.0, 200.0, 200.0), (0.5, 0.5));
         assert!(g.0 < 1.0 && g.0 > 0.9);
+    }
+    #[test]
+    fn near_corner_gaze_points_diagonally_at_pointer() {
+        // 52px slot, eyes near centre; pointer at the bottom-left corner.
+        let g = pointer_gaze((2.0, 50.0), (0.0, 0.0, 52.0, 52.0), (0.5, 0.46));
+        assert!(g.0 < -0.25 && g.1 > 0.25, "down-left: {g:?}");
+        assert!((g.0.abs() - g.1.abs()).abs() < 0.12, "diagonal balance: {g:?}");
     }
     #[test]
     fn follow_eases_and_rests() {

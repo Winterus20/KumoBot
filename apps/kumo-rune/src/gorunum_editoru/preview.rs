@@ -34,6 +34,7 @@ pub(super) fn preview_pose(
     mood: AvatarMood,
     time_secs: f64,
     reduced_motion: bool,
+    gaze: Option<(f32, f32)>,
 ) -> Pose {
     compute_pose(&PoseInput {
         seed: preview_seed(bot_id, body_id),
@@ -41,7 +42,7 @@ pub(super) fn preview_pose(
         state,
         mood,
         state_age: None,
-        gaze: None,
+        gaze: gaze.map(|(x, y)| (x, y, 1.0)),
         reduced_motion,
         idle_motion: true,
     })
@@ -154,14 +155,34 @@ pub(super) fn preview(s: &AppState, theme: &UiTheme) -> El {
         );
         let mood = AvatarMood::resolve(draft.mood.as_deref());
         // Canlı önizleme sırası: çip sabiti > WP-C canlı pozu > still.
+        // The chip pose takes the same pointer gaze the live path
+        // springs toward, so the preview tracks the mouse in every mode.
+        let chip_gaze = match (s.pointer_window, s.avatar_boxes.get(&bot_id).copied()) {
+            (Some(pointer), Some(box_)) => Some(crate::avatar::follow::pointer_gaze(
+                pointer,
+                box_,
+                (def.eyes.x / 100.0, def.eyes.y / 100.0),
+            )),
+            _ => None,
+        };
         let avatar: El = if let Some(state) = s.appearance_preview_state {
-            let pose = preview_pose(&bot_id, &def.id, state, mood, s.last_poll_secs, s.reduced_motion_system);
+            let pose = preview_pose(&bot_id, &def.id, state, mood, s.last_poll_secs, s.reduced_motion_system, chip_gaze);
             crate::avatar::render::bot_avatar_live_el(&def, 104.0, rgb, &pose, s.last_poll_secs, false)
         } else if let Some(pose) = s.live_poses.get(&bot_id) {
             crate::avatar::render::bot_avatar_live_el(&def, 104.0, rgb, pose, s.last_poll_secs, false)
         } else {
             crate::avatar::render::bot_avatar_el(&def, 104.0, rgb, AvatarState::Idle, mood)
         };
+        let hover_id = bot_id.clone();
+        let avatar = avatar.on_pointer_move_local(move |s: &mut AppState, p, tx| {
+            s.avatar_boxes.insert(
+                hover_id.clone(),
+                (p.window_x - p.x, p.window_y - p.y, p.w, p.h),
+            );
+            s.avatar_hover_bot = Some(hover_id.clone());
+            tx.live_only();
+            tx.request_poll();
+        });
         tile = tile.child(
             avatar
                 .key("appearance-preview-avatar")
