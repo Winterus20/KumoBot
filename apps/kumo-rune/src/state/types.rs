@@ -55,18 +55,16 @@ pub enum RailTab {
     Chat,
     Providers,
     Usage,
-    Approvals,
     Plugins,
     Panels,
     Settings,
 }
 
 impl RailTab {
-    pub const ALL: [RailTab; 7] = [
+    pub const ALL: [RailTab; 6] = [
         RailTab::Chat,
         RailTab::Providers,
         RailTab::Usage,
-        RailTab::Approvals,
         RailTab::Plugins,
         RailTab::Panels,
         RailTab::Settings,
@@ -77,7 +75,6 @@ impl RailTab {
             RailTab::Chat => "Sohbet",
             RailTab::Providers => "Sağlayıcılar",
             RailTab::Usage => "Kullanım",
-            RailTab::Approvals => "Onaylar",
             RailTab::Plugins => "Eklentiler",
             RailTab::Panels => "Paneller",
             RailTab::Settings => "Ayarlar",

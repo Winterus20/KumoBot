@@ -1,31 +1,6 @@
 use super::*;
 use crate::{bot_create, bot_list, chat, command_palette, mot, plugins, providers, rail, sdui, settings};
 
-fn placeholder_tab(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
-    col()
-        .key("tab-placeholder")
-        .w_full()
-        .h_full()
-        .center()
-        .gap(12.0)
-        .fill(theme.canvas)
-        .child(crate::empty_state::hero(
-            &format!("{} ekranı", s.tab.label()),
-            "Bu ekran Faz 3 diliminde açılacak.",
-            theme,
-            // No global reduced-motion preference exists yet; the avatar
-            // path owns the only reduced flag (LiveAvatar::reduced_motion,
-            // default false). Hero falls back to a plain column when set.
-            false,
-        ))
-        .child(
-            Button::new("Sohbete dön")
-                .variant(ButtonVariant::Ghost)
-                .on_press(|st: &mut AppState| st.tab = RailTab::Chat)
-                .build(kit),
-        )
-}
-
 /// Slice 3+4 (docs/14-motion-plan.md §3): a tab pane is one visual replaced by
 /// another, not two panels shown side by side. Fading both at once paints two trees
 /// over each other for ~0.1 s — the gate's `ink-overlap` pairs (`chat-header` over
@@ -80,7 +55,6 @@ pub(super) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         RailTab::Usage => usage::render(s, &kit, &theme),
         RailTab::Plugins => plugins::render(s, &kit, &theme),
         RailTab::Settings => settings::render(s, &kit, &theme, narrow),
-        _ => placeholder_tab(s, &kit, &theme),
     };
     let main_pane = animated_pane(main_pane);
     // Show the OS Mica backdrop (main) through the root only in the light

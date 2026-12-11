@@ -1,7 +1,6 @@
 //! Kumo Rune desktop shell (Phase 1 vertical slice, plan 11 section 4).
 //! Layout: Rail | BotList | chat column, with the command palette as an
-//! absolute overlay. Chat and SDUI Panels are functional; other rail
-//! tabs show an honest placeholder pane (screens land in Phase 3).
+//! absolute overlay. Every rail tab is functional.
 //!
 //! Client wiring (task-6): a worker thread owns a tokio runtime, the
 //! KumoApiClient and the KumoWsClient. UI commands flow state -> worker
@@ -51,9 +50,9 @@ use kumo_proto::{
     ProviderTestRequest, SendMessageRequest, SetVaultKeyRequest, UiActionRequest,
 };
 use rune::{
-    col, row, AppSpec, Cx, El, Key, KeyEvent, SpringPair, Transition, Tx, WindowOptions,
+    row, AppSpec, Cx, El, Key, KeyEvent, SpringPair, Transition, Tx, WindowOptions,
 };
-use rune_kit::{Button, ButtonVariant, Kit};
+use rune_kit::Kit;
 
 use state::{AppState, ClientEvent, ConnectionStatus, DraftSource, RailTab, UiCommand};
 use theme::UiTheme;

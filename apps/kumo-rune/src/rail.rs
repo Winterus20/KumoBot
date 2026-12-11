@@ -3,12 +3,12 @@
 //! (Side::Right) and in the accessible name. Icon bodies: crate::icons
 //! (docs/15-icon-rail-tooltip-plan.md). Connection dot at the bottom.
 
-use rune::{col, el, icon, row, text, El, MotionIntent, Side, SystemMaterial, Transition};
+use rune::{col, el, icon, row, El, MotionIntent, Side, SystemMaterial};
 
 use crate::icons;
 use crate::mot;
 use crate::state::{AppState, ConnectionStatus, RailTab};
-use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, UiTheme};
+use crate::theme::{hit, radius, with_alpha, FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, UiTheme};
 
 fn status_color(s: &AppState, theme: &UiTheme) -> rune::Color {
     match s.connection {
@@ -50,7 +50,6 @@ fn tab_icon(tab: RailTab) -> &'static rune::Icon {
         RailTab::Chat => &icons::CHAT,
         RailTab::Providers => &icons::PROVIDERS,
         RailTab::Usage => &icons::USAGE,
-        RailTab::Approvals => &icons::APPROVALS,
         RailTab::Plugins => &icons::PLUGINS,
         RailTab::Panels => &icons::PANELS,
         RailTab::Settings => &icons::SETTINGS,
@@ -63,7 +62,6 @@ pub fn render(s: &AppState, theme: &UiTheme, narrow: bool) -> El {
     // is exactly 44pt wide (56 - 2*6).
     let _ = narrow;
     let btn_size = hit::MD;
-    let pending_all = s.pending_approval_count(None);
     // Width lock (pin cb9bbfa): .w() sets style width (el/layout.rs
     // set_width), and as a row child its flex-basis is auto, so Taffy
     // resolves basis from that definite width (taffy flexbox.rs
@@ -152,25 +150,6 @@ pub fn render(s: &AppState, theme: &UiTheme, narrow: bool) -> El {
             );
         }
         btn = btn.child(icon(tab_icon(tab), 20.0).color(ink));
-        if tab == RailTab::Approvals && pending_all > 0 {
-            let badge = el()
-                .key("rail-approvals-badge")
-                .absolute(btn_size - 14.0, 2.0)
-                .size(18.0, 18.0)
-                .radius(radius::ROW)
-                .fill(theme.danger)
-                .center()
-                // Badges come and go with the approval queue: a short
-                // settle pair (enter, then the 32 % shorter exit) instead
-                // of a hard mount/unmount.
-                .transition(Transition::opacity().springs(mot::pair(mot::settle())))
-                .child(
-                    text(format!("{pending_all}"))
-                        .font(ts::CAPTION)
-                        .color(theme.card),
-                );
-            btn = btn.child(badge);
-        }
         out = out.child(btn);
     }
     let status_text = status_help(s);

@@ -116,6 +116,7 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. Oturum başında [state.
 | :--- | :--- | :--- |
 | [2026-12-11](log/2026-12-11-github-commit-politikasi.md) | GitHub Politikası: Yalnız Commit Otomatik | Kullanıcı isteğiyle: yerel commit sormadan atılır, diğer GitHub işlemleri (push/PR/merge/tag/release, Dependabot kararı) her oturum sonunda tek soruda sorulur; repo otomasyonları onaylı akışta kalır. |
 | [2026-12-11](log/2026-12-11-avatar-motion-boost.md) | Hareket Büyütüldü | Reach 0.85× boyut (köşe bakışı %70), göz gezintisi 5.0/3.5, LOOK_EYES 0.85, yaw 0.55; attention hover spring'i. |
+| [2026-12-11](log/2026-12-11-remove-approvals-tab.md) | Onaylar Sekmesi Kaldırıldı | Placeholder Onaylar sekmesi + rozeti + RailTab varyantı silindi; onaylar sohbet kartları ve satır rozetiyle sürüyor. |
 | [2026-12-11](log/2026-12-11-ui-icons-context-menu.md) | İkon Butonlar + Sağ-Tık Temizleme Menüsü | Seçici ikonlaştırma (4 buton, tooltip'li) ve bot satırı sağ-tık Popover menüsünden bot bazlı konuşma temizleme. |
 | [2026-12-11](log/2026-12-11-avatar-smoothness.md) | Hareket Pürüzlülüğü Düzeltmesi | Subagent taraması: spring aşımı, ters pitch, glance sıçraması, kuyruk donması, ham preview gaze, parse hitch — hepsi kökünden düzeltildi (157 test). |
 | [2026-12-11](log/2026-12-11-subagent-integrations.md) | Subagent Entegrasyonları: Kontur 3D + Yeni Bot Görünümü | Path parser ile gerçek kontur projeksiyonu (El çift dönüşümü yok) ve isim hash'iyle deterministik yeni-bot görünümü merge edildi. |
