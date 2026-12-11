@@ -1,15 +1,24 @@
 <#
 .SYNOPSIS
-    Builds kumo-ui and starts the local kumod daemon for solo development.
+    Builds kumod + kumo-rune (debug) and starts the local kumod daemon
+    for solo development. The Rune UI is a separate native binary:
+    launch it with `cargo run -p kumo-rune` (or .\target\debug\kumo-rune.exe)
+    in another terminal; it connects to kumod on 127.0.0.1:8787 by default.
+
+    Fast path: when both debug binaries exist and are newer than the
+    sources (and -ForceBuild is absent), kumod.exe launches directly.
+    -Fast forces that freshness check; a missing binary is still built.
 #>
 [CmdletBinding()]
 param(
     [string]$BindHost = "127.0.0.1",
     [int]$Port = 8787,
     [string]$DataDir = ".kumo-data",
-    [switch]$SkipUiBuild,
     [switch]$Fast,
-    [switch]$ForceBuild
+    [switch]$ForceBuild,
+    # Deprecated no-op kept for muscle memory: there is no separate UI
+    # build step anymore (Rune UI builds with the workspace).
+    [switch]$SkipUiBuild
 )
 
 $ErrorActionPreference = "Stop"
@@ -17,6 +26,10 @@ $repoRoot = Split-Path -Parent $PSScriptRoot
 
 Push-Location $repoRoot
 try {
+    if ($SkipUiBuild.IsPresent) {
+        Write-Warning "-SkipUiBuild has no effect anymore (no separate UI build step); ignoring."
+    }
+
     $devStopwatch = [System.Diagnostics.Stopwatch]::StartNew()
 
     # True when any $Paths file/dir is newer than $Reference; missing
@@ -37,42 +50,33 @@ try {
         }
         return $false
     }
-    $uiSrcStale = Test-Stale -Paths @("apps/kumo-ui/src", "apps/kumo-ui/index.html", "apps/kumo-ui/package.json") -Reference "apps/kumo-ui/dist/index.html"
-    $rustStale = Test-Stale -Paths @("crates", "Cargo.toml", "Cargo.lock") -Reference "target/debug/kumod.exe"
-    $useFast = ($Fast.IsPresent) -or (-not $ForceBuild.IsPresent -and -not $uiSrcStale -and -not $rustStale -and (Test-Path "target/debug/kumod.exe"))
 
-    if (-not $SkipUiBuild -and -not $useFast) {
-        if (-not (Test-Path "apps/kumo-ui/node_modules")) {
-            Write-Host "[dev] Installing kumo-ui dependencies..." -ForegroundColor Cyan
-            & pnpm --dir apps/kumo-ui install
-            if ($LASTEXITCODE -ne 0) {
-                throw "pnpm install failed with exit code $LASTEXITCODE"
-            }
-        }
+    $kumodExe = "target\debug\kumod.exe"
+    $runeExe = "target\debug\kumo-rune.exe"
+    $sourcesStale = Test-Stale -Paths @("crates", "apps/kumo-rune", "Cargo.toml", "Cargo.lock") -Reference $kumodExe
+    $haveBoth = (Test-Path $kumodExe) -and (Test-Path $runeExe)
+    $useFast = (-not $ForceBuild.IsPresent) -and $haveBoth -and (-not $sourcesStale)
 
-        Write-Host "[dev] Building apps/kumo-ui..." -ForegroundColor Cyan
-        & pnpm --dir apps/kumo-ui build
+    if (-not $useFast) {
+        Write-Host "[dev] Building kumod + kumo-rune (debug)..." -ForegroundColor Cyan
+        & cargo build -p kumod -p kumo-rune
         if ($LASTEXITCODE -ne 0) {
-            throw "pnpm build failed with exit code $LASTEXITCODE"
+            throw "cargo build failed with exit code $LASTEXITCODE"
         }
+    }
+    else {
+        Write-Host "[dev] Fast path: sources fresh, launching existing binaries directly (use -ForceBuild to rebuild)." -ForegroundColor Yellow
     }
 
     $kumodArgs = @(
         "--host", $BindHost,
         "--port", "$Port",
         "--data-dir", $DataDir,
-        "--plugins-dir", "plugins",
-        "--ui-dist", "apps/kumo-ui/dist"
+        "--plugins-dir", "plugins"
     )
-    if ($useFast) {
-        Write-Host "[dev] Fast path: sources fresh, launching existing kumod.exe directly (UI build skipped; use -ForceBuild to rebuild)." -ForegroundColor Yellow
-    }
     Write-Host "[dev] Starting kumod on http://$($BindHost):$Port ..." -ForegroundColor Green
-    if ($useFast) {
-        & ".\target\debug\kumod.exe" @kumodArgs
-    } else {
-        & cargo run --bin kumod -- @kumodArgs
-    }
+    Write-Host "[dev] Launch the Rune UI in another terminal: cargo run -p kumo-rune" -ForegroundColor Green
+    & ".\$kumodExe" @kumodArgs
     if ($LASTEXITCODE -ne 0) {
         exit $LASTEXITCODE
     }

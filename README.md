@@ -265,7 +265,7 @@ ui = true
 KUMO_MASTER_KEY="<32-byte-secret>" docker compose -f deploy/docker-compose.yml up -d --build
 ```
 
-> **Not (2026-12-11):** `deploy/Dockerfile` hâlâ silinen React UI'ı derlemeye çalıştığı için Docker build şu an **kırılmıştır**; düzeltilene kadar VPS'te `kumod` binary'sini doğrudan çalıştırın. Ayrıntı: [brain/state.md](./brain/state.md) Sıradaki Adımlar #6.
+Görüntü çok aşamalıdır: `kumod` + `kumo` CLI native derlenir; Rune arayüzü wasm32 paketi olarak derlenip `/app/ui` altına konur ve imajdaki `KUMO_UI_DIR` ile kumod tarafından sunulur.
 
 ### Dışa açma: kimlik doğrulamalı kapı
 
@@ -295,7 +295,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 - **Katmanlı kapılar:** `-Fast` yalnız `cargo check`, `-Medium` check+test, varsayılan tam kapı (test+clippy+drift) yalnız push/teslim öncesi koşulur. Aynı anda tek cargo derlemesi çalıştırın (`Blocking waiting for file lock` görürseniz bekleyin).
 - **Test koşucusu:** `cargo nextest run -p <crate>` varsayılandır (doctestler nextest'te koşmaz; `kumo-proto` için ayrıca `cargo test -p kumo-proto` gerekir). Editörde `bacon [check|test|clippy]` izlemesi tanımlıdır.
-- **Bilinen eski betik:** `scripts/dev.ps1` silinen React UI'ını pnpm ile derlemeye çalışır ve güncel akışta kullanılmaz (bkz. [brain/state.md](./brain/state.md)).
+- **Hızlı başlatma:** `scripts/dev.ps1` kumod + kumo-rune debug derlemesini hazırlar ve kumod'u başlatır (taze binary'lerde hızlı yol); Rune arayüzünü ayrı terminalde `cargo run -p kumo-rune` ile açın.
 
 ## Dokümantasyon
 

@@ -1,0 +1,7 @@
+.git
+target
+.kumo-data
+data
+*.db
+*.db-shm
+*.db-wal

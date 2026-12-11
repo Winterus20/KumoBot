@@ -1,0 +1,97 @@
+<!doctype html>
+<!-- Kaynak: scripts/web-build.ps1 icindeki Write-HtmlEntry ile ayni tutulmalidir (Dockerfile bu dosyayi kopyalar). -->
+<html lang="tr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#202020">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#F3F3F3">
+<meta name="color-scheme" content="dark light">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="description" content="KumoBot - arka plan ajani paneli">
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="apple-touch-icon" href="./apple-touch-icon.png">
+<title>KumoBot</title>
+<style>
+html, body { margin: 0; height: 100%; height: 100dvh; background: #111; overflow: hidden; overscroll-behavior: none; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+canvas { display: block; }
+#loading { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px; padding: calc(24px + env(safe-area-inset-top)) calc(24px + env(safe-area-inset-right)) calc(24px + env(safe-area-inset-bottom)) calc(24px + env(safe-area-inset-left)); box-sizing: border-box; color: #eee; font: 15px system-ui, sans-serif; text-align: center; }
+#bar-track { width: min(420px, 85vw); height: 14px; border: 1px solid #555; border-radius: 7px; overflow: hidden; background: #222; }
+#bar-fill { height: 100%; width: 0%; background: #4da3ff; transition: width .15s linear; }
+#load-status { color: #ccc; font-size: 14px; }
+#fatal { color: #f66; font: 14px system-ui, sans-serif; max-width: 560px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<div id="loading">
+<div>KumoBot yukleniyor...</div>
+<div id="bar-track"><div id="bar-fill"></div></div>
+<div id="load-status">Hazirlaniyor...</div>
+<div id="fatal"></div>
+</div>
+<script type="module">
+import init from './kumo_rune.js';
+
+// Fetch the wasm module through a readable stream so download progress is
+// visible on screen (the package is tens of MB and a stalled transfer used
+// to look like a silent black page). Surface failures in the DOM next to
+// the frozen bar, including how many bytes arrived before the failure.
+var fillEl = document.getElementById('bar-fill');
+var statusEl = document.getElementById('load-status');
+var fatalEl = document.getElementById('fatal');
+var receivedBytes = 0;
+function fmtMb(bytes) { return (bytes / 1048576).toFixed(1) + ' MB'; }
+function setProgress(received, total) {
+    receivedBytes = received;
+    if (total > 0) {
+        var pct = Math.min(100, Math.round(received * 100 / total));
+        fillEl.style.width = pct + '%';
+        statusEl.textContent = 'Indiriliyor: ' + fmtMb(received) + ' / ' + fmtMb(total) + ' (%' + pct + ')';
+    } else {
+        statusEl.textContent = 'Indiriliyor: ' + fmtMb(received);
+    }
+}
+async function fetchWasm(url) {
+    var resp = await fetch(url);
+    if (!resp.ok) { throw new Error(url + ' HTTP ' + resp.status); }
+    var total = Number(resp.headers.get('content-length')) || 0;
+    if (!resp.body) {
+        var buf = await resp.arrayBuffer();
+        setProgress(buf.byteLength, total);
+        return new Uint8Array(buf);
+    }
+    var reader = resp.body.getReader();
+    var chunks = [];
+    var lastShown = 0;
+    for (;;) {
+        var step = await reader.read();
+        if (step.done) { break; }
+        chunks.push(step.value);
+        receivedBytes += step.value.byteLength;
+        if (receivedBytes - lastShown >= 262144) { lastShown = receivedBytes; setProgress(receivedBytes, total); }
+    }
+    setProgress(receivedBytes, total);
+    var out = new Uint8Array(receivedBytes);
+    var offset = 0;
+    for (var i = 0; i < chunks.length; i++) { out.set(chunks[i], offset); offset += chunks[i].byteLength; }
+    return out;
+}
+try {
+    statusEl.textContent = 'Indiriliyor...';
+    var wasmUrl = new URL('kumo_rune_bg.wasm', import.meta.url);
+    var bytes = await fetchWasm(wasmUrl);
+    fillEl.style.width = '100%';
+    statusEl.textContent = 'Indirildi, derleniyor...';
+    await init(bytes);
+    document.getElementById('loading').style.display = 'none';
+} catch (err) {
+    var extra = receivedBytes > 0 ? ' (indirilen: ' + fmtMb(receivedBytes) + ')' : '';
+    fatalEl.textContent = 'KumoBot baslatilamadi: ' + err + extra;
+    statusEl.textContent = 'Indirme yarida kaldi';
+    console.error(err);
+}
+</script>
+</body>
+</html>

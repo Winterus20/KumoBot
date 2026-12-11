@@ -9,7 +9,8 @@ User=kumo
 Group=kumo
 WorkingDirectory=/opt/kumobot
 EnvironmentFile=/etc/kumobot/kumod.env
-ExecStart=/usr/local/bin/kumod --host 127.0.0.1 --port 8787 --data-dir /var/lib/kumobot --plugins-dir /opt/kumobot/plugins --ui-dist /opt/kumobot/ui
+Environment=KUMO_UI_DIR=/opt/kumobot/ui
+ExecStart=/usr/local/bin/kumod --host 127.0.0.1 --port 8787 --data-dir /var/lib/kumobot --plugins-dir /opt/kumobot/plugins
 Restart=always
 RestartSec=5
 TimeoutStopSec=15

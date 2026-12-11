@@ -6,7 +6,6 @@
         cargo test --workspace
         cargo clippy --workspace --all-targets -- -D warnings
         generated-bindings drift check (kumo-proto frozen)
-        pnpm build, only if apps/kumo-ui/package.json exists
 
     -Fast     cargo check only (no test compile/link, no clippy pass).
               Use in the edit loop; pair with -Package for a single crate.
@@ -96,14 +95,6 @@ try {
             }
         }
 
-        if (Test-Path "apps/kumo-ui/package.json") {
-            Invoke-CheckedStep -Label "pnpm --dir apps/kumo-ui build" -Command {
-                pnpm --dir apps/kumo-ui build
-            }
-        }
-        else {
-            Write-Host "==> skipping pnpm build (apps/kumo-ui/package.json not present)" -ForegroundColor DarkYellow
-        }
     }
 
     Write-Host "All checks passed." -ForegroundColor Green
