@@ -31,16 +31,21 @@ pub use timeline::markdown_el;
 use right_panel::right_panel;
 use timeline::timeline;
 
-/// Reading measure: the reading sheet is at most 760 pt wide, centered -
-/// the value DESIGN section 5 and design/spec.md section 2 document.
+/// Reading/form sheet measure: settings and bot-create sheets are at most
+/// 760 pt wide, centered - the value DESIGN section 5 and spec section 2
+/// document for form surfaces.
 ///
-/// It briefly narrowed to 600 pt on a ~80-character argument, but on a
-/// 1920 pt window (1584 pt pane after rail + bot list) that left ~492 pt
-/// wells on both sides and the conversation read as a narrow strip in a
-/// void (user screenshot feedback, 2026-12-11). 760 pt is the documented
-/// ceiling: long enough to fill the sheet on wide panes, still bounded so
-/// lines stay readable. Narrow windows clamp via reading_width.
+/// The chat column itself uses the wider CHAT_MEASURE below (user decision
+/// 2026-12-11): at 760 pt the transcript read as a narrow strip between
+/// ~412 pt wells on a 1920 pt window, while agent output (tables, code,
+/// paths) needs the room. 1080 pt is the compromise: ~150 characters per
+/// 15 pt line, wells shrink to ~252 pt per side at 1920 pt, and prose stays
+/// scannable because answers render as raised blocks, not walls of text.
 pub const READING_MEASURE: f32 = 760.0;
+
+/// Chat column measure (see the READING_MEASURE note). Narrow windows clamp
+/// via reading_width; the timeline centers this column in the pane.
+pub const CHAT_MEASURE: f32 = 1080.0;
 // The available width is NOT derived here any more: `view()` (lib.rs) reads
 // `cx.window_size()` — shipped by the pinned Rune rev cb9bbfa
 // (runtime/cx/window.rs `Cx::window_size`, whose doc example is literally
@@ -70,7 +75,7 @@ const PANEL_GRIP_W: f32 = 8.0;
 const PANEL_STEP_W: f32 = 8.0;
 
 fn reading_width(available: f32) -> f32 {
-    READING_MEASURE.min(available.max(0.0))
+    CHAT_MEASURE.min(available.max(0.0))
 }
 
 /// Clamp a requested panel width to the drag limits and to the room the chat

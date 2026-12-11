@@ -38,7 +38,7 @@ Kanıt zinciri: OpenBot'un iki katmanlı sohbet ayrımı ve FIFO kuyruğu yerel 
 | :--- | :--- | :--- |
 | Rail genişliği | 56px | Üç bot hibrit düzenindeki OpenBot page rail ölçüsü (mockups/ui-refresh-2026-12-09/three-bots/README.md) |
 | BotList genişliği | 280px | MausBot sidebar ve Reason sidebar ölçüsü; iki araştırma da 280px bildirir |
-| Sohbet okuma ölçüsü | en fazla 760px, ortalanmış | Uzun satır yorgunluğunu azaltır; Grok'un sınırlı okuma genişliği gözlemiyle aynı yön |
+| Sohbet okuma ölçüsü | en fazla 1080px, ortalanmış | Geniş ekranda boşluk hissini azaltır (kullanıcı kararı 2026-12-11); ~150 karakter/satır ajan çıktıları için bilerek geniş |
 | Sağ panel | 344px (320-400 arası sürüklenebilir) | Koşullu panel; kalıcı değildir |
 | Pencere asgari boyutu | 960 x 640 | Sohbet kolonu 420px altına inmez; altında sağ panel dock yerine overlay olur |
 | Header yüksekliği | 48px | Tek satır kuralı; bot hapı, thread sekmeleri, model hapı ve panel düğmesi aynı hatta |
@@ -159,7 +159,7 @@ Tipografi bu ürünün kişiliğini taşır; süslü başlıklar kullanılmaz. A
 
 Kurallar:
 
-- Satır uzunluğu sohbet gövdesinde 80 karakteri hedefler; okuma ölçüsü 760px bunun karşılığıdır.
+- Satır uzunluğu sohbet gövdesinde 1080px ölçüyle ~150 karaktere çıkar (2026-12-11 kararı); form ve ayar sayfaları 760px okuma sayfasında kalır.
 - Sayılar tablolarda, saatlerde ve sayaçlarda tabular rakamlarla dizilir; hizalama titremesi olmaz.
 - Başlıklarda metni dengeleyecek sarma kullanılır; tek başına kalan son sözcük kabul edilmez.
 - UI metni aktif ve ikinci kişi diliyledir: "Konuşmayı temizle", "Devamını göster". Hata metni sorunu ve bir sonraki adımı birlikte söyler.

@@ -16,9 +16,9 @@ pub(super) fn timeline(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme, main_width
     //
     // The chat column is the most prominent surface in the window, so the pane
     // itself (chat-main, `surface`) carries the whole area between the header and
-    // the composer. The reading measure (~600 pt) is kept by the width of the
+    // the composer. The reading measure (1080 pt, CHAT_MEASURE) is kept by the width of the
     // column inside it - alignment, not a different fill: at this width the text
-    // line stays under ~83 characters and nothing draws an edge around it.
+    // line runs ~150 characters and nothing draws an edge around it.
     // The fill is one flat `theme.surface` - the soft vertical falloff
     // (`chat_falloff`) was removed on visual review: it darkened the lower half
     // of the pane and broke tone at the composer seam. One continuous surface is
