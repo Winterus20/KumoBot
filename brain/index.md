@@ -52,9 +52,9 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. **Oturum başında tam m
 <!-- BEGIN GENERATED:research -->
 - [research/README.md](research/README.md) — araştırma standardı ve kök docs/ köprüsü; tam harita ve docs listesi orada.
 Toplam 53 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+- [Component Adayları — Kısa Liste (2026-12-11)](research/2026-12-11-component-adaylari.md)
 - [OpenCode bağlantısı: ACP stdio mu, server/SDK mı? (2026-12-11)](research/2026-12-11-opencode-acp-vs-server.md)
 - [Component Adayları — A Grubu (2026-12-11)](research/2026-12-11-component-adaylari-a-grubu.md)
-- [Component Adayları — Kısa Liste (2026-12-11)](research/2026-12-11-component-adaylari.md)
 - [Component Adayları — B Grubu (2026-12-11)](research/2026-12-11-component-adaylari-b-grubu.md)
 - [Frontend İlham Siteleri — Kumo Rune Sentezi (2026-12-11)](research/2026-12-11-frontend-ilham-sentez.md)
 - [Kumo Rune yerel frontend denetimi — 2026-12-11](research/2026-12-11-yerel-frontend-audit.md)
@@ -70,8 +70,8 @@ Toplam 53 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 
 <!-- BEGIN GENERATED:log -->
 Toplam 138 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
-- **2026-12-11** — [2026-12-11 — OpenCode ACP vs server araştırması](log/2026-12-11-opencode-acp-vs-server.md)
 - **2026-12-11** — [2026-12-11 — Component aday linkleri kısa listesi](log/2026-12-11-component-linkleri.md)
+- **2026-12-11** — [2026-12-11 — OpenCode ACP vs server araştırması](log/2026-12-11-opencode-acp-vs-server.md)
 - **2026-12-11** — [2026-12-11 — Frontend ilham siteleri ve Rune sentezi](log/2026-12-11-frontend-ilham-siteleri.md)
 - **2026-12-11** — [2026-12-11 — Brain İnceltme: state/index Şişmesi](log/2026-12-11-brain-inceltme.md)
 - **2026-12-11** — [Onaylar sekmesi kaldırıldı (2026-12-11)](log/2026-12-11-remove-approvals-tab.md)

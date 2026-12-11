@@ -19,6 +19,13 @@
 - MIT, önerilen: https://beui.dev/components/blocks/command-palette — fuzzy + kayan aktif satır + Recent (M)
 - Pro ($249): https://www.affectui.com/components/command-menu — gruplar + ⌘1-5 + asistan fallback (M)
 
+> **Kullanıcı fikri (2026-12-11): Global hızlı menü.** Command Menu bu kez pencere içi palet olarak değil,
+> `Alt+Enter` ile açılan ve **-herhangi bir uygulamanın üstünde** duran bir overlay olarak hayal ediliyor:
+> hızlı işler yapmak (komut/eylem çalıştırmak) ve hızlıca soru sormak (asistan fallback'i) için.
+> Şimdilik fikir kaydı; sonradan geliştirilecek. Açık teknik sorular: Windows global hotkey kaydı
+> (RegisterHotKey karşılığı pinli Rune'da var mı?), overlay'in odak davranışı ve kapanışta önceki
+> uygulamaya odak dönüşü, soru sorulunca hangi bot/bağlamın seçileceği, wasm web'de karşılığının olmaması.
+
 ### Kullanım / bağlam — bizde: usage.rs
 - MIT: https://beui.dev/components/agents/context-meter — segmentli halka + eşik renkleri + Compact (S)
 - MIT: https://bencho.dev/blocks/context-meter — tek bar / nokta alanı varyantı, composer içi mini (S-M)
