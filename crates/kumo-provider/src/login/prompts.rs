@@ -189,17 +189,33 @@ pub(super) fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            if chars.next() == Some('[') {
+        if c != '\u{1b}' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            // CSI runs to a final byte (0x40-0x7E), not only the `m` of SGR:
+            // cursor/show/hide sequences (`ESC[999D`, `ESC[?25h`) ending at
+            // that `m` would swallow the text after them.
+            Some('[') => {
                 for ch in chars.by_ref() {
-                    if ch == 'm' {
+                    if ('\u{40}'..='\u{7e}').contains(&ch) {
                         break;
                     }
                 }
             }
-            continue;
+            // OSC runs until BEL or ST (ESC \\).
+            Some(']') => {
+                let mut esc = false;
+                for ch in chars.by_ref() {
+                    if ch == '\u{7}' || (esc && ch == '\\') {
+                        break;
+                    }
+                    esc = ch == '\u{1b}';
+                }
+            }
+            Some(_) | None => {}
         }
-        out.push(c);
     }
     out
 }

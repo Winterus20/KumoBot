@@ -24,7 +24,7 @@ pub use run::install_cli;
 pub use version::{latest_cli_version, parse_latest_cli_tag, version_is_newer};
 
 #[cfg(test)]
-pub(crate) use run::{npm_install_prefix, tail_chars};
+pub(crate) use run::{clean_output, npm_install_prefix, tail_chars};
 
 #[cfg(test)]
 #[allow(unused_imports)]

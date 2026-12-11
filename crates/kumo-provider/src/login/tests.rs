@@ -7,6 +7,14 @@
     }
 
     #[test]
+    fn strip_ansi_removes_non_color_csi_sequences() {
+        // Cursor/show/hide sequences end in letters other than `m`; stopping
+        // only at `m` would swallow the URL that follows them.
+        let raw = "\u{1b}[?25l\u{1b}[999D\u{1b}[J\u{1b}[1;2HGo to: https://example.com";
+        assert_eq!(strip_ansi(raw), "Go to: https://example.com");
+    }
+
+    #[test]
     fn extract_url_finds_https_segment() {
         let line = "visit https://accounts.google.com/o/oauth2/auth?x=1 now";
         assert!(extract_url(line)

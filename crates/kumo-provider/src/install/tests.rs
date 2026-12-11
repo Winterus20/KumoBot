@@ -85,6 +85,41 @@
     }
 
     #[test]
+    fn clean_output_strips_ansi_and_collapses_spinner_frames() {
+        // Shape of `opencode upgrade` output: colour + cursor-left + erase,
+        // a spinner redrawn with `\r`, then the real result lines. Shown raw
+        // in the UI this flooded the panel with `ESC[999D... Upgrading...`.
+        let raw = "\u{1b}[90mUpgrading\u{1b}[39m\u{1b}[999D\u{1b}[J\r\u{1b}[35mUpgrading.\u{1b}[39m\r\u{1b}[35mUpgrading..\u{1b}[39m\r\u{1b}[35mUpgrading...\u{1b}[39m\n\u{1b}[32mUpgrade complete\u{1b}[39m\n\u{1b}[90mDone\u{1b}[39m\n";
+        assert_eq!(
+            clean_output(raw),
+            "Upgrading...\nUpgrade complete\nDone"
+        );
+    }
+
+    #[test]
+    fn clean_output_keeps_only_final_carriage_return_frame() {
+        assert_eq!(clean_output("10%\r20%\r100%\n"), "100%");
+        assert_eq!(clean_output("retrying\rrecovered\n"), "recovered");
+        // Erase-in-line drops the tail a shorter overwrite would leave behind.
+        assert_eq!(clean_output("stale text\r\u{1b}[Kshort\n"), "short");
+        // An OSC hyperlink wrapper contributes no characters of its own.
+        assert_eq!(
+            clean_output("\u{1b}]8;;https://example.com\u{7}link\u{1b}]8;;\u{7}\n"),
+            "link"
+        );
+    }
+
+    #[test]
+    fn clean_output_leaves_plain_lines_and_drops_blank_ones() {
+        assert_eq!(
+            clean_output("added 1 package\n\nfound 0 vulnerabilities\n"),
+            "added 1 package\nfound 0 vulnerabilities"
+        );
+        assert_eq!(clean_output(""), "");
+        assert_eq!(clean_output("\u{1b}[31m\u{1b}[0m"), "");
+    }
+
+    #[test]
     fn tail_chars_respects_utf8_boundaries() {
         assert_eq!(tail_chars("kısa", 100), "kısa");
         assert_eq!(tail_chars("ğüşiöç", 3), "iöç");

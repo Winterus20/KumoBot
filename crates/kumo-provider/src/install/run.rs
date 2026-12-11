@@ -187,11 +187,119 @@ struct RunFailure {
 }
 
 fn join_output(output: &std::process::Output) -> String {
-    format!(
+    clean_output(&format!(
         "{}{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
-    )
+    ))
+}
+
+/// Turn raw installer subprocess output into displayable log text.
+///
+/// Installers such as `opencode upgrade` assume a terminal even when piped:
+/// they emit ANSI styling/cursor sequences and redraw a spinner with `\r`
+/// hundreds of times. Echoed verbatim into the UI that becomes pages of
+/// `ESC[999D... Upgrading...` noise, so replay the stream the way a terminal
+/// would: strip escape sequences, let `\r` rewind and overwrite the current
+/// line, honour erase-in-line (`ESC[K`) and cursor-left (`ESC[...D`), and
+/// keep only the final frame of each line. Blank and consecutively repeated
+/// lines are dropped -- this text is a short tail shown in the UI, not a log
+/// archive.
+pub(crate) fn clean_output(raw: &str) -> String {
+    fn commit(lines: &mut Vec<String>, buf: &[char]) {
+        let line: String = buf.iter().collect();
+        let line = line.trim_end();
+        if !line.is_empty() && lines.last().map(String::as_str) != Some(line) {
+            lines.push(line.to_string());
+        }
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let mut buf: Vec<char> = Vec::new();
+    let mut cursor = 0usize;
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => match chars.next() {
+                Some('[') => {
+                    // CSI: parameter/intermediate bytes (0x20-0x3F) up to a
+                    // final byte (0x40-0x7E). Only the cursor/erase finals
+                    // below change the line buffer; the rest (colour, cursor
+                    // show/hide, ...) are simply dropped.
+                    let mut param = String::new();
+                    let mut final_byte = None;
+                    for ch in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&ch) {
+                            final_byte = Some(ch);
+                            break;
+                        }
+                        if ch.is_ascii_digit() {
+                            param.push(ch);
+                        }
+                    }
+                    match final_byte {
+                        Some('K') => buf.truncate(cursor),
+                        Some('J') if param == "2" => {
+                            buf.clear();
+                            cursor = 0;
+                        }
+                        Some('D') => {
+                            let n = param.parse::<usize>().unwrap_or(1).max(1);
+                            cursor = cursor.saturating_sub(n);
+                        }
+                        Some('C') => {
+                            let n = param.parse::<usize>().unwrap_or(1).max(1);
+                            cursor = (cursor + n).min(buf.len());
+                        }
+                        _ => {}
+                    }
+                }
+                Some(']') => {
+                    // OSC: runs until BEL or ST (ESC \\).
+                    let mut esc = false;
+                    for ch in chars.by_ref() {
+                        if ch == '\u{7}' || (esc && ch == '\\') {
+                            break;
+                        }
+                        esc = ch == '\u{1b}';
+                    }
+                }
+                Some('P' | 'X' | '^' | '_') => {
+                    // DCS/SOS/PM/APC string sequences: run until ST.
+                    let mut esc = false;
+                    for ch in chars.by_ref() {
+                        if esc && ch == '\\' {
+                            break;
+                        }
+                        esc = ch == '\u{1b}';
+                    }
+                }
+                Some('(' | ')' | '*' | '+' | '-' | '.' | '/') => {
+                    // Charset designation: ESC + intermediate + one final char.
+                    chars.next();
+                }
+                Some(_) | None => {}
+            },
+            '\r' => cursor = 0,
+            '\n' => {
+                commit(&mut lines, &buf);
+                buf.clear();
+                cursor = 0;
+            }
+            '\u{8}' => cursor = cursor.saturating_sub(1),
+            c if c.is_control() => {}
+            c => {
+                if cursor < buf.len() {
+                    buf[cursor] = c;
+                } else {
+                    buf.push(c);
+                }
+                cursor += 1;
+            }
+        }
+    }
+    commit(&mut lines, &buf);
+    lines.join("\n")
 }
 
 /// Run a CLI self-upgrade ([binary, upgrade]) and report whether it exited
