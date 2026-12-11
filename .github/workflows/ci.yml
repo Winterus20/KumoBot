@@ -46,7 +46,7 @@ jobs:
       drift: ${{ steps.calc.outputs.drift }}
       wasm: ${{ steps.calc.outputs.wasm }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
@@ -97,7 +97,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # Native deps for the Rune desktop crates (winit/xkbcommon/wayland
       # build scripts probe these via pkg-config even for `cargo check`).
@@ -172,7 +172,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install Rust (stable, wasm32 target)
         uses: dtolnay/rust-toolchain@stable
