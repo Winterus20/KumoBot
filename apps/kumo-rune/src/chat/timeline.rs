@@ -16,8 +16,9 @@ pub(super) fn timeline(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme, main_width
     //
     // The chat column is the most prominent surface in the window, so the pane
     // itself (chat-main, `surface`) carries the whole area between the header and
-    // the composer. The reading measure (1080 pt, CHAT_MEASURE) is kept by the width of the
-    // column inside it - alignment, not a different fill: at this width the text
+    // the composer. The reading measure (1080 pt, CHAT_MEASURE) is kept by a centered
+    // per-row box inside the full-width viewport - alignment, not a different
+    // fill: at this width the text
     // line runs ~150 characters and nothing draws an edge around it.
     // The fill is one flat `theme.surface` - the soft vertical falloff
     // (`chat_falloff`) was removed on visual review: it darkened the lower half
@@ -41,13 +42,15 @@ pub(super) fn timeline(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme, main_width
         .child(
             col()
                 .key("timeline-list")
-                .w(measure_w)
+                .w_full()
                 .h_full()
                 .min_h(0.0)
-                // Slice 3+4: the reading measure loses 344 pt when the panel opens. Take
-                // the width the column lands at in that frame so the words wrap once and
-                // the whole column glides, instead of re-wrapping on every frame.
-                .hold_landing_width()
+                // Slice 3+4: the reading measure loses 344 pt when the panel opens. The
+                // per-row measure box below holds its landing width so the words
+                // wrap once and the whole column glides, instead of re-wrapping
+                // on every frame. The viewport itself is full pane width
+                // (2026-12-11): wheel over the wells beside the measure
+                // scrolls again, instead of landing on the inert wrap row.
                 .shrink()
                 .scroll(ScrollSpec::stick_bottom())
                 // Short transcripts sit at the bottom (the newest message meets
@@ -68,7 +71,21 @@ pub(super) fn timeline(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme, main_width
                             88.0,
                             |st: &AppState, i: usize| std::borrow::Cow::Owned(st.timeline[i].key(st)),
                             move |st: &AppState, i: usize| {
-                                render_item(st, &kit2, &theme2, &st.timeline[i], content_w)
+                                // Per-row measure box, centered in the full-width
+                                // viewport: rows keep their exact geometry, the
+                                // wells beside them stay inside the scroll area.
+                                row()
+                                    .w_full()
+                                    .center()
+                                    .child(
+                                        el().w(content_w).hold_landing_width().child(render_item(
+                                            st,
+                                            &kit2,
+                                            &theme2,
+                                            &st.timeline[i],
+                                            content_w,
+                                        )),
+                                    )
                             },
                         )
                         .virtual_rows_version(s.timeline_version),
