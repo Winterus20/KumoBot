@@ -35,13 +35,15 @@ class PlanDeletionsTests(unittest.TestCase):
     def ids(self, caches, **kwargs):
         return {c["id"] for c, _ in prune_caches.plan_deletions(caches, NOW, **kwargs)}
 
-    def test_keeps_newest_two_per_family(self):
+    def test_keeps_newest_one_per_family(self):
+        # Workspace snapshots are multi-GB; keeping two per family
+        # can exhaust the 10 GB repo cache on its own.
         caches = [
             make(1, rust_key("workspace", "new"), 0.1),
             make(2, rust_key("workspace", "mid"), 2),
             make(3, rust_key("workspace", "old"), 3),
         ]
-        self.assertEqual(self.ids(caches), {3})
+        self.assertEqual(self.ids(caches), {2, 3})
 
     def test_recent_superseded_is_protected(self):
         # Outside the newest two but accessed 1 hour ago: never delete.
@@ -59,9 +61,9 @@ class PlanDeletionsTests(unittest.TestCase):
             make(3, rust_key("wasm32-wasm", "new"), 0.1),
             make(4, rust_key("wasm32-wasm", "old"), 2),
         ]
-        # Both families have <=2 entries; nothing is superseded, and
-        # 2 days is below the 7-day age sweep.
-        self.assertEqual(self.ids(caches), set())
+        # Each family keeps only its newest entry; the 2-day-old
+        # ones are superseded (but below the 7-day age sweep).
+        self.assertEqual(self.ids(caches), {2, 4})
 
     def test_age_sweep_rust(self):
         caches = [
@@ -69,10 +71,9 @@ class PlanDeletionsTests(unittest.TestCase):
             make(2, rust_key("workspace", "mid"), 2),
             make(3, rust_key("workspace", "fresh"), 0.1),
         ]
-        # Only the 8-day-old entry goes: it is both beyond the newest
-        # two and past the 7-day sweep; the 2-day-old one is still
-        # the second-newest snapshot, so it is kept.
-        self.assertEqual(self.ids(caches), {1})
+        # The newest (0.1d) is kept; the 2-day and 8-day entries are
+        # both superseded snapshots past the one-day grace.
+        self.assertEqual(self.ids(caches), {1, 2})
 
     def test_sccache_longer_retention(self):
         caches = [

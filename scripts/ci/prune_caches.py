@@ -55,7 +55,7 @@ def cache_family(key):
     return key.split("/")[0].split("-")[0]
 
 
-def plan_deletions(caches, now, *, keep_per_family=2, max_unused_days=7,
+def plan_deletions(caches, now, *, keep_per_family=1, max_unused_days=7,
                    sccache_max_unused_days=14, min_age_hours=24):
     """Return [(cache, reason), ...] to delete. Pure; no I/O."""
     if now.tzinfo is None:
@@ -133,7 +133,7 @@ def main(argv=None):
                         help="OWNER/REPO (default: GITHUB_REPOSITORY env)")
     parser.add_argument("--apply", action="store_true",
                         help="actually delete (default: dry-run, print plan)")
-    parser.add_argument("--keep-per-family", type=int, default=2)
+    parser.add_argument("--keep-per-family", type=int, default=1)
     parser.add_argument("--max-unused-days", type=int, default=7)
     parser.add_argument("--sccache-max-unused-days", type=int, default=14)
     args = parser.parse_args(argv)
