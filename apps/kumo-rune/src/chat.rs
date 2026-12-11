@@ -31,13 +31,16 @@ pub use timeline::markdown_el;
 use right_panel::right_panel;
 use timeline::timeline;
 
-/// Reading measure: the reading sheet is at most 600 pt wide, centered.
+/// Reading measure: the reading sheet is at most 760 pt wide, centered -
+/// the value DESIGN section 5 and design/spec.md section 2 document.
 ///
-/// 760 pt was a ~100-character line at the old 14 pt body; the typographic rule
-/// for a 15 pt sans is under ~80 characters, so the sheet narrows to 600 pt
-/// (~83 characters) and the space it gives up becomes the well that lets the
-/// sheet read as a layer instead of as a wall of colour (K2).
-pub const READING_MEASURE: f32 = 600.0;
+/// It briefly narrowed to 600 pt on a ~80-character argument, but on a
+/// 1920 pt window (1584 pt pane after rail + bot list) that left ~492 pt
+/// wells on both sides and the conversation read as a narrow strip in a
+/// void (user screenshot feedback, 2026-12-11). 760 pt is the documented
+/// ceiling: long enough to fill the sheet on wide panes, still bounded so
+/// lines stay readable. Narrow windows clamp via reading_width.
+pub const READING_MEASURE: f32 = 760.0;
 // The available width is NOT derived here any more: `view()` (lib.rs) reads
 // `cx.window_size()` — shipped by the pinned Rune rev cb9bbfa
 // (runtime/cx/window.rs `Cx::window_size`, whose doc example is literally
