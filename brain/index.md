@@ -115,6 +115,7 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. Oturum başında [state.
 | Tarih | Başlık | Özet |
 | :--- | :--- | :--- |
 | [2026-12-11](log/2026-12-11-github-commit-politikasi.md) | GitHub Politikası: Yalnız Commit Otomatik | Kullanıcı isteğiyle: yerel commit sormadan atılır, diğer GitHub işlemleri (push/PR/merge/tag/release, Dependabot kararı) her oturum sonunda tek soruda sorulur; repo otomasyonları onaylı akışta kalır. |
+| [2026-12-11](log/2026-12-11-avatar-happy-gaze.md) | Mutlu Yüzde de Bakışı Uyguluyor | Bakış payı (1-arc) mutlu yayda sıfırlanıyordu; artık arc*0.45 ile %55 güçle uygulanıyor, gövde dönüşü de mutlu yüzde çalışıyor. |
 | [2026-12-11](log/2026-12-11-avatar-eye-fix.md) | Çift Göz Dönüşümü Kaldırıldı | Gövde El yaw ile dönerken iç göz dönüşümü (büyük gezinti + uzak göz daralması) garip görünüyordu; gözler gövde dönüşüne bindi, içeride hafif paralaks. |
 | [2026-12-11](log/2026-12-11-avatar-eye-turn.md) | Gözler de Bakış Yönüne Dönüyor | Göz gezintisi 9.0/5.5, bakış payı 0.85, uzak göz daralması/yakın göz genişlemesi ile 3D dönüş hissi. |
 | [2026-12-11](log/2026-12-11-avatar-exact-gaze.md) | Tam İmleç Bakışı + Görünüm Önizlemesi Takibi | Reach 1.25× boyut (köşe imleci köşeye bakışı üretir); appearance_bot_id takipçi koşulu + önizleme pointer handler'ı. |

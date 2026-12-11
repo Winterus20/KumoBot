@@ -288,12 +288,14 @@ pub fn compute_pose(input: &PoseInput) -> Pose {
         }
     }
     pose.lift = finite_or(pose.lift, 0.0).max(0.0);
-    // Look target wins over idle motion (vendor statePose tail). Happy arcs stay put.
+    // Look target wins over idle motion (vendor statePose tail).
+    // Happy arcs follow at reduced strength (user-verified: a happy
+    // face that never looks at the pointer reads frozen).
     if let Some((gx, gy, weight)) = input.gaze {
         let w = clamp01(weight);
         if w > 0.0 {
             let share = if reduced { 1.0 } else { LOOK_EYES };
-            let follow = w * (1.0 - pose.eyes.arc);
+            let follow = w * (1.0 - pose.eyes.arc * 0.45);
             pose.gaze_x = mix(pose.gaze_x, gx.clamp(-1.0, 1.0) * share, follow);
             pose.gaze_y = mix(pose.gaze_y, gy.clamp(-1.0, 1.0) * share, follow);
         }
@@ -349,6 +351,15 @@ mod tests {
         i.gaze = Some((1.0, 0.0, 1.0));
         let p = compute_pose(&i);
         assert!((p.gaze_x - 0.7).abs() < 1e-6, "gaze_x={}", p.gaze_x);
+    }
+    #[test]
+    fn happy_arcs_follow_gaze_partially() {
+        let mut i = input(AvatarState::Idle, AvatarMood::Happy);
+        i.gaze = Some((1.0, 0.5, 1.0));
+        let p = compute_pose(&i);
+        assert_eq!(p.eyes.arc, 1.0);
+        assert!(p.gaze_x > 0.3 && p.gaze_x < 0.5, "happy gaze follows partially: {}", p.gaze_x);
+        assert!(p.gaze_y > 0.15, "happy gaze_y follows: {}", p.gaze_y);
     }
     #[test]
     fn deterministic() {
