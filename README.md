@@ -17,12 +17,14 @@
 </p>
 
 <p align="center">
-  <strong>Durum:</strong> v0.1.0 geliştirme sürümü · Güncel durum için <a href="./brain/state.md">brain/state.md</a>
+  <strong>Durum:</strong> pre-alpha — yoğun geliştirme altında (API'ler ve sözleşmeler değişebilir) · Güncel durum için <a href="./brain/state.md">brain/state.md</a>
 </p>
 
 ---
 
 KumoBot; arka planda sürekli çalışan, çoklu bot kadrosunu yöneten ve tamamen **kendi donanımınızda** (PC veya VPS) koşan kişisel bir ajan platformudur. Çekirdek ince bir Rust daemon'undan (`kumod`) oluşur; arayüz aynı görünümleri native masaüstünde ve tarayıcıda (wasm32) sunar; özellikler gömülü Luau eklentileri ve standart MCP/ACP kapısıyla genişletilir. Hiçbir bulut hesabına, aboneliğe veya platform kilidine bağımlı değildir.
+
+> **Uyarı — pre-alpha:** KumoBot henüz alpha sürümünde değildir ve şu anda ağır geliştirme altındadır. Kırıcı değişiklikler, SQLite şema/sözleşme değişimleri ve veri biçimi değişiklikleri beklenmelidir; yedek almadan kullanmayın ve üretim iş yükü için kullanmayın.
 
 ## İçindekiler
 

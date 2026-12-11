@@ -2,7 +2,7 @@
 
 Tüm ajanlar için tek bağlayıcı kural kaynağıdır. Uzun vadeli hafıza `brain/` altında yaşar; ayrıntılar burada tekrarlanmaz.
 
-**Proje Aşaması:** v0.1 MVP çekirdeği (`9181464`) üzerine çoklu-provider kataloğu, modüler crate yapısı (2026-12-09) ve native Rune geçişi (2026-12-10) uygulandı; güncel durum için [brain/state.md](brain/state.md) esas alınır.
+**Proje Aşaması:** v0.1 MVP çekirdeği (`9181464`) üzerine çoklu-provider kataloğu, modüler crate yapısı (2026-12-09) ve native Rune geçişi (2026-12-10) uygulandı; uygulama **pre-alpha** düzeyindedir (henüz alpha değil, ağır geliştirme altında, kararlılık garantisi yok); güncel durum için [brain/state.md](brain/state.md) esas alınır.
 
 ## Oturum Başı Okuma Rotası (30 sn)
 1. [brain/state.md](brain/state.md) — aktif faz, doğrulama durumu, açık kararlar.
