@@ -366,7 +366,7 @@ fn bot_button(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
         .shrink_by(0.0)
         .radius(radius::CARD)
         .fill(if selected {
-            with_alpha(ident, 0.18)
+            with_alpha(ident, 0.12)
         } else {
             with_alpha(theme.text, 0.0)
         })
@@ -379,7 +379,7 @@ fn bot_button(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
         .on_secondary_press(bot_secondary(bot.id.clone()))
         .child(avatar_wrap(bot, s, theme, BOT_AVATAR));
     if selected {
-        btn = btn.border(1.0, with_alpha(ident, 0.45));
+        btn = btn.border(1.0, with_alpha(ident, 0.22));
     }
     btn
 }
@@ -514,14 +514,17 @@ fn render_collapsed(s: &AppState, theme: &UiTheme, width: f32, win_w: f32) -> El
         .child(resize_handle(s, theme, win_w))
 }
 
-/// Expanded-layout selected-bot card (Grok/MausBot screenshots): big
-/// avatar, name under it, centered in a rounded identity-washed tile.
-/// Same bot-{id} key and press/menu semantics as every other bot entry;
-/// it replaces the selected bot's row (never both at once).
+/// Expanded-layout main-bot card (Grok/MausBot screenshots): big avatar
+/// and name, usually plain on the rail surface. Only when this bot is
+/// the active selection does it get a faint wash/hairline, so the pinned
+/// main bot never looks selected while another bot is active. Same
+/// bot-{id} key and press/menu semantics as every other bot entry; it
+/// replaces the main bot's row (never both at once).
 fn bot_card(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
     let (ident, _ink) = bot_list::bot_identity_pair(bot);
+    let selected = s.selected_bot.as_deref() == Some(bot.id.as_str());
     let wrap = avatar_wrap(bot, s, theme, CARD_AVATAR);
-    el()
+    let mut card = el()
         .key(format!("bot-{}", bot.id))
         .role("button")
         .label(bot.name.clone())
@@ -534,8 +537,11 @@ fn bot_card(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
         .max_w(168.0)
         .shrink_by(0.0)
         .radius(radius::CARD)
-        .fill(with_alpha(ident, 0.18))
-        .border(1.0, with_alpha(ident, 0.45))
+        .fill(if selected {
+            with_alpha(ident, 0.08)
+        } else {
+            with_alpha(theme.text, 0.0)
+        })
         .focus_ring(FOCUS_RING_WIDTH, -FOCUS_RING_OFFSET, theme.focus_ring)
         .transition(Transition::opacity().springs(mot::pair(mot::settle())))
         .hover(theme.hover_fill)
@@ -553,7 +559,11 @@ fn bot_card(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
                         .center()
                         .child(text(bot.name.clone()).font(ts::TITLE).color(theme.text).truncate()),
                 ),
-        )
+        );
+    if selected {
+        card = card.border(1.0, with_alpha(ident, 0.18));
+    }
+    card
 }
 
 /// Expanded-layout bot row (the pre-merge bot-list row, compacted):
@@ -758,8 +768,7 @@ fn render_expanded(s: &AppState, kit: &Kit, theme: &UiTheme, width: f32, win_w: 
         );
     if let Some(bot) = card_bot {
         out = out
-            .child(el().w_full().center().child(bot_card(bot, s, theme)))
-            .child(divider(theme));
+            .child(el().w_full().center().child(bot_card(bot, s, theme)));
     }
     out = out.child(
         col()
