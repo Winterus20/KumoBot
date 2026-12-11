@@ -1,0 +1,67 @@
+# Release Drafter: maintains the draft release for the next pre-alpha
+# tag from merged PR titles (autolabeled below). When a version tag is
+# pushed, .github/workflows/release.yml builds assets and publishes
+# this draft (see its publish step). Pre-alpha numbering: the last
+# numeric component ($NEXT_PATCH on v0.1.0-pre-alpha.N) is the counter.
+name-template: 'v0.1.0-pre-alpha.$NEXT_PATCH'
+tag-template: 'v0.1.0-pre-alpha.$NEXT_PATCH'
+version-resolver:
+  major:
+    labels: ['major', 'breaking']
+  minor:
+    labels: ['minor', 'feature']
+  patch:
+    labels: ['patch', 'fix', 'refactor', 'documentation', 'maintenance']
+  default: patch
+
+categories:
+  - title: 'Features'
+    labels: ['feature']
+  - title: 'Bug Fixes'
+    labels: ['fix']
+  - title: 'Refactor'
+    labels: ['refactor']
+  - title: 'Documentation'
+    labels: ['documentation']
+  - title: 'Maintenance'
+    labels: ['maintenance']
+
+exclude-paths:
+  - '*.md'
+  - 'LICENSE'
+  - 'brain/**'
+  - 'docs/**'
+  - 'rune-docs/**'
+
+autolabeler:
+  - label: 'feature'
+    title:
+      - '^feat(\(.+\))?!?:'
+  - label: 'fix'
+    title:
+      - '^fix(\(.+\))?!?:'
+  - label: 'refactor'
+    title:
+      - '^refactor(\(.+\))?!?:'
+  - label: 'documentation'
+    title:
+      - '^docs(\(.+\))?!?:'
+  - label: 'maintenance'
+    title:
+      - '^ci(\(.+\))?!?:'
+      - '^chore(\(.+\))?!?:'
+  - label: 'breaking'
+    title:
+      - '^\w+(\(.+\))?!:'
+
+change-template: '- $TITLE @$AUTHOR (#$NUMBER)'
+
+template: |
+  ## Neler değişti
+
+  $CHANGES
+
+  ## Doğrulama
+
+  - CI: bu sürümün PR koşuları yeşil.
+  - Sürüm politikası: AGENTS.md (Sürümleme).
