@@ -63,7 +63,7 @@ Dikey ikon rayı, pencerenin en solunda, Mica malzemenin üzerinde durur. Üstte
 - Üstte arama alanı: solda arama ikonu, yer tutucu metni örnek kalıpla biter ("Bot ara…"). Arama bot adı ve son mesaj metninde çalışır; sonuçsuz durumda tek satır boş durum ve "Aramayı temizle" düğmesi görünür.
 - Arama altında birincil "Yeni sohbet" hapı tam genişliktedir.
 - Bölüm başlıkları küçük ve sessizdir: "Botlar" ve "Araçlar". Başlıklar süs değildir; satırların ait olduğu grubu söyler.
-- Bot satırı tek satırlıdır ve 64px yüksekliktedir: solda 52px canlı avatar kabı ve ortada bot adı (yarı kalın, tek satır kesme); sağda varsa onay rozeti. Son mesaj önizlemesi ve saat gösterilmez (kullanıcı kararı 2026-12-11).
+- Bot satırı tek satırlıdır ve 64px yüksekliktedir: solda 52px canlı avatar kabı ve ortada bot adı (yarı kalın, tek satır kesme); sağda varsa onay rozeti. Son mesaj önizlemesi ve saat bot adının altında ikincil satırda gösterilir (görsel yenileme 2026-12-11; name-only kararı bu tarihte supersede edildi).
 - Çalışmakta olan botun satırında avatar kabının yanında küçük çalışan göstergesi görünür. Renk tek başına durum bildirmez; göstergenin yanında metin karşılığı da satır önizlemesinde yer tutar.
 - Botun altında thread satırları girintili durur: "Ana" rozetli ana konuşma ve yan sohbet satırları. Seçili thread aynı seçili dolgusunu alır.
 - Satır eylemleri: temizle, ikon düğmesiyle açılır ve her zaman onay ister. Doğrudan silme yoktur; onay küçük bir diyalog kartında, yıkıcı düğme danger rengiyle ve fiili açık yazar ("Konuşmayı temizle").
@@ -82,8 +82,8 @@ Sohbetin gövdesi sanallaştırılmış bir listedir. Uzun listede yalnız gör�
 
 Satır türleri:
 
-1. Kullanıcı mesajı: sağa hizalı, en fazla kolon genişliğinin yüzde 72'si, inset dolgulu balon. Uzun metin balon içinde sarılır, taşmaz.
-2. Asistan cevabı: balonsuz akan metin. Avatar oluğu yalnız grubun ilk satırında görünür; aynı göndericinin 5 dakika içindeki ardışık mesajları tek grup sayılır ve avatar ile zaman tekrarlanmaz.
+1. Kullanıcı mesajı: sağa hizalı, en fazla kolon genişliğinin yüzde 85'i, botun kimlik renginde dolu balon (mürekkep kontrastla seçilir; koyu gövde koyulaştırılabilir). Uzun metin balon içinde sarılır, taşmaz.
+2. Asistan cevabı: final metin raised blokta; düşünme/araç izi balonsuz üstte akar. Avatar oluğu yalnız grubun ilk satırında görünür; aynı göndericinin 5 dakika içindeki ardışık mesajları tek grup sayılır ve avatar ile zaman tekrarlanmaz.
 3. Gün ayırıcıları: 1 saatten uzun boşluklarda ve gün geçişinde ortalanmış, sessiz, küçük metin satırı.
 4. Worked for… satırı: asistan cevabının üstünde katlanabilir tek satır. İçinde süre ve özet durur ("12 sn çalıştı"). Açılınca araç çağrılarının listesi görünür. Ara iş gürültüsü konuşmanın ana akışına dökülmez; MausBot ve Grok Bot'taki katlama deseninin karşılığıdır.
 5. Araç çağrı satırı: tek satır, küçük mono metin: fiil, hedef ve durum ikonu. Tekrarlanan çağrılar tek grup satırında toplanır. Açılan satırda çıktı inset mono blokta gösterilir; çıktının ilk bölümü kısaltılır, gerisi "Devamını göster" ile açılır. Varsayılan görünüm temiz sohbettir; araç dökümü kendiliğinden konuşmayı kirletmez.

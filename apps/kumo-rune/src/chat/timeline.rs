@@ -81,7 +81,7 @@ fn empty_state(s: &AppState, theme: &UiTheme) -> El {
     // comes from the worker, not from input: declared CUT (a new sentence, no roll) and
     // STEP (the box takes the new words' width in that frame, and lands at once even
     // under `--prefer reduce-motion`).
-    let sentence = |t: &'static str| {
+    let sentence = |t: String| {
         text(t)
             .font(ts::BODY)
             .color(theme.text_secondary)
@@ -99,11 +99,11 @@ fn empty_state(s: &AppState, theme: &UiTheme) -> El {
         .motion_intent(MotionIntent::CUT | MotionIntent::STEP);
     if let Some(p) = s.selected_bot_profile() {
         inner = inner.child(avatar_slot(p, s, theme, 64.0));
-        inner = inner.child(sentence("Bu bota bir görev verin…"));
+        inner = inner.child(sentence(format!("Merhaba, ben {} — bir görev verin…", p.name)));
     } else if s.connection == ConnectionStatus::Connecting {
-        inner = inner.child(sentence("Bağlanıyor…"));
+        inner = inner.child(sentence("Bağlanıyor…".to_string()));
     } else {
-        inner = inner.child(sentence("Henüz bot yok."));
+        inner = inner.child(sentence("Henüz bot yok.".to_string()));
     }
     row()
         .key("timeline-empty")
@@ -121,14 +121,18 @@ fn render_item(s: &AppState, kit: &Kit, theme: &UiTheme, item: &TimelineItem, co
             .w_full()
             .center()
             .child(text(day.clone()).font(ts::CAPTION).color(theme.text_faint)),
-        TimelineItem::User(i) => user_row(theme, &s.messages[*i], content_w),
+        TimelineItem::User(i) => {
+            let (fill, ink) = s.selected_bot_profile().map(crate::bot_list::bot_identity_pair)
+                .unwrap_or((theme.accent, theme.accent_fg));
+            user_row(&s.messages[*i], content_w, fill, ink)
+        }
         TimelineItem::Assistant(i) => assistant_row(s, kit, theme, &s.messages[*i]),
         TimelineItem::Worked(i) => worked_row(s, theme, &s.messages[*i]),
         TimelineItem::Approval(i) => approval_card::render(s, kit, theme, &s.approvals[*i], content_w),
     }
 }
 
-fn user_row(theme: &UiTheme, m: &ChatMsg, content_w: f32) -> El {
+fn user_row(m: &ChatMsg, content_w: f32, bubble_fill: rune::Color, bubble_ink: rune::Color) -> El {
     // Bubble cap: 85% of the real content width. Without max_w/min_w(0) the
     // column took the text's unwrapped intrinsic width (450pt at 412pt
     // window, right edge 526) and `.wrap()` never engaged; the cap makes
@@ -139,7 +143,7 @@ fn user_row(theme: &UiTheme, m: &ChatMsg, content_w: f32) -> El {
         bubble_body = bubble_body.child(
             text(m.text.clone())
                 .font(ts::BODY)
-                .color(theme.text)
+                .color(bubble_ink)
                 .min_w(0.0)
                 .wrap(),
         );
@@ -156,11 +160,11 @@ fn user_row(theme: &UiTheme, m: &ChatMsg, content_w: f32) -> El {
                 .min_w(0.0)
                 .gap(6.0)
                 .center_y()
-                .child(icon(&crate::icons::PLUS, 12.0).color(theme.text_secondary))
+                .child(icon(&crate::icons::PLUS, 12.0).color(with_alpha(bubble_ink, 0.8)))
                 .child(
                     text(label)
                         .font(ts::CAPTION)
-                        .color(theme.text_secondary)
+                        .color(with_alpha(bubble_ink, 0.8))
                         .min_w(0.0)
                         .truncate(),
                 ),
@@ -175,23 +179,24 @@ fn user_row(theme: &UiTheme, m: &ChatMsg, content_w: f32) -> El {
                 .key(format!("bubble-{}", m.id))
                 .min_w(0.0)
                 .max_w(bubble_max)
-                .px(12.0)
-                .py(8.0)
+                .px(14.0)
+                .py(10.0)
                 .radius(radius::CARD)
-                // The user's own voice: an accent wash over the surface (measured
-                // 2.4:1 against it; N3 needs 1.35). It used to be the canvas
-                // itself, i.e. a black bubble on the page.
-                .fill(theme.bubble_fill())
-                .border(1.0, with_alpha(theme.accent, 0.35))
+                // The user's own voice in the bot's saturated identity ground
+                // (visual refresh 2026-12-11; the pair clears 4.5:1 by
+                // construction in avatar::color::identity_pair). The border
+                // carries the fill colour so the metric box is unchanged.
+                .fill(bubble_fill)
+                .border(1.0, bubble_fill)
                 .child(bubble_body),
         )
 }
 
 /// The single markdown rendering line shared by chat rows and SDUI
 /// `UiBlock::Markdown` blocks (sdui.rs), so both surfaces render identically.
-pub fn markdown_el(content: &str, kit: &Kit, streaming: bool) -> El {
+pub fn markdown_el(content: &str, kit: &Kit, theme: &UiTheme, streaming: bool) -> El {
     Markdown::new(content.to_string())
-        .style(markdown_style(kit))
+        .style(markdown_style(kit, theme))
         .streaming(streaming)
         .selectable(true)
         .build(kit)
@@ -201,13 +206,25 @@ pub fn markdown_el(content: &str, kit: &Kit, streaming: bool) -> El {
 /// scale but pins a 22.4 pt line, which would add a sixth line height. Body 15/20
 /// and the headings on the doc/title steps keep a rendered message on the same
 /// five sizes and five line heights as the rest of the window.
-fn markdown_style(kit: &Kit) -> MarkdownStyle {
+fn markdown_style(kit: &Kit, theme: &UiTheme) -> MarkdownStyle {
+    // Tables ride the prose instead of reading as a framed pano: no outer
+    // outline, no filled header band (the header fill is the chat surface
+    // itself), hairline row rules only, and a little more air per cell.
+    // (Visual refresh 2026-12-11: the kit defaults drew outline + band +
+    // rules in one tone, which is what made a test-report table dominate
+    // the first-screen impression.)
     MarkdownStyle::from_kit(kit)
         .body_font(ts::BODY)
         .heading_font(1, ts::DOC)
         .heading_font(2, ts::DOC)
         .heading_font(3, ts::TITLE)
         .heading_font(4, ts::TITLE)
+        .table_outline(None)
+        .table_rules(theme.separator)
+        .table_header_fill(theme.surface)
+        .table_header_text(theme.text_secondary)
+        .table_header_weight(600.0)
+        .table_cell_padding(12.0, 7.0)
 }
 
 fn assistant_row(s: &AppState, kit: &Kit, theme: &UiTheme, m: &ChatMsg) -> El {
@@ -252,16 +269,16 @@ fn assistant_row(s: &AppState, kit: &Kit, theme: &UiTheme, m: &ChatMsg) -> El {
                     break;
                 }
             }
-            body = body.child(thinking_block(
+            body = body.child(thinking_block(ThinkingBlock {
                 s,
                 theme,
                 m,
-                start,
-                &think_text,
-                &tools,
-                &tool_idx_of,
-                i >= segs.len(),
-            ));
+                seg_idx: start,
+                think_text: &think_text,
+                tools: &tools,
+                tool_idx_of: &tool_idx_of,
+                is_last: i >= segs.len(),
+            }));
         } else if let Some(tool) = regular_tool_of(&segs[i]) {
             let start = i;
 
@@ -299,7 +316,12 @@ fn assistant_row(s: &AppState, kit: &Kit, theme: &UiTheme, m: &ChatMsg) -> El {
                         .key(format!("text-{}-{i}", m.id))
                         .w_full()
                         .min_w(0.0)
-                        .child(markdown_el(t, kit, m.streaming)),
+                        .radius(radius::CARD)
+                        .fill(theme.raised)
+                        .border(1.0, theme.separator)
+                        .px(14.0)
+                        .py(12.0)
+                        .child(markdown_el(t, kit, theme, m.streaming)),
                 );
             }
             i += 1;
@@ -332,17 +354,24 @@ fn assistant_row(s: &AppState, kit: &Kit, theme: &UiTheme, m: &ChatMsg) -> El {
                         .key(format!("text-{}-extra", m.id))
                         .w_full()
                         .min_w(0.0)
-                        .child(markdown_el(suffix, kit, m.streaming)),
+                        .radius(radius::CARD)
+                        .fill(theme.raised)
+                        .border(1.0, theme.separator)
+                        .px(14.0)
+                        .py(12.0)
+                        .child(markdown_el(suffix, kit, theme, m.streaming)),
                 );
             }
         }
     }
     if m.streaming {
+        let ident_fill = s.selected_bot_profile().map(|p| crate::bot_list::bot_identity_pair(p).0)
+            .unwrap_or(theme.accent);
         body = body.child(
             row()
                 .gap(8.0)
                 .center_y()
-                .child(el().w(28.0).h(3.0).radius(radius::ROW).fill(theme.accent))
+                .child(el().w(28.0).h(3.0).radius(radius::ROW).fill(ident_fill))
                 .child(text("yazıyor…").font(ts::CAPTION).color(theme.text_faint)),
         );
     }
@@ -398,12 +427,12 @@ pub(super) fn thinking_label(
     open: bool,
 ) -> String {
     let arrow = if open { "▾" } else { "▸" };
-    let mut label = format!("{arrow} Düşünme");
+    // Verb tense carries the state (running -> running, done -> ran); the
+    // count and the error tally ride after it. The block itself is the
+    // collapsed trace, so the one visible line reads like a sentence.
+    let mut label = format!("{arrow} {}", if any_running { "Çalışıyor" } else { "Çalıştı" });
     if tool_count > 0 {
-        label.push_str(&format!(" · {tool_count} araç çağrısı"));
-    }
-    if any_running {
-        label.push_str(" · çalışıyor");
+        label.push_str(&format!(" · {tool_count} araç"));
     }
     if error_count > 0 {
         label.push_str(&format!(" · {error_count} hata"));
@@ -418,12 +447,9 @@ pub(super) fn thinking_accessible(
     any_running: bool,
     error_count: usize,
 ) -> String {
-    let mut label = String::from("Düşünme");
+    let mut label = String::from(if any_running { "Çalışıyor" } else { "Çalıştı" });
     if tool_count > 0 {
         label.push_str(&format!(", {tool_count} araç çağrısı"));
-    }
-    if any_running {
-        label.push_str(", çalışıyor");
     }
     if error_count > 0 {
         label.push_str(&format!(", {error_count} hatalı"));
@@ -588,16 +614,24 @@ fn legacy_segments(m: &ChatMsg) -> Vec<MsgSegment> {
 /// the compact tool rows. Closing the block hides its tool calls too.
 /// The toggle reuses worked_open / toggle_worked with a "msg:seg" key,
 /// the same mechanism the old group header used.
-fn thinking_block(
-    s: &AppState,
-    theme: &UiTheme,
-    m: &ChatMsg,
+/// One thinking block's render inputs, bundled so the helper stays under
+/// clippy's argument limit without an allow (the segment data plus the two
+/// row-context values the body needs).
+struct ThinkingBlock<'a> {
+    s: &'a AppState,
+    theme: &'a UiTheme,
+    m: &'a ChatMsg,
     seg_idx: usize,
-    think_text: &str,
-    tools: &[(usize, &ToolLine)],
-    tool_idx_of: &[usize],
+    think_text: &'a str,
+    tools: &'a [(usize, &'a ToolLine)],
+    tool_idx_of: &'a [usize],
     is_last: bool,
-) -> El {
+}
+
+fn thinking_block(b: ThinkingBlock<'_>) -> El {
+    let (s, theme, m, seg_idx, think_text, tools, tool_idx_of, is_last) = (
+        b.s, b.theme, b.m, b.seg_idx, b.think_text, b.tools, b.tool_idx_of, b.is_last,
+    );
     let key = format!("{}:{}", m.id, seg_idx);
     let open = s.worked_open.contains(&key);
     let any_running = tools.iter().any(|(_, t)| !t.done) || (m.streaming && is_last);

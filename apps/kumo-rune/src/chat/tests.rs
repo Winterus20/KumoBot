@@ -282,19 +282,19 @@ fn tool_status_thinking_and_worked_words() {
     assert_eq!(tool_status_word(false, false), "çalışıyor");
     assert_eq!(
         thinking_label(3, false, 0, false),
-        "▸ Düşünme · 3 araç çağrısı"
+        "▸ Çalıştı · 3 araç"
     );
     assert_eq!(
         thinking_label(3, false, 0, true),
-        "▾ Düşünme · 3 araç çağrısı"
+        "▾ Çalıştı · 3 araç"
     );
-    assert_eq!(thinking_label(0, false, 0, false), "▸ Düşünme");
+    assert_eq!(thinking_label(0, false, 0, false), "▸ Çalıştı");
     assert_eq!(
         thinking_label(2, true, 1, false),
-        "▸ Düşünme · 2 araç çağrısı · çalışıyor · 1 hata"
+        "▸ Çalışıyor · 2 araç · 1 hata"
     );
-    assert_eq!(thinking_accessible(3, false, 0), "Düşünme, 3 araç çağrısı");
-    assert_eq!(thinking_accessible(0, true, 0), "Düşünme, çalışıyor");
+    assert_eq!(thinking_accessible(3, false, 0), "Çalıştı, 3 araç çağrısı");
+    assert_eq!(thinking_accessible(0, true, 0), "Çalışıyor");
     assert_eq!(worked_summary_label(Some(12), false), "12 sn çalıştı");
     assert_eq!(worked_summary_label(Some(12), true), "çalışıyor");
     assert_eq!(worked_summary_label(None, false), "çalıştı");
@@ -376,7 +376,12 @@ fn tool_status_thinking_and_worked_words() {
 /// tool row with its labelled argument and result sections.
 #[test]
 fn thinking_block_opens_to_rows_with_args_and_result() {
-    let mut rt = runtime();
+    // Taller window than the shared 800 pt harness: with the answer card
+    // (visual refresh 2026-12-11) the expanded block plus stick-to-bottom
+    // scroll can push this header above the fold, and the press-aiming
+    // below needs the header on screen.
+    let mut rt = Runtime::new(AppState::new(), chat_view, (1280.0, 1200.0), Env::new(true, 1.0));
+    rt.frame(1.0 / 60.0);
     rt.update(|s: &mut AppState, _tx| s.load_demo());
     for _ in 0..60 {
         tick(&mut rt);
@@ -683,4 +688,18 @@ fn plain_synthetic_output_renders_no_boxes() {
             .all(|e| e.text.as_deref() != Some("edit [pending]")),
         "raw plain synthetic placeholder reached the tree"
     );
+}
+
+#[test]
+fn human_model_label_speaks_human() {
+    assert_eq!(
+        human_model_label("opencode/muse-ember-1.1-free"),
+        "OpenCode · Muse Ember 1.1 Free"
+    );
+    assert_eq!(human_model_label("gpt-5-mini"), "GPT 5 Mini");
+    assert_eq!(
+        human_model_label("anthropic/claude-sonnet-4-5"),
+        "Anthropic · Claude Sonnet 4 5"
+    );
+    assert_eq!(human_model_label(""), "");
 }

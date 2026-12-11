@@ -137,13 +137,17 @@ fn attachments_strip(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
 }
 
 fn segment(s: &AppState, theme: &UiTheme) -> El {
+    // The active segment wears the bot's identity ground (the same pair as
+    // the user bubble): composer state reads as identity, not interaction.
+    let (bot_fill, bot_ink) = s.selected_bot_profile().map(crate::bot_list::bot_identity_pair)
+        .unwrap_or((theme.accent, theme.accent_fg));
     let seg = |auto: bool, label2: &'static str| {
         let active = s.approval_mode_auto == auto;
-        let fill = if active { theme.accent } else { with_alpha(theme.text, 0.0) };
-        let ink = if active { theme.accent_fg } else { theme.text_secondary };
+        let fill = if active { bot_fill } else { with_alpha(theme.text, 0.0) };
+        let ink = if active { bot_ink } else { theme.text_secondary };
         el()
             .role("button")
-            .label(if auto { "Onay modu: Auto" } else { "Onay modu: Ask" })
+            .label(if auto { "Onay modu: Otomatik" } else { "Onay modu: Sor" })
             .focusable(true)
             .h(hit::XS)
             .px(10.0)
@@ -159,15 +163,15 @@ fn segment(s: &AppState, theme: &UiTheme) -> El {
         .role("group")
         .label(format!(
             "Onay modu: {}",
-            if s.approval_mode_auto { "Auto" } else { "Ask" }
+            if s.approval_mode_auto { "Otomatik" } else { "Sor" }
         ))
         .gap(2.0)
         .padding(4.0)
         .radius(radius::SHEET)
         .fill(theme.inset)
         .border(1.0, theme.separator)
-        .child(seg(false, "Ask"))
-        .child(seg(true, "Auto"))
+        .child(seg(false, "Sor"))
+        .child(seg(true, "Otomatik"))
 }
 
 pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_bottom: f32) -> El {
@@ -214,10 +218,12 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_botto
     let send_disabled = !busy
         && ((s.draft.text.trim().is_empty() && !s.draft_has_ready_attachment())
             || s.draft_has_pending_attachment());
+    let (accent_fill, accent_ink) = s.selected_bot_profile().map(crate::bot_list::bot_identity_pair)
+        .unwrap_or((theme.accent, theme.accent_fg));
     let (send_label, send_fill, send_ink, send_glyph) = if busy {
         ("Durdur", theme.raised, theme.danger, &icons::STOP)
     } else {
-        ("Gönder", theme.accent, theme.accent_fg, &icons::ARROW_UP)
+        ("Gönder", accent_fill, accent_ink, &icons::ARROW_UP)
     };
     let send = el()
         .key("composer-send")
@@ -251,6 +257,10 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_botto
         })
         .child(icon(send_glyph, 18.0).color(send_ink));
 
+    let composer_placeholder = match s.selected_bot_profile() {
+        Some(b) if !b.name.is_empty() => format!("{} için mesaj yazın…", b.name),
+        _ => "Mesaj yazın…".to_string(),
+    };
     let mut bar = row()
             .key("composer")
             .w_full()
@@ -295,7 +305,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_botto
                             .plain()
                             .auto_grow(1, 6)
                             .width(None)
-                            .placeholder("Mesaja yazın…")
+                            .placeholder(composer_placeholder)
                             .label("Mesaj")
                             // Task-8: the model accessor makes the draft field focusable
                             // (Rune focuses a text field only when `input.access` exists)

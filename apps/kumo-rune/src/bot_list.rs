@@ -16,7 +16,9 @@ use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_WIDTH, FOCUS_RING_OFF
 
 mod slots;
 
-pub use slots::{avatar_slot, avatar_slot_pose, bot_avatar_state, tick_live_avatar};
+pub use slots::{
+    avatar_slot, avatar_slot_pose, bot_avatar_state, bot_identity_pair, tick_live_avatar,
+};
 #[allow(unused_imports)]
 pub use slots::avatar_slot_live;
 
@@ -42,7 +44,7 @@ fn working_dot(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
 fn bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
     let selected = s.selected_bot.as_deref() == Some(bot.id.as_str());
     let fill = if selected {
-        theme.selected_fill
+        with_alpha(slots::bot_identity_pair(bot).0, 0.18)
     } else {
         with_alpha(theme.text, 0.0)
     };
@@ -57,8 +59,10 @@ fn bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
     } else {
         avatar_slot_pose(bot, s, theme, 52.0)
     };
-    // Single-line row (user call 2026-12-11): name only — no last-message
-    // preview, no clock. Busy state rides the avatar's own animation.
+    // Two-line row (visual refresh 2026-12-11, supersedes the name-only
+    // call): name over the last-message preview + time, so the list reads
+    // as conversations instead of a settings table. While busy the preview
+    // becomes the working word; the avatar dot keeps its own signal.
     let mut right = col().gap(4.0);
     if pending > 0 {
         right = right.child(
@@ -80,6 +84,38 @@ fn bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
                         .color(theme.card),
                 ),
         );
+    }
+    // Taffy's automatic min-width (the truncated texts' own min-content)
+    // would hold this column at its widest line and push the approval badge
+    // past the row fill onto the canvas; the explicit zero restores the
+    // shrink so the texts ellipsize inside the row instead.
+    let mut name_col = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(text(bot.name.clone()).font(ts::TITLE).color(theme.text).truncate());
+    let preview = if busy {
+        "Çalışıyor…".to_string()
+    } else {
+        s.last_preview(&bot.id)
+    };
+    if !preview.is_empty() {
+        let time_label = if busy { String::new() } else { s.last_time_label(&bot.id) };
+        let mut prow = row()
+            .gap(6.0)
+            .center_y()
+            .child(
+                el().grow(1.0).min_w(0.0).child(
+                    text(preview)
+                        .font(ts::CAPTION)
+                        .color(if busy { theme.accent } else { theme.text_secondary })
+                        .truncate(),
+                ),
+            );
+        if !time_label.is_empty() {
+            prow = prow.child(text(time_label).font(ts::CAPTION).color(theme.text_faint));
+        }
+        name_col = name_col.child(prow);
     }
     row()
         .key(format!("bot-{}", bot.id))
@@ -128,17 +164,7 @@ fn bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
             }
         })
         .child(avatar_cell)
-        .child(
-            col()
-                .grow(1.0)
-                // Taffy's automatic min-width (the truncated texts' own
-                // min-content) would hold this column at its widest line and
-                // push the approval badge past the row fill onto the
-                // canvas; the explicit zero restores the shrink so the name
-                // ellipsizes inside the row instead.
-                .min_w(0.0)
-                .child(text(bot.name.clone()).font(ts::TITLE).color(theme.text).truncate()),
-        )
+        .child(name_col)
         .child(right)
         // Trailing disclosure chevron: invisible at rest, it fades in on the
         // row hover token while the row is hovered or keyboard-focused
@@ -465,7 +491,8 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             Button::new("Eklentiler")
                 .variant(ButtonVariant::Ghost)
                 .on_press(|st: &mut AppState| st.tab = RailTab::Plugins)
-                .build(kit),
+                .build(kit)
+                .w_full(),
         )
         .child(el().grow(1.0))
 }

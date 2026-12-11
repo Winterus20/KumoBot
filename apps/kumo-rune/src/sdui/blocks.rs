@@ -195,7 +195,7 @@ pub fn render_block(
         UiBlock::Markdown { content } => col()
             .key(format!("sdui-md-{path}"))
             .w_full()
-            .child(crate::chat::markdown_el(content, kit, false)),
+            .child(crate::chat::markdown_el(content, kit, theme, false)),
         UiBlock::Form { action_id, submit_label, fields } => {
             render_form(
                 s,

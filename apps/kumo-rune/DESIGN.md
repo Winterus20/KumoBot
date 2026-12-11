@@ -57,7 +57,7 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
   yüzeyi/kart) → overlay (geçici katmanlar). Yükseldikçe iki görünümde de açılır.
 - Komşu kademeler en az 1.35 WCAG kontrastını geçer (scripts/ui-audit/ramp.py
   sabitleri theme.rs'den yeniden türetir; kod ve denetim sürüklenemez).
-- Tek accent rengi. Durum renkleri (success/warning/danger) yalnız işlevsel
+- Tek accent rengi; bot başına kimlik accent'i botun gövde rengidir ve kullanıcı balonu, gönder düğmesi ile seçili bot satırında taşınır (metin mürekkebi kontrastla çift olarak seçilir, gövde koyulaştırılabilir). Etkileşim durumu (focus/hover) global accent'te kalır. Durum renkleri (success/warning/danger) yalnız işlevsel
   anlam taşır, dekor değil.
 - Mürekkep basamakları yüzeye göre çözülür: birincil metin her yerde 7:1,
   ikincil metin 7:1, en soluk katman 4.5:1 (canvas/surface/raised üzerinde;
@@ -90,7 +90,7 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
 
 ## 6. Ekran desenleri (özet)
 
-- Timeline: gün ayırıcıları, kullanıcı balonu sağda, asistan akışı balonsuz,
+- Timeline: gün ayırıcıları, kullanıcı balonu botun kimlik renginde dolu ve sağda, asistan cevabı raised blokta (düşünme/araç izi balonsuz üstte),
   Worked for katlı satırı, araç çağrı satırları. Timeline sanallaştırılır.
 - Onay: modal değil. Karar konuşma içinde, tam karar noktasında kart olarak
   durur; kart beklerken composer kullanılabilir. Üç yol: Bir kez izin ver

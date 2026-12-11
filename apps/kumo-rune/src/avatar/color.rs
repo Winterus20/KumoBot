@@ -105,6 +105,41 @@ pub fn to_rune_color(c: Rgb) -> rune::Color {
     rune::Color { r: c[0] as f32 / 255.0, g: c[1] as f32 / 255.0, b: c[2] as f32 / 255.0, a: 1.0 }
 }
 
+/// (fill, ink) pair for a bot identity colour: the bot's own saturated ground
+/// with an ink that clears 4.5:1 on it. Light grounds (a pale teal) keep their
+/// colour and take a near-black ink; dark grounds (purple, red) are deepened
+/// in 20% steps until white clears the bar, so the bubble reads premium-dark
+/// instead of washed out. Pure function over sRGB bytes; the two inks are the
+/// only values ever paired with an identity ground.
+pub fn identity_pair(c: Rgb) -> (rune::Color, rune::Color) {
+    fn lin(v: u8) -> f32 {
+        let v = v as f32 / 255.0;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    }
+    fn lum(c: Rgb) -> f32 {
+        0.2126 * lin(c[0]) + 0.7152 * lin(c[1]) + 0.0722 * lin(c[2])
+    }
+    fn ratio(l1: f32, l2: f32) -> f32 {
+        let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+        (hi + 0.05) / (lo + 0.05)
+    }
+    if ratio(lum(c), 0.0) >= 4.5 {
+        return (to_rune_color(c), to_rune_color([0x0B, 0x0B, 0x0E]));
+    }
+    let mut fill = c;
+    for _ in 0..8 {
+        if ratio(1.0, lum(fill)) >= 4.5 {
+            break;
+        }
+        fill = [
+            (fill[0] as u16 * 4 / 5) as u8,
+            (fill[1] as u16 * 4 / 5) as u8,
+            (fill[2] as u16 * 4 / 5) as u8,
+        ];
+    }
+    (to_rune_color(fill), to_rune_color([0xFF, 0xFF, 0xFF]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,5 +154,15 @@ mod tests {
     fn oklch_preset_sane() {
         let c = oklch(0.68, 0.16, 15.0);
         assert!(c[0] > 140 && c[1] > 50 && c[2] < 140, "unexpected {:?}", c);
+    }
+    #[test]
+    fn identity_pair_picks_readable_ink_and_deepens_dark_grounds() {
+        // Dark purple ground: white ink (ground deepened only if needed).
+        let (_fill, ink) = identity_pair([0x7C, 0x3A, 0xED]);
+        assert!(ink.r > 0.9 && ink.g > 0.9 && ink.b > 0.9, "purple ink {ink:?}");
+        // Light teal ground (the cloud starter): near-black ink, colour kept.
+        let (fill, ink) = identity_pair([0x14, 0xB3, 0xA5]);
+        assert!(ink.r < 0.2 && ink.g < 0.2, "teal ink {ink:?}");
+        assert_eq!(fill.g, 0xB3 as f32 / 255.0, "teal ground stays {fill:?}");
     }
 }

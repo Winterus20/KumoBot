@@ -40,6 +40,25 @@ pub fn avatar_slot(bot: &BotProfile, s: &AppState, theme: &UiTheme, size: f32) -
         .child(crate::avatar::render::bot_avatar_el(&def, size, rgb, state, mood))
 }
 
+/// The bot's identity colours as a readable (fill, ink) pair over its
+/// resolved body colour — the same resolution the avatar slot paints, so the
+/// bubble, send button and selected row wear the bot's own colour.
+pub fn bot_identity_pair(bot: &BotProfile) -> (rune::Color, rune::Color) {
+    let body_id = if bot.appearance.body_id.is_empty() {
+        None
+    } else {
+        Some(bot.appearance.body_id.as_str())
+    };
+    let def = crate::avatar::definition::resolve_body(body_id);
+    let rgb = crate::avatar::definition::resolve_body_color_ex(
+        bot.appearance.custom_color.as_deref(),
+        bot.appearance.hue.map(|h| h as f32),
+        &def.id,
+        &bot.id,
+    );
+    crate::avatar::color::identity_pair(rgb)
+}
+
 /// Interim photo stand-in (WP-F replaces it with the decoded image): a bot
 /// with a stored data URL shows its initial on the body color instead of
 /// the generated body.
