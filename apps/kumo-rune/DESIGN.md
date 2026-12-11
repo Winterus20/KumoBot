@@ -142,7 +142,7 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
 
 ## 8. Avatar ilkeleri (2026-12-11 güncellemesi)
 
-- Kap ölçüleri sabit: bot satırı 44, header hapı 28, boş durum 64. Kap, motor
+- Kap ölçüleri sabit: bot satırı 52, header hapı 28, boş durum 64. Kap, motor
   bulunamazsa durağan yedekle de aynıdır; sohbet yerleşimi motora bağımlı değişmez.
 - Gövde kataloğu 30 tanımdır (16 galeri + 7 starter + 7 soyut şekil), tek JSON
   spec: gövde path'i + göz konumu. Tanımlanamayan id cloud'a düşer.
@@ -152,7 +152,7 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
 - Hacim hissi stroke halkasıyla verilir; canlı shader yok. Ribbons yalnız
   Working/Done'da, gövde tonlarında çizilir.
 - Bakış izleme spring hızıyla çalışır: yarıda kesilen hareket momentumunu korur.
-  Canlı avatar seçili bot + meşgul/onaylı botlarda ve imleç avatarın üzerindeyken yaşar; dinlenmede poll uyur. Hover imleci yalnız avatarın 2× boyutu menzilinde izler, ayrılınca bakış spring hızıyla dine döner (MausBot hover-gaze deseni).
+  İmleç takibi yalnız sol paneldeki bot avatarında çalışır (hover'da uyanır, 2× menzil, ayrılınca spring ile dine döner — MausBot hover-gaze). Header hapı, mesaj oluğu ve boş durum hep durağandır; idle bot dinlenirken bakış/kırpma/nefes de durur. Meşgul/onay durum animasyonları sürer. Gövde bakışla döner: El rotate_y + perspektif (yaw), pitch dikey sıkışma, ~3° lean; gözler şekil içinde ayrıca paralaks kayar.
 - Fotoğraf (varsa) üretilen gövdenin yerine geçer; çözülemezse baş harf döşemesi.
   Özel renk (#rrggbb) ton/galeri rengini ezer.
 - Azaltılmış hareket OS tercihine bağlıdır (Cx::is_reduced_motion): canlı poz

@@ -78,6 +78,9 @@ pub struct PoseInput {
     /// Look target -1..1 per axis plus weight 0..1 (followGaze output).
     pub gaze: Option<(f32, f32, f32)>,
     pub reduced_motion: bool,
+    /// Idle ambient motion (blink/wander/breath) allowed. False rests
+    /// an Idle avatar still (unhovered bot outside the left panel).
+    pub idle_motion: bool,
 }
 
 pub fn clamp01(v: f32) -> f32 { v.clamp(0.0, 1.0) }
@@ -203,7 +206,7 @@ pub fn compute_pose(input: &PoseInput) -> Pose {
         AvatarState::Idle => {
             if input.mood == AvatarMood::Happy {
                 // Happy eyes stay arcs; the hop is carried by `lift` below.
-            } else if !reduced {
+            } else if !reduced && input.idle_motion {
                 pose.blink = blink_at(input.seed, t);
                 let (gx, gy) = wander_at(input.seed, t);
                 pose.gaze_x = gx;
@@ -259,12 +262,14 @@ pub fn compute_pose(input: &PoseInput) -> Pose {
         let age = input.state_age.filter(|a| a.is_finite()).map(|a| a.max(0.0));
         match input.state {
             AvatarState::Idle => {
-                let breath = 0.5 + 0.5 * (2.0 * core::f64::consts::PI * t / BREATH_PERIOD).sin();
-                pose.lift = BREATH_LIFT * breath as f32;
-                if input.mood == AvatarMood::Happy {
-                    let phase = t.rem_euclid(HOP_SLOT);
-                    if phase < HOP_DUR {
-                        pose.lift += HOP_LIFT * ((core::f64::consts::PI * phase / HOP_DUR) as f32).sin();
+                if input.idle_motion {
+                    let breath = 0.5 + 0.5 * (2.0 * core::f64::consts::PI * t / BREATH_PERIOD).sin();
+                    pose.lift = BREATH_LIFT * breath as f32;
+                    if input.mood == AvatarMood::Happy {
+                        let phase = t.rem_euclid(HOP_SLOT);
+                        if phase < HOP_DUR {
+                            pose.lift += HOP_LIFT * ((core::f64::consts::PI * phase / HOP_DUR) as f32).sin();
+                        }
                     }
                 }
             }
@@ -319,7 +324,7 @@ pub fn blend_poses(a: &Pose, b: &Pose, t: f32) -> Pose {
 mod tests {
     use super::*;
     fn input(state: AvatarState, mood: AvatarMood) -> PoseInput {
-        PoseInput { seed: 42, time_secs: 1.3, state, mood, state_age: None, gaze: None, reduced_motion: false }
+        PoseInput { seed: 42, time_secs: 1.3, state, mood, state_age: None, gaze: None, reduced_motion: false, idle_motion: true }
     }
     #[test]
     fn happy_idle_has_arcs() {
@@ -353,7 +358,7 @@ mod tests {
         assert!((0.0..1.0).contains(&a.blink));
     }
     fn input_age(state: AvatarState, mood: AvatarMood, age: Option<f64>, time: f64, reduced: bool) -> PoseInput {
-        PoseInput { seed: 42, time_secs: time, state, mood, state_age: age, gaze: None, reduced_motion: reduced }
+        PoseInput { seed: 42, time_secs: time, state, mood, state_age: age, gaze: None, reduced_motion: reduced, idle_motion: true }
     }
     #[test]
     fn mouth_table_state_x_mood() {

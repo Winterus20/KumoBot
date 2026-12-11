@@ -41,6 +41,9 @@ pub struct LiveAvatar {
     pointer_gaze: Option<(f32, f32)>,
     variants: Vec<Variant>,
     pub reduced_motion: bool,
+    /// Rest an Idle avatar still (no blink/wander/breath) while the
+    /// pointer is not over its left-panel row. Set per tick.
+    pub idle_rest: bool,
 }
 
 impl LiveAvatar {
@@ -63,6 +66,7 @@ impl LiveAvatar {
             pointer_gaze: None,
             variants: vec![Variant { state, mood, weight: SpringTrack::resting(1.0, mot::row(), now_secs) }],
             reduced_motion: false,
+            idle_rest: false,
         }
     }
 
@@ -152,6 +156,7 @@ impl LiveAvatar {
             state_age,
             gaze: follow_gaze(self.follow.state()),
             reduced_motion: self.reduced_motion,
+            idle_motion: !self.idle_rest,
         })
     }
 
@@ -244,6 +249,7 @@ mod tests {
             state_age: Some(0.5),
             gaze: follow_gaze(live.follow()),
             reduced_motion: false,
+            idle_motion: true,
         });
         assert_eq!(pose, expected);
         assert!(!live.is_blending());

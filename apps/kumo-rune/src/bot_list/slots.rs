@@ -1,5 +1,45 @@
 use super::*;
 
+/// Still avatar slot for surfaces that must not move (header pill,
+/// message gutter, empty state): still renderer, no pointer handler,
+/// no live pose. Body/color/mood resolution uses the avatar line's
+/// resolve_* helpers over BotAppearance fields.
+pub fn avatar_slot(bot: &BotProfile, s: &AppState, theme: &UiTheme, size: f32) -> El {
+    let body_id = if bot.appearance.body_id.is_empty() {
+        None
+    } else {
+        Some(bot.appearance.body_id.as_str())
+    };
+    let def = crate::avatar::definition::resolve_body(body_id);
+    let hue = bot.appearance.hue.map(|h| h as f32);
+    let rgb = crate::avatar::definition::resolve_body_color_ex(
+            bot.appearance.custom_color.as_deref(),
+            hue,
+            &def.id,
+            &bot.id,
+        );
+    if slot_has_photo(bot) {
+        if let Some(img) = s.photo_image(&bot.id) {
+            return el()
+                .key(format!("avatar-{}", bot.id))
+                .size(size, size)
+                .radius(radius::SHEET)
+                .pixels_fit(img.pixels(), rune::SurfaceFit::Fill);
+        }
+        return slot_photo_tile(bot, rgb, size, format!("avatar-{}", bot.id));
+    }
+    let mood = crate::avatar::definition::AvatarMood::resolve(bot.appearance.mood.as_deref());
+    let state = bot_avatar_state(bot, s);
+    el()
+        .key(format!("avatar-{}", bot.id))
+        .size(size, size)
+        // A squircle, not a circle: one radius token for every avatar size.
+        .radius(radius::SHEET)
+        .fill(theme.inset)
+        .center()
+        .child(crate::avatar::render::bot_avatar_el(&def, size, rgb, state, mood))
+}
+
 /// Interim photo stand-in (WP-F replaces it with the decoded image): a bot
 /// with a stored data URL shows its initial on the body color instead of
 /// the generated body.

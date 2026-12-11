@@ -72,6 +72,8 @@ pub mod hit {
     pub const MD: f32 = 44.0;
     /// Roomy row: a bot entry in the sidebar.
     pub const LG: f32 = 52.0;
+    /// Showcase row: bot entry with the larger avatar.
+    pub const XL: f32 = 64.0;
 }
 
 /// Line heights, paired 1:1 with the five font sizes below.

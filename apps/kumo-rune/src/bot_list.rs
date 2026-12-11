@@ -16,7 +16,7 @@ use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_WIDTH, FOCUS_RING_OFF
 
 mod slots;
 
-pub use slots::{avatar_slot_pose, bot_avatar_state, tick_live_avatar};
+pub use slots::{avatar_slot, avatar_slot_pose, bot_avatar_state, tick_live_avatar};
 #[allow(unused_imports)]
 pub use slots::avatar_slot_live;
 
@@ -59,9 +59,9 @@ fn bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
         .label(bot.name.clone())
         .focusable(true)
         .w_full()
-        .h(hit::LG)
-        .px(8.0)
-        .gap(10.0)
+        .h(hit::XL)
+        .px(10.0)
+        .gap(12.0)
         .radius(radius::ROW)
         .fill(fill)
         .focus_ring(FOCUS_RING_WIDTH, -FOCUS_RING_OFFSET, theme.focus_ring)
@@ -85,7 +85,7 @@ fn bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
                 st.bot_drawer_open = false;
             }
         })
-        .child(avatar_slot_pose(bot, s, theme, 44.0))
+        .child(avatar_slot_pose(bot, s, theme, 52.0))
         .child(
             col()
                 .grow(1.0)
@@ -465,7 +465,7 @@ mod avatar_hover_tests {
         );
         let box_ = rt.state.avatar_boxes["bot-1"];
         assert!(
-            (box_.2 - 44.0).abs() < 1.0 && (box_.3 - 44.0).abs() < 1.0,
+            (box_.2 - 52.0).abs() < 1.0 && (box_.3 - 52.0).abs() < 1.0,
             "slot box {box_:?}"
         );
         // Pointer slides right inside the 2x reach. The harness Runtime

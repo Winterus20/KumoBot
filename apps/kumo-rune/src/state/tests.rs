@@ -970,6 +970,16 @@ fn pointer_leaving_reach_clears_hover_and_eases_back() {
 }
 
 #[test]
+fn idle_unhovered_bot_rests_still() {
+    let mut s = avatar_test_state();
+    s.tick_live_avatars(40.0);
+    let pose = s.live_poses["bot-1"];
+    assert_eq!(pose.gaze_x, 0.0, "no wandering gaze while unhovered");
+    assert_eq!(pose.blink, 0.0, "no blink at rest");
+    assert_eq!(pose.lift, 0.0, "no breath lift at rest");
+}
+
+#[test]
 fn denied_approval_stamps_blocked_six_seconds() {
     let mut s = avatar_test_state();
     s.last_poll_secs = 50.0;
