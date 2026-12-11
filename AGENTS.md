@@ -42,11 +42,11 @@ cargo clippy --workspace --all-targets -- -D warnings
 ## Otomatik Commit/Push (ajan yetkisi)
 - Agent, görevi doğrulanmış mantıksal adımı tamamlayınca commit + push'u **sormadan** yapar: küçük iş `main`'e; büyük/riskli iş branch'e + PR (draft erken, CI yeşilinde auto-merge). Oturum sonunda doğrulanmış yarım iş bırakılmaz; engel varsa yapılır değil raporlanır.
 - Ön şart: diff gözden geçirilmiş, ilgisiz değişiklik süpürülmemiş, sır/artefakt yok; koşulmamış test "geçti" sayılmaz. Yarım/bozuk durum yalnız feature branch'ine commitlenir, `main`'e asla.
-- Sormadan yapılmaz: force-push, tag/sürüm artışı, yeni bağımlılık/crate, kırıcı proto değişikliği, `accepted` ADR, başkasının dalını silme (ADR'a aykırı bayat PR gerekçeli yorumla kapatılabilir).
+- Sormadan yapılmaz: force-push, yeni bağımlılık/crate, kırıcı proto değişikliği, `accepted` ADR, başkasının dalını silme, sonek düşürme/1.0.0 (ADR'a aykırı bayat PR gerekçeli yorumla kapatılabilir). Tag + sürüm artışı otomatik kapsamdadır (bkz. Sürümleme).
 
 ## Sürümleme
-- Tek kaynak kök `Cargo.toml` `workspace.package.version`; üyeler miras alır. Sürüm yalnız etiketlenecek durumda artar: PATCH uyumlu düzeltme, MINOR kırıcı değişiklik/büyük paket (0.x'te kırıcı = MINOR), saf refactor artırmaz.
-- Etiketler: `v<versiyon>-pre-alpha.N` (şimdi) → alpha kriteri tutunca `-alpha.N` → stabilde soneksiz. `1.0.0` yalnız proto sözleşmesi + şema sürekliliği sözü verildiğinde.
+- Tek kaynak kök `Cargo.toml` `workspace.package.version`; üyeler miras alır. Sürüm yalnız etiketlenecek durumda artar: PATCH uyumlu düzeltme, MINOR kırıcı değişiklik/büyük paket (0.x'te kırıcı = MINOR), saf refactor artırmaz. Artış + anotasyonlu tag + GitHub release (pre-release) agent tarafından **otomatik** yapılır.
+- Etiketler: `v<versiyon>-pre-alpha.N` (şimdi) → alpha kriteri tutunca `-alpha.N` → stabilde soneksiz. Otomatik etiket anı: `main`'e anlamlı kod değişikliği girmiş bir iş paketi merge olduğunda (yalnız belge değişimi etiketletmez); aynı sürümde sayaç artar, kırıcı paket varsa MINOR'a geçilir. Sonek düşürme ve `1.0.0` (yalnız proto sözleşmesi + şema sürekliliği sözü verildiğinde) sorulur.
 - DB şema sürümü ve Rune pin'i uygulama sürümünden bağımsızdır; biri artarken ötekiler artmak zorunda değildir.
 
 ## Modül Bölme Eşiği
