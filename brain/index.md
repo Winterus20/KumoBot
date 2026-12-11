@@ -114,6 +114,7 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. Oturum başında [state.
 
 | Tarih | Başlık | Özet |
 | :--- | :--- | :--- |
+| [2026-12-11](log/2026-12-11-github-commit-politikasi.md) | GitHub Politikası: Yalnız Commit Otomatik | Kullanıcı isteğiyle: yerel commit sormadan atılır, diğer GitHub işlemleri (push/PR/merge/tag/release, Dependabot kararı) her oturum sonunda tek soruda sorulur; repo otomasyonları onaylı akışta kalır. |
 | [2026-12-11](log/2026-12-11-avatar-turn-calibration.md) | Avatar Dönüş Kalibrasyonu | Upstream LOOK_YAW/LOOK_PITCH sabitlerine hizalama: yaw 0.38 rad, asimetrik pitch sıkışması; dilim-yığını hacmi ertelendi. |
 | [2026-12-11](log/2026-12-11-avatar-panel-3d.md) | Bot Paneli Büyütme + Takip Yalnız Sol Panelde + 3D Dönüş | Satır 64px/avatar 52px; takip hover-gaze ile yalnız sol panelde (header/chat durağan, idle dinlenir); gövde rotate_y+perspektif ile bakışla döner. |
 | [2026-12-11](log/2026-12-11-avatar-follow-fix.md) | Avatar Takip Düzeltmesi + Bot Satırı Sadeleştirme | Görsel geri bildirim: bakış mesafesi görünür yapıldı, handlersız fallback kaldırıldı (runtime pointer testi), bot satırı tek satır 44px avatar + isim. |
