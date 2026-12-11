@@ -114,6 +114,7 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. Oturum başında [state.
 
 | Tarih | Başlık | Özet |
 | :--- | :--- | :--- |
+| [2026-12-11](log/2026-12-11-pre-alpha4-telefonda.md) | pre-alpha.4 Tag + Telefonda Web | Gloss kaldırma `347f01f` üzerine `v0.1.0-pre-alpha.4` tag; web wasm CI artifact'ından web-ui4, kumod 127.0.0.1:8787'de koşuyor (VERSION/wasm boyutu curled doğrulandı); pkill -x Termux tuzağı PID kill ile aşıldı. |
 | [2026-12-11](log/2026-12-11-avatar-gloss-kaldirma.md) | Avatar Arkası Gloss Kaldırıldı | Bot avatarının arkasındaki 12 loblu scallop gloss (güneş-benzeri) silindi: gloss.rs + iki slot canvas katmanı + gloss_color; DESIGN §8 güncellendi; check/test 105/clippy temiz, görsel onay kullanıcıda. |
 | [2026-12-11](log/2026-12-11-bot-olusturma-ui.md) | Rune'da Bot Oluşturma Arayüzü (PR #17) | Taze kurulumda bot oluşturma yolu yoktu (yalnız CLI/API); Yeni Bot butonu + form + boş-liste CTA'sı eklendi, telefonda yeni wasm paketiyle doğrulandı. |
 | [2026-12-11](log/2026-12-11-cache-katmani.md) | CI Cache Katmanı + Otomatik Temizlik | `cache-workspace-crates` (test job'ı) + sccache + günlük `cache-cleanup` prune (aile başına 1 snapshot, 7g/14g sweep); sıcak full 11dk48sn -> 2dk16sn; cache tepesi 8.571 MB ve 10 GB politikası. |
