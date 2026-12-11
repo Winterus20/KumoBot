@@ -1,0 +1,34 @@
+name: Cache cleanup
+
+# Weekly housekeeping for the repo Actions cache (10 GB, LRU-evicted
+# by GitHub). Deletes superseded rust-cache snapshots (old env-hash
+# keys kept beyond the newest two per job family) and entries that
+# have not been accessed for 7 days (14 for sccache shards). Entries
+# accessed within the last day are never touched.
+# Logic + tests: scripts/ci/prune_caches.py,
+# scripts/ci/test_prune_caches.py (2026-12-11).
+
+on:
+  schedule:
+    - cron: '17 6 * * 1' # Mondays 06:17 UTC
+  workflow_dispatch:
+
+permissions:
+  actions: write
+
+concurrency:
+  group: cache-cleanup
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    name: prune unused caches
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Prune unused Actions caches
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/ci/prune_caches.py --apply
