@@ -275,7 +275,7 @@ pub enum UiCommand {
     ProviderLogin { rail_id: String, action: ProviderLoginAction, session_id: Option<String>, auth_code: Option<String> },
     InstallProvider { rail_id: String, action: ProviderInstallAction },
     TestProvider { rail_id: String, provider: ProviderKind, acp_preset: Option<kumo_proto::AcpPreset>, base_url: Option<String>, model: Option<String> },
-    LoadProviderModels { rail_id: String, provider: ProviderKind, acp_preset: Option<kumo_proto::AcpPreset>, base_url: Option<String>, bot_id: Option<String>, model: Option<String> },
+    LoadProviderModels { rail_id: String, provider: ProviderKind, acp_preset: Option<kumo_proto::AcpPreset>, base_url: Option<String>, bot_id: Option<String>, model: Option<String>, open_models: bool },
     SetProviderVaultKey { rail_id: String, key_name: String, secret_value: String },
     DeleteProviderVaultKey { rail_id: String, key_name: String },
     // Bot editor autosave (right panel, no Kaydet button): single-field
@@ -331,7 +331,7 @@ pub enum ClientEvent {
     ProviderLoginDone { rail_id: String, response: ProviderLoginResponse },
     ProviderInstallDone { rail_id: String, response: ProviderInstallResponse },
     ProviderTestDone { rail_id: String, response: ProviderTestResponse },
-    ProviderModelsLoaded { rail_id: String, models: Vec<ProviderModelInfo> },
+    ProviderModelsLoaded { rail_id: String, models: Vec<ProviderModelInfo>, open_models: bool },
     ProviderVaultDone { rail_id: String, key_name: String, deleted: bool },
     ProviderActionFailed { rail_id: Option<String>, message: String },
 }
@@ -461,6 +461,11 @@ pub struct HeaderModelGroup {
 pub struct HeaderEffort {
     pub supported: Vec<String>,
     pub selected: Option<String>,
+    /// True when no effort is stored and the model reports no usable
+    /// default: the provider/session default applies, shown as the
+    /// selected "Varsayılan" chip (e.g. Copilot models whose live list
+    /// carries supported levels but no default_reasoning_effort).
+    pub uses_default: bool,
 }
 
 /// Visibility chip of a provider card: which slice of the allowlist the
@@ -473,10 +478,3 @@ pub enum ProviderViewFilter {
     HiddenOnly,
 }
 
-/// Single-shot undo snapshot for a bulk select/hide on a provider card:
-/// the card's record before the action (None = implicit all-visible).
-#[derive(Debug, Clone)]
-pub struct BulkRestore {
-    pub entry_id: String,
-    pub record: Option<HashSet<String>>,
-}

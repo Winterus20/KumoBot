@@ -196,6 +196,11 @@ impl AppState {
                 } else {
                     self.provider_login_sessions.insert(rail_id, response);
                 }
+                // A rail busy during menu open may have been skipped;
+                // requeue now that this action released it.
+                if self.header_model_menu_open {
+                    self.queue_header_model_loads();
+                }
             }
             ClientEvent::ProviderInstallDone { rail_id, response } => {
                 self.provider_busy.remove(&rail_id);
@@ -204,16 +209,33 @@ impl AppState {
                         .insert(rail_id.clone(), err.clone());
                 }
                 self.provider_install_results.insert(rail_id, response);
+                if self.header_model_menu_open {
+                    self.queue_header_model_loads();
+                }
             }
             ClientEvent::ProviderTestDone { rail_id, response } => {
                 self.provider_busy.remove(&rail_id);
                 self.provider_test_status
                     .insert(rail_id.clone(), (response.ok, now_hhmm()));
                 self.provider_test_results.insert(rail_id, response);
+                // The test held the rail busy while the header menu
+                // queued its loads; retry the queue now.
+                if self.header_model_menu_open {
+                    self.queue_header_model_loads();
+                }
             }
-            ClientEvent::ProviderModelsLoaded { rail_id, models } => {
+            ClientEvent::ProviderModelsLoaded {
+                rail_id,
+                models,
+                open_models,
+            } => {
                 self.provider_busy.remove(&rail_id);
-                self.provider_models_open.insert(rail_id.clone());
+                // Only card/panel-initiated loads unfold the models
+                // area; a header-menu load must not open the card
+                // behind the user's back.
+                if open_models {
+                    self.provider_models_open.insert(rail_id.clone());
+                }
                 // Diff badge: models the previous cached list lacked; the
                 // id set mirrors the count for row-level "new" badges.
                 if let Some(prev) = self.provider_models.get(&rail_id) {
@@ -234,8 +256,18 @@ impl AppState {
                 }
                 self.provider_models.insert(rail_id, models);
             }
-            ClientEvent::ProviderVaultDone { rail_id, .. } => {
+            ClientEvent::ProviderVaultDone {
+                rail_id, deleted, ..
+            } => {
                 self.provider_busy.remove(&rail_id);
+                // A landed save (deleted == false) clears the token
+                // input; a failed save never reaches this event, so
+                // the typed secret survives for a retry.
+                if !deleted && self.provider_token_target.as_deref() == Some(rail_id.as_str())
+                {
+                    self.provider_token_target = None;
+                    clear_edit(&mut self.provider_token_edit);
+                }
             }
             ClientEvent::ProviderActionFailed { rail_id, message } => {
                 match rail_id {

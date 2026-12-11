@@ -196,6 +196,7 @@ impl AppState {
             base_url: entry.default_base_url,
             bot_id: None,
             model: entry.default_model,
+            open_models: true,
         });
     }
 
@@ -220,6 +221,9 @@ impl AppState {
         if !self.begin_provider_action(rail_id, "Modeller yükleniyor…") {
             return;
         }
+        // Open the models area immediately: if the load fails, the
+        // manual-model section stays reachable (it matters most then).
+        self.provider_models_open.insert(rail_id.to_string());
         self.send_command(UiCommand::LoadProviderModels {
             rail_id: rail_id.to_string(),
             provider: entry.provider,
@@ -227,12 +231,16 @@ impl AppState {
             base_url: entry.default_base_url,
             bot_id: None,
             model: entry.default_model,
+            open_models: true,
         });
     }
 
     /// Open the OAuth-code input on one card (single-target input).
     pub fn open_provider_code_input(&mut self, rail_id: &str) {
         self.provider_code_target = Some(rail_id.to_string());
+        // A reveal on one card must never carry onto the next card's
+        // secret field: every freshly opened input starts masked.
+        self.provider_code_visible = false;
         clear_edit(&mut self.provider_code_edit);
     }
 
@@ -244,6 +252,7 @@ impl AppState {
     /// Open the vault-token input on one card (single-target input).
     pub fn open_provider_token_input(&mut self, rail_id: &str) {
         self.provider_token_target = Some(rail_id.to_string());
+        self.provider_token_visible = false;
         clear_edit(&mut self.provider_token_edit);
     }
 
@@ -275,8 +284,9 @@ impl AppState {
         if !self.begin_provider_action(rail_id, "Anahtar kaydediliyor…") {
             return;
         }
-        clear_edit(&mut self.provider_token_edit);
-        self.provider_token_target = None;
+        // The input stays as-is until the save lands (ProviderVaultDone
+        // clears it): on a transport failure the user can retry without
+        // retyping the secret.
         self.send_command(UiCommand::SetProviderVaultKey {
             rail_id: rail_id.to_string(),
             key_name,

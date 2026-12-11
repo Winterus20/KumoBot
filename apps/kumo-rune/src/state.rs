@@ -51,11 +51,11 @@ mod types;
 mod tests;
 
 pub use helpers::{
-    avatar_done_pulse, day_label, model_capability_suffix, model_price_suffix,
-    model_search_matches, panel_form_key, pose_changed, time_label,
+    avatar_done_pulse, day_label, model_capability_suffix, model_context_suffix,
+    model_price_suffix, model_search_matches, panel_form_key, pose_changed, time_label,
 };
 pub use types::{
-    BotCreateState, BotEditState, BulkRestore, ChatMsg, ClientEvent, ConnectionStatus,
+    BotCreateState, BotEditState, ChatMsg, ClientEvent, ConnectionStatus,
     DraftAttachStatus, DraftAttachment, DraftSource, FailedSend, HeaderEffort,
     HeaderModelGroup, PaletteAction, PaletteItem, PluginLogLevelFilter,
     ProviderViewFilter, QueuedDraft, RailTab, ThemePref, TimelineItem, ToolLine,
@@ -285,8 +285,11 @@ pub struct AppState {
     pub provider_view_filter: HashMap<String, ProviderViewFilter>,
     /// Models the latest reload added per rail (id set for row badges).
     pub provider_new_model_ids: HashMap<String, HashSet<String>>,
-    /// Single-shot undo snapshot of the last bulk select/hide.
-    pub bulk_restore: Option<BulkRestore>,
+    /// Single-shot undo snapshots of bulk select/hide, one per card:
+    /// entry id -> the card's record before the action (None =
+    /// implicit all-visible). Per-card so bulk work on one provider
+    /// never clobbers another card's undo strip.
+    pub bulk_restore: HashMap<String, Option<HashSet<String>>>,
     // Bot editor autosave (right panel): draft seeded by sync_bot_edit on
     // bot change; archived list for the Settings archive section is loaded
     // once via ensure_settings_loaded (archived_requested guard).

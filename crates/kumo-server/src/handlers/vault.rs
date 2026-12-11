@@ -1,6 +1,6 @@
 use axum::extract::{Path, State};
 use axum::Json;
-use kumo_proto::{SetVaultKeyRequest, VaultKeyEntry};
+use kumo_proto::{ProviderKind, SetVaultKeyRequest, VaultKeyEntry};
 use serde::{Deserialize, Serialize};
 
 use super::ApiError;
@@ -40,6 +40,34 @@ pub async fn delete_vault_key(
     State(state): State<AppState>,
     Path(key_name): Path<String>,
 ) -> Result<Json<DeleteVaultKeyResponse>, ApiError> {
-    let deleted = state.vault.delete_secret(&key_name)?;
+    let mut deleted = state.vault.delete_secret(&key_name)?;
+    if !deleted {
+        // Provider cards delete by the canonical key name, but the
+        // credential may have been saved under an alias of the same
+        // provider (the catalog counts those as the provider's key).
+        // Resolve through the provider's candidate list so the card's
+        // delete actually removes it instead of silently no-oping.
+        for kind in [
+            ProviderKind::TokenHarbor,
+            ProviderKind::OpenAiCompat,
+            ProviderKind::Anthropic,
+            ProviderKind::CopilotSdk,
+        ] {
+            let candidates = kumo_provider::vault_candidates_for_provider(kind, None);
+            if candidates.iter().any(|c| c == &key_name) {
+                for candidate in &candidates {
+                    if state.vault.delete_secret(candidate)? {
+                        deleted = true;
+                    }
+                }
+                break;
+            }
+        }
+    }
+    if deleted && matches!(key_name.trim(), "github_copilot_token" | "github_token") {
+        // Drop the Copilot SDK client like set_vault_key does: it
+        // captured the deleted credential at startup.
+        state.external_agents.shutdown().await;
+    }
     Ok(Json(DeleteVaultKeyResponse { key_name, deleted }))
 }

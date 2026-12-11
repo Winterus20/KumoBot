@@ -185,6 +185,7 @@ pub(super) fn provider_section(s: &AppState, kit: &Kit, theme: &UiTheme, bot_id:
                     if model.is_free {
                         line.push_str(" · ücretsiz");
                     }
+                    line.push_str(&crate::state::model_context_suffix(model));
                     line.push_str(&crate::state::model_price_suffix(model));
                     line.push_str(&crate::state::model_capability_suffix(model));
                     list = list.child(
@@ -258,21 +259,42 @@ pub(super) fn provider_section(s: &AppState, kit: &Kit, theme: &UiTheme, bot_id:
             .w_full()
             .gap(6.0)
             .child(field_label("Efor", theme));
-        for (row_idx, chunk) in choices.supported.chunks(3).enumerate() {
+        let mut items: Vec<(String, bool)> = Vec::new();
+        if choices.selected.is_none() {
+            items.push(("Varsayılan".to_string(), true));
+        }
+        for level in &choices.supported {
+            items.push((level.clone(), false));
+        }
+        for (row_idx, chunk) in items.chunks(3).enumerate() {
             let mut chip_row = row()
                 .key(format!("bot-effort-row-{row_idx}"))
                 .w_full()
                 .gap(6.0);
-            for level in chunk {
-                let selected = choices.selected.as_deref() == Some(level.as_str());
-                let level_pick = level.clone();
+            for (label_text, is_default_chip) in chunk {
+                let selected = if *is_default_chip {
+                    choices.uses_default
+                } else {
+                    choices.selected.as_deref() == Some(label_text.as_str())
+                };
+                let level_pick = label_text.clone();
+                let default_pick = *is_default_chip;
+                let key = if default_pick {
+                    "bot-effort-default".to_string()
+                } else {
+                    format!("bot-effort-{label_text}")
+                };
                 chip_row = chip_row.child(chip(
-                    format!("bot-effort-{level}"),
-                    level.as_str(),
+                    key,
+                    label_text.as_str(),
                     selected,
                     theme,
                     move |st: &mut AppState| {
-                        st.select_draft_effort(&level_pick);
+                        if default_pick {
+                            st.select_draft_effort_default();
+                        } else {
+                            st.select_draft_effort(&level_pick);
+                        }
                     },
                 ));
             }

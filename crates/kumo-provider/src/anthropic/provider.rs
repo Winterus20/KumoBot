@@ -18,31 +18,69 @@ const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com/v1";
 const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 /// Fetch the live model list from `GET {base_url}/models` (Anthropic API).
 /// Sends `x-api-key` + `anthropic-version`; mirrors `fetch_openai_models`.
+///
+/// The Anthropic list is cursor-paginated (`after_id`/`has_more`/`last_id`,
+/// default page size 20): page through it with `limit=1000` until the
+/// cursor runs out, instead of silently showing only the first page.
 pub async fn fetch_anthropic_models(
     base_url: &str,
     api_key: &str,
 ) -> ProviderResult<Vec<ProviderModelInfo>> {
     let trimmed_base = base_url.trim().trim_end_matches('/');
-    let url = format!("{trimmed_base}/models");
-    let mut builder = shared_client()
-        .get(&url)
-        .timeout(std::time::Duration::from_secs(25))
-        .header("anthropic-version", ANTHROPIC_API_VERSION);
-    if !api_key.trim().is_empty() {
-        builder = builder.header("x-api-key", api_key.trim());
+    let mut models = Vec::new();
+    let mut after: Option<String> = None;
+    // Safeguard against a misbehaving endpoint that never clears
+    // `has_more`: 10 pages x 1000 is far beyond any real catalog.
+    for _ in 0..10 {
+        let mut url = format!("{trimmed_base}/models?limit=1000");
+        if let Some(cursor) = after.as_deref().filter(|s| !s.is_empty()) {
+            url.push_str(&format!("&after_id={cursor}"));
+        }
+        let mut builder = shared_client()
+            .get(&url)
+            .timeout(std::time::Duration::from_secs(25))
+            .header("anthropic-version", ANTHROPIC_API_VERSION);
+        if !api_key.trim().is_empty() {
+            builder = builder.header("x-api-key", api_key.trim());
+        }
+        let resp = builder.send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let retry_after = parse_retry_after(resp.headers());
+            let err_text = resp.text().await.unwrap_or_default();
+            return Err(ProviderError::from_http_status(
+                status.as_u16(),
+                truncate_err(&err_text),
+                retry_after,
+            ));
+        }
+        let body: Value = resp.json().await?;
+        let (mut page, next) = parse_anthropic_models_page(&body);
+        models.append(&mut page);
+        match next {
+            Some(cursor)
+                if !cursor.is_empty() && after.as_deref() != Some(cursor.as_str()) =>
+            {
+                after = Some(cursor);
+            }
+            _ => break,
+        }
     }
-    let resp = builder.send().await?;
-    let status = resp.status();
-    if !status.is_success() {
-        let retry_after = parse_retry_after(resp.headers());
-        let err_text = resp.text().await.unwrap_or_default();
-        return Err(ProviderError::from_http_status(
-            status.as_u16(),
-            truncate_err(&err_text),
-            retry_after,
-        ));
-    }
-    let body: Value = resp.json().await?;
+    Ok(models)
+}
+
+/// Parse one `GET /models` page: the model rows plus the next cursor
+/// (`last_id` while `has_more` is set, else None). Pure for tests.
+///
+/// Capability truth comes from the payload when it carries one:
+/// `capabilities.effort.<level>.supported` gates supported efforts per
+/// level (not every `max` model supports `xhigh`), `image_input` is the
+/// vision signal, and a `thinking` block marks reasoning support.
+/// Endpoints without a capabilities block (proxies) keep the static
+/// inference. Pricing is never reported by this API, so it stays None.
+pub(super) fn parse_anthropic_models_page(
+    body: &Value,
+) -> (Vec<ProviderModelInfo>, Option<String>) {
     let items = body
         .get("data")
         .and_then(|v| v.as_array())
@@ -50,7 +88,7 @@ pub async fn fetch_anthropic_models(
         .cloned()
         .unwrap_or_default();
     let mut models = Vec::with_capacity(items.len());
-    for item in items {
+    for item in &items {
         let Some(id) = item
             .get("id")
             .and_then(|v| v.as_str())
@@ -69,8 +107,19 @@ pub async fn fetch_anthropic_models(
             .or_else(|| item.get("context_window"))
             .or_else(|| item.get("context_length"))
             .and_then(|v| v.as_u64());
-        let (supported_efforts, default_effort) = crate::infer_api_model_efforts(id);
-        let supports_reasoning = !supported_efforts.is_empty();
+        let capabilities = item.get("capabilities");
+        let (supported_efforts, default_effort) = anthropic_capability_efforts(capabilities, id);
+        let thinking = capabilities
+            .and_then(|c| c.get("thinking"))
+            .is_some_and(|t| !t.is_null());
+        let supports_reasoning = !supported_efforts.is_empty() || thinking;
+        // Vision is reported per model (`image_input`); absent means
+        // unknown, not true. Client tool use is a Messages API feature
+        // every model this catalog serves supports, and the payload
+        // carries no generic tools flag, so tools stays reported.
+        let supports_vision = capabilities
+            .and_then(|c| c.get("image_input"))
+            .and_then(|v| v.as_bool());
         models.push(ProviderModelInfo {
             id: id.to_string(),
             display_name,
@@ -78,16 +127,54 @@ pub async fn fetch_anthropic_models(
             context_window,
             supported_efforts,
             default_effort,
-            // The Anthropic /models catalog serves only multimodal,
-            // tool-capable Claude models; pricing is never reported here.
             price_input_micro_per_mtok: None,
             price_output_micro_per_mtok: None,
-            supports_vision: Some(true),
+            supports_vision,
             supports_tools: Some(true),
             supports_reasoning,
         });
     }
-    Ok(models)
+    let next = if body.get("has_more").and_then(|v| v.as_bool()) == Some(true) {
+        body.get("last_id")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    (models, next)
+}
+
+/// Supported/default efforts for one Anthropic model row. When the
+/// payload carries `capabilities.effort`, only levels whose
+/// `<level>.supported` is true count (and the inferred default applies
+/// only when that level is actually supported); otherwise the static
+/// per-model inference runs, as before.
+fn anthropic_capability_efforts(
+    capabilities: Option<&Value>,
+    id: &str,
+) -> (Vec<String>, Option<String>) {
+    let effort = capabilities.and_then(|c| c.get("effort"));
+    let Some(effort) = effort.filter(|e| e.is_object()) else {
+        return crate::infer_api_model_efforts(id);
+    };
+    if effort.get("supported").and_then(|v| v.as_bool()) == Some(false) {
+        return (Vec::new(), None);
+    }
+    let supported: Vec<String> = ["low", "medium", "high", "xhigh", "max"]
+        .into_iter()
+        .filter(|level| {
+            effort
+                .get(level)
+                .and_then(|v| v.get("supported"))
+                .and_then(|v| v.as_bool())
+                == Some(true)
+        })
+        .map(str::to_string)
+        .collect();
+    let (_, inferred_default) = crate::infer_api_model_efforts(id);
+    let default_effort = inferred_default.filter(|d| supported.iter().any(|e| e == d));
+    (supported, default_effort)
 }
 
 /// Anthropic Messages API SSE streaming provider with `cache_control: ephemeral` support.

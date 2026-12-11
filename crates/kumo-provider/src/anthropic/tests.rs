@@ -299,3 +299,68 @@
 
         server_task.abort();
     }
+
+    #[test]
+    fn models_page_parses_cursor_and_capability_efforts() {
+        let body = json!({
+            "data": [
+                {
+                    "id": "claude-opus-5",
+                    "display_name": "Claude Opus 5",
+                    "max_input_tokens": 200000,
+                    "capabilities": {
+                        "image_input": false,
+                        "thinking": { "types": { "enabled": true } },
+                        "effort": {
+                            "supported": true,
+                            "low": { "supported": true },
+                            "medium": { "supported": true },
+                            "high": { "supported": true },
+                            "xhigh": { "supported": false },
+                            "max": { "supported": true }
+                        }
+                    }
+                },
+                {
+                    "id": "claude-sonnet-4-5",
+                    "max_input_tokens": 1000000
+                }
+            ],
+            "has_more": true,
+            "last_id": "claude-sonnet-4-5"
+        });
+        let (models, next) =
+            super::provider::parse_anthropic_models_page(&body);
+        assert_eq!(next.as_deref(), Some("claude-sonnet-4-5"));
+        assert_eq!(models.len(), 2);
+
+        let opus = &models[0];
+        assert_eq!(opus.context_window, Some(200000));
+        // Per-level gating: xhigh is unsupported on this model even
+        // though max is; the inferred "high" default survives because
+        // the payload supports it.
+        assert_eq!(opus.supported_efforts, vec!["low", "medium", "high", "max"]);
+        assert_eq!(opus.default_effort.as_deref(), Some("high"));
+        assert_eq!(opus.supports_vision, Some(false));
+        assert!(opus.supports_reasoning);
+
+        // No capabilities block: static inference still applies and
+        // vision stays unknown instead of claimed.
+        let sonnet = &models[1];
+        assert_eq!(sonnet.context_window, Some(1000000));
+        assert!(!sonnet.supported_efforts.is_empty());
+        assert_eq!(sonnet.supports_vision, None);
+    }
+
+    #[test]
+    fn models_page_without_has_more_has_no_cursor() {
+        let body = json!({
+            "data": [{ "id": "claude-haiku-4-5", "max_input_tokens": 200000 }],
+            "has_more": false,
+            "last_id": "claude-haiku-4-5"
+        });
+        let (models, next) =
+            super::provider::parse_anthropic_models_page(&body);
+        assert_eq!(next, None);
+        assert_eq!(models.len(), 1);
+    }

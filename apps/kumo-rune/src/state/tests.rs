@@ -447,6 +447,7 @@ fn model_reload_sets_diff_badge() {
     s.apply_client_event(ClientEvent::ProviderModelsLoaded {
         rail_id: "openai-compat".to_string(),
         models: vec![header_model_info("gpt-x"), header_model_info("gpt-y")],
+        open_models: true,
     });
     assert_eq!(s.provider_new_model_counts.get("openai-compat"), Some(&1));
 }
@@ -559,7 +560,7 @@ fn hide_all_view_writes_empty_record_and_undo_restores_all() {
     assert!(!s.header_model_visible("openai-compat", "plain-chat"));
     // Undo: the snapshot had no record -> the record drops and every
     // model shows again.
-    s.undo_last_bulk_header_models();
+    s.undo_last_bulk_header_models("openai-compat");
     assert!(!s.header_visible_models.contains_key("openai-compat"));
     assert!(s.header_model_visible("openai-compat", "gpt-5"));
     assert!(s.header_model_visible("openai-compat", "plain-chat"));
@@ -570,22 +571,27 @@ fn bulk_restore_tracks_snapshot_and_single_toggle_clears() {
     let mut s = provider_card_state();
     // A bulk action snapshots the pre-action record (None here).
     s.hide_view_header_models("openai-compat");
-    let snapshot = s.bulk_restore.as_ref().expect("undo snapshot");
-    assert_eq!(snapshot.entry_id, "openai-compat");
-    assert!(snapshot.record.is_none());
-    // A single toggle clears the strip.
+    let snapshot = s
+        .bulk_restore
+        .get("openai-compat")
+        .expect("undo snapshot");
+    assert!(snapshot.is_none());
+    // A single toggle clears this card's strip.
     s.toggle_header_visible_model("openai-compat", "gpt-5");
-    assert!(s.bulk_restore.is_none());
+    assert!(!s.bulk_restore.contains_key("openai-compat"));
     // Bulk again with a record: undo restores the exact pre-action set.
     s.hide_view_header_models("openai-compat");
-    let snapshot = s.bulk_restore.as_ref().expect("undo snapshot");
-    let restored = snapshot.record.clone().expect("record snapshot");
+    let snapshot = s
+        .bulk_restore
+        .get("openai-compat")
+        .expect("undo snapshot");
+    let restored = snapshot.clone().expect("record snapshot");
     assert!(restored.contains("gpt-5"));
     assert!(!restored.contains("plain-chat"));
-    s.undo_last_bulk_header_models();
+    s.undo_last_bulk_header_models("openai-compat");
     assert_eq!(s.header_visible_models.get("openai-compat"), Some(&restored));
     // Undo without a pending snapshot leaves the record alone.
-    s.undo_last_bulk_header_models();
+    s.undo_last_bulk_header_models("openai-compat");
     assert_eq!(s.header_visible_models.get("openai-compat"), Some(&restored));
 }
 
@@ -596,6 +602,7 @@ fn model_reload_tracks_new_model_ids() {
     s.apply_client_event(ClientEvent::ProviderModelsLoaded {
         rail_id: "openai-compat".to_string(),
         models: vec![header_model_info("gpt-x"), header_model_info("gpt-y")],
+        open_models: true,
     });
     assert_eq!(s.provider_new_model_counts.get("openai-compat"), Some(&1));
     let ids = s
@@ -609,6 +616,7 @@ fn model_reload_tracks_new_model_ids() {
     s.apply_client_event(ClientEvent::ProviderModelsLoaded {
         rail_id: "openai-compat".to_string(),
         models: vec![header_model_info("gpt-x")],
+        open_models: true,
     });
     assert!(!s.provider_new_model_counts.contains_key("openai-compat"));
     assert!(!s.provider_new_model_ids.contains_key("openai-compat"));
@@ -617,6 +625,7 @@ fn model_reload_tracks_new_model_ids() {
     s.apply_client_event(ClientEvent::ProviderModelsLoaded {
         rail_id: "copilot".to_string(),
         models: vec![header_model_info("mai-1")],
+        open_models: true,
     });
     assert!(!s.provider_new_model_counts.contains_key("copilot"));
     assert!(!s.provider_new_model_ids.contains_key("copilot"));
@@ -625,6 +634,7 @@ fn model_reload_tracks_new_model_ids() {
     s.apply_client_event(ClientEvent::ProviderModelsLoaded {
         rail_id: "openai-compat".to_string(),
         models: vec![header_model_info("gpt-x"), header_model_info("gpt-z")],
+        open_models: true,
     });
     assert!(s.provider_new_model_ids.contains_key("openai-compat"));
     s.refresh_provider_models("openai-compat");
@@ -1001,4 +1011,126 @@ fn bot_create_success_selects_new_bot_and_closes_form() {
     assert!(s.bot_create.name.is_empty(), "draft resets after success");
     assert!(!s.form_edits.contains_key("bot-create:name"));
     assert_eq!(s.bots.iter().filter(|b| b.id == created_id).count(), 1);
+}
+
+#[test]
+fn header_initiated_load_does_not_open_provider_card() {
+    let mut s = header_menu_state();
+    s.apply_client_event(ClientEvent::ProviderModelsLoaded {
+        rail_id: "openai-compat".to_string(),
+        models: vec![header_model_info("gpt-x")],
+        open_models: false,
+    });
+    assert!(!s.provider_models_open.contains("openai-compat"));
+    s.apply_client_event(ClientEvent::ProviderModelsLoaded {
+        rail_id: "openai-compat".to_string(),
+        models: vec![header_model_info("gpt-x")],
+        open_models: true,
+    });
+    assert!(s.provider_models_open.contains("openai-compat"));
+}
+
+#[test]
+fn pinned_section_hides_allowlist_hidden_model_but_keeps_pin_record() {
+    let mut s = provider_card_state();
+    s.toggle_header_pinned_model("openai-compat", "plain-chat");
+    let shown = |s: &AppState| {
+        s.header_menu_sections()
+            .iter()
+            .any(|(_, rows)| rows.iter().any(|r| r.1 == "plain-chat"))
+    };
+    assert!(shown(&s));
+    s.toggle_header_visible_model("openai-compat", "plain-chat");
+    assert!(!shown(&s), "hidden model leaves the shortcut sections");
+    assert!(
+        s.is_header_pinned("openai-compat", "plain-chat"),
+        "the pin record itself is preserved for when it is unhidden"
+    );
+}
+
+#[test]
+fn manual_model_toggle_hides_and_restores_via_allowlist() {
+    let mut s = provider_card_state();
+    assert!(s.add_header_custom_model("openai-compat", "my-model:latest"));
+    assert!(
+        !s.add_header_custom_model("openai-compat", "gpt-5"),
+        "an id already in the live list is rejected as manual"
+    );
+    assert!(s.header_model_visible("openai-compat", "my-model:latest"));
+    s.toggle_header_visible_model("openai-compat", "my-model:latest");
+    assert!(!s.header_model_visible("openai-compat", "my-model:latest"));
+    let groups = s.header_model_groups();
+    let group = groups.iter().find(|g| g.entry_id == "openai-compat").unwrap();
+    assert!(!group.models.iter().any(|m| m.id == "my-model:latest"));
+    // Toggling back completes the full universe again: record drops.
+    s.toggle_header_visible_model("openai-compat", "my-model:latest");
+    assert!(s.header_model_visible("openai-compat", "my-model:latest"));
+    assert!(!s.header_visible_models.contains_key("openai-compat"));
+}
+
+#[test]
+fn effort_without_default_uses_default_chip_and_clear_restores_it() {
+    let mut s = header_menu_state();
+    s.provider_models.insert(
+        "openai-compat".to_string(),
+        vec![header_model_info_with_efforts("demo-model", &["low", "high"], None)],
+    );
+    let effort = s.header_effort().expect("effort row");
+    assert_eq!(effort.selected, None);
+    assert!(effort.uses_default, "no stored effort + no default = default chip");
+
+    s.select_header_effort("high");
+    assert_eq!(s.bot_edit.acp_effort, "high");
+    let effort = s.header_effort().unwrap();
+    assert_eq!(effort.selected.as_deref(), Some("high"));
+    assert!(!effort.uses_default);
+
+    s.select_header_effort_default();
+    assert!(s.bot_edit.acp_effort.is_empty());
+    let effort = s.header_effort().unwrap();
+    assert_eq!(effort.selected, None);
+    assert!(effort.uses_default);
+}
+
+#[test]
+fn model_price_and_context_suffixes_format_honestly() {
+    let mut m = header_model_info("x");
+    m.price_input_micro_per_mtok = Some(5_000);
+    m.price_output_micro_per_mtok = Some(1_500_000);
+    m.context_window = Some(400_000);
+    assert_eq!(model_price_suffix(&m), " · $0.005/$1.50/MTok");
+    assert_eq!(model_context_suffix(&m), " · 400k");
+    let bare = header_model_info("y");
+    assert_eq!(model_price_suffix(&bare), "");
+    assert_eq!(model_context_suffix(&bare), "");
+}
+
+#[test]
+fn provider_vault_save_keeps_input_until_success_and_open_masks() {
+    let mut s = provider_card_state();
+    s.providers
+        .iter_mut()
+        .find(|e| e.id == "openai-compat")
+        .unwrap()
+        .vault_key_name = Some("openai_api_key".to_string());
+    s.open_provider_token_input("openai-compat");
+    s.provider_token_edit.text.push_str("sk-test-123");
+    s.provider_token_visible = true;
+    s.request_provider_vault_save("openai-compat");
+    // Not cleared at send time: a transport failure keeps the secret
+    // available for retry.
+    assert_eq!(s.provider_token_edit.text, "sk-test-123");
+    assert_eq!(s.provider_token_target.as_deref(), Some("openai-compat"));
+    // The landed save clears the input.
+    s.apply_client_event(ClientEvent::ProviderVaultDone {
+        rail_id: "openai-compat".to_string(),
+        key_name: "openai_api_key".to_string(),
+        deleted: false,
+    });
+    assert!(s.provider_token_edit.text.is_empty());
+    assert!(s.provider_token_target.is_none());
+    // Reopening always starts masked, even after a reveal elsewhere.
+    s.provider_token_visible = true;
+    s.open_provider_token_input("openai-compat");
+    assert!(!s.provider_token_visible);
 }

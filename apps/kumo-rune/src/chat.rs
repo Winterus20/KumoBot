@@ -529,11 +529,7 @@ pub fn model_menu_overlay(
             if model.is_free {
                 line.push_str(" · ücretsiz");
             }
-            if let Some(w) = model.context_window {
-                if w > 0 {
-                    line.push_str(&format!(" · {}k", w / 1000));
-                }
-            }
+            line.push_str(&crate::state::model_context_suffix(model));
             line.push_str(&crate::state::model_price_suffix(model));
             line.push_str(&crate::state::model_capability_suffix(model));
             let entry_id = group.entry_id.clone();
@@ -725,23 +721,51 @@ pub fn model_menu_overlay(
                     .font(ts::LABEL)
                     .color(theme.text_secondary),
             );
-        for (row_idx, chunk) in effort.supported.chunks(3).enumerate() {
+        // When no level is effectively selected (typically: nothing
+        // stored and the model reports no default), a leading
+        // "Varsayılan" chip shows the provider default applies and
+        // clears any stale stored effort on pick.
+        let mut items: Vec<(String, bool)> = Vec::new();
+        if effort.selected.is_none() {
+            items.push(("Varsayılan".to_string(), true));
+        }
+        for level in &effort.supported {
+            items.push((level.clone(), false));
+        }
+        for (row_idx, chunk) in items.chunks(3).enumerate() {
             let mut chip_row = row()
                 .key(format!("header-model-effort-row-{row_idx}"))
                 .w_full()
                 .gap(6.0);
-            for level in chunk {
-                let selected = effort.selected.as_deref() == Some(level.as_str());
-                let level_pick = level.clone();
+            for (label_text, is_default_chip) in chunk {
+                let selected = if *is_default_chip {
+                    effort.uses_default
+                } else {
+                    effort.selected.as_deref() == Some(label_text.as_str())
+                };
+                let level_pick = label_text.clone();
+                let default_pick = *is_default_chip;
+                let chip_key = if default_pick {
+                    "header-effort-default".to_string()
+                } else {
+                    format!("header-effort-{label_text}")
+                };
+                let chip_label = if default_pick {
+                    if selected {
+                        "Efor: varsayılan, seçili".to_string()
+                    } else {
+                        "Efor: varsayılan".to_string()
+                    }
+                } else if selected {
+                    format!("Efor: {label_text}, seçili")
+                } else {
+                    format!("Efor: {label_text}")
+                };
                 chip_row = chip_row.child(
                     el()
-                        .key(format!("header-effort-{level}"))
+                        .key(chip_key)
                         .role("button")
-                        .label(if selected {
-                            format!("Efor: {level}, seçili")
-                        } else {
-                            format!("Efor: {level}")
-                        })
+                        .label(chip_label)
                         .focusable(true)
                         .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
                         .h(30.0)
@@ -755,10 +779,14 @@ pub fn model_menu_overlay(
                         .border(1.0, if selected { theme.accent } else { theme.border })
                         .center()
                         .on_press(move |st: &mut AppState| {
-                            st.select_header_effort(&level_pick);
+                            if default_pick {
+                                st.select_header_effort_default();
+                            } else {
+                                st.select_header_effort(&level_pick);
+                            }
                         })
                         .child(
-                            text(level.clone())
+                            text(label_text.clone())
                                 .font(ts::LABEL)
                                 .color(if selected {
                                     theme.accent
