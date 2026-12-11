@@ -2,7 +2,7 @@
 
 > **Canlı snapshot.** Bu dosya yalnız güncel durumu taşır; bütçe **≤20 KB**. Tarihli kayıtlar [archive/state-history-2026-12.md](archive/state-history-2026-12.md) ve [log/](log/) altındadır; buraya changelog maddesi eklenmez. Ayrıntı ilgili günlüğe yazılır, buradaki satır güncellenir.
 
-**Son güncelleme:** 2026-12-11 (brain inceltme; bkz. [günlük](log/2026-12-11-brain-inceltme.md))
+**Son güncelleme:** 2026-12-11 (frontend ilham siteleri sentezi; bkz. [günlük](log/2026-12-11-frontend-ilham-siteleri.md))
 
 ## Aktif Faz
 
@@ -30,6 +30,7 @@
 
 ## Son Oturum Bağlantısı
 
+- [2026-12-11 — Frontend ilham siteleri (10 site, ekip analizi)](log/2026-12-11-frontend-ilham-siteleri.md): 10 site kaydedildi ve analiz edildi; [sentez](research/2026-12-11-frontend-ilham-sentez.md) P0/P1/P2 yol haritasını verir (kod taşınmaz, desen taşınır; en ucuz kazanç TR katlaması + belge-kod sürüklenmesi kapatma).
 - [2026-12-11 — Brain inceltme (state/index şişmesi)](log/2026-12-11-brain-inceltme.md): `state.md` canlı snapshot'a indi (≤20 KB), tarihli maddeler [arşive](archive/state-history-2026-12.md) taşındı, `index.md` üretilmiş bölümlerle ≤15 KB'a indi.
 - En yeni günlükler [index.md](index.md) içindeki üretilmiş Log bölümünden izlenir; tam liste `brain/log/*.md` glob'udur (oturum başında envanter okunmaz).
 

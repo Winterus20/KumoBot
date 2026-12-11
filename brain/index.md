@@ -51,17 +51,17 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. **Oturum başında tam m
 
 <!-- BEGIN GENERATED:research -->
 - [research/README.md](research/README.md) — araştırma standardı ve kök docs/ köprüsü; tam harita ve docs listesi orada.
-Toplam 46 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+Toplam 49 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
 - [Frontend İlham Siteleri — Kumo Rune Sentezi (2026-12-11)](research/2026-12-11-frontend-ilham-sentez.md)
+- [Kumo Rune yerel frontend denetimi — 2026-12-11](research/2026-12-11-yerel-frontend-audit.md)
+- [Frontend İlham — B Grubu (2026-12-11)](research/2026-12-11-frontend-ilham-b-grubu.md)
+- [Frontend İlhamı — A Grubu (2026-12-11)](research/2026-12-11-frontend-ilham-a-grubu.md)
 - [Provider Model Kartı — Toplu Seçim ve Arama Planı](research/2026-12-11-provider-model-toplu-secim-arama-plani.md)
 - [Avatar Uygulama Planı (WP-A..WP-F)](research/2026-12-11-avatar-uygulama-plani.md)
 - [Avatar İyileştirme Planı](research/2026-12-11-avatar-iyilestirme-plani.md)
 - [Rune UI — javii.es Efektleri Uygulama Planı](research/2026-12-11-javii-rune-uygulama-plani.md)
 - [UI Önce Açılırsa Bot Listesinin Boş Kalması — Kök Neden ve Resync Planı](research/2026-12-11-ui-kumod-acilis-sirasi-resync.md)
 - [Agent Servis Formları — Beyin Fırtınası Araştırma Notu (2026-12-10)](research/2026-12-10-agent-servis-formlari.md)
-- [Gemini ile Düşünülen KumoBot Fikirleri (2026-12-10)](research/2026-12-10-gemini-kumobot-vizyonu.md)
-- [Provider sekmesi ve model seçme — sentez](research/2026-12-10-provider-model-secme-sentezi.md)
-- [Sohbet yüzeyi — kullanıcının "siyah üstüne gri sayfa" geri bildirimi](research/2026-12-10-ui-sohbet-yuzeyi.md)
 <!-- END GENERATED:research -->
 
 ---
@@ -69,7 +69,8 @@ Toplam 46 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 135 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 136 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-11** — [2026-12-11 — Frontend ilham siteleri ve Rune sentezi](log/2026-12-11-frontend-ilham-siteleri.md)
 - **2026-12-11** — [2026-12-11 — Brain İnceltme: state/index Şişmesi](log/2026-12-11-brain-inceltme.md)
 - **2026-12-11** — [Onaylar sekmesi kaldırıldı (2026-12-11)](log/2026-12-11-remove-approvals-tab.md)
 - **2026-12-11** — [İkon butonlar + bot satırı sağ-tık temizleme menüsü (2026-12-11)](log/2026-12-11-ui-icons-context-menu.md)
@@ -84,7 +85,6 @@ Toplam 135 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-11** — [Gözler de bakış yönüne dönüyor (2026-12-11)](log/2026-12-11-avatar-eye-turn.md)
 - **2026-12-11** — [Tam imleç bakışı + Görünüm önizlemesi takibi (2026-12-11)](log/2026-12-11-avatar-exact-gaze.md)
 - **2026-12-11** — [2026-12-11 — GitHub Politikası: Yalnız Commit Otomatik](log/2026-12-11-github-commit-politikasi.md)
-- **2026-12-11** — [Avatar dönüş kalibrasyonu (2026-12-11)](log/2026-12-11-avatar-turn-calibration.md)
 <!-- END GENERATED:log -->
 
 ---
