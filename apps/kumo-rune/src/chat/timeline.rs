@@ -1,5 +1,5 @@
 use super::*;
-use crate::state::ToolLine;
+use crate::state::{MsgSegment, ToolLine};
 
 pub(super) fn timeline(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme, main_width: f32, panel_w: f32) -> El {
     if s.timeline.is_empty() {
@@ -212,7 +212,125 @@ fn markdown_style(kit: &Kit) -> MarkdownStyle {
 
 fn assistant_row(s: &AppState, kit: &Kit, theme: &UiTheme, m: &ChatMsg) -> El {
     let mut body = col().key(format!("msg-body-{}", m.id)).grow(1.0).min_w(0.0).gap(6.0);
-    body = body.child(markdown_el(&m.text, kit, m.streaming));
+    // Segments render in arrival order: a thinking block (thinking text
+    // with its following tool calls inside it), then text, then the next
+    // thinking block. Tool calls with no preceding thinking render in
+    // their own standalone block. Messages built the old way (no segments) reconstruct
+    // as tools first, text last.
+    let legacy: Vec<MsgSegment>;
+    let segs: &[MsgSegment] = if m.segments.is_empty() && (!m.tools.is_empty() || !m.text.is_empty()) {
+        legacy = legacy_segments(m);
+        &legacy
+    } else {
+        &m.segments
+    };
+    // Global tool index per segment: tool-row keys count regular calls in
+    // arrival order, independent of how blocks group them.
+    let mut tool_idx_of: Vec<usize> = vec![usize::MAX; segs.len()];
+    let mut next_tool = 0usize;
+    for (i, seg) in segs.iter().enumerate() {
+        if regular_tool_of(seg).is_some() {
+            tool_idx_of[i] = next_tool;
+            next_tool += 1;
+        }
+    }
+    let mut i = 0usize;
+    while i < segs.len() {
+        if let Some(first) = thinking_text_of(&segs[i]) {
+            let start = i;
+            let mut think_text = first.to_string();
+            let mut tools: Vec<(usize, &ToolLine)> = Vec::new();
+            i += 1;
+            while i < segs.len() {
+                if let Some(t) = thinking_text_of(&segs[i]) {
+                    join_thinking(&mut think_text, t);
+                    i += 1;
+                } else if let Some(tool) = regular_tool_of(&segs[i]) {
+                    tools.push((i, tool));
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            body = body.child(thinking_block(
+                s,
+                theme,
+                m,
+                start,
+                &think_text,
+                &tools,
+                &tool_idx_of,
+                i >= segs.len(),
+            ));
+        } else if let Some(tool) = regular_tool_of(&segs[i]) {
+            let start = i;
+
+
+            let mut tools: Vec<(usize, &ToolLine)> = vec![(i, tool)];
+            i += 1;
+            while i < segs.len() {
+                match regular_tool_of(&segs[i]) {
+                    Some(next) => {
+                        tools.push((i, next));
+                        i += 1;
+                    }
+                    None => break,
+                }
+            }
+            let mut block = col()
+                .key(format!("tools-{}-{start}", m.id))
+                .w_full()
+                .min_w(0.0)
+                .gap(4.0);
+            for (tool_seg, t) in &tools {
+                block = block.child(tool_row(theme, &m.id, tool_idx_of[*tool_seg], t));
+            }
+            body = body.child(block);
+        } else if let MsgSegment::Text(t) = &segs[i] {
+            if !t.is_empty() {
+                body = body.child(
+                    col()
+                        .key(format!("text-{}-{i}", m.id))
+                        .w_full()
+                        .min_w(0.0)
+                        .child(markdown_el(t, kit, m.streaming)),
+                );
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    // Reconcile a compat text that grew outside the segment helpers (the
+    // turn-error path still appends to the text field directly): render
+    // the extra suffix once at the end instead of losing it.
+    let seg_text_len: usize = segs
+        .iter()
+        .map(|seg| match seg {
+            MsgSegment::Text(t) => t.len(),
+            _ => 0,
+        })
+        .sum();
+    if m.text.len() > seg_text_len {
+        let seg_text: String = segs
+            .iter()
+            .filter_map(|seg| match seg {
+                MsgSegment::Text(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        if let Some(suffix) = m.text.strip_prefix(&seg_text) {
+            if !suffix.is_empty() {
+                body = body.child(
+                    col()
+                        .key(format!("text-{}-extra", m.id))
+                        .w_full()
+                        .min_w(0.0)
+                        .child(markdown_el(suffix, kit, m.streaming)),
+                );
+            }
+        }
+    }
     if m.streaming {
         body = body.child(
             row()
@@ -262,53 +380,235 @@ pub(super) fn mono_preview(s: &str) -> String {
     }
 }
 
-/// Group header words: a running group says so instead of showing a
-/// finished duration, and finished groups with failures name the count
-/// (the header is the only line visible while collapsed, so an error
-/// must be readable there, not only inside).
-pub(super) fn tool_group_label(
-    secs: Option<u32>,
+/// Closed thinking-block header words: the block's tool calls sit inside
+/// it, so the one visible line names the block and its call count; a
+/// running block says so in words, and failures name their count (the
+/// header is the only line visible while collapsed, so an error must be
+/// readable there, not only inside).
+pub(super) fn thinking_label(
     tool_count: usize,
     any_running: bool,
     error_count: usize,
     open: bool,
 ) -> String {
     let arrow = if open { "▾" } else { "▸" };
-    let mut label = if any_running {
-        format!("{arrow} çalışıyor · {tool_count} araç çağrısı")
-    } else {
-        match secs {
-            Some(secs) => format!("{arrow} {secs} sn çalıştı · {tool_count} araç çağrısı"),
-            None => format!("{arrow} {tool_count} araç çağrısı"),
-        }
-    };
+    let mut label = format!("{arrow} Düşünme");
+    if tool_count > 0 {
+        label.push_str(&format!(" · {tool_count} araç çağrısı"));
+    }
+    if any_running {
+        label.push_str(" · çalışıyor");
+    }
     if error_count > 0 {
         label.push_str(&format!(" · {error_count} hata"));
     }
     label
 }
 
-/// Accessible name for the group header button: the same facts as
-/// tool_group_label without the arrow glyph.
-pub(super) fn tool_group_accessible(
-    secs: Option<u32>,
+/// Accessible name for the thinking header button: the same facts as
+/// thinking_label without the arrow glyph.
+pub(super) fn thinking_accessible(
     tool_count: usize,
     any_running: bool,
     error_count: usize,
 ) -> String {
-    let mut label = if any_running {
-        format!("çalışıyor, {tool_count} araç çağrısı")
-    } else {
-        match secs {
-            Some(secs) => format!("{secs} sn çalıştı, {tool_count} araç çağrısı"),
-            None => format!("{tool_count} araç çağrısı"),
-        }
-    };
+    let mut label = String::from("Düşünme");
+    if tool_count > 0 {
+        label.push_str(&format!(", {tool_count} araç çağrısı"));
+    }
+    if any_running {
+        label.push_str(", çalışıyor");
+    }
     if error_count > 0 {
         label.push_str(&format!(", {error_count} hatalı"));
     }
     label
 }
+
+
+/// The worked-for line: duration only. The calls themselves render in
+/// place inside the assistant segments now, so this row no longer lists
+/// them (that repetition was the wall of cards in the old view).
+pub(super) fn worked_summary_label(secs: Option<u32>, any_running: bool) -> String {
+    if any_running {
+        "çalışıyor".to_string()
+    } else {
+        match secs {
+            Some(secs) => format!("{secs} sn çalıştı"),
+            None => "çalıştı".to_string(),
+        }
+    }
+}
+
+/// Synthetic placeholder summaries emitted by some runtimes in place of
+/// real arguments/output: {"summary":"<tool> [pending]"} and kin. Returns
+/// the cleaned summary text (state suffix stripped) when the value is
+/// exactly that shape, so callers can hide the boxes and show the clean
+/// words instead of raw JSON. Real payloads return None.
+pub(super) fn synthetic_summary(s: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(s.trim()).ok()?;
+    let summary = value.get("summary")?.as_str()?;
+    for state in ["pending", "in_progress", "completed", "failed"] {
+        let suffix = format!(" [{state}]");
+        if let Some(clean) = summary.strip_suffix(&suffix) {
+            return Some(clean.trim().to_string());
+        }
+    }
+    None
+}
+
+/// Header name for one call: thoughts read as thinking, and a raw
+/// "call_..." id (some runtimes name the call, not the tool) reads as a
+/// generic label instead of an opaque identifier.
+pub(super) fn tool_display_name(name: &str) -> String {
+    if name == "thought" {
+        "Düşünme".to_string()
+    } else if name.starts_with("call_") {
+        "Araç çağrısı".to_string()
+    } else {
+        name.to_string()
+    }
+}
+
+/// The target words shown in a tool-row header: a synthetic summary is
+/// cleaned (and dropped when it only repeats the tool name), real
+/// arguments keep the raw text the header always truncated.
+fn clean_header_target(t: &ToolLine) -> String {
+    if t.name == "thought" {
+        return String::new();
+    }
+    match synthetic_summary(&t.target) {
+        Some(clean) => {
+            if clean.is_empty() || clean == t.name {
+                String::new()
+            } else {
+                clean
+            }
+        }
+        None => t.target.clone(),
+    }
+}
+
+/// Thinking text carried by a segment: a Thinking segment, or a legacy
+/// thought Tool segment (its output is the reasoning text).
+fn thinking_text_of(seg: &MsgSegment) -> Option<&str> {
+    match seg {
+        MsgSegment::Thinking(text) => Some(text.as_str()),
+        MsgSegment::Tool(t) if t.name == "thought" => Some(t.output.as_str()),
+        _ => None,
+    }
+}
+
+/// The tool line of a regular (non-thought) Tool segment.
+fn regular_tool_of(seg: &MsgSegment) -> Option<&ToolLine> {
+    match seg {
+        MsgSegment::Tool(t) if t.name != "thought" => Some(t),
+        _ => None,
+    }
+}
+
+/// Joins a folded thinking fragment with one separating space.
+fn join_thinking(cur: &mut String, frag: &str) {
+    if !cur.is_empty() && !cur.ends_with(' ') && !frag.starts_with(' ') {
+        cur.push(' ');
+    }
+    cur.push_str(frag);
+}
+
+/// Reconstructs segments for a message built the old way (text/tools
+/// only): tools in order (thoughts as Thinking), text last.
+fn legacy_segments(m: &ChatMsg) -> Vec<MsgSegment> {
+    let mut out: Vec<MsgSegment> = Vec::new();
+    for t in &m.tools {
+        if t.name == "thought" {
+            out.push(MsgSegment::Thinking(t.output.clone()));
+        } else {
+            out.push(MsgSegment::Tool(t.clone()));
+        }
+    }
+    if !m.text.is_empty() {
+        out.push(MsgSegment::Text(m.text.clone()));
+    }
+    out
+}
+
+/// One thinking block: the Thinking segment plus the tool calls that
+/// follow it, indented inside. Collapsed it is the single summary header
+/// line; open it shows the reasoning text (secondary ink, wrapped) over
+/// the compact tool rows. Closing the block hides its tool calls too.
+/// The toggle reuses worked_open / toggle_worked with a "msg:seg" key,
+/// the same mechanism the old group header used.
+fn thinking_block(
+    s: &AppState,
+    theme: &UiTheme,
+    m: &ChatMsg,
+    seg_idx: usize,
+    think_text: &str,
+    tools: &[(usize, &ToolLine)],
+    tool_idx_of: &[usize],
+    is_last: bool,
+) -> El {
+    let key = format!("{}:{}", m.id, seg_idx);
+    let open = s.worked_open.contains(&key);
+    let any_running = tools.iter().any(|(_, t)| !t.done) || (m.streaming && is_last);
+    let error_count = tools.iter().filter(|(_, t)| t.is_error).count();
+    let mut out = col()
+        .key(format!("thinking-block-{msg_id}-{seg_idx}", msg_id = m.id))
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(
+            row()
+                .key(format!("thinking-{msg_id}-{seg_idx}", msg_id = m.id))
+                .role("button")
+                .label(thinking_accessible(tools.len(), any_running, error_count))
+                .focusable(true)
+                .gap(8.0)
+                .h(hit::SM)
+                .px(6.0)
+                .center_y()
+                .radius(radius::ROW)
+                .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                .on_press({
+                    let key = key.clone();
+                    move |st: &mut AppState| st.toggle_worked(&key)
+                })
+                .child(
+                    text(thinking_label(tools.len(), any_running, error_count, open))
+                        .font(ts::CAPTION)
+                        .color(theme.text_secondary),
+                ),
+        );
+    if open {
+        let mut inner = col()
+            .key(format!("thinking-body-{msg_id}-{seg_idx}", msg_id = m.id))
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(4.0);
+        if !think_text.is_empty() {
+            inner = inner.child(
+                text(think_text.to_string())
+                    .key(format!("thinking-text-{msg_id}-{seg_idx}", msg_id = m.id))
+                    .font(ts::LABEL)
+                    .color(theme.text_secondary)
+                    .wrap(),
+            );
+        }
+        for (tool_seg, t) in tools {
+            inner = inner.child(tool_row(theme, &m.id, tool_idx_of[*tool_seg], t));
+        }
+        out = out.child(
+            row()
+                .key(format!("thinking-indent-{msg_id}-{seg_idx}", msg_id = m.id))
+                .w_full()
+                .min_w(0.0)
+                .child(el().w(14.0))
+                .child(inner),
+        );
+    }
+    out
+}
+
 
 /// One labelled detail section (arguments / result) at the mono inset
 /// pattern the timeline already used for raw tool output.
@@ -338,7 +638,8 @@ fn mono_detail_box(theme: &UiTheme, key: String, content: &str) -> El {
         )
 }
 
-/// One tool call inside an opened group: a single-line header (status
+/// One tool call inside its thinking block (or a standalone block): a
+/// single-line header (status
 /// word + name + truncated target) over its detail sections. The header
 /// keeps the fixed hit::SM height the group header uses, so a status
 /// swap (çalışıyor to tamam) changes words inside the same box height
@@ -352,11 +653,11 @@ fn tool_row(theme: &UiTheme, msg_id: &str, idx: usize, t: &ToolLine) -> El {
     } else {
         theme.accent
     };
-    let thought = t.name == "thought";
-    let display_name = if thought { "Düşünme" } else { &t.name };
+    let display_name = tool_display_name(&t.name);
+    let clean_target = clean_header_target(t);
     let mut accessible = format!("{display_name}, {status}");
-    if !thought && !t.target.is_empty() {
-        accessible.push_str(&format!(", {}", mono_preview(&t.target)));
+    if !clean_target.is_empty() {
+        accessible.push_str(&format!(", {}", mono_preview(&clean_target)));
     }
     let mut head = row()
         .key(format!("tool-head-{msg_id}-{idx}"))
@@ -367,14 +668,14 @@ fn tool_row(theme: &UiTheme, msg_id: &str, idx: usize, t: &ToolLine) -> El {
         .gap(8.0)
         .child(text(status).font(ts::LABEL).color(status_ink))
         .child(
-            text(display_name.to_string())
+            text(display_name)
                 .font(ts::MONO)
                 .color(theme.text),
         );
-    if !thought && !t.target.is_empty() {
+    if !clean_target.is_empty() {
         head = head.child(
             col().grow(1.0).min_w(0.0).child(
-                text(t.target.clone())
+                text(clean_target)
                     .font(ts::MONO)
                     .color(theme.text_secondary)
                     .truncate(),
@@ -396,21 +697,28 @@ fn tool_row(theme: &UiTheme, msg_id: &str, idx: usize, t: &ToolLine) -> El {
             .color(theme.text_faint)
             .wrap()
     };
-    if thought {
-        // Folded reasoning fragments: the output IS the content here, and
-        // the target is always empty, so there is no argument section.
-        if !t.output.is_empty() {
-            out = out.child(mono_detail_box(
-                theme,
-                format!("tool-result-{msg_id}-{idx}"),
-                &mono_preview(&t.output),
-            ));
-        } else if !t.done {
+    if t.name == "thought" {
+        // Legacy guard: segments normally carry thinking as Thinking text;
+        // a thought arriving as a Tool segment renders its output as plain
+        // secondary text, never as a mono box.
+        if !t.output.is_empty() && synthetic_summary(&t.output).is_none() {
+            out = out.child(
+                text(t.output.clone())
+                    .key(format!("tool-result-{msg_id}-{idx}"))
+                    .font(ts::LABEL)
+                    .color(theme.text_secondary)
+                    .wrap(),
+            );
+        } else if !t.done && synthetic_summary(&t.output).is_none() {
             out = out.child(waiting());
         }
         return out;
     }
-    if !t.target.is_empty() {
+    // Synthetic placeholder payloads ({"summary":"<tool> [pending]"} and
+    // kin) render no detail boxes at all: the header status word carries
+    // the state and the cleaned summary already shows in the header.
+    // Real arguments/output keep the mono boxes below.
+    if !t.target.is_empty() && synthetic_summary(&t.target).is_none() {
         out = out.child(tool_section(
             theme,
             "Argümanlar",
@@ -422,15 +730,17 @@ fn tool_row(theme: &UiTheme, msg_id: &str, idx: usize, t: &ToolLine) -> El {
         ));
     }
     if !t.output.is_empty() {
-        out = out.child(tool_section(
-            theme,
-            "Sonuç",
-            mono_detail_box(
+        if synthetic_summary(&t.output).is_none() {
+            out = out.child(tool_section(
                 theme,
-                format!("tool-result-{msg_id}-{idx}"),
-                &mono_preview(&t.output),
-            ),
-        ));
+                "Sonuç",
+                mono_detail_box(
+                    theme,
+                    format!("tool-result-{msg_id}-{idx}"),
+                    &mono_preview(&t.output),
+                ),
+            ));
+        }
     } else if !t.done {
         // No result yet: say so instead of leaving an empty gap. A done
         // call with empty output (historical rows drop the result) shows
@@ -440,59 +750,20 @@ fn tool_row(theme: &UiTheme, msg_id: &str, idx: usize, t: &ToolLine) -> El {
     out
 }
 
-/// Worked-for group row: the run's tool calls under one summary header.
-/// Pattern adapted from affectUI's Tool Call Card (MIT,
-/// https://www.affectui.com/components/tool-call-card) to the data this
-/// timeline carries — ToolLine has no per-call duration or start time,
-/// so the only timer is the group's worked_secs; and AppState offers
-/// no tool retry or clipboard surface, so neither action is shown.
-fn worked_row(s: &AppState, theme: &UiTheme, m: &ChatMsg) -> El {
-    let open = s.worked_open.contains(&m.id);
+/// Worked-for line: the duration of the turn and nothing else. The tool
+/// calls render in place, inside the thinking blocks of the assistant
+/// segments below, so this row no longer repeats them as a separate
+/// group (that repetition put every call of the turn under one wall of
+/// boxes, detached from the thinking and text it happened between).
+fn worked_row(_s: &AppState, theme: &UiTheme, m: &ChatMsg) -> El {
     let any_running = m.tools.iter().any(|t| !t.done);
-    let error_count = m.tools.iter().filter(|t| t.is_error).count();
-    let mut out = col()
+    col()
         .key(format!("worked-{}", m.id))
         .w_full()
         .min_w(0.0)
-        .gap(6.0)
         .child(
-            row()
-                .role("button")
-                .label(tool_group_accessible(
-                    m.worked_secs,
-                    m.tools.len(),
-                    any_running,
-                    error_count,
-                ))
-                .focusable(true)
-                .gap(8.0)
-                // A real hit target: the row used to be 16 pt of text with the
-                // whole line clickable, under the 24 pt WCAG minimum.
-                .h(hit::SM)
-                .px(6.0)
-                .center_y()
-                .radius(radius::ROW)
-                .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
-                .on_press({
-                    let id = m.id.clone();
-                    move |st: &mut AppState| st.toggle_worked(&id)
-                })
-                .child(
-                    text(tool_group_label(
-                        m.worked_secs,
-                        m.tools.len(),
-                        any_running,
-                        error_count,
-                        open,
-                    ))
-                    .font(ts::CAPTION)
-                    .color(theme.text_secondary),
-                ),
-        );
-    if open {
-        for (idx, t) in m.tools.iter().enumerate() {
-            out = out.child(tool_row(theme, &m.id, idx, t));
-        }
-    }
-    out
+            text(worked_summary_label(m.worked_secs, any_running))
+                .font(ts::CAPTION)
+                .color(theme.text_secondary),
+        )
 }

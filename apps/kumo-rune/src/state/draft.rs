@@ -196,7 +196,12 @@ impl AppState {
             id,
             bot_id: bot_id.to_string(),
             role: MessageRole::User,
-            text,
+            text: text.clone(),
+            segments: if text.is_empty() {
+                Vec::new()
+            } else {
+                vec![MsgSegment::Text(text)]
+            },
             streaming: false,
             turn_id: None,
             tools: Vec::new(),

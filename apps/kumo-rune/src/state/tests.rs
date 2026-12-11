@@ -757,6 +757,7 @@ fn send_failed_marks_message_and_retry_clears() {
         bot_id: "bot-1".to_string(),
         role: MessageRole::User,
         text: "merhaba".to_string(),
+        segments: vec![MsgSegment::Text("merhaba".to_string())],
         streaming: false,
         turn_id: None,
         tools: Vec::new(),
@@ -813,6 +814,7 @@ fn push_test_msg(s: &mut AppState, bot_id: &str, streaming: bool) {
         bot_id: bot_id.to_string(),
         role: MessageRole::Assistant,
         text: "x".to_string(),
+        segments: vec![MsgSegment::Text("x".to_string())],
         streaming,
         turn_id: None,
         tools: Vec::new(),
@@ -1421,4 +1423,62 @@ fn provider_vault_save_keeps_input_until_success_and_open_masks() {
     s.provider_token_visible = true;
     s.open_provider_token_input("openai-compat");
     assert!(!s.provider_token_visible);
+}
+
+/// Live event order is recorded as segments: two thought fragments
+/// separated by a tool call (or by text) must NOT fold into the first
+/// thinking segment (the old rev().find(name == "thought") merge), while
+/// consecutive fragments still fold, text deltas fold into one Text
+/// segment, and the compat text/tools summaries stay in sync.
+#[test]
+fn thought_fragments_split_by_tool_or_text_stay_separate_segments() {
+    let mut s = AppState::new();
+    s.selected_bot = Some("bot-1".to_string());
+    s.apply_tool_start("bot-1", "turn-1", "thought", "{\"summary\":\"bir\"}");
+    s.apply_tool_start("bot-1", "turn-1", "read", "dosya.txt");
+    s.apply_tool_start("bot-1", "turn-1", "thought", "{\"summary\":\"iki\"}");
+    s.apply_text_delta("bot-1", "turn-1", "Mer");
+    s.apply_text_delta("bot-1", "turn-1", "haba");
+    s.apply_tool_start("bot-1", "turn-1", "thought", "{\"summary\":\"üç\"}");
+
+    let m = s.messages.last().expect("streaming message");
+    assert_eq!(m.segments.len(), 5);
+    assert_eq!(m.segments[0], MsgSegment::Thinking("bir".to_string()));
+    assert!(matches!(&m.segments[1], MsgSegment::Tool(t) if t.name == "read"));
+    assert_eq!(m.segments[2], MsgSegment::Thinking("iki".to_string()));
+    assert_eq!(m.segments[3], MsgSegment::Text("Merhaba".to_string()));
+    assert_eq!(m.segments[4], MsgSegment::Thinking("üç".to_string()));
+    assert_eq!(m.text, "Merhaba");
+    assert_eq!(
+        m.tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+        vec!["thought", "read", "thought", "thought"]
+    );
+
+    // A further fragment folds into the trailing Thinking segment only.
+    s.apply_tool_start("bot-1", "turn-1", "thought", "{\"summary\":\"dört\"}");
+    let m = s.messages.last().expect("streaming message");
+    assert_eq!(m.segments.len(), 5);
+    assert_eq!(m.segments[4], MsgSegment::Thinking("üç dört".to_string()));
+
+    // The read result completes its segment in place.
+    s.apply_tool_result("bot-1", "turn-1", "read", "içerik", false);
+    let m = s.messages.last().expect("streaming message");
+    assert!(
+        matches!(&m.segments[1], MsgSegment::Tool(t) if t.done && t.output == "içerik"),
+        "tool segment was not completed in place: {:?}",
+        m.segments[1]
+    );
+
+    // Final text identical to what streamed changes nothing; an extended
+    // final text appends only the suffix (as a trailing Text segment,
+    // since thinking is the trailing segment here).
+    s.apply_turn_completed("bot-1", "turn-1", "Merhaba", None, None);
+    let m = s.messages.last().expect("streaming message");
+    assert_eq!(m.segments.len(), 5);
+    assert_eq!(m.text, "Merhaba");
+    s.apply_turn_completed("bot-1", "turn-1", "Merhaba!", None, None);
+    let m = s.messages.last().expect("streaming message");
+    assert_eq!(m.text, "Merhaba!");
+    assert_eq!(m.segments.len(), 6);
+    assert_eq!(m.segments[5], MsgSegment::Text("!".to_string()));
 }

@@ -57,7 +57,7 @@ pub use helpers::{
 pub use types::{
     BotContextMenu, BotCreateState, BotEditState, ChatMsg, ClientEvent, ConnectionStatus,
     DraftAttachStatus, DraftAttachment, DraftSource, FailedSend, HeaderEffort,
-    HeaderModelGroup, PaletteAction, PaletteItem, PluginLogLevelFilter,
+    HeaderModelGroup, MsgSegment, PaletteAction, PaletteItem, PluginLogLevelFilter,
     ProviderViewFilter, QueuedDraft, RailTab, ThemePref, TimelineItem, ToolLine,
     UiCommand,
 };
