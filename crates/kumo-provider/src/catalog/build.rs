@@ -19,15 +19,34 @@ use super::{
 /// version may check the network (cached for an hour in the install module).
 pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> {
     let has_key = |candidates: &[&str]| -> bool {
-        find_first_secret(vault, candidates)
-            .ok()
-            .flatten()
-            .is_some()
+        match find_first_secret(vault, candidates) {
+            Ok(found) => found.is_some(),
+            Err(err) => {
+                // A broken Vault must not masquerade as "no key saved"
+                // (the card would invite overwriting the credential):
+                // log it, then fall through to the missing-key state.
+                tracing::warn!(
+                    error = %err,
+                    candidates = ?candidates,
+                    "vault key lookup failed while building the provider catalog"
+                );
+                false
+            }
+        }
     };
     // Masked previews are metadata persisted at save time (never the
     // secret itself); list_keys reads them without decrypting values.
     let masked_preview_for = |candidates: &[&str]| -> Option<String> {
-        let keys = vault.list_keys().ok()?;
+        let keys = match vault.list_keys() {
+            Ok(keys) => keys,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "vault key listing failed while building the provider catalog"
+                );
+                return None;
+            }
+        };
         candidates
             .iter()
             .find_map(|name| keys.iter().find(|key| key.key_name == *name))

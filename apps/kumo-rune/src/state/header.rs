@@ -204,6 +204,17 @@ impl AppState {
         if entry_id.is_empty() || model_id.is_empty() {
             return false;
         }
+        // An id the live list already carries would duplicate the row
+        // (and the manual entry is not visibility-toggleable through
+        // the live path), so reject it here.
+        let in_live = self
+            .provider_models
+            .get(entry_id)
+            .map(|ms| ms.iter().any(|m| m.id == model_id))
+            .unwrap_or(false);
+        if in_live {
+            return false;
+        }
         let ids = self.header_custom_models.entry(entry_id.to_string()).or_default();
         if ids.iter().any(|id| id == model_id) {
             return false;
@@ -244,14 +255,24 @@ impl AppState {
         if !self.header_model_query.trim().is_empty() {
             return Vec::new();
         }
+        // Shortcut rows obey the same allowlist as the groups: a
+        // hidden model leaves the sections too. The pin/recent records
+        // themselves are kept, so unhiding brings the shortcut back.
+        let shown = |key: &(String, String)| self.header_model_visible(&key.0, &key.1);
         let mut sections = Vec::new();
-        if !self.header_pinned_models.is_empty() {
-            sections.push(("Sabitlenenler", self.header_pinned_models.clone()));
+        let pinned: Vec<(String, String)> = self
+            .header_pinned_models
+            .iter()
+            .filter(|key| shown(key))
+            .cloned()
+            .collect();
+        if !pinned.is_empty() {
+            sections.push(("Sabitlenenler", pinned));
         }
         let recents: Vec<(String, String)> = self
             .header_recents
             .iter()
-            .filter(|key| !self.header_pinned_models.contains(key))
+            .filter(|key| !self.header_pinned_models.contains(key) && shown(key))
             .cloned()
             .collect();
         if !recents.is_empty() {
@@ -260,16 +281,33 @@ impl AppState {
         sections
     }
 
+    /// The full id universe visibility toggles reason over: cached
+    /// live ids plus manually added ones (a manual model must be
+    /// hideable too, without materializing a record that would hide
+    /// future live additions — selecting back to this full set drops
+    /// the record again).
+    fn visibility_universe(&self, entry_id: &str) -> Vec<String> {
+        let mut all: Vec<String> = self
+            .provider_models
+            .get(entry_id)
+            .map(|ms| ms.iter().map(|m| m.id.clone()).collect())
+            .unwrap_or_default();
+        if let Some(customs) = self.header_custom_models.get(entry_id) {
+            for cid in customs {
+                if !all.contains(cid) {
+                    all.push(cid.clone());
+                }
+            }
+        }
+        all
+    }
+
     /// Toggle one model's header-menu visibility (providers screen).
     /// From the implicit all-visible default, hiding a model
     /// materializes the allowlist from the cached live list; selecting
     /// back to the full set drops the record (back to the default).
     pub fn toggle_header_visible_model(&mut self, entry_id: &str, model_id: &str) {
-        let all: Vec<String> = self
-            .provider_models
-            .get(entry_id)
-            .map(|ms| ms.iter().map(|m| m.id.clone()).collect())
-            .unwrap_or_default();
+        let all = self.visibility_universe(entry_id);
         if all.is_empty() {
             return;
         }
@@ -286,8 +324,8 @@ impl AppState {
         } else {
             self.header_visible_models.insert(entry_id.to_string(), set);
         }
-        // A single toggle invalidates the pending bulk undo strip.
-        self.bulk_restore = None;
+        // A single toggle invalidates this card's pending bulk undo.
+        self.bulk_restore.remove(entry_id);
         self.persist_header_model_prefs();
     }
 
@@ -363,20 +401,14 @@ impl AppState {
     /// (the single toggle's full-set rule). The pre-action record is
     /// snapshotted for the single-shot undo strip.
     pub fn select_view_header_models(&mut self, entry_id: &str) {
-        let all: Vec<String> = self
-            .provider_models
-            .get(entry_id)
-            .map(|ms| ms.iter().map(|m| m.id.clone()).collect())
-            .unwrap_or_default();
+        let all = self.visibility_universe(entry_id);
         let view_ids = self.provider_card_model_ids(entry_id);
         if all.is_empty() || view_ids.is_empty() {
             return;
         }
         let record = self.header_visible_models.get(entry_id).cloned();
-        self.bulk_restore = Some(BulkRestore {
-            entry_id: entry_id.to_string(),
-            record: record.clone(),
-        });
+        self.bulk_restore
+            .insert(entry_id.to_string(), record.clone());
         let mut set: HashSet<String> = record.unwrap_or_else(|| all.iter().cloned().collect());
         set.extend(view_ids);
         if set.len() == all.len() && all.iter().all(|id| set.contains(id)) {
@@ -392,20 +424,14 @@ impl AppState {
     /// when it becomes empty — a persistent all-hidden state, unlike the
     /// full-set drop of the select path. Snapshotted for undo.
     pub fn hide_view_header_models(&mut self, entry_id: &str) {
-        let all: Vec<String> = self
-            .provider_models
-            .get(entry_id)
-            .map(|ms| ms.iter().map(|m| m.id.clone()).collect())
-            .unwrap_or_default();
+        let all = self.visibility_universe(entry_id);
         let view_ids = self.provider_card_model_ids(entry_id);
         if all.is_empty() || view_ids.is_empty() {
             return;
         }
         let record = self.header_visible_models.get(entry_id).cloned();
-        self.bulk_restore = Some(BulkRestore {
-            entry_id: entry_id.to_string(),
-            record: record.clone(),
-        });
+        self.bulk_restore
+            .insert(entry_id.to_string(), record.clone());
         let mut set: HashSet<String> = record.unwrap_or_else(|| all.iter().cloned().collect());
         for id in &view_ids {
             set.remove(id);
@@ -414,19 +440,20 @@ impl AppState {
         self.persist_header_model_prefs();
     }
 
-    /// Single-shot undo of the last bulk select/hide: restore the
+    /// Single-shot undo of one card's bulk select/hide: restore its
     /// snapshotted record (rewriting it, or dropping the record when the
-    /// card had none). Any single model toggle clears the snapshot.
-    pub fn undo_last_bulk_header_models(&mut self) {
-        let Some(restore) = self.bulk_restore.take() else {
+    /// card had none). Any single model toggle clears that card's
+    /// snapshot; other cards keep theirs.
+    pub fn undo_last_bulk_header_models(&mut self, entry_id: &str) {
+        let Some(record) = self.bulk_restore.remove(entry_id) else {
             return;
         };
-        match restore.record {
+        match record {
             Some(set) => {
-                self.header_visible_models.insert(restore.entry_id, set);
+                self.header_visible_models.insert(entry_id.to_string(), set);
             }
             None => {
-                self.header_visible_models.remove(&restore.entry_id);
+                self.header_visible_models.remove(entry_id);
             }
         }
         self.persist_header_model_prefs();
@@ -500,13 +527,40 @@ impl AppState {
             if !self.begin_provider_action(&entry.id, "Modeller yükleniyor…") {
                 continue;
             }
+            // The bot's own entry loads with the bot's endpoint and
+            // bot-scoped vault key (the panel's rule), so a custom
+            // `base_url` bot sees its real list here too; other entries
+            // keep the catalog defaults. The named model only enriches
+            // that model's effort data server-side now.
+            let current = is_current(entry);
+            let base_url = if current {
+                profile
+                    .base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .or_else(|| entry.default_base_url.clone())
+            } else {
+                entry.default_base_url.clone()
+            };
             self.send_command(UiCommand::LoadProviderModels {
                 rail_id: entry.id.clone(),
                 provider: entry.provider,
                 acp_preset: entry.acp_preset,
-                base_url: entry.default_base_url.clone(),
-                bot_id: None,
-                model: entry.default_model.clone(),
+                base_url,
+                bot_id: current.then(|| profile.id.clone()),
+                model: if current {
+                    let m = profile.model.trim();
+                    if m.is_empty() {
+                        entry.default_model.clone()
+                    } else {
+                        Some(m.to_string())
+                    }
+                } else {
+                    entry.default_model.clone()
+                },
+                open_models: false,
             });
         }
     }
@@ -626,8 +680,24 @@ impl AppState {
             }
             // Manually added models (providers screen) ride along after
             // the live list; the filters below still apply to them.
+            // A recorded allowlist hides manual models too (the card's
+            // manual rows toggle the same record); the bot's current
+            // model stays pinned above regardless.
             if let Some(customs) = self.header_custom_models.get(&entry.id).cloned() {
+                let current_model = if is_current {
+                    profile.map(|p| p.model.as_str())
+                } else {
+                    None
+                };
                 for cid in customs {
+                    let hidden = self
+                        .header_visible_models
+                        .get(&entry.id)
+                        .is_some_and(|set| !set.contains(&cid))
+                        && current_model != Some(cid.as_str());
+                    if hidden {
+                        continue;
+                    }
                     if !models.iter().any(|m| m.id == cid) {
                         models.push(ProviderModelInfo {
                             id: cid,
@@ -749,6 +819,7 @@ impl AppState {
                 .unwrap_or_default()
                 .to_string()
         };
+        let uses_default = stored.is_empty();
         let selected = if !stored.is_empty()
             && info.supported_efforts.iter().any(|e| e == &stored)
         {
@@ -760,8 +831,40 @@ impl AppState {
         };
         Some(HeaderEffort {
             supported: info.supported_efforts.clone(),
+            uses_default: uses_default && selected.is_none(),
             selected,
         })
+    }
+
+    /// Clear the stored effort: the pick becomes the provider/session
+    /// default again (the "Varsayılan" chip). Draft, panel field edit
+    /// and effort memory follow, then an immediate config commit.
+    pub fn select_header_effort_default(&mut self) {
+        if let Some(p) = self.selected_bot_profile().cloned() {
+            let preset = p.provider_config.clone().unwrap_or_default().acp_preset;
+            if let Some(entry_id) = self
+                .providers
+                .iter()
+                .find(|e| e.provider == p.provider && e.acp_preset == preset)
+                .map(|e| e.id.clone())
+            {
+                self.header_effort_memory
+                    .remove(&format!("{entry_id}:{}", p.model));
+                self.persist_header_extra_prefs();
+            }
+        }
+        self.bot_edit.acp_effort.clear();
+        if let Some(bot_id) = self.selected_bot.clone() {
+            if let Some(edit) = self
+                .form_edits
+                .get_mut(&format!("bot:{bot_id}:acp_effort"))
+            {
+                edit.text.clear();
+                edit.anchor = 0;
+                edit.focus = 0;
+            }
+        }
+        self.commit_provider_config();
     }
 
     /// Apply an effort chip pick: draft sync (the panel's Efor field
@@ -807,13 +910,20 @@ impl AppState {
     /// "bot:{id}" load cache. Same selection rule as header_effort:
     /// the draft value when supported, else the model's default.
     pub fn draft_effort_choices(&self) -> Option<HeaderEffort> {
-        let entry = self.providers.iter().find(|e| {
-            e.provider == self.bot_edit.provider && e.acp_preset == self.bot_edit.acp_preset
-        })?;
+        // Catalog cache first, then the bot panel's own "bot:{id}"
+        // load cache — including when no catalog entry matches the
+        // draft provider (the bot cache must not be unreachable).
+        let entry_id = self
+            .providers
+            .iter()
+            .find(|e| {
+                e.provider == self.bot_edit.provider && e.acp_preset == self.bot_edit.acp_preset
+            })
+            .map(|e| e.id.clone());
         let model_id = self.bot_edit.model.trim();
-        let info = self
-            .provider_models
-            .get(&entry.id)
+        let info = entry_id
+            .as_deref()
+            .and_then(|id| self.provider_models.get(id))
             .and_then(|models| models.iter().find(|m| m.id == model_id))
             .or_else(|| {
                 let bot_key = format!("bot:{}", self.selected_bot.as_deref()?);
@@ -825,6 +935,7 @@ impl AppState {
             return None;
         }
         let stored = self.bot_edit.acp_effort.trim().to_string();
+        let uses_default = stored.is_empty();
         let selected = if !stored.is_empty()
             && info.supported_efforts.iter().any(|e| e == &stored)
         {
@@ -836,6 +947,7 @@ impl AppState {
         };
         Some(HeaderEffort {
             supported: info.supported_efforts.clone(),
+            uses_default: uses_default && selected.is_none(),
             selected,
         })
     }
@@ -872,6 +984,36 @@ impl AppState {
                 let end = edit.text.len();
                 edit.anchor = end;
                 edit.focus = end;
+            }
+        }
+        self.commit_provider_config();
+    }
+
+    /// Panel counterpart of select_header_effort_default: clear the
+    /// drafted effort (and its memory) so the provider default applies.
+    pub fn select_draft_effort_default(&mut self) {
+        if let Some(entry_id) = self
+            .providers
+            .iter()
+            .find(|e| {
+                e.provider == self.bot_edit.provider
+                    && e.acp_preset == self.bot_edit.acp_preset
+            })
+            .map(|e| e.id.clone())
+        {
+            let model = self.bot_edit.model.trim().to_string();
+            self.header_effort_memory.remove(&format!("{entry_id}:{model}"));
+            self.persist_header_extra_prefs();
+        }
+        self.bot_edit.acp_effort.clear();
+        if let Some(bot_id) = self.selected_bot.clone() {
+            if let Some(edit) = self
+                .form_edits
+                .get_mut(&format!("bot:{bot_id}:acp_effort"))
+            {
+                edit.text.clear();
+                edit.anchor = 0;
+                edit.focus = 0;
             }
         }
         self.commit_provider_config();
@@ -948,7 +1090,11 @@ impl AppState {
         // (see cached_model_default_effort). A model missing from the
         // cache leaves the effort untouched, matching the bot panel,
         // which now applies the same rule on a model change.
-        let effort_apply = self.cached_model_default_effort(entry_id, model_id);
+        let effort_apply = self
+            .cached_model_default_effort(entry_id, model_id)
+            .or_else(|| {
+                self.cached_model_default_effort(&format!("bot:{}", profile.id), model_id)
+            });
         self.bot_edit.provider = entry.provider;
         self.bot_edit.acp_preset = entry.acp_preset;
         self.bot_edit.model = model_id.to_string();

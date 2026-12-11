@@ -168,10 +168,13 @@
     }
 
     #[tokio::test]
-    async fn mock_server_delete_vault_key_is_unit_with_delete_method() {
-        let (base, captured, handle) = serve_once("200 OK", "{}").await;
+    async fn mock_server_delete_vault_key_returns_deleted_flag() {
+        let (base, captured, handle) =
+            serve_once("200 OK", r#"{"key_name":"my/key","deleted":true}"#).await;
         let client = KumoApiClient::new(&base);
-        client.delete_vault_key("my/key").await.unwrap();
+        let resp = client.delete_vault_key("my/key").await.unwrap();
+        assert!(resp.deleted);
+        assert_eq!(resp.key_name, "my/key");
         handle.await.unwrap();
         assert_eq!(
             request_line(&captured),

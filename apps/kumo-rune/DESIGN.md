@@ -1,5 +1,9 @@
 # Kumo Rune — Tasarım İlkeleri (DESIGN)
 
+> **Not (canlı belge):** Buradakiler kesin talimatlar değildir; ana hatları çizer.
+> İş yaparken agent bu ilkelerin içinde kendi yaratıcılığını da kullanmalıdır.
+> Tasarım canlıda geliştikçe bu belge de güncellenir, yön değiştikçe yenilenir.
+
 Bu belge, Rune tarafındaki (apps/kumo-rune) arayüzün tasarım dilinin tek özetidir:
 konum, malzeme, yüzey, tipografi, ölçü, desen, motion, avatar ve doğrulama ilkeleri.
 Sayısal değer bu belgede kopyalanmaz; değerlerin kaynağı kod ve tasarım dosyalarıdır.
@@ -109,6 +113,10 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
   "hepsini seç/gizle" (arama aktifken eşleşenler üstünde), geri al şeridi,
   yetenek + görünüm çipleri, satırda "yeni" rozeti. Seçim kaydı
   include-semantiğindedir ("hepsini seç" kaydı siler, yeni modeller görünür kalır).
+  Hazır kartta kayıtlı anahtarın maskeli önizlemesi ile değiştir/sil
+  eylemleri ve varsa "CLI güncelle" düğmesi de durur; satırda context
+  büyüklüğü ve fiyat birimi (/MTok) yazılır. Efor satırında seçili seviye
+  yoksa "Varsayılan" çipi sağlayıcı varsayılanının geçerli olduğunu söyler.
 - Dürüst placeholder: olmayan ekran sahte işlevsel gösterilmez (spec 3.1).
 - Bağlantı durumu: nokta tek başına anlam taşımaz; aynı bilgi ince durum
   şeridinde metinle de söylenir.

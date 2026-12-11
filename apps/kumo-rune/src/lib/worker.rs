@@ -599,6 +599,7 @@ pub(crate) async fn client_worker_loop(
                                 base_url,
                                 bot_id,
                                 model,
+                                open_models,
                             }) => {
                                 let query = ProviderModelsQuery {
                                     provider,
@@ -612,6 +613,7 @@ pub(crate) async fn client_worker_loop(
                                         let _ = ev_tx.send(ClientEvent::ProviderModelsLoaded {
                                             rail_id,
                                             models,
+                                            open_models,
                                         });
                                     }
                                     Err(e) => {
@@ -654,11 +656,27 @@ pub(crate) async fn client_worker_loop(
                             }
                             Some(UiCommand::DeleteProviderVaultKey { rail_id, key_name }) => {
                                 match api.delete_vault_key(&key_name).await {
-                                    Ok(()) => {
+                                    Ok(resp) if resp.deleted => {
                                         let _ = ev_tx.send(ClientEvent::ProviderVaultDone {
                                             rail_id,
                                             key_name,
                                             deleted: true,
+                                        });
+                                        if let Ok(list) = api.list_providers().await {
+                                            let _ =
+                                                ev_tx.send(ClientEvent::ProvidersLoaded(list));
+                                        }
+                                    }
+                                    Ok(_) => {
+                                        // 200 but nothing matched: surface
+                                        // it instead of claiming success,
+                                        // and refresh so the card shows
+                                        // the key still present.
+                                        let _ = ev_tx.send(ClientEvent::ProviderActionFailed {
+                                            rail_id: Some(rail_id),
+                                            message: format!(
+                                                "Vault anahtarı silinemedi: '{key_name}' bulunamadı."
+                                            ),
                                         });
                                         if let Ok(list) = api.list_providers().await {
                                             let _ =
@@ -740,7 +758,12 @@ pub(crate) async fn client_worker_loop(
                             }
                             Some(UiCommand::DeleteVaultKey { key_name }) => {
                                 match api.delete_vault_key(&key_name).await {
-                                    Ok(()) => {
+                                    Ok(resp) if !resp.deleted => {
+                                        let _ = ev_tx.send(ClientEvent::VaultKeyDeleted(Err(
+                                            format!("'{key_name}' bulunamadı, silinemedi."),
+                                        )));
+                                    }
+                                    Ok(_) => {
                                         let _ = ev_tx.send(ClientEvent::VaultKeyDeleted(Ok(key_name.clone())));
                                         match api.list_vault_keys().await {
                                             Ok(keys) => {

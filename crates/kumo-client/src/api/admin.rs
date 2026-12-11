@@ -1,5 +1,17 @@
+use serde::Deserialize;
+
 use super::*;
 use kumo_proto::{McpServerSummary, SetVaultKeyRequest, TelemetrySummary, VaultKeyEntry};
+
+/// Mirror of the daemon's `DELETE /api/vault/keys/{name}` response
+/// (`deleted` is false when no key matched, so callers must not treat
+/// a 200 alone as a successful deletion).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeleteVaultKeyResponse {
+    pub key_name: String,
+    #[serde(default)]
+    pub deleted: bool,
+}
 
 impl KumoApiClient {
     pub async fn list_vault_keys(&self) -> Result<Vec<VaultKeyEntry>, ClientError> {
@@ -16,9 +28,12 @@ impl KumoApiClient {
             .await
     }
 
-    pub async fn delete_vault_key(&self, key_name: &str) -> Result<(), ClientError> {
+    pub async fn delete_vault_key(
+        &self,
+        key_name: &str,
+    ) -> Result<DeleteVaultKeyResponse, ClientError> {
         let path = format!("/api/vault/keys/{}", encode_path_segment(key_name));
-        self.request_unit(Method::DELETE, &path, None, DEFAULT_TIMEOUT)
+        self.request(Method::DELETE, &path, None, DEFAULT_TIMEOUT)
             .await
     }
 

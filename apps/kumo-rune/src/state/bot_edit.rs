@@ -383,6 +383,7 @@ impl AppState {
             base_url,
             bot_id: Some(bot_id),
             model,
+            open_models: true,
         });
     }
 

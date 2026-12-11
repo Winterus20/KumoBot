@@ -138,6 +138,144 @@ fn pending_login(
     out
 }
 
+/// Vault-key controls for API-key providers: masked preview of the
+/// saved key, two-step delete, and the masked change/new-key input.
+/// Shared by the VaultToken setup step (no key yet) and the Ready
+/// card (key saved): a Ready card must still reach rotation and
+/// deletion, not only first-time entry.
+fn vault_key_controls(
+    s: &AppState,
+    kit: &Kit,
+    theme: &UiTheme,
+    entry: &ProviderCatalogEntry,
+    disabled: bool,
+) -> El {
+    let rail_id = entry.id.clone();
+    let mut out = col().key(format!("provider-vault-{}", entry.id)).w_full().gap(8.0);
+    if entry.has_vault_key {
+        let name = entry.vault_key_name.clone().unwrap_or_default();
+        let shown = match &entry.vault_key_masked_preview {
+            Some(masked) if !masked.is_empty() => format!("{name} ({masked})"),
+            _ => name.clone(),
+        };
+        out = out
+            .child(
+                text(format!("Kayıtlı anahtar: {shown}"))
+                    .font(ts::MONO)
+                    .color(theme.success)
+                    .wrap(),
+            )
+            .child(if s.provider_vault_delete_confirm.as_deref() == Some(entry.id.as_str()) {
+                // Two-step confirm, same pattern as the Settings
+                // vault list (settings.rs vault_delete_controls):
+                // the first press only arms the prompt.
+                row()
+                    .key(format!("provider-vault-delete-confirm-{}", entry.id))
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text("Anahtar silinsin mi?")
+                            .font(ts::LABEL)
+                            .color(theme.danger),
+                    )
+                    .child(
+                        Button::new("Sil")
+                            .variant(ButtonVariant::Danger)
+                            .disabled(disabled)
+                            .on_press({
+                                let rail_id = rail_id.clone();
+                                move |st: &mut AppState| {
+                                    st.request_provider_vault_delete(&rail_id)
+                                }
+                            })
+                            .build(kit),
+                    )
+                    .child(
+                        Button::new("Vazgeç")
+                            .variant(ButtonVariant::Ghost)
+                            .on_press(|st: &mut AppState| {
+                                st.provider_vault_delete_confirm = None;
+                            })
+                            .build(kit),
+                    )
+            } else {
+                Button::new("Anahtarı sil")
+                    .variant(ButtonVariant::Danger)
+                    .disabled(disabled)
+                    .on_press({
+                        let rail_id = rail_id.clone();
+                        move |st: &mut AppState| {
+                            st.provider_vault_delete_confirm = Some(rail_id.clone());
+                        }
+                    })
+                    .build(kit)
+            });
+        out = out.child(
+            Button::new("Anahtarı değiştir")
+                .variant(ButtonVariant::Ghost)
+                .disabled(disabled)
+                .on_press({
+                    let rail_id = rail_id.clone();
+                    move |st: &mut AppState| st.open_provider_token_input(&rail_id)
+                })
+                .build(kit),
+        );
+    }
+    if s.provider_token_target.as_deref() == Some(entry.id.as_str()) {
+        out = out
+            .child(
+                TextInput::new(&s.provider_token_edit)
+                    .width(None)
+                    .placeholder("API anahtarı")
+                    .label("API anahtarı")
+                    .secure()
+                    .revealed(s.provider_token_visible)
+                    // Task-11: same accessor + key treatment as the OAuth code field.
+                    .on_edit(|st: &mut AppState| &mut st.provider_token_edit)
+                    .build(kit)
+                    .key("provider-token-input"),
+            )
+            .child(
+                row().gap(8.0).child(
+                    Button::new("Kaydet")
+                        .variant(ButtonVariant::Submit)
+                        .disabled(disabled)
+                        .on_press({
+                            let rail_id = rail_id.clone();
+                            move |st: &mut AppState| st.request_provider_vault_save(&rail_id)
+                        })
+                        .build(kit),
+                )
+                .child(
+                    Button::new("Vazgeç")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|st: &mut AppState| st.close_provider_token_input())
+                        .build(kit),
+                )
+                .child(
+                    Button::new(if s.provider_token_visible { "Gizle" } else { "Göster" })
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|st: &mut AppState| {
+                            st.provider_token_visible = !st.provider_token_visible;
+                        })
+                        .build(kit),
+                ),
+            );
+    } else if !entry.has_vault_key {
+        out = out.child(
+            Button::new("Anahtar gir…")
+                .variant(ButtonVariant::Submit)
+                .disabled(disabled)
+                .on_press({
+                    let rail_id = rail_id.clone();
+                    move |st: &mut AppState| st.open_provider_token_input(&rail_id)
+                })
+                .build(kit),
+        );
+    }
+    out
+}
+
 fn setup_section(
     s: &AppState,
     kit: &Kit,
@@ -152,31 +290,76 @@ fn setup_section(
         .map(|session| session.phase == ProviderLoginPhase::Pending)
         .unwrap_or(false);
     match entry.setup_step {
-        ProviderSetupStep::Ready => row().key(format!("provider-ready-{}", entry.id)).gap(8.0)
-            .child(
-                Button::new("Bağlantıyı test et")
-                    .variant(ButtonVariant::Submit)
-                    .disabled(disabled)
-                    .on_press({
-                        let rail_id = rail_id.clone();
-                        move |st: &mut AppState| st.request_provider_test(&rail_id)
-                    })
-                    .build(kit),
-            )
-            .child(
-                Button::new(if s.provider_models_open.contains(&entry.id) {
-                    "Modelleri gizle"
-                } else {
-                    "Modeller"
-                })
-                .variant(ButtonVariant::Ghost)
-                .disabled(disabled)
-                .on_press({
-                    let rail_id = rail_id.clone();
-                    move |st: &mut AppState| st.request_provider_models(&rail_id)
-                })
-                .build(kit),
-            ),
+        ProviderSetupStep::Ready => {
+            let mut out = col()
+                .key(format!("provider-ready-{}", entry.id))
+                .w_full()
+                .gap(8.0)
+                .child(
+                    row()
+                        .gap(8.0)
+                        .child(
+                            Button::new("Bağlantıyı test et")
+                                .variant(ButtonVariant::Submit)
+                                .disabled(disabled)
+                                .on_press({
+                                    let rail_id = rail_id.clone();
+                                    move |st: &mut AppState| st.request_provider_test(&rail_id)
+                                })
+                                .build(kit),
+                        )
+                        .child(
+                            Button::new(if s.provider_models_open.contains(&entry.id) {
+                                "Modelleri gizle"
+                            } else {
+                                "Modeller"
+                            })
+                            .variant(ButtonVariant::Ghost)
+                            .disabled(disabled)
+                            .on_press({
+                                let rail_id = rail_id.clone();
+                                move |st: &mut AppState| st.request_provider_models(&rail_id)
+                            })
+                            .build(kit),
+                        ),
+                );
+            // An installed CLI with a newer upstream release gets its
+            // update action here too (previously only the meta line
+            // announced the new version, with nothing to press).
+            if entry.update_available {
+                match entry.install_kind {
+                    Some(ProviderInstallKind::Automatic) => {
+                        out = out.child(
+                            Button::new("CLI güncelle")
+                                .variant(ButtonVariant::Ghost)
+                                .disabled(disabled)
+                                .on_press({
+                                    let rail_id = rail_id.clone();
+                                    move |st: &mut AppState| {
+                                        st.request_provider_install(
+                                            &rail_id,
+                                            ProviderInstallAction::Update,
+                                        )
+                                    }
+                                })
+                                .build(kit),
+                        );
+                    }
+                    Some(ProviderInstallKind::ManualOnly) => {
+                        if let Some(cmd) = &entry.update_command {
+                            out = out.child(mono_block(theme, cmd));
+                        }
+                    }
+                    None => {}
+                }
+            }
+            // API-key providers keep their key controls on the Ready
+            // card (masked preview, değiştir, sil).
+            if entry.auth_kind == ProviderAuthKind::ApiKey && entry.vault_key_name.is_some() {
+                out = out.child(vault_key_controls(s, kit, theme, entry, disabled));
+            }
+            out
+        }
         ProviderSetupStep::InstallCli => {
             let mut out = col().key(format!("provider-install-{}", entry.id)).w_full().gap(8.0);
             match entry.install_kind {
@@ -309,130 +492,7 @@ fn setup_section(
             }
             out
         }
-        ProviderSetupStep::VaultToken => {
-            let mut out = col().key(format!("provider-vault-{}", entry.id)).w_full().gap(8.0);
-            if entry.has_vault_key {
-                let name = entry.vault_key_name.clone().unwrap_or_default();
-                out = out
-                    .child(
-                        text(format!("Vault anahtarı kayıtlı: {name}"))
-                            .font(ts::BODY)
-                            .color(theme.success)
-                            .wrap(),
-                    )
-                    .child(if s.provider_vault_delete_confirm.as_deref() == Some(entry.id.as_str()) {
-                        // Two-step confirm, same pattern as the Settings
-                        // vault list (settings.rs vault_delete_controls):
-                        // the first press only arms the prompt.
-                        row()
-                            .key(format!("provider-vault-delete-confirm-{}", entry.id))
-                            .gap(8.0)
-                            .center_y()
-                            .child(
-                                text("Anahtar silinsin mi?")
-                                    .font(ts::LABEL)
-                                    .color(theme.danger),
-                            )
-                            .child(
-                                Button::new("Sil")
-                                    .variant(ButtonVariant::Danger)
-                                    .disabled(disabled)
-                                    .on_press({
-                                        let rail_id = rail_id.clone();
-                                        move |st: &mut AppState| {
-                                            st.request_provider_vault_delete(&rail_id)
-                                        }
-                                    })
-                                    .build(kit),
-                            )
-                            .child(
-                                Button::new("Vazgeç")
-                                    .variant(ButtonVariant::Ghost)
-                                    .on_press(|st: &mut AppState| {
-                                        st.provider_vault_delete_confirm = None;
-                                    })
-                                    .build(kit),
-                            )
-                    } else {
-                        Button::new("Anahtarı sil")
-                            .variant(ButtonVariant::Danger)
-                            .disabled(disabled)
-                            .on_press({
-                                let rail_id = rail_id.clone();
-                                move |st: &mut AppState| {
-                                    st.provider_vault_delete_confirm =
-                                        Some(rail_id.clone());
-                                }
-                            })
-                            .build(kit)
-                    });
-                out = out.child(
-                    Button::new("Anahtarı değiştir")
-                        .variant(ButtonVariant::Ghost)
-                        .disabled(disabled)
-                        .on_press({
-                            let rail_id = rail_id.clone();
-                            move |st: &mut AppState| st.open_provider_token_input(&rail_id)
-                        })
-                        .build(kit),
-                );
-            }
-            if s.provider_token_target.as_deref() == Some(entry.id.as_str()) {
-                out = out
-                    .child(
-                        TextInput::new(&s.provider_token_edit)
-                            .width(None)
-                            .placeholder("API anahtarı")
-                            .label("API anahtarı")
-                            .secure()
-                            .revealed(s.provider_token_visible)
-                            // Task-11: same accessor + key treatment as the OAuth code field.
-                            .on_edit(|st: &mut AppState| &mut st.provider_token_edit)
-                            .build(kit)
-                            .key("provider-token-input"),
-                    )
-                    .child(
-                        row().gap(8.0).child(
-                            Button::new("Kaydet")
-                                .variant(ButtonVariant::Submit)
-                                .disabled(disabled)
-                                .on_press({
-                                    let rail_id = rail_id.clone();
-                                    move |st: &mut AppState| {
-                                        st.request_provider_vault_save(&rail_id)
-                                    }
-                                })
-                                .build(kit),
-                        )
-                        .child(
-                            Button::new("Vazgeç")
-                                .variant(ButtonVariant::Ghost)
-                                .on_press(|st: &mut AppState| st.close_provider_token_input())
-                                .build(kit),
-                        )
-                        .child(
-                            Button::new(if s.provider_token_visible { "Gizle" } else { "Göster" })
-                                .variant(ButtonVariant::Ghost)
-                                .on_press(|st: &mut AppState| {
-                                    st.provider_token_visible = !st.provider_token_visible;
-                                })
-                                .build(kit),
-                        ),
-                    );
-            } else if !entry.has_vault_key {
-                out = out.child(
-                    Button::new("Anahtar gir…")
-                        .variant(ButtonVariant::Submit)
-                        .disabled(disabled)
-                        .on_press({
-                            let rail_id = rail_id.clone();
-                            move |st: &mut AppState| st.open_provider_token_input(&rail_id)
-                        })
-                        .build(kit),
-                );
-            }
-            out
-        }
+        ProviderSetupStep::VaultToken => vault_key_controls(s, kit, theme, entry, disabled),
     }
 }
 
@@ -463,6 +523,177 @@ fn provider_icon(entry: &ProviderCatalogEntry) -> &'static rune::Icon {
             },
         },
     }
+}
+
+fn manual_model_reject(st: &mut AppState, entry: &str, value: &str, live: &[String]) {
+    let msg = if live.iter().any(|id| id == value.trim()) {
+        "Bu model canlı listede zaten var."
+    } else {
+        "Model eklenemedi."
+    };
+    st.provider_errors.insert(entry.to_string(), msg.to_string());
+}
+
+/// Manually added models for one card: visibility-toggleable rows
+/// (same allowlist as live models) plus the add form. Rendered in the
+/// loaded-models block and in the open-but-unloaded state, so a
+/// failed live load never blocks manual entry. Ids the live list
+/// already carries are skipped here and rejected on add.
+fn manual_models_block(
+    s: &AppState,
+    kit: &Kit,
+    theme: &UiTheme,
+    entry_id: &str,
+    live_ids: &[String],
+) -> El {
+    let busy = s.provider_busy_label(entry_id).is_some();
+    let mut block = col()
+        .key(format!("provider-manual-models-{entry_id}"))
+        .w_full()
+        .gap(4.0);
+    if let Some(customs) = s.header_custom_models.get(entry_id).cloned() {
+        for cid in &customs {
+            if live_ids.iter().any(|id| id == cid) {
+                continue;
+            }
+            let remove_entry = entry_id.to_string();
+            let remove_model = cid.clone();
+            let toggle_entry = entry_id.to_string();
+            let toggle_model = cid.clone();
+            let visible = s.header_model_visible(entry_id, cid);
+            let mut checkbox = el()
+                .key(format!("provider-custom-model-check-{entry_id}-{cid}"))
+                .size(16.0, 16.0)
+                .radius(4.0)
+                .border(1.0, if visible { theme.accent } else { theme.border })
+                .fill(if visible {
+                    theme.selected_fill
+                } else {
+                    with_alpha(theme.text, 0.0)
+                })
+                .center();
+            if visible {
+                checkbox = checkbox.child(icon(&icons::CHECK, 11.0).color(theme.accent));
+            }
+            let toggle_el = el()
+                .key(format!("provider-custom-model-toggle-{entry_id}-{cid}"))
+                .role("button")
+                .label(format!(
+                    "manuel model {cid}: başlık menüsünde {}",
+                    if visible { "göster" } else { "gizli" }
+                ))
+                .focusable(true)
+                .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                .center()
+                .on_press(move |st: &mut AppState| {
+                    if !busy {
+                        st.toggle_header_visible_model(&toggle_entry, &toggle_model);
+                    }
+                })
+                .child(checkbox);
+            block = block.child(
+                row()
+                    .key(format!("provider-custom-model-{entry_id}-{cid}"))
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(toggle_el)
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .child(
+                                text(format!(
+                                    "{cid} · manuel{}",
+                                    if visible { "" } else { " · gizli" }
+                                ))
+                                .font(ts::MONO)
+                                .color(if visible {
+                                    theme.text
+                                } else {
+                                    theme.text_secondary
+                                })
+                                .truncate(),
+                            ),
+                    )
+                    .child(
+                        Button::new("Kaldır")
+                            .variant(ButtonVariant::Ghost)
+                            .disabled(busy)
+                            .on_press(move |st: &mut AppState| {
+                                st.remove_header_custom_model(&remove_entry, &remove_model);
+                            })
+                            .build(kit),
+                    ),
+            );
+        }
+    }
+    if s.manual_model_target.as_deref() == Some(entry_id) {
+        let add_entry = entry_id.to_string();
+        let add_entry_btn = entry_id.to_string();
+        let live_for_submit: Vec<String> = live_ids.to_vec();
+        let live_for_btn: Vec<String> = live_ids.to_vec();
+
+        block = block
+            .child(
+                TextInput::new(&s.manual_model_edit)
+                    .width(None)
+                    .placeholder("Model kimliği (örn. my-model:latest)")
+                    .label("Manuel model kimliği")
+                    .on_edit(|st: &mut AppState| &mut st.manual_model_edit)
+                    .on_submit(move |st: &mut AppState, _tx: &mut rune::Tx| {
+                        let value = st.manual_model_edit.text.clone();
+                        if st.add_header_custom_model(&add_entry, &value) {
+                            st.manual_model_edit = Default::default();
+                            st.manual_model_target = None;
+                        } else {
+                            manual_model_reject(st, &add_entry, &value, &live_for_submit);
+                        }
+                    })
+                    .build(kit)
+                    .key(format!("manual-model-input-{entry_id}")),
+            )
+            .child(
+                row()
+                    .gap(8.0)
+                    .child(
+                        Button::new("Ekle")
+                            .variant(ButtonVariant::Submit)
+                            .on_press(move |st: &mut AppState| {
+                                let value = st.manual_model_edit.text.clone();
+                                if st.add_header_custom_model(&add_entry_btn, &value) {
+                                    st.manual_model_edit = Default::default();
+                                    st.manual_model_target = None;
+                                } else {
+                                    manual_model_reject(st, &add_entry_btn, &value, &live_for_btn);
+                                }
+                            })
+                            .build(kit),
+                    )
+                    .child(
+                        Button::new("Vazgeç")
+                            .variant(ButtonVariant::Ghost)
+                            .on_press(|st: &mut AppState| {
+                                st.manual_model_target = None;
+                                st.manual_model_edit = Default::default();
+                            })
+                            .build(kit),
+                    ),
+            );
+    } else {
+        let target_id = entry_id.to_string();
+        block = block.child(
+            Button::new("Manuel model ekle…")
+                .variant(ButtonVariant::Ghost)
+                .disabled(busy)
+                .on_press(move |st: &mut AppState| {
+                    st.manual_model_target = Some(target_id.clone());
+                    st.manual_model_edit = Default::default();
+                })
+                .build(kit),
+        );
+    }
+    block
 }
 
 fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) -> El {
@@ -565,8 +796,12 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
     }
     if let Some(key_name) = &entry.vault_key_name {
         let state = if entry.has_vault_key { "kayıtlı" } else { "eksik" };
+        let masked = match &entry.vault_key_masked_preview {
+            Some(m) if entry.has_vault_key && !m.is_empty() => format!(" · {m}"),
+            _ => String::new(),
+        };
         meta = meta.child(
-            text(format!("Vault anahtarı: {key_name} ({state})"))
+            text(format!("Vault anahtarı: {key_name} ({state}{masked})"))
                 .font(ts::CAPTION)
                 .color(theme.text_faint),
         );
@@ -721,13 +956,11 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
                 } else {
                     "Hepsini gizle".to_string()
                 };
-                let can_undo = s
-                    .bulk_restore
-                    .as_ref()
-                    .is_some_and(|r| r.entry_id == entry.id);
+                let can_undo = s.bulk_restore.contains_key(&entry.id);
                 let entry_id_select = entry.id.clone();
                 let entry_id_hide = entry.id.clone();
                 let entry_id_refresh = entry.id.clone();
+                let entry_id_undo = entry.id.clone();
                 let mut toolbar = row()
                     .key(format!("provider-models-head-{}", entry.id))
                     .w_full()
@@ -748,8 +981,9 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
                     toolbar = toolbar.child(
                         Button::new("Geri al")
                             .variant(ButtonVariant::Ghost)
+                            .disabled(disabled)
                             .on_press(move |st: &mut AppState| {
-                                st.undo_last_bulk_header_models();
+                                st.undo_last_bulk_header_models(&entry_id_undo);
                             })
                             .build(kit),
                     );
@@ -758,7 +992,7 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
                     .child(
                         Button::new(select_label)
                             .variant(ButtonVariant::Ghost)
-                            .disabled(!s.provider_select_available(&entry.id))
+                            .disabled(disabled || !s.provider_select_available(&entry.id))
                             .on_press(move |st: &mut AppState| {
                                 st.select_view_header_models(&entry_id_select);
                             })
@@ -767,7 +1001,7 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
                     .child(
                         Button::new(hide_label)
                             .variant(ButtonVariant::Ghost)
-                            .disabled(!s.provider_hide_available(&entry.id))
+                            .disabled(disabled || !s.provider_hide_available(&entry.id))
                             .on_press(move |st: &mut AppState| {
                                 st.hide_view_header_models(&entry_id_hide);
                             })
@@ -776,6 +1010,7 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
                     .child(
                         Button::new("Modelleri yenile")
                             .variant(ButtonVariant::Ghost)
+                            .disabled(disabled)
                             .on_press(move |st: &mut AppState| {
                                 st.refresh_provider_models(&entry_id_refresh);
                             })
@@ -970,12 +1205,14 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
                         if model.is_free {
                             line.push_str(" · ücretsiz");
                         }
+                        line.push_str(&crate::state::model_context_suffix(model));
                         line.push_str(&crate::state::model_price_suffix(model));
                         line.push_str(&crate::state::model_capability_suffix(model));
                         let visible = s.header_model_visible(&entry.id, &model.id);
                         let is_new = new_ids.is_some_and(|set| set.contains(&model.id));
                         let entry_id = entry.id.clone();
                         let model_id = model.id.clone();
+                        let toggle_busy = disabled;
                         let pinned = s.is_header_pinned(&entry.id, &model.id);
                         let pin_entry = entry.id.clone();
                         let pin_model = model.id.clone();
@@ -1016,7 +1253,9 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
                             .token_hover_motion(mot::hover(), mot::hover())
                             .center_y()
                             .on_press(move |st: &mut AppState| {
-                                st.toggle_header_visible_model(&entry_id, &model_id);
+                                if !toggle_busy {
+                                    st.toggle_header_visible_model(&entry_id, &model_id);
+                                }
                             })
                             .child(checkbox)
                             .child(
@@ -1071,95 +1310,25 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
                     }
                 }
             }
-                // Manually added models: listed here with remove, and
-                // shown in the header menu after the live models.
-                if let Some(customs) = s.header_custom_models.get(&entry.id).cloned() {
-                    for cid in &customs {
-                        let remove_entry = entry.id.clone();
-                        let remove_model = cid.clone();
-                        block = block.child(
-                            row()
-                                .key(format!("provider-custom-model-{}-{}", entry.id, cid))
-                                .w_full()
-                                .gap(8.0)
-                                .center_y()
-                                .child(
-                                    text(format!("{cid} · manuel"))
-                                        .font(ts::MONO)
-                                        .color(theme.text_secondary)
-                                        .truncate(),
-                                )
-                                .child(
-                                    Button::new("Kaldır")
-                                        .variant(ButtonVariant::Ghost)
-                                        .on_press(move |st: &mut AppState| {
-                                            st.remove_header_custom_model(&remove_entry, &remove_model);
-                                        })
-                                        .build(kit),
-                                ),
-                        );
-                    }
-                }
-                if s.manual_model_target.as_deref() == Some(entry.id.as_str()) {
-                    let add_entry = entry.id.clone();
-                    let add_entry_btn = entry.id.clone();
-                    block = block
-                        .child(
-                            TextInput::new(&s.manual_model_edit)
-                                .width(None)
-                                .placeholder("Model kimliği (örn. my-model:latest)")
-                                .label("Manuel model kimliği")
-                                .on_edit(|st: &mut AppState| &mut st.manual_model_edit)
-                                .on_submit(move |st: &mut AppState, _tx: &mut rune::Tx| {
-                                    let value = st.manual_model_edit.text.clone();
-                                    if st.add_header_custom_model(&add_entry, &value) {
-                                        st.manual_model_edit = Default::default();
-                                        st.manual_model_target = None;
-                                    }
-                                })
-                                .build(kit)
-                                .key(format!("manual-model-input-{}", entry.id)),
-                        )
-                        .child(
-                            row()
-                                .gap(8.0)
-                                .child(
-                                    Button::new("Ekle")
-                                        .variant(ButtonVariant::Submit)
-                                        .on_press(move |st: &mut AppState| {
-                                            let value = st.manual_model_edit.text.clone();
-                                            if st.add_header_custom_model(&add_entry_btn, &value) {
-                                                st.manual_model_edit = Default::default();
-                                                st.manual_model_target = None;
-                                            }
-                                        })
-                                        .build(kit),
-                                )
-                                .child(
-                                    Button::new("Vazgeç")
-                                        .variant(ButtonVariant::Ghost)
-                                        .on_press(|st: &mut AppState| {
-                                            st.manual_model_target = None;
-                                            st.manual_model_edit = Default::default();
-                                        })
-                                        .build(kit),
-                                ),
-                        );
-                } else {
-                    block = block.child(
-                        Button::new("Manuel model ekle…")
-                            .variant(ButtonVariant::Ghost)
-                            .on_press({
-                                let target_id = entry.id.clone();
-                                move |st: &mut AppState| {
-                                    st.manual_model_target = Some(target_id.clone());
-                                    st.manual_model_edit = Default::default();
-                                }
-                            })
-                            .build(kit),
-                    );
-                }
+                // Manually added models: toggleable rows + add form.
+                block = block.child(manual_models_block(
+                    s,
+                    kit,
+                    theme,
+                    &entry.id,
+                    &models.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+                ));
             out = out.child(block);
+        } else {
+            // Open but never loaded (still loading, or the load
+            // failed): manual entry stays reachable exactly then.
+            out = out.child(
+                col()
+                    .key(format!("provider-models-{}", entry.id))
+                    .w_full()
+                    .gap(4.0)
+                    .child(manual_models_block(s, kit, theme, &entry.id, &[])),
+            );
         }
     }
     out

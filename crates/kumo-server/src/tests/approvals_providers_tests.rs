@@ -89,6 +89,65 @@ async fn approval_decide_endpoint_is_idempotent_and_vault_masks_secrets() {
 }
 
 #[tokio::test]
+async fn vault_delete_by_canonical_name_removes_aliased_secret() {
+    let h = setup_test_app().await;
+
+    // Saved under the short alias the catalog also counts as the
+    // TokenHarbor key.
+    let alias_req = SetVaultKeyRequest {
+        key_name: "tokenharbor".into(),
+        secret_value: "th-secret-value-12345".into(),
+        provider_hint: Some("tokenharbor".into()),
+    };
+    let resp = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/vault/keys")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&alias_req).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // The provider card deletes by canonical name; the alias must go.
+    let resp = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::DELETE)
+                .uri("/api/vault/keys/tokenharbor_api_key")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: serde_json::Value = read_json(resp).await;
+    assert_eq!(body["deleted"], json!(true));
+
+    let resp = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/vault/keys")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let keys: Vec<VaultKeyEntry> = read_json(resp).await;
+    assert!(keys.is_empty(), "aliased secret survived delete: {keys:?}");
+}
+
+#[tokio::test]
 async fn providers_catalog_test_and_bot_provider_config_roundtrip() {
     use kumo_proto::{
         ProviderCatalogEntry, ProviderConfig, ProviderTestRequest, ProviderTestResponse,

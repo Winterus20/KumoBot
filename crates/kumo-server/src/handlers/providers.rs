@@ -126,23 +126,42 @@ pub async fn list_provider_models(
         }
         ProviderKind::AcpExternal => {
             let preset = query.acp_preset.unwrap_or(AcpPreset::OpenCode);
-            if let Some(model_id) = query.model.as_deref().map(str::trim).filter(|s| {
-                !s.is_empty()
-                    && !s.eq_ignore_ascii_case("auto")
-                    && !s.eq_ignore_ascii_case("default")
-            }) {
-                let info = state
-                    .external_agents
-                    .probe_acp_model_efforts(preset, None, model_id)
-                    .await
-                    .map_err(|e| provider_setup_error(e.to_string()))?;
-                return Ok(Json(vec![info]));
-            }
-            let models = state
+            // Always return the full live list. A named `model` used to
+            // short-circuit to a single probed entry, which collapsed
+            // the bot panel's picker to the bot's current model; now
+            // the probe only enriches that model's effort data (and
+            // appends it when the list misses it, e.g. free-text ids).
+            let requested = query
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| {
+                    !s.is_empty()
+                        && !s.eq_ignore_ascii_case("auto")
+                        && !s.eq_ignore_ascii_case("default")
+                })
+                .map(str::to_string);
+            let mut models = state
                 .external_agents
                 .list_acp_models(preset, None)
                 .await
                 .map_err(|e| provider_setup_error(e.to_string()))?;
+            if let Some(model_id) = requested {
+                match state
+                    .external_agents
+                    .probe_acp_model_efforts(preset, None, &model_id)
+                    .await
+                {
+                    Ok(probe) => merge_acp_model_probe(&mut models, probe),
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            model = %model_id,
+                            "ACP effort probe failed; returning the unprobed model list"
+                        );
+                    }
+                }
+            }
             Ok(Json(models))
         }
         ProviderKind::CopilotSdk => {
@@ -213,7 +232,7 @@ pub async fn test_provider(
                     latency_ms: started.elapsed().as_millis() as u64,
                     models_count: None,
                     detail: Some(base_url),
-                    error: Some(err.to_string()),
+                    error: Some(provider_test_hint(&err)),
                 })),
             }
         }
@@ -265,5 +284,81 @@ pub async fn test_provider(
             let resp = state.external_agents.test_copilot().await;
             Ok(Json(resp))
         }
+    }
+}
+
+/// Merge a single-model ACP effort probe into the full live list: the
+/// probed efforts/default replace the list entry's when the probe
+/// found any (the session list only carries efforts for the session's
+/// current model); a probe for a model the list misses (free-text id)
+/// is appended so it stays selectable.
+fn merge_acp_model_probe(models: &mut Vec<ProviderModelInfo>, probe: ProviderModelInfo) {
+    if let Some(existing) = models.iter_mut().find(|m| m.id == probe.id) {
+        if !probe.supported_efforts.is_empty() {
+            existing.supported_efforts = probe.supported_efforts;
+            existing.default_effort = probe.default_effort;
+            existing.supports_reasoning = probe.supports_reasoning;
+        }
+        if existing.display_name.is_none() {
+            existing.display_name = probe.display_name;
+        }
+    } else {
+        models.push(probe);
+    }
+}
+
+/// Error text for a failed OpenAI-compatible connection test. A 403
+/// here usually means the key lacks the model-read scope, which does
+/// not imply chat itself is broken — say so instead of a bare failure.
+fn provider_test_hint(err: &kumo_provider::ProviderError) -> String {
+    let mut message = err.to_string();
+    if matches!(
+        err,
+        kumo_provider::ProviderError::ApiStatus { status: 403, .. }
+    ) {
+        message.push_str(
+            " · Bu anahtar model listesini okuyamayabilir; sohbet yine de çalışabilir.",
+        );
+    }
+    message
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(id: &str, efforts: &[&str]) -> ProviderModelInfo {
+        ProviderModelInfo {
+            id: id.to_string(),
+            supported_efforts: efforts.iter().map(|s| s.to_string()).collect(),
+            default_effort: efforts.first().map(|s| s.to_string()),
+            supports_reasoning: !efforts.is_empty(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn acp_probe_merges_efforts_into_full_list() {
+        let mut models = vec![model("a", &[]), model("b", &["low"])];
+        merge_acp_model_probe(&mut models, model("a", &["low", "high"]));
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[0].supported_efforts, vec!["low", "high"]);
+        assert!(models[0].supports_reasoning);
+        assert_eq!(models[1].supported_efforts, vec!["low"]);
+    }
+
+    #[test]
+    fn acp_probe_appends_model_the_list_misses() {
+        let mut models = vec![model("a", &[])];
+        merge_acp_model_probe(&mut models, model("free-text", &["high"]));
+        assert_eq!(models.len(), 2);
+        assert_eq!(models[1].id, "free-text");
+    }
+
+    #[test]
+    fn acp_probe_without_efforts_keeps_list_entry() {
+        let mut models = vec![model("a", &["medium"])];
+        merge_acp_model_probe(&mut models, model("a", &[]));
+        assert_eq!(models[0].supported_efforts, vec!["medium"]);
     }
 }

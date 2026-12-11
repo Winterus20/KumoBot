@@ -135,7 +135,16 @@ pub fn time_label(ts: &str) -> String {
 }
 
 fn format_micro_price(micro: u64) -> String {
-    format!("${}.{:02}", micro / 1_000_000, (micro % 1_000_000) / 10_000)
+    // Four decimals (1/10000 USD) with trailing zeros trimmed to at
+    // least two: sub-cent prices stay honest ($0.005) instead of
+    // rounding down to $0.00.
+    let hund = (micro + 50) / 100;
+    let whole = hund / 10_000;
+    let mut frac = format!("{:04}", hund % 10_000);
+    while frac.len() > 2 && frac.ends_with('0') {
+        frac.pop();
+    }
+    format!("${whole}.{frac}")
 }
 
 /// Price suffix for a model row (" · $1.50/$6.00"), empty when the
@@ -170,12 +179,25 @@ pub fn model_price_suffix(info: &ProviderModelInfo) -> String {
         info.price_input_micro_per_mtok,
         info.price_output_micro_per_mtok,
     ) {
-        (Some(input), Some(output)) => {
-            format!(" · {}/{}", format_micro_price(input), format_micro_price(output))
-        }
-        (Some(input), None) => format!(" · {}/…", format_micro_price(input)),
-        (None, Some(output)) => format!(" · …/{}", format_micro_price(output)),
+        (Some(input), Some(output)) => format!(
+            " · {}/{}/MTok",
+            format_micro_price(input),
+            format_micro_price(output)
+        ),
+        (Some(input), None) => format!(" · {}/…/MTok", format_micro_price(input)),
+        (None, Some(output)) => format!(" · …/{}/MTok", format_micro_price(output)),
         (None, None) => String::new(),
+    }
+}
+
+/// Context-window suffix for a model row (" · 400k"), empty when the
+/// endpoint reported none. Shared by the header menu, provider card
+/// and bot panel so context is visible in every picker.
+pub fn model_context_suffix(info: &ProviderModelInfo) -> String {
+    match info.context_window {
+        Some(w) if w >= 1000 => format!(" · {}k", w / 1000),
+        Some(w) if w > 0 => format!(" · {w}"),
+        _ => String::new(),
     }
 }
 
