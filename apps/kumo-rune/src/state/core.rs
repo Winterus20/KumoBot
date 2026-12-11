@@ -63,6 +63,7 @@ impl AppState {
             worked_open: HashSet::new(),
             approval_details_open: HashSet::new(),
             clear_confirm_bot: None,
+            bot_context_menu: None,
             palette_open: false,
             palette_edit: TextEdit::default(),
             palette_query: String::new(),

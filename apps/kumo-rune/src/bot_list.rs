@@ -3,7 +3,7 @@
 //! clear-chat confirmation card (destructive actions always ask first).
 
 use kumo_proto::BotProfile;
-use rune::{col, el, icon, row, text, El, SystemMaterial, Transition};
+use rune::{col, el, icon, row, text, El, Side, SystemMaterial, Transition};
 use rune_kit::{Button, ButtonVariant, Kit, TextInput};
 
 use crate::avatar::definition::AvatarMood;
@@ -11,7 +11,7 @@ use crate::avatar::live::LiveAvatar;
 use crate::avatar::motion::{AvatarState, Pose};
 use crate::icons;
 use crate::mot;
-use crate::state::{AppState, RailTab, UiCommand};
+use crate::state::{AppState, BotContextMenu, RailTab, UiCommand};
 use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, UiTheme};
 
 mod slots;
@@ -113,6 +113,20 @@ fn bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
                 st.bot_drawer_open = false;
             }
         })
+        // Right-click opens the row's context menu at the press point
+        // (window points); the overlay itself is rendered from the root
+        // view. Primary press/selection above is unchanged.
+        .on_secondary_press({
+            let id = bot.id.clone();
+            move |st: &mut AppState, p, tx| {
+                st.bot_context_menu = Some(BotContextMenu {
+                    bot_id: id.clone(),
+                    x: p.x,
+                    y: p.y,
+                });
+                tx.focus_when_shown("bot-context-menu-clear", false);
+            }
+        })
         .child(avatar_cell)
         .child(
             col()
@@ -184,6 +198,87 @@ fn clear_confirm(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                             }
                         })
                         .build(kit),
+                ),
+        )
+}
+
+/// Bot-row context menu overlay (header model-menu pattern: full-window
+/// scrim + Popover card anchored at the press point, clamped inside the
+/// window). One item — "Konuşmayı temizle" in danger ink, as text —
+/// starts the existing clear-confirm card for the row's bot. Rendered
+/// from the root view in both layouts, so it floats over the narrow
+/// drawer too; a scrim press or Escape closes it.
+pub fn context_menu_overlay(s: &AppState, theme: &UiTheme, win_w: f32, win_h: f32) -> El {
+    const CARD_W: f32 = 200.0;
+    // padding 6+6 + hit::SM item + 1pt borders.
+    const CARD_H: f32 = 46.0;
+    let Some(menu) = &s.bot_context_menu else {
+        return el().key("bot-context-menu-overlay").h(0.0);
+    };
+    let x = menu.x.clamp(8.0, (win_w - CARD_W - 8.0).max(8.0));
+    let y = menu.y.clamp(8.0, (win_h - CARD_H - 8.0).max(8.0));
+    let bot_id = menu.bot_id.clone();
+    col()
+        .key("bot-context-menu-overlay")
+        .absolute(0.0, 0.0)
+        .w(win_w)
+        .h(win_h)
+        .child(
+            el()
+                .key("bot-context-menu-scrim")
+                .absolute(0.0, 0.0)
+                .size(win_w, win_h)
+                .fill(rune::Color { r: 0.0, g: 0.0, b: 0.0, a: 0.12 })
+                .on_press(|st: &mut AppState| st.bot_context_menu = None),
+        )
+        .child(
+            col()
+                .key("bot-context-menu")
+                .role("dialog")
+                .label("Bot bağlam menüsü")
+                .absolute(x, y)
+                .w(CARD_W)
+                .padding(6.0)
+                .radius(radius::CARD)
+                .fill(theme.overlay)
+                .system_material(SystemMaterial::Popover)
+                .shadow(12.0, 40.0, theme.shadow_color())
+                .border(1.0, theme.border)
+                .transition(
+                    Transition::scale(0.96)
+                        .combined(Transition::opacity())
+                        .springs(mot::pair(mot::open())),
+                )
+                .focus_return(format!("bot-{bot_id}"))
+                .on_press(|_st: &mut AppState| {})
+                .child(
+                    el()
+                        .key("bot-context-menu-clear")
+                        .role("button")
+                        .label("Konuşmayı temizle")
+                        .focusable(true)
+                        .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                        .w_full()
+                        .h(hit::SM)
+                        .px(10.0)
+                        .radius(radius::ROW)
+                        .fill(with_alpha(theme.text, 0.0))
+                        .hover(theme.hover_fill)
+                        .token_hover_motion(mot::hover(), mot::hover())
+                        .center_y()
+                        .on_press({
+                            let id = bot_id.clone();
+                            move |st: &mut AppState| {
+                                st.clear_confirm_bot = Some(id.clone());
+                                st.bot_context_menu = None;
+                            }
+                        })
+                        .child(
+                            text("Konuşmayı temizle")
+                                .font(ts::LABEL)
+                                .color(theme.danger)
+                                .truncate(),
+                        ),
                 ),
         )
 }
@@ -272,23 +367,48 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .center_y()
                 .child(text("Botlar").font(ts::MICRO).color(theme.text_secondary))
                 .child(el().grow(1.0))
+                // Icon-only header actions (rail pattern): the full label
+                // rides in the hover/focus tooltip and the accessible
+                // name. hit::SM keeps the header row at its old height —
+                // MD would grow the row by 12pt (theme hit::SM is the
+                // tight-row icon-button step).
                 .child(
-                    Button::new("Yeni Bot")
-                        .variant(ButtonVariant::Ghost)
-                        .on_press(|st: &mut AppState| {
-                            st.open_bot_create();
-                        })
-                        .build(kit)
-                        .key("bot-list-create"),
+                    el()
+                        .key("bot-list-create")
+                        .role("button")
+                        .label("Yeni Bot")
+                        .help("Yeni Bot")
+                        .help_side(Side::Bottom)
+                        .focusable(true)
+                        .size(hit::SM, hit::SM)
+                        .radius(radius::ROW)
+                        .fill(with_alpha(theme.text, 0.0))
+                        .hover(theme.hover_fill)
+                        .token_hover_motion(mot::hover(), mot::hover())
+                        .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                        .center()
+                        .on_press(|st: &mut AppState| st.open_bot_create())
+                        .child(icon(&icons::PLUS, 16.0).color(theme.text_secondary)),
                 )
                 .child(
-                    Button::new("Botları yenile")
-                        .variant(ButtonVariant::Ghost)
+                    el()
+                        .key("bot-list-refresh")
+                        .role("button")
+                        .label("Botları yenile")
+                        .help("Botları yenile")
+                        .help_side(Side::Bottom)
+                        .focusable(true)
+                        .size(hit::SM, hit::SM)
+                        .radius(radius::ROW)
+                        .fill(with_alpha(theme.text, 0.0))
+                        .hover(theme.hover_fill)
+                        .token_hover_motion(mot::hover(), mot::hover())
+                        .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                        .center()
                         .on_press(|st: &mut AppState| {
                             st.send_command(UiCommand::LoadBots);
                         })
-                        .build(kit)
-                        .key("bot-list-refresh"),
+                        .child(icon(&icons::REFRESH, 16.0).color(theme.text_secondary)),
                 ),
         );
 
@@ -332,22 +452,12 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         }
     }
 
-    let selected_id = s.selected_bot.clone();
-    if let Some(sel) = &selected_id {
-
-        if s.clear_confirm_bot.as_deref() == Some(sel.as_str()) {
-            out = out.child(clear_confirm(s, kit, theme));
-        } else {
-            out = out.child(
-                Button::new("Konuşmayı temizle…")
-                    .variant(ButtonVariant::Ghost)
-                    .on_press({
-                        let id = sel.clone();
-                        move |st: &mut AppState| st.clear_confirm_bot = Some(id.clone())
-                    })
-                    .build(kit),
-            );
-        }
+    // Clear-confirm card: follows the bot named by clear_confirm_bot —
+    // selected or not — because the row context menu (and the palette)
+    // can target any bot. The old panel-wide "Konuşmayı temizle…"
+    // button is gone; the row's right-click menu is the entry here.
+    if s.clear_confirm_bot.is_some() {
+        out = out.child(clear_confirm(s, kit, theme));
     }
 
     out.child(text("Araçlar").font(ts::MICRO).color(theme.text_secondary))
@@ -428,6 +538,253 @@ pub fn drawer_overlay(s: &AppState, kit: &Kit, theme: &UiTheme, win_w: f32, win_
                         .child(render(s, kit, theme)),
                 ),
         )
+}
+
+#[cfg(test)]
+mod icon_menu_tests {
+    use super::*;
+    use rune::{Cx, ElementInfo, Env, Key, KeyEvent, Mods, Runtime};
+    use std::sync::Arc;
+
+    fn test_bot(id: &str, name: &str) -> BotProfile {
+        BotProfile {
+            id: id.to_string(),
+            name: name.to_string(),
+            role: kumo_proto::BotRole::Primary,
+            provider: kumo_proto::ProviderKind::OpenAiCompat,
+            model: "demo-model".to_string(),
+            base_url: None,
+            provider_config: None,
+            system_prompt: String::new(),
+            is_primary: true,
+            enabled_plugins: Vec::new(),
+            max_delegation_depth: 1,
+            appearance: kumo_proto::BotAppearance {
+                body_id: "cloud".to_string(),
+                hue: None,
+                custom_color: None,
+                mood: None,
+                image_data_url: None,
+            },
+            created_at: "2026-12-09T09:00:00".to_string(),
+            updated_at: "2026-12-09T09:12:00".to_string(),
+        }
+    }
+
+    fn two_bots() -> AppState {
+        let mut s = AppState::new();
+        s.bots.push(test_bot("bot-1", "Alpha"));
+        s.bots.push(test_bot("bot-2", "Beta"));
+        s.selected_bot = Some("bot-1".to_string());
+        s
+    }
+
+    /// The list plus the root-rendered context-menu overlay, composed the
+    /// way the root view composes them (overlay only while open).
+    fn list_and_menu_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+        let theme = UiTheme::new(s.theme_pref.is_dark(cx.system_dark()));
+        let kit = Arc::new(theme.kit());
+        let (win_w, win_h) = cx.window_size();
+        let mut root = row()
+            .key("test-root")
+            .w_full()
+            .h_full()
+            .child(render(s, &kit, &theme));
+        if s.bot_context_menu.is_some() {
+            root = root.child(context_menu_overlay(s, &theme, win_w, win_h));
+        }
+        root.on_key_preview(crate::root_view::palette_shortcut)
+    }
+
+    /// Narrow drawer plus overlay, as the root view composes them.
+    fn drawer_and_menu_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+        let theme = UiTheme::new(s.theme_pref.is_dark(cx.system_dark()));
+        let kit = Arc::new(theme.kit());
+        let (win_w, win_h) = cx.window_size();
+        let mut root = drawer_overlay(s, &kit, &theme, win_w, win_h);
+        if s.bot_context_menu.is_some() {
+            root = root.child(context_menu_overlay(s, &theme, win_w, win_h));
+        }
+        root
+    }
+
+    fn find(rt: &Runtime<AppState>, key: &str) -> ElementInfo {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("no element with key {key}"))
+    }
+
+    fn key_present(rt: &Runtime<AppState>, key: &str) -> bool {
+        rt.elements().iter().any(|e| e.key.as_deref() == Some(key))
+    }
+
+    fn centre(e: &ElementInfo) -> (f32, f32) {
+        (e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0)
+    }
+
+    fn tick(rt: &mut Runtime<AppState>) {
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn click(rt: &mut Runtime<AppState>, (x, y): (f32, f32)) {
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        tick(rt);
+    }
+
+    fn right_click(rt: &mut Runtime<AppState>, (x, y): (f32, f32)) {
+        rt.pointer_move(x, y);
+        rt.secondary_down(x, y);
+        rt.secondary_up(x, y);
+        tick(rt);
+    }
+
+    #[test]
+    fn header_icon_buttons_carry_label_tooltip_and_square_hit_box() {
+        let mut rt = Runtime::new(two_bots(), list_and_menu_view, (600.0, 800.0), Env::new(true, 1.0));
+        tick(&mut rt);
+        for (key, label) in [("bot-list-create", "Yeni Bot"), ("bot-list-refresh", "Botları yenile")] {
+            let btn = find(&rt, key);
+            assert_eq!(btn.label.as_deref(), Some(label), "{key} accessible label");
+            assert_eq!(btn.help.as_deref(), Some(label), "{key} tooltip (help)");
+            assert!(
+                (btn.rect[2] - hit::SM).abs() < 0.5 && (btn.rect[3] - hit::SM).abs() < 0.5,
+                "{key} is a square hit::SM icon box: {:?}",
+                btn.rect
+            );
+            // Icon-only: no element anywhere still draws the words.
+            assert!(
+                rt.elements().iter().all(|e| e.text.as_deref() != Some(label)),
+                "{key} must not render visible text {label:?}"
+            );
+        }
+        // The press still runs the action behind the icon.
+        let create = find(&rt, "bot-list-create");
+        click(&mut rt, centre(&create));
+        assert!(rt.state.bot_create.open, "create icon opens the bot creator");
+    }
+
+    #[test]
+    fn right_click_opens_row_menu_and_pick_starts_confirm_for_that_bot() {
+        let mut rt = Runtime::new(two_bots(), list_and_menu_view, (600.0, 800.0), Env::new(true, 1.0));
+        tick(&mut rt);
+        assert!(!key_present(&rt, "bot-context-menu-clear"), "menu closed at start");
+        assert!(!key_present(&rt, "clear-confirm"), "no confirm card at start");
+
+        let row2 = find(&rt, "bot-bot-2");
+        right_click(&mut rt, centre(&row2));
+        for _ in 0..30 {
+            tick(&mut rt);
+        }
+        let menu = rt
+            .state
+            .bot_context_menu
+            .clone()
+            .expect("right-click opens the context menu");
+        assert_eq!(menu.bot_id, "bot-2", "menu targets the pressed row");
+        assert_eq!(
+            rt.state.selected_bot.as_deref(),
+            Some("bot-1"),
+            "secondary press must not change the primary selection"
+        );
+        let item = find(&rt, "bot-context-menu-clear");
+        assert_eq!(item.label.as_deref(), Some("Konuşmayı temizle"));
+        let card = find(&rt, "bot-context-menu");
+        assert!(
+            card.rect[0] >= 0.0 && card.rect[1] >= 0.0
+                && card.rect[0] + card.rect[2] <= 600.0
+                && card.rect[1] + card.rect[3] <= 800.0,
+            "menu card stays inside the window: {:?}",
+            card.rect
+        );
+
+        click(&mut rt, centre(&item));
+        assert_eq!(
+            rt.state.clear_confirm_bot.as_deref(),
+            Some("bot-2"),
+            "picking the item starts clear-confirm for the row's bot"
+        );
+        assert!(rt.state.bot_context_menu.is_none(), "menu closes after picking");
+        assert!(
+            key_present(&rt, "clear-confirm"),
+            "confirm card renders for the targeted (unselected) bot"
+        );
+    }
+
+    #[test]
+    fn scrim_click_closes_menu_and_global_clear_button_is_gone() {
+        let mut rt = Runtime::new(two_bots(), list_and_menu_view, (600.0, 800.0), Env::new(true, 1.0));
+        tick(&mut rt);
+        // The old panel-wide "Konuşmayı temizle…" button must not render
+        // in any form (kit buttons carried it as their accessible label).
+        assert!(
+            rt.elements().iter().all(|e| e.label.as_deref() != Some("Konuşmayı temizle…")),
+            "global clear button label must be gone"
+        );
+        assert!(
+            rt.elements().iter().all(|e| e.text.as_deref() != Some("Konuşmayı temizle…")),
+            "global clear button text must be gone"
+        );
+
+        let row1 = find(&rt, "bot-bot-1");
+        right_click(&mut rt, centre(&row1));
+        for _ in 0..30 {
+            tick(&mut rt);
+        }
+        assert!(rt.state.bot_context_menu.is_some(), "menu open after right-click");
+
+        // Far corner: only the menu scrim lives there.
+        click(&mut rt, (590.0, 790.0));
+        assert!(rt.state.bot_context_menu.is_none(), "scrim press closes the menu");
+        assert!(rt.state.clear_confirm_bot.is_none(), "scrim press starts no confirm");
+        // The card leaves on its exit spring; run it out before checking
+        // the item is gone from the tree.
+        for _ in 0..120 {
+            tick(&mut rt);
+        }
+        assert!(!key_present(&rt, "bot-context-menu-clear"), "menu item unmounted");
+    }
+
+    #[test]
+    fn escape_closes_context_menu() {
+        let mut rt = Runtime::new(two_bots(), list_and_menu_view, (600.0, 800.0), Env::new(true, 1.0));
+        tick(&mut rt);
+        let row1 = find(&rt, "bot-bot-1");
+        right_click(&mut rt, centre(&row1));
+        for _ in 0..60 {
+            tick(&mut rt);
+        }
+        assert!(rt.state.bot_context_menu.is_some(), "menu open after right-click");
+        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        tick(&mut rt);
+        assert!(rt.state.bot_context_menu.is_none(), "Escape closes the menu");
+        assert!(rt.state.clear_confirm_bot.is_none(), "Escape starts no confirm");
+    }
+
+    #[test]
+    fn right_click_in_narrow_drawer_opens_menu() {
+        let mut rt = Runtime::new(two_bots(), drawer_and_menu_view, (412.0, 800.0), Env::new(true, 1.0));
+        tick(&mut rt);
+        rt.update(|s: &mut AppState, _tx| s.bot_drawer_open = true);
+        for _ in 0..30 {
+            tick(&mut rt);
+        }
+        let row2 = find(&rt, "bot-bot-2");
+        right_click(&mut rt, centre(&row2));
+        for _ in 0..30 {
+            tick(&mut rt);
+        }
+        let menu = rt
+            .state
+            .bot_context_menu
+            .clone()
+            .expect("right-click inside the drawer opens the menu");
+        assert_eq!(menu.bot_id, "bot-2");
+        let item = find(&rt, "bot-context-menu-clear");
+        assert_eq!(item.label.as_deref(), Some("Konuşmayı temizle"));
+    }
 }
 
 #[cfg(test)]

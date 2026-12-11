@@ -157,6 +157,12 @@ pub(super) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             s, &kit, &theme, win_w, win_h, safe_top, main_width,
         ));
     }
+    // Bot-row context menu: anchored at the right-click point, clamped
+    // inside the window; floats over the wide list and the narrow
+    // drawer alike (scrim tap / Escape / picking the item closes it).
+    if s.bot_context_menu.is_some() {
+        root = root.child(bot_list::context_menu_overlay(s, &theme, win_w, win_h));
+    }
     if s.palette_open {
         // Slice 3+4: the card grows in on the OPEN spring from 96 % and leaves on its
         // 32 % shorter exit (`mot::pair`), instead of the default crossfade.
@@ -188,6 +194,7 @@ pub(super) fn palette_shortcut(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
         s.palette_open = !s.palette_open;
         if s.palette_open {
             s.header_model_menu_open = false;
+            s.bot_context_menu = None;
             s.palette_selected = 0;
             s.ensure_providers_loaded();
             // Task-8: the search field takes focus as the card mounts, so the
@@ -196,6 +203,10 @@ pub(super) fn palette_shortcut(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
             // instead of depending on this one.
             tx.focus_when_shown("palette-input", false);
         }
+        return true;
+    }
+    if matches!(ev.key, Key::Escape) && s.bot_context_menu.is_some() {
+        s.bot_context_menu = None;
         return true;
     }
     if matches!(ev.key, Key::Escape) && s.header_model_menu_open {

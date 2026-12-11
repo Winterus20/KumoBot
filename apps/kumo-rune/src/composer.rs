@@ -2,7 +2,7 @@
 //! multi-line draft input, Ask/Auto approval-mode segment, send/stop.
 //! Enter submits (queueing while busy); Cmd/Ctrl+Enter also submits.
 
-use rune::{col, el, icon, row, text, Edge, El, MotionIntent, Transition};
+use rune::{col, el, icon, row, text, Edge, El, MotionIntent, Side, Transition};
 use rune_kit::{Button, ButtonVariant, Kit, TextArea};
 
 use crate::icons;
@@ -201,30 +201,55 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_botto
         );
     }
 
-    // One identity for both states: Send and Stop are the same button, so a busy
-    // flip recolours the element that is already there instead of replacing it.
-    let send = if busy {
-        Button::new("Durdur")
-            .variant(ButtonVariant::Danger)
-            .on_press(|st: &mut AppState| st.stop_turn())
-            .build(kit)
+    // One identity for both states: Send and Stop are the same icon-only
+    // button (arrow-up / filled square), so a busy flip recolours the
+    // element that is already there instead of replacing it. The full
+    // label rides in the tooltip and the accessible name (rail pattern);
+    // hit::SM matches the attach button beside it and keeps the pill at
+    // its old height.
+    // spec.md:119: "yazı yokken soluk ve pasiftir" — an empty draft must
+    // not look pressable: disabled drops focus and the press (guarded
+    // below) and dims the button to 40% opacity, the old Submit skin's
+    // disabled_opacity.
+    let send_disabled = !busy
+        && ((s.draft.text.trim().is_empty() && !s.draft_has_ready_attachment())
+            || s.draft_has_pending_attachment());
+    let (send_label, send_fill, send_ink, send_glyph) = if busy {
+        ("Durdur", theme.raised, theme.danger, &icons::STOP)
     } else {
-        Button::new("Gönder")
-            .variant(ButtonVariant::Submit)
-            // spec.md:119: "yazı yokken soluk ve pasiftir" — an empty draft must
-            // not look pressable. The kit drops press/focus and dims the Submit
-            // skin to 40% opacity (actions.rs Submit disabled_opacity) when set.
-            .disabled(
-                (s.draft.text.trim().is_empty() && !s.draft_has_ready_attachment())
-                    || s.draft_has_pending_attachment(),
-            )
-            .on_press(|st: &mut AppState| st.send_or_queue_draft())
-            .build(kit)
-    }
-    .key("composer-send")
-    // Send ↔ Stop is one button in two states: the words swap in place (CUT), the fill
-    // and label follow on the inherited spring. No second element, no matched flight.
-    .motion_intent(MotionIntent::CUT);
+        ("Gönder", theme.accent, theme.accent_fg, &icons::ARROW_UP)
+    };
+    let send = el()
+        .key("composer-send")
+        .role("button")
+        .label(send_label)
+        .help(send_label)
+        .help_side(Side::Bottom)
+        .focusable(!send_disabled)
+        .disabled(send_disabled)
+        .opacity(if send_disabled { 0.4 } else { 1.0 })
+        .size(hit::SM, hit::SM)
+        .radius(radius::ROW)
+        .fill(send_fill)
+        .hover(theme.hover_fill)
+        .token_hover_motion(mot::hover(), mot::hover())
+        .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+        .center()
+        // Send ↔ Stop is one button in two states: the glyph swaps in place
+        // (CUT), the fill follows on the inherited spring. No second
+        // element, no matched flight.
+        .motion_intent(MotionIntent::CUT)
+        .on_press(move |st: &mut AppState| {
+            if send_disabled {
+                return;
+            }
+            if busy {
+                st.stop_turn();
+            } else {
+                st.send_or_queue_draft();
+            }
+        })
+        .child(icon(send_glyph, 18.0).color(send_ink));
 
     let mut bar = row()
             .key("composer")
@@ -306,4 +331,96 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_botto
         bar = bar.child(segment(s, theme));
     }
     out.child(bar.child(send))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{ElementInfo, Env, Runtime};
+    use std::sync::Arc;
+
+    fn composer_view(s: &AppState, cx: &mut rune::Cx<AppState>) -> El {
+        let theme = UiTheme::new(s.theme_pref.is_dark(cx.system_dark()));
+        let kit = Arc::new(theme.kit());
+        col().w_full().child(render(s, &kit, &theme, false, 0.0))
+    }
+
+    fn state_with_bot() -> AppState {
+        let mut s = AppState::new();
+        s.bots.push(kumo_proto::BotProfile {
+            id: "bot-1".to_string(),
+            name: "Alpha".to_string(),
+            role: kumo_proto::BotRole::Primary,
+            provider: kumo_proto::ProviderKind::OpenAiCompat,
+            model: "demo-model".to_string(),
+            base_url: None,
+            provider_config: None,
+            system_prompt: String::new(),
+            is_primary: true,
+            enabled_plugins: Vec::new(),
+            max_delegation_depth: 1,
+            appearance: kumo_proto::BotAppearance {
+                body_id: "cloud".to_string(),
+                hue: None,
+                custom_color: None,
+                mood: None,
+                image_data_url: None,
+            },
+            created_at: "2026-12-09T09:00:00".to_string(),
+            updated_at: "2026-12-09T09:12:00".to_string(),
+        });
+        s.selected_bot = Some("bot-1".to_string());
+        s
+    }
+
+    fn send_info(rt: &Runtime<AppState>) -> ElementInfo {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("composer-send"))
+            .expect("composer-send laid out")
+    }
+
+    #[test]
+    fn send_is_icon_only_with_tooltip_and_disabled_while_empty() {
+        let mut rt = Runtime::new(state_with_bot(), composer_view, (900.0, 400.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+
+        // Empty draft: icon-only, labelled, tooltip'd, dimmed, unfocusable.
+        let send = send_info(&rt);
+        assert_eq!(send.label.as_deref(), Some("Gönder"), "accessible name");
+        assert_eq!(send.help.as_deref(), Some("Gönder"), "hover tooltip");
+        assert!(
+            (send.rect[2] - hit::SM).abs() < 0.5 && (send.rect[3] - hit::SM).abs() < 0.5,
+            "square hit::SM box, no text width: {:?}",
+            send.rect
+        );
+        assert!((send.opacity - 0.4).abs() < 0.01, "empty draft dims to 40%: {}", send.opacity);
+        assert!(!send.focusable, "disabled send takes no focus");
+        assert!(
+            rt.elements().iter().all(|e| e.text.as_deref() != Some("Gönder")),
+            "the word Gönder is not drawn anywhere"
+        );
+
+        // Draft text: same element, undimmed and focusable again. The
+        // opacity change springs, so run frames until it settles.
+        rt.update(|s: &mut AppState, _tx| s.draft.text = "merhaba".to_string());
+        for _ in 0..120 {
+            rt.frame(1.0 / 60.0);
+            if send_info(&rt).opacity > 0.99 {
+                break;
+            }
+        }
+        let send = send_info(&rt);
+        assert_eq!(send.label.as_deref(), Some("Gönder"));
+        assert!((send.opacity - 1.0).abs() < 0.01, "ready send is full opacity: {}", send.opacity);
+        assert!(send.focusable, "ready send is focusable");
+
+        // Busy: same button identity becomes the stop square.
+        rt.update(|s: &mut AppState, _tx| s.busy_bot = Some("bot-1".to_string()));
+        rt.frame(1.0 / 60.0);
+        let stop = send_info(&rt);
+        assert_eq!(stop.label.as_deref(), Some("Durdur"), "busy flip swaps the label");
+        assert_eq!(stop.help.as_deref(), Some("Durdur"), "busy flip swaps the tooltip");
+        assert!((stop.opacity - 1.0).abs() < 0.01, "stop is never dimmed");
+    }
 }

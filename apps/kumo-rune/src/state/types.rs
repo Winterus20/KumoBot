@@ -195,6 +195,16 @@ pub enum PaletteAction {
     SelectModel(String, String),
 }
 
+/// Bot-row context menu (right-click): the row's bot plus the press point
+/// in window points. The overlay anchors there (clamped to the window);
+/// picking its single item starts the clear-confirm flow for this bot.
+#[derive(Debug, Clone)]
+pub struct BotContextMenu {
+    pub bot_id: String,
+    pub x: f32,
+    pub y: f32,
+}
+
 #[derive(Debug, Clone)]
 pub struct PaletteItem {
     pub label: String,

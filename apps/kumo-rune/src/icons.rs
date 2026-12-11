@@ -33,6 +33,15 @@ pub static CHEVRON_DOWN: Icon = Icon { name: "chevron-down", view: 16.0, body: r
 /// `check` — header model menu selection mark. Authored locally (16 grid,
 /// same stroke language as `chevron-down`).
 pub static CHECK: Icon = Icon { name: "check", view: 16.0, body: r#"<path d="M3 8.5L6.5 12L13 4.5" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>"# };
+/// `refresh-cw` — bot list reload. Authored locally (16 grid, feather
+/// refresh-cw geometry rescaled into the 2.5..13.5 drawing box).
+pub static REFRESH: Icon = Icon { name: "refresh-cw", view: 16.0, body: r#"<path d="M13.5 4V7H10.5M12.3 9.5A4.5 4.5 0 1 1 11.2 4.8L13.5 7" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>"# };
+/// `arrow-up` — composer send. Authored locally (16 grid, same stroke
+/// language as `plus`).
+pub static ARROW_UP: Icon = Icon { name: "arrow-up", view: 16.0, body: r#"<path d="M8 13.5V2.5M3 7.5L8 2.5L13 7.5" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>"# };
+/// `stop` — composer stop while a turn runs. Authored locally (filled
+/// square on the 16 grid).
+pub static STOP: Icon = Icon { name: "stop", view: 16.0, body: r#"<path d="M3.5 3.5H12.5V12.5H3.5Z" fill="currentColor"/>"# };
 /// `magnifying-glass` — bot search (design/spec.md section 3.2).
 pub static MAGNIFYING_GLASS: Icon = Icon { name: "magnifying-glass", view: 16.0, body: r#"<path d="M11.5 7C11.5 9.48528 9.48528 11.5 7 11.5C4.51472 11.5 2.5 9.48528 2.5 7C2.5 4.51472 4.51472 2.5 7 2.5C9.48528 2.5 11.5 4.51472 11.5 7Z" stroke="currentColor"/><path d="M13.5 13.5L10.5 10.5" stroke-linecap="round" stroke="currentColor"/>"# };
 // --- docs/15 Faz 3: provider tiles + segment icons ---

@@ -55,7 +55,7 @@ pub use helpers::{
     model_price_suffix, model_search_matches, panel_form_key, pose_changed, time_label,
 };
 pub use types::{
-    BotCreateState, BotEditState, ChatMsg, ClientEvent, ConnectionStatus,
+    BotContextMenu, BotCreateState, BotEditState, ChatMsg, ClientEvent, ConnectionStatus,
     DraftAttachStatus, DraftAttachment, DraftSource, FailedSend, HeaderEffort,
     HeaderModelGroup, PaletteAction, PaletteItem, PluginLogLevelFilter,
     ProviderViewFilter, QueuedDraft, RailTab, ThemePref, TimelineItem, ToolLine,
@@ -91,6 +91,10 @@ pub struct AppState {
     pub worked_open: HashSet<String>,
     pub approval_details_open: HashSet<String>,
     pub clear_confirm_bot: Option<String>,
+    /// Bot-row context menu (right-click on a bot row): bot + window-space
+    /// anchor point. None when closed; picking the item sets
+    /// `clear_confirm_bot` for that bot and closes the menu.
+    pub bot_context_menu: Option<BotContextMenu>,
     pub palette_open: bool,
     pub palette_edit: TextEdit,
     pub palette_query: String,
