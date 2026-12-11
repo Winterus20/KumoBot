@@ -182,7 +182,12 @@ pub fn bot_avatar_el(def: &AvatarDefinition, size: f32, body: Rgb, state: Avatar
 fn turn_for_pose(pose: &Pose) -> (f32, f32, f32) {
     let gx = if pose.gaze_x.is_finite() { pose.gaze_x.clamp(-1.0, 1.0) } else { 0.0 };
     let gy = if pose.gaze_y.is_finite() { pose.gaze_y.clamp(-1.0, 1.0) } else { 0.0 };
-    (gx * 0.5, 1.0 - gy.abs() * 0.09, gx * 0.05)
+    // Upstream LOOK_YAW is 0.32 rad max (OBA motion.ts); the flat port
+    // runs slightly stronger (0.38) since there is no slice-stack
+    // volume. Pitch squash is asymmetric like upstream's LOOK_PITCH
+    // range: a downward look turns the face more than an upward one.
+    let squash = if gy > 0.0 { gy * 0.10 } else { -gy * 0.04 };
+    (gx * 0.38, 1.0 - squash, gx * 0.05)
 }
 
 /// Live avatar element for one frame. The UI line steps LiveAvatar per poll
@@ -280,12 +285,15 @@ mod tests {
         assert_eq!((yaw, sy, lean), (0.0, 1.0, 0.0), "rest pose: no turn");
         let look = Pose { gaze_x: 1.0, gaze_y: 1.0, ..Pose::default() };
         let (yaw, sy, lean) = turn_for_pose(&look);
-        assert!(yaw > 0.4 && yaw < 0.6, "full right gaze yaws ~0.5rad: {yaw}");
-        assert!(sy < 0.95 && sy > 0.85, "full down gaze squashes: {sy}");
+        assert!(yaw > 0.3 && yaw < 0.45, "full right gaze yaws ~0.38rad: {yaw}");
+        assert!(sy < 0.93 && sy > 0.87, "full down gaze squashes: {sy}");
+        let up = Pose { gaze_y: -1.0, ..Pose::default() };
+        let (_, sy_up, _) = turn_for_pose(&up);
+        assert!(sy_up > 0.94, "upward gaze squashes less: {sy_up}");
         assert!(lean > 0.03 && lean < 0.07, "lean ~3deg at full gaze: {lean}");
         let left = Pose { gaze_x: -1.0, gaze_y: 0.0, ..Pose::default() };
         let (yaw, _, lean) = turn_for_pose(&left);
-        assert!(yaw < -0.4 && lean < -0.03, "left gaze turns left: {yaw} {lean}");
+        assert!(yaw < -0.3 && lean < -0.03, "left gaze turns left: {yaw} {lean}");
     }
 
     #[test]
