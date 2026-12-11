@@ -69,7 +69,8 @@ Toplam 54 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 145 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 146 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-11** — [Ekran dili genişletme — tüm sekmeler ve paneller (2026-12-11)](log/2026-12-11-ekran-dili-genisletme.md)
 - **2026-12-11** — [Görsel yenileme uygulaması — bot kimlik rengi, cevap bloğu, sessiz şerit (2026-12-11)](log/2026-12-11-gorsel-yenileme.md)
 - **2026-12-11** — [2026-12-11 — ACP tam yüzey uygulaması (Faz 1-5, ekip işi)](log/2026-12-11-acp-tam-yuzey-uygulamasi.md)
 - **2026-12-11** — [Görsel rakip karşılaştırması araştırması (2026-12-11)](log/2026-12-11-gorsel-rakip-karsilastirma.md)
@@ -84,7 +85,6 @@ Toplam 145 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-11** — [Onaylar sekmesi kaldırıldı (2026-12-11)](log/2026-12-11-remove-approvals-tab.md)
 - **2026-12-11** — [İkon butonlar + bot satırı sağ-tık temizleme menüsü (2026-12-11)](log/2026-12-11-ui-icons-context-menu.md)
 - **2026-12-11** — [Hareket pürüzlülüğü düzeltmesi (tarama + düzeltme) (2026-12-11)](log/2026-12-11-avatar-smoothness.md)
-- **2026-12-11** — [Subagent entegrasyonları: kontur 3D + yeni bot görünümü (2026-12-11)](log/2026-12-11-subagent-integrations.md)
 <!-- END GENERATED:log -->
 
 ---

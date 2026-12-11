@@ -17,7 +17,8 @@ use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_WIDTH, FOCUS_RING_OFF
 mod slots;
 
 pub use slots::{
-    avatar_slot, avatar_slot_pose, bot_avatar_state, bot_identity_pair, tick_live_avatar,
+    avatar_slot, avatar_slot_pose, bot_accent_or, bot_avatar_state, bot_identity_pair,
+    tick_live_avatar,
 };
 #[allow(unused_imports)]
 pub use slots::avatar_slot_live;

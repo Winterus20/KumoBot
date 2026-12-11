@@ -35,7 +35,7 @@ fn card(key: &str, theme: &UiTheme) -> El {
         .w_full()
         .gap(14.0)
         .padding(16.0)
-        .radius(radius::ROW)
+        .radius(radius::CARD)
         .fill(theme.card)
         .border(1.0, theme.border)
 }
@@ -119,10 +119,12 @@ fn theme_icon(pref: ThemePref) -> &'static rune::Icon {
 }
 
 fn theme_segment(s: &AppState, theme: &UiTheme) -> El {
+    let (bot_fill, bot_ink) = s.selected_bot_profile().map(crate::bot_list::bot_identity_pair)
+        .unwrap_or((theme.accent, theme.accent_fg));
     let seg = |pref: ThemePref| {
         let active = s.theme_pref == pref;
-        let fill = if active { theme.accent } else { with_alpha(theme.text, 0.0) };
-        let ink = if active { theme.accent_fg } else { theme.text_secondary };
+        let fill = if active { bot_fill } else { with_alpha(theme.text, 0.0) };
+        let ink = if active { bot_ink } else { theme.text_secondary };
         el()
             .key(format!("theme-{}", pref.label()))
             .role("button")
@@ -364,7 +366,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) -> El {
         .py(12.0)
         .gap(2.0)
         .fill(theme.card)
-        .child(text("Ayarlar").font(ts::TITLE).color(theme.text))
+        .child(text("Ayarlar").font(ts::DOC).color(theme.text))
         .child(
             text("Görünüm, daemon bağlantısı, MCP sunucuları, Vault anahtarları ve arşiv.")
                 .font(ts::LABEL)

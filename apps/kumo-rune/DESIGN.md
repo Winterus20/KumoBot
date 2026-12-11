@@ -57,7 +57,7 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
   yüzeyi/kart) → overlay (geçici katmanlar). Yükseldikçe iki görünümde de açılır.
 - Komşu kademeler en az 1.35 WCAG kontrastını geçer (scripts/ui-audit/ramp.py
   sabitleri theme.rs'den yeniden türetir; kod ve denetim sürüklenemez).
-- Tek accent rengi; bot başına kimlik accent'i botun gövde rengidir ve kullanıcı balonu, gönder düğmesi ile seçili bot satırında taşınır (metin mürekkebi kontrastla çift olarak seçilir, gövde koyulaştırılabilir). Etkileşim durumu (focus/hover) global accent'te kalır. Durum renkleri (success/warning/danger) yalnız işlevsel
+- Tek accent rengi; bot başına kimlik accent'i botun gövde rengidir ve kullanıcı balonu, gönder düğmesi ile seçili bot satırında taşınır (metin mürekkebi kontrastla çift olarak seçilir, gövde koyulaştırılabilir). Etkileşim durumu (focus/hover) ile küçük seçim göstergeleri (check ikonu, seçim kenarlığı, "yeni" rozeti) global accent'te kalır; kimlik rengi dolu yüzeylerde yaşar: rail seçim hapı, sağ panel Bot/İş sekmeleri, SDUI panel çipleri, tema ve onay segmentleri, gönder düğmesi, kullanıcı balonu, sağlayıcı simge karosu, seçili bot satırı ile palet seçim hapının yıkaması. Durum renkleri (success/warning/danger) yalnız işlevsel
   anlam taşır, dekor değil.
 - Mürekkep basamakları yüzeye göre çözülür: birincil metin her yerde 7:1,
   ikincil metin 7:1, en soluk katman 4.5:1 (canvas/surface/raised üzerinde;
@@ -70,7 +70,7 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
 ## 4. Tipografi
 
 - Beş adımlı ölçek, her boyut tam sayı: MICRO 11/600, CAPTION ve LABEL 12/500,
-  TITLE 13/600, BODY 15/400, DOC 17/600 (tek hero adımı). Ölçek theme.rs ts modülündedir.
+  TITLE 13/600, BODY 15/400, DOC 17/600 (hero adımı; ekran başlıkları ve istatistik değerleri bu adımda). Ölçek theme.rs ts modülündedir.
 - Aile sistem fontudur (Segoe UI; kod/çıktı Cascadia Mono). Font gömülmez,
   süslü başlık kullanılmaz. Tipografi ürünün kişiliğini taşır, süs değil.
 - Mono yalnız terminal çıktısı, kimlik ve karma değerlerde.
@@ -92,6 +92,10 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
 
 - Timeline: gün ayırıcıları, kullanıcı balonu botun kimlik renginde dolu ve sağda, asistan cevabı raised blokta (düşünme/araç izi balonsuz üstte),
   Worked for katlı satırı, araç çağrı satırları. Timeline sanallaştırılır.
+- Ekran dili (2026-12-11 genişletme): sayfa başlıkları DOC adımında; istatistik değerleri DOC; içerik kartları CARD radius + raised dolgu + hairline kenarlık (aynı ölçü her ekranda: sağlayıcı, eklenti, ayarlar, kullanım, SDUI). Simge karosu dolu kimlik yüzeyidir; durum rozetleri semantik renkte hap kalır.
+- Sağ panel: Bot/İş sekmeleri kimlik dolgulu; İş akışı satırında durum işareti semantik renkli (✓ success, ! danger, … accent), araç adı ve hedefi ikincil mono tek satır.
+- SDUI blokları chat kart diliyle aynıdır: liste işareti kimlik renginde, tablo başlığı dolgulu bant değil ikincil metin + hairline, kartlar raised + gölge.
+- Boş/yükleniyor/hata yüzeyleri dürüst kalır: sahte işlev üretilmez, hiyerarşi DOC/TITLE/LABEL basamaklarıyla korunur.
 - Onay: modal değil. Karar konuşma içinde, tam karar noktasında kart olarak
   durur; kart beklerken composer kullanılabilir. Üç yol: Bir kez izin ver
   (birincil), Her zaman izin ver, Reddet. Karar sonrası kart tek satırlı

@@ -59,6 +59,15 @@ pub fn bot_identity_pair(bot: &BotProfile) -> (rune::Color, rune::Color) {
     crate::avatar::color::identity_pair(rgb)
 }
 
+/// The selected bot's identity ground (darkened pair fill), falling back to
+/// the global accent when no bot is selected — for tinted selection washes
+/// on non-bot surfaces (command palette pill).
+pub fn bot_accent_or(s: &AppState, theme: &UiTheme) -> rune::Color {
+    s.selected_bot_profile()
+        .map(|b| bot_identity_pair(b).0)
+        .unwrap_or(theme.accent)
+}
+
 /// Interim photo stand-in (WP-F replaces it with the decoded image): a bot
 /// with a stored data URL shows its initial on the body color instead of
 /// the generated body.

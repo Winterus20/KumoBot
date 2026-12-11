@@ -92,7 +92,7 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .gap(8.0)
         .center_y()
         .fill(theme.card)
-        .child(text("Paneller").font(ts::TITLE).color(theme.text));
+        .child(text("Paneller").font(ts::DOC).color(theme.text));
     if !s.panels.is_empty() {
         out = out.child(
             text(format!("{} panel", s.panels.len()))
@@ -159,15 +159,17 @@ fn body(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme) -> El {
     }
     let mut out = col().key("sdui-body").grow(1.0).min_h(0.0).w_full();
     if s.panels.len() > 1 {
+        let (ident_fill, ident_ink) = s.selected_bot_profile().map(crate::bot_list::bot_identity_pair)
+            .unwrap_or((theme.accent, theme.accent_fg));
         let mut chips = row().key("sdui-selector").w_full().px(16.0).py(8.0).gap(6.0);
         for panel in &s.panels {
             let selected = s.selected_panel.as_deref() == Some(panel.id.as_str());
             let fill = if selected {
-                theme.selected_fill
+                ident_fill
             } else {
                 with_alpha(theme.text, 0.0)
             };
-            let ink = if selected { theme.accent } else { theme.text_secondary };
+            let ink = if selected { ident_ink } else { theme.text_secondary };
             let id = panel.id.clone();
             chips = chips.child(
                 el()

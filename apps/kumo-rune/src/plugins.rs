@@ -62,7 +62,7 @@ fn badge(label: &str, color: rune::Color) -> El {
     el()
         .h(20.0)
         .px(8.0)
-        .radius(radius::ROW)
+        .radius(radius::SHEET)
         .fill(with_alpha(color, 0.16))
         .center()
         .child(
@@ -93,11 +93,12 @@ fn plugin_card(s: &AppState, kit: &Kit, theme: &UiTheme, p: &PluginSummary) -> E
     let mut card = col()
         .key(format!("plugin-{}", p.id))
         .w_full()
-        .gap(6.0)
-        .padding(12.0)
-        .radius(radius::ROW)
+        .gap(8.0)
+        .padding(14.0)
+        .radius(radius::CARD)
         .fill(theme.card)
         .border(1.0, theme.border)
+        .shadow(4.0, 16.0, theme.shadow_color())
         .child(
             row()
                 .w_full()
@@ -247,7 +248,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .child(
             col()
                 .gap(2.0)
-                .child(text("Eklentiler").font(ts::TITLE).color(theme.text))
+                .child(text("Eklentiler").font(ts::DOC).color(theme.text))
                 .child(
                     text(format!(
                         "{} eklenti · {} etkin · {} onay bekliyor · {} hata",

@@ -699,6 +699,8 @@ fn manual_models_block(
 fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) -> El {
     let disabled = s.provider_busy_label(&entry.id).is_some();
     let (dot_color, pill_label) = status_pill(s, theme, entry);
+    let (ident_fill, ident_ink) = s.selected_bot_profile().map(crate::bot_list::bot_identity_pair)
+        .unwrap_or((theme.accent, theme.accent_fg));
     let mut out = col()
         .key(format!("provider-card-{}", entry.id))
         .role("group")
@@ -722,10 +724,10 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
                         .role("img")
                         .label(entry.label.clone())
                         .size(36.0, 36.0)
-                        .radius(radius::ROW)
-                        .fill(theme.inset)
+                        .radius(radius::CARD)
+                        .fill(if entry.available && !disabled { ident_fill } else { theme.inset })
                         .center()
-                        .child(icon(provider_icon(entry), 19.0).color(if entry.available && !disabled { theme.accent } else { theme.text_secondary })),
+                        .child(icon(provider_icon(entry), 19.0).color(if entry.available && !disabled { ident_ink } else { theme.text_secondary })),
                 )
                 .child(
                     col()
@@ -1365,7 +1367,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                         .gap(2.0)
                         .child(
                             text("Sağlayıcılar")
-                                .font(ts::TITLE)
+                                .font(ts::DOC)
                                 .color(theme.text)
                                 .truncate(),
                         )

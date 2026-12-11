@@ -11,6 +11,8 @@ pub fn render_block(
     block: &UiBlock,
     path: &str,
 ) -> El {
+    let ident_fill = s.selected_bot_profile().map(|b| crate::bot_list::bot_identity_pair(b).0)
+        .unwrap_or(theme.accent);
     match block {
         UiBlock::Card { title, subtitle, children } => {
             let mut out = col()
@@ -108,7 +110,7 @@ pub fn render_block(
                         .child(
                             text(marker)
                                 .font(ts::LABEL)
-                                .color(theme.accent),
+                                .color(ident_fill),
                         )
                         .child(
                             col()

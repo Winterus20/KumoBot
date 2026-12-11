@@ -9,11 +9,13 @@ pub(super) fn right_panel(s: &AppState, kit: &Kit, theme: &UiTheme, width: f32, 
     // bot_panel) and İş (the activity feed that used to be tab 0). The
     // Dosyalar/Tarayıcı placeholders are gone. Tab 0 is the default.
     let tabs = ["Bot", "İş"];
+    let (ident_fill, ident_ink) = s.selected_bot_profile().map(crate::bot_list::bot_identity_pair)
+        .unwrap_or((theme.accent, theme.accent_fg));
     let mut tab_row = row().key("right-panel-tabs").w_full().gap(4.0);
     for (i, name) in tabs.iter().enumerate() {
         let selected = s.right_panel_tab == i;
-        let fill = if selected { theme.selected_fill } else { with_alpha(theme.text, 0.0) };
-        let ink = if selected { theme.accent } else { theme.text_secondary };
+        let fill = if selected { ident_fill } else { with_alpha(theme.text, 0.0) };
+        let ink = if selected { ident_ink } else { theme.text_secondary };
         tab_row = tab_row.child(
             el()
                 .key(format!("rptab-{i}"))
@@ -68,11 +70,21 @@ pub(super) fn right_panel(s: &AppState, kit: &Kit, theme: &UiTheme, width: f32, 
             for t in &m.tools {
                 any = true;
                 let mark = if t.is_error { "!" } else if t.done { "✓" } else { "…" };
+                let mark_color = if t.is_error { theme.danger } else if t.done { theme.success } else { theme.accent };
                 body = body.child(
-                    text(format!("{mark} {} {}", t.name, t.target))
-                        .font(ts::MONO)
-                        .color(theme.text_secondary)
-                        .truncate(),
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(text(mark).font(ts::LABEL).color(mark_color))
+                        .child(
+                            el().grow(1.0).min_w(0.0).child(
+                                text(format!("{} {}", t.name, t.target))
+                                    .font(ts::MONO)
+                                    .color(theme.text_secondary)
+                                    .truncate(),
+                            ),
+                        ),
                 );
             }
         }

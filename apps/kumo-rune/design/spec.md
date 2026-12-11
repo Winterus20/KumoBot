@@ -52,7 +52,7 @@ Mobil kırılımı yoktur. Uygulama yalnız masaüstü Windows hedefler (plan D6
 Dikey ikon rayı, pencerenin en solunda, Mica malzemenin üzerinde durur. Üstten aşağıda: Sohbet, Sağlayıcılar, Kullanım, Onaylar, Eklentiler, Paneller, Ayarlar. Bu sıra üç bot hibrit düzeninden gelir ve mevcut ürünün sekme envanteriyle (chat, providers, usage, plugins, panels, settings) uyumludur; Onaylar girişi buraya onay bekleyen iş sayısını rozetle taşır.
 
 - Her düğme 40x40px vuruş alanına sahip 20px ikon taşır ve erişilebilir adı vardır. İkon-only düğme etiketsiz bırakılmaz; Rune tarafında label karşılığı ui hattınca doğrulanır.
-- Aktif sekme dolgu + accent göstergesiyle ayrılır; pasif öğe hover ve press dolgularını alır.
+- Aktif sekme, seçili botun kimlik renginde dolu hap ile ayrılır (görsel yenileme 2026-12-11; hap tüm sekmelerde aynı anda tek öğedir, matched uçuş sürer); pasif öğe hover ve press dolgularını alır.
 - Faz 1'de yalnız Sohbet işlevsel ekrandır. Diğer girişler kabukta görünür; tıklama Faz 3 ekranı açmaz, sahte ekran üretilmez. Bu durum uygulama sahibinin kararı olmadan değiştirilmez (lead notu, §10).
 - Rail altında bağlantı durum noktası durur: bağlı yeşil, yeniden bağlanıyor sarı ve nefes alan nokta, kopuk kırmızı. Nokta tek başına anlam taşımaz; aynı bilgi header altında ince durum şeridinde metinle de söylenir.
 

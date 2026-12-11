@@ -93,9 +93,14 @@ pub fn render(s: &AppState, theme: &UiTheme, narrow: bool) -> El {
         // A seam between two fills of the same tone needs a stronger hairline
         // than 16 % ink; at 16 % the rail and the bot list read as one slab.
         .border_sides([0.0, 1.0, 0.0, 0.0], theme.border_strong);
+    // The selection pill wears the selected bot's identity ground solid
+    // (visual refresh 2026-12-11 extension): the active rail tab reads in
+    // the bot's colour across every screen, icon in the pair ink.
+    let (ident_fill, ident_ink) = s.selected_bot_profile().map(crate::bot_list::bot_identity_pair)
+        .unwrap_or((theme.accent, theme.accent_fg));
     for tab in RailTab::ALL {
         let selected = s.tab == tab;
-        let ink = if selected { theme.accent } else { theme.text_secondary };
+        let ink = if selected { ident_ink } else { theme.text_secondary };
         let mut btn = el()
             .key(format!("rail-{}", tab.label()))
             .role("button")
@@ -146,7 +151,7 @@ pub fn render(s: &AppState, theme: &UiTheme, narrow: bool) -> El {
                     .absolute(0.0, 0.0)
                     .size(btn_size, btn_size)
                     .radius(radius::ROW)
-                    .fill(theme.selected_fill),
+                    .fill(ident_fill),
             );
         }
         btn = btn.child(icon(tab_icon(tab), 20.0).color(ink));
