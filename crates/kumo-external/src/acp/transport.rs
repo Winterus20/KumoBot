@@ -25,6 +25,17 @@ pub(super) const ACP_APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 
 pub(super) type PendingMap = Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 
+/// Shared, replaceable event sink. The reader forwards session updates to
+/// whichever sender currently occupies the slot; detaching it (None) drops
+/// the last sender clone so the receiver channel closes at turn end even
+/// though a persistent process stays alive.
+pub(super) type EventSink =
+    Arc<StdMutex<Option<tokio::sync::mpsc::Sender<ExternalAgentEvent>>>>;
+
+pub(super) fn current_event_sink(sink: &EventSink) -> Option<tokio::sync::mpsc::Sender<ExternalAgentEvent>> {
+    sink.lock().ok().and_then(|guard| guard.clone())
+}
+
 pub(super) struct AcpClientInner {
     pub(super) label: String,
     pub(super) stdin: Arc<Mutex<ChildStdin>>,
@@ -35,6 +46,7 @@ pub(super) struct AcpClientInner {
     pub(super) reader_task: StdMutex<Option<JoinHandle<()>>>,
     pub(super) stderr_task: StdMutex<Option<JoinHandle<()>>>,
     pub(super) cancel_notify: Arc<Notify>,
+    pub(super) event_sink: EventSink,
 }
 
 impl Drop for AcpClientInner {
@@ -108,14 +120,16 @@ impl AcpClient {
         let alive = Arc::new(AtomicBool::new(true));
         let cancel_notify = Arc::new(Notify::new());
 
+        let event_sink: EventSink = Arc::new(StdMutex::new(event_tx.clone()));
         let reverse_ctx =
-            ReverseContext::new(permission_ctx.clone(), workspace_root, event_tx.clone());
+            ReverseContext::new(permission_ctx.clone(), workspace_root, Arc::clone(&event_sink));
         let reader_reverse_ctx = reverse_ctx.clone();
         let reader_pending = Arc::clone(&pending);
         let reader_alive = Arc::clone(&alive);
         let reader_label = label.clone();
         let reader_stdin = Arc::clone(&stdin);
         let reader_cancel = Arc::clone(&cancel_notify);
+        let reader_sink = Arc::clone(&event_sink);
 
         let reader_task = tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
@@ -144,7 +158,7 @@ impl AcpClient {
                                 if method_name == "session/request_permission" {
                                     let stdin_ref = Arc::clone(&reader_stdin);
                                     let perm_opt = permission_ctx.clone();
-                                    let tx_opt = event_tx.clone();
+                                    let tx_opt = current_event_sink(&reader_sink);
                                     let cancel_ref = Arc::clone(&reader_cancel);
                                     tokio::spawn(async move {
                                         let result = handle_permission_request(
@@ -213,7 +227,7 @@ impl AcpClient {
                                     });
                                 }
                             } else if method_name == "session/update" {
-                                if let Some(tx) = &event_tx {
+                                if let Some(tx) = current_event_sink(&reader_sink) {
                                     let params = msg.get("params").unwrap_or(&Value::Null);
                                     for ev in parse_session_update_events(params) {
                                         let _ = tx.send(ev).await;
@@ -301,8 +315,19 @@ impl AcpClient {
                 reader_task: StdMutex::new(Some(reader_task)),
                 stderr_task: StdMutex::new(stderr_task),
                 cancel_notify,
+                event_sink,
             }),
         })
+    }
+
+    /// Replace (or detach, with None) the event sink the reader forwards
+    /// session updates to. Detaching at turn end closes the receiver channel
+    /// so turn loops waiting on it can finish while the process stays alive
+    /// for reuse; the next turn attaches a fresh sender.
+    pub fn set_event_sink(&self, tx: Option<tokio::sync::mpsc::Sender<ExternalAgentEvent>>) {
+        if let Ok(mut guard) = self.inner.event_sink.lock() {
+            *guard = tx;
+        }
     }
 
     pub async fn request(

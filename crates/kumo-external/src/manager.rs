@@ -384,6 +384,9 @@ impl ExternalAgentManager {
                 }
 
                 let (client, session_info) = resolved.expect("session resolved above");
+                // Attach this turn's sender: a reused persistent client still
+                // points at the previous turn's (closed) channel.
+                client.set_event_sink(Some(tx.clone()));
                 match self
                     .run_acp_prompt(
                         &client,
@@ -396,8 +399,12 @@ impl ExternalAgentManager {
                     .await
                 {
                     Ok(()) => {
-                        // No terminate: the process and session stay live in
-                        // the cache (and in the store) for the next turn.
+                        // Detach the sink so the turn's event channel closes
+                        // (the turn loop ends on channel close) while the
+                        // process stays alive. No terminate: the process and
+                        // session stay live in the cache (and in the store)
+                        // for the next turn.
+                        client.set_event_sink(None);
                         self.persist_acp_session(
                             kumo_bot_id,
                             preset,
@@ -471,6 +478,7 @@ impl ExternalAgentManager {
                             .await
                         {
                             Ok(()) => {
+                                retry_client.set_event_sink(None);
                                 self.persist_acp_session(
                                     kumo_bot_id,
                                     preset,

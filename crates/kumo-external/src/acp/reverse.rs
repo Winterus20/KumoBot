@@ -15,7 +15,7 @@ use crate::ExternalAgentEvent;
 
 use super::command::{build_os_command, normalize_absolute_cwd};
 use super::permission::AcpPermissionContext;
-use super::transport::ACP_APPROVAL_TIMEOUT;
+use super::transport::{EventSink, ACP_APPROVAL_TIMEOUT};
 
 // Reverse (agent-to-client) method handlers: fs/*, terminal/*, elicitation/create.
 // Every handler runs on its own spawned task; the transport reader never blocks on us.
@@ -70,7 +70,7 @@ type TerminalRegistry = Arc<StdMutex<HashMap<String, Arc<TerminalEntry>>>>;
 pub(super) struct ReverseContext {
     permission: Option<AcpPermissionContext>,
     workspace_root: PathBuf,
-    event_tx: Option<tokio::sync::mpsc::Sender<ExternalAgentEvent>>,
+    event_tx: EventSink,
     terminals: TerminalRegistry,
 }
 
@@ -78,7 +78,7 @@ impl ReverseContext {
     pub(super) fn new(
         permission: Option<AcpPermissionContext>,
         workspace_root: PathBuf,
-        event_tx: Option<tokio::sync::mpsc::Sender<ExternalAgentEvent>>,
+        event_tx: EventSink,
     ) -> Self {
         Self {
             permission,
@@ -86,6 +86,10 @@ impl ReverseContext {
             event_tx,
             terminals: Arc::new(StdMutex::new(HashMap::new())),
         }
+    }
+
+    pub(super) fn event_tx(&self) -> Option<tokio::sync::mpsc::Sender<ExternalAgentEvent>> {
+        super::transport::current_event_sink(&self.event_tx)
     }
 }
 
@@ -153,7 +157,7 @@ async fn request_approval(
     summary: String,
     payload: Value,
 ) -> ApprovalStatus {
-    if let Some(tx) = &ctx.event_tx {
+    if let Some(tx) = ctx.event_tx() {
         let _ = tx
             .send(ExternalAgentEvent::ApprovalNeeded {
                 summary: summary.clone(),
@@ -836,7 +840,7 @@ mod tests {
     async fn fs_read_handler_slices_lines_inside_workspace() {
         let root = temp_root("readslice");
         std::fs::write(root.join("notes.txt"), "line1\nline2\nline3\n").unwrap();
-        let ctx = ReverseContext::new(None, root.clone(), None);
+        let ctx = ReverseContext::new(None, root.clone(), Arc::new(StdMutex::new(None)));
         let params = json!({ "sessionId": "s1", "path": root.join("notes.txt").to_string_lossy().to_string(), "line": 2, "limit": 1 });
         let out = handle_reverse_request(&ctx, "fs/read_text_file", params, &Notify::new())
             .await
@@ -857,7 +861,7 @@ mod tests {
     #[tokio::test]
     async fn fs_write_is_denied_without_permission_context() {
         let root = temp_root("writedeny");
-        let ctx = ReverseContext::new(None, root.clone(), None);
+        let ctx = ReverseContext::new(None, root.clone(), Arc::new(StdMutex::new(None)));
         let target = root.join("new.txt");
         let params = json!({ "sessionId": "s1", "path": target.to_string_lossy().to_string(), "content": "data" });
         let err = handle_reverse_request(&ctx, "fs/write_text_file", params, &Notify::new())
