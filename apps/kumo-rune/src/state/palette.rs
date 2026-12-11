@@ -113,6 +113,10 @@ impl AppState {
             }
         }
         for tab in RailTab::ALL {
+            // No "Sekme: Sohbet": bots are the chat entries (Bota git above).
+            if matches!(tab, RailTab::Chat) {
+                continue;
+            }
             items.push(PaletteItem {
                 label: format!("Sekme: {}", tab.label()),
                 hint: "Faz 3".to_string(),

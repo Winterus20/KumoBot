@@ -69,7 +69,8 @@ Toplam 54 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 153 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 154 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-11** — [2026-12-11 — Sohbet sekmesi kalktı; her bot kendi sohbeti](log/2026-12-11-sohbet-sekmesi-kalkti.md)
 - **2026-12-11** — [2026-12-11 — Sol panel kenardan sürüklenebilir genişletme](log/2026-12-11-sol-panel-genisletme.md)
 - **2026-12-11** — [2026-12-11 — Sol panel tek ray (Grok/MausBot deseni)](log/2026-12-11-sol-panel-rail.md)
 - **2026-12-11** — [Genişlik geri alındı — sohbet ölçüsü 1080 -> 760 (2026-12-11)](log/2026-12-11-genislik-geri-alma.md)
@@ -84,7 +85,6 @@ Toplam 153 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-11** — [2026-12-11 — Tool Card v3: sentetik çıktı kutuları gizlendi](log/2026-12-11-tool-card-v3.md)
 - **2026-12-11** — [2026-12-11 — ACP tam yüzey + rakip desenleri planı (openbot.run dahil güncellemesi)](log/2026-12-11-acp-rakip-desenleri-plani.md)
 - **2026-12-11** — [2026-12-11 — Timeline görüntü düzeltmesi: sıralı segmentler](log/2026-12-11-tool-card-duzeltme.md)
-- **2026-12-11** — [2026-12-11 — Tool Call Card timeline'a uyarlandı](log/2026-12-11-tool-call-card.md)
 <!-- END GENERATED:log -->
 
 ---

@@ -146,7 +146,9 @@ fn bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
             let id = bot.id.clone();
             move |st: &mut AppState| {
                 st.select_bot(&id);
-                // Choosing a bot dismisses the narrow drawer (no-op wide).
+                // The drawer/row is the bot entry: picking lands on that
+                // bot's chat (and dismisses the narrow drawer).
+                st.tab = RailTab::Chat;
                 st.bot_drawer_open = false;
             }
         })

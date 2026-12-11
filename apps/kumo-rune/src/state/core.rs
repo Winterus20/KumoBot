@@ -57,6 +57,8 @@ impl AppState {
             queue: Vec::new(),
             failed_sends: Vec::new(),
             draft_attachments: Vec::new(),
+            parked_drafts: HashMap::new(),
+            parked_attachments: HashMap::new(),
             busy_bot: None,
             busy_turn: None,
             approval_mode_auto: false,
@@ -384,7 +386,24 @@ impl AppState {
 
     pub fn select_bot(&mut self, bot_id: &str) {
         self.close_header_model_menu();
+        // Park the outgoing bot's composer draft (text + attachments) and
+        // restore the incoming bot's: each bot owns its conversation,
+        // draft included, so unsent text can never be sent to the wrong bot.
+        if let Some(prev) = self.selected_bot.clone() {
+            if prev != bot_id {
+                let parked_text = std::mem::take(&mut self.draft);
+                let parked_atts = std::mem::take(&mut self.draft_attachments);
+                self.parked_drafts.insert(prev.clone(), parked_text);
+                self.parked_attachments.insert(prev, parked_atts);
+            }
+        }
         self.selected_bot = Some(bot_id.to_string());
+        if let Some(d) = self.parked_drafts.remove(bot_id) {
+            self.draft = d;
+        }
+        if let Some(a) = self.parked_attachments.remove(bot_id) {
+            self.draft_attachments = a;
+        }
         self.avatar_pop_at.insert(bot_id.to_string(), self.last_poll_secs);
         self.sync_appearance_draft();
         self.sync_bot_edit();

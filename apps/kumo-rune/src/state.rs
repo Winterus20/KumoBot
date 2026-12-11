@@ -85,6 +85,12 @@ pub struct AppState {
     pub queue: Vec<QueuedDraft>,
     pub failed_sends: Vec<FailedSend>,
     pub draft_attachments: Vec<DraftAttachment>,
+    /// Per-bot parked composer drafts: switching bots stashes the
+    /// outgoing bot's text + attachments here and restores the incoming
+    /// bot's (select_bot). Each bot owns its conversation, draft
+    /// included — unsent text never lands in another bot's chat.
+    pub parked_drafts: HashMap<String, TextEdit>,
+    pub parked_attachments: HashMap<String, Vec<DraftAttachment>>,
     pub busy_bot: Option<String>,
     pub busy_turn: Option<String>,
     pub approval_mode_auto: bool,

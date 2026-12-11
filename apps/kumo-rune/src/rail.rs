@@ -486,7 +486,8 @@ fn render_collapsed(s: &AppState, theme: &UiTheme, width: f32, win_w: f32) -> El
                 .child(bots),
         )
         .child(divider(theme))
-        .child(tab_button(RailTab::Chat, s, theme, ICON_W_WIDE, icon_h, ident_fill, ident_ink))
+        // No Sohbet tab: the bot stack above IS the chat entry (a press
+        // selects the bot and lands on RailTab::Chat).
         .child(tab_button(RailTab::Providers, s, theme, ICON_W_WIDE, icon_h, ident_fill, ident_ink))
         .child(tab_button(RailTab::Usage, s, theme, ICON_W_WIDE, icon_h, ident_fill, ident_ink))
         .child(tab_button(RailTab::Plugins, s, theme, ICON_W_WIDE, icon_h, ident_fill, ident_ink))
@@ -754,9 +755,10 @@ fn render_expanded(s: &AppState, kit: &Kit, theme: &UiTheme, width: f32, win_w: 
             .scroll(ScrollSpec::default())
             .child(rows),
     );
-    // gap 4: 5x44 + 4x4 = 236pt fits the 260pt threshold content box exactly.
+    // gap 4: 4x44 + 3x4 = 188pt, fits the 260pt threshold content box easily.
+    // No Sohbet tab here either: the card/rows above are the chat entries.
     let mut section_row = row().key("rail-sections").gap(4.0);
-    for tab in [RailTab::Chat, RailTab::Providers, RailTab::Usage, RailTab::Plugins, RailTab::Panels] {
+    for tab in [RailTab::Providers, RailTab::Usage, RailTab::Plugins, RailTab::Panels] {
         section_row = section_row.child(tab_button(tab, s, theme, hit::MD, hit::MD, ident_fill, ident_ink));
     }
     out.child(el().w_full().center().child(section_row))
@@ -780,7 +782,13 @@ fn render_narrow(s: &AppState, theme: &UiTheme) -> El {
     let (ident_fill, ident_ink) = s.selected_bot_profile().map(bot_list::bot_identity_pair)
         .unwrap_or((theme.accent, theme.accent_fg));
     let mut out = shell(RAIL_W_NARROW, 6.0, theme);
-    for tab in RailTab::ALL {
+    // No Sohbet tab in narrow either: this entry opens the bot drawer
+    // (the narrow bot stack); picking a bot there lands on its chat.
+    out = out.child(
+        icon_btn("rail-bots", "Botlar", "Botlar", &icons::CHAT, theme, hit::MD, hit::MD)
+            .on_press(|st: &mut AppState| st.bot_drawer_open = true),
+    );
+    for tab in [RailTab::Providers, RailTab::Usage, RailTab::Plugins, RailTab::Panels, RailTab::Settings] {
         out = out.child(tab_button(tab, s, theme, hit::MD, hit::MD, ident_fill, ident_ink));
     }
     out.child(el().key("rail-spacer").grow(1.0))
@@ -913,9 +921,10 @@ mod tests {
     fn wide_rail_carries_bots_utilities_and_tabs() {
         let mut rt = Runtime::new(two_bots(), rail_view, (1280.0, 800.0), Env::new(true, 1.0));
         tick(&mut rt);
-        for key in ["bot-bot-1", "bot-bot-2", "bot-list-create", "bot-list-refresh", "rail-search", "rail-Sohbet", "rail-Ayarlar", "rail-resize"] {
+        for key in ["bot-bot-1", "bot-bot-2", "bot-list-create", "bot-list-refresh", "rail-search", "rail-Ayarlar", "rail-resize"] {
             assert!(key_present(&rt, key), "wide rail mounts {key}");
         }
+        assert!(!key_present(&rt, "rail-Sohbet"), "no Sohbet tab: bots are the chat entries");
         assert_eq!(find(&rt, "bot-bot-1").label.as_deref(), Some("Alpha"));
         assert_eq!(find(&rt, "bot-list-create").label.as_deref(), Some("Yeni Bot"));
         assert_eq!(find(&rt, "bot-list-refresh").label.as_deref(), Some("Botları yenile"));
@@ -972,6 +981,7 @@ mod tests {
         tick(&mut rt);
         assert!(!key_present(&rt, "bot-bot-1"), "narrow rail has no bot buttons (drawer instead)");
         assert!(!key_present(&rt, "rail-resize"), "narrow rail has no resize grip");
-        assert!(key_present(&rt, "rail-Sohbet"), "narrow rail keeps the tab buttons");
+        assert!(key_present(&rt, "rail-bots"), "narrow rail carries the Botlar drawer entry");
+        assert!(!key_present(&rt, "rail-Sohbet"), "no Sohbet tab in narrow either");
     }
 }

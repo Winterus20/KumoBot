@@ -1060,6 +1060,28 @@ fn appearance_tab_selected_bot_follows_pointer() {
 }
 
 #[test]
+fn composer_draft_parks_per_bot() {
+    let mut s = AppState::new();
+    s.select_bot("bot-1");
+    s.draft.text = "birinci bot taslağı".to_string();
+    s.select_bot("bot-2");
+    assert!(s.draft.text.is_empty(), "bot-2 starts with its own empty draft");
+    s.draft.text = "ikinci bot taslağı".to_string();
+    s.select_bot("bot-1");
+    assert_eq!(s.draft.text, "birinci bot taslağı", "bot-1 draft restored");
+    s.select_bot("bot-2");
+    assert_eq!(s.draft.text, "ikinci bot taslağı", "bot-2 draft restored");
+    // Re-selecting the same bot keeps the live draft untouched.
+    s.select_bot("bot-2");
+    assert_eq!(s.draft.text, "ikinci bot taslağı");
+    // Clearing bot-2 drops its draft everywhere; bot-1 keeps its own.
+    s.clear_chat("bot-2");
+    assert!(s.draft.text.is_empty(), "selected bot draft cleared with its chat");
+    s.select_bot("bot-1");
+    assert_eq!(s.draft.text, "birinci bot taslağı", "other bot draft survives");
+}
+
+#[test]
 fn select_bot_stamps_avatar_pop() {
     let mut s = avatar_test_state();
     s.last_poll_secs = 40.0;

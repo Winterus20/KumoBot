@@ -297,6 +297,14 @@ impl AppState {
         self.messages.retain(|m| m.bot_id != bot_id);
         self.approvals.retain(|a| a.bot_id.as_deref() != Some(bot_id));
         self.queue.clear();
+        // A cleared conversation keeps no draft: parked entries for the bot
+        // go, and the live composer empties when it is the selected bot.
+        self.parked_drafts.remove(bot_id);
+        self.parked_attachments.remove(bot_id);
+        if self.selected_bot.as_deref() == Some(bot_id) {
+            self.draft = TextEdit::default();
+            self.draft_attachments.clear();
+        }
         if self.busy_bot.as_deref() == Some(bot_id) {
             self.busy_bot = None;
             self.busy_turn = None;
