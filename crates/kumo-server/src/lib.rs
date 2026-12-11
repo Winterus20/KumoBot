@@ -23,4 +23,5 @@ pub use static_ui::UI_DIR_ENV_VAR;
 
 pub(crate) use middleware::{handle_timeout_error, limit_concurrency, origin_allowed};
 pub(crate) use router::build_router_with_static_dir;
+#[cfg(test)]
 pub(crate) use static_ui::parse_static_ui_dir;

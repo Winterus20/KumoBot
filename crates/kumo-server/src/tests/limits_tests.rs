@@ -1,4 +1,7 @@
 use super::*;
+use tower::ServiceBuilder;
+
+use super::ws_tests::{spawn_server, RawWsClient};
 
 // ---------------------------------------------------------------
 // Transport hardening: body limit, CORS, timeout, concurrency

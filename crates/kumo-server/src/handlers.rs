@@ -30,7 +30,6 @@ pub use plugins::{
 };
 pub use providers::{
     install_provider, list_provider_models, list_providers, provider_login, test_provider,
-    ProviderModelsQuery,
 };
-pub use telemetry::{get_telemetry, refresh_telemetry, RefreshTelemetryRequest};
+pub use telemetry::{get_telemetry, refresh_telemetry};
 pub use vault::{delete_vault_key, list_vault_keys, set_vault_key, DeleteVaultKeyResponse};

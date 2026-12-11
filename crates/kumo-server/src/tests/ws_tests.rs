@@ -1,11 +1,12 @@
 use super::*;
+use tokio::net::TcpListener;
 
 // ---------------------------------------------------------------
 // WebSocket: ephemeral sentinel + live transport
 // ---------------------------------------------------------------
 
-struct TestServer {
-    addr: SocketAddr,
+pub(super) struct TestServer {
+    pub(super) addr: SocketAddr,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     task: Option<tokio::task::JoinHandle<std::io::Result<()>>>,
 }
@@ -21,7 +22,7 @@ impl Drop for TestServer {
     }
 }
 
-async fn spawn_server(state: AppState) -> TestServer {
+pub(super) async fn spawn_server(state: AppState) -> TestServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
@@ -35,14 +36,14 @@ async fn spawn_server(state: AppState) -> TestServer {
     }
 }
 
-struct RawWsClient {
+pub(super) struct RawWsClient {
     stream: TcpStream,
     buf: Vec<u8>,
-    accepted_status: String,
+    pub(super) accepted_status: String,
 }
 
 impl RawWsClient {
-    async fn connect(addr: SocketAddr, path: &str) -> Self {
+    pub(super) async fn connect(addr: SocketAddr, path: &str) -> Self {
         let mut stream = TcpStream::connect(addr).await.unwrap();
         let handshake = format!(
             "GET {path} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
