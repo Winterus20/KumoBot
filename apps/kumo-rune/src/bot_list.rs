@@ -368,7 +368,9 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .key("bot-search-row")
                 .w_full()
                 .h(hit::SM)
-                .px(10.0)
+                // px 2: the plain field brings its own 8pt inner padding
+                // (icon lands ~10pt from the edge, one box total).
+                .px(2.0)
                 // On the near-black chrome the search field is the one control
                 // that has to read as a field: it takes the surface step.
                 .radius(radius::ROW)
@@ -377,10 +379,13 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .focus_within_ring(FOCUS_RING_WIDTH, 0.0, theme.focus_ring)
                 .center_y()
                 .gap(8.0)
-                .child(icon(&icons::MAGNIFYING_GLASS, 16.0).color(theme.text_faint))
                 .child(
                     TextInput::new(&s.search_edit)
                         .width(None)
+                        // Plain field inside the row box: no nested input
+                        // box (user pick — one surface, icon built in).
+                        .plain()
+                        .leading_icon(&icons::MAGNIFYING_GLASS)
                         .placeholder("Bot ara…")
                         .label("Bot ara")
                         // Task-11: the model accessor is what makes the editor

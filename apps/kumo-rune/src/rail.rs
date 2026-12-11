@@ -739,17 +739,22 @@ fn render_expanded(s: &AppState, kit: &Kit, theme: &UiTheme, width: f32, win_w: 
                 .key("bot-search-row")
                 .w_full()
                 .h(hit::SM)
-                .px(10.0)
+                // px 2: the plain field brings its own 8pt inner padding
+                // (icon lands ~10pt from the edge, one box total).
+                .px(2.0)
                 .radius(radius::ROW)
                 .fill(theme.surface)
                 .border(1.0, theme.border)
                 .focus_within_ring(FOCUS_RING_WIDTH, 0.0, theme.focus_ring)
                 .center_y()
                 .gap(8.0)
-                .child(icon(&icons::MAGNIFYING_GLASS, 16.0).color(theme.text_faint))
                 .child(
                     TextInput::new(&s.search_edit)
                         .width(None)
+                        // Plain field inside the row box: no nested input
+                        // box (user pick — one surface, icon built in).
+                        .plain()
+                        .leading_icon(&icons::MAGNIFYING_GLASS)
                         .placeholder("Bot ara…")
                         .label("Bot ara")
                         .on_edit(|st: &mut AppState| &mut st.search_edit)
