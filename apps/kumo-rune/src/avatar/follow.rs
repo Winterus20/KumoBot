@@ -19,10 +19,11 @@ pub const REST: FollowState = FollowState { x: 0.0, y: 0.0, attention: 0.0 };
 /// Reach in avatar sizes: the look saturates (tanh) at this distance
 /// from the eyes. Kept close to the slot (user call 2026-12-11: the
 /// gaze must point AT the pointer — bottom-left mouse, bottom-left
-/// look); the vendor 160px floor diluted a corner pointer on a 52px
-/// slot to ~35% deflection.
-const REACH: f32 = 1.25;
-const MIN_SIZE: f32 = 64.0;
+/// look). Tightened again the same day: at 1.25x the on-avatar
+/// deflection still read as barely moving, so 0.85x puts a corner
+/// pointer at ~70% deflection.
+const REACH: f32 = 0.85;
+const MIN_SIZE: f32 = 40.0;
 
 /// Look direction (-1..1, x right, y down) toward a point, from the box.
 /// origin is where the look starts as a fraction of the box (the eyes).
@@ -56,7 +57,7 @@ impl Follow {
         Follow {
             x: SpringTrack::resting(0.0, mot::hover(), now),
             y: SpringTrack::resting(0.0, mot::hover(), now),
-            attention: SpringTrack::resting(0.0, mot::settle(), now),
+            attention: SpringTrack::resting(0.0, mot::hover(), now),
         }
     }
 
