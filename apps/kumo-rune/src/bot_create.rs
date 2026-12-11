@@ -47,6 +47,7 @@ fn text_field(
     let change_key = key.clone();
     input = input
         .width(None)
+        .plain()
         .placeholder(placeholder.to_string())
         .label(label.to_string())
         .invalid(s.bot_create.field_errors.contains_key(field))

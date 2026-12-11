@@ -113,10 +113,12 @@ pub(super) fn log_panel(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             .radius(radius::ROW)
             .fill(theme.card)
             .border(1.0, theme.border)
+            .focus_within_ring(FOCUS_RING_WIDTH, 0.0, theme.focus_ring)
             .center_y()
             .child(
                 TextInput::new(&s.plugin_log_filter_edit)
                     .width(None)
+                    .plain()
                     .placeholder("Günlükte ara…")
                     .label("Günlükte ara")
                     // Task-11: same accessor + key treatment as the list search.

@@ -130,6 +130,7 @@ pub(crate) fn field_shell(key: &str, theme: &UiTheme, input: El) -> El {
         .radius(radius::ROW)
         .fill(theme.inset)
         .border(1.0, theme.border)
+        .focus_within_ring(FOCUS_RING_WIDTH, 0.0, theme.focus_ring)
         .center_y()
         .child(input)
 }
@@ -247,6 +248,7 @@ fn text_field(
     let change_key = key.clone();
     input = input
         .width(None)
+        .plain()
         .placeholder(placeholder.to_string())
         .label(label.to_string())
         .invalid(s.bot_edit.field_errors.contains_key(field))

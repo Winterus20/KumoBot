@@ -69,7 +69,8 @@ Toplam 54 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 161 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 162 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-11** — [2026-12-11 — Form alanları da tek kutu (plain input)](log/2026-12-11-form-alani-tek-kutu.md)
 - **2026-12-11** — [2026-12-11 — Bot arama alanı tek kutu](log/2026-12-11-bot-arama-alani.md)
 - **2026-12-11** — [2026-12-11 — Seçili bot vurgusu tüm botlarda silik yıkama](log/2026-12-11-secili-bot-siligi.md)
 - **2026-12-11** — [2026-12-11 — Ana bot kartı çizgileri yumuşatıldı](log/2026-12-11-ana-bot-cizgileri.md)
@@ -84,7 +85,6 @@ Toplam 161 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-11** — [Kaydırma alanı düzeltmesi — boşluklardan da kaydırma (2026-12-11)](log/2026-12-11-kaydirma-alani-duzeltmesi.md)
 - **2026-12-11** — [Sohbet ölçüsü 1080 geniş ölçü (2026-12-11)](log/2026-12-11-sohbet-olcusu-1080.md)
 - **2026-12-11** — [2026-12-11 — bklit.com ilham sitelerine eklendi](log/2026-12-11-bklit-ekleme.md)
-- **2026-12-11** — [Okuma ölçüsü düzeltmesi — 600 -> 760 (2026-12-11)](log/2026-12-11-okuma-olcusu-duzeltmesi.md)
 <!-- END GENERATED:log -->
 
 ---

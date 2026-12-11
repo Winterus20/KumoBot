@@ -272,10 +272,12 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             .radius(radius::ROW)
             .fill(theme.card)
             .border(1.0, theme.border)
+            .focus_within_ring(FOCUS_RING_WIDTH, 0.0, theme.focus_ring)
             .center_y()
             .child(
                 TextInput::new(&s.plugin_search_edit)
                     .width(None)
+                    .plain()
                     .placeholder("Eklenti ara…")
                     .label("Eklenti ara")
                     // Task-11: the model accessor makes the editor focusable

@@ -469,6 +469,7 @@ pub(super) fn custom_color_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> 
                 .radius(radius::ROW)
                 .fill(theme.card)
                 .border(1.0, theme.border)
+                .focus_within_ring(FOCUS_RING_WIDTH, 0.0, theme.focus_ring)
                 .center_y()
                 .gap(8.0)
                 .child(
@@ -482,6 +483,7 @@ pub(super) fn custom_color_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> 
                 .child(
                     TextInput::new(&s.appearance_custom_edit)
                         .width(None)
+                        .plain()
                         .placeholder("#rrggbb")
                         .label("Özel renk hex")
                         .on_edit(|st: &mut AppState| &mut st.appearance_custom_edit)

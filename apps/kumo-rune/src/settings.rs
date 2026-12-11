@@ -71,6 +71,7 @@ fn field_shell(key: &str, theme: &UiTheme, input: El) -> El {
         .radius(radius::ROW)
         .fill(theme.inset)
         .border(1.0, theme.border)
+        .focus_within_ring(FOCUS_RING_WIDTH, 0.0, theme.focus_ring)
         .center_y()
         .child(input)
 }
@@ -274,6 +275,7 @@ fn daemon_section(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) -> El 
                     theme,
                     TextInput::new(&s.daemon_base_url_edit)
                         .width(None)
+                        .plain()
                         .placeholder("http://127.0.0.1:8787")
                         .label("Base URL")
                         // The model accessor is what makes this field focusable at all:

@@ -118,6 +118,7 @@ pub(super) fn vault_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                     theme,
                     TextInput::new(&s.vault_name_edit)
                         .width(None)
+                        .plain()
                         .placeholder("örn. openai-api-key")
                         .label("Anahtar adı")
                         .on_edit(|st: &mut AppState| &mut st.vault_name_edit)
@@ -142,6 +143,7 @@ pub(super) fn vault_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                             theme,
                             TextInput::new(&s.vault_secret_edit)
                                 .width(None)
+                                .plain()
                                 .placeholder("Gizli değer")
                                 .label("Gizli değer")
                                 .secure()
