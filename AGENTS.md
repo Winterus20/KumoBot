@@ -5,7 +5,7 @@ Tüm ajanlar için tek bağlayıcı kural kaynağıdır. Uzun vadeli hafıza `br
 **Proje Aşaması:** v0.1 MVP çekirdeği (`9181464`) üzerine çoklu-provider kataloğu, modüler crate yapısı (2026-12-09) ve native Rune geçişi (2026-12-10) uygulandı; uygulama **pre-alpha** düzeyindedir (henüz alpha değil, ağır geliştirme altında, kararlılık garantisi yok); güncel durum için [brain/state.md](brain/state.md) esas alınır.
 
 ## Oturum Başı Okuma Rotası (30 sn)
-1. [brain/state.md](brain/state.md) — aktif faz, doğrulama durumu, açık kararlar.
+1. [brain/state.md](brain/state.md) — aktif faz, doğrulama durumu, açık kararlar. Her işe başlamadan önce `git fetch` + `git status` ile local↔GitHub senkronunu doğrula; ahead/behind veya beklenmedik kirli ağaç varsa işe başlamadan önce bildir.
 2. [brain/index.md](brain/index.md) — tüm ADR, spec, araştırma ve günlük kayıtları.
 3. `AGENTS.md` — bağlayıcı kurallar ve teslim kriterleri (bu dosya).
 4. [brain/lessons.md](brain/lessons.md) — tekrar edilmemesi gereken dersler.
