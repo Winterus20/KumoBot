@@ -85,17 +85,22 @@ jobs:
           echo "drift=$(printf '%s' "$out" | jq -r '.drift')" >> "$GITHUB_OUTPUT"
           echo "wasm=$(printf '%s' "$out" | jq -r '.wasm')" >> "$GITHUB_OUTPUT"
 
-  # Job-shape note (branch protection): this stays a single non-matrix
-  # job named exactly "test + clippy (Linux)", looping over the affected
-  # crates sequentially in bash. A matrix would rename every leg's
-  # check to "test + clippy (Linux) (<crate>)", which would no longer
-  # match the required check context configured on main. The sequential
-  # loop shares one warm rust-cache and keeps the check name stable.
+  # Job-shape note (branch protection, updated 2026-12-11): test and
+  # clippy are separate parallel jobs ("test (Linux)", "clippy (Linux)")
+  # so the lint pass overlaps the test build instead of adding to it;
+  # both contexts are required on main (replacing the former combined
+  # "test + clippy (Linux)" context). No matrix: matrix legs would
+  # rename the check context per crate.
   workspace:
-    name: test + clippy (Linux)
+    name: test (Linux)
     needs: changes
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    env:
+      # mold: parallel linker for the many test binaries (Linux-only
+      # job; the wasm job must NOT get this flag). Cargo fingerprints
+      # include RUSTFLAGS, so cached artifacts stay consistent.
+      RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
     steps:
       - uses: actions/checkout@v7
 
@@ -106,7 +111,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libxkbcommon-dev libx11-dev libxcursor-dev libxrandr-dev \
-            libxi-dev libwayland-dev libvulkan-dev libgl1-mesa-dev
+            libxi-dev libwayland-dev libvulkan-dev libgl1-mesa-dev mold
 
       - name: Install Rust (stable)
         uses: dtolnay/rust-toolchain@stable
@@ -114,21 +119,27 @@ jobs:
       - name: Cache cargo build
         uses: Swatinem/rust-cache@v2
 
-      # Full runs (push to main, workflow_dispatch, root-manifest /
-      # lockfile / workflow changes, unusable diff base): unchanged
-      # whole-workspace behaviour.
-      - name: cargo test + clippy (full workspace)
+      # nextest runs every test binary in parallel (cargo test runs
+      # them sequentially); doctests are not run by nextest and are
+      # covered by an explicit cargo test --doc step below.
+      - name: Install nextest
+        uses: taiki-e/install-action@nextest
+
+      # Full runs (workflow_dispatch, .cargo/config or ci.yml changes,
+      # unproven root/lockfile diffs, unusable diff base): unchanged
+      # whole-workspace behaviour. Pushes to main use affected scope.
+      - name: cargo nextest + doctests (full workspace)
         if: needs.changes.outputs.full == 'true'
         run: |
-          cargo test --workspace --locked
-          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo nextest run --workspace --locked
+          cargo test --workspace --doc --locked
 
       # Affected-crate runs: only the changed crates and their
       # transitive dependents, tested and linted one by one. An empty
       # affected list (e.g. a docs-only diff that slipped past
       # paths-ignore) succeeds without running cargo, so the required
       # check still reports green instead of hanging as "expected".
-      - name: cargo test + clippy (affected crates)
+      - name: cargo nextest + doctests (affected crates)
         if: needs.changes.outputs.full != 'true'
         env:
           CRATES_JSON: ${{ needs.changes.outputs.crates }}
@@ -142,10 +153,10 @@ jobs:
           fi
           while IFS= read -r crate; do
             [ -n "$crate" ] || continue
-            echo "=== cargo test -p $crate ==="
-            cargo test -p "$crate" --locked
-            echo "=== cargo clippy -p $crate ==="
-            cargo clippy -p "$crate" --all-targets --locked -- -D warnings
+            echo "=== cargo nextest run -p $crate ==="
+            cargo nextest run -p "$crate" --locked
+            echo "=== cargo test -p $crate --doc ==="
+            cargo test -p "$crate" --doc --locked
           done <<< "$crates"
 
       # Same drift gate as scripts/check.ps1 (full tier): the ts-rs output
@@ -162,6 +173,50 @@ jobs:
             echo "::error::generated bindings drifted from git; run 'cargo test -p kumo-proto' and commit the result"
             exit 1
           fi
+
+  # Clippy in parallel with the test job (see job-shape note above).
+  clippy:
+    name: clippy (Linux)
+    needs: changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libx11-dev libxcursor-dev libxrandr-dev \
+            libxi-dev libwayland-dev libvulkan-dev libgl1-mesa-dev
+
+      - name: Install Rust (stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo build
+        uses: Swatinem/rust-cache@v2
+
+      - name: cargo clippy (full workspace)
+        if: needs.changes.outputs.full == 'true'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: cargo clippy (affected crates)
+        if: needs.changes.outputs.full != 'true'
+        env:
+          CRATES_JSON: ${{ needs.changes.outputs.crates }}
+        run: |
+          set -euo pipefail
+          echo "Affected crates: $CRATES_JSON"
+          crates="$(printf '%s' "$CRATES_JSON" | jq -r '.[]')"
+          if [ -z "$crates" ]; then
+            echo "No crates affected; nothing to lint."
+            exit 0
+          fi
+          while IFS= read -r crate; do
+            [ -n "$crate" ] || continue
+            echo "=== cargo clippy -p $crate ==="
+            cargo clippy -p "$crate" --all-targets --locked -- -D warnings
+          done <<< "$crates"
 
   wasm:
     name: wasm32 check (kumo-rune)

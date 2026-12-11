@@ -17,10 +17,17 @@ graph is parsed from the real ``Cargo.toml`` manifests:
 Outputs (JSON on stdout):
   crates  affected crate names (changed crates plus their transitive
           dependents), in workspace-member order
-  full    true when the root ``Cargo.toml``, ``Cargo.lock``,
-          ``.cargo/config.toml`` or this workflow changed, on
-          ``workflow_dispatch``, on a push to ``main``, when the diff
-          base is the all-zero SHA, or when the git diff fails
+  full    true when ``.cargo/config.toml`` or this workflow changed,
+          on ``workflow_dispatch``, when the diff base is the
+          all-zero SHA, or when the git diff fails. Root
+          ``Cargo.toml`` / ``Cargo.lock`` changes stay narrow when
+          the CLI can prove (from the lockfile diff and a root diff
+          confined to ``[workspace.dependencies]``) which external
+          packages changed: the crates consuming them, plus their
+          transitive dependents, run instead of the full workspace.
+          Any doubt (parse failure, unconfined root diff, no direct
+          consumer of a changed package) falls back to full. Pushes
+          to ``main`` use the same affected scope as pull requests.
   drift   true when ``kumo-proto`` is affected (or full run)
   wasm    true when ``kumo-rune``, ``kumo-client`` or ``kumo-proto``
           is affected (or full run)
@@ -36,6 +43,7 @@ Usage:
 """
 
 import argparse
+import copy
 import json
 import posixpath
 import re
@@ -231,12 +239,31 @@ def _resolve_dep(dep_key, spec, member_dir, ws_path_by_name, dir_to_name, crate_
     return None
 
 
+def _external_dep_name(dep_key, spec, ws_ext_by_name):
+    """Real external package name for one dependency entry, or None.
+
+    ``None`` for path dependencies (workspace-internal edges are
+    handled separately) and for entries that resolve to a workspace
+    crate. Workspace-inherited entries resolve through the root
+    ``[workspace.dependencies]`` real package names.
+    """
+    if isinstance(spec, str):
+        return dep_key
+    if not isinstance(spec, dict) or "path" in spec:
+        return None
+    if spec.get("workspace") is True:
+        key = str(spec.get("package", dep_key))
+        return ws_ext_by_name.get(key) or ws_ext_by_name.get(dep_key) or key
+    return str(spec.get("package", dep_key))
+
+
 def load_graph(repo_root):
     """Parse the workspace crate graph from a checkout at ``repo_root``.
 
     Returns a dict with ``crate_dirs`` (name -> repo-relative dir),
-    ``dep_map`` (name -> set of workspace crate names it depends on)
-    and ``order`` (crate names in workspace-member order).
+    ``dep_map`` (name -> set of workspace crate names it depends on),
+    ``ext_dep_map`` (name -> set of external package names it depends
+    on) and ``order`` (crate names in workspace-member order).
     """
     root = Path(repo_root)
     root_manifest_path = root / "Cargo.toml"
@@ -247,12 +274,19 @@ def load_graph(repo_root):
     # real package name (for renamed re-exports).
     ws_path_by_name = {}
     ws_deps = workspace.get("dependencies", {})
+    ws_ext_by_name = {}
     if isinstance(ws_deps, dict):
         for dep_key, spec in ws_deps.items():
             if isinstance(spec, dict) and "path" in spec:
                 rel = _norm(spec["path"])
                 ws_path_by_name[dep_key] = rel
                 ws_path_by_name[str(spec.get("package", dep_key))] = rel
+            elif isinstance(spec, dict):
+                real = str(spec.get("package", dep_key))
+                ws_ext_by_name[str(dep_key)] = real
+                ws_ext_by_name[real] = real
+            elif isinstance(spec, str):
+                ws_ext_by_name[str(dep_key)] = str(dep_key)
 
     members = workspace.get("members")
     member_dirs = []
@@ -280,19 +314,31 @@ def load_graph(repo_root):
         dir_to_name[member_dir] = str(name)
         manifests[member_dir] = manifest
 
-    # Pass 2: dependency edges between workspace crates.
+    # Pass 2: dependency edges between workspace crates, plus each
+    # crate's external (non-workspace) package names — the latter map
+    # lockfile version changes to the crates that consume them.
     dep_map = {name: set() for name in crate_dirs}
+    ext_dep_map = {name: set() for name in crate_dirs}
     for name, member_dir in crate_dirs.items():
         for dep_key, spec in _iter_dependency_entries(manifests[member_dir]):
             target = _resolve_dep(dep_key, spec, member_dir, ws_path_by_name, dir_to_name, crate_dirs)
             if target is not None and target != name:
                 dep_map[name].add(target)
+                continue
+            real = _external_dep_name(dep_key, spec, ws_ext_by_name)
+            if real is not None and real not in crate_dirs:
+                ext_dep_map[name].add(real)
 
     order = [dir_to_name[d] for d in member_dirs if d in dir_to_name]
     for name in sorted(crate_dirs):
         if name not in order:
             order.append(name)
-    return {"crate_dirs": crate_dirs, "dep_map": dep_map, "order": order}
+    return {
+        "crate_dirs": crate_dirs,
+        "dep_map": dep_map,
+        "ext_dep_map": ext_dep_map,
+        "order": order,
+    }
 
 
 # --------------------------------------------------------------------------
@@ -332,19 +378,34 @@ def reverse_closure(direct, dep_map):
 
 
 def compute_affected(changed_paths, crate_dirs, dep_map, *, event="pull_request",
-                     is_main_push=False, force_full=False, workspace_order=None):
+                     force_full=False, workspace_order=None,
+                     ext_dep_map=None, external_changed=None):
     """Pure core: changed paths + graph -> CI outputs.
 
-    ``event`` is the GitHub event name; ``is_main_push`` is true only
-    for a push whose branch is ``main``; ``force_full`` covers the
+    ``event`` is the GitHub event name; ``force_full`` covers the
     all-zero/missing diff base and failed git diffs.
+    ``external_changed`` is the set of external package names whose
+    version changed, proven by the CLI from the lockfile diff (and a
+    root-manifest diff confined to ``[workspace.dependencies]``), or
+    ``None`` when unknown. When proven non-empty, root ``Cargo.toml``
+    and ``Cargo.lock`` alone no longer force a full run: crates whose
+    ``ext_dep_map`` intersects it seed the affected set. If no crate
+    consumes a changed package directly, the scope cannot be proven
+    narrow (pure transitive change) and the run falls back to full.
     """
     changed = [_norm(p) for p in changed_paths]
     order = list(workspace_order) if workspace_order else sorted(crate_dirs)
+    analysed = set(external_changed) if external_changed else None
 
-    full = bool(force_full or event == "workflow_dispatch" or is_main_push)
+    full = bool(force_full or event == "workflow_dispatch")
     if not full:
-        full = any(p in FULL_PATHS for p in changed)
+        for p in changed:
+            if p not in FULL_PATHS:
+                continue
+            if p in ("Cargo.toml", "Cargo.lock") and analysed:
+                continue
+            full = True
+            break
 
     if full:
         affected = set(crate_dirs)
@@ -354,7 +415,18 @@ def compute_affected(changed_paths, crate_dirs, dep_map, *, event="pull_request"
             owner = owning_crate(p, crate_dirs)
             if owner is not None:
                 direct.add(owner)
-        affected = reverse_closure(direct, dep_map)
+        seeded = True
+        if analysed:
+            seeded = False
+            for crate, exts in (ext_dep_map or {}).items():
+                if crate in crate_dirs and (set(exts) & analysed):
+                    direct.add(crate)
+                    seeded = True
+        if analysed and not seeded:
+            affected = set(crate_dirs)
+            full = True
+        else:
+            affected = reverse_closure(direct, dep_map)
 
     crates = [c for c in order if c in affected]
     crates += sorted(affected - set(order))
@@ -381,6 +453,93 @@ def git_changed_paths(repo_root, base, head):
     if proc.returncode != 0:
         return None
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+
+def git_show_file(repo_root, sha, path):
+    """Return ``path`` content at ``sha`` as text, or None on failure."""
+    proc = subprocess.run(
+        ["git", "-C", str(repo_root), "show", f"{sha}:{path}"],
+        capture_output=True,
+        text=True,
+    )
+    return proc.stdout if proc.returncode == 0 else None
+
+
+def _changed_lock_packages(repo_root, base, head):
+    """External package names whose lockfile version multiset changed.
+
+    Returns None when either side cannot be read/parsed (caller then
+    falls back to a full run).
+    """
+    if tomllib is None:
+        return None
+
+    def signature(sha):
+        text = git_show_file(repo_root, sha, "Cargo.lock")
+        if text is None:
+            return None
+        try:
+            data = tomllib.loads(text)
+        except Exception:
+            return None
+        sig = {}
+        for pkg in data.get("package", []):
+            if isinstance(pkg, dict) and "name" in pkg:
+                sig.setdefault(str(pkg["name"]), []).append(str(pkg.get("version", "")))
+        return {name: sorted(versions) for name, versions in sig.items()}
+
+    before, after = signature(base), signature(head)
+    if before is None or after is None:
+        return None
+    return {
+        name for name in set(before) | set(after)
+        if before.get(name) != after.get(name)
+    }
+
+
+def _root_ws_dep_changes(repo_root, base, head):
+    """Packages whose ``[workspace.dependencies]`` spec changed.
+
+    Returns the set of real package names, but only when the root
+    manifest diff is confined to that table (same keys, everything
+    else identical). Returns None (caller falls back to full) on any
+    other root change or parse failure.
+    """
+    if tomllib is None:
+        return None
+    texts = [git_show_file(repo_root, sha, "Cargo.toml") for sha in (base, head)]
+    if any(text is None for text in texts):
+        return None
+    try:
+        docs = [tomllib.loads(text) for text in texts]
+    except Exception:
+        return None
+    deps = []
+    for doc in docs:
+        table = (doc.get("workspace") or {}).get("dependencies")
+        if not isinstance(table, dict):
+            return None
+        deps.append(table)
+    if set(deps[0]) != set(deps[1]):
+        return None
+    stripped = []
+    for doc in docs:
+        clone = copy.deepcopy(doc)
+        workspace = clone.get("workspace")
+        if isinstance(workspace, dict):
+            workspace.pop("dependencies", None)
+        stripped.append(clone)
+    if stripped[0] != stripped[1]:
+        return None
+    names = set()
+    for key in deps[0]:
+        if deps[0][key] != deps[1][key]:
+            for spec in (deps[0][key], deps[1][key]):
+                if isinstance(spec, dict):
+                    names.add(str(spec.get("package", key)))
+                else:
+                    names.add(str(key))
+    return names
 
 
 def _self_test():
@@ -412,7 +571,7 @@ def main(argv=None):
     parser.add_argument("--event", default="pull_request",
                         choices=["push", "pull_request", "workflow_dispatch"])
     parser.add_argument("--branch", "--ref-name", dest="branch", default="",
-                        help="ref name; a push to 'main' always runs full")
+                        help="ref name (informational; pushes use affected scope)")
     parser.add_argument("--repo-root", default=".")
     parser.add_argument("--self-test", action="store_true",
                         help="run built-in smoke checks and exit")
@@ -423,7 +582,6 @@ def main(argv=None):
         return 0
 
     graph = load_graph(args.repo_root)
-    is_main_push = args.event == "push" and args.branch == "main"
 
     force_full = False
     changed = []
@@ -437,14 +595,39 @@ def main(argv=None):
             force_full = True
             changed = []
 
+    # Prove which external packages changed when the diff touches the
+    # lockfile or the root manifest. Any unproven piece (parse
+    # failure, unconfined root diff, empty result) leaves
+    # external_changed as None, which keeps the conservative full run.
+    external_changed = None
+    if changed and not force_full and args.event != "workflow_dispatch":
+        normalised = {_norm(p) for p in changed}
+        names = set()
+        proven = True
+        if "Cargo.lock" in normalised:
+            lock_names = _changed_lock_packages(args.repo_root, args.base, args.head)
+            if lock_names is None:
+                proven = False
+            else:
+                names |= lock_names
+        if proven and "Cargo.toml" in normalised:
+            root_names = _root_ws_dep_changes(args.repo_root, args.base, args.head)
+            if root_names is None:
+                proven = False
+            else:
+                names |= root_names
+        if proven and names:
+            external_changed = names
+
     result = compute_affected(
         changed,
         graph["crate_dirs"],
         graph["dep_map"],
         event=args.event,
-        is_main_push=is_main_push,
         force_full=force_full,
         workspace_order=graph["order"],
+        ext_dep_map=graph.get("ext_dep_map"),
+        external_changed=external_changed,
     )
     print(json.dumps(result))
     return 0

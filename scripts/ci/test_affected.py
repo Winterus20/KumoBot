@@ -130,17 +130,45 @@ class ComputeAffectedTests(unittest.TestCase):
         self.assertTrue(result["full"])
         self.assertEqual(result["crates"], ORDER)
 
-    def test_push_to_main_is_full_but_other_push_is_not(self):
-        main = compute(["crates/kumo-hooks/src/lib.rs"],
-                       event="push", is_main_push=True)
-        self.assertTrue(main["full"])
-        self.assertTrue(main["drift"])
-        self.assertTrue(main["wasm"])
+    def test_push_to_main_uses_affected_scope(self):
+        # A push diff (before..after) carries the same information as
+        # a PR diff, so main pushes are no longer forced full; only
+        # workflow_dispatch and unproven diffs are.
+        result = compute(["crates/kumo-hooks/src/lib.rs"], event="push")
+        self.assertFalse(result["full"])
+        self.assertEqual(result["crates"], ["kumo-hooks"])
+        self.assertFalse(result["drift"])
+        self.assertFalse(result["wasm"])
 
-        other = compute(["crates/kumo-hooks/src/lib.rs"],
-                        event="push", is_main_push=False)
-        self.assertFalse(other["full"])
-        self.assertEqual(other["crates"], ["kumo-hooks"])
+    def test_lockfile_change_with_consumers_stays_narrow(self):
+        ext = {name: set() for name in CRATE_DIRS}
+        ext["kumo-store"] = {"serde"}
+        ext["kumo-server"] = {"serde"}
+        result = compute(["Cargo.lock"], ext_dep_map=ext,
+                         external_changed={"serde"})
+        self.assertFalse(result["full"])
+        self.assertEqual(result["crates"],
+                         ["kumo-store", "kumo-server", "kumod"])
+        self.assertFalse(result["drift"])
+        self.assertFalse(result["wasm"])
+
+    def test_lockfile_change_without_direct_consumer_falls_back_full(self):
+        # A pure-transitive package change (no manifest edge) cannot
+        # be proven narrow, so it must run everything.
+        ext = {name: set() for name in CRATE_DIRS}
+        ext["kumo-hooks"] = {"tokio"}
+        result = compute(["Cargo.lock"], ext_dep_map=ext,
+                         external_changed={"serde_core"})
+        self.assertTrue(result["full"])
+        self.assertEqual(result["crates"], ORDER)
+
+    def test_root_and_lock_change_with_proven_consumer_stays_narrow(self):
+        ext = {name: set() for name in CRATE_DIRS}
+        ext["kumo-hooks"] = {"toml"}
+        result = compute(["Cargo.toml", "Cargo.lock"], ext_dep_map=ext,
+                         external_changed={"toml"})
+        self.assertFalse(result["full"])
+        self.assertEqual(result["crates"], ["kumo-hooks"])
 
     def test_force_full_all_zero_base(self):
         result = compute([], force_full=True)
@@ -221,6 +249,13 @@ tokio = { version = "1" }
             })
             self.assertEqual(graph["order"],
                              ["kumo-proto", "kumo-client", "kumo-rune"])
+            # External edges: workspace-inherited serde on proto, a
+            # direct versioned tokio on rune, none on client.
+            self.assertEqual(graph["ext_dep_map"], {
+                "kumo-proto": {"serde"},
+                "kumo-client": set(),
+                "kumo-rune": {"tokio"},
+            })
 
     def test_fallback_toml_parser(self):
         parsed = affected._parse_toml_fallback("""
