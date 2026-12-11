@@ -994,6 +994,19 @@ fn appearance_tab_selected_bot_follows_pointer() {
 }
 
 #[test]
+fn select_bot_stamps_avatar_pop() {
+    let mut s = avatar_test_state();
+    s.last_poll_secs = 40.0;
+    s.select_bot("bot-2");
+    s.tick_live_avatars(40.1);
+    let pose = s.live_poses["bot-2"];
+    assert!(pose.lift > 0.3, "selection pop lifts: {}", pose.lift);
+    s.tick_live_avatars(40.7);
+    let pose = s.live_poses["bot-2"];
+    assert_eq!(pose.lift, 0.0, "pop expires into idle rest");
+}
+
+#[test]
 fn denied_approval_stamps_blocked_six_seconds() {
     let mut s = avatar_test_state();
     s.last_poll_secs = 50.0;

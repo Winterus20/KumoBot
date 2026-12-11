@@ -79,6 +79,7 @@ impl AppState {
         let dt = (now_secs - self.last_poll_secs).clamp(0.0, 0.1);
         self.last_poll_secs = now_secs;
         self.sync_avatar_hover();
+        self.avatar_pop_at.retain(|_, t| now_secs - *t < 1.0);
         self.sync_reduced_motion_from_view();
         self.sync_photo_cache();
         let reduced = self.effective_reduced_motion();
@@ -128,6 +129,8 @@ impl AppState {
                 self.avatar_hover_bot.as_deref() == Some(bot_id.as_str()) || appearance_follow;
             live.idle_rest = effective_state == crate::avatar::motion::AvatarState::Idle
                 && !follows_pointer;
+            live.note_follow(follows_pointer, now_secs);
+            live.pop_at = self.avatar_pop_at.get(&bot_id).copied();
             if follows_pointer {
                 match (self.pointer_window, self.avatar_boxes.get(&bot_id).copied()) {
                     (Some(pointer), Some(box_)) => {

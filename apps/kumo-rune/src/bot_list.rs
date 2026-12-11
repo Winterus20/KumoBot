@@ -21,6 +21,24 @@ pub use slots::{avatar_slot, avatar_slot_pose, bot_avatar_state, tick_live_avata
 pub use slots::avatar_slot_live;
 
 
+/// Busy presence dot (design tokens: avatar-working-dot): 8pt success
+/// dot pinned at the avatar's bottom-right corner, breathing while
+/// the bot works; static under reduced motion.
+fn working_dot(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
+    let alpha = if s.effective_reduced_motion() {
+        0.8
+    } else {
+        (0.62 + 0.28 * (s.last_poll_secs * 2.856).sin()) as f32
+    };
+    el()
+        .key(format!("bot-working-dot-{}", bot.id))
+        .pin(None, None, Some(3.0), Some(3.0))
+        .size(8.0, 8.0)
+        .radius(4.0)
+        .fill(with_alpha(theme.success, alpha.clamp(0.35, 0.95)))
+        .border(1.5, theme.surface)
+}
+
 fn bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
     let selected = s.selected_bot.as_deref() == Some(bot.id.as_str());
     let fill = if selected {
@@ -29,6 +47,16 @@ fn bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
         with_alpha(theme.text, 0.0)
     };
     let pending = s.pending_approval_count(Some(&bot.id));
+    let busy = s.is_bot_busy(&bot.id);
+    let avatar_cell: El = if busy {
+        el()
+            .key(format!("avatar-wrap-{}", bot.id))
+            .size(52.0, 52.0)
+            .child(avatar_slot_pose(bot, s, theme, 52.0))
+            .child(working_dot(bot, s, theme))
+    } else {
+        avatar_slot_pose(bot, s, theme, 52.0)
+    };
     // Single-line row (user call 2026-12-11): name only — no last-message
     // preview, no clock. Busy state rides the avatar's own animation.
     let mut right = col().gap(4.0);
@@ -85,7 +113,7 @@ fn bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
                 st.bot_drawer_open = false;
             }
         })
-        .child(avatar_slot_pose(bot, s, theme, 52.0))
+        .child(avatar_cell)
         .child(
             col()
                 .grow(1.0)
@@ -478,6 +506,19 @@ mod avatar_hover_tests {
         }
         let pose = rt.state.live_poses["bot-1"];
         assert!(pose.gaze_x > 0.15, "hovered idle bot gazes right: {}", pose.gaze_x);
+    }
+
+    #[test]
+    fn working_bot_shows_pulse_dot() {
+        let mut s = AppState::new();
+        s.bots.push(test_bot());
+        s.busy_bot = Some("bot-1".to_string());
+        let mut rt = Runtime::new(s, list_view, (280.0, 800.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.elements().iter().any(|e| e.key.as_deref() == Some("bot-working-dot-bot-1")),
+            "busy bot shows working dot"
+        );
     }
 }
 

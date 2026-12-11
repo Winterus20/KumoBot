@@ -75,6 +75,7 @@ impl AppState {
             avatar_done_until: HashMap::new(),
             avatar_blocked_until: HashMap::new(),
             avatar_last_state: HashMap::new(),
+            avatar_pop_at: HashMap::new(),
             appearance_preview_state: None,
             last_poll_secs: 0.0,
             usage: None,
@@ -296,6 +297,7 @@ impl AppState {
     pub fn select_bot(&mut self, bot_id: &str) {
         self.close_header_model_menu();
         self.selected_bot = Some(bot_id.to_string());
+        self.avatar_pop_at.insert(bot_id.to_string(), self.last_poll_secs);
         self.sync_appearance_draft();
         self.sync_bot_edit();
         self.rebuild_timeline();

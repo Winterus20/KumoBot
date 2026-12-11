@@ -170,6 +170,8 @@ pub struct AppState {
     pub avatar_blocked_until: HashMap<String, f64>,
     /// Bot id -> last tick-computed avatar state (Done pulse edge detect).
     pub avatar_last_state: HashMap<String, AvatarState>,
+    /// Bot id -> poll-seconds of the last selection (avatar pop stamp).
+    pub avatar_pop_at: HashMap<String, f64>,
     /// Editor preview state override (WP-D); reset to None whenever the
     /// appearance draft re-seeds for another bot.
     pub appearance_preview_state: Option<AvatarState>,

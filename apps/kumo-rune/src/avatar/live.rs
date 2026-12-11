@@ -13,7 +13,7 @@
 
 use crate::avatar::definition::{hash_string, AvatarDefinition, AvatarMood};
 use crate::avatar::follow::{follow_gaze, Follow, FollowState};
-use crate::avatar::motion::{blend_poses, compute_pose, AvatarState, Pose, PoseInput};
+use crate::avatar::motion::{blend_poses, compute_pose, noise, AvatarState, Pose, PoseInput};
 use crate::avatar::track::SpringTrack;
 use crate::mot;
 
@@ -44,6 +44,15 @@ pub struct LiveAvatar {
     /// Rest an Idle avatar still (no blink/wander/breath) while the
     /// pointer is not over its left-panel row. Set per tick.
     pub idle_rest: bool,
+    /// Selection pop stamp (poll secs); step adds a 0.28s lift pulse.
+    pub pop_at: Option<f64>,
+    was_following: bool,
+    hover_blink_at: Option<f64>,
+    glance_dir: Option<(f32, f32)>,
+    glance_until: f64,
+    glance_seq: u32,
+    last_target_change: f64,
+    last_target: Option<(f32, f32)>,
 }
 
 impl LiveAvatar {
@@ -67,6 +76,14 @@ impl LiveAvatar {
             variants: vec![Variant { state, mood, weight: SpringTrack::resting(1.0, mot::row(), now_secs) }],
             reduced_motion: false,
             idle_rest: false,
+            pop_at: None,
+            was_following: false,
+            hover_blink_at: None,
+            glance_dir: None,
+            glance_until: 0.0,
+            glance_seq: 0,
+            last_target_change: now_secs,
+            last_target: None,
         }
     }
 
@@ -147,6 +164,66 @@ impl LiveAvatar {
         self.pointer_gaze = None;
     }
 
+    /// Follow-session edges: entering stamps a short-delay entry blink
+    /// (MausBot FIRST_HOVER_BLINK 250-700ms); leaving clears it and any
+    /// curiosity glance. Called per tick with the follow verdict.
+    pub fn note_follow(&mut self, following: bool, now_secs: f64) {
+        if following && !self.was_following {
+            let delay = 0.25 + f64::from(noise(self.seed, 31)) * 0.45;
+            self.hover_blink_at = Some(now_secs + delay);
+            self.last_target_change = now_secs;
+        }
+        if !following {
+            self.hover_blink_at = None;
+            self.glance_dir = None;
+        }
+        self.was_following = following;
+    }
+
+    /// Effective follow target: the pointer gaze, plus a brief
+    /// curiosity glance (seeded direction, 0.45s envelope) when the
+    /// pointer has been still for 1.8s. Reduced motion never glances.
+    fn glance_target(&mut self, now_secs: f64) -> Option<(f32, f32)> {
+        let target = self.pointer_gaze;
+        let moved = match (target, self.last_target) {
+            (Some(a), Some(b)) => (a.0 - b.0).abs() > 0.04 || (a.1 - b.1).abs() > 0.04,
+            (Some(_), None) | (None, Some(_)) => true,
+            _ => false,
+        };
+        if moved {
+            self.last_target_change = now_secs;
+            self.glance_dir = None;
+        }
+        self.last_target = target;
+        if self.reduced_motion {
+            return target;
+        }
+        let Some(t) = target else {
+            self.glance_dir = None;
+            return None;
+        };
+        if self.glance_dir.is_none() && now_secs - self.last_target_change > 1.8 {
+            self.glance_seq += 1;
+            let a = noise(self.seed, 40 + i64::from(self.glance_seq)) * core::f32::consts::TAU;
+            self.glance_dir = Some((a.cos() * 0.75, a.sin() * 0.75));
+            self.glance_until = now_secs + 0.45;
+        }
+        match self.glance_dir {
+            Some(g) => {
+                let phase = ((now_secs - (self.glance_until - 0.45)) / 0.45).clamp(0.0, 1.0);
+                if phase >= 1.0 {
+                    self.glance_dir = None;
+                    self.last_target_change = now_secs;
+                    target
+                } else {
+                    let e = (phase * core::f64::consts::PI).sin() as f32;
+                    Some((t.0 * (1.0 - e) + g.0 * e, t.1 * (1.0 - e) + g.1 * e))
+                }
+            }
+            None => target,
+        }
+    }
+
     fn pose_at(&self, state: AvatarState, mood: AvatarMood, now_secs: f64, state_age: Option<f64>) -> Pose {
         compute_pose(&PoseInput {
             seed: self.seed,
@@ -198,7 +275,8 @@ impl LiveAvatar {
     /// pose. \`dt_secs\` is kept for the poll loop's call shape; the springs run
     /// on the frame timestamps, so a late frame cannot stretch the motion.
     pub fn step(&mut self, _dt_secs: f32, now_secs: f64) -> Pose {
-        self.follow.step(self.pointer_gaze, now_secs, self.reduced_motion);
+        let target = self.glance_target(now_secs);
+        self.follow.step(target, now_secs, self.reduced_motion);
         let age = (now_secs - self.state_since_secs).max(0.0);
         for variant in &mut self.variants {
             if self.reduced_motion {
@@ -208,7 +286,33 @@ impl LiveAvatar {
             variant.weight.sample(now_secs);
         }
         self.variants.retain(|v| v.weight.target() > 0.0 || v.weight.value() > VANISHED);
-        self.presented(now_secs, age)
+        let mut pose = self.presented(now_secs, age);
+        if !self.reduced_motion {
+            // Entry blink pulse: close 90ms, hold 32ms, reopen 68ms.
+            if let Some(bt) = self.hover_blink_at {
+                let e = now_secs - bt;
+                if (0.0..0.19).contains(&e) {
+                    let c = if e < 0.09 {
+                        (e / 0.09) as f32
+                    } else if e < 0.122 {
+                        1.0
+                    } else {
+                        (1.0 - (e - 0.122) / 0.068) as f32
+                    };
+                    pose.blink = pose.blink.max(c);
+                } else if e >= 0.19 {
+                    self.hover_blink_at = None;
+                }
+            }
+            // Selection pop: one 0.28s lift pulse from the stamp.
+            if let Some(t0) = self.pop_at {
+                let e = now_secs - t0;
+                if (0.0..0.28).contains(&e) {
+                    pose.lift += (core::f64::consts::PI * e / 0.28).sin() as f32;
+                }
+            }
+        }
+        pose
     }
 }
 
@@ -305,6 +409,44 @@ mod tests {
         assert!(carried > 0.0, "momentum kept: {} → {} (Δ {})", previous.dots, after.dots, carried);
         assert!(carried <= delta * 2.0, "no cliff: Δ {} vs before {}", carried, delta);
     }
+    #[test]
+    fn hover_entry_blinks_once_shortly_after() {
+        let mut live = LiveAvatar::new("cloud", AvatarMood::Neutral, 10.0);
+        live.note_follow(true, 10.0);
+        let delay = 0.25 + f64::from(noise(live.seed(), 31)) * 0.45;
+        let before = live.step(0.016, 10.0 + delay - 0.03);
+        assert!(before.blink < 0.5, "no entry blink before its time: {}", before.blink);
+        let during = live.step(0.016, 10.0 + delay + 0.10);
+        assert!(during.blink > 0.9, "entry blink closes: {}", during.blink);
+    }
+
+    #[test]
+    fn stationary_pointer_triggers_curiosity_glance() {
+        let mut live = LiveAvatar::new("cloud", AvatarMood::Neutral, 0.0);
+        live.set_pointer_gaze(Some((0.6, 0.0)));
+        let mut steady = (0.0f32, 0.0f32);
+        let mut max_dev = 0.0f32;
+        let mut t = 0.0;
+        while t <= 3.2 {
+            let p = live.step(0.016, t);
+            if t > 1.7 && t < 1.95 { steady = (p.gaze_x, p.gaze_y); }
+            if t >= 1.95 { max_dev = max_dev.max((p.gaze_x - steady.0).abs().max((p.gaze_y - steady.1).abs())); }
+            t += 0.05;
+        }
+        assert!(max_dev > 0.12, "glance deviates from steady gaze: dev={max_dev} steady={steady:?}");
+    }
+
+    #[test]
+    fn selection_pop_lifts_once() {
+        let mut live = LiveAvatar::new("cloud", AvatarMood::Neutral, 0.0);
+        live.idle_rest = true;
+        live.pop_at = Some(5.0);
+        let p = live.step(0.016, 5.14);
+        assert!(p.lift > 0.8, "pop peak: {}", p.lift);
+        let p2 = live.step(0.016, 5.5);
+        assert_eq!(p2.lift, 0.0, "pop expired");
+    }
+
     #[test]
     fn new_for_bot_seed_separates_bots_and_bodies() {
         let a = LiveAvatar::new_for_bot("bot-a", "cloud", AvatarMood::Neutral, 0.0);
