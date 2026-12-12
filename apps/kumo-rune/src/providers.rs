@@ -17,8 +17,7 @@
 
 use kumo_proto::{
     AcpPreset, ProviderAuthKind, ProviderCatalogEntry, ProviderInstallAction, ProviderInstallKind,
-    ProviderInstallState, ProviderKind, ProviderLoginAction, ProviderLoginPhase,
-    ProviderSetupStep,
+    ProviderInstallState, ProviderKind, ProviderLoginAction, ProviderLoginPhase, ProviderSetupStep,
 };
 use rune::{col, el, icon, row, text, El, Key, ScrollSpec, TextEdit};
 use rune_kit::{
@@ -414,6 +413,7 @@ fn job_busy_label(job: &ProviderInstallJobView) -> &'static str {
     match job.action {
         ProviderInstallAction::Install => "Kurulum sürüyor…",
         ProviderInstallAction::Update => "Güncelleme sürüyor…",
+        ProviderInstallAction::Uninstall => "Kaldırma sürüyor…",
     }
 }
 
@@ -806,6 +806,88 @@ fn vault_key_controls(
 /// test/model load that cannot succeed.
 fn ready_probe_actions_disabled(entry: &ProviderCatalogEntry, disabled: bool) -> bool {
     disabled || !entry.available
+}
+
+/// The daemon-reported uninstall command is the one gate for the
+/// "CLI kaldır" block: the catalog only carries it for a CLI that is
+/// actually installed on this host, so the button follows the install
+/// state (never the Ready group — an installed-but-signed-out card
+/// keeps it) and never the update state. `None` renders nothing.
+fn cli_uninstall_command(entry: &ProviderCatalogEntry) -> Option<&str> {
+    entry.uninstall_command.as_deref()
+}
+
+/// "CLI kaldır" block for the detail panel (common to every setup
+/// step): a ghost arm button, then the two-step inline confirmation
+/// (vault-delete / logout pattern) naming the exact command, what it
+/// spares (sign-in and settings files) and what it breaks (bots on
+/// this provider stop until the CLI is installed again). Confirming
+/// clears the arm and starts the background removal job through the
+/// usual install path, so the card swaps to the installing block and
+/// the cancel affordance rides along unchanged.
+fn uninstall_controls(
+    s: &AppState,
+    kit: &Kit,
+    theme: &UiTheme,
+    entry: &ProviderCatalogEntry,
+    disabled: bool,
+) -> Option<El> {
+    let cmd = cli_uninstall_command(entry)?;
+    let rail_id = entry.id.clone();
+    let mut out = col()
+        .key(format!("provider-uninstall-{}", entry.id))
+        .w_full()
+        .gap(8.0);
+    if s.provider_uninstall_confirm.as_deref() == Some(entry.id.as_str()) {
+        let remove_id = rail_id.clone();
+        out = out
+            .child(
+                text(format!(
+                    "Bilgisayardan kaldırılsın mı? Komut: {cmd}. Giriş ve ayar dosyalarınız silinmez; bu sağlayıcıyı kullanan botlar tekrar kurulana kadar çalışmaz."
+                ))
+                .font(ts::LABEL)
+                .color(theme.danger)
+                .wrap(),
+            )
+            .child(
+                row()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        Button::new("Kaldır")
+                            .variant(ButtonVariant::Danger)
+                            .disabled(disabled)
+                            .on_press(move |st: &mut AppState| {
+                                st.provider_uninstall_confirm = None;
+                                st.request_provider_install(
+                                    &remove_id,
+                                    ProviderInstallAction::Uninstall,
+                                )
+                            })
+                            .build(kit)
+                            .key(format!("provider-uninstall-confirm-{}", entry.id)),
+                    )
+                    .child(
+                        Button::new("Vazgeç")
+                            .variant(ButtonVariant::Ghost)
+                            .on_press(|st: &mut AppState| st.provider_uninstall_confirm = None)
+                            .build(kit),
+                    ),
+            );
+    } else {
+        let arm_id = rail_id.clone();
+        out = out.child(
+            Button::new("CLI kaldır")
+                .variant(ButtonVariant::Ghost)
+                .disabled(disabled)
+                .on_press(move |st: &mut AppState| {
+                    st.provider_uninstall_confirm = Some(arm_id.clone())
+                })
+                .build(kit)
+                .key(format!("provider-uninstall-toggle-{}", entry.id)),
+        );
+    }
+    Some(out)
 }
 
 fn setup_section(
@@ -1628,6 +1710,16 @@ fn detail_inner(
         out = out.child(vault_key_controls(s, kit, theme, entry, disabled));
     }
     out = out.child(setup_section(s, kit, theme, entry, disabled));
+
+    // CLI removal rides in the common detail block (not the Ready
+    // setup section): an installed-but-signed-out card keeps it too.
+    // While a job runs, setup_section already owns the CTA zone with
+    // the installing block, so the removal block steps aside entirely.
+    if !s.provider_install_jobs.contains_key(&entry.id) {
+        if let Some(block) = uninstall_controls(s, kit, theme, entry, disabled) {
+            out = out.child(block);
+        }
+    }
 
     // One error surface (brief 3.6): the field-level errors (token,
     // OAuth code, manual model) already speak under their fields,
@@ -2810,6 +2902,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kumo_proto::ProviderInstallPhase;
 
     fn entry(setup_step: ProviderSetupStep, available: bool) -> ProviderCatalogEntry {
         ProviderCatalogEntry {
@@ -2833,6 +2926,7 @@ mod tests {
             latest_cli_version: None,
             update_available: false,
             update_command: None,
+            uninstall_command: None,
             install_state: ProviderInstallState::NotRequired,
         }
     }
@@ -3192,5 +3286,42 @@ mod tests {
         let rows = visible_providers(&s);
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].primary.id, "kilocode");
+    }
+
+    #[test]
+    fn uninstall_gate_follows_uninstall_command_not_ready_group() {
+        // No daemon-reported removal command: no button, whatever the
+        // setup step says.
+        let bare = entry(ProviderSetupStep::Ready, true);
+        assert_eq!(cli_uninstall_command(&bare), None);
+
+        // Installed and ready: the command opens the gate.
+        let mut ready = entry(ProviderSetupStep::Ready, true);
+        ready.uninstall_command = Some("npm uninstall -g demo-cli".to_string());
+        assert_eq!(
+            cli_uninstall_command(&ready),
+            Some("npm uninstall -g demo-cli")
+        );
+
+        // Installed but signed out (never reaches the Ready group):
+        // the gate stays open — the block is install-state driven.
+        let mut signed_out = entry(ProviderSetupStep::DeviceSignIn, false);
+        signed_out.uninstall_command = Some("npm uninstall -g demo-cli".to_string());
+        assert_eq!(
+            cli_uninstall_command(&signed_out),
+            Some("npm uninstall -g demo-cli")
+        );
+    }
+
+    #[test]
+    fn uninstall_job_busy_label_speaks_removal() {
+        let job = ProviderInstallJobView {
+            session_id: String::new(),
+            phase: ProviderInstallPhase::Pending,
+            tail: String::new(),
+            action: ProviderInstallAction::Uninstall,
+            started_at: rune::time::Instant::now(),
+        };
+        assert_eq!(job_busy_label(&job), "Kaldırma sürüyor…");
     }
 }

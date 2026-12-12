@@ -141,6 +141,18 @@ fn panel_header_identity_gear_and_close() {
 #[test]
 fn try_asking_prompt_fills_the_composer() {
     let mut rt = runtime();
+    // The selected bot runs in Browser mode: the computer card reads its
+    // real settings (Mod, permission level, browser profile) under the
+    // connection rows.
+    rt.update(|s: &mut AppState, _tx| {
+        s.load_demo();
+        if let Some(b) = s.bots.iter_mut().find(|b| b.id == "bot-1") {
+            b.computer.mode = kumo_proto::ComputerMode::Browser;
+            b.computer.permission_level = kumo_proto::ComputerPermissionLevel::Sor;
+            b.computer.browser_profile = kumo_proto::BrowserProfileKind::Real;
+        }
+    });
+    tick(&mut rt);
     open_panel(&mut rt);
     let work_tab = centre(&find(&rt, "rptab-1"));
     click(&mut rt, work_tab);
@@ -150,6 +162,33 @@ fn try_asking_prompt_fills_the_composer() {
     // Real sections mount above the activity feed.
     find(&rt, "panel-conversation");
     find(&rt, "panel-computer");
+    // The computer card's settings rows mirror the selected bot's profile.
+    for expected in ["Mod", "Tarayıcı", "İzin seviyesi", "Sor", "Profil", "Gerçek"] {
+        assert!(
+            rt.elements().iter().any(|e| e.text.as_deref() == Some(expected)),
+            "computer card row rendered: {expected}"
+        );
+    }
+    // Mode Off: Mod stays (reading Kapalı); the permission and profile
+    // rows leave with the mode.
+    rt.update(|s: &mut AppState, _tx| {
+        if let Some(b) = s.bots.iter_mut().find(|b| b.id == "bot-1") {
+            b.computer.mode = kumo_proto::ComputerMode::Off;
+        }
+    });
+    for _ in 0..5 {
+        tick(&mut rt);
+    }
+    assert!(
+        rt.elements().iter().any(|e| e.text.as_deref() == Some("Kapalı")),
+        "Mod row stays and reads Kapalı"
+    );
+    for gone in ["İzin seviyesi", "Profil"] {
+        assert!(
+            !rt.elements().iter().any(|e| e.text.as_deref() == Some(gone)),
+            "row leaves at mode Off: {gone}"
+        );
+    }
     let prompt = centre(&find(&rt, "right-panel-prompt-0"));
     click(&mut rt, prompt);
     assert_eq!(rt.state.draft.text, "Son yaptığın işi özetle", "prompt prefills the composer draft");
@@ -1243,6 +1282,7 @@ fn busy_stamp_sets_on_send_and_feeds_worked_secs_on_completion() {
         bot_id: Some("bot-1".to_string()),
         kind: kumo_proto::EventKind::TurnCompleted {
             turn_id: "turn-9".to_string(),
+            usage: None,
             message: kumo_proto::MessageDto {
                 id: "m9".to_string(),
                 bot_id: "bot-1".to_string(),
@@ -1885,6 +1925,7 @@ fn completed_envelope(bot_id: &str, turn_id: &str, text: &str) -> kumo_proto::Ev
         bot_id: Some(bot_id.to_string()),
         kind: kumo_proto::EventKind::TurnCompleted {
             turn_id: turn_id.to_string(),
+            usage: None,
             message: message_dto(&format!("m-{turn_id}"), bot_id, text),
         },
         created_at: String::new(),

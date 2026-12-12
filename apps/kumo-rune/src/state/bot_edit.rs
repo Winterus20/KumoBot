@@ -3,6 +3,8 @@
 
 use super::*;
 
+use kumo_proto::ComputerConfig;
+
 impl AppState {
     // Ask the worker to refresh telemetry usage (kumo-client
     // refresh_telemetry_usage, then get_telemetry). No-op while a refresh
@@ -129,6 +131,13 @@ impl AppState {
                 old.acp_effort.clone(),
             )
         });
+        // The computer counterpart: a committed pick whose echo has not
+        // landed yet. The echo that arrives may be answering an earlier
+        // request and carry the old computer config, so seeding the
+        // draft from it would rewind the newer pick; while the commit
+        // is pending the draft owns the selection.
+        let pending_computer = same_bot && old.bot_pending_field.as_deref() == Some("computer");
+        let computer_draft = pending_computer.then(|| old.computer.clone());
         self.bot_edit = BotEditState {
             name: profile.name.clone(),
             role: profile.role,
@@ -144,7 +153,8 @@ impl AppState {
             acp_args_text: acp_args.join(", "),
             acp_agent: cfg.acp_agent.clone().unwrap_or_default(),
             acp_effort: cfg.acp_effort.clone().unwrap_or_default(),
-            acp_sandbox: cfg.acp_sandbox.unwrap_or(false),
+            acp_sandbox: cfg.acp_sandbox,
+            acp_isolated_profile: cfg.acp_isolated_profile,
             working_dir: cfg.working_dir.clone().unwrap_or_default(),
             advanced_open: old.advanced_open,
             focused_field: focused.clone(),
@@ -154,6 +164,12 @@ impl AppState {
             bot_pending_field: if same_bot { old.bot_pending_field.clone() } else { None },
             bot_pending_deadline: if same_bot { old.bot_pending_deadline } else { None },
             bot_id: Some(profile.id.clone()),
+            computer: profile.computer.clone(),
+            computer_rollback: if pending_computer {
+                old.computer_rollback.clone()
+            } else {
+                None
+            },
         };
         if let (Some(field), Some(value)) = (focused.as_deref(), focused_value) {
             self.bot_set_text_value(field, value);
@@ -163,6 +179,9 @@ impl AppState {
             self.bot_edit.acp_preset = preset;
             self.bot_edit.model = model;
             self.bot_edit.acp_effort = effort;
+        }
+        if let Some(computer) = computer_draft {
+            self.bot_edit.computer = computer;
         }
     }
 
@@ -265,8 +284,13 @@ impl AppState {
             }
             "appearance" => self.commit_appearance_now(),
             "provider_config" | "wire_protocol" | "acp_preset" | "acp_command"
-            | "acp_args_text" | "acp_agent" | "acp_effort" | "acp_sandbox" | "working_dir" => {
+            | "acp_args_text" | "acp_agent" | "acp_effort" | "acp_sandbox"
+            | "acp_isolated_profile" | "working_dir" => {
                 self.commit_provider_config()
+            }
+            "computer" => {
+                let cfg = self.computer_config_draft();
+                self.commit_computer_config(cfg)
             }
             _ => {}
         }
@@ -339,7 +363,10 @@ impl AppState {
             acp_args: if args.is_empty() { None } else { Some(args) },
             acp_agent: non_empty(&self.bot_edit.acp_agent),
             acp_effort: non_empty(&self.bot_edit.acp_effort),
-            acp_sandbox: Some(self.bot_edit.acp_sandbox),
+            // Tri-state pass-through: an untouched draft stays `None`
+            // (provider default) instead of persisting Some(false).
+            acp_sandbox: self.bot_edit.acp_sandbox,
+            acp_isolated_profile: self.bot_edit.acp_isolated_profile,
             working_dir: non_empty(&self.bot_edit.working_dir),
         }
     }
@@ -352,6 +379,44 @@ impl AppState {
             "provider_config",
             UpdateBotRequest { provider_config: Some(cfg), ..Default::default() },
         );
+    }
+
+    /// Computer ("Bilgisayar") draft, read straight from BotEditState.
+    /// The section holds selectors and toggles only -- no text field, so
+    /// nothing debounces and every pick commits immediately. The profile
+    /// is deliberately not written here: the draft carries the pick and
+    /// sync_bot_edit either adopts the server echo (no pending commit)
+    /// or keeps the draft (commit still pending), so a partial echo
+    /// cannot rewind a rapid sequence of toggles.
+    pub(crate) fn computer_config_draft(&self) -> ComputerConfig {
+        self.bot_edit.computer.clone()
+    }
+
+    /// The single-field update carrying `cfg` (the computer counterpart
+    /// of [`Self::provider_config_draft`]'s request shape).
+    pub(super) fn computer_update_request(cfg: ComputerConfig) -> UpdateBotRequest {
+        UpdateBotRequest { computer: Some(cfg), ..Default::default() }
+    }
+
+    /// Commit a full ComputerConfig under the "computer" error key. The
+    /// draft is updated (the chips read it) and the pre-commit value is
+    /// snapshotted first: when the server rejects the update, the
+    /// BotUpdateFailed handler restores the snapshot, so a failed pick
+    /// stops looking saved instead of silently keeping the chip lit.
+    pub fn commit_computer_config(&mut self, cfg: ComputerConfig) {
+        self.bot_edit.computer_rollback = Some(self.bot_edit.computer.clone());
+        self.bot_edit.computer = cfg.clone();
+        let req = Self::computer_update_request(cfg);
+        self.commit_bot_update("computer", req);
+    }
+
+    /// Clone-mutate-commit helper for the section's selectors/toggles:
+    /// untouched fields (including the not-yet-surfaced vm_placement)
+    /// ride along unchanged.
+    pub fn update_computer_config(&mut self, change: impl FnOnce(&mut ComputerConfig)) {
+        let mut cfg = self.computer_config_draft();
+        change(&mut cfg);
+        self.commit_computer_config(cfg);
     }
 
     /// Autosave the appearance draft now (existing save_appearance path);
@@ -432,5 +497,117 @@ impl AppState {
         self.archived_requested = true;
         self.archived_error = None;
         self.send_command(UiCommand::LoadArchivedBots);
+    }
+}
+
+#[cfg(test)]
+mod computer_tests {
+    use super::*;
+    use kumo_proto::{
+        BrowserProfileKind, CaptchaPolicy, ComputerMode, ComputerPermissionLevel, VmPlacement,
+    };
+
+    fn non_default_cfg() -> ComputerConfig {
+        ComputerConfig {
+            mode: ComputerMode::Computer,
+            permission_level: ComputerPermissionLevel::Sor,
+            browser_profile: BrowserProfileKind::Real,
+            captcha_policy: CaptchaPolicy::Handback,
+            // Not surfaced in the UI this phase, but must ride along
+            // untouched when any surfaced field changes.
+            vm_placement: VmPlacement::Cloud,
+            mcp_servers: vec!["srv-a".to_string()],
+        }
+    }
+
+    #[test]
+    fn computer_draft_round_trips_profile_and_commit_preserves_untouched_fields() {
+        let mut s = AppState::new();
+        s.load_demo();
+        let bot_id = s.selected_bot.clone().expect("demo bot selected");
+        s.bots
+            .iter_mut()
+            .find(|b| b.id == bot_id)
+            .expect("selected profile")
+            .computer = non_default_cfg();
+
+        // Profile -> draft.
+        assert_eq!(s.computer_config_draft(), non_default_cfg());
+
+        // One selector change: the rest of the config (vm_placement and
+        // the MCP allowlist included) is preserved in the committed copy.
+        s.update_computer_config(|c| c.mode = ComputerMode::Browser);
+        let expected = ComputerConfig {
+            mode: ComputerMode::Browser,
+            ..non_default_cfg()
+        };
+        assert_eq!(s.computer_config_draft(), expected);
+        assert_eq!(
+            s.selected_bot_profile().expect("selected profile").computer,
+            expected
+        );
+        assert_eq!(s.bot_edit.bot_pending_field.as_deref(), Some("computer"));
+
+        // Draft -> request: only the computer field is set.
+        let req = AppState::computer_update_request(expected.clone());
+        assert_eq!(req.computer, Some(expected));
+        assert!(req.name.is_none() && req.model.is_none() && req.provider_config.is_none());
+    }
+
+    #[test]
+    fn computer_draft_defaults_without_a_selected_bot() {
+        let s = AppState::new();
+        assert_eq!(s.computer_config_draft(), ComputerConfig::default());
+    }
+}
+
+#[cfg(test)]
+mod provider_config_tests {
+    use super::*;
+
+    fn state_with_config(cfg: ProviderConfig) -> AppState {
+        let mut s = AppState::new();
+        s.load_demo();
+        let bot_id = s.selected_bot.clone().expect("demo bot selected");
+        s.bots
+            .iter_mut()
+            .find(|b| b.id == bot_id)
+            .expect("selected profile")
+            .provider_config = Some(cfg);
+        s.sync_bot_edit();
+        s
+    }
+
+    #[test]
+    fn unset_sandbox_and_profile_stay_unset_in_the_draft() {
+        // The default trap: a fresh profile carries `None` for both
+        // tri-state fields, and neither the draft nor a provider_config
+        // commit may turn that into a persisted Some(false).
+        let s = state_with_config(ProviderConfig::default());
+        assert_eq!(s.bot_edit.acp_sandbox, None);
+        assert_eq!(s.bot_edit.acp_isolated_profile, None);
+        let draft = s.provider_config_draft();
+        assert_eq!(draft.acp_sandbox, None, "untouched sandbox commits as unset");
+        assert_eq!(draft.acp_isolated_profile, None, "untouched profile commits as unset");
+
+        // The blank-draft default (fresh bot form) is unset too.
+        let blank = BotEditState::default();
+        assert_eq!(blank.acp_sandbox, None);
+        assert_eq!(blank.acp_isolated_profile, None);
+    }
+
+    #[test]
+    fn explicit_sandbox_and_profile_round_trip_through_the_draft() {
+        let cfg = ProviderConfig {
+            acp_sandbox: Some(true),
+            acp_isolated_profile: Some(true),
+            ..Default::default()
+        };
+        let s = state_with_config(cfg.clone());
+        assert_eq!(s.bot_edit.acp_sandbox, Some(true));
+        assert_eq!(s.bot_edit.acp_isolated_profile, Some(true));
+        let draft = s.provider_config_draft();
+        assert_eq!(draft.acp_sandbox, Some(true));
+        assert_eq!(draft.acp_isolated_profile, Some(true));
     }
 }

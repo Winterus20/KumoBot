@@ -9,7 +9,7 @@ use rune_kit::{Button, ButtonVariant, Kit, TextArea};
 
 use crate::icons;
 use crate::mot;
-use crate::state::{AppState, DraftAttachStatus};
+use crate::state::{AppState, DraftAttachStatus, LastTurnUsage};
 use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, UiTheme};
 
 fn queue_strip(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
@@ -89,49 +89,24 @@ pub(crate) fn human_bytes(n: u64) -> String {
     }
 }
 
-/// Last-turn token usage for the compact chip above the pill.
-///
-/// `input` is the UNCACHED input bucket, not total prompt tokens:
-/// `kumo-provider`'s `normalize_usage` splits a payload into
-/// `uncached_input` / `cache_read` / `cache_write` / `output` exactly
-/// once (Anthropic's `input_tokens` excludes cache, so uncached is the
-/// raw count; OpenAI-compatible `prompt_tokens` includes cache reads,
-/// so uncached is `prompt_tokens - cached_tokens`), and the
-/// usage-meter turn line prints that same split (`in=<uncached>
-/// cache_read=… cache_write=… out=…`). Total input is therefore
-/// `input + cache_read + cache_write` when both cache axes are known —
-/// feeding a total into `input` alongside cache figures would
-/// double-count on the chip. (The meter's `agent_reported` line is the
-/// one exception: it prints `total_input()` as `in=` because external
-/// agents do not split the buckets; a future wiring on that source
-/// must convert to the uncached buckets, or leave the cache axes
-/// `None`, rather than copying the total into `input`.)
-///
-/// `cache_read` / `cache_write` are each `Option` because that axis can
-/// be genuinely unknown (e.g. OpenAI-compatible APIs report no separate
-/// cache writes): unknown renders as "—", never as a fabricated 0.
-/// `estimated` mirrors `TurnUsage.estimated` in the usage meter: true
-/// means the counts were derived locally rather than provider-reported.
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct LastTurnUsage {
-    input: u64,
-    cache_read: Option<u64>,
-    cache_write: Option<u64>,
-    estimated: bool,
-    output: u64,
-}
-
 /// Per-turn usage source for the token chip.
 ///
-/// Today this is always `None`: `AppState` carries only the aggregate
-/// `TelemetrySummary` (`state.rs`, `usage` field — cumulative dashboard
-/// totals, with cache as a plain `u64` that cannot express "unknown"),
-/// `ChatMsg` drops `MessageDto.token_count`, and no per-turn usage event
-/// reaches the rune state. Showing the cumulative totals as if they were
-/// the last turn would fabricate a number, so the chip stays hidden until
-/// a per-turn field lands in state; then only this function changes.
-fn last_turn_usage(_s: &AppState) -> Option<LastTurnUsage> {
-    None
+/// `input` is the UNCACHED input bucket, not total prompt tokens (the
+/// provider layer splits payloads exactly once); the full bucket
+/// semantics - cache axes as `Option`, estimated counts - are
+/// documented on `LastTurnUsage` in state/types.rs, the single
+/// definition feeding both the per-bot state map and this chip.
+///
+/// The selected bot's last reported turn, stored by the
+/// TurnCompleted arm (`AppState::last_turn_usage`, fed from
+/// `TurnCompleted.usage`). `None` while the bot has no reported turn
+/// yet: the chip then stays hidden and the composer layout is
+/// unchanged, instead of showing cumulative telemetry as if it were
+/// the last turn.
+fn last_turn_usage(s: &AppState) -> Option<LastTurnUsage> {
+    s.selected_bot
+        .as_deref()
+        .and_then(|bot_id| s.last_turn_usage.get(bot_id).copied())
 }
 
 /// Turkish thousands grouping for chip numbers (128400 -> "128.400"),
@@ -508,6 +483,7 @@ mod tests {
                 mood: None,
                 image_data_url: None,
             },
+            computer: Default::default(),
             created_at: "2026-12-09T09:00:00".to_string(),
             updated_at: "2026-12-09T09:12:00".to_string(),
         });
@@ -625,8 +601,8 @@ mod tests {
 
     #[test]
     fn token_chip_hidden_while_state_has_no_per_turn_usage() {
-        // `AppState` today carries only aggregate telemetry, so the chip
-        // must not render at all — and the pill layout stays intact.
+        // No reported turn for this bot yet, so the chip must not
+        // render at all — and the pill layout stays intact.
         let s = state_with_bot();
         assert!(last_turn_usage(&s).is_none());
         let mut rt = Runtime::new(s, composer_view, (900.0, 400.0), Env::new(true, 1.0));
@@ -642,6 +618,52 @@ mod tests {
                 .iter()
                 .all(|e| e.text.as_deref().is_none_or(|t| !t.contains("önbellek"))),
             "no fabricated token figures drawn"
+        );
+        let _ = send_info(&rt);
+    }
+
+    #[test]
+    fn token_chip_visible_once_last_turn_usage_is_stored() {
+        // The TurnCompleted arm stores the reported usage per bot
+        // (state/events.rs); from then on the chip renders that bot's
+        // last turn above the pill.
+        let mut s = state_with_bot();
+        s.last_turn_usage.insert(
+            "bot-1".to_string(),
+            LastTurnUsage {
+                input: 12_400,
+                cache_read: Some(128_400),
+                cache_write: None,
+                estimated: true,
+                output: 3_210,
+            },
+        );
+        assert_eq!(
+            last_turn_usage(&s),
+            Some(LastTurnUsage {
+                input: 12_400,
+                cache_read: Some(128_400),
+                cache_write: None,
+                estimated: true,
+                output: 3_210,
+            }),
+            "the selected bot's stored usage is the chip source"
+        );
+        let mut rt = Runtime::new(s, composer_view, (900.0, 400.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        let chip = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("composer-token-chip"))
+            .expect("token chip laid out once usage exists");
+        assert_eq!(
+            chip.label.as_deref(),
+            Some("12.400 giriş · 128.400 önbellek okuma · — önbellek yazma · 3.210 çıkış")
+        );
+        assert!(
+            chip.help.as_deref().is_some_and(|h| h.ends_with("(tahmini)")),
+            "estimated counts keep their mark in the detail: {:?}",
+            chip.help
         );
         let _ = send_info(&rt);
     }

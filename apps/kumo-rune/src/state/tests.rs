@@ -90,6 +90,7 @@ fn catalog_entry(
         latest_cli_version: None,
         update_available: false,
         update_command: None,
+        uninstall_command: None,
         install_state: ProviderInstallState::NotRequired,
     }
 }
@@ -1508,6 +1509,7 @@ fn empty_turn_completed_notes_empty_response() {
         bot_id: Some("bot-1".to_string()),
         kind: EventKind::TurnCompleted {
             turn_id: "turn-dto".to_string(),
+            usage: None,
             message: MessageDto {
                 id: "m-dto".to_string(),
                 bot_id: "bot-1".to_string(),

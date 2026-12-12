@@ -81,6 +81,7 @@
             .state
             .bot_manager
             .create_bot(CreateBotRequest {
+                computer: None,
                 name: "Kumo Prime".to_string(),
                 role: Some(BotRole::Primary),
                 provider: ProviderKind::OpenAiCompat,

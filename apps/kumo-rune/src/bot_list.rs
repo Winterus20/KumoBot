@@ -619,6 +619,7 @@ mod icon_menu_tests {
                 mood: None,
                 image_data_url: None,
             },
+            computer: Default::default(),
             created_at: "2026-12-09T09:00:00".to_string(),
             updated_at: "2026-12-09T09:12:00".to_string(),
         }
@@ -872,6 +873,7 @@ mod avatar_hover_tests {
                 mood: None,
                 image_data_url: None,
             },
+            computer: Default::default(),
             created_at: "2026-12-09T09:00:00".to_string(),
             updated_at: "2026-12-09T09:12:00".to_string(),
         }

@@ -511,3 +511,108 @@
         assert_eq!(tail_chars("ğüşiöç", 3), "iöç");
         assert_eq!(tail_chars("", 10), "");
     }
+
+    #[test]
+    fn five_npm_rails_have_symmetric_install_and_uninstall_plans() {
+        // Wave-1 uninstall scope: exactly the five rails whose install
+        // recipe is a single npm package. Package names come from the
+        // InstallRecipe::Npm steps themselves.
+        for (rail, package) in [
+            ("acp_opencode", "@opencode/cli"),
+            ("acp_commandcode", "command-code"),
+            ("acp_kilocode", "@kilocode/cli"),
+            ("cline", "cline"),
+            ("codex_appserver", "@openai/codex"),
+        ] {
+            let spec = install_spec(rail).unwrap();
+            assert_eq!(spec.npm_package(), Some(package), "{rail}");
+            assert_eq!(
+                install_plan(&spec),
+                vec![format!("npm install -g {package}")],
+                "{rail}"
+            );
+            assert_eq!(
+                uninstall_plan(&spec),
+                vec![format!("npm uninstall -g {package}")],
+                "{rail}"
+            );
+            assert_eq!(
+                spec.uninstall_command(),
+                Some(format!("npm uninstall -g {package}")),
+                "{rail}"
+            );
+            assert_eq!(
+                spec.recipes[0].uninstall_plan_display(),
+                Some(format!("npm uninstall -g {package}")),
+                "{rail}"
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_five_npm_rails_carry_an_uninstall_command() {
+        // The catalog copies `spec.uninstall_command()` verbatim in its
+        // Installed branch (and leaves it `None` everywhere else), so
+        // this exhaustive check over every rail with a spec is the
+        // catalog rule: the uninstall button can only appear on these.
+        let five = [
+            "acp_opencode",
+            "acp_commandcode",
+            "acp_kilocode",
+            "cline",
+            "codex_appserver",
+        ];
+        for rail in [
+            "acp_opencode",
+            "acp_antigravity",
+            "acp_commandcode",
+            "acp_kilocode",
+            "cline",
+            "acp_grok",
+            "cursor_acp",
+            "openrouter_ori",
+            "acp_claude_code",
+            "codex_appserver",
+        ] {
+            let spec = install_spec(rail).unwrap();
+            assert_eq!(
+                spec.uninstall_command().is_some(),
+                five.contains(&rail),
+                "{rail}"
+            );
+            assert_eq!(spec.npm_package().is_some(), five.contains(&rail), "{rail}");
+        }
+    }
+
+    #[test]
+    fn uninstall_is_confirmed_only_when_the_binary_no_longer_resolves() {
+        // Reversed proof: the exit code is advisory, resolution is the
+        // verdict -- in both directions.
+        assert!(uninstall_confirmed(false));
+        assert!(!uninstall_confirmed(true));
+    }
+
+    #[test]
+    fn npm_uninstall_args_mirror_the_install_shape() {
+        let prefix = Path::new("/opt/node");
+        let args = npm_uninstall_args(prefix, "@openai/codex");
+        assert_eq!(
+            args.join(" "),
+            format!(
+                "uninstall -g --prefix {} --no-audit --no-fund --loglevel=error @openai/codex",
+                prefix.display()
+            )
+        );
+    }
+
+    #[test]
+    fn npm_list_contains_matches_only_the_named_package() {
+        let listed = "prefix\n└── @openai/codex@0.42.0\n";
+        assert!(npm_list_contains(listed, "@openai/codex"));
+        assert!(!npm_list_contains(listed, "@kilocode/cli"));
+        // A sibling package whose name starts with the target must not
+        // false-positive: the needle includes the `@<version>` suffix.
+        assert!(!npm_list_contains("└── cline-api@1.0.0\n", "cline"));
+        assert!(npm_list_contains("└── cline@3.0.0\n", "cline"));
+        assert!(!npm_list_contains("", "cline"));
+    }

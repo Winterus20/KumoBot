@@ -13,6 +13,7 @@ use tokio::sync::broadcast;
 
         let prime = mgr
             .create_bot(CreateBotRequest {
+                computer: None,
                 name: "Kumo Prime".into(),
                 role: Some(BotRole::Primary),
                 provider: ProviderKind::OpenAiCompat,
@@ -32,6 +33,7 @@ use tokio::sync::broadcast;
 
         let worker = mgr
             .create_bot(CreateBotRequest {
+                computer: None,
                 name: "Coder Worker".into(),
                 role: Some(BotRole::Worker),
                 provider: ProviderKind::OpenAiCompat,
@@ -76,6 +78,7 @@ use tokio::sync::broadcast;
 
         let prime = mgr
             .create_bot(CreateBotRequest {
+                computer: None,
                 name: "Kumo Prime".into(),
                 role: Some(BotRole::Primary),
                 provider: ProviderKind::OpenAiCompat,
@@ -92,6 +95,7 @@ use tokio::sync::broadcast;
             .unwrap();
         let worker = mgr
             .create_bot(CreateBotRequest {
+                computer: None,
                 name: "Researcher".into(),
                 role: Some(BotRole::Worker),
                 provider: ProviderKind::OpenAiCompat,

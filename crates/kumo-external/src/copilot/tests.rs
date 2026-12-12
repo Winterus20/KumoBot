@@ -1,8 +1,8 @@
 use super::manager::{is_model_unavailable, requested_model, ModelListCache};
 use super::models::{is_ghs_installation_token, parse_copilot_capi_models, with_auto_model};
 use super::turn::{
-    completion_error, is_policy_blocked_warning, parse_session_warning, session_warning_text,
-    unsent_final_suffix,
+    completion_error, is_policy_blocked_warning, parse_session_warning, scoped_copilot_mcp_servers,
+    session_warning_text, unsent_final_suffix,
 };
 use super::permission::{
     map_copilot_permission_kind, summarize_copilot_permission, KumoCopilotPermissionHandler,
@@ -12,10 +12,15 @@ use super::usage::{
 };
 use crate::ExternalError;
 use copilot_sdk::handler::{PermissionHandler, PermissionResult};
-use copilot_sdk::types::{PermissionRequestData, PermissionRequestKind, RequestId};
+use copilot_sdk::types::{
+    McpServerConfig as CopilotMcpServerConfig, PermissionRequestData, PermissionRequestKind,
+    RequestId,
+};
 use copilot_sdk::PermissionDecision;
 use kumo_proto::{ApprovalDecision, DecideApprovalRequest, EventEnvelope, EventKind};
-use kumo_proto::{ApprovalKind, BotProfile, ProviderModelInfo};
+use kumo_proto::{
+    ApprovalKind, BotProfile, ComputerConfig, ComputerMode, McpServerConfig, ProviderModelInfo,
+};
 use kumo_security::ApprovalGate;
 use serde_json::json;
 use std::sync::Arc;
@@ -718,6 +723,7 @@ fn bot_with_model(model: &str) -> BotProfile {
         enabled_plugins: Vec::new(),
         max_delegation_depth: 3,
         appearance: kumo_proto::BotAppearance::default(),
+        computer: kumo_proto::ComputerConfig::default(),
         created_at: "2026-12-07T00:00:00Z".into(),
         updated_at: "2026-12-07T00:00:00Z".into(),
     }
@@ -761,4 +767,80 @@ fn is_model_unavailable_matches_runtime_rejections() {
         message: "Copilot session error: rate limit exceeded".into(),
     };
     assert!(!is_model_unavailable(&unrelated));
+}
+
+fn bot_with_computer(mode: ComputerMode, allowlist: &[&str]) -> BotProfile {
+    let mut bot = bot_with_model("gpt-4.1");
+    bot.computer = ComputerConfig {
+        mode,
+        mcp_servers: allowlist.iter().map(|s| s.to_string()).collect(),
+        ..Default::default()
+    };
+    bot
+}
+
+fn mcp_candidate(id: &str, name: &str, command: &str, enabled: bool) -> McpServerConfig {
+    McpServerConfig {
+        id: id.into(),
+        name: name.into(),
+        command: command.into(),
+        args: vec![format!("--{id}")],
+        env: std::collections::BTreeMap::from([(
+            "KEY".to_string(),
+            format!("value-{id}"),
+        )]),
+        enabled,
+    }
+}
+
+fn mcp_candidates() -> Vec<McpServerConfig> {
+    vec![
+        mcp_candidate("alpha", "alpha-server", "cmd-alpha", true),
+        mcp_candidate("beta", "beta-server", "cmd-beta", true),
+        mcp_candidate("gamma", "gamma-server", "cmd-gamma", false),
+    ]
+}
+
+#[test]
+fn copilot_mcp_scope_off_mode_sends_no_servers() {
+    // Wave 1 rule: mode Off -> no computer MCP servers, even allowlisted.
+    let bot = bot_with_computer(ComputerMode::Off, &["alpha", "beta"]);
+    let servers = scoped_copilot_mcp_servers(&bot.computer, &mcp_candidates());
+    assert!(servers.is_empty(), "mode Off must send no MCP servers");
+}
+
+#[test]
+fn copilot_mcp_scope_on_mode_sends_only_allowlisted_enabled_stdio() {
+    let bot = bot_with_computer(ComputerMode::Browser, &["beta", "gamma"]);
+    let servers = scoped_copilot_mcp_servers(&bot.computer, &mcp_candidates());
+    assert_eq!(servers.len(), 1, "only the enabled allowlisted server");
+    let (key, config) = servers.iter().next().expect("one server");
+    assert_eq!(key, "beta-server");
+    match config {
+        CopilotMcpServerConfig::Stdio(stdio) => {
+            assert_eq!(stdio.command, "cmd-beta");
+            assert_eq!(stdio.args, vec!["--beta".to_string()]);
+            assert_eq!(stdio.env.get("KEY").map(String::as_str), Some("value-beta"));
+        }
+        other => panic!("expected a stdio MCP server, got {other:?}"),
+    }
+}
+
+#[test]
+fn copilot_mcp_scope_empty_allowlist_sends_no_servers() {
+    let bot = bot_with_computer(ComputerMode::Vm, &[]);
+    let servers = scoped_copilot_mcp_servers(&bot.computer, &mcp_candidates());
+    assert!(servers.is_empty());
+}
+
+#[test]
+fn copilot_mcp_scope_falls_back_to_id_and_skips_blank_command() {
+    let bot = bot_with_computer(ComputerMode::Computer, &["delta", "epsilon"]);
+    let candidates = vec![
+        mcp_candidate("delta", "", "cmd-delta", true),
+        mcp_candidate("epsilon", "epsilon-server", "", true),
+    ];
+    let servers = scoped_copilot_mcp_servers(&bot.computer, &candidates);
+    let keys: Vec<&str> = servers.keys().map(String::as_str).collect();
+    assert_eq!(keys, vec!["delta"]);
 }

@@ -8,7 +8,9 @@ use serde_json::{json, Value};
 
 use crate::{ExternalError, ExternalResult};
 
-use super::command::{build_acp_command, build_os_command, normalize_absolute_cwd};
+use super::command::{
+    apply_allowlisted_env, build_acp_command, build_os_command, normalize_absolute_cwd,
+};
 use super::session::SessionNewParams;
 use super::transport::{AcpClient, ACP_HANDSHAKE_TIMEOUT};
 
@@ -60,6 +62,12 @@ pub async fn probe_acp_models_with_efforts(
         Some(_) => format!("probe-effort-{preset:?}"),
         None => format!("probe-{preset:?}"),
     };
+    // The spawn receives `env` (vault injections + isolated-profile
+    // redirects from the manager) as the sanctioned overlay on the
+    // allowlisted child environment, and the session cwd itself as the
+    // reverse fs/terminal confinement root — a probe must see exactly
+    // the profile the turn path would see, confined to exactly the
+    // directory the session claims.
     let client = AcpClient::spawn(
         spawn_name,
         &binary,
@@ -175,7 +183,9 @@ async fn probe_opencode_cli_models(
 ) -> ExternalResult<Vec<ProviderModelInfo>> {
     let args = vec!["models".to_string()];
     let mut cmd = build_os_command(binary, &args);
-    cmd.envs(env);
+    // Same cleared, allowlisted environment as the ACP spawn itself:
+    // this fallback binary is still an ACP child of the daemon.
+    apply_allowlisted_env(&mut cmd, env);
     cmd.current_dir(cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

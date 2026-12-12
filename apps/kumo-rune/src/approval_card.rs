@@ -18,6 +18,7 @@ fn kind_title(kind: ApprovalKind, summary: &str) -> String {
         ApprovalKind::FsWrite => "Bu dosya yazılsın mı?".to_string(),
         ApprovalKind::PluginPermission => "Bu eklenti izni verilsin mi?".to_string(),
         ApprovalKind::Custom => "Bu eyleme izin verilsin mi?".to_string(),
+        ApprovalKind::ComputerAction => "Bu bilgisayar eylemine izin verilsin mi?".to_string(),
     }
 }
 
@@ -124,6 +125,24 @@ fn shell_command_with_args(payload: &serde_json::Value) -> Option<String> {
 /// Anything else (plugin/custom payloads, null, unknown shapes) yields
 /// `None` rather than an invented target.
 fn payload_target(kind: ApprovalKind, payload: &serde_json::Value) -> Option<String> {
+    // Computer approvals headline from the producer summary (the caller
+    // falls back to it when this yields nothing); the payload is only
+    // trusted for an explicit "target"/"summary" string put there by
+    // the action producer -- never path/command keys, for which this
+    // kind has no verified producer.
+    if kind == ApprovalKind::ComputerAction {
+        let raw = match payload {
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Object(map) => map
+                .get("target")
+                .or_else(|| map.get("summary"))
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
+            _ => None,
+        }?;
+        let clipped = clip_headline(&raw);
+        return if clipped.is_empty() { None } else { Some(clipped) };
+    }
     // Only the two kinds with verified producer keys get a payload target;
     // for plugin/custom approvals a path-shaped payload is not evidence
     // of a file write.
@@ -176,11 +195,15 @@ fn approval_action_phrase(
     payload: &serde_json::Value,
 ) -> String {
     if let Some(target) = payload_target(kind, payload) {
-        // `payload_target` only yields `Some` for ShellExec | FsWrite
-        // (its early gate), so the else branch is FsWrite — there is
+        // `payload_target` only yields `Some` for ShellExec | FsWrite |
+        // ComputerAction. Computer targets are action descriptions
+        // themselves (the summary pattern), so they stand as the
+        // phrase as-is; the else branch is FsWrite — there is
         // deliberately no PluginPermission/Custom arm here.
         return if kind == ApprovalKind::ShellExec {
             format!("{target} komutunu çalıştırmak")
+        } else if kind == ApprovalKind::ComputerAction {
+            target
         } else if payload_is_fs_edit(payload) {
             format!("{target} dosyasını düzenlemek")
         } else {
@@ -196,6 +219,7 @@ fn approval_action_phrase(
         ApprovalKind::FsWrite => "dosyaya yazmak".to_string(),
         ApprovalKind::PluginPermission => "eklenti izni almak".to_string(),
         ApprovalKind::Custom => "bu eylemi gerçekleştirmek".to_string(),
+        ApprovalKind::ComputerAction => "bilgisayar eylemi gerçekleştirmek".to_string(),
     }
 }
 
@@ -547,6 +571,35 @@ mod tests {
                 assert_eq!(payload_target(kind, &payload), None, "{kind:?}");
             }
         }
+    }
+
+    #[test]
+    fn headline_computer_action_uses_summary_then_explicit_target() {
+        // No explicit payload target: the producer summary is the
+        // headline action text.
+        assert_eq!(
+            approval_headline(
+                Some("Alpha"),
+                ApprovalKind::ComputerAction,
+                "Sayfada formu doldur",
+                &serde_json::Value::Null,
+            ),
+            "Alpha Sayfada formu doldur istiyor"
+        );
+        // An explicit payload "target" stands as the action text.
+        let payload = serde_json::json!({ "target": "https://ornek.com sayfasını aç", "path": "x" });
+        assert_eq!(
+            approval_headline(Some("Alpha"), ApprovalKind::ComputerAction, "", &payload),
+            "Alpha https://ornek.com sayfasını aç istiyor"
+        );
+        // path/command keys are not trusted for this kind.
+        let payload = serde_json::json!({ "path": "src/main.rs", "command": "cargo" });
+        assert_eq!(payload_target(ApprovalKind::ComputerAction, &payload), None);
+        // No bot, no summary: the kind's plain title.
+        assert_eq!(
+            approval_headline(None, ApprovalKind::ComputerAction, "", &serde_json::Value::Null),
+            "Bu bilgisayar eylemine izin verilsin mi?"
+        );
     }
 
     #[test]

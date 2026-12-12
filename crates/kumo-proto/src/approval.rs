@@ -10,6 +10,7 @@ pub enum ApprovalKind {
     FsWrite,
     PluginPermission,
     Custom,
+    ComputerAction,
 }
 
 /// Lifecycle state of an approval request.

@@ -1,6 +1,7 @@
 //! Bot tab (right panel, tab 0): the selected bot's autosave form --
 //! Profil, Sağlayıcı+Model, Gelişmiş (provider-kind provider_config),
-//! Sistem promptu, Eklentiler, Delegasyon derinliği, Görünüm (embedded
+//! Sistem promptu, Eklentiler, Delegasyon derinliği, Bilgisayar
+//! (computer-use config incl. the MCP allowlist), Görünüm (embedded
 //! gorunum_editoru section) and the Tehlikeli bölge delete flow.
 //! There is no Kaydet button anywhere: text fields debounce-commit
 //! (~700 ms, state.rs tick_bot_edit driven by poll_app) and commit on
@@ -29,9 +30,11 @@ use crate::mot;
 use crate::state::AppState;
 use crate::theme::{hit, radius, ts, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH, UiTheme};
 
+mod computer;
 mod provider;
 mod sections;
 
+use computer::computer_section;
 use provider::{advanced_section, provider_section};
 use sections::{
     appearance_section, danger_section, delegation_section, plugins_section,
@@ -395,6 +398,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .child(system_prompt_section(s, kit, theme, &bot_id))
                 .child(plugins_section(s, kit, theme))
                 .child(delegation_section(s, kit, theme))
+                .child(computer_section(s, kit, theme))
                 .child(appearance_section(s, kit, theme))
                 .child(Divider::horizontal().build(kit))
                 .child(danger_section(s, kit, theme, &profile));

@@ -189,6 +189,7 @@ impl AppState {
             enabled_plugins: None,
             max_delegation_depth: None,
             appearance: Some(appearance),
+            computer: None,
         };
         self.bot_create.submitting = true;
         self.send_command(UiCommand::CreateBot { request: Box::new(request) });

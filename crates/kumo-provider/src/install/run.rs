@@ -108,9 +108,12 @@ pub(crate) async fn run_install_streaming(
     action: ProviderInstallAction,
     ctx: StreamingContext,
 ) -> ProviderInstallResponse {
+    if action == ProviderInstallAction::Uninstall {
+        return run_uninstall_streaming(spec, ctx).await;
+    }
     let is_update = action == ProviderInstallAction::Update;
     if ctx.is_cancelled() {
-        return cancelled_response(spec, is_update, spec.command_display.clone(), &ctx);
+        return cancelled_response(spec, action, spec.command_display.clone(), &ctx);
     }
     let existing = spec.detect();
     let use_upgrade = is_update && existing.is_some() && spec.upgrade_command.is_some();
@@ -150,11 +153,7 @@ pub(crate) async fn run_install_streaming(
                 "This provider has no unattended installer; install it manually and reload."
                     .to_string(),
             ),
-            next_step: if is_update && existing.is_some() {
-                setup_step_after_install(spec.rail_id)
-            } else {
-                ProviderSetupStep::InstallCli
-            },
+            next_step: next_step_after(spec, action, false, existing.is_some()),
         };
     }
 
@@ -165,17 +164,17 @@ pub(crate) async fn run_install_streaming(
         let prepared = match build_command(spec, None, is_update, true, &existing, &ctx).await {
             Ok(prepared) => prepared,
             Err(RunFailure { command, message }) => {
-                return failure_response(spec, is_update, command, message, &ctx);
+                return failure_response(spec, action, command, message, &ctx);
             }
         };
         let display = prepared.display.clone();
         match spawn_and_stream(prepared, &ctx).await {
             StreamOutcome::Exited { exited_ok } => (display, exited_ok),
             StreamOutcome::Cancelled => {
-                return cancelled_response(spec, is_update, display, &ctx);
+                return cancelled_response(spec, action, display, &ctx);
             }
             StreamOutcome::TimedOut(message) | StreamOutcome::SpawnFailed(message) => {
-                return failure_response(spec, is_update, Some(display), message, &ctx);
+                return failure_response(spec, action, Some(display), message, &ctx);
             }
         }
     } else {
@@ -183,7 +182,7 @@ pub(crate) async fn run_install_streaming(
         let mut all_ok = true;
         for recipe in &spec.recipes {
             if ctx.is_cancelled() {
-                return cancelled_response(spec, is_update, displays.join(" && "), &ctx);
+                return cancelled_response(spec, action, displays.join(" && "), &ctx);
             }
             match recipe {
                 InstallRecipe::GithubArchive { url, asset } => {
@@ -195,11 +194,11 @@ pub(crate) async fn run_install_streaming(
                                     .command
                                     .clone()
                                     .unwrap_or_else(|| displays.join(" && "));
-                                return cancelled_response(spec, is_update, command, &ctx);
+                                return cancelled_response(spec, action, command, &ctx);
                             }
                             return failure_response(
                                 spec,
-                                is_update,
+                                action,
                                 failure.command,
                                 failure.message,
                                 &ctx,
@@ -214,7 +213,7 @@ pub(crate) async fn run_install_streaming(
                         {
                             Ok(prepared) => prepared,
                             Err(RunFailure { command, message }) => {
-                                return failure_response(spec, is_update, command, message, &ctx);
+                                return failure_response(spec, action, command, message, &ctx);
                             }
                         };
                     let display = prepared.display.clone();
@@ -229,13 +228,13 @@ pub(crate) async fn run_install_streaming(
                             displays.push(display);
                         }
                         StreamOutcome::Cancelled => {
-                            return cancelled_response(spec, is_update, display, &ctx);
+                            return cancelled_response(spec, action, display, &ctx);
                         }
                         StreamOutcome::TimedOut(message)
                         | StreamOutcome::SpawnFailed(message) => {
                             return failure_response(
                                 spec,
-                                is_update,
+                                action,
                                 Some(display),
                                 message,
                                 &ctx,
@@ -301,11 +300,195 @@ pub(crate) async fn run_install_streaming(
                 spec.binary
             ))
         },
-        next_step: if ok || (is_update && installed) {
-            setup_step_after_install(spec.rail_id)
+        next_step: next_step_after(spec, action, ok, installed),
+    }
+}
+
+/// Uninstall core (wave 1: the five npm rails only). Removal is the
+/// inverse of installation on the same streaming job infrastructure:
+/// `npm uninstall -g --prefix <prefix> <package>` with the prefix
+/// derived from the daemon's own npm exactly as installs derive it.
+///
+/// Success proof is reversed: the exit code alone proves nothing, the
+/// run counts only when the binary no longer resolves afterwards
+/// ([`uninstall_confirmed`]). A finished-but-still-resolving binary is
+/// reported honestly as `installed: true` with `ok: false`. No gate on
+/// a running ACP turn exists (there is no such record), so a failed
+/// removal simply leaves the rail installed.
+async fn run_uninstall_streaming(
+    spec: &InstallSpec,
+    ctx: StreamingContext,
+) -> ProviderInstallResponse {
+    let display = spec
+        .uninstall_command()
+        .unwrap_or_else(|| spec.command_display.clone());
+    if ctx.is_cancelled() {
+        return cancelled_response(spec, ProviderInstallAction::Uninstall, display, &ctx);
+    }
+    let Some(existing) = spec.detect() else {
+        return ProviderInstallResponse {
+            ok: true,
+            session_id: None,
+            installed: false,
+            command: Some(display),
+            output: None,
+            detail: Some(format!(
+                "Already uninstalled: `{}` does not resolve",
+                spec.binary
+            )),
+            error: None,
+            next_step: ProviderSetupStep::InstallCli,
+        };
+    };
+    let Some(package) = spec.npm_package().map(str::to_string) else {
+        return ProviderInstallResponse {
+            ok: false,
+            session_id: None,
+            installed: true,
+            command: spec.uninstall_command(),
+            output: None,
+            detail: None,
+            error: Some(
+                "This provider has no unattended uninstall path; remove it manually and reload."
+                    .to_string(),
+            ),
+            next_step: setup_step_after_install(spec.rail_id),
+        };
+    };
+
+    let (npm, prefix) = match resolve_npm_and_prefix() {
+        Ok(pair) => pair,
+        Err(failure) => {
+            return failure_response(
+                spec,
+                ProviderInstallAction::Uninstall,
+                failure.command.or(Some(display)),
+                failure.message,
+                &ctx,
+            );
+        }
+    };
+
+    // Cheap pre-check: is the package listed under the daemon's own npm
+    // prefix at all? A binary that resolves from somewhere else cannot
+    // be removed by this prefix's uninstall, so say so instead of
+    // running a removal that would exit cleanly yet change nothing.
+    if !npm_package_present(&npm, &prefix, &package).await {
+        if ctx.is_cancelled() {
+            return cancelled_response(spec, ProviderInstallAction::Uninstall, display, &ctx);
+        }
+        return ProviderInstallResponse {
+            ok: false,
+            session_id: None,
+            installed: true,
+            command: Some(display),
+            output: tail_output(&ctx),
+            detail: None,
+            error: Some(format!(
+                "npm does not list `{package}` under {}, but `{}` still resolves at {}; it was not installed by this npm prefix, so the daemon cannot remove it -- remove it manually and reload.",
+                prefix.display(),
+                spec.binary,
+                existing.display()
+            )),
+            next_step: setup_step_after_install(spec.rail_id),
+        };
+    }
+
+    let prepared = prepare_npm_uninstall_command(&npm, &prefix, &package);
+    let command_display = prepared.display.clone();
+    let exited_ok = match spawn_and_stream(prepared, &ctx).await {
+        StreamOutcome::Exited { exited_ok } => exited_ok,
+        StreamOutcome::Cancelled => {
+            return cancelled_response(
+                spec,
+                ProviderInstallAction::Uninstall,
+                command_display,
+                &ctx,
+            );
+        }
+        StreamOutcome::TimedOut(message) | StreamOutcome::SpawnFailed(message) => {
+            return failure_response(
+                spec,
+                ProviderInstallAction::Uninstall,
+                Some(command_display),
+                message,
+                &ctx,
+            );
+        }
+    };
+    if !exited_ok {
+        ctx.note(&format!(
+            "Uninstall exited non-zero ({command_display}); verifying by binary resolution"
+        ));
+    }
+
+    let tail = tail_chars(ctx.tail_text().trim(), OUTPUT_TAIL_LIMIT);
+    let installed = spec.is_installed();
+    let ok = uninstall_confirmed(installed);
+    ProviderInstallResponse {
+        ok,
+        session_id: None,
+        installed,
+        command: Some(command_display),
+        output: if tail.is_empty() { None } else { Some(tail) },
+        detail: if ok {
+            Some(format!("Uninstalled: `{}` no longer resolves", spec.binary))
         } else {
-            ProviderSetupStep::InstallCli
+            None
         },
+        error: if ok {
+            None
+        } else {
+            Some(format!(
+                "The uninstall finished but `{}` still resolves. Check the installer output.",
+                spec.binary
+            ))
+        },
+        next_step: next_step_after(spec, ProviderInstallAction::Uninstall, ok, installed),
+    }
+}
+
+/// Reversed success rule for uninstalls: the binary must no longer
+/// resolve. The child's exit code is advisory only -- npm can exit
+/// cleanly after removing nothing (wrong prefix), and can warn-exit
+/// after removing the shim.
+pub(crate) fn uninstall_confirmed(installed_after: bool) -> bool {
+    !installed_after
+}
+
+/// Next setup step after a finished, cancelled, or failed install-family
+/// run. Install/update keep the historical rule (a confirmed or
+/// still-installed binary means the setup flow can move on); uninstall
+/// inverts it (still installed means ready again, gone means back to
+/// the install step).
+fn next_step_after(
+    spec: &InstallSpec,
+    action: ProviderInstallAction,
+    ok: bool,
+    installed: bool,
+) -> ProviderSetupStep {
+    match action {
+        ProviderInstallAction::Uninstall => {
+            if installed {
+                setup_step_after_install(spec.rail_id)
+            } else {
+                ProviderSetupStep::InstallCli
+            }
+        }
+        ProviderInstallAction::Update => {
+            if ok || installed {
+                setup_step_after_install(spec.rail_id)
+            } else {
+                ProviderSetupStep::InstallCli
+            }
+        }
+        ProviderInstallAction::Install => {
+            if ok {
+                setup_step_after_install(spec.rail_id)
+            } else {
+                ProviderSetupStep::InstallCli
+            }
+        }
     }
 }
 
@@ -362,7 +545,7 @@ fn tail_output(ctx: &StreamingContext) -> Option<String> {
 
 fn cancelled_response(
     spec: &InstallSpec,
-    is_update: bool,
+    action: ProviderInstallAction,
     command: String,
     ctx: &StreamingContext,
 ) -> ProviderInstallResponse {
@@ -375,17 +558,13 @@ fn cancelled_response(
         output: tail_output(ctx),
         detail: None,
         error: Some("Install cancelled.".to_string()),
-        next_step: if is_update && still_installed {
-            setup_step_after_install(spec.rail_id)
-        } else {
-            ProviderSetupStep::InstallCli
-        },
+        next_step: next_step_after(spec, action, false, still_installed),
     }
 }
 
 fn failure_response(
     spec: &InstallSpec,
-    is_update: bool,
+    action: ProviderInstallAction,
     command: Option<String>,
     message: String,
     ctx: &StreamingContext,
@@ -399,11 +578,7 @@ fn failure_response(
         output: tail_output(ctx),
         detail: None,
         error: Some(message),
-        next_step: if is_update && still_installed {
-            setup_step_after_install(spec.rail_id)
-        } else {
-            ProviderSetupStep::InstallCli
-        },
+        next_step: next_step_after(spec, action, false, still_installed),
     }
 }
 
@@ -484,11 +659,13 @@ async fn build_command(
     }
 }
 
-fn prepare_npm_command(package: &str) -> Result<PreparedCommand, RunFailure> {
+/// Resolve the daemon's npm binary and the global prefix it owns. Shared
+/// by install and uninstall so both target the exact same prefix.
+fn resolve_npm_and_prefix() -> Result<(PathBuf, PathBuf), RunFailure> {
     let Some(npm) = resolve_cli_binary("npm") else {
         return Err(RunFailure {
             command: None,
-            message: "npm was not found on the daemon's PATH, so the install cannot run here."
+            message: "npm was not found on the daemon's PATH, so this cannot run here."
                 .to_string(),
         });
     };
@@ -499,6 +676,12 @@ fn prepare_npm_command(package: &str) -> Result<PreparedCommand, RunFailure> {
             message: format!("Could not derive an install prefix from {}", npm.display()),
         });
     };
+
+    Ok((npm, prefix))
+}
+
+fn prepare_npm_command(package: &str) -> Result<PreparedCommand, RunFailure> {
+    let (npm, prefix) = resolve_npm_and_prefix()?;
 
     let display = format!(
         "{} install -g --prefix {} {}",
@@ -528,6 +711,79 @@ fn prepare_npm_command(package: &str) -> Result<PreparedCommand, RunFailure> {
         spawn_error_prefix: "Failed to run npm",
         cleanup_path: None,
     })
+}
+
+/// Argv for the wave-1 uninstall (everything after the npm binary),
+/// mirroring the install argv shape with the same quiet flags.
+pub(crate) fn npm_uninstall_args(prefix: &Path, package: &str) -> Vec<String> {
+    vec![
+        "uninstall".to_string(),
+        "-g".to_string(),
+        "--prefix".to_string(),
+        prefix.display().to_string(),
+        "--no-audit".to_string(),
+        "--no-fund".to_string(),
+        "--loglevel=error".to_string(),
+        package.to_string(),
+    ]
+}
+
+fn prepare_npm_uninstall_command(
+    npm: &Path,
+    prefix: &Path,
+    package: &str,
+) -> PreparedCommand {
+    let args = npm_uninstall_args(prefix, package);
+    let display = format!("{} {}", npm.display(), args.join(" "));
+    let mut cmd = Command::new(npm);
+    cmd.args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    PreparedCommand {
+        command: cmd,
+        display,
+        timeout_message: format!("Uninstall timed out after {}s.", INSTALL_TIMEOUT.as_secs()),
+        spawn_error_prefix: "Failed to run npm uninstall",
+        cleanup_path: None,
+    }
+}
+
+/// Whether `npm list -g --prefix <prefix> --depth=0 <package>` lists the
+/// package under this prefix. Any failure (timeout, spawn error,
+/// non-zero exit) reads as "not listed": the caller can only remove
+/// what this npm owns, and an unanswerable npm proves nothing.
+async fn npm_package_present(npm: &Path, prefix: &Path, package: &str) -> bool {
+    let listed = tokio::time::timeout(
+        Duration::from_secs(30),
+        Command::new(npm)
+            .arg("list")
+            .arg("-g")
+            .arg("--prefix")
+            .arg(prefix)
+            .arg("--depth=0")
+            .arg(package)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output(),
+    )
+    .await;
+    match listed {
+        Ok(Ok(output)) if output.status.success() => {
+            npm_list_contains(&String::from_utf8_lossy(&output.stdout), package)
+        }
+        _ => false,
+    }
+}
+
+/// Whether `npm list` output names `<package>@<version>`. The version
+/// suffix is part of the needle so a similarly named sibling package
+/// (`cline-api` for `cline`) cannot false-positive.
+pub(crate) fn npm_list_contains(output: &str, package: &str) -> bool {
+    let needle = format!("{package}@");
+    output.lines().any(|line| line.contains(&needle))
 }
 
 /// Download one installer script body. Shared by the bash and PowerShell

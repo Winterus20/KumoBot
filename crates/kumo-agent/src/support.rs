@@ -22,10 +22,17 @@ use kumo_provider::{
 use super::usage_meter::TurnUsage;
 use super::tools::{ToolRegistry, ToolSource};
 use super::{AgentError, AgentLoop, AgentResult};
+use super::mcp_surface;
 use super::tools;
 
 impl AgentLoop {
     pub(crate) async fn collect_tools_for_bot(&self, bot: &BotProfile) -> Vec<ChatToolDef> {
+        // The computer-status block is queued by the turn loop immediately
+        // before it drains (`turn_loop::execute_turn_loop`, and the external
+        // turn path), which is the single push site. This collector only
+        // assembles tools: pushing here would leave a second block queued
+        // after the drain, and consecutive pushes must never stack the same
+        // block within one drained message.
         let mut registry = ToolRegistry::new();
 
         for def in tools::builtin_tool_defs_including_fs_edit() {
@@ -71,6 +78,25 @@ impl AgentLoop {
             .and_then(|g| g.clone());
         if let Some(provider) = ext {
             for def in provider.list_tools().await {
+                // Computer-surface MCP servers (`browser-`/`computer-` ids) are
+                // advertised only when the bot's computer mode is on and the
+                // server id is in its `computer.mcp_servers` allowlist. General
+                // servers and tool names that are not MCP-shaped are untouched.
+                // The server id is parsed from the provider's exposed name
+                // (`mcp__<server_id>__<tool_name>`, see `kumo-mcp`
+                // `format_mcp_tool_name`), so the same rule as the dispatch
+                // gate in `tool_exec` decides visibility here.
+                if let Some(server_id) = mcp_surface::mcp_server_id_from_tool_name(&def.name) {
+                    if !mcp_surface::computer_surface_allowed(&bot.computer, server_id) {
+                        tracing::debug!(
+                            bot_id = %bot.id,
+                            server = %server_id,
+                            tool = %def.name,
+                            "hiding computer-surface MCP tool not allowed for this bot"
+                        );
+                        continue;
+                    }
+                }
                 if let Err(reason) = registry.insert(def, ToolSource::Mcp("mcp".to_string())) {
                     tracing::warn!(reason = %reason, "skipping MCP tool that collides");
                 }
@@ -184,12 +210,25 @@ impl AgentLoop {
         let Some(queue) = guard.get_mut(bot_id) else {
             return Vec::new();
         };
-        // The usage meter deliberately goes last so the model reads live spend after any
+        // Order invariant: ordinary updates keep queue order, the computer
+        // block sits immediately ahead of the usage meter, and the usage
+        // meter deliberately goes last so the model reads live spend after any
         // other update, and so the tail block is always the freshest meter.
-        let (mut rest, mut meters): (Vec<String>, Vec<String>) = queue
-            .drain(..)
-            .partition(|update| !is_usage_meter_block(update));
-        rest.append(&mut meters);
+        // With no computer block queued this is exactly the previous order.
+        let mut rest: Vec<String> = Vec::new();
+        let mut computers: Vec<String> = Vec::new();
+        let mut meters: Vec<String> = Vec::new();
+        for update in queue.drain(..) {
+            if is_usage_meter_block(&update) {
+                meters.push(update);
+            } else if is_computer_block(&update) {
+                computers.push(update);
+            } else {
+                rest.push(update);
+            }
+        }
+        rest.extend(computers);
+        rest.extend(meters);
         rest
     }
 
@@ -227,6 +266,12 @@ impl AgentLoop {
 pub(crate) fn is_usage_meter_block(text: &str) -> bool {
     text.trim_start()
         .starts_with("<system-update type=\"usage_meter\">")
+}
+
+/// True when a queued system update is a computer-status block (and so may be replaced).
+pub(crate) fn is_computer_block(text: &str) -> bool {
+    text.trim_start()
+        .starts_with("<system-update type=\"computer\">")
 }
 
 /// Hook payload shape for turn usage. Plain JSON so Luau meters need no `kumo-proto` change.

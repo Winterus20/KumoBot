@@ -143,6 +143,14 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
   varsayılanının geçerli olduğunu söyler. Kurulum sürerken çıktı varsayılan
   kapalıdır (son satır görünür); bekleyen cihaz girişinde kod karosu ve
   kopyala ikonu sola dayalıdır, yoklama otomatik akar.
+- Kaldırma ve profil dürüstlüğü (2026-12-12): kurulu CLI, detay panelinde
+  ortak blokta "CLI kaldır" ile iki aşamalı onayla kaldırılır (komut ve
+  "giriş/ayar dosyaları silinmez" cümlesi onayda durur); bot panelinde izole
+  CLI profili yalnız destekleyen presetlerde seçilebilir, desteklenmeyenlerde
+  not görünür, sandbox anahtarı yalnız etkili olduğu presetlerde açıktır.
+- Composer token çipi son tur kullanımından beslenir (bot başına son
+  TurnCompleted raporu); veri yokken gizlidir, toplamlar son tur gibi
+  gösterilmez.
 - Dürüst placeholder: olmayan ekran sahte işlevsel gösterilmez (spec 3.1).
 - Bağlantı durumu: nokta tek başına anlam taşımaz; aynı bilgi ince durum
   şeridinde metinle de söylenir.

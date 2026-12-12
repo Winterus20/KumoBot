@@ -119,6 +119,8 @@ pub async fn bootstrap_state(
         &opts.workspace_dir,
         db.clone(),
     )
+    // Roots isolated ACP profiles at <data_dir>/profiles/<bot>/<preset>/.
+    .with_data_dir(opts.data_dir.clone())
     .with_mcp_manager(Arc::new(mcp_manager.clone()));
 
     let agent_config = opts.agent_config();

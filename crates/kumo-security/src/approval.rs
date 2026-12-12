@@ -145,20 +145,17 @@ impl ApprovalGate {
     /// so no approval prompt is needed.
     ///
     /// Resolution mirrors the store precedence (chat-scoped, then bot-scoped
-    /// `always`, then global `always`). A policy without a pattern permits
-    /// every candidate; a patterned policy permits only candidates starting
-    /// with the stored prefix (the same semantics the native tool gate uses
-    /// for command/path arguments). Store errors fail closed (`false`): the
-    /// caller falls back to prompting instead of silently allowing.
+    /// `always`, then global `always`). Matching is [`pattern_matches`], the
+    /// single prefix rule shared with the native tool gate (`kumo-agent`), so
+    /// a recorded grant and the matching check cannot drift apart. Store
+    /// errors fail closed (`false`): the caller falls back to prompting
+    /// instead of silently allowing.
     pub async fn tool_policy_allows(&self, bot_id: &str, tool_name: &str, pattern: &str) -> bool {
         let policy = match self.db.find_tool_policy(Some(bot_id), tool_name).await {
             Ok(Some(policy)) => policy,
             _ => return false,
         };
-        match policy.pattern.as_deref() {
-            None => true,
-            Some(needle) => !needle.is_empty() && pattern.starts_with(needle),
-        }
+        pattern_matches(policy.pattern.as_deref(), pattern)
     }
 
     /// Records a durable bot-scoped `always` grant for `(tool_name, pattern)`.
@@ -263,6 +260,85 @@ impl ApprovalGate {
     }
 }
 
+/// The candidate a stored policy pattern is matched against: the `command`
+/// argument when present (shell tools), else the `path` argument (file
+/// tools), else empty. Recording derives the pattern from this same
+/// candidate, so a grant and the matching check can never disagree about
+/// which argument carries the prefix.
+pub fn policy_candidate(args: &serde_json::Value) -> &str {
+    args.get("command")
+        .or_else(|| args.get("path"))
+        .and_then(|v| v.as_str())
+        .unwrap_or_default()
+}
+
+/// The one prefix rule shared by the native tool gate (`kumo-agent`) and the
+/// server-side grant recording: a patternless policy permits everything, an
+/// empty stored pattern never matches (fail closed), and a patterned policy
+/// permits only candidates carrying its prefix.
+pub fn pattern_matches(pattern: Option<&str>, candidate: &str) -> bool {
+    match pattern {
+        None => true,
+        Some("") => false,
+        Some(needle) => candidate.starts_with(needle),
+    }
+}
+
+/// Derives the durable `(tool_name, pattern)` identity for an approval
+/// request: the single source of the "allow always" recording rule, shared by
+/// the server decide handler and the agent tool gate so the recorded pattern
+/// is exactly the candidate [`pattern_matches`] checks future calls against.
+///
+/// The pattern is the approved `command` (else `path`) argument, stored
+/// verbatim: prefix matching then admits only future candidates carrying that
+/// approved string as a prefix. The tool name comes from an explicit
+/// `tool_name`/`tool` payload field when present (generic payloads), else from
+/// the approval kind — `ShellExec` prompts are `shell_exec`, and `FsWrite`
+/// prompts split into `fs_write`/`fs_edit` by the summary prefix the tool
+/// dispatcher produces ("Write file '…'" / "Edit file '…'").
+///
+/// `ComputerAction` is a hard no-grant class in this slice: screen control
+/// never becomes "always" here (a later phase owns that gate), even when its
+/// payload carries an explicit tool name and a path/command candidate.
+/// Payloads without a `command`/`path` candidate (e.g. ACP permission params,
+/// whose bridge records its own title-scoped policy) yield `None`.
+pub fn tool_policy_identity_for_approval(
+    approval: &ApprovalRequest,
+) -> Option<(String, String)> {
+    if approval.kind == ApprovalKind::ComputerAction {
+        return None;
+    }
+    let candidate = policy_candidate(&approval.payload);
+    if candidate.trim().is_empty() {
+        return None;
+    }
+    let tool_name = approval
+        .payload
+        .get("tool_name")
+        .or_else(|| approval.payload.get("tool"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| match approval.kind {
+            ApprovalKind::ShellExec => Some("shell_exec".to_string()),
+            ApprovalKind::FsWrite => Some(
+                if approval.summary.starts_with("Edit file '") {
+                    "fs_edit"
+                } else {
+                    "fs_write"
+                }
+                .to_string(),
+            ),
+            // No kind-level tool name: these kinds derive only from an
+            // explicit payload tool field (handled above), never guessed.
+            ApprovalKind::PluginPermission
+            | ApprovalKind::Custom
+            | ApprovalKind::ComputerAction => None,
+        })?;
+    Some((tool_name, candidate.to_string()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,4 +379,124 @@ mod tests {
         assert!(gate.tool_policy_allows("bot_1", "read", "Reading any file").await);
         assert!(!gate.tool_policy_allows("bot_1", "write", "Reading any file").await);
     }
+
+    fn approval_request(
+        kind: ApprovalKind,
+        summary: &str,
+        payload: serde_json::Value,
+    ) -> ApprovalRequest {
+        ApprovalRequest {
+            id: "apr_test".to_string(),
+            bot_id: Some("bot_1".to_string()),
+            kind,
+            summary: summary.to_string(),
+            payload,
+            status: ApprovalStatus::Pending,
+            decided_by: None,
+            decided_at: None,
+            created_at: "2026-12-12T00:00:00Z".to_string(),
+        }
+    }
+
+    #[test]
+    fn candidate_prefers_command_then_path() {
+        assert_eq!(
+            policy_candidate(&serde_json::json!({ "command": "cargo test", "path": "src/main.rs" })),
+            "cargo test"
+        );
+        assert_eq!(
+            policy_candidate(&serde_json::json!({ "path": "src/main.rs" })),
+            "src/main.rs"
+        );
+        assert_eq!(policy_candidate(&serde_json::json!({ "content": "x" })), "");
+    }
+
+    #[test]
+    fn shared_pattern_rule_is_prefix_and_fails_closed_on_empty() {
+        // A patternless policy permits everything; an empty stored pattern
+        // never becomes a match-everything shortcut.
+        assert!(pattern_matches(None, "cargo test"));
+        assert!(!pattern_matches(Some(""), "cargo test"));
+        assert!(pattern_matches(Some("cargo test"), "cargo test --release"));
+        assert!(!pattern_matches(Some("cargo build"), "cargo test"));
+    }
+
+    #[test]
+    fn identity_maps_shell_and_file_tools_to_the_agent_tool_names() {
+        let shell = approval_request(
+            ApprovalKind::ShellExec,
+            "Run shell command: cargo test",
+            serde_json::json!({ "command": "cargo test" }),
+        );
+        assert_eq!(
+            tool_policy_identity_for_approval(&shell),
+            Some(("shell_exec".to_string(), "cargo test".to_string()))
+        );
+
+        let write = approval_request(
+            ApprovalKind::FsWrite,
+            "Write file 'src/main.rs'",
+            serde_json::json!({ "path": "src/main.rs", "content": "fn main() {}" }),
+        );
+        assert_eq!(
+            tool_policy_identity_for_approval(&write),
+            Some(("fs_write".to_string(), "src/main.rs".to_string()))
+        );
+
+        let edit = approval_request(
+            ApprovalKind::FsWrite,
+            "Edit file 'src/main.rs'",
+            serde_json::json!({ "path": "src/main.rs", "old_text": "a", "new_text": "b" }),
+        );
+        assert_eq!(
+            tool_policy_identity_for_approval(&edit),
+            Some(("fs_edit".to_string(), "src/main.rs".to_string()))
+        );
+    }
+
+    #[test]
+    fn computer_actions_never_derive_a_durable_identity() {
+        // Hard no-grant class: even an explicit tool name plus a path
+        // candidate must not become a durable "always" policy.
+        let apr = approval_request(
+            ApprovalKind::ComputerAction,
+            "Click on the browser window",
+            serde_json::json!({ "tool_name": "computer_click", "path": "apps/x" }),
+        );
+        assert_eq!(tool_policy_identity_for_approval(&apr), None);
+    }
+
+    #[test]
+    fn identity_is_none_without_a_usable_candidate_or_tool_source() {
+        // switch_model-style payload: neither command nor path.
+        let custom = approval_request(
+            ApprovalKind::Custom,
+            "Switch model route",
+            serde_json::json!({ "rail_id": "r", "model": "m" }),
+        );
+        assert_eq!(tool_policy_identity_for_approval(&custom), None);
+
+        // Blank candidates never become a (match-everything) pattern.
+        let blank = approval_request(
+            ApprovalKind::ShellExec,
+            "Run shell command: ",
+            serde_json::json!({ "command": "  " }),
+        );
+        assert_eq!(tool_policy_identity_for_approval(&blank), None);
+    }
+
+    #[test]
+    fn recorded_identity_roundtrips_through_the_shared_match_rule() {
+        let apr = approval_request(
+            ApprovalKind::ShellExec,
+            "Run shell command: cargo test",
+            serde_json::json!({ "command": "cargo test" }),
+        );
+        let (_tool, pattern) =
+            tool_policy_identity_for_approval(&apr).expect("identity");
+        assert!(pattern_matches(Some(&pattern), "cargo test"));
+        assert!(pattern_matches(Some(&pattern), "cargo test --release"));
+        assert!(!pattern_matches(Some(&pattern), "cargo build"));
+    }
 }
+

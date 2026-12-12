@@ -4,6 +4,8 @@
 
 use super::*;
 
+use kumo_proto::ComputerConfig;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionStatus {
     Connecting,
@@ -603,7 +605,17 @@ pub struct BotEditState {
     pub acp_args_text: String,
     pub acp_agent: String,
     pub acp_effort: String,
-    pub acp_sandbox: bool,
+    /// Tri-state on purpose (capability defaults live server-side):
+    /// `None` = unset, "provider default applies" — it must round-trip
+    /// as `None`, never persist as `Some(false)`. For Codex a persisted
+    /// `Some(false)` would be read as an explicit sandbox-off choice
+    /// (danger-full-access) instead of the workspace-write default; a
+    /// full-access posture only ever follows an explicit user toggle.
+    pub acp_sandbox: Option<bool>,
+    /// Tri-state on purpose, same rule as `acp_sandbox`: `None` =
+    /// unset (the shared machine-wide CLI profile applies), `Some(true)`
+    /// = this bot's isolated profile directory.
+    pub acp_isolated_profile: Option<bool>,
     pub working_dir: String,
     pub advanced_open: bool,
     pub focused_field: Option<String>,
@@ -613,6 +625,18 @@ pub struct BotEditState {
     pub bot_pending_field: Option<String>,
     pub bot_pending_deadline: Option<Instant>,
     pub bot_id: Option<String>,
+    /// Computer ("Bilgisayar") draft: the section's chips/switches read
+    /// this copy, never the profile, so a server echo cannot rewind an
+    /// in-flight pick (same role the provider_config draft has). Seeded
+    /// by sync_bot_edit; every pick commits immediately (no text field,
+    /// so nothing debounces).
+    pub computer: ComputerConfig,
+    /// Pre-commit ComputerConfig snapshot. Commit_computer_config stores
+    /// the draft value here, and a BotUpdateFailed for the "computer"
+    /// key restores it: a rejected pick must not keep looking saved.
+    /// Survives same-bot syncs while the commit is pending and is
+    /// dropped by the next sync once it is not.
+    pub computer_rollback: Option<ComputerConfig>,
 }
 
 impl Default for BotEditState {
@@ -632,7 +656,8 @@ impl Default for BotEditState {
             acp_args_text: String::new(),
             acp_agent: String::new(),
             acp_effort: String::new(),
-            acp_sandbox: false,
+            acp_sandbox: None,
+            acp_isolated_profile: None,
             working_dir: String::new(),
             advanced_open: false,
             focused_field: None,
@@ -642,6 +667,8 @@ impl Default for BotEditState {
             bot_pending_field: None,
             bot_pending_deadline: None,
             bot_id: None,
+            computer: ComputerConfig::default(),
+            computer_rollback: None,
         }
     }
 }
@@ -702,6 +729,31 @@ pub struct ProviderInstallJobView {
     pub tail: String,
     pub action: ProviderInstallAction,
     pub started_at: Instant,
+}
+
+/// Last reported token usage of one bot's most recent turn, stored per
+/// bot in `AppState::last_turn_usage` and read by the composer token
+/// chip. `input` is the UNCACHED input bucket, not total prompt tokens:
+/// the provider layer splits a payload into `uncached_input` /
+/// `cache_read` / `cache_write` / `output` exactly once (Anthropic's
+/// `input_tokens` excludes cache, so uncached is the raw count;
+/// OpenAI-compatible `prompt_tokens` includes cache reads, so uncached
+/// is `prompt_tokens - cached_tokens`). Total input is therefore
+/// `input + cache_read + cache_write` when both cache axes are known —
+/// feeding a total into `input` alongside cache figures would
+/// double-count on the chip. `cache_read` / `cache_write` are each
+/// `Option` because that axis can be genuinely unknown (e.g.
+/// OpenAI-compatible APIs report no separate cache writes): unknown
+/// renders as "—", never as a fabricated 0. `estimated` mirrors the
+/// usage meter: true means the counts were derived locally rather than
+/// provider-reported.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LastTurnUsage {
+    pub input: u64,
+    pub cache_read: Option<u64>,
+    pub cache_write: Option<u64>,
+    pub estimated: bool,
+    pub output: u64,
 }
 
 /// Visibility chip of a provider card: which slice of the allowlist the

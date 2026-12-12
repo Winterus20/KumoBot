@@ -110,7 +110,7 @@ Sonuç: **Kapalı / Tarayıcı / Bilgisayarım / Sanal Makine** — dört seçen
 - Eylem sınıfları: gönder/sil/paylaş/yayınla/öde her zaman sorar, **always almaz**; kimlik değiştirme bot'a hiç verilmez. Tanıma eylem adı/etkisi üzerinden (içerikten değil), etiketli ikon kaçağına karşı düşük güven adımlarında doğrulama görüntüsü + extra-vigilant ayarı.
 - Always kapsamı: bot + araç + **aynı yer/hesap** tuple'ı (OpenBot deseni); mevcut sunucu kayıt boşluğu Faz 0'da kapanır.
 - Provenance: ekran/e-posta/web içeriği `<system-update>` ile untrusted observation olarak işaretlenir, asla yetkilendirme sayılmaz; bilgisayar durumu tail'e eklenir (system öneki bozulmaz), native + harici iki yola da bağlanır (iki-yol dersi).
-- Varsayılan bilinçli seçim: **Kapalı + her sefer sor.** MausBot'un yeni botlarda Full access varsayılanı kendi bilgisayar modu için reddedilir (gerekçe rapora yazılır).
+- **Varsayılan izin seviyesi: Rahat (kullanıcı kararı, 2026-12-12).** Bot rahatça çalışır, kullanıcı sonradan sıkar: sıradan eylemler (okuma, gezinme, olağan işler) sormadan yürür. Sert sınıflar her seviyede korunur — gönder/sil/paylaş/yayınla/öde sorar, kimlik değiştirme devreder, hiçbiri `always` almaz. Seviyeler bot başına: **Rahat** (varsayılan) / **Sor** (eylem başına sor) / **Sıkı** (yalnız izinliler, kalanı sor/devret). Rahat varsayılanın bedeli prompt-injection etki alanının büyümesidir; hafifleticiler provenance kuralı, sert sınıflar, karar günlüğü ve Devral düğmesidir. Mod seçiminin kendisi (hangi bilgisayar) bot kurulumunda kullanıcının seçimidir; rahatlık izin seviyesindedir, bilgisayar modu kendiliğinden açılmaz.
 - Karar günlüğü tek noktada (kumod); kim, hangi onayla, hangi eylemi yaptı okunabilir.
 
 ### CAPTCHA politikası (kullanıcı kararı revizyonu, 2026-12-12)
@@ -139,18 +139,18 @@ Kademeli politika:
 | **0 — Temizlik** | Kirli ağaç commit kararı, ADR-0006'yı dala al, v15/v17 belge düzeltmesi, always-policy sunucu boşluğunu kapat | `git status` temiz; "her zaman ver" politikası gerçekten yazılır ve sonraki turda sorulmadan geçtiği görülür |
 | **A — Tarayıcı modu** | Bot bilgisayarı ayarı (v18), bot paneli switch'leri, bot başına MCP kapsamı, `<system-update type="computer">` iki yola | Bot formu doldurur; gönder'de kart çıkar; modu kapalı bot araçları hiç görmez |
 | **B — Kapı + native araçlar** | Bilgisayar eylem türü, uygulama katmanları, always yasağı sınıfları, kalıcı oturum (profil bağlaması), tıklama doğrulama görüntüsü | Yanlış pencere hedefi execution anında tazelenir/reddedilir; başkası adına gelen talimat yetki sayılmaz |
-| **C — Bilgisayar modu** | cua-driver spike sonucu, Windows sürücü, overlay imleç + panel işaretçisi, ekran altı orta Devral düğmesi + devralma kilidi, fail-closed kapılar (sürücü yoksa mod "neden yok" sebebiyle görünür) | Kullanıcı fareyi kaparsa bot durur; bırakınca taze görüntüyle sürer; Linux Wayland'da mod başlamaz ve sebebi söylenir |
+| **C — Bilgisayar modu** | cua-driver spike sonucu (onaylandı), Windows sürücü, overlay imleç + panel işaretçisi, ekran altı orta Devral düğmesi + devralma kilidi, fail-closed kapılar (sürücü yoksa mod "neden yok" sebebiyle görünür) | Kullanıcı fareyi kaparsa bot durur; bırakınca taze görüntüyle sürer; Linux Wayland'da mod başlamaz ve sebebi söylenir |
 | **D — Sanal makine modu** | Bot başına konteyner, kalıcı disk, ağ alan adı filtresi, boşta uyku/uyanma, supervisor; görsel girdi yolu | Bot kardeş klasörü okuyamaz; uyuyan makine işi kaldığı yerden sürdürür |
 | **E — Sonra** | VPS/bulut yerleşimi, göster→parametreli rutin (AWM, kişisel veri ayıklama + review + güvenli test), ikinci modelle otomatik inceleme | Gösterilen akış değerler ayıklanarak rutine döner; rutin testi gerçek iş yapar uyarısı görünür |
 
 Ölçüm: her faz adım bütçesiyle raporlanır (15/50 ayrı), kısmi başarı checkpoint'lerle; kendi mini görev setimiz parametrik varyasyonlarla (tek seed'e güvenilmez). Beklenti dürüstlüğü: kısa-net görevler güçlü, uzun çok-uygulamalı işler zayıf+pahalı.
 
-### Onay bekleyen kalemler (`Ask first`)
+### Kullanıcı onayları (2026-12-12, `Ask first` kalemleri kapatıldı)
 
-1. cua-driver'ı sidecar ikili olarak sınama (harici bağımlılık) — spike kararı.
-2. Faz D'de yeni crate (`kumo-computer` benzeri supervisor) — ilk fazlarda gerekmez.
-3. `ComputerAction` proto değişikliği additive olsa da frozen contract + ts-rs regen + feature branch ister.
-4. Varsayılan izin katı mı gevşek mi — kapalı+sor önerisi raporda gerekçeli; gevşetme bilinçli karar olarak yazılır.
+1. **cua-driver'ı sidecar ikili olarak sınama: onaylandı.** Faz C spike'ı pinlenmiş sürüm + checksum doğrulamasıyla koşulur; Windows overlay/focus davranışı ölçülür. Kalıcı pin kararı spike raporundaki kanıta göre verilir (bu, sınama onayının kendisidir, ayrı kapı değildir).
+2. **Faz D'de yeni crate (`kumo-computer` benzeri supervisor): onaylandı.** İlke olarak onaylıdır; ilk fazlarda crate açılmaz, D fazında kurulur.
+3. **Varsayılan izin seviyesi Rahat: onaylandı.** Tanım yukarıdaki "Varsayılan izin seviyesi" maddesindedir. Kullanıcı sonradan bot başına Sor/Sıkı seviyesine sıkabilir.
+4. Kalan tek sözleşme adımı süreç gereğidir, ayrı onay kalemi değildir: `ComputerAction` proto değişikliği additive olsa da frozen contract + ts-rs regen + feature branch ister; uygulama fazında olağan süreçle yapılır.
 
 ## Doğrulanmamış Noktalar
 

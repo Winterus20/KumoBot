@@ -350,6 +350,8 @@ impl AppState {
             providers_selected: None,
             providers_install_output_open: HashSet::new(),
             provider_logout_confirm: None,
+            provider_uninstall_confirm: None,
+            last_turn_usage: HashMap::new(),
             provider_busy: HashMap::new(),
             provider_errors: HashMap::new(),
             provider_test_results: HashMap::new(),

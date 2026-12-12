@@ -320,6 +320,107 @@ pub(super) fn provider_section(s: &AppState, kit: &Kit, theme: &UiTheme, bot_id:
     out
 }
 
+/// How far a preset carries the isolated CLI profile: full separate
+/// directory, a partial separation the CLI may only partly honor, or
+/// no support at all (the panel then speaks the honest note instead
+/// of silently staying on the shared profile).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AcpIsolatedProfileSupport {
+    Supported,
+    Partial,
+    Unsupported,
+}
+
+fn acp_isolated_profile_support(preset: Option<AcpPreset>) -> AcpIsolatedProfileSupport {
+    match preset {
+        Some(AcpPreset::Antigravity) | Some(AcpPreset::Custom) => {
+            AcpIsolatedProfileSupport::Unsupported
+        }
+        Some(AcpPreset::CommandCode) | Some(AcpPreset::Cursor) => {
+            AcpIsolatedProfileSupport::Partial
+        }
+        _ => AcpIsolatedProfileSupport::Supported,
+    }
+}
+
+/// Sandbox only bites on Antigravity inside the ACP block (the Codex
+/// rail has no sandbox switch in this panel; its posture comes from
+/// the unset default — see BotEditState::acp_sandbox). Every other
+/// preset renders the switch disabled with the reason beside it: the
+/// picker rows already use visible-with-reason for unavailable
+/// providers, and a switch that silently hid would leave a stored
+/// `Some(true)` unexplained.
+fn acp_sandbox_effective(preset: Option<AcpPreset>) -> bool {
+    preset == Some(AcpPreset::Antigravity)
+}
+
+/// "CLI profili" segmented field (Paylaşılan / İzole), sitting beside
+/// "Çalışma dizini": shared is this machine's sign-in and settings,
+/// isolated is a per-bot directory that starts with no sign-in. The
+/// unsupported presets get the honest note in place of the chips;
+/// picking isolated always carries its one consequence line.
+fn cli_profile_field(s: &AppState, theme: &UiTheme) -> El {
+    let support = acp_isolated_profile_support(s.bot_edit.acp_preset);
+    let mut out = col()
+        .key("bot-acp-profile-field")
+        .w_full()
+        .gap(6.0)
+        .child(field_label("CLI profili", theme));
+    match support {
+        AcpIsolatedProfileSupport::Unsupported => {
+            out = out.child(
+                text("Bu sağlayıcıda izole profil desteklenmiyor")
+                    .font(ts::LABEL)
+                    .color(theme.text_secondary)
+                    .wrap(),
+            );
+        }
+        _ => {
+            let isolated = s.bot_edit.acp_isolated_profile == Some(true);
+            let mut seg = row().key("bot-acp-profile-row").w_full().gap(6.0);
+            seg = seg
+                .child(chip(
+                    "bot-acp-profile-shared".to_string(),
+                    "Paylaşılan",
+                    !isolated,
+                    theme,
+                    |st: &mut AppState| {
+                        st.bot_edit.acp_isolated_profile = Some(false);
+                        st.commit_provider_config();
+                    },
+                ))
+                .child(chip(
+                    "bot-acp-profile-isolated".to_string(),
+                    "İzole",
+                    isolated,
+                    theme,
+                    |st: &mut AppState| {
+                        st.bot_edit.acp_isolated_profile = Some(true);
+                        st.commit_provider_config();
+                    },
+                ));
+            out = out.child(seg);
+            if isolated {
+                let note = match support {
+                    AcpIsolatedProfileSupport::Partial => {
+                        "Bu sağlayıcıda izole profil kısmen destekleniyor olabilir; ayrım tam olmayabilir."
+                    }
+                    _ => {
+                        "Bu bot, CLI'ın küresel ayarlarını ve geçmişini görmez; ilk kullanımda ayrı giriş gerekir."
+                    }
+                };
+                out = out.child(
+                    text(note)
+                        .font(ts::LABEL)
+                        .color(theme.text_secondary)
+                        .wrap(),
+                );
+            }
+        }
+    }
+    out
+}
+
 pub(super) fn advanced_section(s: &AppState, kit: &Kit, theme: &UiTheme, bot_id: &str) -> El {
     let open = s.bot_edit.advanced_open;
     let mut out = col()
@@ -453,15 +554,24 @@ pub(super) fn advanced_section(s: &AppState, kit: &Kit, theme: &UiTheme, bot_id:
         ));
         out = out.child(text_field(s, kit, theme, bot_id, "acp_agent", "Ajan", "örn. build"));
         out = out.child(text_field(s, kit, theme, bot_id, "acp_effort", "Efor", "örn. high"));
+        let sandbox_effective = acp_sandbox_effective(s.bot_edit.acp_preset);
+        let sandbox_desc = if sandbox_effective {
+            "ACP ajanı kum havuzunda çalışır."
+        } else {
+            "Bu sağlayıcıda kum havuzu etkili değil; yalnızca Antigravity ve Codex'te çalışır."
+        };
         out = out.child(switch_row(
             "bot-acp-sandbox",
             "Kum havuzu (sandbox)",
-            "ACP ajanı kum havuzunda çalışır.",
-            SwitchRowState { checked: s.bot_edit.acp_sandbox, disabled: false },
+            sandbox_desc,
+            SwitchRowState {
+                checked: s.bot_edit.acp_sandbox.unwrap_or(false),
+                disabled: !sandbox_effective,
+            },
             kit,
             theme,
             |st: &mut AppState| {
-                st.bot_edit.acp_sandbox = !st.bot_edit.acp_sandbox;
+                st.bot_edit.acp_sandbox = Some(!st.bot_edit.acp_sandbox.unwrap_or(false));
                 st.commit_provider_config();
             },
         ));
@@ -474,6 +584,7 @@ pub(super) fn advanced_section(s: &AppState, kit: &Kit, theme: &UiTheme, bot_id:
             "Çalışma dizini",
             "örn. C:\\projeler\\demo",
         ));
+        out = out.child(cli_profile_field(s, theme));
     }
 
     if !any {
@@ -484,4 +595,67 @@ pub(super) fn advanced_section(s: &AppState, kit: &Kit, theme: &UiTheme, bot_id:
         );
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn isolated_profile_support_matrix() {
+        use AcpIsolatedProfileSupport::{Partial, Supported, Unsupported};
+        // Full separation.
+        for preset in [
+            Some(AcpPreset::OpenCode),
+            Some(AcpPreset::Cline),
+            Some(AcpPreset::ClaudeCode),
+            Some(AcpPreset::KiloCode),
+            Some(AcpPreset::Grok),
+            None,
+        ] {
+            assert_eq!(
+                acp_isolated_profile_support(preset),
+                Supported,
+                "{preset:?} carries the isolated profile"
+            );
+        }
+        // Partial: the CLI may only partly honor the separation.
+        for preset in [Some(AcpPreset::CommandCode), Some(AcpPreset::Cursor)] {
+            assert_eq!(
+                acp_isolated_profile_support(preset),
+                Partial,
+                "{preset:?} carries the isolated profile only in part"
+            );
+        }
+        // No support: the panel shows the honest note, never a silent
+        // shared profile.
+        for preset in [Some(AcpPreset::Antigravity), Some(AcpPreset::Custom)] {
+            assert_eq!(
+                acp_isolated_profile_support(preset),
+                Unsupported,
+                "{preset:?} has no isolated profile"
+            );
+        }
+    }
+
+    #[test]
+    fn sandbox_is_effective_only_on_antigravity() {
+        assert!(acp_sandbox_effective(Some(AcpPreset::Antigravity)));
+        for preset in [
+            Some(AcpPreset::OpenCode),
+            Some(AcpPreset::CommandCode),
+            Some(AcpPreset::Cline),
+            Some(AcpPreset::ClaudeCode),
+            Some(AcpPreset::KiloCode),
+            Some(AcpPreset::Grok),
+            Some(AcpPreset::Cursor),
+            Some(AcpPreset::Custom),
+            None,
+        ] {
+            assert!(
+                !acp_sandbox_effective(preset),
+                "{preset:?} renders the sandbox switch disabled with its reason"
+            );
+        }
+    }
 }

@@ -53,6 +53,7 @@ pub(crate) async fn handle_bots(
                     None
                 };
             let req = CreateBotRequest {
+                computer: None,
                 name,
                 role: Some(role.into()),
                 provider: provider.into(),

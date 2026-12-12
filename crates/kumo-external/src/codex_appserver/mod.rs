@@ -320,7 +320,15 @@ impl CodexAppServerManager {
         // The user's acp_sandbox setting is honoured here too (MINOR-6):
         // explicitly off maps to 'danger-full-access' (verified SandboxMode
         // kebab-case enum in openai/codex shared.rs); default stays
-        // 'workspace-write', mirroring the enabled-sandbox ACP preset).
+        // 'workspace-write', mirroring the enabled-sandbox ACP preset value.
+        // NOTE (panel-semantics mismatch, flagged 2026-12-12): this mapping
+        // treats None (unset) and Some(true) alike as sandbox ON — only an
+        // explicit Some(false) disables it. The provider panel presents
+        // acp_sandbox with the opposite default reading, so an untouched
+        // toggle looks like "sandbox off" while Codex actually runs
+        // sandboxed. The UI lane owns fixing the panel default/semantics;
+        // this backend mapping is intentionally UNCHANGED here so existing
+        // bots keep their current sandbox mode.
         let sandbox = match bot.provider_config.as_ref().and_then(|c| c.acp_sandbox) {
             Some(false) => "danger-full-access",
             _ => "workspace-write",

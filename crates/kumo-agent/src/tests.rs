@@ -2,7 +2,7 @@
     use serde_json::json;
     use async_trait::async_trait;
     use kumo_memory::MemoryConfig;
-    use kumo_proto::{ApprovalDecision, CreateBotRequest, DecideApprovalRequest};
+    use kumo_proto::{ApprovalDecision, ComputerConfig, ComputerMode, CreateBotRequest, DecideApprovalRequest};
     use kumo_provider::{MockProvider, MockTurn, NormalizedUsage};
 
     struct AgentTestEnv {
@@ -66,6 +66,7 @@
                     enabled_plugins: Some(Vec::new()),
                     max_delegation_depth: Some(3),
                     appearance: None,
+                    computer: None,
                 })
                 .await
                 .unwrap();
@@ -338,6 +339,34 @@
         }
     }
 
+    /// Exposes namespaced MCP tool names (`mcp__<server>__<tool>`) so the
+    /// computer-surface advertise filter and the dispatch gate can be
+    /// exercised with the real provider naming scheme (`kumo-mcp`).
+    struct SurfaceExternalTools {
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl ExternalToolProvider for SurfaceExternalTools {
+        async fn list_tools(&self) -> Vec<ChatToolDef> {
+            let def = |name: &str| ChatToolDef {
+                name: name.into(),
+                description: format!("surface tool {name}"),
+                input_schema: json!({ "type": "object", "properties": {} }),
+            };
+            vec![
+                def("mcp__browser-b1__navigate"),
+                def("mcp__computer-b1__click"),
+                def("mcp__github__create_issue"),
+            ]
+        }
+
+        async fn call_tool(&self, name: &str, _args: serde_json::Value) -> anyhow::Result<String> {
+            self.calls.lock().unwrap().push(name.to_string());
+            Ok(format!("surface:{name}"))
+        }
+    }
+
     #[tokio::test]
     async fn agent_loop_cancels_active_streaming_turn_cleanly() {
         let env = AgentTestEnv::new("cancel", AgentConfig::default()).await;
@@ -555,6 +584,57 @@
     }
 
     #[tokio::test]
+    async fn turn_completed_event_carries_reported_usage() {
+        let env = AgentTestEnv::new("turn_completed_usage", AgentConfig::default()).await;
+        let mock = MockProvider::from_turns([MockTurn::text("hello usage")]);
+        env.agent
+            .register_provider(&env.primary_bot.id, Arc::new(mock));
+
+        env.agent.run_turn(&env.bot_id, "Say hello").await.unwrap();
+
+        let events = env.db.events_since(0, None).await.unwrap();
+        let usages: Vec<_> = events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::TurnCompleted { usage, .. } => Some(usage.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(usages.len(), 1, "exactly one completion event");
+        let usage = usages[0].as_ref().expect("native turn reports its usage");
+        // MockTurn::text reports prompt=10 and completion=char count, no cache.
+        assert_eq!(usage.uncached_input, 10);
+        assert_eq!(usage.output, 11);
+        assert_eq!(usage.cache_read, Some(0));
+        assert_eq!(usage.cache_write, Some(0));
+        assert!(!usage.estimated);
+    }
+
+    #[tokio::test]
+    async fn turn_completed_event_carries_estimated_usage_for_silent_provider() {
+        let env = AgentTestEnv::new(
+            "turn_completed_usage_est",
+            AgentConfig::default(),
+        )
+        .await;
+        env.agent
+            .register_provider(&env.primary_bot.id, Arc::new(ZeroUsageProvider));
+
+        env.agent.run_turn(&env.bot_id, "Hi").await.unwrap();
+
+        let events = env.db.events_since(0, None).await.unwrap();
+        let usage = events.iter().find_map(|e| match &e.kind {
+            EventKind::TurnCompleted { usage, .. } => Some(usage.clone()),
+            _ => None,
+        });
+        let usage = usage.expect("a completion event");
+        let usage = usage.expect("estimated buckets still ride the event");
+        assert!(usage.estimated);
+        assert!(usage.uncached_input > 0, "got: {usage:?}");
+        assert!(usage.output > 0, "got: {usage:?}");
+    }
+
+    #[tokio::test]
     async fn cache_write_tokens_survive_into_the_bot_meter_line() {
         // Regression: cache writes are billed at 1.25x base input, so dropping them at
         // persistence silently undercounts every Anthropic bot chat that warms a cache.
@@ -690,6 +770,252 @@
             ..turn
         };
         assert_eq!(turn_usage_json(&unpriced)["est_cost_usd"], json!(null));
+    }
+
+    #[tokio::test]
+    async fn native_first_call_includes_computer_status_before_usage_meter() {
+        let env = AgentTestEnv::new("computer_status_first_call", AgentConfig::default()).await;
+        env.db
+            .update_bot(
+                &env.primary_bot.id,
+                kumo_proto::UpdateBotRequest {
+                    computer: Some(ComputerConfig {
+                        mode: ComputerMode::Browser,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let mock = Arc::new(MockProvider::from_turns([
+            MockTurn::tool_call("c1", "fs_read", json!({ "path": "missing.txt" })),
+            MockTurn::text("done"),
+        ]));
+        env.agent
+            .register_provider(&env.primary_bot.id, mock.clone());
+
+        env.agent.run_turn(&env.bot_id, "Read it").await.unwrap();
+
+        let recorded = mock.recorded_requests();
+        assert_eq!(recorded.len(), 2);
+        let expected = "<system-update type=\"computer\">mode=browser permission=rahat \
+             profile=isolated captcha=try</system-update>";
+
+        // Regression: the cold first call must already carry the block (the
+        // push used to happen in `collect_tools_for_bot`, after the drain).
+        let first_computers: Vec<usize> = recorded[0]
+            .messages
+            .iter()
+            .enumerate()
+            .filter(|(_, m)| m.content.contains("type=\"computer\""))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            first_computers.len(),
+            1,
+            "first request must carry exactly one computer block: {:?}",
+            recorded[0].messages
+        );
+        assert!(
+            recorded[0].messages[first_computers[0]].content.contains(expected),
+            "unexpected first-call block: {}",
+            recorded[0].messages[first_computers[0]].content
+        );
+
+        // Second call: the computer block sits immediately ahead of the meter.
+        let second = &recorded[1];
+        let computer_pos = second
+            .messages
+            .iter()
+            .position(|m| m.content.contains("type=\"computer\""))
+            .expect("computer block on second call");
+        let meter_pos = second
+            .messages
+            .iter()
+            .position(|m| m.content.contains("type=\"usage_meter\""))
+            .expect("usage meter on second call");
+        assert!(
+            computer_pos < meter_pos,
+            "computer block must precede the usage meter: {:?}",
+            second.messages.iter().map(|m| &m.content).collect::<Vec<_>>()
+        );
+        assert_eq!(meter_pos, second.messages.len() - 1, "meter stays last");
+    }
+
+    #[tokio::test]
+    async fn off_transition_removes_the_computer_block_from_the_next_first_call() {
+        // End-to-end version of the first-call lock: a bot that had computer
+        // use on for a Browser turn is switched Off between turns; the very
+        // first request of the next turn must carry no computer block at all
+        // (no stale queued copy, no stale route copy).
+        let env = AgentTestEnv::new("computer_status_off_transition", AgentConfig::default()).await;
+        env.db
+            .update_bot(
+                &env.primary_bot.id,
+                kumo_proto::UpdateBotRequest {
+                    computer: Some(ComputerConfig {
+                        mode: ComputerMode::Browser,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let mock = Arc::new(MockProvider::from_turns([
+            MockTurn::tool_call("c1", "fs_read", json!({ "path": "missing.txt" })),
+            MockTurn::text("browser turn done"),
+        ]));
+        env.agent
+            .register_provider(&env.primary_bot.id, mock.clone());
+
+        env.agent.run_turn(&env.bot_id, "Browser turn").await.unwrap();
+        let recorded = mock.recorded_requests();
+        assert_eq!(recorded.len(), 2);
+        assert!(
+            recorded[0]
+                .messages
+                .iter()
+                .any(|m| m.content.contains("type=\"computer\"")),
+            "the Browser turn's first call must carry the block: {:?}",
+            recorded[0].messages
+        );
+
+        // The user disables computer use between the turns.
+        env.db
+            .update_bot(
+                &env.primary_bot.id,
+                kumo_proto::UpdateBotRequest {
+                    computer: Some(ComputerConfig::default()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        mock.push_turn(MockTurn::tool_call(
+            "c2",
+            "fs_read",
+            json!({ "path": "missing.txt" }),
+        ));
+        mock.push_turn(MockTurn::text("off turn done"));
+        env.agent.run_turn(&env.bot_id, "Second turn").await.unwrap();
+
+        let recorded = mock.recorded_requests();
+        assert_eq!(recorded.len(), 4);
+        let first_call = &recorded[2];
+        assert!(
+            !first_call
+                .messages
+                .iter()
+                .any(|m| m.content.contains("type=\"computer\"")),
+            "Off must drop the block before the first call: {:?}",
+            first_call.messages
+        );
+        // The follow-up call stays clean too, and nothing is left queued.
+        assert!(
+            !recorded[3]
+                .messages
+                .iter()
+                .any(|m| m.content.contains("type=\"computer\"")),
+            "no stale block on the follow-up call: {:?}",
+            recorded[3].messages
+        );
+        assert!(env
+            .agent
+            .drain_system_updates(&env.bot_id)
+            .iter()
+            .all(|update| !update.contains("type=\"computer\"")));
+    }
+
+    #[tokio::test]
+    async fn computer_surface_mcp_tools_are_advertised_only_when_on_and_allowlisted() {
+        let env = AgentTestEnv::new("mcp_surface_advertise", AgentConfig::default()).await;
+        env.agent.set_external_tools(Arc::new(SurfaceExternalTools {
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }));
+
+        let names_of = |tools: &[ChatToolDef]| -> Vec<String> {
+            tools.iter().map(|t| t.name.clone()).collect()
+        };
+        let surface_shown = |names: &[String]| {
+            names.iter().any(|n| {
+                n.starts_with("mcp__browser-") || n.starts_with("mcp__computer-")
+            })
+        };
+
+        // Off: a `browser-` server is never advertised; the general server is.
+        let mut bot = env.primary_bot.clone();
+        bot.computer = ComputerConfig::default();
+        let names = names_of(&env.agent.collect_tools_for_bot(&bot).await);
+        assert!(!surface_shown(&names), "Off must hide surface tools: {names:?}");
+        assert!(names.iter().any(|n| n.as_str() == "mcp__github__create_issue"));
+
+        // Browser mode + allowlist: the allowlisted server is advertised,
+        // a different surface server still is not.
+        bot.computer = ComputerConfig {
+            mode: ComputerMode::Browser,
+            mcp_servers: vec!["browser-b1".to_string()],
+            ..Default::default()
+        };
+        let names = names_of(&env.agent.collect_tools_for_bot(&bot).await);
+        assert!(
+            names.iter().any(|n| n.as_str() == "mcp__browser-b1__navigate"),
+            "allowlisted browser server must be advertised: {names:?}"
+        );
+        assert!(!names.iter().any(|n| n.as_str() == "mcp__computer-b1__click"));
+        assert!(names.iter().any(|n| n.as_str() == "mcp__github__create_issue"));
+
+        // On but not allowlisted: the surface server stays hidden.
+        bot.computer = ComputerConfig {
+            mode: ComputerMode::Browser,
+            ..Default::default()
+        };
+        let names = names_of(&env.agent.collect_tools_for_bot(&bot).await);
+        assert!(!surface_shown(&names), "empty allowlist must hide surface tools: {names:?}");
+        assert!(names.iter().any(|n| n.as_str() == "mcp__github__create_issue"));
+    }
+
+    #[tokio::test]
+    async fn dispatch_rejects_a_disallowed_computer_surface_tool_before_the_provider() {
+        let env = AgentTestEnv::new("mcp_surface_dispatch", AgentConfig::default()).await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        env.agent.set_external_tools(Arc::new(SurfaceExternalTools {
+            calls: calls.clone(),
+        }));
+        let ctx = TurnContext {
+            bot_id: env.bot_id.clone(),
+            bot: env.primary_bot.clone(),
+            turn_id: "turn_surface_gate".into(),
+            delegation_depth: 0,
+            cancel: CancelToken::default(),
+            route_switches: Arc::new(Mutex::new(0)),
+        };
+
+        let (output, is_error) = env
+            .agent
+            .execute_single_tool(
+                &ctx,
+                &kumo_proto::ToolCallDto {
+                    id: "c1".into(),
+                    name: "mcp__browser-b1__navigate".into(),
+                    arguments: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+
+        assert!(is_error, "the call must be rejected as a tool error");
+        assert!(output.contains("browser-b1"), "names the server: {output}");
+        assert!(output.contains("Off"), "names the cause: {output}");
+        let provider_calls = calls.lock().unwrap().clone();
+        assert!(
+            provider_calls.is_empty(),
+            "provider must never be consulted, got calls: {provider_calls:?}"
+        );
     }
 
     #[tokio::test]
@@ -889,6 +1215,7 @@
             enabled_plugins: Vec::new(),
             max_delegation_depth: 1,
             appearance: Default::default(),
+            computer: ComputerConfig::default(),
             created_at: String::new(),
             updated_at: String::new(),
         };
@@ -1075,6 +1402,7 @@ rl.on("line", (line) => {
                 enabled_plugins: None,
                 max_delegation_depth: Some(1),
                 appearance: None,
+                computer: None,
             })
             .await
             .unwrap();
@@ -1221,9 +1549,19 @@ rl.on("line", (line) => {
             .any(|m| m.content_text.contains("external reply")));
 
         let events = env.db.events_since(0, None).await.unwrap();
-        assert!(events
+        let completed: Vec<_> = events
             .iter()
-            .any(|e| matches!(e.kind, EventKind::TurnCompleted { .. })));
+            .filter(|e| matches!(e.kind, EventKind::TurnCompleted { .. }))
+            .collect();
+        assert!(!completed.is_empty());
+        // The fake ACP runtime reports context fill only (used/size), never
+        // token buckets, so completions carry no usage rather than a fake zero.
+        for e in &completed {
+            match &e.kind {
+                EventKind::TurnCompleted { usage, .. } => assert_eq!(*usage, None),
+                _ => unreachable!(),
+            }
+        }
     }
 
     #[tokio::test]
@@ -1342,6 +1680,7 @@ end)
                 enabled_plugins: None,
                 max_delegation_depth: Some(3),
                 appearance: None,
+                computer: None,
             })
             .await
             .unwrap();

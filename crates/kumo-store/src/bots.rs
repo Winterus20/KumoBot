@@ -2,8 +2,8 @@
 
 use chrono::Utc;
 use kumo_proto::{
-    ArchivedBotSummary, BotAppearance, BotProfile, BotRole, CreateBotRequest, ProviderConfig,
-    ProviderKind, UpdateBotRequest, APPEARANCE_BODY_IDS, APPEARANCE_HUE_PRESETS,
+    ArchivedBotSummary, BotAppearance, BotProfile, BotRole, ComputerConfig, CreateBotRequest,
+    ProviderConfig, ProviderKind, UpdateBotRequest, APPEARANCE_BODY_IDS, APPEARANCE_HUE_PRESETS,
     APPEARANCE_IMAGE_MAX_CHARS,
 };
 use rusqlite::{params, Connection, OptionalExtension};
@@ -188,6 +188,34 @@ fn deserialize_appearance(raw: &str) -> Result<BotAppearance, serde_json::Error>
     serde_json::from_str(trimmed)
 }
 
+fn serialize_computer_config(computer: &ComputerConfig) -> StoreResult<String> {
+    Ok(serde_json::to_string(computer)?)
+}
+
+fn deserialize_computer_config(raw: Option<&str>) -> Result<ComputerConfig, serde_json::Error> {
+    let Some(raw) = raw else {
+        return Ok(ComputerConfig::default());
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "{}" || trimmed == "null" {
+        return Ok(ComputerConfig::default());
+    }
+    serde_json::from_str(trimmed)
+}
+
+/// Normalize a computer config before persistence: MCP server names are
+/// trimmed and empty entries dropped. Enum fields need no validation
+/// beyond serde's closed variant set.
+fn validate_computer_config(mut computer: ComputerConfig) -> StoreResult<ComputerConfig> {
+    computer.mcp_servers = computer
+        .mcp_servers
+        .into_iter()
+        .map(|server| server.trim().to_string())
+        .filter(|server| !server.is_empty())
+        .collect();
+    Ok(computer)
+}
+
 /// Validate and normalize a bot appearance payload before persistence.
 fn validate_appearance(mut appearance: BotAppearance) -> StoreResult<BotAppearance> {
     let body = appearance.body_id.trim().to_string();
@@ -286,14 +314,16 @@ fn create_bot_sync(conn: &mut Connection, req: CreateBotRequest) -> StoreResult<
     let provider_config_json = serialize_provider_config(&req.provider_config)?;
     let appearance = validate_appearance(req.appearance.unwrap_or_default())?;
     let appearance_json = serialize_appearance(&appearance)?;
+    let computer = validate_computer_config(req.computer.unwrap_or_default())?;
+    let computer_json = serialize_computer_config(&computer)?;
 
     tx.execute(
         r#"
         INSERT INTO bots (
             id, name, role, provider, model, base_url, provider_config_json, system_prompt,
             is_primary, enabled_plugins_json, max_delegation_depth, appearance_json,
-            created_at, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
+            created_at, updated_at, computer_json
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
         "#,
         params![
             id,
@@ -309,7 +339,8 @@ fn create_bot_sync(conn: &mut Connection, req: CreateBotRequest) -> StoreResult<
             max_delegation_depth as i64,
             appearance_json,
             now,
-            now
+            now,
+            computer_json
         ],
     )?;
     tx.commit()?;
@@ -326,6 +357,7 @@ fn row_to_bot(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotProfile> {
     let plugins_json: String = row.get(9)?;
     let max_depth: i64 = row.get(10)?;
     let appearance_json: String = row.get(11)?;
+    let computer_json: Option<String> = row.get(14)?;
 
     let role: BotRole =
         serde_json::from_value(serde_json::Value::String(role_str)).map_err(|e| {
@@ -344,6 +376,9 @@ fn row_to_bot(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotProfile> {
     let appearance = deserialize_appearance(&appearance_json).map_err(|e| {
         rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, Box::new(e))
     })?;
+    let computer = deserialize_computer_config(computer_json.as_deref()).map_err(|e| {
+        rusqlite::Error::FromSqlConversionFailure(14, rusqlite::types::Type::Text, Box::new(e))
+    })?;
 
     Ok(BotProfile {
         id: row.get(0)?,
@@ -358,6 +393,7 @@ fn row_to_bot(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotProfile> {
         enabled_plugins,
         max_delegation_depth: max_depth.max(0) as u32,
         appearance,
+        computer,
         created_at: row.get(12)?,
         updated_at: row.get(13)?,
     })
@@ -366,7 +402,7 @@ fn row_to_bot(row: &rusqlite::Row<'_>) -> rusqlite::Result<BotProfile> {
 const BOT_SELECT_COLUMNS: &str = r#"
     id, name, role, provider, model, base_url, provider_config_json, system_prompt,
     is_primary, enabled_plugins_json, max_delegation_depth, appearance_json,
-    created_at, updated_at
+    created_at, updated_at, computer_json
 "#;
 
 fn get_bot_sync(conn: &mut Connection, id: &str) -> StoreResult<Option<BotProfile>> {
@@ -466,6 +502,9 @@ fn update_bot_sync(
     if let Some(appearance) = req.appearance {
         bot.appearance = validate_appearance(appearance)?;
     }
+    if let Some(computer) = req.computer {
+        bot.computer = validate_computer_config(computer)?;
+    }
     bot.updated_at = Utc::now().to_rfc3339();
 
     let role_str = enum_to_str(&bot.role)?;
@@ -473,6 +512,7 @@ fn update_bot_sync(
     let plugins_json = serde_json::to_string(&bot.enabled_plugins)?;
     let provider_config_json = serialize_provider_config(&bot.provider_config)?;
     let appearance_json = serialize_appearance(&bot.appearance)?;
+    let computer_json = serialize_computer_config(&bot.computer)?;
 
     let tx = conn.transaction()?;
     if bot.is_primary {
@@ -495,8 +535,9 @@ fn update_bot_sync(
             enabled_plugins_json = ?9,
             max_delegation_depth = ?10,
             appearance_json = ?11,
-            updated_at = ?12
-        WHERE id = ?13
+            updated_at = ?12,
+            computer_json = ?13
+        WHERE id = ?14
         "#,
         params![
             bot.name,
@@ -511,6 +552,7 @@ fn update_bot_sync(
             bot.max_delegation_depth as i64,
             appearance_json,
             bot.updated_at,
+            computer_json,
             id
         ],
     )?;
@@ -539,8 +581,8 @@ fn get_bot_compaction_state_sync(
 }
 
 /// Loads a bot row regardless of soft-delete state, with its deleted_at.
-/// row_to_bot reads the BOT_SELECT_COLUMNS prefix (indices 0..=13); the
-/// deleted_at value rides along at index 14.
+/// row_to_bot reads the BOT_SELECT_COLUMNS prefix (indices 0..=14); the
+/// deleted_at value rides along at index 15.
 fn get_bot_including_deleted_sync(
     conn: &Connection,
     bot_id: &str,
@@ -550,7 +592,7 @@ fn get_bot_including_deleted_sync(
         params![bot_id],
         |row| {
             let bot = row_to_bot(row)?;
-            let deleted_at: Option<String> = row.get(14)?;
+            let deleted_at: Option<String> = row.get(15)?;
             Ok((bot, deleted_at))
         },
     )
@@ -627,4 +669,151 @@ fn list_archived_bots_sync(conn: &mut Connection) -> StoreResult<Vec<ArchivedBot
         out.push(r?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kumo_proto::{
+        BrowserProfileKind, CaptchaPolicy, ComputerMode, ComputerPermissionLevel, VmPlacement,
+    };
+
+    fn custom_computer() -> ComputerConfig {
+        ComputerConfig {
+            mode: ComputerMode::Browser,
+            permission_level: ComputerPermissionLevel::Sor,
+            browser_profile: BrowserProfileKind::Real,
+            captcha_policy: CaptchaPolicy::Handback,
+            vm_placement: VmPlacement::Vps,
+            mcp_servers: vec!["playwright".into(), "vision".into()],
+        }
+    }
+
+    fn create_req(computer: Option<ComputerConfig>) -> CreateBotRequest {
+        CreateBotRequest {
+            name: "Computer Bot".into(),
+            role: Some(BotRole::Worker),
+            provider: ProviderKind::OpenAiCompat,
+            model: "test-model".into(),
+            base_url: None,
+            provider_config: None,
+            system_prompt: "hi".into(),
+            is_primary: Some(false),
+            enabled_plugins: None,
+            max_delegation_depth: Some(1),
+            appearance: None,
+            computer,
+        }
+    }
+
+    #[test]
+    fn computer_config_defaults_and_round_trips() {
+        assert_eq!(
+            ComputerConfig::default(),
+            ComputerConfig {
+                mode: ComputerMode::Off,
+                permission_level: ComputerPermissionLevel::Rahat,
+                browser_profile: BrowserProfileKind::Isolated,
+                captcha_policy: CaptchaPolicy::Try,
+                vm_placement: VmPlacement::Local,
+                mcp_servers: Vec::new(),
+            }
+        );
+
+        let custom = custom_computer();
+        let json = serialize_computer_config(&custom).unwrap();
+        assert_eq!(
+            json,
+            r#"{"mode":"browser","permission_level":"sor","browser_profile":"real","captcha_policy":"handback","vm_placement":"vps","mcp_servers":["playwright","vision"]}"#
+        );
+        assert_eq!(
+            deserialize_computer_config(Some(&json)).unwrap(),
+            custom,
+            "config must round-trip through its stored JSON"
+        );
+
+        for raw in [None, Some(""), Some("{}"), Some("null"), Some("  {}  ")] {
+            assert_eq!(
+                deserialize_computer_config(raw).unwrap(),
+                ComputerConfig::default(),
+                "missing/empty JSON {raw:?} must read as defaults"
+            );
+        }
+
+        let partial: ComputerConfig =
+            serde_json::from_str(r#"{"mode":"vm","mcp_servers":["playwright"]}"#).unwrap();
+        assert_eq!(partial.mode, ComputerMode::Vm);
+        assert_eq!(partial.permission_level, ComputerPermissionLevel::Rahat);
+        assert_eq!(partial.mcp_servers, vec!["playwright".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn bot_computer_config_round_trips_and_old_rows_default() {
+        let db = Db::open_in_memory().unwrap();
+
+        let created = db
+            .create_bot(create_req(Some(custom_computer())))
+            .await
+            .unwrap();
+        assert_eq!(created.computer, custom_computer());
+        assert_eq!(
+            db.get_bot(&created.id).await.unwrap().unwrap().computer,
+            custom_computer()
+        );
+
+        let defaulted = db.create_bot(create_req(None)).await.unwrap();
+        assert_eq!(defaulted.computer, ComputerConfig::default());
+
+        let updated = db
+            .update_bot(
+                &defaulted.id,
+                UpdateBotRequest {
+                    computer: Some(ComputerConfig {
+                        mode: ComputerMode::Computer,
+                        permission_level: ComputerPermissionLevel::Siki,
+                        captcha_policy: CaptchaPolicy::Never,
+                        vm_placement: VmPlacement::Cloud,
+                        mcp_servers: vec!["  padded  ".into(), " ".into()],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.computer.mode, ComputerMode::Computer);
+        assert_eq!(
+            updated.computer.permission_level,
+            ComputerPermissionLevel::Siki
+        );
+        assert_eq!(updated.computer.captcha_policy, CaptchaPolicy::Never);
+        assert_eq!(updated.computer.vm_placement, VmPlacement::Cloud);
+        assert_eq!(updated.computer.mcp_servers, vec!["padded".to_string()]);
+
+        // A row written before v18 (default `{}` JSON) reads as defaults,
+        // and an update that leaves `computer` unset keeps it.
+        db.with_conn_sync(|conn| {
+            conn.execute(
+                "UPDATE bots SET computer_json = '{}' WHERE id = ?1",
+                params![defaulted.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let legacy = db.get_bot(&defaulted.id).await.unwrap().unwrap();
+        assert_eq!(legacy.computer, ComputerConfig::default());
+        let untouched = db
+            .update_bot(
+                &defaulted.id,
+                UpdateBotRequest {
+                    name: Some("Renamed".into()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(untouched.computer, ComputerConfig::default());
+    }
 }

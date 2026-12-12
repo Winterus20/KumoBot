@@ -5,9 +5,12 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use copilot_sdk::types::{CreateSessionOptions, MessageOptions, SystemMessageConfig};
-use copilot_sdk::Client;
-use kumo_proto::BotProfile;
+use copilot_sdk::types::{
+    CreateSessionOptions, McpServerConfig as CopilotMcpServerConfig, McpStdioServerConfig,
+    MessageOptions, SystemMessageConfig,
+};
+use copilot_sdk::{Client, IndexMap};
+use kumo_proto::{BotProfile, ComputerConfig, McpServerConfig};
 use tokio::sync::{mpsc, Notify};
 use tracing::{debug, warn};
 
@@ -124,6 +127,42 @@ pub(super) fn unsent_final_suffix<'a>(
     final_content.strip_prefix(streamed)
 }
 
+/// The Copilot session MCP servers a bot's computer config may receive:
+/// the Wave 1 ACP rule (`crate::mcp_scope::scope_mcp_configs`) — nothing
+/// while `mode` is Off, otherwise only enabled candidates named in
+/// `computer.mcp_servers`, converted to the SDK's stdio shape keyed by
+/// server name (falling back to id). Candidates with a blank key or a
+/// blank command cannot be launched and are dropped. The runtime's own
+/// ambient (user/workspace) MCP discovery is untouched: this only
+/// governs the Kumo-configured servers handed to the session.
+pub(super) fn scoped_copilot_mcp_servers(
+    computer: &ComputerConfig,
+    candidates: &[McpServerConfig],
+) -> IndexMap<String, CopilotMcpServerConfig> {
+    let scoped = crate::mcp_scope::scope_mcp_configs(computer, candidates);
+    let mut servers = IndexMap::new();
+    for config in scoped {
+        let key = if config.name.trim().is_empty() {
+            config.id.clone()
+        } else {
+            config.name.clone()
+        };
+        if key.trim().is_empty() || config.command.trim().is_empty() {
+            continue;
+        }
+        servers.insert(
+            key,
+            CopilotMcpServerConfig::Stdio(McpStdioServerConfig {
+                command: config.command,
+                args: config.args,
+                env: config.env.into_iter().collect(),
+                ..Default::default()
+            }),
+        );
+    }
+    servers
+}
+
 impl CopilotSdkManager {
     pub async fn run_turn(
         &self,
@@ -131,6 +170,42 @@ impl CopilotSdkManager {
         kumo_bot_id: &str,
         prompt: &str,
         working_dir: Option<&Path>,
+        tx: mpsc::Sender<ExternalAgentEvent>,
+    ) -> ExternalResult<()> {
+        // Fail-closed default: no Kumo-configured MCP servers are handed
+        // to the session. Callers that hold the daemon's MCP configs use
+        // `run_turn_with_mcp_configs`, where per-bot scoping applies.
+        self.run_turn_inner(bot, kumo_bot_id, prompt, working_dir, IndexMap::new(), tx)
+            .await
+    }
+
+    /// Like `run_turn`, but the session also receives the Kumo MCP servers
+    /// this bot's computer config allows (see `scoped_copilot_mcp_servers`):
+    /// none while `computer.mode` is Off, otherwise only enabled servers
+    /// named in `computer.mcp_servers`. `mcp_candidates` is the daemon's
+    /// configured server set; enabled/allowlist/mode filtering happens
+    /// here, so the full set may be passed.
+    pub async fn run_turn_with_mcp_configs(
+        &self,
+        bot: &BotProfile,
+        kumo_bot_id: &str,
+        prompt: &str,
+        working_dir: Option<&Path>,
+        mcp_candidates: &[McpServerConfig],
+        tx: mpsc::Sender<ExternalAgentEvent>,
+    ) -> ExternalResult<()> {
+        let mcp_servers = scoped_copilot_mcp_servers(&bot.computer, mcp_candidates);
+        self.run_turn_inner(bot, kumo_bot_id, prompt, working_dir, mcp_servers, tx)
+            .await
+    }
+
+    async fn run_turn_inner(
+        &self,
+        bot: &BotProfile,
+        kumo_bot_id: &str,
+        prompt: &str,
+        working_dir: Option<&Path>,
+        mcp_servers: IndexMap<String, CopilotMcpServerConfig>,
         tx: mpsc::Sender<ExternalAgentEvent>,
     ) -> ExternalResult<()> {
         let client = self.ensure_client().await?;
@@ -148,6 +223,7 @@ impl CopilotSdkManager {
                 working_dir,
                 tx.clone(),
                 requested_model.clone(),
+                &mcp_servers,
                 Arc::clone(&produced),
             )
             .await;
@@ -171,6 +247,7 @@ impl CopilotSdkManager {
                     working_dir,
                     tx,
                     None,
+                    &mcp_servers,
                     produced,
                 )
                 .await
@@ -188,6 +265,7 @@ impl CopilotSdkManager {
         working_dir: Option<&Path>,
         tx: mpsc::Sender<ExternalAgentEvent>,
         model: Option<String>,
+        mcp_servers: &IndexMap<String, CopilotMcpServerConfig>,
         produced: Arc<AtomicBool>,
     ) -> ExternalResult<()> {
         let cancel_notify = Arc::new(Notify::new());
@@ -230,6 +308,15 @@ impl CopilotSdkManager {
         {
             let effort_str = effort.to_string();
             cfg = cfg.with_inference(move |inf| inf.with_reasoning_effort(effort_str));
+        }
+
+        // Only explicitly scoped Kumo MCP servers (see
+        // `scoped_copilot_mcp_servers`) are handed to the session; an
+        // empty set leaves the SDK field unset, so no Kumo-configured
+        // server reaches this bot's session.
+        if !mcp_servers.is_empty() {
+            let servers = mcp_servers.clone();
+            cfg = cfg.with_mcp(|mcp| mcp.with_servers(servers));
         }
 
         let session = Arc::new(client.create_session(cfg).await.map_err(|e| {

@@ -3,7 +3,9 @@
 mod approval;
 mod vault;
 
-pub use approval::ApprovalGate;
+pub use approval::{
+    pattern_matches, policy_candidate, tool_policy_identity_for_approval, ApprovalGate,
+};
 use thiserror::Error;
 pub use vault::Vault;
 

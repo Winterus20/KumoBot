@@ -72,6 +72,8 @@ pub struct ProviderConfig {
     #[serde(default)]
     pub acp_sandbox: Option<bool>,
     #[serde(default)]
+    pub acp_isolated_profile: Option<bool>,
+    #[serde(default)]
     pub working_dir: Option<String>,
 }
 
@@ -142,6 +144,8 @@ pub enum ProviderInstallAction {
     Install,
     /// Update an installed CLI to the newest upstream release.
     Update,
+    /// Remove an installed CLI from this host.
+    Uninstall,
 }
 
 /// Whether a provider CLI that can be installed is present on this host.
@@ -213,6 +217,10 @@ pub struct ProviderCatalogEntry {
     /// Human-readable update command, shown verbatim in the UI.
     #[serde(default)]
     pub update_command: Option<String>,
+    /// Human-readable uninstall command, shown verbatim in the UI;
+    /// `None` when this provider cannot be uninstalled from the daemon.
+    #[serde(default)]
+    pub uninstall_command: Option<String>,
     /// Whether this rail's CLI dependency is installed, missing, or none
     /// is required (see [`ProviderInstallState`]).
     #[serde(default)]
@@ -485,6 +493,95 @@ pub const APPEARANCE_BODY_IDS: &[&str] = &[
 /// Maximum accepted length of `image_data_url` (≈512 KiB of payload).
 pub const APPEARANCE_IMAGE_MAX_CHARS: usize = 512 * 1024;
 
+/// Whether a bot may act through a browser, the host computer, or a VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ComputerMode {
+    #[default]
+    Off,
+    Browser,
+    Computer,
+    Vm,
+}
+
+/// How readily a bot must ask before a computer action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ComputerPermissionLevel {
+    #[default]
+    Rahat,
+    Sor,
+    Siki,
+}
+
+/// Which browser profile computer use drives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum BrowserProfileKind {
+    #[default]
+    Isolated,
+    Real,
+}
+
+/// What to do when a captcha blocks computer use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum CaptchaPolicy {
+    #[default]
+    Try,
+    Handback,
+    Never,
+}
+
+/// Where a computer-use VM runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum VmPlacement {
+    #[default]
+    Local,
+    Vps,
+    Cloud,
+}
+
+/// Computer-use configuration stored on a bot profile.
+///
+/// Every field defaults individually, so `{}` (rows written before this
+/// config existed) deserializes to the all-default configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ComputerConfig {
+    #[serde(default)]
+    pub mode: ComputerMode,
+    #[serde(default)]
+    pub permission_level: ComputerPermissionLevel,
+    #[serde(default)]
+    pub browser_profile: BrowserProfileKind,
+    #[serde(default)]
+    pub captcha_policy: CaptchaPolicy,
+    #[serde(default)]
+    pub vm_placement: VmPlacement,
+    #[serde(default)]
+    pub mcp_servers: Vec<String>,
+}
+
+impl Default for ComputerConfig {
+    fn default() -> Self {
+        Self {
+            mode: ComputerMode::Off,
+            permission_level: ComputerPermissionLevel::Rahat,
+            browser_profile: BrowserProfileKind::Isolated,
+            captcha_policy: CaptchaPolicy::Try,
+            vm_placement: VmPlacement::Local,
+            mcp_servers: Vec::new(),
+        }
+    }
+}
+
 /// Persisted bot profile configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -503,6 +600,8 @@ pub struct BotProfile {
     pub max_delegation_depth: u32,
     #[serde(default)]
     pub appearance: BotAppearance,
+    #[serde(default)]
+    pub computer: ComputerConfig,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -524,6 +623,8 @@ pub struct CreateBotRequest {
     pub max_delegation_depth: Option<u32>,
     #[serde(default)]
     pub appearance: Option<BotAppearance>,
+    #[serde(default)]
+    pub computer: Option<ComputerConfig>,
 }
 
 /// Payload for partially updating an existing bot profile.
@@ -543,6 +644,8 @@ pub struct UpdateBotRequest {
     pub max_delegation_depth: Option<u32>,
     #[serde(default)]
     pub appearance: Option<BotAppearance>,
+    #[serde(default)]
+    pub computer: Option<ComputerConfig>,
 }
 
 /// How a bot is deleted: archived (soft-delete, messages kept) or complete (hard delete).

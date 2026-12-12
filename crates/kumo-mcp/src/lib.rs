@@ -1,5 +1,6 @@
 //! Standard MCP stdio JSON-RPC 2.0 client and isolated process manager.
 
+pub mod browser_registration;
 mod client;
 mod manager;
 

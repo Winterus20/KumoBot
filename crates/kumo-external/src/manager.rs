@@ -25,6 +25,7 @@ use super::copilot::CopilotSdkManager;
 use super::quota_probe::{
     probe_antigravity, probe_opencode_go, probe_tokenharbor, QuotaProbeResult,
 };
+use super::mcp_scope::{computer_signature, scope_mcp_configs};
 use super::{ExternalAgentEvent, ExternalError, ExternalResult};
 
 const MAX_CONCURRENT_EXTERNAL_TURNS: usize = 4;
@@ -36,6 +37,12 @@ pub struct ExternalAgentManager {
     vault: Vault,
     approval_gate: ApprovalGate,
     workspace_root: PathBuf,
+    /// Daemon data dir rooting isolated ACP profiles
+    /// (`<data_dir>/profiles/<bot_id>/<preset>/`). Set via
+    /// `with_data_dir` at bootstrap; `None` on the legacy `new` path,
+    /// where an isolated-profile request fails closed instead of
+    /// silently falling back to the shared profile.
+    data_dir: Option<PathBuf>,
     db: Db,
     mcp: Option<Arc<kumo_mcp::McpManager>>,
     copilot: CopilotSdkManager,
@@ -54,6 +61,7 @@ impl std::fmt::Debug for ExternalAgentManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ExternalAgentManager")
             .field("workspace_root", &self.workspace_root)
+            .field("data_dir", &self.data_dir)
             .finish_non_exhaustive()
     }
 }
@@ -66,6 +74,15 @@ struct PersistentAcp {
     info: AcpSessionInfo,
     preset: AcpPreset,
     cwd: PathBuf,
+    /// Isolated-profile state the process was spawned with. The reuse
+    /// fast path must not serve a session created under a different
+    /// profile (shared vs isolated) on this client.
+    isolated_profile: bool,
+    /// `computer_signature` of the bot computer config this process
+    /// was spawned with (mode + allowlist id set). A changed signature
+    /// means the `mcpServers` handed to `session/new`/`session/load`
+    /// would differ, so the fast path must not reuse this process.
+    computer_mcp_signature: String,
 }
 
 impl ExternalAgentManager {
@@ -81,6 +98,7 @@ impl ExternalAgentManager {
             vault,
             approval_gate,
             workspace_root: normalize_absolute_cwd(&workspace_root.into()),
+            data_dir: None,
             db,
             mcp: None,
             copilot,
@@ -91,8 +109,18 @@ impl ExternalAgentManager {
         }
     }
 
-    /// Attach the daemon's MCP manager so enabled MCP servers are passed
-    /// through to ACP agents (`mcpServers`) on every session create/load.
+    /// Set the daemon data dir that roots isolated ACP profiles
+    /// (`<data_dir>/profiles/<bot_id>/<preset>/`, created on demand
+    /// before spawn). Bootstrap chains this onto `new` so existing
+    /// `new` call sites keep their signature.
+    pub fn with_data_dir(mut self, data_dir: impl Into<PathBuf>) -> Self {
+        self.data_dir = Some(normalize_absolute_cwd(&data_dir.into()));
+        self
+    }
+
+    /// Attach the daemon's MCP manager so MCP servers are passed through
+    /// to ACP agents (`mcpServers`) on session create/load, scoped per bot
+    /// by its computer-config allowlist (see `mcp_scope`).
     pub fn with_mcp_manager(mut self, mcp: Arc<kumo_mcp::McpManager>) -> Self {
         self.mcp = Some(mcp);
         self
@@ -152,7 +180,12 @@ impl ExternalAgentManager {
             env,
             Some(tx.clone()),
             Some(perm_ctx),
-            self.workspace_root.clone(),
+            // Reverse fs/terminal confinement root = this session's own
+            // working directory (same value as the session cwd), not the
+            // daemon's global workspace root: a bot working outside the
+            // global root must still reach its own files, and nothing
+            // outside its session directory is reachable either way.
+            working_dir.to_path_buf(),
         )
         .await?;
         // Start detached: nothing may flow into a turn channel before the
@@ -162,14 +195,17 @@ impl ExternalAgentManager {
         Ok(client)
     }
 
-    /// The persisted session id for this bot when its preset+cwd still match
-    /// the requested turn; a mismatch means the stored session belongs to a
-    /// different setup and must not be loaded into this client.
+    /// The persisted session id for this bot when its preset+cwd+profile
+    /// state still match the requested turn; a mismatch means the stored
+    /// session belongs to a different setup (another preset, another
+    /// directory, or the other side of the isolated-profile toggle) and
+    /// must not be loaded into this client.
     async fn stored_session_id(
         &self,
         kumo_bot_id: &str,
         preset: AcpPreset,
         working_dir: &Path,
+        isolated_profile: bool,
     ) -> Option<String> {
         let record = self
             .db
@@ -177,7 +213,7 @@ impl ExternalAgentManager {
             .await
             .ok()
             .flatten()?;
-        if record.preset == preset_store_str(preset)
+        if record.preset == preset_store_key(preset, isolated_profile)
             && record.cwd == working_dir.to_string_lossy()
         {
             Some(record.session_id)
@@ -234,6 +270,7 @@ impl ExternalAgentManager {
         kumo_bot_id: &str,
         preset: AcpPreset,
         working_dir: &Path,
+        isolated_profile: bool,
         bot: &BotProfile,
         effort: Option<&str>,
         client: &AcpClient,
@@ -245,13 +282,15 @@ impl ExternalAgentManager {
             info: session.clone(),
             preset,
             cwd: working_dir.to_path_buf(),
+            isolated_profile,
+            computer_mcp_signature: computer_signature(&bot.computer),
         };
         if let Ok(mut cache) = self.persistent_acp.lock() {
             cache.insert(kumo_bot_id.to_string(), entry);
         }
         let record = ExternalSessionRecord {
             bot_id: kumo_bot_id.to_string(),
-            preset: preset_store_str(preset).to_string(),
+            preset: preset_store_key(preset, isolated_profile),
             session_id: session.session_id.clone(),
             cwd: working_dir.to_string_lossy().to_string(),
             model: bot.model.clone(),
@@ -278,6 +317,79 @@ impl ExternalAgentManager {
             }
         }
         env
+    }
+
+    /// Profile root for one bot+preset:
+    /// `<data_dir>/profiles/<bot_id>/<preset>/`. Probes without a bot
+    /// (`bot_id: None`) resolve to the shared `_probe` segment — same
+    /// env shape, still a clean profile, never the daemon's shared one.
+    fn isolated_profile_root(
+        &self,
+        bot_id: Option<&str>,
+        preset: AcpPreset,
+    ) -> Option<PathBuf> {
+        let data_dir = self.data_dir.as_ref()?;
+        let segment = bot_id
+            .map(profile_segment)
+            .unwrap_or_else(|| "_probe".to_string());
+        Some(
+            data_dir
+                .join("profiles")
+                .join(segment)
+                .join(preset_store_str(preset)),
+        )
+    }
+
+    /// Full child overlay for one spawn: vault injections plus, when the
+    /// bot config requests it (`acp_isolated_profile == Some(true)`), the
+    /// isolated-profile redirects for a brand-new per-bot profile
+    /// directory tree. No credentials are ever copied into a fresh
+    /// profile — it starts clean by principle. `None`/`false` keeps the
+    /// shared profile exactly as before. Presets without a verified
+    /// redirect variable (antigravity, custom) produce no profile env
+    /// and run shared, silently. An isolated request without a
+    /// configured data dir fails closed instead of leaking shared auth.
+    fn acp_env_for(
+        &self,
+        preset: AcpPreset,
+        cfg: Option<&ProviderConfig>,
+        bot_id: Option<&str>,
+    ) -> ExternalResult<BTreeMap<String, String>> {
+        let mut env = self.acp_env(preset);
+        if !isolated_profile_requested(cfg) {
+            return Ok(env);
+        }
+        // CommandCode has no profile-dir env var; its only isolation is
+        // injecting the Vault key so the CLI never needs its shared
+        // auth.json. Without the key the profile is simply inert.
+        if preset == AcpPreset::CommandCode {
+            if let Ok(Some(secret)) = self.vault.get_secret("commandcode_api_key") {
+                let key = secret.trim();
+                if !key.is_empty() {
+                    env.insert("COMMAND_CODE_API_KEY".to_string(), key.to_string());
+                }
+            }
+        }
+        let root = self.isolated_profile_root(bot_id, preset).ok_or_else(|| {
+            ExternalError::ProcessFailed {
+                code: None,
+                message: "isolated ACP profile requested but no data dir is configured"
+                    .to_string(),
+            }
+        })?;
+        let profile_env = isolated_profile_env(preset_store_str(preset), &root);
+        // Directories exist before spawn: CLIs must not have to guess
+        // whether their config/data dirs are allowed to be created.
+        std::fs::create_dir_all(&root).map_err(|e| ExternalError::ProcessFailed {
+            code: None,
+            message: format!(
+                "failed to create isolated ACP profile dir {}: {e}",
+                root.display()
+            ),
+        })?;
+        ensure_profile_dirs(&profile_env)?;
+        env.extend(profile_env);
+        Ok(env)
     }
 
     fn resolve_working_dir(&self, cfg: Option<&ProviderConfig>) -> PathBuf {
@@ -316,8 +428,25 @@ impl ExternalAgentManager {
 
         match bot.provider {
             ProviderKind::CopilotSdk => {
+                // Same scoped passthrough as the ACP arm: candidates are
+                // the full enabled set (`enabled_configs`), and
+                // `run_turn_with_mcp_configs` applies the bot's computer
+                // mode + allowlist inside the Copilot manager
+                // (`scoped_copilot_mcp_servers`). No MCP manager => no
+                // candidates => no Kumo-configured servers in the session.
+                let mcp_candidates = match &self.mcp {
+                    Some(mcp) => mcp.enabled_configs().await,
+                    None => Vec::new(),
+                };
                 self.copilot
-                    .run_turn(bot, kumo_bot_id, prompt, Some(&working_dir), tx)
+                    .run_turn_with_mcp_configs(
+                        bot,
+                        kumo_bot_id,
+                        prompt,
+                        Some(&working_dir),
+                        &mcp_candidates,
+                        tx,
+                    )
                     .await
             }
             ProviderKind::CodexAppServer => {
@@ -326,6 +455,13 @@ impl ExternalAgentManager {
                 // child process, so two concurrent prompts on one bot must
                 // queue here instead of overwriting each other's registration
                 // (codex audit MAJOR-3).
+                // Isolated-profile note: the pure builder already knows
+                // the Codex row (`isolated_profile_env("codex", root)` ->
+                // CODEX_HOME under the bot profile), but the app-server
+                // spawn takes no env overlay yet, so Codex turns still
+                // run against the daemon's shared CODEX_HOME. Wiring the
+                // override into the Codex client is deferred work; see
+                // the session report.
                 let bot_lock = self.bot_lock(kumo_bot_id);
                 let _bot_guard = bot_lock.lock().await;
                 self.codex
@@ -348,16 +484,29 @@ impl ExternalAgentManager {
                     approval_gate: self.approval_gate.clone(),
                     bot_id: bot.id.clone(),
                     timeout: ACP_PERMISSION_TIMEOUT,
-                    workspace_root: self.workspace_root.clone(),
+                    // Session working directory, per AcpPermissionContext's
+                    // own contract — same root the reverse handlers and
+                    // the spawn use, not the global workspace root.
+                    workspace_root: working_dir.clone(),
                 };
 
-                let env = self.acp_env(preset);
-                // MCP passthrough: every enabled MCP server is handed to the
-                // ACP agent to spawn itself (no per-bot provider_config
-                // filtering exists). `additional_directories` stays empty:
-                // the API is ready, but no turn source populates it yet.
+                let isolated_profile = isolated_profile_requested(cfg);
+                let env = self.acp_env_for(preset, cfg, Some(kumo_bot_id))?;
+                // MCP passthrough, scoped per bot (Faz A): the ACP agent
+                // spawns the servers itself, but a bot only receives the
+                // enabled servers named in its `computer.mcp_servers`
+                // allowlist — and none while `computer.mode` is Off.
+                // `enabled_configs_for_bot` (kumo-mcp) is the single
+                // mode+allowlist authority; `scope_mcp_configs` then
+                // narrows the client-provided list as defence in depth.
+                // `additional_directories` stays empty: the API is ready,
+                // but no turn source populates it yet.
+                let computer_sig = computer_signature(&bot.computer);
                 let mcp_servers = match &self.mcp {
-                    Some(mcp) => mcp_configs_to_acp_json(&mcp.enabled_configs().await),
+                    Some(mcp) => mcp_configs_to_acp_json(&scope_mcp_configs(
+                        &bot.computer,
+                        &mcp.enabled_configs_for_bot(&bot.computer).await,
+                    )),
                     None => Vec::new(),
                 };
                 let params = SessionNewParams {
@@ -384,10 +533,20 @@ impl ExternalAgentManager {
                 // on prompt below and falls into the fresh-spawn retry.
                 // (session_load is only used after a fresh spawn to resume a
                 // persisted session across daemon restarts.)
+                // The computer MCP signature is compared before reuse too:
+                // a changed mode/allowlist would hand this session a
+                // different `mcpServers` set than it was created with, so
+                // the cached entry falls into the evict+terminate branch
+                // below and the fresh spawn gets the new params instead of
+                // forcing a session/load onto the stale process.
                 let mut spawned_fresh = false;
                 let mut resolved: Option<(AcpClient, AcpSessionInfo)> = None;
                 if let Some(cached) = self.cached_acp(kumo_bot_id) {
-                    if cached.preset == preset && cached.cwd == working_dir {
+                    if cached.computer_mcp_signature == computer_sig
+                        && cached.preset == preset
+                        && cached.cwd == working_dir
+                        && cached.isolated_profile == isolated_profile
+                    {
                         resolved = Some((cached.client.clone(), cached.info.clone()));
                     } else {
                         self.evict_cached_acp(kumo_bot_id);
@@ -420,7 +579,7 @@ impl ExternalAgentManager {
                     // right before the prompt below).
                     client.set_event_sink(None);
                     let stored_sid = self
-                        .stored_session_id(kumo_bot_id, preset, &working_dir)
+                        .stored_session_id(kumo_bot_id, preset, &working_dir, isolated_profile)
                         .await;
                     match load_or_new_session(&client, &params, stored_sid.as_deref()).await {
                         Ok(info) => resolved = Some((client, info)),
@@ -458,6 +617,7 @@ impl ExternalAgentManager {
                             kumo_bot_id,
                             preset,
                             &working_dir,
+                            isolated_profile,
                             bot,
                             effort,
                             &client,
@@ -505,7 +665,12 @@ impl ExternalAgentManager {
                         };
                         retry_client.set_event_sink(None);
                         let stored_sid = self
-                            .stored_session_id(kumo_bot_id, preset, &working_dir)
+                            .stored_session_id(
+                                kumo_bot_id,
+                                preset,
+                                &working_dir,
+                                isolated_profile,
+                            )
                             .await;
                         let retry_info =
                             match load_or_new_session(&retry_client, &params, stored_sid.as_deref())
@@ -538,6 +703,7 @@ impl ExternalAgentManager {
                                     kumo_bot_id,
                                     preset,
                                     &working_dir,
+                                    isolated_profile,
                                     bot,
                                     effort,
                                     &retry_client,
@@ -584,14 +750,47 @@ impl ExternalAgentManager {
         self.copilot.cancel_turn(kumo_bot_id)
     }
 
+    /// Bot-scoped model probe: spawns with exactly the overlay a turn
+    /// for this bot would use, isolated profile included, so the
+    /// catalogue can never report a shared-profile login that the
+    /// isolated bot itself cannot see (and vice versa).
+    pub async fn list_acp_models_for_bot(
+        &self,
+        bot_id: &str,
+        preset: AcpPreset,
+        cfg: Option<&ProviderConfig>,
+    ) -> ExternalResult<Vec<ProviderModelInfo>> {
+        self.list_acp_models_scoped(Some(bot_id), preset, cfg).await
+    }
+
     pub async fn list_acp_models(
         &self,
         preset: AcpPreset,
         cfg: Option<&ProviderConfig>,
     ) -> ExternalResult<Vec<ProviderModelInfo>> {
+        self.list_acp_models_scoped(None, preset, cfg).await
+    }
+
+    async fn list_acp_models_scoped(
+        &self,
+        bot_id: Option<&str>,
+        preset: AcpPreset,
+        cfg: Option<&ProviderConfig>,
+    ) -> ExternalResult<Vec<ProviderModelInfo>> {
         let cwd = self.resolve_working_dir(cfg);
-        let env = self.acp_env(preset);
+        let env = self.acp_env_for(preset, cfg, bot_id)?;
         probe_acp_models(preset, cfg, &cwd, &env).await
+    }
+
+    pub async fn probe_acp_model_efforts_for_bot(
+        &self,
+        bot_id: &str,
+        preset: AcpPreset,
+        cfg: Option<&ProviderConfig>,
+        model_id: &str,
+    ) -> ExternalResult<ProviderModelInfo> {
+        self.probe_acp_model_efforts_scoped(Some(bot_id), preset, cfg, model_id)
+            .await
     }
 
     pub async fn probe_acp_model_efforts(
@@ -600,8 +799,19 @@ impl ExternalAgentManager {
         cfg: Option<&ProviderConfig>,
         model_id: &str,
     ) -> ExternalResult<ProviderModelInfo> {
+        self.probe_acp_model_efforts_scoped(None, preset, cfg, model_id)
+            .await
+    }
+
+    async fn probe_acp_model_efforts_scoped(
+        &self,
+        bot_id: Option<&str>,
+        preset: AcpPreset,
+        cfg: Option<&ProviderConfig>,
+        model_id: &str,
+    ) -> ExternalResult<ProviderModelInfo> {
         let cwd = self.resolve_working_dir(cfg);
-        let env = self.acp_env(preset);
+        let env = self.acp_env_for(preset, cfg, bot_id)?;
         probe_acp_model_efforts(preset, cfg, &cwd, &env, model_id).await
     }
 
@@ -609,14 +819,36 @@ impl ExternalAgentManager {
     /// named, that model's effort entry from the same ACP client/session
     /// (`session/new` list + `set_config_option` levels), so the picker
     /// never pays two CLI spawns for one cold answer.
+    pub async fn probe_acp_models_with_efforts_for_bot(
+        &self,
+        bot_id: &str,
+        preset: AcpPreset,
+        cfg: Option<&ProviderConfig>,
+        effort_model: Option<&str>,
+    ) -> ExternalResult<(Vec<ProviderModelInfo>, Option<ProviderModelInfo>)> {
+        self.probe_acp_models_with_efforts_scoped(Some(bot_id), preset, cfg, effort_model)
+            .await
+    }
+
     pub async fn probe_acp_models_with_efforts(
         &self,
         preset: AcpPreset,
         cfg: Option<&ProviderConfig>,
         effort_model: Option<&str>,
     ) -> ExternalResult<(Vec<ProviderModelInfo>, Option<ProviderModelInfo>)> {
+        self.probe_acp_models_with_efforts_scoped(None, preset, cfg, effort_model)
+            .await
+    }
+
+    async fn probe_acp_models_with_efforts_scoped(
+        &self,
+        bot_id: Option<&str>,
+        preset: AcpPreset,
+        cfg: Option<&ProviderConfig>,
+        effort_model: Option<&str>,
+    ) -> ExternalResult<(Vec<ProviderModelInfo>, Option<ProviderModelInfo>)> {
         let cwd = self.resolve_working_dir(cfg);
-        let env = self.acp_env(preset);
+        let env = self.acp_env_for(preset, cfg, bot_id)?;
         probe_acp_models_with_efforts(preset, cfg, &cwd, &env, effort_model).await
     }
 
@@ -634,14 +866,43 @@ impl ExternalAgentManager {
         self.copilot.invalidate_models_cache();
     }
 
+    pub async fn test_acp_for_bot(
+        &self,
+        bot_id: &str,
+        preset: AcpPreset,
+        cfg: Option<&ProviderConfig>,
+    ) -> ProviderTestResponse {
+        self.test_acp_scoped(Some(bot_id), preset, cfg).await
+    }
+
     pub async fn test_acp(
         &self,
         preset: AcpPreset,
         cfg: Option<&ProviderConfig>,
     ) -> ProviderTestResponse {
+        self.test_acp_scoped(None, preset, cfg).await
+    }
+
+    async fn test_acp_scoped(
+        &self,
+        bot_id: Option<&str>,
+        preset: AcpPreset,
+        cfg: Option<&ProviderConfig>,
+    ) -> ProviderTestResponse {
         let started = Instant::now();
         let cwd = self.resolve_working_dir(cfg);
-        let env = self.acp_env(preset);
+        let env = match self.acp_env_for(preset, cfg, bot_id) {
+            Ok(env) => env,
+            Err(err) => {
+                return ProviderTestResponse {
+                    ok: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    models_count: None,
+                    detail: None,
+                    error: Some(err.to_string()),
+                };
+            }
+        };
         match probe_acp_models(preset, cfg, &cwd, &env).await {
             Ok(models) => ProviderTestResponse {
                 ok: true,
@@ -771,6 +1032,114 @@ fn preset_store_str(preset: AcpPreset) -> &'static str {
     }
 }
 
+/// Whether a provider config requests an isolated CLI profile. Only an
+/// explicit `Some(true)` enables it; `None`/`false` keep the shared
+/// profile behavior byte-for-byte.
+fn isolated_profile_requested(cfg: Option<&ProviderConfig>) -> bool {
+    cfg.and_then(|c| c.acp_isolated_profile) == Some(true)
+}
+
+/// Store key for the `external_sessions.preset` column. The column is a
+/// free-form string with no profile field of its own, so the profile
+/// state is encoded as a `#isolated` suffix (`#` can never appear in
+/// `preset_store_str` output). Legacy rows carry the bare preset name
+/// and therefore match only shared requests — toggling isolation in
+/// either direction invalidates the stored session instead of loading
+/// a session created under the other profile's credentials.
+fn preset_store_key(preset: AcpPreset, isolated_profile: bool) -> String {
+    if isolated_profile {
+        format!("{}#isolated", preset_store_str(preset))
+    } else {
+        preset_store_str(preset).to_string()
+    }
+}
+
+/// Sanitize a bot id into one safe profile-root path segment. Bot ids
+/// are daemon-generated, but a profile path must never become a
+/// traversal vector if an id is ever user-shaped: anything outside
+/// `[A-Za-z0-9._-]` becomes `_`, leading/trailing dots are trimmed,
+/// and an empty result falls back to the `_probe` segment.
+fn profile_segment(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches('.');
+    if cleaned.is_empty() {
+        "_probe".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+/// Isolated-profile environment for one preset under its profile root.
+/// Pure table over verified redirect variables only; directories are
+/// created by the caller before spawn and start empty (no credential
+/// copying). Cursor is PARTIAL: `CURSOR_CONFIG_DIR` relocates config,
+/// but Cursor auth still lives in `%APPDATA%`, which the allowlist
+/// passes through — so a Cursor login is not isolated by this alone.
+fn isolated_profile_env(preset_name: &str, profile_root: &Path) -> BTreeMap<String, String> {
+    let here = |rel: &str| profile_root.join(rel).to_string_lossy().to_string();
+    let mut env = BTreeMap::new();
+    match preset_name {
+        "opencode" => {
+            env.insert("XDG_CONFIG_HOME".to_string(), here("config"));
+            env.insert("XDG_DATA_HOME".to_string(), here("data"));
+            env.insert("XDG_CACHE_HOME".to_string(), here("cache"));
+            env.insert("XDG_STATE_HOME".to_string(), here("state"));
+        }
+        "claude_code" => {
+            env.insert("CLAUDE_CONFIG_DIR".to_string(), here("claude"));
+        }
+        // No AcpPreset variant maps to this name yet; the row is ready
+        // for the Codex app-server spawn override (see run_bot_turn).
+        "codex" => {
+            env.insert("CODEX_HOME".to_string(), here("codex"));
+        }
+        "grok" => {
+            env.insert("GROK_HOME".to_string(), here("grok"));
+        }
+        // Both Cline dirs live under the same per-bot profile root, so
+        // config and data state stay bot-scoped even if the CLI grows
+        // separate trees for the two variables.
+        "cline" => {
+            env.insert("CLINE_DIR".to_string(), here("cline"));
+            env.insert("CLINE_DATA_DIR".to_string(), here("cline-data"));
+        }
+        "kilocode" => {
+            env.insert("XDG_CONFIG_HOME".to_string(), here("config"));
+            env.insert("XDG_DATA_HOME".to_string(), here("data"));
+            env.insert("XDG_CACHE_HOME".to_string(), here("cache"));
+        }
+        // PARTIAL (see fn doc): config dir only, auth stays in %APPDATA%.
+        "cursor" => {
+            env.insert("CURSOR_CONFIG_DIR".to_string(), here("cursor"));
+        }
+        // "commandcode" has no dir env (Vault injection instead);
+        // "antigravity" and "custom" have no verified variable at all.
+        // All three run shared when isolation is requested.
+        _ => {}
+    }
+    env
+}
+
+/// Create every directory a profile env map points at, before spawn.
+fn ensure_profile_dirs(env: &BTreeMap<String, String>) -> ExternalResult<()> {
+    for value in env.values() {
+        std::fs::create_dir_all(value).map_err(|e| ExternalError::ProcessFailed {
+            code: None,
+            message: format!("failed to create isolated ACP profile dir {value}: {e}"),
+        })?;
+    }
+    Ok(())
+}
+
 /// Convert MCP server configs to the ACP `mcpServers` JSON shape
 /// (`{name, command, args, env}` with `env` as a JSON object).
 fn mcp_configs_to_acp_json(configs: &[McpServerConfig]) -> Vec<serde_json::Value> {
@@ -891,5 +1260,127 @@ mod tests {
         let missing = prompt_stop_failure(&outcome(None))
             .expect("a missing stopReason must be flagged");
         assert!(missing.contains("stopReason"), "{missing}");
+    }
+
+    #[test]
+    fn preset_store_key_shared_is_legacy_and_isolated_is_distinct() {
+        // Legacy rows carry the bare preset name: a shared request must
+        // keep matching them, an isolated one must not (and reverse).
+        for preset in [AcpPreset::OpenCode, AcpPreset::ClaudeCode, AcpPreset::Custom] {
+            let shared = preset_store_key(preset, false);
+            let isolated = preset_store_key(preset, true);
+            assert_eq!(shared, preset_store_str(preset));
+            assert_ne!(shared, isolated);
+            assert!(
+                isolated.starts_with(&format!("{}#", preset_store_str(preset))),
+                "{isolated}"
+            );
+        }
+    }
+
+    #[test]
+    fn isolated_profile_requested_only_for_explicit_some_true() {
+        assert!(!isolated_profile_requested(None));
+        let unset = ProviderConfig::default();
+        assert!(!isolated_profile_requested(Some(&unset)));
+        let off = ProviderConfig {
+            acp_isolated_profile: Some(false),
+            ..Default::default()
+        };
+        assert!(!isolated_profile_requested(Some(&off)));
+        let on = ProviderConfig {
+            acp_isolated_profile: Some(true),
+            ..Default::default()
+        };
+        assert!(isolated_profile_requested(Some(&on)));
+    }
+
+    #[test]
+    fn isolated_profile_env_covers_the_verified_preset_table() {
+        let root = Path::new("/data/profiles/bot_1");
+        let at = |rel: &str| root.join(rel).to_string_lossy().to_string();
+
+        let opencode = isolated_profile_env("opencode", root);
+        assert_eq!(
+            opencode,
+            BTreeMap::from([
+                ("XDG_CACHE_HOME".to_string(), at("cache")),
+                ("XDG_CONFIG_HOME".to_string(), at("config")),
+                ("XDG_DATA_HOME".to_string(), at("data")),
+                ("XDG_STATE_HOME".to_string(), at("state")),
+            ])
+        );
+
+        assert_eq!(
+            isolated_profile_env("claude_code", root)["CLAUDE_CONFIG_DIR"],
+            at("claude")
+        );
+        assert_eq!(
+            isolated_profile_env("codex", root)["CODEX_HOME"],
+            at("codex")
+        );
+        assert_eq!(
+            isolated_profile_env("grok", root)["GROK_HOME"],
+            at("grok")
+        );
+
+        let cline = isolated_profile_env("cline", root);
+        assert_eq!(cline["CLINE_DIR"], at("cline"));
+        assert_eq!(cline["CLINE_DATA_DIR"], at("cline-data"));
+
+        let kilo = isolated_profile_env("kilocode", root);
+        assert_eq!(kilo["XDG_CONFIG_HOME"], at("config"));
+        assert_eq!(kilo["XDG_DATA_HOME"], at("data"));
+        assert_eq!(kilo["XDG_CACHE_HOME"], at("cache"));
+
+        // Cursor is partial by design (auth stays in %APPDATA%); only
+        // the config-dir redirect is produced.
+        assert_eq!(
+            isolated_profile_env("cursor", root),
+            BTreeMap::from([("CURSOR_CONFIG_DIR".to_string(), at("cursor"))])
+        );
+
+        // No verified dir variable: no env, shared profile runs.
+        for unsupported in ["commandcode", "antigravity", "custom"] {
+            assert!(
+                isolated_profile_env(unsupported, root).is_empty(),
+                "{unsupported} must stay env-free"
+            );
+        }
+    }
+
+    #[test]
+    fn profile_segment_neutralizes_traversal_and_separators() {
+        assert_eq!(profile_segment("bot_abc-123.x"), "bot_abc-123.x");
+        assert_eq!(profile_segment("../../evil"), "_.._evil");
+        assert_eq!(profile_segment(".."), "_probe");
+        assert_eq!(profile_segment(""), "_probe");
+        assert_eq!(profile_segment("a/b\\c:d"), "a_b_c_d");
+        // The sanitized segment is always a single relative component.
+        for raw in ["../x", "..\\x", "/abs", "a/../../b"] {
+            let segment = profile_segment(raw);
+            assert!(
+                !segment.contains('/') && !segment.contains('\\') && segment != "..",
+                "{raw} -> {segment}"
+            );
+        }
+    }
+
+    #[test]
+    fn ensure_profile_dirs_creates_the_env_tree() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "kumo_profile_dirs_{}_{nanos}",
+            std::process::id()
+        ));
+        let env = isolated_profile_env("opencode", &root);
+        ensure_profile_dirs(&env).unwrap();
+        for value in env.values() {
+            assert!(Path::new(value).is_dir(), "{value} must exist");
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

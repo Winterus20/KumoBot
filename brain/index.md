@@ -70,7 +70,8 @@ Toplam 78 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 186 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 187 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-12** — [2026-12-12 — CLI kaldırma, izole profil, token çipi](log/2026-12-12-kaldirma-izolasyon-token-cipi.md)
 - **2026-12-12** — [2026-12-12 — Sessiz hatalar düzeltme paketi + sağlayıcı birleştirmesi](log/2026-12-12-sessiz-hatalar-provider-duzeltmeleri.md)
 - **2026-12-12** — [2026-12-12 — Computer Use master planı (araştırma, kod yok)](log/2026-12-12-computer-use-master-plan.md)
 - **2026-12-12** — [Grok/Cursor login probesi + M6 rail paritesi (2026-12-12)](log/2026-12-12-grok-cursor-probesu-m6-rail-paritesi.md)
@@ -85,7 +86,6 @@ Toplam 186 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-12** — [2026-12-12 — Model listeleri: disk önbelleği + açılışta arka plan ön-yüklemesi](log/2026-12-12-model-listesi-onbellegi.md)
 - **2026-12-12** — [2026-12-12 — Model seçici: iki panelli düzen (sağlayıcı rayı solda, modeller sağda)](log/2026-12-12-model-secici-iki-panel.md)
 - **2026-12-12** — [2026-12-12 — Model seçici (header model menüsü) overhaul](log/2026-12-12-model-secici-overhaul.md)
-- **2026-12-12** — [2026-12-12 — Antigravity (agy) girişi: gerçek paste-code akışı](log/2026-12-12-agy-giris-duzeltmesi.md)
 <!-- END GENERATED:log -->
 
 ---

@@ -323,6 +323,13 @@ impl AgentLoop {
                     )
                     .await;
                     split_result(out)
+                } else if let Some(denial) = super::mcp_surface::computer_surface_denial(
+                    &ctx.bot.computer,
+                    other,
+                ) {
+                    // Computer-surface MCP gate: reject here, before the
+                    // external provider is ever consulted.
+                    (denial, true)
                 } else {
                     let ext = self
                         .inner

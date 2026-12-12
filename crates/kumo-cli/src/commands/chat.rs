@@ -193,6 +193,7 @@ async fn wait_for_turn_events(
                 EventKind::TurnCompleted {
                     turn_id: ev_turn,
                     message,
+                    usage: _,
                 } if ev_turn == turn_id => {
                     if stream_to_stdout && !printed_text && !message.content_text.is_empty() {
                         print!("{}", message.content_text);
@@ -239,6 +240,7 @@ mod tests {
 
     fn bot(id: &str, name: &str, is_primary: bool) -> BotProfile {
         BotProfile {
+            computer: Default::default(),
             id: id.to_string(),
             name: name.to_string(),
             role: if is_primary {

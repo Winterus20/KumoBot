@@ -15,8 +15,9 @@ use kumo_security::{ApprovalGate, Vault};
 use kumo_store::{Db, QuotaView};
 use super::usage_meter::{build_usage_meter_update, TurnUsage};
 use super::{AgentConfig, AgentLoop, AgentLoopInner, AgentResult};
+use super::computer_status::build_computer_status_update;
 use super::reroute::rail_target_for_bot;
-use super::support::is_usage_meter_block;
+use super::support::{is_computer_block, is_usage_meter_block};
 
 impl AgentLoop {
     #[allow(clippy::too_many_arguments)]
@@ -123,6 +124,34 @@ impl AgentLoop {
         {
             Some(idx) => queue[idx] = block,
             None => queue.push_back(block),
+        }
+    }
+
+    /// Queues (or refreshes) the computer-status block built from `bot`'s
+    /// profile snapshot.
+    ///
+    /// Callers pass the bot profile captured at turn start, so a config
+    /// change mid-turn never alters the block this turn sees, and the same
+    /// config always yields the same bytes. At most one block is ever queued
+    /// for a bot: any previously queued computer block (from an earlier
+    /// iteration or an earlier push in this iteration) is dropped first and
+    /// the fresh block is appended, so a drain never delivers the same block
+    /// twice in one message and never delivers two different snapshots side
+    /// by side. When computer mode is `Off` every queued copy is dropped,
+    /// leaving the queue byte-identical to a bot that never had computer use
+    /// enabled.
+    pub(crate) fn push_computer_status(&self, bot: &BotProfile) {
+        let block = build_computer_status_update(&bot.computer);
+        let Ok(mut guard) = self.inner.system_updates.lock() else {
+            return;
+        };
+        let queue = guard.entry(bot.id.clone()).or_default();
+        match block {
+            Some(block) => {
+                queue.retain(|existing| !is_computer_block(existing));
+                queue.push_back(block);
+            }
+            None => queue.retain(|existing| !is_computer_block(existing)),
         }
     }
 

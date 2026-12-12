@@ -5,12 +5,19 @@ import type { MessageDto } from "./MessageDto";
 import type { PluginLogEntry } from "./PluginLogEntry";
 import type { PluginSummary } from "./PluginSummary";
 import type { ToolCallDto } from "./ToolCallDto";
+import type { TurnUsageDto } from "./TurnUsageDto";
 import type { UiPanel } from "./UiPanel";
 
 /**
  * Domain event payloads broadcast from `kumod` to connected clients.
  */
-export type EventKind = { "type": "text_delta", "data": { turn_id: string, delta: string, } } | { "type": "tool_call_start", "data": { turn_id: string, tool_call: ToolCallDto, } } | { "type": "tool_call_result", "data": { turn_id: string, tool_call_id: string, tool_name: string, output_preview: string, is_error: boolean, } } | { "type": "turn_completed", "data": { turn_id: string, message: MessageDto, } } | { "type": "turn_cancelled", "data": { turn_id: string, reason: string | null, } } | { "type": "turn_error", "data": { turn_id: string, error: string, } } | { "type": "turn_model_resolved", "data": { turn_id: string, 
+export type EventKind = { "type": "text_delta", "data": { turn_id: string, delta: string, } } | { "type": "tool_call_start", "data": { turn_id: string, tool_call: ToolCallDto, } } | { "type": "tool_call_result", "data": { turn_id: string, tool_call_id: string, tool_name: string, output_preview: string, is_error: boolean, } } | { "type": "turn_completed", "data": { turn_id: string, message: MessageDto, 
+/**
+ * Token usage of the finished turn; `None` when the runtime reported
+ * no token buckets (for example an external agent that only reported
+ * context fill or quota). Defaults so pre-field payloads stay readable.
+ */
+usage: TurnUsageDto | null, } } | { "type": "turn_cancelled", "data": { turn_id: string, reason: string | null, } } | { "type": "turn_error", "data": { turn_id: string, error: string, } } | { "type": "turn_model_resolved", "data": { turn_id: string, 
 /**
  * Model id the request asked for (`auto` for runtime routing).
  */

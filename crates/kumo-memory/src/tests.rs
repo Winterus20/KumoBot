@@ -33,6 +33,7 @@ impl MemoryTestEnv {
 
         let bot = db
             .create_bot(CreateBotRequest {
+                computer: None,
                 name: "MemBot".into(),
                 role: Some(BotRole::Primary),
                 provider: ProviderKind::OpenAiCompat,

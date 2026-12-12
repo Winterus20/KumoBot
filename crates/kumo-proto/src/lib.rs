@@ -121,6 +121,7 @@ mod tests {
         McpServerSummary::export_all(&cfg).unwrap();
 
         TelemetrySummary::export_all(&cfg).unwrap();
+        TurnUsageDto::export_all(&cfg).unwrap();
         QuotaSummary::export_all(&cfg).unwrap();
         QuotaWindowSummary::export_all(&cfg).unwrap();
         ProviderUsageSummary::export_all(&cfg).unwrap();
@@ -238,6 +239,7 @@ mod tests {
             enabled_plugins: vec!["channel-telegram".into()],
             max_delegation_depth: 3,
             appearance: BotAppearance::default(),
+            computer: ComputerConfig::default(),
             created_at: "2026-12-07T00:00:00Z".into(),
             updated_at: "2026-12-07T00:00:00Z".into(),
         };

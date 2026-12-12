@@ -621,6 +621,7 @@ pub(crate) fn provider_config_for_target(
         acp_agent: None,
         acp_effort: None,
         acp_sandbox: None,
+        acp_isolated_profile: cur.acp_isolated_profile,
         working_dir: cur.working_dir,
     })
 }

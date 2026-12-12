@@ -64,12 +64,17 @@ impl ReverseError {
 
 type TerminalRegistry = Arc<StdMutex<HashMap<String, Arc<TerminalEntry>>>>;
 
-/// Shared context for reverse handlers. workspace_root is the confinement
-/// root for fs and terminal cwd checks; permission is only an approval gate.
+/// Shared context for reverse handlers. `session_cwd` is the confinement
+/// root for fs and terminal cwd checks: it is the session's own working
+/// directory (the same value the session was created with), NOT the
+/// daemon's global workspace root — a bot whose working directory lives
+/// outside the global root must still reach its own files, and must
+/// still be refused everything outside its session directory.
+/// Permission is only an approval gate.
 #[derive(Clone)]
 pub(super) struct ReverseContext {
     permission: Option<AcpPermissionContext>,
-    workspace_root: PathBuf,
+    session_cwd: PathBuf,
     event_tx: EventSink,
     terminals: TerminalRegistry,
 }
@@ -77,12 +82,12 @@ pub(super) struct ReverseContext {
 impl ReverseContext {
     pub(super) fn new(
         permission: Option<AcpPermissionContext>,
-        workspace_root: PathBuf,
+        session_cwd: PathBuf,
         event_tx: EventSink,
     ) -> Self {
         Self {
             permission,
-            workspace_root: normalize_absolute_cwd(&workspace_root),
+            session_cwd: normalize_absolute_cwd(&session_cwd),
             event_tx,
             terminals: Arc::new(StdMutex::new(HashMap::new())),
         }
@@ -228,7 +233,7 @@ pub(super) fn confine_existing(root: &Path, requested: &Path) -> Result<PathBuf,
         Ok(target_c)
     } else {
         Err(ReverseError::invalid_params(format!(
-            "path is outside the workspace root: {}",
+            "path is outside the session working directory: {}",
             requested.display()
         )))
     }
@@ -267,7 +272,7 @@ pub(super) fn confine_for_write(root: &Path, requested: &Path) -> Result<PathBuf
         })?;
     if ancestor_c.strip_prefix(&root_c).is_err() {
         return Err(ReverseError::invalid_params(format!(
-            "path is outside the workspace root: {}",
+            "path is outside the session working directory: {}",
             requested.display()
         )));
     }
@@ -281,7 +286,7 @@ pub(super) fn confine_for_write(root: &Path, requested: &Path) -> Result<PathBuf
             Component::ParentDir => {
                 if target == ancestor_c || !target.pop() {
                     return Err(ReverseError::invalid_params(
-                        "path escapes the workspace root",
+                        "path escapes the session working directory",
                     ));
                 }
             }
@@ -310,7 +315,7 @@ fn take_char_prefix(s: &str, max_bytes: usize) -> &str {
 
 async fn fs_read_text_file(ctx: &ReverseContext, params: &Value) -> Result<Value, ReverseError> {
     let path = PathBuf::from(required_str(params, "path")?);
-    let target = confine_existing(&ctx.workspace_root, &path)?;
+    let target = confine_existing(&ctx.session_cwd, &path)?;
     let start_line = params
         .get("line")
         .and_then(|v| v.as_u64())
@@ -357,7 +362,7 @@ async fn fs_write_text_file(
 ) -> Result<Value, ReverseError> {
     let path = PathBuf::from(required_str(params, "path")?);
     let content = required_str(params, "content")?;
-    let target = confine_for_write(&ctx.workspace_root, &path)?;
+    let target = confine_for_write(&ctx.session_cwd, &path)?;
     let summary = format!("Write text file: {}", target.display());
     let status = request_approval(
         ctx,
@@ -377,7 +382,7 @@ async fn fs_write_text_file(
         })?;
     }
     // Re-resolve after directory creation and approval wait, then write.
-    let target = confine_for_write(&ctx.workspace_root, &target)?;
+    let target = confine_for_write(&ctx.session_cwd, &target)?;
     tokio::fs::write(&target, content).await.map_err(|e| {
         ReverseError::internal(format!("failed to write {}: {e}", target.display()))
     })?;
@@ -510,7 +515,7 @@ async fn terminal_create(
     let env_pairs = parse_terminal_env(params);
     let cwd = match params.get("cwd").and_then(|v| v.as_str()) {
         Some(raw) => {
-            let resolved = confine_existing(&ctx.workspace_root, Path::new(raw))?;
+            let resolved = confine_existing(&ctx.session_cwd, Path::new(raw))?;
             let meta = std::fs::metadata(&resolved).map_err(|e| {
                 ReverseError::internal(format!("terminal cwd is not accessible: {e}"))
             })?;
@@ -521,7 +526,7 @@ async fn terminal_create(
             }
             resolved
         }
-        None => ctx.workspace_root.clone(),
+        None => ctx.session_cwd.clone(),
     };
     let byte_limit = params
         .get("outputByteLimit")
@@ -870,5 +875,46 @@ mod tests {
         assert_eq!(err.code, JSONRPC_PERMISSION_DENIED);
         assert!(!target.exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn fs_read_is_confined_to_session_cwd_not_global_workspace_root() {
+        // Faz 0 regression: confinement used to be the daemon's global
+        // workspace root, so a bot whose working_dir lived outside it was
+        // refused its own files. The root is now the session cwd itself:
+        // inside-the-session passes even when outside the global root,
+        // and inside-the-global-root still fails when outside the session.
+        let base = temp_root("sessionroot");
+        let global_ws = base.join("global_ws");
+        let session_cwd = base.join("elsewhere").join("botdir");
+        std::fs::create_dir_all(&global_ws).unwrap();
+        std::fs::create_dir_all(&session_cwd).unwrap();
+        std::fs::write(session_cwd.join("notes.txt"), "bot own file\n").unwrap();
+        std::fs::write(global_ws.join("shared.txt"), "global file\n").unwrap();
+
+        let ctx = ReverseContext::new(None, session_cwd.clone(), Arc::new(StdMutex::new(None)));
+
+        let params = json!({
+            "sessionId": "s1",
+            "path": session_cwd.join("notes.txt").to_string_lossy().to_string(),
+        });
+        let out = handle_reverse_request(&ctx, "fs/read_text_file", params, &Notify::new())
+            .await
+            .unwrap();
+        assert_eq!(out["content"], json!("bot own file\n"));
+
+        let params = json!({
+            "sessionId": "s1",
+            "path": global_ws.join("shared.txt").to_string_lossy().to_string(),
+        });
+        let err = handle_reverse_request(&ctx, "fs/read_text_file", params, &Notify::new())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, JSONRPC_INVALID_PARAMS);
+        assert!(
+            err.message.contains("session working directory"),
+            "{err:?}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

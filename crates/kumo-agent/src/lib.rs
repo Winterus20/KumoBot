@@ -1,9 +1,11 @@
 //! Thin agent state-machine loop, streaming, cancellation, loop breaker, and tool dispatch.
 
 mod background;
+mod computer_status;
 mod control;
 mod delegation;
 mod external_turn;
+mod mcp_surface;
 mod policy;
 mod reroute;
 mod streaming;

@@ -27,6 +27,7 @@ async fn bots_and_primary_switching_crud() {
     let db = Db::open_in_memory().unwrap();
     let b1 = db
         .create_bot(CreateBotRequest {
+            computer: None,
             name: "Bot A".into(),
             role: Some(BotRole::Primary),
             provider: ProviderKind::OpenAiCompat,
@@ -44,6 +45,7 @@ async fn bots_and_primary_switching_crud() {
 
     let b2 = db
         .create_bot(CreateBotRequest {
+            computer: None,
             name: "Bot B".into(),
             role: Some(BotRole::Worker),
             provider: ProviderKind::OpenAiCompat,
@@ -76,6 +78,7 @@ async fn update_bot_switches_provider_and_clears_stale_fields() {
     let db = Db::open_in_memory().unwrap();
     let created = db
         .create_bot(CreateBotRequest {
+            computer: None,
             name: "Switcher".into(),
             role: Some(BotRole::Worker),
             provider: ProviderKind::TokenHarbor,
@@ -105,6 +108,7 @@ async fn update_bot_switches_provider_and_clears_stale_fields() {
         .update_bot(
             &created.id,
             UpdateBotRequest {
+                computer: None,
                 name: None,
                 role: None,
                 provider: Some(ProviderKind::Anthropic),
@@ -131,6 +135,7 @@ async fn update_bot_switches_provider_and_clears_stale_fields() {
         .update_bot(
             &created.id,
             UpdateBotRequest {
+                computer: None,
                 name: None,
                 role: None,
                 provider: Some(ProviderKind::AcpExternal),
@@ -167,6 +172,7 @@ async fn bot_appearance_defaults_to_empty_and_round_trips() {
     let db = Db::open_in_memory().unwrap();
     let created = db
         .create_bot(CreateBotRequest {
+            computer: None,
             name: "Looker".into(),
             role: Some(BotRole::Worker),
             provider: ProviderKind::OpenAiCompat,
@@ -187,6 +193,7 @@ async fn bot_appearance_defaults_to_empty_and_round_trips() {
         .update_bot(
             &created.id,
             UpdateBotRequest {
+                computer: None,
                 appearance: Some(BotAppearance {
                     body_id: "cloud".into(),
                     hue: Some(145),
@@ -213,6 +220,7 @@ async fn bot_appearance_rejects_unknown_body_hue_mood_and_oversized_image() {
     let db = Db::open_in_memory().unwrap();
     let created = db
         .create_bot(CreateBotRequest {
+            computer: None,
             name: "Guard".into(),
             role: Some(BotRole::Worker),
             provider: ProviderKind::OpenAiCompat,
@@ -232,6 +240,7 @@ async fn bot_appearance_rejects_unknown_body_hue_mood_and_oversized_image() {
         .update_bot(
             &created.id,
             UpdateBotRequest {
+                computer: None,
                 appearance: Some(BotAppearance {
                     body_id: "not-a-body".into(),
                     ..Default::default()
@@ -247,6 +256,7 @@ async fn bot_appearance_rejects_unknown_body_hue_mood_and_oversized_image() {
         .update_bot(
             &created.id,
             UpdateBotRequest {
+                computer: None,
                 appearance: Some(BotAppearance {
                     body_id: "cloud".into(),
                     hue: Some(7),
@@ -263,6 +273,7 @@ async fn bot_appearance_rejects_unknown_body_hue_mood_and_oversized_image() {
         .update_bot(
             &created.id,
             UpdateBotRequest {
+                computer: None,
                 appearance: Some(BotAppearance {
                     body_id: "cloud".into(),
                     mood: Some("angry".into()),
@@ -283,6 +294,7 @@ async fn bot_appearance_rejects_unknown_body_hue_mood_and_oversized_image() {
         .update_bot(
             &created.id,
             UpdateBotRequest {
+                computer: None,
                 appearance: Some(BotAppearance {
                     body_id: "cloud".into(),
                     image_data_url: Some(huge),
@@ -299,6 +311,7 @@ async fn bot_appearance_rejects_unknown_body_hue_mood_and_oversized_image() {
         .update_bot(
             &created.id,
             UpdateBotRequest {
+                computer: None,
                 appearance: Some(BotAppearance {
                     body_id: "rocket".into(),
                     hue: Some(15),
@@ -325,6 +338,7 @@ async fn bot_appearance_rejects_invalid_custom_color() {
     let db = Db::open_in_memory().unwrap();
     let created = db
         .create_bot(CreateBotRequest {
+            computer: None,
             name: "Tint".into(),
             role: Some(BotRole::Worker),
             provider: ProviderKind::OpenAiCompat,
@@ -344,6 +358,7 @@ async fn bot_appearance_rejects_invalid_custom_color() {
             .update_bot(
                 &created.id,
                 UpdateBotRequest {
+                    computer: None,
                     appearance: Some(BotAppearance {
                         custom_color: Some(bad.into()),
                         ..Default::default()
@@ -362,6 +377,7 @@ async fn bot_appearance_rejects_invalid_custom_color() {
         .update_bot(
             &created.id,
             UpdateBotRequest {
+                computer: None,
                 appearance: Some(BotAppearance {
                     custom_color: Some("  #00FF7F ".into()),
                     ..Default::default()
@@ -381,6 +397,7 @@ async fn archive_bot_excludes_from_list_and_hard_delete_removes_everything() {
     let primary = setup_bot(&db).await;
     let worker = db
         .create_bot(CreateBotRequest {
+            computer: None,
             name: "Archived Worker".into(),
             role: Some(BotRole::Worker),
             provider: ProviderKind::Anthropic,
@@ -531,6 +548,7 @@ async fn delete_archived_removes_only_archived_and_keeps_memories() {
     .await;
     let other_bot = db
         .create_bot(CreateBotRequest {
+            computer: None,
             name: "Other Bot".into(),
             role: Some(BotRole::Worker),
             provider: ProviderKind::Anthropic,

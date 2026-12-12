@@ -74,6 +74,7 @@ async fn setup_state() -> TestState {
     let bot_manager = BotManager::new(db.clone(), event_tx.clone());
     let primary = bot_manager
         .create_bot(CreateBotRequest {
+                computer: None,
             name: "Kumo Prime".to_string(),
             role: Some(BotRole::Primary),
             provider: ProviderKind::OpenAiCompat,
@@ -134,6 +135,7 @@ async fn setup_state() -> TestState {
 
 fn test_create_bot_request(name: &str) -> CreateBotRequest {
     CreateBotRequest {
+        computer: None,
         name: name.into(),
         role: Some(BotRole::Worker),
         provider: ProviderKind::OpenAiCompat,

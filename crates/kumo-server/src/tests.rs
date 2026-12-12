@@ -82,6 +82,7 @@ async fn setup_test_app_with_limits(server_limits: ServerLimits) -> TestHarness 
     let bot_manager = BotManager::new(db.clone(), event_tx.clone());
     let primary = bot_manager
         .create_bot(CreateBotRequest {
+                computer: None,
             name: "Kumo Prime".to_string(),
             role: Some(BotRole::Primary),
             provider: ProviderKind::OpenAiCompat,
@@ -247,6 +248,7 @@ async fn health_bots_and_api_routes_work() {
 
     // POST /api/bots -> create worker
     let create_bot = CreateBotRequest {
+                computer: None,
         name: "Reviewer".into(),
         role: Some(BotRole::Worker),
         provider: ProviderKind::OpenAiCompat,
@@ -400,6 +402,7 @@ async fn bot_delete_archive_complete_and_primary_guard_routes_work() {
 
     // Create a worker bot and give it one stored message.
     let create_worker = CreateBotRequest {
+                computer: None,
         name: "Delete Me".into(),
         role: Some(BotRole::Worker),
         provider: ProviderKind::OpenAiCompat,

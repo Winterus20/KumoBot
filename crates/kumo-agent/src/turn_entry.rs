@@ -210,9 +210,24 @@ impl AgentLoop {
         // A stored bot route (written by `switch_model` in an earlier turn
         // of this bot's chat, or by the host exhaustion reroute below) wins over
         // the persisted profile.
+        //
+        // A route is a turn-start copy carrying provider/model/base_url/
+        // provider_config replacements, not a whole-profile snapshot: only
+        // those fields are overlaid, so every other field (notably `computer`,
+        // which the writers copy verbatim from an older turn) always comes
+        // from the freshly loaded DB profile. Otherwise a route written while
+        // computer use was Browser would resurrect that mode after the user
+        // disables it (stale route).
         if let Some(route) = self.bot_route(bot_id) {
             if route.id == bot.id {
-                bot = route;
+                bot.provider = route.provider;
+                bot.model = route.model;
+                bot.base_url = route.base_url;
+                bot.provider_config = route.provider_config;
+                // Keep the stored route in sync with the sanitized view, so the
+                // turn loop's re-application of the route can never re-introduce
+                // a stale non-provider field later in this turn.
+                self.set_bot_route(bot_id, bot.clone());
             }
         }
         bot = self.host_reroute_if_exhausted(bot_id, bot).await;

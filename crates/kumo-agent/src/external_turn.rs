@@ -11,6 +11,7 @@ use super::usage_meter::{MeterSource, TurnUsage};
 use super::{AgentError, AgentLoop, AgentResult, TurnContext};
 use super::reroute::rail_target_for_bot;
 use super::support::{turn_usage_json, estimate_tokens};
+use super::turn_loop::turn_completed_usage;
 
 impl AgentLoop {
     pub(crate) async fn execute_external_turn(
@@ -84,6 +85,10 @@ impl AgentLoop {
         // append at the tail, exactly like the native path does with message tails (the
         // previous turn's usage meter is what the agent sees here, so it stays one turn
         // behind and never accumulates).
+        // The computer block is refreshed from the turn-start profile snapshot
+        // before draining, so it rides the same tail (ahead of the usage
+        // meter); `Off` queues nothing and the prompt stays unchanged.
+        self.push_computer_status(&ctx.bot);
         let queued_updates = self.drain_system_updates(&ctx.bot_id);
         let effective_prompt = if queued_updates.is_empty() {
             effective_prompt
@@ -823,11 +828,15 @@ impl AgentLoop {
             }
         }
 
+        // Token buckets ride along when the runtime reported them (or the
+        // local-estimate fallback above produced them, flagged `estimated`);
+        // a context-fill/quota-only turn reports `None` instead of a fake zero.
         self.emit_persisted_event(
             Some(&ctx.bot_id),
             &EventKind::TurnCompleted {
                 turn_id: ctx.turn_id.clone(),
                 message: assistant_msg,
+                usage: turn_completed_usage(&turn_usage),
             },
         )
         .await;

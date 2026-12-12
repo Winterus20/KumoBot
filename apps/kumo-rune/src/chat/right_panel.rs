@@ -1,5 +1,7 @@
 use super::*;
 
+use kumo_proto::{BrowserProfileKind, ComputerMode, ComputerPermissionLevel};
+
 /// The side-slot panel (tabs Bot/İş) at `width` points. `main_width` is the
 /// whole chat pane the panel shares: the resize grip clamps drags against it.
 /// The narrow drawer reuses the same content at its own fixed width and gets no
@@ -168,14 +170,42 @@ pub(super) fn right_panel(s: &AppState, kit: &Kit, theme: &UiTheme, width: f32, 
         } else {
             "—".to_string()
         };
+        let mut computer_card = panel_card("panel-computer", theme)
+            .child(kv("Durum", s.connection.label().to_string()))
+            .child(kv("Son senkron", s.last_sync_hhmm.clone().unwrap_or_else(|| "henüz yok".to_string())))
+            .child(kv("Daemon", daemon_value));
+        // Real bot computer settings (the profile the Bot tab edits): Mod
+        // always reads when a profile is selected; the permission level and,
+        // in Browser mode, the browser profile follow. No profile selected
+        // keeps the card at the connection rows above — nothing invented.
+        if let Some(profile) = s.selected_bot_profile() {
+            let cfg = &profile.computer;
+            let mode_label = match cfg.mode {
+                ComputerMode::Off => "Kapalı",
+                ComputerMode::Browser => "Tarayıcı",
+                ComputerMode::Computer => "Bilgisayarım",
+                ComputerMode::Vm => "Sanal Makine",
+            };
+            computer_card = computer_card.child(kv("Mod", mode_label.to_string()));
+            if cfg.mode != ComputerMode::Off {
+                let level_label = match cfg.permission_level {
+                    ComputerPermissionLevel::Rahat => "Rahat",
+                    ComputerPermissionLevel::Sor => "Sor",
+                    ComputerPermissionLevel::Siki => "Sıkı",
+                };
+                computer_card = computer_card.child(kv("İzin seviyesi", level_label.to_string()));
+                if cfg.mode == ComputerMode::Browser {
+                    let profile_label = match cfg.browser_profile {
+                        BrowserProfileKind::Isolated => "İzole",
+                        BrowserProfileKind::Real => "Gerçek",
+                    };
+                    computer_card = computer_card.child(kv("Profil", profile_label.to_string()));
+                }
+            }
+        }
         body = body
             .child(panel_section_header("Bilgisayar", theme))
-            .child(
-                panel_card("panel-computer", theme)
-                    .child(kv("Durum", s.connection.label().to_string()))
-                    .child(kv("Son senkron", s.last_sync_hhmm.clone().unwrap_or_else(|| "henüz yok".to_string())))
-                    .child(kv("Daemon", daemon_value)),
-            );
+            .child(computer_card);
         let prompts = [
             "Son yaptığın işi özetle",
             "Bu projede ilgili dosyaları bul ve açıkla",

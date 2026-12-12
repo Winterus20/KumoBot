@@ -32,6 +32,7 @@ CREATE TABLE IF NOT EXISTS bots (
     max_delegation_depth INTEGER NOT NULL DEFAULT 3,
     provider_config_json TEXT NOT NULL DEFAULT '{}',
     appearance_json TEXT NOT NULL DEFAULT '{}',
+    computer_json TEXT NOT NULL DEFAULT '{}',
     compaction_summary TEXT,
     compacted_up_to_message_id TEXT,
     deleted_at TEXT,
@@ -485,4 +486,104 @@ CREATE TABLE IF NOT EXISTS ui_prefs (
 "#,
         add_columns: &[],
     },
+    Migration {
+        version: 18,
+        name: "bot_computer_json",
+        // Empty `{}` keeps existing bots on the all-default computer config
+        // (mode off). Field values are validated in the store CRUD path,
+        // not in SQL.
+        sql: "",
+        add_columns: &[("bots", "computer_json", "TEXT NOT NULL DEFAULT '{}'")],
+    },
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::MIGRATIONS;
+    use rusqlite::Connection;
+
+    fn column_names(conn: &Connection, table: &str) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .unwrap();
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1)).unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    }
+
+    #[test]
+    fn v18_declares_bot_computer_json_idempotently() {
+        let migration = MIGRATIONS
+            .iter()
+            .find(|m| m.version == 18)
+            .expect("migration v18 exists");
+        assert_eq!(migration.name, "bot_computer_json");
+        assert_eq!(
+            migration.add_columns,
+            &[("bots", "computer_json", "TEXT NOT NULL DEFAULT '{}'")]
+        );
+        assert_eq!(MIGRATIONS.last().unwrap().version, 18);
+        let mut versions: Vec<i64> = MIGRATIONS.iter().map(|m| m.version).collect();
+        versions.sort_unstable();
+        versions.dedup();
+        assert_eq!(versions.len(), MIGRATIONS.len(), "versions stay unique");
+    }
+
+    #[test]
+    fn v18_applies_to_a_pre_v18_database_and_reapplies_cleanly() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::schema::run_migrations(&mut conn).unwrap();
+
+        // Rewind to a pre-v18 shape: no computer_json column, but a bot row
+        // written by the old schema.
+        conn.execute_batch(
+            "ALTER TABLE bots DROP COLUMN computer_json;
+             DELETE FROM schema_migrations WHERE version >= 18;
+             INSERT INTO bots (id, name, role, provider, model, system_prompt, created_at, updated_at)
+             VALUES ('bot_legacy', 'Legacy', 'worker', 'open_ai_compat', 'm', 'p',
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+        assert!(!column_names(&conn, "bots")
+            .iter()
+            .any(|c| c == "computer_json"));
+
+        crate::schema::run_migrations(&mut conn).unwrap();
+
+        assert_eq!(
+            column_names(&conn, "bots")
+                .iter()
+                .filter(|c| *c == "computer_json")
+                .count(),
+            1,
+            "migration v18 must add bots.computer_json exactly once"
+        );
+        let (name, latest): (String, i64) = conn
+            .query_row(
+                "SELECT (SELECT name FROM schema_migrations WHERE version = 18),
+                        (SELECT MAX(version) FROM schema_migrations)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(name, "bot_computer_json");
+        assert_eq!(latest, 18);
+        let computer_json: String = conn
+            .query_row(
+                "SELECT computer_json FROM bots WHERE id = 'bot_legacy'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(computer_json, "{}");
+
+        crate::schema::run_migrations(&mut conn).unwrap();
+        assert_eq!(
+            column_names(&conn, "bots")
+                .iter()
+                .filter(|c| *c == "computer_json")
+                .count(),
+            1,
+            "re-running migrations must stay a no-op"
+        );
+    }
+}

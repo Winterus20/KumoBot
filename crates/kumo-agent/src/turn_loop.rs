@@ -2,7 +2,7 @@
 //! thought flushing.
 
 use serde_json::json;
-use kumo_proto::{EventKind, HookDecision, HookPoint, MessageRole, ToolCallDto};
+use kumo_proto::{EventKind, HookDecision, HookPoint, MessageRole, ToolCallDto, TurnUsageDto};
 use kumo_provider::{
     estimate_cost,
     is_external_provider,
@@ -15,6 +15,26 @@ use kumo_store::{NewMessage, QuotaView, UsageRecord};
 use super::usage_meter::{MeterSource, TurnUsage};
 use super::{AgentError, AgentLoop, AgentResult, TurnContext, InterruptCause};
 use super::support::{turn_usage_json, tool_batch_signature, estimate_tokens, journal_step_index};
+
+/// Wire form of a turn's accumulated usage for `TurnCompleted`.
+///
+/// Returns `None` when the turn produced no token buckets at all (an external
+/// runtime that reported only context fill or quota): publishing an all-zero
+/// DTO would read as a measured zero, which the usage meter explicitly avoids.
+/// Otherwise the buckets mirror the recorded usage row, cache axes included
+/// as reported zeros, and `estimated` carries the local-estimate flag.
+pub(crate) fn turn_completed_usage(turn: &TurnUsage) -> Option<TurnUsageDto> {
+    if turn.normalized.is_empty() && !turn.estimated {
+        return None;
+    }
+    Some(TurnUsageDto {
+        uncached_input: turn.normalized.uncached_input,
+        cache_read: Some(turn.normalized.cache_read),
+        cache_write: Some(turn.normalized.cache_write),
+        output: turn.normalized.output,
+        estimated: turn.estimated,
+    })
+}
 
 impl AgentLoop {
     pub(crate) async fn execute_turn_loop(
@@ -136,6 +156,10 @@ impl AgentLoop {
                 // prompt) instead of failing provider resolution next step.
                 return self.execute_external_turn(ctx, initial_user_text).await;
             }
+            // Queue the computer-status block before the drain so the cold first
+            // call already carries it; `collect_tools_for_bot` re-pushes after
+            // the drain for the next iteration (replace semantics keep one).
+            self.push_computer_status(&ctx.bot);
             let queued_updates = self.drain_system_updates(&ctx.bot_id);
             // Budget against the model's real window so a small-context model compacts
             // sooner instead of failing the request with a provider 400.
@@ -512,6 +536,7 @@ impl AgentLoop {
                     &EventKind::TurnCompleted {
                         turn_id: ctx.turn_id.clone(),
                         message: assistant_msg,
+                        usage: turn_completed_usage(&turn_usage),
                     },
                 )
                 .await;
@@ -553,6 +578,7 @@ impl AgentLoop {
                     &EventKind::TurnCompleted {
                         turn_id: ctx.turn_id.clone(),
                         message: followup,
+                        usage: turn_completed_usage(&turn_usage),
                     },
                 )
                 .await;
@@ -787,5 +813,111 @@ impl AgentLoop {
             },
         )
         .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kumo_provider::NormalizedUsage;
+
+    fn reported_turn() -> TurnUsage {
+        TurnUsage {
+            normalized: NormalizedUsage {
+                uncached_input: 1200,
+                cache_read: 8000,
+                cache_write: 200,
+                output: 340,
+            },
+            estimated: false,
+            calls: 2,
+            source: MeterSource::ApiPriced,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn reported_buckets_map_to_some_dto() {
+        let dto = turn_completed_usage(&reported_turn()).expect("reported buckets");
+        assert_eq!(dto.uncached_input, 1200);
+        assert_eq!(dto.cache_read, Some(8000));
+        assert_eq!(dto.cache_write, Some(200));
+        assert_eq!(dto.output, 340);
+        assert!(!dto.estimated);
+    }
+
+    #[test]
+    fn context_only_turn_maps_to_none_not_a_fake_zero() {
+        // ACP context-fill shape: used/size reported, no token buckets.
+        let turn = TurnUsage {
+            used_context: Some(4210),
+            context_size: Some(200_000),
+            source: MeterSource::AgentReported,
+            ..Default::default()
+        };
+        assert_eq!(turn_completed_usage(&turn), None);
+    }
+
+    #[test]
+    fn estimated_fallback_maps_to_some_flagged_dto() {
+        let turn = TurnUsage {
+            normalized: NormalizedUsage {
+                uncached_input: 900,
+                cache_read: 0,
+                cache_write: 0,
+                output: 25,
+            },
+            estimated: true,
+            calls: 1,
+            source: MeterSource::Unpriced,
+            ..Default::default()
+        };
+        let dto = turn_completed_usage(&turn).expect("estimated buckets");
+        assert!(dto.estimated);
+        assert_eq!(dto.cache_read, Some(0));
+    }
+
+    #[test]
+    fn turn_completed_event_carries_usage_and_tolerates_older_payloads() {
+        let message = kumo_proto::MessageDto {
+            id: "m1".into(),
+            bot_id: "bot_1".into(),
+            role: MessageRole::Assistant,
+            content_text: "done".into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            token_count: 1,
+            is_pruned: false,
+            raw_artifact_path: None,
+            attachments: Vec::new(),
+            created_at: String::new(),
+        };
+        let kind = EventKind::TurnCompleted {
+            turn_id: "t1".into(),
+            message,
+            usage: turn_completed_usage(&reported_turn()),
+        };
+        let value = serde_json::to_value(&kind).unwrap();
+        assert_eq!(
+            value["data"]["usage"]["uncached_input"],
+            serde_json::json!(1200)
+        );
+        assert_eq!(value["data"]["usage"]["cache_read"], serde_json::json!(8000));
+        assert_eq!(value["data"]["usage"]["output"], serde_json::json!(340));
+
+        let decoded: EventKind = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(decoded, kind);
+
+        // Payloads written before the field existed still read, as `None`.
+        let mut legacy = value;
+        legacy["data"]
+            .as_object_mut()
+            .expect("data object")
+            .remove("usage");
+        let decoded: EventKind = serde_json::from_value(legacy).unwrap();
+        match decoded {
+            EventKind::TurnCompleted { usage, .. } => assert_eq!(usage, None),
+            other => panic!("unexpected event: {other:?}"),
+        }
     }
 }

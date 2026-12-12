@@ -5,6 +5,7 @@ use crate::api::{MessageDto, ToolCallDto};
 use crate::approval::ApprovalRequest;
 use crate::bot::BotProfile;
 use crate::plugin::{PluginLogEntry, PluginSummary};
+use crate::telemetry::TurnUsageDto;
 use crate::ui::UiPanel;
 
 /// Sequenced event envelope delivered over WebSocket and `GET /events?since=<event_id>`.
@@ -40,6 +41,11 @@ pub enum EventKind {
     TurnCompleted {
         turn_id: String,
         message: MessageDto,
+        /// Token usage of the finished turn; `None` when the runtime reported
+        /// no token buckets (for example an external agent that only reported
+        /// context fill or quota). Defaults so pre-field payloads stay readable.
+        #[serde(default)]
+        usage: Option<TurnUsageDto>,
     },
     TurnCancelled {
         turn_id: String,

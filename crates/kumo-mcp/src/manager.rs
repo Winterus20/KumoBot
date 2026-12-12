@@ -1,9 +1,11 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use kumo_proto::{McpServerConfig, McpServerStatus, McpServerSummary, McpToolInfo};
+use kumo_proto::{
+    ComputerConfig, ComputerMode, McpServerConfig, McpServerStatus, McpServerSummary, McpToolInfo,
+};
 use serde_json::Value;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
@@ -282,6 +284,39 @@ impl McpManager {
         configs
     }
 
+    /// Return the enabled configurations a bot may receive under its
+    /// computer config, sorted by id. This is the per-bot view of
+    /// [`Self::enabled_configs`] and the single authority for the
+    /// mode + allowlist decision: ACP passthrough goes through here so
+    /// a bot only receives MCP servers while its computer surface is on
+    /// (`Browser`, `Computer`, or `Vm`) and its server **id** (never its
+    /// display name) appears in `computer.mcp_servers`. `Off` yields no
+    /// servers regardless of the allowlist. The match on
+    /// [`ComputerMode`] is exhaustive on purpose (no wildcard), so a
+    /// future mode variant fails compilation here and forces an explicit
+    /// decision instead of silently inheriting a surface. Unknown ids
+    /// in the allowlist are ignored, and an empty allowlist yields no
+    /// servers (opt-in per bot).
+    pub async fn enabled_configs_for_bot(
+        &self,
+        computer: &ComputerConfig,
+    ) -> Vec<McpServerConfig> {
+        match computer.mode {
+            ComputerMode::Browser | ComputerMode::Computer | ComputerMode::Vm => {}
+            ComputerMode::Off => return Vec::new(),
+        }
+        if computer.mcp_servers.is_empty() {
+            return Vec::new();
+        }
+        let allowed: HashSet<&str> =
+            computer.mcp_servers.iter().map(String::as_str).collect();
+        self.enabled_configs()
+            .await
+            .into_iter()
+            .filter(|config| allowed.contains(config.id.as_str()))
+            .collect()
+    }
+
     /// Return all connected MCP tools formatted as provider `ChatToolDef` schemas.
     pub async fn list_tool_defs(&self) -> Vec<ChatToolDef> {
         let reg = self.inner.read().await;
@@ -433,7 +468,7 @@ pub fn format_mcp_tool_name(server_id: &str, tool_name: &str) -> String {
 mod tests {
     use std::collections::BTreeMap;
 
-    use kumo_proto::McpServerConfig;
+    use kumo_proto::{ComputerConfig, ComputerMode, McpServerConfig};
 
     use super::*;
 
@@ -462,6 +497,83 @@ mod tests {
         let ids: Vec<&str> = configs.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, vec!["alpha", "beta"]);
         assert!(configs.iter().all(|c| c.enabled));
+    }
+
+    fn computer(mode: ComputerMode, mcp_servers: &[&str]) -> ComputerConfig {
+        ComputerConfig {
+            mode,
+            mcp_servers: mcp_servers.iter().map(|id| id.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn enabled_configs_for_bot_returns_only_allowed_enabled_servers() {
+        let manager = McpManager::new();
+        manager.add_or_update_server(config("alpha", true)).await;
+        manager.add_or_update_server(config("beta", true)).await;
+        manager.add_or_update_server(config("gamma", false)).await;
+
+        let configs = manager
+            .enabled_configs_for_bot(&computer(
+                ComputerMode::Browser,
+                &["beta", "gamma", "unknown"],
+            ))
+            .await;
+        let ids: Vec<&str> = configs.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["beta"]);
+        assert!(configs.iter().all(|c| c.enabled));
+
+        assert!(manager
+            .enabled_configs_for_bot(&computer(ComputerMode::Browser, &[]))
+            .await
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn enabled_configs_for_bot_off_mode_returns_empty_even_with_allowlist_match() {
+        let manager = McpManager::new();
+        manager.add_or_update_server(config("alpha", true)).await;
+
+        let configs = manager
+            .enabled_configs_for_bot(&computer(ComputerMode::Off, &["alpha"]))
+            .await;
+        assert!(configs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn enabled_configs_for_bot_positive_modes_return_the_same_allowed_set() {
+        // Browser/Computer/Vm are the positive surface modes: all three
+        // must expose the allowlisted ids, so a future variant cannot
+        // silently inherit one of these arms.
+        let manager = McpManager::new();
+        manager.add_or_update_server(config("alpha", true)).await;
+        manager.add_or_update_server(config("beta", true)).await;
+
+        for mode in [
+            ComputerMode::Browser,
+            ComputerMode::Computer,
+            ComputerMode::Vm,
+        ] {
+            let configs = manager
+                .enabled_configs_for_bot(&computer(mode, &["beta"]))
+                .await;
+            let ids: Vec<&str> = configs.iter().map(|c| c.id.as_str()).collect();
+            assert_eq!(ids, vec!["beta"], "mode {mode:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn enabled_configs_for_bot_matches_ids_not_display_names() {
+        // `config("alpha", ..)` has name "name-alpha": the allowlist names
+        // server ids, so a display name must never select a server.
+        let manager = McpManager::new();
+        manager.add_or_update_server(config("alpha", true)).await;
+
+        let configs = manager
+            .enabled_configs_for_bot(&computer(ComputerMode::Browser, &["name-alpha"]))
+            .await;
+        assert!(configs.is_empty());
     }
 }
 

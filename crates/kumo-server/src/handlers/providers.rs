@@ -262,17 +262,20 @@ pub async fn install_provider(
             .await
             .map_err(|err| ApiError::bad_request(err.to_string()))?;
         let installed = spec.is_installed();
-        let command = if req.action == ProviderInstallAction::Update {
-            spec.upgrade_command
+        let command = match req.action {
+            ProviderInstallAction::Update => spec
+                .upgrade_command
                 .clone()
-                .unwrap_or_else(|| spec.command_display.clone())
-        } else {
-            spec.command_display.clone()
+                .unwrap_or_else(|| spec.command_display.clone()),
+            ProviderInstallAction::Uninstall => spec
+                .uninstall_command()
+                .unwrap_or_else(|| spec.command_display.clone()),
+            ProviderInstallAction::Install => spec.command_display.clone(),
         };
-        let verb = if req.action == ProviderInstallAction::Update {
-            "Update"
-        } else {
-            "Install"
+        let verb = match req.action {
+            ProviderInstallAction::Update => "Update",
+            ProviderInstallAction::Uninstall => "Uninstall",
+            ProviderInstallAction::Install => "Install",
         };
         return Ok(Json(ProviderInstallResponse {
             ok: true,
@@ -282,10 +285,13 @@ pub async fn install_provider(
             output: None,
             detail: Some(format!("{verb} started in the background")),
             error: None,
-            next_step: if installed {
-                ProviderSetupStep::Ready
-            } else {
-                ProviderSetupStep::InstallCli
+            // Uninstall inverts the presence reading: the step after the
+            // job is installing again even though the binary is present
+            // right now (mirrors the job manager's initial_next_step).
+            next_step: match req.action {
+                ProviderInstallAction::Uninstall => ProviderSetupStep::InstallCli,
+                _ if installed => ProviderSetupStep::Ready,
+                _ => ProviderSetupStep::InstallCli,
             },
         }));
     }

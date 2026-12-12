@@ -64,7 +64,7 @@ pub use header::{PickerRow, PickerStateKind};
 pub use types::{
     BotContextMenu, BotCreateState, BotEditState, ChatMsg, ClientEvent, ConnectionStatus,
     DraftAttachStatus, DraftAttachment, DraftSource, FailedSend, HeaderEffort,
-    HeaderModelGroup, HeaderRailEntry, MsgSegment, PaletteAction, PaletteItem,
+    HeaderModelGroup, HeaderRailEntry, LastTurnUsage, MsgSegment, PaletteAction, PaletteItem,
     PluginLogLevelFilter,
     ProviderInstallJobView, ProviderViewFilter, ProvidersStatusFilter, QueuedDraft, RailTab,
     ThemePref, TimelineItem,
@@ -474,6 +474,13 @@ pub struct AppState {
     pub providers_install_output_open: HashSet<String>,
     /// Rail whose sign-out awaits the two-step confirmation row.
     pub provider_logout_confirm: Option<String>,
+    /// Rail whose CLI removal awaits the two-step confirmation block
+    /// (providers screen, same arm/confirm pattern as sign-out).
+    pub provider_uninstall_confirm: Option<String>,
+    /// Last reported per-turn token usage per bot (fed by
+    /// TurnCompleted.usage in state/events.rs): bots with no reported
+    /// turn have no entry, and the composer token chip stays hidden.
+    pub last_turn_usage: HashMap<String, LastTurnUsage>,
     pub provider_busy: HashMap<String, &'static str>,
     pub provider_errors: HashMap<String, String>,
     pub provider_test_results: HashMap<String, ProviderTestResponse>,

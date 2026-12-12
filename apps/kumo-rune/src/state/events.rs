@@ -294,7 +294,19 @@ impl AppState {
             }
             ClientEvent::ProviderInstallDone { rail_id, response } => {
                 self.provider_busy.remove(&rail_id);
+                // The terminal response carries no action, so read the
+                // job view before dropping it: a finished removal (the
+                // CLI is gone) must not leave the old account's cached
+                // models pickable, logout parity. Install/update keep
+                // their cache.
+                let was_uninstall = self
+                    .provider_install_jobs
+                    .get(&rail_id)
+                    .is_some_and(|job| job.action == ProviderInstallAction::Uninstall);
                 self.provider_install_jobs.remove(&rail_id);
+                if was_uninstall && response.ok {
+                    self.invalidate_provider_models(&rail_id);
+                }
                 if let Some(err) = &response.error {
                     self.provider_errors
                         .insert(rail_id.clone(), err.clone());
@@ -693,8 +705,24 @@ impl AppState {
                     self.apply_tool_result(&b, &turn_id, &tool_name, &output_preview, is_error);
                 }
             }
-            EventKind::TurnCompleted { turn_id, message } => {
+            EventKind::TurnCompleted { turn_id, message, usage } => {
                 let b = message.bot_id.clone();
+                // Per-turn usage feeds the composer token chip for this
+                // bot (uncached bucket + cache axes as reported); a
+                // turn without a report leaves the last reported usage
+                // untouched instead of fabricating a zero.
+                if let Some(u) = &usage {
+                    self.last_turn_usage.insert(
+                        b.clone(),
+                        LastTurnUsage {
+                            input: u.uncached_input,
+                            cache_read: u.cache_read,
+                            cache_write: u.cache_write,
+                            output: u.output,
+                            estimated: u.estimated,
+                        },
+                    );
+                }
                 if self.find_turn_idx(&turn_id).is_some() {
                     // Live path: feed this bot's poll-clock turn
                     // duration into the worked-for line (the stamp
@@ -891,5 +919,143 @@ impl AppState {
         if cleared {
             self.drain_queue(bot_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod usage_and_uninstall_tests {
+    use super::*;
+    use kumo_proto::{ProviderInstallResponse, TurnUsageDto};
+
+    fn completed_envelope(usage: Option<TurnUsageDto>) -> EventEnvelope {
+        EventEnvelope {
+            event_id: 1,
+            bot_id: Some("bot-1".to_string()),
+            kind: EventKind::TurnCompleted {
+                turn_id: "turn-1".to_string(),
+                message: MessageDto {
+                    id: "msg-1".to_string(),
+                    bot_id: "bot-1".to_string(),
+                    role: MessageRole::Assistant,
+                    content_text: "cevap".to_string(),
+                    tool_calls: Vec::new(),
+                    tool_call_id: None,
+                    token_count: 0,
+                    is_pruned: false,
+                    raw_artifact_path: None,
+                    attachments: Vec::new(),
+                    created_at: "2026-12-12T09:00:00".to_string(),
+                },
+                usage,
+            },
+            created_at: "2026-12-12T09:00:00".to_string(),
+        }
+    }
+
+    #[test]
+    fn turn_completed_with_usage_stores_last_turn_usage_for_the_bot() {
+        let mut s = AppState::new();
+        s.apply_envelope(completed_envelope(Some(TurnUsageDto {
+            uncached_input: 12_400,
+            cache_read: Some(128_400),
+            cache_write: None,
+            output: 3_210,
+            estimated: true,
+        })));
+        assert_eq!(
+            s.last_turn_usage.get("bot-1"),
+            Some(&LastTurnUsage {
+                input: 12_400,
+                cache_read: Some(128_400),
+                cache_write: None,
+                estimated: true,
+                output: 3_210,
+            }),
+            "the composer chip reads this bot's last reported turn"
+        );
+    }
+
+    #[test]
+    fn turn_completed_without_usage_stores_nothing() {
+        let mut s = AppState::new();
+        s.apply_envelope(completed_envelope(None));
+        assert!(
+            s.last_turn_usage.is_empty(),
+            "no report means the chip stays hidden, never a fabricated zero"
+        );
+    }
+
+    fn install_done_event(ok: bool) -> ClientEvent {
+        ClientEvent::ProviderInstallDone {
+            rail_id: "acp_opencode".to_string(),
+            response: ProviderInstallResponse {
+                ok,
+                session_id: None,
+                installed: ok,
+                command: None,
+                output: None,
+                detail: None,
+                error: if ok { None } else { Some("başarısız".to_string()) },
+                next_step: ProviderSetupStep::Ready,
+            },
+        }
+    }
+
+    #[test]
+    fn uninstall_done_invalidates_cached_models_install_done_keeps_them() {
+        let cached = vec![ProviderModelInfo {
+            id: "demo-model".to_string(),
+            display_name: None,
+            is_free: false,
+            context_window: None,
+            supported_efforts: Vec::new(),
+            default_effort: None,
+            price_input_micro_per_mtok: None,
+            price_output_micro_per_mtok: None,
+            supports_vision: None,
+            supports_tools: None,
+            supports_reasoning: false,
+        }];
+
+        // Uninstall success: the removed CLI's cached models drop
+        // everywhere, like a sign-out.
+        let mut s = AppState::new();
+        s.provider_models.insert("acp_opencode".to_string(), cached.clone());
+        s.provider_install_jobs.insert(
+            "acp_opencode".to_string(),
+            ProviderInstallJobView {
+                session_id: "job-1".to_string(),
+                phase: ProviderInstallPhase::Completed,
+                tail: String::new(),
+                action: ProviderInstallAction::Uninstall,
+                started_at: Instant::now(),
+            },
+        );
+        s.apply_client_event(install_done_event(true));
+        assert!(
+            !s.provider_models.contains_key("acp_opencode"),
+            "a removed CLI leaves no pickable cached models"
+        );
+        assert!(!s.provider_install_jobs.contains_key("acp_opencode"));
+
+        // Install success: the decision differs only by action, and
+        // the refreshed cache survives.
+        let mut s = AppState::new();
+        s.provider_models.insert("acp_opencode".to_string(), cached);
+        s.provider_install_jobs.insert(
+            "acp_opencode".to_string(),
+            ProviderInstallJobView {
+                session_id: "job-1".to_string(),
+                phase: ProviderInstallPhase::Completed,
+                tail: String::new(),
+                action: ProviderInstallAction::Install,
+                started_at: Instant::now(),
+            },
+        );
+        s.apply_client_event(install_done_event(true));
+        assert!(
+            s.provider_models.contains_key("acp_opencode"),
+            "an install keeps the model cache"
+        );
     }
 }

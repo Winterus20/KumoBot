@@ -177,6 +177,7 @@ async fn providers_catalog_test_and_bot_provider_config_roundtrip() {
 
     // POST /api/bots with TokenHarbor provider_config
     let create_th = CreateBotRequest {
+                computer: None,
         name: "TokenHarbor Prime".into(),
         role: Some(BotRole::Worker),
         provider: ProviderKind::TokenHarbor,
