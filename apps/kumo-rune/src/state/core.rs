@@ -75,6 +75,8 @@ impl AppState {
             header_model_menu_open: false,
             header_model_selected: 0,
             header_rail_focus: None,
+            header_model_effort_probe: None,
+            header_model_effort_probe_sent: false,
             header_recents: Vec::new(),
             header_pinned_models: Vec::new(),
             header_effort_memory: HashMap::new(),

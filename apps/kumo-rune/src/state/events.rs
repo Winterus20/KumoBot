@@ -301,8 +301,12 @@ impl AppState {
                     }
                 }
                 self.stamp_provider_models_fetched(&rail_id);
-                self.provider_models.insert(rail_id, models);
+                self.provider_models.insert(rail_id.clone(), models);
                 self.persist_provider_model_cache();
+                // A pending effort probe for this rail resolves against the
+                // list that just landed (levels -> stay open on the chips,
+                // none after the targeted probe -> close).
+                self.resolve_header_effort_probe(&rail_id);
             }
             ClientEvent::ProviderVaultDone {
                 rail_id, deleted, ..
@@ -322,6 +326,16 @@ impl AppState {
                     Some(rail_id) => {
                         self.provider_busy.remove(&rail_id);
                         self.provider_install_jobs.remove(&rail_id);
+                        // A failed effort probe leaves nothing to pick: drop
+                        // the pending probe and close with it.
+                        if self
+                            .header_model_effort_probe
+                            .as_ref()
+                            .is_some_and(|(e, _)| e == &rail_id)
+                        {
+                            self.clear_header_effort_probe();
+                            self.header_model_menu_open = false;
+                        }
                         // Models/test auth failures surface here too: the
                         // daemon clears its probe cache on them, so reload
                         // the catalog and let the card fall back to its

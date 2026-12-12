@@ -734,6 +734,7 @@ impl AppState {
     pub fn toggle_header_model_menu(&mut self) {
         if self.header_model_menu_open {
             self.header_model_menu_open = false;
+            self.clear_header_effort_probe();
             return;
         }
         if self.selected_bot_profile().is_none() {
@@ -889,6 +890,110 @@ impl AppState {
 
     pub fn close_header_model_menu(&mut self) {
         self.header_model_menu_open = false;
+        self.clear_header_effort_probe();
+    }
+
+    pub(super) fn clear_header_effort_probe(&mut self) {
+        self.header_model_effort_probe = None;
+        self.header_model_effort_probe_sent = false;
+    }
+
+    /// Targeted reload that makes the daemon probe THIS model's levels (the
+    /// model-list handler enriches only the named model). While the rail is
+    /// busy the request is deferred: the in-flight prefetch landing re-fires
+    /// it from resolve_header_effort_probe with the probe still pending.
+    pub(super) fn queue_header_effort_probe(&mut self, entry_id: &str, model_id: &str) {
+        if self.provider_busy_label(entry_id).is_some() {
+            return;
+        }
+        let Some(entry) = self
+            .providers
+            .iter()
+            .find(|e| e.id == entry_id)
+            .cloned()
+        else {
+            return;
+        };
+        if !self.begin_provider_action(entry_id, "Modeller yükleniyor…") {
+            return;
+        }
+        let profile = self.selected_bot_profile().cloned();
+        let is_current = profile.as_ref().is_some_and(|p| {
+            let preset = p.provider_config.clone().unwrap_or_default().acp_preset;
+            p.provider == entry.provider && preset == entry.acp_preset
+        });
+        let base_url = if is_current {
+            profile
+                .as_ref()
+                .and_then(|p| p.base_url.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| entry.default_base_url.clone())
+        } else {
+            entry.default_base_url.clone()
+        };
+        let bot_id = if is_current {
+            profile.as_ref().map(|p| p.id.clone())
+        } else {
+            None
+        };
+        self.header_model_effort_probe_sent = true;
+        self.send_command(UiCommand::LoadProviderModels {
+            rail_id: entry.id.clone(),
+            provider: entry.provider,
+            acp_preset: entry.acp_preset,
+            base_url,
+            bot_id,
+            model: Some(model_id.to_string()),
+            open_models: false,
+        });
+    }
+
+    /// A model list landed for a pending effort probe: resolve it. Levels
+    /// present -> apply the model's default when the draft effort is not one
+    /// of them and keep the menu open for the pick. Still none after the
+    /// targeted probe -> the model is level-less, close. Still none and the
+    /// targeted probe was never sent (this landing was the prefetch) ->
+    /// send it now. Returns true when a probe was pending for this rail.
+    pub(super) fn resolve_header_effort_probe(&mut self, rail_id: &str) -> bool {
+        let Some((entry_id, model_id)) = self.header_model_effort_probe.clone() else {
+            return false;
+        };
+        if entry_id != rail_id {
+            return false;
+        }
+        if self.draft_effort_choices().is_some() {
+            if let Some(def) = self.draft_model_default_effort(&model_id) {
+                let cur = self.bot_edit.acp_effort.trim().to_string();
+                let supported = self
+                    .draft_effort_choices()
+                    .is_some_and(|c| c.supported.iter().any(|e| e == &cur));
+                if !supported && self.bot_edit.acp_effort != def {
+                    self.bot_edit.acp_effort = def.clone();
+                    if let Some(bot_id) = self.selected_bot.clone() {
+                        if let Some(edit) =
+                            self.form_edits.get_mut(&format!("bot:{bot_id}:acp_effort"))
+                        {
+                            edit.text = def.clone();
+                            let end = edit.text.len();
+                            edit.anchor = end;
+                            edit.focus = end;
+                        }
+                    }
+                    self.commit_provider_config();
+                }
+            }
+            self.clear_header_effort_probe();
+            return true;
+        }
+        if !self.header_model_effort_probe_sent {
+            self.queue_header_effort_probe(&entry_id, &model_id);
+            return true;
+        }
+        self.clear_header_effort_probe();
+        self.header_model_menu_open = false;
+        true
     }
 
     /// What the picker currently lists: (models, providers with rows). The
@@ -1250,19 +1355,41 @@ impl AppState {
     /// the cached live list of the entry matching the draft provider:
     /// the matching catalog entry first, then the bot panel's own
     /// "bot:{id}" load cache. Same selection rule as header_effort:
+    /// Catalog entry that owns the drafted model: among the entries matching
+    /// the draft provider+preset, the first whose cache holds the model with
+    /// levels, else the first holding it at all, else the first match. A
+    /// plain find-by-provider is wrong when two entries share a preset (the
+    /// demo catalog does): the first may hold no list for this model.
+    fn draft_entry_id_for_model(&self, model_id: &str) -> Option<String> {
+        let matching: Vec<&ProviderCatalogEntry> = self
+            .providers
+            .iter()
+            .filter(|e| {
+                e.provider == self.bot_edit.provider && e.acp_preset == self.bot_edit.acp_preset
+            })
+            .collect();
+        let has_model = |e: &ProviderCatalogEntry, with_efforts: bool| {
+            self.provider_models.get(&e.id).is_some_and(|models| {
+                models
+                    .iter()
+                    .any(|m| m.id == model_id && (!with_efforts || !m.supported_efforts.is_empty()))
+            })
+        };
+        matching
+            .iter()
+            .find(|e| has_model(e, true))
+            .or_else(|| matching.iter().find(|e| has_model(e, false)))
+            .or_else(|| matching.first())
+            .map(|e| e.id.clone())
+    }
+
     /// the draft value when supported, else the model's default.
     pub fn draft_effort_choices(&self) -> Option<HeaderEffort> {
         // Catalog cache first, then the bot panel's own "bot:{id}"
         // load cache — including when no catalog entry matches the
         // draft provider (the bot cache must not be unreachable).
-        let entry_id = self
-            .providers
-            .iter()
-            .find(|e| {
-                e.provider == self.bot_edit.provider && e.acp_preset == self.bot_edit.acp_preset
-            })
-            .map(|e| e.id.clone());
         let model_id = self.bot_edit.model.trim();
+        let entry_id = self.draft_entry_id_for_model(model_id);
         let info = entry_id
             .as_deref()
             .and_then(|id| self.provider_models.get(id))
@@ -1304,15 +1431,7 @@ impl AppState {
         if !current.supported.iter().any(|e| e == effort) {
             return;
         }
-        if let Some(entry_id) = self
-            .providers
-            .iter()
-            .find(|e| {
-                e.provider == self.bot_edit.provider
-                    && e.acp_preset == self.bot_edit.acp_preset
-            })
-            .map(|e| e.id.clone())
-        {
+        if let Some(entry_id) = self.draft_entry_id_for_model(self.bot_edit.model.trim()) {
             let model = self.bot_edit.model.trim().to_string();
             self.record_effort_memory(&entry_id, &model, effort);
         }
@@ -1334,15 +1453,7 @@ impl AppState {
     /// Panel counterpart of select_header_effort_default: clear the
     /// drafted effort (and its memory) so the provider default applies.
     pub fn select_draft_effort_default(&mut self) {
-        if let Some(entry_id) = self
-            .providers
-            .iter()
-            .find(|e| {
-                e.provider == self.bot_edit.provider
-                    && e.acp_preset == self.bot_edit.acp_preset
-            })
-            .map(|e| e.id.clone())
-        {
+        if let Some(entry_id) = self.draft_entry_id_for_model(self.bot_edit.model.trim()) {
             let model = self.bot_edit.model.trim().to_string();
             self.header_effort_memory.remove(&format!("{entry_id}:{model}"));
             self.persist_header_extra_prefs();
@@ -1393,10 +1504,8 @@ impl AppState {
     /// ("bot:{id}"), so a panel pick and a header pick land on the same
     /// stored effort.
     pub(super) fn draft_model_default_effort(&self, model_id: &str) -> Option<String> {
-        if let Some(entry) = self.providers.iter().find(|e| {
-            e.provider == self.bot_edit.provider && e.acp_preset == self.bot_edit.acp_preset
-        }) {
-            if let Some(effort) = self.cached_model_default_effort(&entry.id, model_id) {
+        if let Some(entry_id) = self.draft_entry_id_for_model(model_id) {
+            if let Some(effort) = self.cached_model_default_effort(&entry_id, model_id) {
                 return Some(effort);
             }
         }
@@ -1428,6 +1537,7 @@ impl AppState {
             profile.provider != entry.provider || current_preset != entry.acp_preset;
         if !provider_changed && profile.model == model_id {
             self.header_model_menu_open = false;
+            self.clear_header_effort_probe();
             return;
         }
         self.record_header_recent(entry_id, model_id);
@@ -1475,9 +1585,14 @@ impl AppState {
                 ..Default::default()
             },
         );
-        if self.draft_effort_choices().is_some() {
-            // Stay open on the picked provider with the cursor on the picked
-            // row, so the level chips under the panes are the next click.
+        // Stay open on the picked provider with the cursor on the picked
+        // row, so the level chips under the panes are the next click. ACP
+        // lists only carry levels for the model the daemon probed (the
+        // bot's previous one), so an ACP pick without cached levels is
+        // unknown rather than level-less: probe this model, then decide.
+        let known_levels = self.draft_effort_choices().is_some();
+        let probe_levels = !known_levels && entry.provider == ProviderKind::AcpExternal;
+        if known_levels || probe_levels {
             self.header_model_menu_open = true;
             self.header_rail_focus = Some(entry.id.clone());
             self.header_model_selected = self
@@ -1485,8 +1600,15 @@ impl AppState {
                 .iter()
                 .position(|(eid, mid)| eid == entry_id && mid == model_id)
                 .unwrap_or(0);
+            if probe_levels {
+                self.header_model_effort_probe =
+                    Some((entry.id.clone(), model_id.to_string()));
+                self.header_model_effort_probe_sent = false;
+                self.queue_header_effort_probe(&entry.id, model_id);
+            }
         } else {
             self.header_model_menu_open = false;
+            self.clear_header_effort_probe();
         }
     }
 }

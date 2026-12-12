@@ -828,7 +828,17 @@ pub fn model_menu_overlay(
         .or_else(|| current_entry_id.clone());
     // Chrome around the panes: padding, title, search, count and footer, plus
     // the effort block when the present model reports levels.
-    let effort_h = if effort.is_some() { 58.0 } else { 0.0 };
+    // While an ACP pick's levels are being probed the block below shows a
+    // loading line instead of chips; reserve its height so the card does
+    // not jump when the chips land.
+    let effort_pending = effort.is_none() && s.header_model_effort_probe.is_some();
+    let effort_h = if effort.is_some() {
+        58.0
+    } else if effort_pending {
+        34.0
+    } else {
+        0.0
+    };
     // The card sizes to its rows, capped well below the window edge (see
     // model_menu_body_cap): a two-model provider should not open a mostly
     // empty panel, and a provider with hundreds of models should not cover
@@ -1189,6 +1199,22 @@ pub fn model_menu_overlay(
     // the saved one until a pick lands, the pick after), not to the row under
     // the cursor: it sits under the panes, titled with that model, so a pick
     // never looks like it re-levels the model it is about to switch to.
+    if effort_pending {
+        card = card.child(
+            row()
+                .key("header-model-effort-loading")
+                .w_full()
+                .gap(6.0)
+                .center_y()
+                .child(icon(&icons::BRAIN, 14.0).color(theme.text_secondary))
+                .child(
+                    text("Düşünme seviyeleri yükleniyor…")
+                        .font(ts::CAPTION)
+                        .color(theme.text_secondary),
+                ),
+        );
+    }
+
     if let Some(effort) = effort {
         let effort_model = effective_model
             .as_deref()

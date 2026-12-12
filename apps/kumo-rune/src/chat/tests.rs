@@ -970,18 +970,41 @@ fn model_menu_body_cap_keeps_the_card_off_the_full_window() {
 }
 
 #[test]
-fn model_menu_row_pick_switches_the_bot_model() {
+fn model_menu_acp_pick_probes_levels_and_shows_chips_when_they_land() {
     let mut rt = model_menu_runtime();
     let rail = find(&rt, "header-rail-acp_opencode");
     click(&mut rt, centre(&rail));
     settle(&mut rt);
     let row = find(&rt, "header-model-acp_opencode-opencode/pro");
     click(&mut rt, centre(&row));
+    settle(&mut rt);
     assert_eq!(rt.state.bot_edit.model, "opencode/pro");
+    // ACP lists carry levels only for the probed model, so this pick stays
+    // open with a loading line while the daemon probes the picked one.
     assert!(
-        !rt.state.header_model_menu_open,
-        "picking closes the menu"
+        rt.state.header_model_menu_open,
+        "an ACP pick with unknown levels keeps the menu open"
     );
+    find(&rt, "header-model-effort-loading");
+    // The probed list lands (the daemon enriches only the named model).
+    rt.update(|s: &mut AppState, _tx| {
+        s.apply_client_event(crate::state::ClientEvent::ProviderModelsLoaded {
+            rail_id: "acp_opencode".to_string(),
+            models: vec![kumo_proto::ProviderModelInfo {
+                id: "opencode/pro".to_string(),
+                supported_efforts: vec!["low".to_string(), "high".to_string()],
+                default_effort: Some("low".to_string()),
+                ..Default::default()
+            }],
+            open_models: false,
+        });
+    });
+    settle(&mut rt);
+    find(&rt, "header-model-effort");
+    let high = find(&rt, "header-effort-high");
+    click(&mut rt, centre(&high));
+    settle(&mut rt);
+    assert_eq!(rt.state.bot_edit.acp_effort, "high");
 }
 
 #[test]

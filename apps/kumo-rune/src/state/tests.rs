@@ -416,6 +416,129 @@ fn header_pick_without_levels_closes_the_menu() {
 }
 
 #[test]
+fn header_acp_pick_probes_levels_then_applies_to_the_picked_model() {
+    let mut s = header_menu_state();
+    s.providers.push(catalog_entry(
+        "acp-opencode",
+        "OpenCode",
+        ProviderKind::AcpExternal,
+        true,
+    ));
+    s.provider_models.insert(
+        "acp-opencode".to_string(),
+        vec![header_model_info("oc-plain")],
+    );
+    // Fresh cache: the toggle prefetch queue skips it, so the pick own
+    // probe is the load that goes out (the busy test re-marks it after).
+    s.stamp_provider_models_fetched("acp-opencode");
+    s.toggle_header_model_menu();
+    s.select_header_model("acp-opencode", "oc-plain");
+    assert!(s.header_model_menu_open, "unknown ACP levels keep the menu open");
+    assert_eq!(
+        s.header_model_effort_probe,
+        Some(("acp-opencode".to_string(), "oc-plain".to_string()))
+    );
+    assert!(s.header_model_effort_probe_sent, "the probe load went out");
+    assert!(s.provider_busy_label("acp-opencode").is_some());
+    // The probed list lands: levels appear, the default is applied, and the
+    // menu stays open for the level pick.
+    s.apply_client_event(ClientEvent::ProviderModelsLoaded {
+        rail_id: "acp-opencode".to_string(),
+        models: vec![header_model_info_with_efforts(
+            "oc-plain",
+            &["low", "high"],
+            Some("low"),
+        )],
+        open_models: false,
+    });
+    assert!(s.header_model_menu_open);
+    assert!(s.header_model_effort_probe.is_none());
+    let effort = s.header_effort().expect("probed levels");
+    assert_eq!(effort.selected.as_deref(), Some("low"));
+    s.select_header_effort("high");
+    assert_eq!(s.bot_edit.acp_effort, "high");
+    assert_eq!(
+        s.header_effort_memory
+            .get("acp-opencode:oc-plain")
+            .map(|v| v.as_str()),
+        Some("high")
+    );
+}
+
+#[test]
+fn header_acp_probe_landing_without_levels_closes_the_menu() {
+    let mut s = header_menu_state();
+    s.providers.push(catalog_entry(
+        "acp-opencode",
+        "OpenCode",
+        ProviderKind::AcpExternal,
+        true,
+    ));
+    s.provider_models.insert(
+        "acp-opencode".to_string(),
+        vec![header_model_info("oc-plain")],
+    );
+    // Fresh cache: the toggle prefetch queue skips it, so the pick own
+    // probe is the load that goes out (the busy test re-marks it after).
+    s.stamp_provider_models_fetched("acp-opencode");
+    s.toggle_header_model_menu();
+    s.select_header_model("acp-opencode", "oc-plain");
+    assert!(s.header_model_menu_open);
+    s.apply_client_event(ClientEvent::ProviderModelsLoaded {
+        rail_id: "acp-opencode".to_string(),
+        models: vec![header_model_info("oc-plain")],
+        open_models: false,
+    });
+    assert!(!s.header_model_menu_open, "probed and level-less: close");
+    assert!(s.header_model_effort_probe.is_none());
+}
+
+#[test]
+fn header_acp_probe_defers_while_prefetch_in_flight() {
+    let mut s = header_menu_state();
+    s.providers.push(catalog_entry(
+        "acp-opencode",
+        "OpenCode",
+        ProviderKind::AcpExternal,
+        true,
+    ));
+    s.provider_models.insert(
+        "acp-opencode".to_string(),
+        vec![header_model_info("oc-plain")],
+    );
+    // Fresh cache: the toggle prefetch queue skips it, so the pick own
+    // probe is the load that goes out (the busy test re-marks it after).
+    s.stamp_provider_models_fetched("acp-opencode");
+    s.provider_busy
+        .insert("acp-opencode".to_string(), "Modeller yükleniyor…");
+    s.toggle_header_model_menu();
+    s.select_header_model("acp-opencode", "oc-plain");
+    assert!(s.header_model_menu_open);
+    assert!(!s.header_model_effort_probe_sent, "busy rail defers the probe");
+    // The prefetch lands without levels: the probe fires now.
+    s.apply_client_event(ClientEvent::ProviderModelsLoaded {
+        rail_id: "acp-opencode".to_string(),
+        models: vec![header_model_info("oc-plain")],
+        open_models: false,
+    });
+    assert!(s.header_model_menu_open);
+    assert!(s.header_model_effort_probe_sent);
+    assert!(s.provider_busy_label("acp-opencode").is_some());
+    // The targeted probe lands with levels.
+    s.apply_client_event(ClientEvent::ProviderModelsLoaded {
+        rail_id: "acp-opencode".to_string(),
+        models: vec![header_model_info_with_efforts(
+            "oc-plain",
+            &["low", "high"],
+            Some("low"),
+        )],
+        open_models: false,
+    });
+    assert!(s.header_model_menu_open);
+    assert!(s.header_model_effort_probe.is_none());
+    assert!(s.header_effort().is_some());
+}
+#[test]
 fn provider_vault_delete_clears_confirm() {
     let mut s = header_menu_state();
     s.providers[0].vault_key_name = Some("test-key".to_string());

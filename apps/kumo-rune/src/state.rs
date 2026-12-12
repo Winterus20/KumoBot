@@ -126,6 +126,13 @@ pub struct AppState {
     /// own provider (or the first row), a value is the provider entry id,
     /// "#pinned" or "" (all search results).
     pub header_rail_focus: Option<String>,
+    /// (entry_id, model_id) whose reasoning levels are being probed after a
+    /// pick: ACP lists only carry levels for the probed model, so a fresh
+    /// pick asks the daemon for its own before the menu may close.
+    pub header_model_effort_probe: Option<(String, String)>,
+    /// Whether the targeted probe load was actually sent for the pending
+    /// pick (an in-flight prefetch landing first forces the retry).
+    pub header_model_effort_probe_sent: bool,
     /// Most-recent header/panel model picks, (entry_id, model_id),
     /// newest first (max 5): shortcut section in the header menu.
     pub header_recents: Vec<(String, String)>,
