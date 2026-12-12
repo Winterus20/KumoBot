@@ -120,7 +120,13 @@ struct ArcSpec {
 }
 
 fn flatten_arc(out: &mut Vec<Pt>, from: Pt, to: Pt, arc: ArcSpec) {
-    let ArcSpec { rx, ry, rot_deg, large, sweep } = arc;
+    let ArcSpec {
+        rx,
+        ry,
+        rot_deg,
+        large,
+        sweep,
+    } = arc;
     let (x1, y1) = (from[0] as f64, from[1] as f64);
     let (x2, y2) = (to[0] as f64, to[1] as f64);
     if (x1 - x2).abs() < f64::EPSILON && (y1 - y2).abs() < f64::EPSILON {
@@ -171,7 +177,13 @@ fn flatten_arc(out: &mut Vec<Pt>, from: Pt, to: Pt, arc: ArcSpec) {
         let th = theta1 + dtheta * (i as f64 / steps as f64);
         let ex = rx * th.cos();
         let ey = ry * th.sin();
-        push_pt(out, to32([cos_phi * ex - sin_phi * ey + cx, sin_phi * ex + cos_phi * ey + cy]));
+        push_pt(
+            out,
+            to32([
+                cos_phi * ex - sin_phi * ey + cx,
+                sin_phi * ex + cos_phi * ey + cy,
+            ]),
+        );
     }
     // Land exactly on the endpoint (kills float drift at the seam).
     if let Some(last) = out.last_mut() {
@@ -192,11 +204,16 @@ struct Scanner {
 
 impl Scanner {
     fn new(d: &str) -> Scanner {
-        Scanner { chars: d.chars().collect(), pos: 0 }
+        Scanner {
+            chars: d.chars().collect(),
+            pos: 0,
+        }
     }
 
     fn skip_sep(&mut self) {
-        while self.pos < self.chars.len() && matches!(self.chars[self.pos], ' ' | '\t' | '\n' | '\r' | ',') {
+        while self.pos < self.chars.len()
+            && matches!(self.chars[self.pos], ' ' | '\t' | '\n' | '\r' | ',')
+        {
             self.pos += 1;
         }
     }
@@ -255,7 +272,11 @@ impl Scanner {
         }
         let text: String = self.chars[start..self.pos].iter().collect();
         let v: f64 = text.parse().ok()?;
-        if v.is_finite() { Some(v) } else { None }
+        if v.is_finite() {
+            Some(v)
+        } else {
+            None
+        }
     }
 
     fn flag(&mut self) -> Option<bool> {
@@ -304,7 +325,7 @@ pub fn parse_path(d: &str) -> Option<Vec<Vec<Pt>>> {
             cmd = Some(sc.next_cmd()?);
         } else {
             let c = cmd?; // numbers before any command letter
-            // Implicit repetition; moveto pairs degrade to lineto.
+                          // Implicit repetition; moveto pairs degrade to lineto.
             cmd = Some(match c {
                 'M' => 'L',
                 'm' => 'l',
@@ -341,7 +362,11 @@ pub fn parse_path(d: &str) -> Option<Vec<Vec<Pt>>> {
                 }
                 ensure_open(&mut sub, cur);
                 let v = sc.number()? as f32;
-                let pt = if rel { [cur[0] + v, cur[1]] } else { [v, cur[1]] };
+                let pt = if rel {
+                    [cur[0] + v, cur[1]]
+                } else {
+                    [v, cur[1]]
+                };
                 push_pt(&mut sub, pt);
                 cur = pt;
                 prev_cubic_ctrl = None;
@@ -353,7 +378,11 @@ pub fn parse_path(d: &str) -> Option<Vec<Vec<Pt>>> {
                 }
                 ensure_open(&mut sub, cur);
                 let v = sc.number()? as f32;
-                let pt = if rel { [cur[0], cur[1] + v] } else { [cur[0], v] };
+                let pt = if rel {
+                    [cur[0], cur[1] + v]
+                } else {
+                    [cur[0], v]
+                };
                 push_pt(&mut sub, pt);
                 cur = pt;
                 prev_cubic_ctrl = None;
@@ -426,7 +455,18 @@ pub fn parse_path(d: &str) -> Option<Vec<Vec<Pt>>> {
                 let large = sc.flag()?;
                 let sweep = sc.flag()?;
                 let end = read_point(&mut sc, rel, cur)?;
-                flatten_arc(&mut sub, cur, end, ArcSpec { rx, ry, rot_deg: rot, large, sweep });
+                flatten_arc(
+                    &mut sub,
+                    cur,
+                    end,
+                    ArcSpec {
+                        rx,
+                        ry,
+                        rot_deg: rot,
+                        large,
+                        sweep,
+                    },
+                );
                 prev_cubic_ctrl = None;
                 prev_quad_ctrl = None;
                 cur = end;
@@ -451,7 +491,11 @@ pub fn parse_path(d: &str) -> Option<Vec<Vec<Pt>>> {
     if out.is_empty() {
         return None;
     }
-    if out.iter().flatten().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
+    if out
+        .iter()
+        .flatten()
+        .any(|p| !p[0].is_finite() || !p[1].is_finite())
+    {
         return None;
     }
     Some(out)
@@ -532,7 +576,10 @@ mod tests {
     #[test]
     fn barbell_gallery_parses() {
         // Dense small arcs (A commands) around seven plates.
-        let subs = gallery_subpaths(include_str!("../../assets/open-bot-avatar/gallery/barbell.json"), [12.0, 41.0]);
+        let subs = gallery_subpaths(
+            include_str!("../../assets/open-bot-avatar/gallery/barbell.json"),
+            [12.0, 41.0],
+        );
         assert_eq!(subs.len(), 7, "one subpath per plate");
         let total: usize = subs.iter().map(Vec::len).sum();
         assert!(total > 100, "arc flattening emits many points, got {total}");
@@ -541,21 +588,30 @@ mod tests {
     #[test]
     fn shield_gallery_parses() {
         // Mixed C and Q curves.
-        let subs = gallery_subpaths(include_str!("../../assets/open-bot-avatar/gallery/shield.json"), [50.0, 14.0]);
+        let subs = gallery_subpaths(
+            include_str!("../../assets/open-bot-avatar/gallery/shield.json"),
+            [50.0, 14.0],
+        );
         assert_eq!(subs.len(), 1);
     }
 
     #[test]
     fn star_gallery_parses() {
         // L and Q segments, fractional coordinates.
-        let subs = gallery_subpaths(include_str!("../../assets/open-bot-avatar/gallery/star.json"), [53.7, 17.95]);
+        let subs = gallery_subpaths(
+            include_str!("../../assets/open-bot-avatar/gallery/star.json"),
+            [53.7, 17.95],
+        );
         assert_eq!(subs.len(), 1);
     }
 
     #[test]
     fn mug_gallery_parses() {
         // Body + handle outline + handle hole (three closed subpaths).
-        let subs = gallery_subpaths(include_str!("../../assets/open-bot-avatar/gallery/mug.json"), [22.0, 20.0]);
+        let subs = gallery_subpaths(
+            include_str!("../../assets/open-bot-avatar/gallery/mug.json"),
+            [22.0, 20.0],
+        );
         assert_eq!(subs.len(), 3);
         for sub in &subs {
             assert_eq!(sub.first(), sub.last(), "each subpath closed by Z");
@@ -565,13 +621,41 @@ mod tests {
     #[test]
     fn every_gallery_body_parses() {
         const ALL_BODY_IDS: [&str; 30] = [
-            "barbell", "blob", "book", "brain", "bull", "bunny", "camera", "capsule", "cat", "chat", "circle",
-            "cloud", "controller", "diamond", "drop", "egg", "ghost", "hexagon", "lightbulb", "magnifier", "mug",
-            "paint-brush", "palette", "rocket", "shield", "sprout", "squircle", "star", "watering-can", "witch-hat",
+            "barbell",
+            "blob",
+            "book",
+            "brain",
+            "bull",
+            "bunny",
+            "camera",
+            "capsule",
+            "cat",
+            "chat",
+            "circle",
+            "cloud",
+            "controller",
+            "diamond",
+            "drop",
+            "egg",
+            "ghost",
+            "hexagon",
+            "lightbulb",
+            "magnifier",
+            "mug",
+            "paint-brush",
+            "palette",
+            "rocket",
+            "shield",
+            "sprout",
+            "squircle",
+            "star",
+            "watering-can",
+            "witch-hat",
         ];
         for id in ALL_BODY_IDS {
             let def = gallery_body(id).unwrap_or_else(|| panic!("gallery body {id}"));
-            let subs = parse_path(&def.body_path).unwrap_or_else(|| panic!("parse {id}: {}", def.body_path));
+            let subs = parse_path(&def.body_path)
+                .unwrap_or_else(|| panic!("parse {id}: {}", def.body_path));
             assert!(!subs.is_empty(), "{id} has subpaths");
             for p in subs.iter().flatten() {
                 assert!(p[0].is_finite() && p[1].is_finite(), "{id} finite: {p:?}");
@@ -586,7 +670,10 @@ mod tests {
         let first = cached_subpaths(d).expect("unique test path parses");
         let calls_after_first = parse_call_count();
         let second = cached_subpaths(d).expect("still parses");
-        assert!(Arc::ptr_eq(&first, &second), "second call shares the cached allocation");
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "second call shares the cached allocation"
+        );
         assert_eq!(parse_call_count(), calls_after_first, "no reparse on hit");
         assert_eq!(*first, parse_path(d).expect("direct parse agrees"));
     }
@@ -601,8 +688,14 @@ mod tests {
         assert_eq!(sub.first(), Some(&[10.0, 10.0]));
         assert_eq!(sub.last(), Some(&[10.0, 10.0]), "Z returns to the start");
         assert!(sub.contains(&[30.0, 20.0]), "hv endpoint present: {sub:?}");
-        assert!(sub.iter().any(|p| p[1] > 21.0), "q bulges below its chord: {sub:?}");
-        assert!(sub.iter().any(|p| p[0] > 40.0 && p[1] < 20.0), "t reflection bulges above: {sub:?}");
+        assert!(
+            sub.iter().any(|p| p[1] > 21.0),
+            "q bulges below its chord: {sub:?}"
+        );
+        assert!(
+            sub.iter().any(|p| p[0] > 40.0 && p[1] < 20.0),
+            "t reflection bulges above: {sub:?}"
+        );
     }
 
     #[test]
@@ -610,11 +703,20 @@ mod tests {
         let subs = parse_path("M0 0 C10 0 10 10 20 10 S40 20 40 10").expect("parses");
         let sub = &subs[0];
         assert_eq!(sub.last(), Some(&[40.0, 10.0]));
-        assert!(sub.iter().all(|p| p[0].is_finite() && p[1].is_finite()), "finite points: {sub:?}");
+        assert!(
+            sub.iter().all(|p| p[0].is_finite() && p[1].is_finite()),
+            "finite points: {sub:?}"
+        );
         // Reflected control (30, 10) keeps the S tangent horizontal at
         // (20, 10), and the specified control (40, 20) bulges the tail down.
-        assert!(sub.iter().any(|p| p[0] > 24.0 && p[1] < 10.6), "horizontal S start: {sub:?}");
-        assert!(sub.iter().any(|p| p[1] > 12.0), "S bulges toward its control: {sub:?}");
+        assert!(
+            sub.iter().any(|p| p[0] > 24.0 && p[1] < 10.6),
+            "horizontal S start: {sub:?}"
+        );
+        assert!(
+            sub.iter().any(|p| p[1] > 12.0),
+            "S bulges toward its control: {sub:?}"
+        );
     }
 
     #[test]

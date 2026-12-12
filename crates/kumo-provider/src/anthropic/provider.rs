@@ -74,9 +74,7 @@ pub async fn fetch_anthropic_models(
         let (mut page, next) = parse_anthropic_models_page(&body);
         models.append(&mut page);
         match next {
-            Some(cursor)
-                if !cursor.is_empty() && after.as_deref() != Some(cursor.as_str()) =>
-            {
+            Some(cursor) if !cursor.is_empty() && after.as_deref() != Some(cursor.as_str()) => {
                 after = Some(cursor);
             }
             _ => break,

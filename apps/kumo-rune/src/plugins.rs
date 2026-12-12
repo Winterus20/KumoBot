@@ -18,7 +18,7 @@ use rune_kit::{Button, ButtonVariant, Divider, Kit, TextInput};
 use crate::icons;
 use crate::mot;
 use crate::state::{AppState, PluginLogLevelFilter};
-use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, UiTheme};
+use crate::theme::{hit, radius, ts, with_alpha, UiTheme, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH};
 
 mod logs;
 
@@ -42,7 +42,6 @@ fn status_color(theme: &UiTheme, status: PluginStatus) -> rune::Color {
     }
 }
 
-
 fn kv_label(kv: KvPermission) -> &'static str {
     match kv {
         KvPermission::None => "yok",
@@ -60,17 +59,12 @@ fn memory_label(m: MemoryPermission) -> &'static str {
 }
 
 fn badge(label: &str, color: rune::Color) -> El {
-    el()
-        .h(20.0)
+    el().h(20.0)
         .px(8.0)
         .radius(radius::SHEET)
         .fill(with_alpha(color, 0.16))
         .center()
-        .child(
-            text(label)
-                .font(ts::CAPTION)
-                .color(color),
-        )
+        .child(text(label).font(ts::CAPTION).color(color))
 }
 
 fn plugin_matches(s: &AppState, p: &PluginSummary) -> bool {
@@ -85,7 +79,9 @@ fn plugin_matches(s: &AppState, p: &PluginSummary) -> bool {
             .unwrap_or_default()
             .to_lowercase()
             .contains(&q)
-        || p.registered_tools.iter().any(|t| t.to_lowercase().contains(&q))
+        || p.registered_tools
+            .iter()
+            .any(|t| t.to_lowercase().contains(&q))
 }
 
 fn plugin_card(s: &AppState, kit: &Kit, theme: &UiTheme, p: &PluginSummary) -> El {
@@ -120,7 +116,12 @@ fn plugin_card(s: &AppState, kit: &Kit, theme: &UiTheme, p: &PluginSummary) -> E
                 .child(badge(status_label(p.status), color)),
         );
     if let Some(desc) = p.description.as_deref().filter(|d| !d.is_empty()) {
-        card = card.child(text(desc.to_string()).font(ts::BODY).color(theme.text_secondary).wrap());
+        card = card.child(
+            text(desc.to_string())
+                .font(ts::BODY)
+                .color(theme.text_secondary)
+                .wrap(),
+        );
     }
     // Manifest facts: tools/panels, permissions, limits. Secret *names* are
     // counted only; declared http domains are shown (they are not secrets).
@@ -160,7 +161,12 @@ fn plugin_card(s: &AppState, kit: &Kit, theme: &UiTheme, p: &PluginSummary) -> E
         );
     }
     if let Some(err) = p.error_message.as_deref().filter(|e| !e.is_empty()) {
-        card = card.child(text(err.to_string()).font(ts::BODY).color(theme.danger).wrap());
+        card = card.child(
+            text(err.to_string())
+                .font(ts::BODY)
+                .color(theme.danger)
+                .wrap(),
+        );
     }
     if let Some(loaded) = p.loaded_at.as_deref().filter(|t| !t.is_empty()) {
         card = card.child(
@@ -171,30 +177,41 @@ fn plugin_card(s: &AppState, kit: &Kit, theme: &UiTheme, p: &PluginSummary) -> E
     }
     let log_active = s.plugin_log_plugin.as_deref() == Some(p.id.as_str());
     let pid = p.id.clone();
-    let mut actions = row().key(format!("plugin-actions-{}", p.id)).gap(8.0).center_y();
+    let mut actions = row()
+        .key(format!("plugin-actions-{}", p.id))
+        .gap(8.0)
+        .center_y();
     if p.status == PluginStatus::PendingApproval {
         let id = pid.clone();
         actions = actions.child(
-            Button::new(if busy { "Onaylanıyor…" } else { "Onayla ve yükle" })
-                .variant(ButtonVariant::Submit)
-                .on_press(move |st: &mut AppState| {
-                    if st.plugin_action_busy.is_none() {
-                        st.approve_plugin(&id);
-                    }
-                })
-                .build(kit),
+            Button::new(if busy {
+                "Onaylanıyor…"
+            } else {
+                "Onayla ve yükle"
+            })
+            .variant(ButtonVariant::Submit)
+            .on_press(move |st: &mut AppState| {
+                if st.plugin_action_busy.is_none() {
+                    st.approve_plugin(&id);
+                }
+            })
+            .build(kit),
         );
     } else {
         let id = pid.clone();
         actions = actions.child(
-            Button::new(if busy { "Yükleniyor…" } else { "Yeniden yükle" })
-                .variant(ButtonVariant::Outline)
-                .on_press(move |st: &mut AppState| {
-                    if st.plugin_action_busy.is_none() {
-                        st.reload_plugin(&id);
-                    }
-                })
-                .build(kit),
+            Button::new(if busy {
+                "Yükleniyor…"
+            } else {
+                "Yeniden yükle"
+            })
+            .variant(ButtonVariant::Outline)
+            .on_press(move |st: &mut AppState| {
+                if st.plugin_action_busy.is_none() {
+                    st.reload_plugin(&id);
+                }
+            })
+            .build(kit),
         );
     }
     if log_active {
@@ -217,7 +234,6 @@ fn plugin_card(s: &AppState, kit: &Kit, theme: &UiTheme, p: &PluginSummary) -> E
     card.child(actions)
 }
 
-
 fn log_level_color(theme: &UiTheme, level: &str) -> rune::Color {
     let l = level.to_lowercase();
     if l.contains("err") {
@@ -233,13 +249,21 @@ fn log_level_color(theme: &UiTheme, level: &str) -> rune::Color {
 
 pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     let filtered: Vec<&PluginSummary> = s.plugins.iter().filter(|p| plugin_matches(s, p)).collect();
-    let active = s.plugins.iter().filter(|p| p.status == PluginStatus::Active).count();
+    let active = s
+        .plugins
+        .iter()
+        .filter(|p| p.status == PluginStatus::Active)
+        .count();
     let pending = s
         .plugins
         .iter()
         .filter(|p| p.status == PluginStatus::PendingApproval)
         .count();
-    let errors = s.plugins.iter().filter(|p| p.status == PluginStatus::Error).count();
+    let errors = s
+        .plugins
+        .iter()
+        .filter(|p| p.status == PluginStatus::Error)
+        .count();
 
     let mut header = row()
         .key("plugins-header")
@@ -295,14 +319,18 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             ),
     );
     header = header.child(
-        Button::new(if s.plugins_loading { "Yükleniyor…" } else { "Yenile" })
-            .variant(ButtonVariant::Ghost)
-            .on_press(|st: &mut AppState| {
-                if !st.plugins_loading {
-                    st.refresh_plugins();
-                }
-            })
-            .build(kit),
+        Button::new(if s.plugins_loading {
+            "Yükleniyor…"
+        } else {
+            "Yenile"
+        })
+        .variant(ButtonVariant::Ghost)
+        .on_press(|st: &mut AppState| {
+            if !st.plugins_loading {
+                st.refresh_plugins();
+            }
+        })
+        .build(kit),
     );
 
     let mut root = col()
@@ -401,21 +429,21 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .w(430.0)
         .grow(1.0)
         .min_h(0.0)
-        .scroll(ScrollSpec { stick_bottom: false })
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
         .child(list_col);
 
     let log_panel = log_panel(s, kit, theme);
 
-    root.child(Divider::horizontal().build(kit))
-        .child(
-            row()
-                .key("plugins-body")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .gap(16.0)
-                .child(list_scroll)
-                .child(log_panel),
-        )
+    root.child(Divider::horizontal().build(kit)).child(
+        row()
+            .key("plugins-body")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .gap(16.0)
+            .child(list_scroll)
+            .child(log_panel),
+    )
 }
-

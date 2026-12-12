@@ -8,9 +8,9 @@ use axum::http::{Method, Request, StatusCode};
 use axum::routing::get;
 use kumo_proto::{
     ApprovalDecision, ApprovalKind, ApprovalStatus, BotProfile, BotRole, CreateBotRequest,
-    DecideApprovalRequest, DecideApprovalResponse, EventEnvelope, EventKind,
-    ProviderCatalogEntry, ProviderInstallKind, ProviderKind, ProviderSetupStep,
-    SendMessageRequest, SendMessageResponse, SetVaultKeyRequest, VaultKeyEntry,
+    DecideApprovalRequest, DecideApprovalResponse, EventEnvelope, EventKind, ProviderCatalogEntry,
+    ProviderInstallKind, ProviderKind, ProviderSetupStep, SendMessageRequest, SendMessageResponse,
+    SetVaultKeyRequest, VaultKeyEntry,
 };
 use serde_json::json;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -24,8 +24,8 @@ use kumo_bots::BotManager;
 use kumo_hooks::PluginManager;
 use kumo_mcp::McpManager;
 use kumo_memory::{MemoryConfig, MemoryEngine};
-use kumo_provider::{ProviderInstallManager, ProviderLoginManager};
 use kumo_provider::{MockProvider, MockTurn};
+use kumo_provider::{ProviderInstallManager, ProviderLoginManager};
 use kumo_security::{ApprovalGate, Vault};
 use kumo_store::Db;
 
@@ -82,7 +82,7 @@ async fn setup_test_app_with_limits(server_limits: ServerLimits) -> TestHarness 
     let bot_manager = BotManager::new(db.clone(), event_tx.clone());
     let primary = bot_manager
         .create_bot(CreateBotRequest {
-                computer: None,
+            computer: None,
             name: "Kumo Prime".to_string(),
             role: Some(BotRole::Primary),
             provider: ProviderKind::OpenAiCompat,
@@ -159,12 +159,7 @@ async fn read_json<T: serde::de::DeserializeOwned>(resp: axum::response::Respons
 async fn get_with_router(router: &Router, uri: &str) -> axum::response::Response {
     router
         .clone()
-        .oneshot(
-            Request::builder()
-                .uri(uri)
-                .body(Body::empty())
-                .unwrap(),
-        )
+        .oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
         .await
         .unwrap()
 }
@@ -248,7 +243,7 @@ async fn health_bots_and_api_routes_work() {
 
     // POST /api/bots -> create worker
     let create_bot = CreateBotRequest {
-                computer: None,
+        computer: None,
         name: "Reviewer".into(),
         role: Some(BotRole::Worker),
         provider: ProviderKind::OpenAiCompat,
@@ -402,7 +397,7 @@ async fn bot_delete_archive_complete_and_primary_guard_routes_work() {
 
     // Create a worker bot and give it one stored message.
     let create_worker = CreateBotRequest {
-                computer: None,
+        computer: None,
         name: "Delete Me".into(),
         role: Some(BotRole::Worker),
         provider: ProviderKind::OpenAiCompat,
@@ -462,7 +457,11 @@ async fn bot_delete_archive_complete_and_primary_guard_routes_work() {
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::CONFLICT, "primary delete mode={mode}");
+        assert_eq!(
+            resp.status(),
+            StatusCode::CONFLICT,
+            "primary delete mode={mode}"
+        );
     }
 
     // Archive-delete the worker.

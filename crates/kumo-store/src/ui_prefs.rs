@@ -7,11 +7,7 @@ use super::{Db, StoreResult};
 
 impl Db {
     /// Stored preference JSON for `(scope, key)`, or `None` when unset.
-    pub async fn get_ui_pref(
-        &self,
-        scope: &str,
-        key: &str,
-    ) -> StoreResult<Option<String>> {
+    pub async fn get_ui_pref(&self, scope: &str, key: &str) -> StoreResult<Option<String>> {
         let scope = scope.to_string();
         let key = key.to_string();
         self.call(move |conn| {
@@ -28,12 +24,7 @@ impl Db {
     }
 
     /// Upsert a preference JSON document, stamping `updated_at` with now.
-    pub async fn set_ui_pref(
-        &self,
-        scope: &str,
-        key: &str,
-        value_json: &str,
-    ) -> StoreResult<()> {
+    pub async fn set_ui_pref(&self, scope: &str, key: &str, value_json: &str) -> StoreResult<()> {
         let scope = scope.to_string();
         let key = key.to_string();
         let value_json = value_json.to_string();

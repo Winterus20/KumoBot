@@ -7,7 +7,6 @@
 //! selects a rail id, and every command string comes from this module, never from
 //! the caller.
 
-
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -18,16 +17,19 @@ use super::resolve_cli_binary;
 
 pub mod job;
 mod run;
-mod version;
 #[cfg(test)]
 mod tests;
+mod version;
 
 pub use job::{InstallJobError, InstallJobSnapshot, ProviderInstallManager};
 pub use run::install_cli;
 pub use version::{latest_cli_version, parse_latest_cli_tag, version_is_newer};
 
 #[cfg(test)]
-pub(crate) use run::{clean_output, npm_install_prefix, npm_install_prefix_in, npm_list_contains, npm_uninstall_args, run_confirmed, tail_chars, uninstall_confirmed, upgrade_args};
+pub(crate) use run::{
+    clean_output, npm_install_prefix, npm_install_prefix_in, npm_list_contains, npm_uninstall_args,
+    run_confirmed, tail_chars, uninstall_confirmed, upgrade_args,
+};
 
 #[cfg(test)]
 #[allow(unused_imports)]
@@ -187,7 +189,10 @@ impl InstallSpec {
 /// order. Empty for manual-only specs. No I/O and no network -- safe to
 /// call while listing the catalog.
 pub fn install_plan(spec: &InstallSpec) -> Vec<String> {
-    spec.recipes.iter().map(InstallRecipe::plan_display).collect()
+    spec.recipes
+        .iter()
+        .map(InstallRecipe::plan_display)
+        .collect()
 }
 
 /// Dry-run uninstall plan for a spec: the display form of the unattended
@@ -235,9 +240,7 @@ pub fn install_spec(rail_id: &str) -> Option<InstallSpec> {
             recipes: vec![InstallRecipe::OfficialScript {
                 url: "https://antigravity.google/cli/install.sh".to_string(),
                 dir_flag: "--dir".to_string(),
-                windows_ps_url: Some(
-                    "https://antigravity.google/cli/install.ps1".to_string(),
-                ),
+                windows_ps_url: Some("https://antigravity.google/cli/install.ps1".to_string()),
             }],
         }),
         // Command Code npm CLI; the ACP spawn tries `command-code` then the

@@ -29,11 +29,7 @@ fn split_words(title: &str) -> Vec<&str> {
 /// The empty-state hero. reduced swaps every animated layer for a plain
 /// column: title, subtitle, accent rule, nothing moving.
 pub fn hero(title: &str, sub: &str, theme: &crate::theme::UiTheme, reduced: bool) -> rune::El {
-    let rule = el()
-        .key("hero-rule")
-        .w(32.0)
-        .h(2.0)
-        .fill(theme.accent);
+    let rule = el().key("hero-rule").w(32.0).h(2.0).fill(theme.accent);
 
     if reduced {
         return col()

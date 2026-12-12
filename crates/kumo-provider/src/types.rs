@@ -2,12 +2,12 @@ mod error;
 #[cfg(test)]
 mod tests;
 
-pub use error::{ProviderError, ProviderErrorClass, ProviderResult};
 #[allow(unused_imports)]
 pub(crate) use error::{
     classify_vendor_error, classify_vendor_error_fields, is_context_overflow, parse_retry_after,
     parse_retry_after_value, truncate_err,
 };
+pub use error::{ProviderError, ProviderErrorClass, ProviderResult};
 
 use std::collections::BTreeMap;
 

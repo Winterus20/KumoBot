@@ -1,17 +1,17 @@
 //! External-agent (ACP/Copilot) turns and their terminal persistence.
 
-use serde_json::json;
-use chrono::Utc;
-use kumo_proto::{EventKind, HookDecision, HookPoint, MessageRole, ProviderKind, ToolCallDto};
-use tokio::sync::mpsc;
-use kumo_external::ExternalAgentEvent;
-use kumo_provider::ProviderError;
-use kumo_store::{NewMessage, QuotaObservation, QuotaView, UsageRecord};
+use super::reroute::rail_target_for_bot;
+use super::support::{estimate_tokens, turn_usage_json};
+use super::turn_loop::turn_completed_usage;
 use super::usage_meter::{MeterSource, TurnUsage};
 use super::{AgentError, AgentLoop, AgentResult, TurnContext};
-use super::reroute::rail_target_for_bot;
-use super::support::{turn_usage_json, estimate_tokens};
-use super::turn_loop::turn_completed_usage;
+use chrono::Utc;
+use kumo_external::ExternalAgentEvent;
+use kumo_proto::{EventKind, HookDecision, HookPoint, MessageRole, ProviderKind, ToolCallDto};
+use kumo_provider::ProviderError;
+use kumo_store::{NewMessage, QuotaObservation, QuotaView, UsageRecord};
+use serde_json::json;
+use tokio::sync::mpsc;
 
 impl AgentLoop {
     pub(crate) async fn execute_external_turn(
@@ -55,7 +55,10 @@ impl AgentLoop {
                     MessageRole::Tool => "Tool",
                 };
                 let snippet: String = m.content_text.chars().take(600).collect();
-                let snippet = format!("{snippet}{}", kumo_memory::attachment_manifest(&m.attachments));
+                let snippet = format!(
+                    "{snippet}{}",
+                    kumo_memory::attachment_manifest(&m.attachments)
+                );
                 if !snippet.trim().is_empty() {
                     lines.push(format!("{role}: {snippet}"));
                 }
@@ -483,7 +486,8 @@ impl AgentLoop {
             return self.handle_cancellation(&ctx).await;
         }
 
-        self.flush_thought(&ctx, &mut thought_buf, &mut tool_seq).await;
+        self.flush_thought(&ctx, &mut thought_buf, &mut tool_seq)
+            .await;
 
         match ext_task.await {
             Ok(Ok(())) => {}
@@ -857,11 +861,9 @@ fn empty_external_turn_error(
     if !text_empty || tool_activity > 0 {
         return None;
     }
-    Some(
-        last_error.map(str::to_string).unwrap_or_else(|| {
-            "external agent finished the turn without producing any output".to_string()
-        }),
-    )
+    Some(last_error.map(str::to_string).unwrap_or_else(|| {
+        "external agent finished the turn without producing any output".to_string()
+    }))
 }
 
 #[cfg(test)]
@@ -870,8 +872,7 @@ mod tests {
 
     #[test]
     fn silent_empty_turn_is_an_error_not_a_blank_completion() {
-        let err =
-            empty_external_turn_error(true, 0, None).expect("silent empty turn must error");
+        let err = empty_external_turn_error(true, 0, None).expect("silent empty turn must error");
         assert!(err.contains("without producing"), "{err}");
     }
 
@@ -887,6 +888,9 @@ mod tests {
         // A thought flush counts as activity too.
         assert_eq!(empty_external_turn_error(true, 1, None), None);
         // Any assistant text: partial output stands even with a late error.
-        assert_eq!(empty_external_turn_error(false, 0, Some("late error")), None);
+        assert_eq!(
+            empty_external_turn_error(false, 0, Some("late error")),
+            None
+        );
     }
 }

@@ -1,12 +1,12 @@
-use super::*;
 use super::quota::{quota_bar, quota_details};
+use super::*;
 
 pub(super) fn providers_section(t: &TelemetrySummary, kit: &Kit, theme: &UiTheme) -> El {
-    let mut out = col()
-        .key("usage-providers")
-        .w_full()
-        .gap(10.0)
-        .child(text("Sağlayıcılar").font(ts::MICRO).color(theme.text_secondary));
+    let mut out = col().key("usage-providers").w_full().gap(10.0).child(
+        text("Sağlayıcılar")
+            .font(ts::MICRO)
+            .color(theme.text_secondary),
+    );
     if t.providers.is_empty() {
         return out.child(
             text("Sağlayıcı kırılımı yok; toplamlar yukarıdadır.")
@@ -25,7 +25,12 @@ fn provider_section(p: &ProviderUsageSummary, kit: &Kit, theme: &UiTheme) -> El 
         .w_full()
         .gap(8.0)
         .center_y()
-        .child(text(p.rail_id.clone()).font(ts::TITLE).color(theme.text).truncate())
+        .child(
+            text(p.rail_id.clone())
+                .font(ts::TITLE)
+                .color(theme.text)
+                .truncate(),
+        )
         .child(el().grow(1.0));
     if p.estimated {
         head = head.child(text("tahminî").font(ts::LABEL).color(theme.warning));
@@ -89,7 +94,10 @@ fn provider_section(p: &ProviderUsageSummary, kit: &Kit, theme: &UiTheme) -> El 
             )),
     );
     if p.estimated_cost_usd.is_none() {
-        card = card.child(note(theme, "Doğrulanmış fiyat yok; maliyet 0 $ demek değildir."));
+        card = card.child(note(
+            theme,
+            "Doğrulanmış fiyat yok; maliyet 0 $ demek değildir.",
+        ));
     }
     if let Some(obs) = p.observed_at.as_deref().filter(|o| !o.is_empty()) {
         card = card.child(note(theme, &format!("Son kota gözlemi: {}", obs)));

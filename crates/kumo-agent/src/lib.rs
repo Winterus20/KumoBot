@@ -45,15 +45,18 @@ use self::usage_meter::UsageMeterConfig;
 // Names the in-crate tests reach through `super::*` (their `use super::*;` glob
 // sees this module's namespace); kept out of the non-test build.
 #[cfg(test)]
+use kumo_proto::{ApprovalKind, ApprovalStatus, BotRole, EventKind, MessageRole, ProviderKind};
+#[cfg(test)]
+use kumo_provider::{
+    ChatMessage, ChatToolDef, ProviderRequest, ProviderStreamChunk, ToolChoice,
+    DEFAULT_ANTHROPIC_BASE_URL,
+};
+#[cfg(test)]
+use kumo_store::NewMessage;
+#[cfg(test)]
 use reroute::{parse_rail_target, rail_target_for_bot};
 #[cfg(test)]
 use support::turn_usage_json;
-#[cfg(test)]
-use kumo_proto::{ApprovalKind,ApprovalStatus,BotRole,EventKind,MessageRole,ProviderKind};
-#[cfg(test)]
-use kumo_provider::{ChatMessage,ChatToolDef,ProviderRequest,ProviderStreamChunk,ToolChoice,DEFAULT_ANTHROPIC_BASE_URL};
-#[cfg(test)]
-use kumo_store::NewMessage;
 #[cfg(test)]
 #[cfg(test)]
 use tokio::sync::mpsc;
@@ -255,4 +258,3 @@ pub(crate) struct AgentLoopInner {
 pub struct AgentLoop {
     pub(crate) inner: Arc<AgentLoopInner>,
 }
-

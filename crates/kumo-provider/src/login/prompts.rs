@@ -171,7 +171,11 @@ async fn ingest_antigravity_line(sessions: &Arc<SessionMap>, session_id: &str, r
         if let Some(s) = guard.get_mut(session_id) {
             let kept_explicit = s.error.as_deref().is_some_and(|e| e.starts_with("Error:"));
             if explicit || !kept_explicit {
-                s.error = Some(if explicit { format!("Error: {text}") } else { text });
+                s.error = Some(if explicit {
+                    format!("Error: {text}")
+                } else {
+                    text
+                });
             }
         }
     }

@@ -68,7 +68,11 @@ fn text_field(
         .w_full()
         .gap(6.0)
         .child(field_label(label, theme))
-        .child(field_shell(&format!("bot-create-shell-{field}"), theme, built));
+        .child(field_shell(
+            &format!("bot-create-shell-{field}"),
+            theme,
+            built,
+        ));
     if let Some(err) = error_line(s, field, theme) {
         out = out.child(err);
     }
@@ -168,7 +172,14 @@ pub fn view(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             .color(theme.text_secondary)
             .wrap(),
         )
-        .child(text_field(s, kit, theme, "name", "İsim", "örn. Araştırma asistanı"))
+        .child(text_field(
+            s,
+            kit,
+            theme,
+            "name",
+            "İsim",
+            "örn. Araştırma asistanı",
+        ))
         .child(
             col()
                 .key("bot-create-provider-field")
@@ -177,7 +188,14 @@ pub fn view(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .child(field_label("Sağlayıcı", theme))
                 .child(picker),
         )
-        .child(text_field(s, kit, theme, "model", "Model", "örn. gpt-4o-mini"))
+        .child(text_field(
+            s,
+            kit,
+            theme,
+            "model",
+            "Model",
+            "örn. gpt-4o-mini",
+        ))
         .child(text_field(
             s,
             kit,
@@ -212,14 +230,18 @@ pub fn view(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                     .key("bot-create-cancel"),
             )
             .child(
-                Button::new(if submitting { "Oluşturuluyor…" } else { "Botu oluştur" })
-                    .variant(ButtonVariant::Submit)
-                    .disabled(!can_submit)
-                    .on_press(|st: &mut AppState| {
-                        st.submit_bot_create();
-                    })
-                    .build(kit)
-                    .key("bot-create-submit"),
+                Button::new(if submitting {
+                    "Oluşturuluyor…"
+                } else {
+                    "Botu oluştur"
+                })
+                .variant(ButtonVariant::Submit)
+                .disabled(!can_submit)
+                .on_press(|st: &mut AppState| {
+                    st.submit_bot_create();
+                })
+                .build(kit)
+                .key("bot-create-submit"),
             ),
     );
 
@@ -229,5 +251,11 @@ pub fn view(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .h_full()
         .fill(theme.surface)
         .scroll(ScrollSpec::default())
-        .child(col().key("bot-create-center").w_full().center().child(content))
+        .child(
+            col()
+                .key("bot-create-center")
+                .w_full()
+                .center()
+                .child(content),
+        )
 }

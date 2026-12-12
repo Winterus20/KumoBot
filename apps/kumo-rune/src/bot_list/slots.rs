@@ -25,11 +25,11 @@ pub fn avatar_slot(bot: &BotProfile, s: &AppState, _theme: &UiTheme, size: f32, 
     let def = crate::avatar::definition::resolve_body(body_id);
     let hue = bot.appearance.hue.map(|h| h as f32);
     let rgb = crate::avatar::definition::resolve_body_color_ex(
-            bot.appearance.custom_color.as_deref(),
-            hue,
-            &def.id,
-            &bot.id,
-        );
+        bot.appearance.custom_color.as_deref(),
+        hue,
+        &def.id,
+        &bot.id,
+    );
     if slot_has_photo(bot) {
         if let Some(img) = s.photo_image(&bot.id) {
             return el()
@@ -47,13 +47,17 @@ pub fn avatar_slot(bot: &BotProfile, s: &AppState, _theme: &UiTheme, size: f32, 
     // the bot. Reduced motion stops here too: `avatar_motion_off` is
     // the combined OS + user-preference flag.
     let body = match s.live_poses.get(&bot.id) {
-        Some(pose) if live && !s.avatar_motion_off() => {
-            crate::avatar::render::bot_avatar_live_el(&def, size, rgb, pose, s.last_poll_secs, false)
-        }
+        Some(pose) if live && !s.avatar_motion_off() => crate::avatar::render::bot_avatar_live_el(
+            &def,
+            size,
+            rgb,
+            pose,
+            s.last_poll_secs,
+            false,
+        ),
         _ => crate::avatar::render::bot_avatar_el(&def, size, rgb, state, mood),
     };
-    el()
-        .key(format!("avatar-{}", bot.id))
+    el().key(format!("avatar-{}", bot.id))
         .size(size, size)
         // A squircle, not a circle: one radius token for every avatar size.
         .radius(radius::SHEET)
@@ -107,17 +111,13 @@ fn slot_initial(bot: &BotProfile) -> String {
         .unwrap_or_else(|| "?".to_string())
 }
 
-fn slot_photo_tile(
-    bot: &BotProfile,
-    rgb: crate::avatar::color::Rgb,
-    size: f32,
-    key: String,
-) -> El {
-    el()
-        .key(key)
+fn slot_photo_tile(bot: &BotProfile, rgb: crate::avatar::color::Rgb, size: f32, key: String) -> El {
+    el().key(key)
         .size(size, size)
         .radius(radius::SHEET)
-        .fill(crate::avatar::color::to_rune_color(crate::avatar::color::matte(rgb)))
+        .fill(crate::avatar::color::to_rune_color(
+            crate::avatar::color::matte(rgb),
+        ))
         .center()
         .child(
             text(slot_initial(bot))
@@ -140,11 +140,11 @@ pub fn avatar_slot_pose(bot: &BotProfile, s: &AppState, _theme: &UiTheme, size: 
     let def = crate::avatar::definition::resolve_body(body_id);
     let hue = bot.appearance.hue.map(|h| h as f32);
     let rgb = crate::avatar::definition::resolve_body_color_ex(
-            bot.appearance.custom_color.as_deref(),
-            hue,
-            &def.id,
-            &bot.id,
-        );
+        bot.appearance.custom_color.as_deref(),
+        hue,
+        &def.id,
+        &bot.id,
+    );
     if slot_has_photo(bot) {
         if let Some(img) = s.photo_image(&bot.id) {
             return el()
@@ -160,16 +160,21 @@ pub fn avatar_slot_pose(bot: &BotProfile, s: &AppState, _theme: &UiTheme, size: 
     // still reports hover+box — falling back to avatar_slot drops the
     // handler, and an idle bot could then never wake on hover.
     let body = match s.live_poses.get(&bot.id) {
-        Some(pose) if !s.avatar_motion_off() => {
-            crate::avatar::render::bot_avatar_live_el(&def, size, rgb, pose, s.last_poll_secs, false)
-        }
+        Some(pose) if !s.avatar_motion_off() => crate::avatar::render::bot_avatar_live_el(
+            &def,
+            size,
+            rgb,
+            pose,
+            s.last_poll_secs,
+            false,
+        ),
         _ => {
-            let mood = crate::avatar::definition::AvatarMood::resolve(bot.appearance.mood.as_deref());
+            let mood =
+                crate::avatar::definition::AvatarMood::resolve(bot.appearance.mood.as_deref());
             crate::avatar::render::bot_avatar_el(&def, size, rgb, bot_avatar_state(bot, s), mood)
         }
     };
-    el()
-        .key(format!("avatar-live-{}", bot.id))
+    el().key(format!("avatar-live-{}", bot.id))
         .size(size, size)
         .radius(radius::SHEET)
         .on_pointer_move_local({
@@ -196,9 +201,21 @@ pub fn bot_avatar_state(bot: &BotProfile, s: &AppState) -> AvatarState {
     let now = s.last_poll_secs;
     if s.pending_approval_count(Some(&bot.id)) > 0 {
         AvatarState::Waiting
-    } else if s.avatar_blocked_until.get(&bot.id).copied().unwrap_or(f64::NEG_INFINITY) > now {
+    } else if s
+        .avatar_blocked_until
+        .get(&bot.id)
+        .copied()
+        .unwrap_or(f64::NEG_INFINITY)
+        > now
+    {
         AvatarState::Blocked
-    } else if s.avatar_done_until.get(&bot.id).copied().unwrap_or(f64::NEG_INFINITY) > now {
+    } else if s
+        .avatar_done_until
+        .get(&bot.id)
+        .copied()
+        .unwrap_or(f64::NEG_INFINITY)
+        > now
+    {
         AvatarState::Done
     } else if s.is_bot_busy(&bot.id) {
         if s.messages.iter().any(|m| m.bot_id == bot.id && m.streaming) {
@@ -250,19 +267,23 @@ pub fn avatar_slot_live(
     let def = crate::avatar::definition::resolve_body(body_id);
     let hue = bot.appearance.hue.map(|h| h as f32);
     let rgb = crate::avatar::definition::resolve_body_color_ex(
-            bot.appearance.custom_color.as_deref(),
-            hue,
-            &def.id,
-            &bot.id,
-        );
+        bot.appearance.custom_color.as_deref(),
+        hue,
+        &def.id,
+        &bot.id,
+    );
     let mood = crate::avatar::definition::AvatarMood::resolve(bot.appearance.mood.as_deref());
     let pose = tick_live_avatar(live, bot_avatar_state(bot, s), mood, now_secs, dt_secs);
-    el()
-        .key(format!("avatar-live-{}", bot.id))
+    el().key(format!("avatar-live-{}", bot.id))
         .size(size, size)
         .radius(radius::SHEET)
         .center()
         .child(crate::avatar::render::bot_avatar_live_el(
-            &def, size, rgb, &pose, now_secs, live.reduced_motion,
+            &def,
+            size,
+            rgb,
+            &pose,
+            now_secs,
+            live.reduced_motion,
         ))
 }

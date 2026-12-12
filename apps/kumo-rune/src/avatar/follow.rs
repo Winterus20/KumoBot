@@ -14,7 +14,11 @@ pub struct FollowState {
     pub attention: f32,
 }
 
-pub const REST: FollowState = FollowState { x: 0.0, y: 0.0, attention: 0.0 };
+pub const REST: FollowState = FollowState {
+    x: 0.0,
+    y: 0.0,
+    attention: 0.0,
+};
 
 /// Reach in avatar sizes: the look saturates (tanh) at this distance
 /// from the eyes. Kept close to the slot (user call 2026-12-11: the
@@ -64,7 +68,11 @@ impl Follow {
     }
 
     pub fn state(&self) -> FollowState {
-        FollowState { x: self.x.value(), y: self.y.value(), attention: self.attention.value() }
+        FollowState {
+            x: self.x.value(),
+            y: self.y.value(),
+            attention: self.attention.value(),
+        }
     }
 
     /// Aim at the pointer (None = back to rest) and sample at \`now\`.
@@ -118,7 +126,10 @@ mod tests {
         // 52px slot, eyes near centre; pointer at the bottom-left corner.
         let g = pointer_gaze((2.0, 50.0), (0.0, 0.0, 52.0, 52.0), (0.5, 0.46));
         assert!(g.0 < -0.25 && g.1 > 0.25, "down-left: {g:?}");
-        assert!((g.0.abs() - g.1.abs()).abs() < 0.12, "diagonal balance: {g:?}");
+        assert!(
+            (g.0.abs() - g.1.abs()).abs() < 0.12,
+            "diagonal balance: {g:?}"
+        );
     }
     #[test]
     fn follow_eases_and_rests() {
@@ -139,10 +150,20 @@ mod tests {
         follow.step(Some((1.0, 0.0)), 0.016, false);
         let flying = follow.step(Some((1.0, 0.0)), 0.04, false);
         let same_instant = follow.step(Some((-1.0, 0.0)), 0.04, false);
-        assert!((same_instant.x - flying.x).abs() < 1e-5, "no jump: {} vs {}", same_instant.x, flying.x);
+        assert!(
+            (same_instant.x - flying.x).abs() < 1e-5,
+            "no jump: {} vs {}",
+            same_instant.x,
+            flying.x
+        );
         // One 120 fps frame later: still moving toward the look it was going to.
         let next = follow.step(Some((-1.0, 0.0)), 0.048, false);
-        assert!(next.x > flying.x, "momentum kept: {} → {}", flying.x, next.x);
+        assert!(
+            next.x > flying.x,
+            "momentum kept: {} → {}",
+            flying.x,
+            next.x
+        );
     }
     /// A fixed target is approached monotonically: the critically damped
     /// look never passes the pointer and never reverses toward it.
@@ -155,8 +176,16 @@ mod tests {
             now += 1.0 / 240.0;
             let s = follow.step(Some((1.0, -0.5)), now, false);
             assert!(s.x <= 1.0 + 1e-6, "overshoot past target: {} at {now}", s.x);
-            assert!(s.x >= prev - 1e-6, "reversed: {} after {prev} at {now}", s.x);
-            assert!(s.y >= -0.5 - 1e-6 && s.y <= 1e-6, "y overshoot: {} at {now}", s.y);
+            assert!(
+                s.x >= prev - 1e-6,
+                "reversed: {} after {prev} at {now}",
+                s.x
+            );
+            assert!(
+                s.y >= -0.5 - 1e-6 && s.y <= 1e-6,
+                "y overshoot: {} at {now}",
+                s.y
+            );
             prev = s.x;
         }
         assert!((prev - 1.0).abs() < 1e-3, "settled on target: {prev}");
@@ -176,6 +205,11 @@ mod tests {
             now += 0.005;
             stepped = fine.step(Some((1.0, 0.0)), now, false);
         }
-        assert!((jumped.x - stepped.x).abs() < 1e-5, "{} vs {}", jumped.x, stepped.x);
+        assert!(
+            (jumped.x - stepped.x).abs() < 1e-5,
+            "{} vs {}",
+            jumped.x,
+            stepped.x
+        );
     }
 }

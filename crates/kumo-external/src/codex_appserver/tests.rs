@@ -3,8 +3,8 @@ use serde_json::{json, Value};
 use std::ffi::OsString;
 
 use super::client::{
-    classify_message, codex_app_server_args, encode_message, filtered_child_env,
-    initialize_params, parse_line, sanitize_log_text, CodexAppServerClient, MessageKind,
+    classify_message, codex_app_server_args, encode_message, filtered_child_env, initialize_params,
+    parse_line, sanitize_log_text, CodexAppServerClient, MessageKind,
 };
 use super::events::{
     completed_agent_text, map_notification, parse_codex_models, parse_next_cursor,
@@ -44,7 +44,8 @@ fn classify_routes_response_notification_and_server_request() {
             method: "turn/started".to_string(),
         })
     );
-    let server_req = json!({ "method": "item/commandExecution/requestApproval", "id": 9, "params": {} });
+    let server_req =
+        json!({ "method": "item/commandExecution/requestApproval", "id": 9, "params": {} });
     assert_eq!(
         classify_message(&server_req),
         Some(MessageKind::ServerRequest {
@@ -72,10 +73,16 @@ fn filtered_env_keeps_allowlist_only() {
     // MINOR-4: daemon secrets must not reach the codex child.
     let vars = vec![
         (OsString::from("PATH"), OsString::from("/bin")),
-        (OsString::from("CODEX_HOME"), OsString::from("/home/u/.codex")),
+        (
+            OsString::from("CODEX_HOME"),
+            OsString::from("/home/u/.codex"),
+        ),
         (OsString::from("OPENAI_API_KEY"), OsString::from("sk-x")),
         (OsString::from("MY_SECRET_TOKEN"), OsString::from("hunter2")),
-        (OsString::from("appdata"), OsString::from("C:\\Users\\u\\AppData")),
+        (
+            OsString::from("appdata"),
+            OsString::from("C:\\Users\\u\\AppData"),
+        ),
     ];
     let kept: Vec<String> = filtered_child_env(vars)
         .into_iter()
@@ -101,10 +108,20 @@ fn initialize_params_identify_client_without_credential_material() {
     let params = initialize_params();
     assert_eq!(params["clientInfo"]["name"], "kumo_bot");
     assert_eq!(params["clientInfo"]["title"], "KumoBot");
-    assert!(!params["clientInfo"]["version"].as_str().unwrap_or("").is_empty());
+    assert!(!params["clientInfo"]["version"]
+        .as_str()
+        .unwrap_or("")
+        .is_empty());
     // ADR 0006: nothing credential-shaped may ride the handshake.
     let serialized = params.to_string().to_ascii_lowercase();
-    for forbidden in ["token", "auth", "secret", "api_key", "apikey", "authorization"] {
+    for forbidden in [
+        "token",
+        "auth",
+        "secret",
+        "api_key",
+        "apikey",
+        "authorization",
+    ] {
         assert!(!serialized.contains(forbidden), "leaked: {forbidden}");
     }
 }
@@ -262,7 +279,8 @@ fn completed_agent_message_itself_maps_to_nothing() {
         &json!({ "item": { "type": "agentMessage", "id": "a1", "text": "final" } }),
     )
     .is_empty());
-    let params = json!({ "turn": { "items": [{ "type": "agentMessage", "text": "final answer" }] } });
+    let params =
+        json!({ "turn": { "items": [{ "type": "agentMessage", "text": "final answer" }] } });
     assert_eq!(
         completed_agent_text(&params).as_deref(),
         Some("final answer")
@@ -374,7 +392,11 @@ fn token_usage_parses_common_spellings_only() {
         "cachedInputTokens": 40
     }));
     match event {
-        Some(ExternalAgentEvent::Usage { normalized: Some(n), source, .. }) => {
+        Some(ExternalAgentEvent::Usage {
+            normalized: Some(n),
+            source,
+            ..
+        }) => {
             assert_eq!(n.uncached_input, 60);
             assert_eq!(n.cache_read, 40);
             assert_eq!(n.output, 25);
@@ -426,7 +448,10 @@ async fn codex_binary_smoke_initialize_and_model_list() {
         panic!("codex binary is present; initialize must succeed: {err}");
     }
     let result = client
-        .request("model/list", json!({ "limit": 100, "includeHidden": false }))
+        .request(
+            "model/list",
+            json!({ "limit": 100, "includeHidden": false }),
+        )
         .await
         .expect("model/list should answer after initialize");
     let _models = parse_codex_models(&result);

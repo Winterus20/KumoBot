@@ -4,13 +4,14 @@ fn status_badge(status: McpServerStatus, theme: &UiTheme) -> El {
     let (label, bg, fg) = match status {
         McpServerStatus::Connected => ("Bağlı", theme.success, theme.card),
         McpServerStatus::Starting => ("Başlıyor", theme.warning, theme.card),
-        McpServerStatus::Disconnected => {
-            ("Bağlı değil", with_alpha(theme.text, 0.10), theme.text_secondary)
-        }
+        McpServerStatus::Disconnected => (
+            "Bağlı değil",
+            with_alpha(theme.text, 0.10),
+            theme.text_secondary,
+        ),
         McpServerStatus::Error => ("Hata", theme.danger, theme.card),
     };
-    el()
-        .key(format!("mcp-badge-{label}"))
+    el().key(format!("mcp-badge-{label}"))
         .h(22.0)
         .px(8.0)
         .radius(radius::CARD)
@@ -144,12 +145,7 @@ pub(super) fn mcp_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         ));
     }
     if let Some(e) = &s.mcp_error {
-        out = out.child(
-            text(e.clone())
-                .font(ts::LABEL)
-                .color(theme.danger)
-                .wrap(),
-        );
+        out = out.child(text(e.clone()).font(ts::LABEL).color(theme.danger).wrap());
     }
     if !s.mcp_loading && s.mcp_error.is_none() && s.mcp_servers.is_empty() {
         out = out.child(empty_note(

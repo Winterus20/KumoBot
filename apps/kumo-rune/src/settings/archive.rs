@@ -4,7 +4,12 @@ use super::*;
 /// two-step inline confirm keyed by bot id in
 /// AppState::archived_delete_confirm; the confirmed press goes through
 /// request_archived_bot_delete (clears the confirm, sends the command).
-fn archive_delete_controls(entry: &ArchivedBotSummary, s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
+fn archive_delete_controls(
+    entry: &ArchivedBotSummary,
+    s: &AppState,
+    kit: &Kit,
+    theme: &UiTheme,
+) -> El {
     if s.archived_delete_confirm.as_deref() == Some(entry.id.as_str()) {
         let id = entry.id.clone();
         row()
@@ -106,12 +111,7 @@ pub(super) fn archive_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         )
         .child(card_divider("settings-archive-divider", theme));
     if let Some(e) = &s.archived_error {
-        out = out.child(
-            text(e.clone())
-                .font(ts::LABEL)
-                .color(theme.danger)
-                .wrap(),
-        );
+        out = out.child(text(e.clone()).font(ts::LABEL).color(theme.danger).wrap());
     }
     if s.archived_bots.is_empty() && s.archived_error.is_none() {
         out = out.child(empty_note("archive-empty-note", "Arşivde bot yok.", theme));

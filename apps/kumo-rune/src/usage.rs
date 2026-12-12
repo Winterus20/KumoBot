@@ -172,7 +172,12 @@ fn panel_texts(theme: &UiTheme, title: &str, title_color: rune::Color, body: &st
         .gap(10.0)
         .center()
         .child(text(title.to_string()).font(ts::TITLE).color(title_color))
-        .child(text(body.to_string()).font(ts::BODY).color(theme.text_secondary).wrap())
+        .child(
+            text(body.to_string())
+                .font(ts::BODY)
+                .color(theme.text_secondary)
+                .wrap(),
+        )
 }
 
 fn loading_panel(kit: &Kit, theme: &UiTheme) -> El {
@@ -328,22 +333,46 @@ fn summary_section(t: &TelemetrySummary, theme: &UiTheme) -> El {
         .fill(theme.card)
         .border(1.0, theme.border)
         .shadow(4.0, 16.0, theme.shadow_color())
-        .child(text("Telemetri özeti").font(ts::MICRO).color(theme.text_secondary))
         .child(
-            row()
-                .w_full()
-                .gap(12.0)
-                .child(stat(theme, "Girdi tokenları", &fmt_int(t.total_prompt_tokens)))
-                .child(stat(theme, "Çıktı tokenları", &fmt_int(t.total_completion_tokens)))
-                .child(stat(theme, "Önbellek tokenları", &fmt_int(t.total_cached_tokens))),
+            text("Telemetri özeti")
+                .font(ts::MICRO)
+                .color(theme.text_secondary),
         )
         .child(
             row()
                 .w_full()
                 .gap(12.0)
-                .child(stat(theme, "Tahmini maliyet", &fmt_usd(t.estimated_cost_usd)))
+                .child(stat(
+                    theme,
+                    "Girdi tokenları",
+                    &fmt_int(t.total_prompt_tokens),
+                ))
+                .child(stat(
+                    theme,
+                    "Çıktı tokenları",
+                    &fmt_int(t.total_completion_tokens),
+                ))
+                .child(stat(
+                    theme,
+                    "Önbellek tokenları",
+                    &fmt_int(t.total_cached_tokens),
+                )),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .child(stat(
+                    theme,
+                    "Tahmini maliyet",
+                    &fmt_usd(t.estimated_cost_usd),
+                ))
                 .child(stat(theme, "Aktif bot", &fmt_int(u64::from(t.active_bots))))
-                .child(stat(theme, "Aktif eklenti", &fmt_int(u64::from(t.active_plugins)))),
+                .child(stat(
+                    theme,
+                    "Aktif eklenti",
+                    &fmt_int(u64::from(t.active_plugins)),
+                )),
         );
     if t.cost_unknown_records > 0 {
         panel = panel.child(note(
@@ -371,7 +400,11 @@ fn stat(theme: &UiTheme, label: &str, value: &str) -> El {
         .grow(1.0)
         .min_h(0.0)
         .gap(2.0)
-        .child(text(label.to_string()).font(ts::LABEL).color(theme.text_secondary))
+        .child(
+            text(label.to_string())
+                .font(ts::LABEL)
+                .color(theme.text_secondary),
+        )
         .child(text(value.to_string()).font(ts::DOC).color(theme.text))
 }
 
@@ -381,7 +414,6 @@ fn note(theme: &UiTheme, text: &str) -> El {
         .color(theme.text_faint)
         .wrap()
 }
-
 
 fn window_label(raw: &str) -> String {
     match raw {

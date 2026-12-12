@@ -37,7 +37,11 @@ pub(crate) async fn handle_timeout_error(err: tower::BoxError) -> Response {
 /// owned elsewhere), so this is the equivalent on a shared `Semaphore`.
 /// Requests that cannot get a permit within `queue_timeout` get a 503 instead
 /// of queueing forever behind a saturated server.
-pub(crate) fn limit_concurrency<S>(router: Router<S>, limit: usize, queue_timeout: Duration) -> Router<S>
+pub(crate) fn limit_concurrency<S>(
+    router: Router<S>,
+    limit: usize,
+    queue_timeout: Duration,
+) -> Router<S>
 where
     S: Clone + Send + Sync + 'static,
 {

@@ -46,7 +46,12 @@ impl AppState {
         };
         // A newer schema than this build understands is left alone rather
         // than read blind (the next write would also drop its unknown bits).
-        if doc.get("version").and_then(|value| value.as_u64()).unwrap_or(1) > 1 {
+        if doc
+            .get("version")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(1)
+            > 1
+        {
             return;
         }
         let Some(entries) = doc.get("entries").and_then(|value| value.as_object()) else {
@@ -90,7 +95,10 @@ impl AppState {
                 .copied()
                 .unwrap_or_default();
             let mut entry = serde_json::Map::new();
-            entry.insert("fetched_ms".to_string(), serde_json::Value::from(fetched_ms));
+            entry.insert(
+                "fetched_ms".to_string(),
+                serde_json::Value::from(fetched_ms),
+            );
             entry.insert("models".to_string(), models);
             entries.insert(entry_id.clone(), serde_json::Value::Object(entry));
         }

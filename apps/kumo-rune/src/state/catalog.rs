@@ -128,8 +128,10 @@ impl AppState {
         let auth_code = if action == ProviderLoginAction::SubmitCode {
             let code = self.provider_code_edit.text.trim().to_string();
             if code.is_empty() {
-                self.provider_errors
-                    .insert(rail_id.to_string(), "Devam etmek için kodu yapıştırın.".to_string());
+                self.provider_errors.insert(
+                    rail_id.to_string(),
+                    "Devam etmek için kodu yapıştırın.".to_string(),
+                );
                 return;
             }
             Some(code)
@@ -220,7 +222,8 @@ impl AppState {
             let due = match self.provider_login_poll_at.get(&rail_id) {
                 // First sighting: stamp now, poll after the interval.
                 None => {
-                    self.provider_login_poll_at.insert(rail_id.clone(), now_secs);
+                    self.provider_login_poll_at
+                        .insert(rail_id.clone(), now_secs);
                     false
                 }
                 Some(at) => now_secs - *at >= 4.0,
@@ -228,7 +231,8 @@ impl AppState {
             if !due {
                 continue;
             }
-            self.provider_login_poll_at.insert(rail_id.clone(), now_secs);
+            self.provider_login_poll_at
+                .insert(rail_id.clone(), now_secs);
             if self.provider_busy_label(&rail_id).is_some() {
                 continue;
             }

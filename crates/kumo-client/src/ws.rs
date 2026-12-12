@@ -70,7 +70,12 @@ pub struct FrameOutcome {
 pub fn parse_ws_frame(text: &str) -> FrameOutcome {
     let value: serde_json::Value = match serde_json::from_str(text) {
         Ok(value) => value,
-        Err(_) => return FrameOutcome { events: Vec::new(), malformed: 1 },
+        Err(_) => {
+            return FrameOutcome {
+                events: Vec::new(),
+                malformed: 1,
+            }
+        }
     };
     match value {
         serde_json::Value::Array(items) => {
@@ -84,10 +89,19 @@ pub fn parse_ws_frame(text: &str) -> FrameOutcome {
             outcome
         }
         serde_json::Value::Object(_) => match serde_json::from_value(value) {
-            Ok(envelope) => FrameOutcome { events: vec![envelope], malformed: 0 },
-            Err(_) => FrameOutcome { events: Vec::new(), malformed: 1 },
+            Ok(envelope) => FrameOutcome {
+                events: vec![envelope],
+                malformed: 0,
+            },
+            Err(_) => FrameOutcome {
+                events: Vec::new(),
+                malformed: 1,
+            },
         },
-        _ => FrameOutcome { events: Vec::new(), malformed: 1 },
+        _ => FrameOutcome {
+            events: Vec::new(),
+            malformed: 1,
+        },
     }
 }
 
@@ -118,7 +132,6 @@ fn jitter_now() -> Duration {
     state ^= state << 17;
     Duration::from_millis(state % 400)
 }
-
 
 /// wasm32 jitter seed: wall-clock millis from the JS Date clock (the std
 /// SystemTime clock is unavailable on wasm32-unknown-unknown). Same
@@ -222,7 +235,12 @@ fn handle_control(
             *base_url = resolve_base_url(&next);
             *cursor = store.load(base_url);
             shared.publish_cursor(*cursor);
-            if *stopped { Flow::Continue } else { *attempt = 0; Flow::Break }
+            if *stopped {
+                Flow::Continue
+            } else {
+                *attempt = 0;
+                Flow::Break
+            }
         }
         Control::SetCursor(event_id) => {
             advance_cursor(shared, store, base_url, cursor, event_id);
@@ -233,7 +251,12 @@ fn handle_control(
             // Resume-from-0 must take effect now: while running, break the
             // current phase so the reconnect uses the reset cursor instead
             // of waiting out the old socket/backoff (mirrors SetBaseUrl).
-            if *stopped { Flow::Continue } else { *attempt = 0; Flow::Break }
+            if *stopped {
+                Flow::Continue
+            } else {
+                *attempt = 0;
+                Flow::Break
+            }
         }
     }
 }

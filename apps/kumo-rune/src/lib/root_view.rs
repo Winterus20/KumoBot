@@ -1,5 +1,7 @@
 use super::*;
-use crate::{bot_create, bot_list, chat, command_palette, mot, plugins, providers, rail, sdui, settings};
+use crate::{
+    bot_create, bot_list, chat, command_palette, mot, plugins, providers, rail, sdui, settings,
+};
 
 /// Slice 3+4 (docs/14-motion-plan.md §3): a tab pane is one visual replaced by
 /// another, not two panels shown side by side. Fading both at once paints two trees
@@ -37,7 +39,11 @@ pub(super) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     // resizing across the breakpoint rebuilds this view on the next commit.
     let (win_w, win_h) = cx.window_size();
     let narrow = win_w < 600.0;
-    let rail_w = if narrow { rail::RAIL_W_NARROW } else { rail::sidebar_width(s, win_w) };
+    let rail_w = if narrow {
+        rail::RAIL_W_NARROW
+    } else {
+        rail::sidebar_width(s, win_w)
+    };
     let main_width = (win_w - rail_w).max(0.0);
     // Safe-area insets [top,right,bottom,left] (`Cx::safe_area`, cx.rs):
     // browser/Android host insets, zero on desktop. Only top (header) and
@@ -147,7 +153,9 @@ pub(super) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     // renders only inside the narrow drawer. Wide layouts float it by the
     // rail so context-menu/palette entries stay visible and answerable.
     if !narrow && s.clear_confirm_bot.is_some() {
-        root = root.child(bot_list::clear_confirm_overlay(s, &kit, &theme, win_w, win_h));
+        root = root.child(bot_list::clear_confirm_overlay(
+            s, &kit, &theme, win_w, win_h,
+        ));
     }
     if s.palette_open {
         // Slice 3+4: the card grows in on the OPEN spring from 96 % and leaves on its
@@ -219,10 +227,7 @@ pub(super) fn palette_shortcut(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
         // Alt+Up/Down -> previous/next bot (wraps). The header model menu
         // keeps its own Alt chords while open (chat.rs: Alt+Left/Right
         // rail, Alt+Down effort), so those keys pass through there.
-        if ev.mods.alt
-            && !s.header_model_menu_open
-            && matches!(ev.key, Key::Up | Key::Down)
-        {
+        if ev.mods.alt && !s.header_model_menu_open && matches!(ev.key, Key::Up | Key::Down) {
             if let Some(id) = s.adjacent_bot_id(ev.key == Key::Down) {
                 s.select_bot(&id);
                 return true;

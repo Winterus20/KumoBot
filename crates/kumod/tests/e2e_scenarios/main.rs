@@ -2,9 +2,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use kumo_proto::{
-    BotProfile, BotRole, CreateBotRequest, EventEnvelope, EventKind, ProviderKind,
-};
+use kumo_proto::{BotProfile, BotRole, CreateBotRequest, EventEnvelope, EventKind, ProviderKind};
 use kumo_provider::{MockTurn, ProviderStreamChunk, ProviderUsage};
 use kumod::{start_daemon, DaemonOptions, RunningDaemon};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

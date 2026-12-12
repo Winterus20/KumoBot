@@ -15,11 +15,7 @@ fn vault_delete_controls(entry: &VaultKeyEntry, s: &AppState, kit: &Kit, theme: 
             .key(format!("vault-delete-confirm-{}", entry.key_name))
             .gap(6.0)
             .center_y()
-            .child(
-                text("Silinsin mi?")
-                    .font(ts::LABEL)
-                    .color(theme.danger),
-            )
+            .child(text("Silinsin mi?").font(ts::LABEL).color(theme.danger))
             .child(
                 Button::new("Sil")
                     .variant(ButtonVariant::Danger)
@@ -100,7 +96,11 @@ fn vault_row(entry: &VaultKeyEntry, s: &AppState, kit: &Kit, theme: &UiTheme) ->
 }
 
 pub(super) fn vault_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
-    let save_label = if s.vault_saving { "Kaydediliyor…" } else { "Kaydet" };
+    let save_label = if s.vault_saving {
+        "Kaydediliyor…"
+    } else {
+        "Kaydet"
+    };
     let mut out = card("settings-vault", theme)
         .child(section_header_with_icon(
             &icons::APPROVALS,
@@ -139,39 +139,45 @@ pub(super) fn vault_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                         .w_full()
                         .gap(8.0)
                         .center_y()
-                        .child(col().grow(1.0).child(field_shell(
-                            "vault-secret-shell",
-                            theme,
-                            TextInput::new(&s.vault_secret_edit)
-                                .width(None)
-                                .plain()
-                                .placeholder("Gizli değer")
-                                .label("Gizli değer")
-                                .secure()
-                                .revealed(s.vault_secret_visible)
-                                // Focus only: the accessor hands Rune the same field the
-                                // constructor already borrows, so the masked value is
-                                // never read, logged or exposed here.
-                                .on_edit(|st: &mut AppState| &mut st.vault_secret_edit)
-                                .on_submit(|st: &mut AppState, _tx: &mut rune::Tx| {
-                                    // The reload queues behind SetVaultKey in
-                                    // the single worker loop, so the provider
-                                    // catalog reads the post-save state and a
-                                    // card needing this key flips to Hazır
-                                    // without a manual refresh.
-                                    st.save_vault_key();
-                                    st.refresh_providers();
-                                })
-                                .build(kit)
-                                .key("vault-secret-input"),
-                        )))
                         .child(
-                            Button::new(if s.vault_secret_visible { "Gizle" } else { "Göster" })
-                                .variant(ButtonVariant::Ghost)
-                                .on_press(|st: &mut AppState| {
-                                    st.vault_secret_visible = !st.vault_secret_visible;
-                                })
-                                .build(kit),
+                            col().grow(1.0).child(field_shell(
+                                "vault-secret-shell",
+                                theme,
+                                TextInput::new(&s.vault_secret_edit)
+                                    .width(None)
+                                    .plain()
+                                    .placeholder("Gizli değer")
+                                    .label("Gizli değer")
+                                    .secure()
+                                    .revealed(s.vault_secret_visible)
+                                    // Focus only: the accessor hands Rune the same field the
+                                    // constructor already borrows, so the masked value is
+                                    // never read, logged or exposed here.
+                                    .on_edit(|st: &mut AppState| &mut st.vault_secret_edit)
+                                    .on_submit(|st: &mut AppState, _tx: &mut rune::Tx| {
+                                        // The reload queues behind SetVaultKey in
+                                        // the single worker loop, so the provider
+                                        // catalog reads the post-save state and a
+                                        // card needing this key flips to Hazır
+                                        // without a manual refresh.
+                                        st.save_vault_key();
+                                        st.refresh_providers();
+                                    })
+                                    .build(kit)
+                                    .key("vault-secret-input"),
+                            )),
+                        )
+                        .child(
+                            Button::new(if s.vault_secret_visible {
+                                "Gizle"
+                            } else {
+                                "Göster"
+                            })
+                            .variant(ButtonVariant::Ghost)
+                            .on_press(|st: &mut AppState| {
+                                st.vault_secret_visible = !st.vault_secret_visible;
+                            })
+                            .build(kit),
                         ),
                 ),
         )
@@ -188,12 +194,7 @@ pub(super) fn vault_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .build(kit),
         );
     if let Some(e) = &s.vault_error {
-        out = out.child(
-            text(e.clone())
-                .font(ts::LABEL)
-                .color(theme.danger)
-                .wrap(),
-        );
+        out = out.child(text(e.clone()).font(ts::LABEL).color(theme.danger).wrap());
     }
     if let Some(note) = &s.vault_saved_note {
         out = out.child(

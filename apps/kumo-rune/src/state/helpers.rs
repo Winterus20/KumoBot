@@ -8,7 +8,10 @@ use super::*;
 /// stamps the 4 s Done window in tick_live_avatars.
 pub fn avatar_done_pulse(prev: Option<AvatarState>, computed: AvatarState) -> bool {
     computed == AvatarState::Idle
-        && matches!(prev, Some(AvatarState::Thinking) | Some(AvatarState::Working))
+        && matches!(
+            prev,
+            Some(AvatarState::Thinking) | Some(AvatarState::Working)
+        )
 }
 
 /// Pose equality at epsilon: every rendered field within 1e-3 counts as
@@ -38,7 +41,11 @@ pub fn panel_form_key(panel_id: &str, field_name: &str) -> String {
     format!("{panel_id}:{field_name}")
 }
 
-pub(super) fn collect_form_defaults(panel_id: &str, blocks: &[UiBlock], out: &mut Vec<(String, String)>) {
+pub(super) fn collect_form_defaults(
+    panel_id: &str,
+    blocks: &[UiBlock],
+    out: &mut Vec<(String, String)>,
+) {
     for block in blocks {
         match block {
             UiBlock::Card { children, .. } => collect_form_defaults(panel_id, children, out),
@@ -60,7 +67,11 @@ pub(super) fn collect_form_defaults(panel_id: &str, blocks: &[UiBlock], out: &mu
 pub(super) fn thought_summary(target: &str) -> String {
     serde_json::from_str::<serde_json::Value>(target)
         .ok()
-        .and_then(|v| v.get("summary").and_then(|s| s.as_str()).map(str::to_string))
+        .and_then(|v| {
+            v.get("summary")
+                .and_then(|s| s.as_str())
+                .map(str::to_string)
+        })
         .unwrap_or_else(|| target.to_string())
 }
 
@@ -85,7 +96,9 @@ pub(super) fn dto_to_msg(d: MessageDto) -> ChatMsg {
                 Some(MsgSegment::Thinking(cur)) => {
                     join_fragment(cur, &frag);
                     match tools.last_mut() {
-                        Some(last) if last.name == "thought" => join_fragment(&mut last.output, &frag),
+                        Some(last) if last.name == "thought" => {
+                            join_fragment(&mut last.output, &frag)
+                        }
                         _ => tools.push(ToolLine {
                             name: "thought".to_string(),
                             target: String::new(),
@@ -144,8 +157,8 @@ pub(super) fn dto_to_msg(d: MessageDto) -> ChatMsg {
 /// to the raw first 10 characters.
 pub fn day_label(ts: &str) -> String {
     const AY_ADLARI: [&str; 12] = [
-        "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz",
-        "Ağustos", "Eylül", "Ekim", "Kasım", "Aralık",
+        "Ocak", "Şubat", "Mart", "Nisan", "Mayıs", "Haziran", "Temmuz", "Ağustos", "Eylül", "Ekim",
+        "Kasım", "Aralık",
     ];
     let raw = ts.get(..10).unwrap_or("");
     let mut parts = raw.split('-');
@@ -233,10 +246,7 @@ pub fn model_search_matches(model_id: &str, display_name: Option<&str>, query: &
 /// Alphanumeric-only folded text: the alias pass of the search matcher
 /// ("gpt5" finds "gpt-5"), computed once per model instead of per query.
 pub fn normalized_search_text(s: &str) -> String {
-    fold_tr(s)
-        .chars()
-        .filter(|c| c.is_alphanumeric())
-        .collect()
+    fold_tr(s).chars().filter(|c| c.is_alphanumeric()).collect()
 }
 
 /// Allocation-free search over texts folded once at projection build:
@@ -294,7 +304,11 @@ fn pretty_model_words(raw: &str) -> String {
 pub fn human_model_label(model: &str) -> String {
     match model.split_once('/') {
         Some((provider, rest)) if !provider.is_empty() && !rest.is_empty() => {
-            format!("{} · {}", pretty_model_words(provider), pretty_model_words(rest))
+            format!(
+                "{} · {}",
+                pretty_model_words(provider),
+                pretty_model_words(rest)
+            )
         }
         _ => pretty_model_words(model),
     }

@@ -7,7 +7,7 @@ use rune_kit::{Kit, TextInput};
 
 use crate::mot;
 use crate::state::AppState;
-use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, UiTheme};
+use crate::theme::{hit, radius, ts, with_alpha, UiTheme, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH};
 
 pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, win_w: f32) -> El {
     let items = s.palette_items();
@@ -53,8 +53,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, win_w: f32
                 // outer box (the row keeps its 10 pt padding for the text);
                 // first child + matched_in_place keep it behind the label.
                 entry = entry.child(
-                    el()
-                        .key("palette-selection")
+                    el().key("palette-selection")
                         .matched("palette-selection")
                         .matched_in_place()
                         .matched_motion(mot::row())
@@ -70,15 +69,12 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, win_w: f32
                     // label is rebuilt on every arrow key, which the motion gate
                     // reports as `remount` ("Yeni sohbet leaves as a copy mounts").
                     .child(
-                        col()
-                            .key(format!("palette-label-{i}"))
-                            .grow(1.0)
-                            .child(
-                                text(item.label.clone())
-                                    .font(ts::LABEL)
-                                    .color(theme.text)
-                                    .truncate(),
-                            ),
+                        col().key(format!("palette-label-{i}")).grow(1.0).child(
+                            text(item.label.clone())
+                                .font(ts::LABEL)
+                                .color(theme.text)
+                                .truncate(),
+                        ),
                     )
                     .child(
                         // On the overlay level, faint ink falls under 4.5:1, so the
@@ -99,7 +95,11 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, win_w: f32
         // Narrow (<600pt): the fixed 360pt offset + 560pt card sits entirely
         // off a 412pt window, so the card spans the window minus margins.
         .absolute(if narrow { 16.0 } else { 360.0 }, 16.0)
-        .w(if narrow { (win_w - 32.0).max(0.0) } else { 560.0 })
+        .w(if narrow {
+            (win_w - 32.0).max(0.0)
+        } else {
+            560.0
+        })
         .gap(8.0)
         .padding(10.0)
         .radius(radius::CARD)
@@ -134,28 +134,30 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, win_w: f32
                     st.palette_query = st.palette_edit.text.clone();
                     st.palette_selected = 0;
                 })
-                .on_key(|st: &mut AppState, ev: &rune::KeyEvent, _tx: &mut rune::Tx| -> bool {
-                    match &ev.key {
-                        Key::Down => {
-                            st.palette_move(true);
-                            true
+                .on_key(
+                    |st: &mut AppState, ev: &rune::KeyEvent, _tx: &mut rune::Tx| -> bool {
+                        match &ev.key {
+                            Key::Down => {
+                                st.palette_move(true);
+                                true
+                            }
+                            Key::Up => {
+                                st.palette_move(false);
+                                true
+                            }
+                            Key::Enter => {
+                                let i = st.palette_selected;
+                                st.palette_run(i);
+                                true
+                            }
+                            Key::Escape => {
+                                st.palette_open = false;
+                                true
+                            }
+                            _ => false,
                         }
-                        Key::Up => {
-                            st.palette_move(false);
-                            true
-                        }
-                        Key::Enter => {
-                            let i = st.palette_selected;
-                            st.palette_run(i);
-                            true
-                        }
-                        Key::Escape => {
-                            st.palette_open = false;
-                            true
-                        }
-                        _ => false,
-                    }
-                })
+                    },
+                )
                 .build(kit)
                 .key("palette-input"),
         )

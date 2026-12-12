@@ -387,7 +387,11 @@ impl MemoryEngine {
 
     /// Runs the eviction ladder: tier 1 (tool-result elision), then tier 2 (drop whole old
     /// turns). Returns how much was evicted and whether the window is still over budget.
-    pub(crate) fn evict_to_budget(&self, working: &mut Vec<WorkingMessage>, budget: u32) -> EvictionReport {
+    pub(crate) fn evict_to_budget(
+        &self,
+        working: &mut Vec<WorkingMessage>,
+        budget: u32,
+    ) -> EvictionReport {
         let mut evicted_tool_results = 0usize;
         let mut evicted_turns = 0usize;
         let preview_chars = self.config.tool_output_preview_chars;
@@ -481,7 +485,7 @@ pub fn attachment_manifest(attachments: &[AttachmentDto]) -> String {
         return String::new();
     }
     let mut out = String::from(
-        "\n\n[Bu mesaja ekler bırakıldı (içerik buraya eklenmedi; dosyalar çalışma alanında):"
+        "\n\n[Bu mesaja ekler bırakıldı (içerik buraya eklenmedi; dosyalar çalışma alanında):",
     );
     for att in attachments {
         out.push_str(&format!(

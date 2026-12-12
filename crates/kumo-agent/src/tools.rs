@@ -14,7 +14,8 @@ mod tests;
 pub use core::{cap_tool_output, with_tool_timeout, DEFAULT_TOOL_OUTPUT_MAX_BYTES};
 pub use defs::{builtin_tool_defs, builtin_tool_defs_including_fs_edit, builtin_tool_schema};
 pub use filesystem::{
-    exec_fs_edit, exec_fs_glob, exec_fs_grep, exec_fs_read_capped, exec_fs_write, resolve_workspace_path,
+    exec_fs_edit, exec_fs_glob, exec_fs_grep, exec_fs_read_capped, exec_fs_write,
+    resolve_workspace_path,
 };
 pub use jobs::{
     current_boot_id, job_paths, kill_shell_job, new_job_id, probe_shell_job, proc_starttime,

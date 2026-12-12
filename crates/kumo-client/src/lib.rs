@@ -31,13 +31,10 @@ pub mod cursor;
 pub mod error;
 pub mod ws;
 
-pub use api::{
-    CancelBotResponse, KumoApiClient, ListMessagesOptions, ProviderModelsQuery,
-};
+pub use api::{CancelBotResponse, KumoApiClient, ListMessagesOptions, ProviderModelsQuery};
 pub use config::{
-    build_ws_url, default_profiles, encode_path_segment, normalize_base_url,
-    resolve_base_url, ConnectionSettings, DaemonProfile, ProfileKind,
-    DEFAULT_LOCAL_BASE_URL,
+    build_ws_url, default_profiles, encode_path_segment, normalize_base_url, resolve_base_url,
+    ConnectionSettings, DaemonProfile, ProfileKind, DEFAULT_LOCAL_BASE_URL,
 };
 pub use cursor::{CursorStore, FileCursorStore, InMemoryCursorStore};
 pub use error::{extract_error_message, ApiError, ClientError};

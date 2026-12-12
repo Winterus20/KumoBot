@@ -163,11 +163,7 @@ pub(super) fn poll_app(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     }
     // First entry to the Usage tab auto-loads telemetry once; a recorded
     // error stops the loop (the screen shows an honest error + retry).
-    if s.tab == RailTab::Usage
-        && s.usage.is_none()
-        && !s.usage_loading
-        && s.usage_error.is_none()
-    {
+    if s.tab == RailTab::Usage && s.usage.is_none() && !s.usage_loading && s.usage_error.is_none() {
         s.request_usage_refresh();
         changed = true;
     }

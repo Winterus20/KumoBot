@@ -25,9 +25,9 @@ use kumo_proto::{UiBadgeTone, UiBlock, UiFormField};
 use rune::{col, el, row, text, El, ScrollSpec};
 use rune_kit::{Button, ButtonVariant, Divider, Kit, TextField};
 
-use crate::state::{panel_form_key, AppState};
-use crate::theme::{radius, ts, with_alpha, FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, UiTheme};
 use crate::mot;
+use crate::state::{panel_form_key, AppState};
+use crate::theme::{radius, ts, with_alpha, UiTheme, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH};
 
 mod blocks;
 mod form;
@@ -69,16 +69,11 @@ pub fn render(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme) -> El {
     }
     if s.panels_busy {
         root = root.child(
-            row()
-                .key("sdui-busy")
-                .w_full()
-                .px(16.0)
-                .py(4.0)
-                .child(
-                    text("Eylem gönderiliyor…")
-                        .font(ts::CAPTION)
-                        .color(theme.warning),
-                ),
+            row().key("sdui-busy").w_full().px(16.0).py(4.0).child(
+                text("Eylem gönderiliyor…")
+                    .font(ts::CAPTION)
+                    .color(theme.warning),
+            ),
         );
     }
     root.child(body(s, kit, theme))
@@ -101,17 +96,16 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .color(theme.text_faint),
         );
     }
-    out.child(el().grow(1.0))
-        .child(
-            Button::new(if s.panels_loading {
-                "Yükleniyor…"
-            } else {
-                "Yeniden yükle"
-            })
-            .variant(ButtonVariant::Ghost)
-            .on_press(|st: &mut AppState| st.request_panels_load())
-            .build(kit),
-        )
+    out.child(el().grow(1.0)).child(
+        Button::new(if s.panels_loading {
+            "Yükleniyor…"
+        } else {
+            "Yeniden yükle"
+        })
+        .variant(ButtonVariant::Ghost)
+        .on_press(|st: &mut AppState| st.request_panels_load())
+        .build(kit),
+    )
 }
 
 fn status_strip(
@@ -160,9 +154,16 @@ fn body(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme) -> El {
     }
     let mut out = col().key("sdui-body").grow(1.0).min_h(0.0).w_full();
     if s.panels.len() > 1 {
-        let (ident_fill, ident_ink) = s.selected_bot_profile().map(crate::bot_list::bot_identity_pair)
+        let (ident_fill, ident_ink) = s
+            .selected_bot_profile()
+            .map(crate::bot_list::bot_identity_pair)
             .unwrap_or((theme.accent, theme.accent_fg));
-        let mut chips = row().key("sdui-selector").w_full().px(16.0).py(8.0).gap(6.0);
+        let mut chips = row()
+            .key("sdui-selector")
+            .w_full()
+            .px(16.0)
+            .py(8.0)
+            .gap(6.0);
         for panel in &s.panels {
             let selected = s.selected_panel.as_deref() == Some(panel.id.as_str());
             let fill = if selected {
@@ -170,11 +171,14 @@ fn body(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme) -> El {
             } else {
                 with_alpha(theme.text, 0.0)
             };
-            let ink = if selected { ident_ink } else { theme.text_secondary };
+            let ink = if selected {
+                ident_ink
+            } else {
+                theme.text_secondary
+            };
             let id = panel.id.clone();
             chips = chips.child(
-                el()
-                    .key(format!("sdui-chip-{}", panel.id))
+                el().key(format!("sdui-chip-{}", panel.id))
                     .role("button")
                     .label(panel.title.clone())
                     .focusable(true)
@@ -229,7 +233,14 @@ fn body(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme) -> El {
                 );
             }
             for (i, block) in panel.blocks.iter().enumerate() {
-                blocks = blocks.child(render_block(s, kit, theme, &panel.id, block, &i.to_string()));
+                blocks = blocks.child(render_block(
+                    s,
+                    kit,
+                    theme,
+                    &panel.id,
+                    block,
+                    &i.to_string(),
+                ));
             }
             out.child(blocks)
         }
@@ -247,11 +258,7 @@ fn empty_body(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         );
     } else {
         inner = inner
-            .child(
-                text("Henüz panel yok.")
-                    .font(ts::BODY)
-                    .color(theme.text),
-            )
+            .child(text("Henüz panel yok.").font(ts::BODY).color(theme.text))
             .child(
                 text("Eklentiler panel kaydettiğinde burada görünür.")
                     .font(ts::LABEL)
@@ -272,7 +279,6 @@ fn empty_body(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .center()
         .child(inner)
 }
-
 
 fn badge_el(theme: &UiTheme, label: &str, tone: UiBadgeTone) -> El {
     let ink = tone_color(theme, tone);

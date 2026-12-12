@@ -345,16 +345,14 @@ mod tests {
     #[tokio::test]
     async fn status_of_unknown_session_is_none() {
         let mgr = ProviderInstallManager::new();
-        assert!(
-            mgr.status("no-such-session", ProviderInstallStatusAction::Status)
-                .await
-                .is_none()
-        );
-        assert!(
-            mgr.status("no-such-session", ProviderInstallStatusAction::Cancel)
-                .await
-                .is_none()
-        );
+        assert!(mgr
+            .status("no-such-session", ProviderInstallStatusAction::Status)
+            .await
+            .is_none());
+        assert!(mgr
+            .status("no-such-session", ProviderInstallStatusAction::Cancel)
+            .await
+            .is_none());
     }
 
     #[tokio::test]
@@ -386,7 +384,10 @@ mod tests {
             .await
             .expect("session exists");
         assert_eq!(snap.phase, ProviderInstallPhase::Cancelled);
-        assert!(flag.load(Ordering::SeqCst), "runner must observe the cancel");
+        assert!(
+            flag.load(Ordering::SeqCst),
+            "runner must observe the cancel"
+        );
 
         // Cancelling again leaves the settled phase alone.
         let again = mgr
@@ -401,17 +402,11 @@ mod tests {
         let mgr = ProviderInstallManager::new();
         let old = fake_session("acp_opencode", ProviderInstallPhase::Running);
         let old_flag = Arc::clone(&old.cancel_flag);
-        mgr.sessions
-            .lock()
-            .await
-            .insert("old".to_string(), old);
-        mgr.sessions
-            .lock()
-            .await
-            .insert(
-                "other".to_string(),
-                fake_session("acp_antigravity", ProviderInstallPhase::Running),
-            );
+        mgr.sessions.lock().await.insert("old".to_string(), old);
+        mgr.sessions.lock().await.insert(
+            "other".to_string(),
+            fake_session("acp_antigravity", ProviderInstallPhase::Running),
+        );
 
         mgr.cancel_existing_for_rail("acp_opencode").await;
 
@@ -433,17 +428,11 @@ mod tests {
         let mgr = ProviderInstallManager::new();
         let mut stale = fake_session("acp_opencode", ProviderInstallPhase::Completed);
         stale.started_at = Instant::now() - (SESSION_TTL + Duration::from_secs(1));
-        mgr.sessions
-            .lock()
-            .await
-            .insert("stale".to_string(), stale);
-        mgr.sessions
-            .lock()
-            .await
-            .insert(
-                "fresh".to_string(),
-                fake_session("acp_opencode", ProviderInstallPhase::Running),
-            );
+        mgr.sessions.lock().await.insert("stale".to_string(), stale);
+        mgr.sessions.lock().await.insert(
+            "fresh".to_string(),
+            fake_session("acp_opencode", ProviderInstallPhase::Running),
+        );
 
         mgr.purge_stale().await;
 
@@ -492,10 +481,7 @@ mod tests {
             .insert("sess-uninstall".to_string(), session);
 
         let snap = mgr
-            .status(
-                "sess-uninstall",
-                ProviderInstallStatusAction::Cancel,
-            )
+            .status("sess-uninstall", ProviderInstallStatusAction::Cancel)
             .await
             .expect("session exists");
         assert_eq!(snap.phase, ProviderInstallPhase::Cancelled);

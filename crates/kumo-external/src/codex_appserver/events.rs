@@ -17,7 +17,11 @@ fn truncate_chars(text: &str, limit: usize) -> String {
 }
 
 fn str_field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
-    value.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 /// Streamed delta text. Verified: openai/codex `AgentMessageDeltaNotification`
@@ -47,9 +51,8 @@ fn thought_event(delta: &str) -> Option<ExternalAgentEvent> {
 fn item_activity(item: &Value, completed: bool) -> Option<ExternalAgentEvent> {
     let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
     let status = str_field(item, "status").unwrap_or("");
-    let tool = |fallback: &str| -> String {
-        str_field(item, "tool").unwrap_or(fallback).to_string()
-    };
+    let tool =
+        |fallback: &str| -> String { str_field(item, "tool").unwrap_or(fallback).to_string() };
     let activity = |name: String, summary: String| -> Option<ExternalAgentEvent> {
         Some(ExternalAgentEvent::ToolActivity { name, summary })
     };
@@ -70,15 +73,17 @@ fn item_activity(item: &Value, completed: bool) -> Option<ExternalAgentEvent> {
             } else {
                 let command = item
                     .get("command")
-                    .and_then(|c| c.as_str().map(str::to_string).or_else(|| {
-                        c.as_array().map(|parts| {
-                            parts
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .collect::<Vec<_>>()
-                                .join(" ")
+                    .and_then(|c| {
+                        c.as_str().map(str::to_string).or_else(|| {
+                            c.as_array().map(|parts| {
+                                parts
+                                    .iter()
+                                    .filter_map(Value::as_str)
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                            })
                         })
-                    }))
+                    })
                     .unwrap_or_default();
                 activity(
                     "command".to_string(),
@@ -160,7 +165,10 @@ fn find_u64(params: &Value, keys: &[&str]) -> Option<u64> {
     }
     holders.push(params);
     for holder in holders {
-        if let Some(found) = keys.iter().find_map(|k| holder.get(*k).and_then(Value::as_u64)) {
+        if let Some(found) = keys
+            .iter()
+            .find_map(|k| holder.get(*k).and_then(Value::as_u64))
+        {
             return Some(found);
         }
     }
@@ -173,7 +181,10 @@ fn find_u64(params: &Value, keys: &[&str]) -> Option<u64> {
 /// for older/alternate payloads; unknown shapes yield None.
 pub(super) fn parse_token_usage(params: &Value) -> Option<ExternalAgentEvent> {
     let input = find_u64(params, &["inputTokens", "input_tokens", "promptTokens"]);
-    let output = find_u64(params, &["outputTokens", "output_tokens", "completionTokens"]);
+    let output = find_u64(
+        params,
+        &["outputTokens", "output_tokens", "completionTokens"],
+    );
     let total = find_u64(params, &["totalTokens", "total_tokens"]);
     if input.is_none() && output.is_none() && total.is_none() {
         return None;
@@ -183,11 +194,7 @@ pub(super) fn parse_token_usage(params: &Value) -> Option<ExternalAgentEvent> {
         &["cachedInputTokens", "cacheReadTokens", "cached_tokens"],
     )
     .unwrap_or(0);
-    let cache_write = find_u64(
-        params,
-        &["cacheWriteInputTokens", "cacheWriteTokens"],
-    )
-    .unwrap_or(0);
+    let cache_write = find_u64(params, &["cacheWriteInputTokens", "cacheWriteTokens"]).unwrap_or(0);
     let normalized = NormalizedUsage {
         uncached_input: input.unwrap_or(0).saturating_sub(cached),
         cache_read: cached,
@@ -264,9 +271,7 @@ pub(super) fn map_notification(method: &str, params: &Value) -> Vec<ExternalAgen
                             let content = str_field(step, "step")?;
                             Some(PlanEntry {
                                 content: content.to_string(),
-                                status: str_field(step, "status")
-                                    .unwrap_or("pending")
-                                    .to_string(),
+                                status: str_field(step, "status").unwrap_or("pending").to_string(),
                                 priority: None,
                             })
                         })
@@ -307,7 +312,11 @@ pub(super) fn map_notification(method: &str, params: &Value) -> Vec<ExternalAgen
                 .or_else(|| str_field(params, "message"))
                 .unwrap_or("codex app-server error")
                 .to_string();
-            if params.get("willRetry").and_then(Value::as_bool).unwrap_or(false) {
+            if params
+                .get("willRetry")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
                 vec![ExternalAgentEvent::Warning { message }]
             } else {
                 vec![ExternalAgentEvent::Failed { error: message }]
@@ -365,9 +374,7 @@ pub(super) fn parse_codex_models(result: &Value) -> Vec<ProviderModelInfo> {
                     .filter_map(|e| {
                         e.as_str()
                             .map(str::to_string)
-                            .or_else(|| {
-                                str_field(e, "reasoningEffort").map(str::to_string)
-                            })
+                            .or_else(|| str_field(e, "reasoningEffort").map(str::to_string))
                     })
                     .filter(|s| !s.trim().is_empty())
                     .collect()
@@ -377,9 +384,7 @@ pub(super) fn parse_codex_models(result: &Value) -> Vec<ProviderModelInfo> {
         let supports_vision = item
             .get("inputModalities")
             .and_then(Value::as_array)
-            .map(|mods| {
-                mods.iter().any(|m| m.as_str() == Some("image"))
-            });
+            .map(|mods| mods.iter().any(|m| m.as_str() == Some("image")));
         models.push(ProviderModelInfo {
             id: slug,
             display_name: str_field(&item, "displayName").map(str::to_string),

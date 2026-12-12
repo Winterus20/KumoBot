@@ -11,17 +11,16 @@ use crate::avatar::motion::{AvatarState, Pose};
 use crate::icons;
 use crate::mot;
 use crate::state::{AppState, BotContextMenu, RailTab, UiCommand};
-use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, UiTheme};
+use crate::theme::{hit, radius, ts, with_alpha, UiTheme, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH};
 
 mod slots;
 
+#[allow(unused_imports)]
+pub use slots::avatar_slot_live;
 pub use slots::{
     avatar_slot, avatar_slot_pose, bot_accent_or, bot_avatar_state, bot_identity_pair,
     tick_live_avatar,
 };
-#[allow(unused_imports)]
-pub use slots::avatar_slot_live;
-
 
 /// Busy presence dot (design tokens: avatar-working-dot): 8pt success
 /// dot pinned at the avatar's bottom-right corner, breathing while
@@ -32,8 +31,7 @@ pub fn working_dot(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
     } else {
         (0.62 + 0.28 * (s.last_poll_secs * 2.856).sin()) as f32
     };
-    el()
-        .key(format!("bot-working-dot-{}", bot.id))
+    el().key(format!("bot-working-dot-{}", bot.id))
         .pin(None, None, Some(3.0), Some(3.0))
         .size(8.0, 8.0)
         .radius(4.0)
@@ -51,8 +49,7 @@ fn bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
     let pending = s.pending_approval_count(Some(&bot.id));
     let busy = s.is_bot_busy(&bot.id);
     let avatar_cell: El = if busy {
-        el()
-            .key(format!("avatar-wrap-{}", bot.id))
+        el().key(format!("avatar-wrap-{}", bot.id))
             .size(52.0, 52.0)
             .child(avatar_slot_pose(bot, s, theme, 52.0))
             .child(working_dot(bot, s, theme))
@@ -66,8 +63,7 @@ fn bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
     let mut right = col().gap(4.0);
     if pending > 0 {
         right = right.child(
-            el()
-                .key(format!("bot-approval-badge-{}", bot.id))
+            el().key(format!("bot-approval-badge-{}", bot.id))
                 .size(20.0, 20.0)
                 .radius(radius::ROW)
                 .fill(theme.danger)
@@ -89,29 +85,35 @@ fn bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
     // would hold this column at its widest line and push the approval badge
     // past the row fill onto the canvas; the explicit zero restores the
     // shrink so the texts ellipsize inside the row instead.
-    let mut name_col = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(2.0)
-        .child(text(bot.name.clone()).font(ts::TITLE).color(theme.text).truncate());
+    let mut name_col = col().grow(1.0).min_w(0.0).gap(2.0).child(
+        text(bot.name.clone())
+            .font(ts::TITLE)
+            .color(theme.text)
+            .truncate(),
+    );
     let preview = if busy {
         "Çalışıyor…".to_string()
     } else {
         s.cached_preview(&bot.id)
     };
     if !preview.is_empty() {
-        let time_label = if busy { String::new() } else { s.cached_time_label(&bot.id) };
-        let mut prow = row()
-            .gap(6.0)
-            .center_y()
-            .child(
-                el().grow(1.0).min_w(0.0).child(
-                    text(preview)
-                        .font(ts::CAPTION)
-                        .color(if busy { theme.accent } else { theme.text_secondary })
-                        .truncate(),
-                ),
-            );
+        let time_label = if busy {
+            String::new()
+        } else {
+            s.cached_time_label(&bot.id)
+        };
+        let mut prow = row().gap(6.0).center_y().child(
+            el().grow(1.0).min_w(0.0).child(
+                text(preview)
+                    .font(ts::CAPTION)
+                    .color(if busy {
+                        theme.accent
+                    } else {
+                        theme.text_secondary
+                    })
+                    .truncate(),
+            ),
+        );
         if !time_label.is_empty() {
             prow = prow.child(text(time_label).font(ts::CAPTION).color(theme.text_faint));
         }
@@ -235,7 +237,13 @@ fn clear_confirm(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
 /// the context menu (and palette) starts needs a wide home. It floats as
 /// a card by the rail (80pt) + 12pt margin, bottom-anchored above the
 /// composer zone; narrow layouts keep the in-list card (drawer render).
-pub fn clear_confirm_overlay(s: &AppState, kit: &Kit, theme: &UiTheme, win_w: f32, win_h: f32) -> El {
+pub fn clear_confirm_overlay(
+    s: &AppState,
+    kit: &Kit,
+    theme: &UiTheme,
+    win_w: f32,
+    win_h: f32,
+) -> El {
     let y = (win_h - 196.0).max(64.0);
     // Rail width + 12pt margin (80 collapsed -> x=92, follows the drag).
     let x = crate::rail::sidebar_width(s, win_w) + 12.0;
@@ -268,11 +276,15 @@ pub fn context_menu_overlay(s: &AppState, theme: &UiTheme, win_w: f32, win_h: f3
         .w(win_w)
         .h(win_h)
         .child(
-            el()
-                .key("bot-context-menu-scrim")
+            el().key("bot-context-menu-scrim")
                 .absolute(0.0, 0.0)
                 .size(win_w, win_h)
-                .fill(rune::Color { r: 0.0, g: 0.0, b: 0.0, a: 0.12 })
+                .fill(rune::Color {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.12,
+                })
                 .on_press(|st: &mut AppState| st.bot_context_menu = None),
         )
         .child(
@@ -296,8 +308,7 @@ pub fn context_menu_overlay(s: &AppState, theme: &UiTheme, win_w: f32, win_h: f3
                 .focus_return(format!("bot-{bot_id}"))
                 .on_press(|_st: &mut AppState| {})
                 .child(
-                    el()
-                        .key("bot-context-menu-clear")
+                    el().key("bot-context-menu-clear")
                         .role("button")
                         .label("Konuşmayı temizle")
                         .focusable(true)
@@ -422,8 +433,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 // MD would grow the row by 12pt (theme hit::SM is the
                 // tight-row icon-button step).
                 .child(
-                    el()
-                        .key("bot-list-create")
+                    el().key("bot-list-create")
                         .role("button")
                         .label("Yeni Bot")
                         .help("Yeni Bot")
@@ -440,8 +450,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                         .child(icon(&icons::PLUS, 16.0).color(theme.text_secondary)),
                 )
                 .child(
-                    el()
-                        .key("bot-list-refresh")
+                    el().key("bot-list-refresh")
                         .role("button")
                         .label("Botları yenile")
                         .help("Botları yenile")
@@ -536,11 +545,15 @@ pub fn drawer_overlay(s: &AppState, kit: &Kit, theme: &UiTheme, win_w: f32, win_
         .w(win_w)
         .h(win_h)
         .child(
-            el()
-                .key("bot-drawer-scrim")
+            el().key("bot-drawer-scrim")
                 .absolute(drawer_w, 0.0)
                 .size(scrim_w, win_h)
-                .fill(rune::Color { r: 0.0, g: 0.0, b: 0.0, a: 0.45 })
+                .fill(rune::Color {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.45,
+                })
                 .on_press(|st: &mut AppState| st.bot_drawer_open = false),
         )
         .child(
@@ -566,8 +579,7 @@ pub fn drawer_overlay(s: &AppState, kit: &Kit, theme: &UiTheme, win_w: f32, win_
                         .child(text("Botlar").font(ts::MICRO).color(theme.text_secondary))
                         .child(el().grow(1.0))
                         .child(
-                            el()
-                                .key("bot-drawer-close")
+                            el().key("bot-drawer-close")
                                 .role("button")
                                 .label("Bot listesini kapat")
                                 .help("Bot listesini kapat")
@@ -697,9 +709,17 @@ mod icon_menu_tests {
 
     #[test]
     fn header_icon_buttons_carry_label_tooltip_and_square_hit_box() {
-        let mut rt = Runtime::new(two_bots(), list_and_menu_view, (600.0, 800.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(
+            two_bots(),
+            list_and_menu_view,
+            (600.0, 800.0),
+            Env::new(true, 1.0),
+        );
         tick(&mut rt);
-        for (key, label) in [("bot-list-create", "Yeni Bot"), ("bot-list-refresh", "Botları yenile")] {
+        for (key, label) in [
+            ("bot-list-create", "Yeni Bot"),
+            ("bot-list-refresh", "Botları yenile"),
+        ] {
             let btn = find(&rt, key);
             assert_eq!(btn.label.as_deref(), Some(label), "{key} accessible label");
             assert_eq!(btn.help.as_deref(), Some(label), "{key} tooltip (help)");
@@ -710,22 +730,38 @@ mod icon_menu_tests {
             );
             // Icon-only: no element anywhere still draws the words.
             assert!(
-                rt.elements().iter().all(|e| e.text.as_deref() != Some(label)),
+                rt.elements()
+                    .iter()
+                    .all(|e| e.text.as_deref() != Some(label)),
                 "{key} must not render visible text {label:?}"
             );
         }
         // The press still runs the action behind the icon.
         let create = find(&rt, "bot-list-create");
         click(&mut rt, centre(&create));
-        assert!(rt.state.bot_create.open, "create icon opens the bot creator");
+        assert!(
+            rt.state.bot_create.open,
+            "create icon opens the bot creator"
+        );
     }
 
     #[test]
     fn right_click_opens_row_menu_and_pick_starts_confirm_for_that_bot() {
-        let mut rt = Runtime::new(two_bots(), list_and_menu_view, (600.0, 800.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(
+            two_bots(),
+            list_and_menu_view,
+            (600.0, 800.0),
+            Env::new(true, 1.0),
+        );
         tick(&mut rt);
-        assert!(!key_present(&rt, "bot-context-menu-clear"), "menu closed at start");
-        assert!(!key_present(&rt, "clear-confirm"), "no confirm card at start");
+        assert!(
+            !key_present(&rt, "bot-context-menu-clear"),
+            "menu closed at start"
+        );
+        assert!(
+            !key_present(&rt, "clear-confirm"),
+            "no confirm card at start"
+        );
 
         let row2 = find(&rt, "bot-bot-2");
         right_click(&mut rt, centre(&row2));
@@ -747,7 +783,8 @@ mod icon_menu_tests {
         assert_eq!(item.label.as_deref(), Some("Konuşmayı temizle"));
         let card = find(&rt, "bot-context-menu");
         assert!(
-            card.rect[0] >= 0.0 && card.rect[1] >= 0.0
+            card.rect[0] >= 0.0
+                && card.rect[1] >= 0.0
                 && card.rect[0] + card.rect[2] <= 600.0
                 && card.rect[1] + card.rect[3] <= 800.0,
             "menu card stays inside the window: {:?}",
@@ -760,7 +797,10 @@ mod icon_menu_tests {
             Some("bot-2"),
             "picking the item starts clear-confirm for the row's bot"
         );
-        assert!(rt.state.bot_context_menu.is_none(), "menu closes after picking");
+        assert!(
+            rt.state.bot_context_menu.is_none(),
+            "menu closes after picking"
+        );
         assert!(
             key_present(&rt, "clear-confirm"),
             "confirm card renders for the targeted (unselected) bot"
@@ -769,16 +809,25 @@ mod icon_menu_tests {
 
     #[test]
     fn scrim_click_closes_menu_and_global_clear_button_is_gone() {
-        let mut rt = Runtime::new(two_bots(), list_and_menu_view, (600.0, 800.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(
+            two_bots(),
+            list_and_menu_view,
+            (600.0, 800.0),
+            Env::new(true, 1.0),
+        );
         tick(&mut rt);
         // The old panel-wide "Konuşmayı temizle…" button must not render
         // in any form (kit buttons carried it as their accessible label).
         assert!(
-            rt.elements().iter().all(|e| e.label.as_deref() != Some("Konuşmayı temizle…")),
+            rt.elements()
+                .iter()
+                .all(|e| e.label.as_deref() != Some("Konuşmayı temizle…")),
             "global clear button label must be gone"
         );
         assert!(
-            rt.elements().iter().all(|e| e.text.as_deref() != Some("Konuşmayı temizle…")),
+            rt.elements()
+                .iter()
+                .all(|e| e.text.as_deref() != Some("Konuşmayı temizle…")),
             "global clear button text must be gone"
         );
 
@@ -787,39 +836,73 @@ mod icon_menu_tests {
         for _ in 0..30 {
             tick(&mut rt);
         }
-        assert!(rt.state.bot_context_menu.is_some(), "menu open after right-click");
+        assert!(
+            rt.state.bot_context_menu.is_some(),
+            "menu open after right-click"
+        );
 
         // Far corner: only the menu scrim lives there.
         click(&mut rt, (590.0, 790.0));
-        assert!(rt.state.bot_context_menu.is_none(), "scrim press closes the menu");
-        assert!(rt.state.clear_confirm_bot.is_none(), "scrim press starts no confirm");
+        assert!(
+            rt.state.bot_context_menu.is_none(),
+            "scrim press closes the menu"
+        );
+        assert!(
+            rt.state.clear_confirm_bot.is_none(),
+            "scrim press starts no confirm"
+        );
         // The card leaves on its exit spring; run it out before checking
         // the item is gone from the tree.
         for _ in 0..120 {
             tick(&mut rt);
         }
-        assert!(!key_present(&rt, "bot-context-menu-clear"), "menu item unmounted");
+        assert!(
+            !key_present(&rt, "bot-context-menu-clear"),
+            "menu item unmounted"
+        );
     }
 
     #[test]
     fn escape_closes_context_menu() {
-        let mut rt = Runtime::new(two_bots(), list_and_menu_view, (600.0, 800.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(
+            two_bots(),
+            list_and_menu_view,
+            (600.0, 800.0),
+            Env::new(true, 1.0),
+        );
         tick(&mut rt);
         let row1 = find(&rt, "bot-bot-1");
         right_click(&mut rt, centre(&row1));
         for _ in 0..60 {
             tick(&mut rt);
         }
-        assert!(rt.state.bot_context_menu.is_some(), "menu open after right-click");
-        rt.key(KeyEvent { key: Key::Escape, mods: Mods::default() });
+        assert!(
+            rt.state.bot_context_menu.is_some(),
+            "menu open after right-click"
+        );
+        rt.key(KeyEvent {
+            key: Key::Escape,
+            mods: Mods::default(),
+        });
         tick(&mut rt);
-        assert!(rt.state.bot_context_menu.is_none(), "Escape closes the menu");
-        assert!(rt.state.clear_confirm_bot.is_none(), "Escape starts no confirm");
+        assert!(
+            rt.state.bot_context_menu.is_none(),
+            "Escape closes the menu"
+        );
+        assert!(
+            rt.state.clear_confirm_bot.is_none(),
+            "Escape starts no confirm"
+        );
     }
 
     #[test]
     fn right_click_in_narrow_drawer_opens_menu() {
-        let mut rt = Runtime::new(two_bots(), drawer_and_menu_view, (412.0, 800.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(
+            two_bots(),
+            drawer_and_menu_view,
+            (412.0, 800.0),
+            Env::new(true, 1.0),
+        );
         tick(&mut rt);
         rt.update(|s: &mut AppState, _tx| s.bot_drawer_open = true);
         for _ in 0..30 {
@@ -917,7 +1000,11 @@ mod avatar_hover_tests {
             rt.state.tick_live_avatars(40.0 + f64::from(i) * 0.05);
         }
         let pose = rt.state.live_poses["bot-1"];
-        assert!(pose.gaze_x > 0.15, "hovered idle bot gazes right: {}", pose.gaze_x);
+        assert!(
+            pose.gaze_x > 0.15,
+            "hovered idle bot gazes right: {}",
+            pose.gaze_x
+        );
     }
 
     #[test]
@@ -928,9 +1015,10 @@ mod avatar_hover_tests {
         let mut rt = Runtime::new(s, list_view, (280.0, 800.0), Env::new(true, 1.0));
         rt.frame(1.0 / 60.0);
         assert!(
-            rt.elements().iter().any(|e| e.key.as_deref() == Some("bot-working-dot-bot-1")),
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("bot-working-dot-bot-1")),
             "busy bot shows working dot"
         );
     }
 }
-

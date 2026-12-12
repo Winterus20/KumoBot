@@ -98,10 +98,7 @@ impl KumoApiClient {
     }
 
     /// `PUT /api/ui/model-prefs`: persist and echo back the preferences.
-    pub async fn put_model_prefs(
-        &self,
-        prefs: &UiModelPrefs,
-    ) -> Result<UiModelPrefs, ClientError> {
+    pub async fn put_model_prefs(&self, prefs: &UiModelPrefs) -> Result<UiModelPrefs, ClientError> {
         let body = json_body(prefs)?;
         self.request(
             Method::PUT,

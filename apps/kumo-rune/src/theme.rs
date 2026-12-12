@@ -122,7 +122,11 @@ fn rgb(r: u8, g: u8, b: u8) -> Color {
     // matching rune-core `color::hex` / `srgb_decode`.
     let lin = |v: u8| {
         let v = v as f32 / 255.0;
-        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        if v <= 0.04045 {
+            v / 12.92
+        } else {
+            ((v + 0.055) / 1.055).powf(2.4)
+        }
     };
     Color {
         r: lin(r),
@@ -288,14 +292,23 @@ impl UiTheme {
         );
         kit.ty = Type {
             ui: ts::TITLE,
-            ui_medium: TextStyle { weight: 500.0, ..ts::TITLE },
+            ui_medium: TextStyle {
+                weight: 500.0,
+                ..ts::TITLE
+            },
             ui_compact: ts::TITLE.lh(lh::SMALL),
             small: ts::MICRO,
             small_medium: ts::MICRO,
             body: ts::BODY,
-            body_medium: TextStyle { weight: 500.0, ..ts::BODY },
+            body_medium: TextStyle {
+                weight: 500.0,
+                ..ts::BODY
+            },
             text_small: ts::TITLE,
-            text_small_medium: TextStyle { weight: 500.0, ..ts::TITLE },
+            text_small_medium: TextStyle {
+                weight: 500.0,
+                ..ts::TITLE
+            },
             text_xsmall: ts::LABEL,
             text_xsmall_medium: ts::LABEL,
             mono: ts::MONO.mono(),
@@ -325,7 +338,10 @@ impl UiTheme {
             extra_large: btn(hit::LG, 18.0, 20.0),
         });
         kit.metrics.text_area = Some(rune_kit::TextAreaMetrics {
-            style: TextStyle { line_height: lh::UI, ..ts::TITLE },
+            style: TextStyle {
+                line_height: lh::UI,
+                ..ts::TITLE
+            },
             padding: 7.0,
         });
         kit.c = Palette {
@@ -358,7 +374,11 @@ impl UiTheme {
     /// A quieter wash than before (16 % dark / 13 % light), still well clear
     /// of the 1.35 neighbour floor (N3).
     pub fn bubble_fill(&self) -> Color {
-        mix(self.surface, self.accent, if self.dark { 0.16 } else { 0.13 })
+        mix(
+            self.surface,
+            self.accent,
+            if self.dark { 0.16 } else { 0.13 },
+        )
     }
 
     /// Drop-shadow ink for a raised or floating layer.

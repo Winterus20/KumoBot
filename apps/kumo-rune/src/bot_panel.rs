@@ -28,7 +28,7 @@ use crate::gorunum_editoru;
 use crate::icons;
 use crate::mot;
 use crate::state::AppState;
-use crate::theme::{hit, radius, ts, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH, UiTheme};
+use crate::theme::{hit, radius, ts, UiTheme, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH};
 
 mod computer;
 mod provider;
@@ -37,8 +37,7 @@ mod sections;
 use computer::computer_section;
 use provider::{advanced_section, provider_section};
 use sections::{
-    appearance_section, danger_section, delegation_section, plugins_section,
-    system_prompt_section,
+    appearance_section, danger_section, delegation_section, plugins_section, system_prompt_section,
 };
 
 /// Text fields mirrored between BotEditState strings and form_edits.
@@ -211,8 +210,7 @@ pub(crate) fn chip(
         theme.text_secondary
     };
     let border = if selected { theme.accent } else { theme.border };
-    el()
-        .key(key)
+    el().key(key)
         .role("button")
         .label(label.to_string())
         .focusable(true)
@@ -226,7 +224,12 @@ pub(crate) fn chip(
         .token_hover_motion(mot::hover(), mot::hover())
         .center()
         .on_press(on_press)
-        .child(text(label.to_string()).font(ts::LABEL).color(ink).truncate())
+        .child(
+            text(label.to_string())
+                .font(ts::LABEL)
+                .color(ink)
+                .truncate(),
+        )
 }
 
 /// A labelled single-line text field bound to one BotEditState string:
@@ -355,7 +358,10 @@ fn profile_section(
         } else {
             "Bu botu birincil yapar."
         },
-        SwitchRowState { checked: is_primary, disabled: is_primary },
+        SwitchRowState {
+            checked: is_primary,
+            disabled: is_primary,
+        },
         kit,
         theme,
         |st: &mut AppState| st.bot_edit_commit("primary"),
@@ -373,13 +379,8 @@ fn select_provider(st: &mut AppState, kind: ProviderKind, preset: Option<AcpPres
     st.bot_edit_commit("provider");
 }
 
-
 pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
-    let mut content = col()
-        .key("bot-panel-content")
-        .w_full()
-        .gap(18.0)
-        .py(4.0);
+    let mut content = col().key("bot-panel-content").w_full().gap(18.0).py(4.0);
     match s.selected_bot_profile().cloned() {
         None => {
             content = content.child(

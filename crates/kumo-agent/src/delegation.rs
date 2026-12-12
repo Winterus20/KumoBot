@@ -1,21 +1,15 @@
 //! `switch_model` execution/verification and `bot_delegate` sub-turns.
 
+use super::reroute::{
+    codex_rail_available, parse_rail_target, provider_config_for_target, rail_target_for_bot,
+    route_switch_block, vault_candidates_for_target, RailTarget, ALL_RAIL_TARGETS,
+};
+use super::{AgentError, AgentLoop, TurnContext};
+use kumo_bots::validate_delegation;
+use kumo_proto::{AcpPreset, ApprovalKind, MessageRole, ProviderKind};
+use kumo_provider::{fetch_anthropic_models, fetch_openai_models};
 use serde_json::json;
 use std::time::Duration;
-use kumo_proto::{AcpPreset, ApprovalKind, MessageRole, ProviderKind};
-use kumo_bots::validate_delegation;
-use kumo_provider::{fetch_anthropic_models, fetch_openai_models};
-use super::{AgentError, AgentLoop, TurnContext};
-use super::reroute::{
-    RailTarget,
-    ALL_RAIL_TARGETS,
-    codex_rail_available,
-    rail_target_for_bot,
-    parse_rail_target,
-    vault_candidates_for_target,
-    provider_config_for_target,
-    route_switch_block,
-};
 
 impl AgentLoop {
     /// Executes `switch_model`.

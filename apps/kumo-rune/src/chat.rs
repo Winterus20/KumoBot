@@ -21,7 +21,7 @@ use crate::state::{
     human_model_label, human_model_name, model_row_meta, AppState, ChatMsg, ConnectionStatus,
     HeaderRailEntry, PickerRow, PickerStateKind, RailTab, TimelineItem,
 };
-use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, UiTheme};
+use crate::theme::{hit, radius, ts, with_alpha, UiTheme, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH};
 
 mod right_panel;
 mod timeline;
@@ -29,9 +29,9 @@ mod timeline;
 #[cfg(test)]
 mod tests;
 
+use right_panel::right_panel;
 pub use right_panel::right_panel_drawer;
 pub use timeline::markdown_el;
-use right_panel::right_panel;
 use timeline::timeline;
 
 /// Reading measure: the reading sheet is at most 760 pt wide, centered -
@@ -80,7 +80,11 @@ fn reading_width(available: f32) -> f32 {
 /// rule), so a dragged or keyboard-stepped width never lands on a fraction.
 fn clamp_panel_width(width: f32, main_width: f32) -> f32 {
     let room = (main_width - CHAT_MIN_W).max(PANEL_MIN_W);
-    let w = if width.is_finite() { width } else { RIGHT_PANEL_WIDTH };
+    let w = if width.is_finite() {
+        width
+    } else {
+        RIGHT_PANEL_WIDTH
+    };
     w.clamp(PANEL_MIN_W, PANEL_MAX_W.min(room)).round()
 }
 
@@ -90,8 +94,15 @@ fn panel_width(s: &AppState, main_width: f32) -> f32 {
     clamp_panel_width(s.right_panel_width, main_width)
 }
 
-
-pub fn column(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme, narrow: bool, main_width: f32, safe_top: f32, safe_bottom: f32) -> El {
+pub fn column(
+    s: &AppState,
+    kit: &Arc<Kit>,
+    theme: &UiTheme,
+    narrow: bool,
+    main_width: f32,
+    safe_top: f32,
+    safe_bottom: f32,
+) -> El {
     // Narrow (<600pt): the 344pt panel cannot share a ~356pt column, so
     // there is no side slot; the open panel renders as a full-window
     // drawer overlay from the lib.rs root instead (right_panel_drawer).
@@ -114,17 +125,19 @@ pub fn column(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme, narrow: bool, main_
         main = main.child(status_strip(s, kit, theme));
     }
     main = main
-        .child(timeline(s, kit, theme, main_width, if panel_open { panel_w } else { 0.0 }))
+        .child(timeline(
+            s,
+            kit,
+            theme,
+            main_width,
+            if panel_open { panel_w } else { 0.0 },
+        ))
         .child(composer::render(s, kit, theme, narrow, safe_bottom));
     // Slice 3+4: the panel used to be appended at its full 344 pt in one frame and the
     // timeline reflowed instantly (gate: `jerk`/`jump` on the timeline in the panel
     // scenario). `animate_layout` springs this row's horizontal layout, so the timeline
     // and the panel travel instead of landing.
-    let mut root = row()
-        .key("chat-column")
-        .grow(1.0)
-        .min_h(0.0)
-        .h_full();
+    let mut root = row().key("chat-column").grow(1.0).min_h(0.0).h_full();
     // While the panel grip is held its width changes every frame; the layout
     // spring would trail the pointer by its response time, so it is dropped for
     // the duration of the drag and returns on release (AppState::panel_resizing).
@@ -214,7 +227,6 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_top: f32)
         )
         .child(icon(&icons::CHEVRON_DOWN, 14.0).color(theme.text_secondary));
 
-
     // Model pill: opens the provider-grouped model menu (model_menu_overlay
     // at the lib root). Open state rides in fill+border+ink like the panel
     // toggle; the chevron advertises the disclosure.
@@ -247,7 +259,14 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_top: f32)
         } else {
             theme.raised
         })
-        .border(1.0, if menu_open { theme.border_strong } else { theme.border })
+        .border(
+            1.0,
+            if menu_open {
+                theme.border_strong
+            } else {
+                theme.border
+            },
+        )
         .hover(theme.hover_fill)
         .token_hover_motion(mot::hover(), mot::hover())
         .center_y()
@@ -272,13 +291,11 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_top: f32)
                 .motion(mot::travel())
                 .motion_intent(MotionIntent::CUT | MotionIntent::STEP),
         )
-        .child(
-            icon(&icons::CHEVRON_DOWN, 12.0).color(if menu_open {
-                theme.text
-            } else {
-                theme.text_secondary
-            }),
-        );
+        .child(icon(&icons::CHEVRON_DOWN, 12.0).color(if menu_open {
+            theme.text
+        } else {
+            theme.text_secondary
+        }));
     // Icon-only since docs/15 Faz 3: one layout-right glyph, the state rides
     // in ink + fill (open = accent on selected_fill), the words live in the
     // tooltip and the accessible name. Same element either way: the glyph
@@ -286,13 +303,25 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_top: f32)
     let panel_toggle = el()
         .key("panel-toggle")
         .role("button")
-        .label(if s.right_panel_open { "Paneli kapat" } else { "Paneli aç" })
-        .help(if s.right_panel_open { "Paneli kapat" } else { "Paneli aç" })
+        .label(if s.right_panel_open {
+            "Paneli kapat"
+        } else {
+            "Paneli aç"
+        })
+        .help(if s.right_panel_open {
+            "Paneli kapat"
+        } else {
+            "Paneli aç"
+        })
         .help_side(Side::Bottom)
         .focusable(true)
         .size(32.0, 32.0)
         .radius(radius::ROW)
-        .fill(if s.right_panel_open { theme.selected_fill } else { with_alpha(theme.text, 0.0) })
+        .fill(if s.right_panel_open {
+            theme.selected_fill
+        } else {
+            with_alpha(theme.text, 0.0)
+        })
         .hover(theme.hover_fill)
         .token_hover_motion(mot::hover(), mot::hover())
         .center()
@@ -308,7 +337,11 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_top: f32)
             }
         })
         .motion_intent(MotionIntent::CUT)
-        .child(icon(&icons::PANELS, 18.0).color(if s.right_panel_open { theme.text } else { theme.text_secondary }));
+        .child(icon(&icons::PANELS, 18.0).color(if s.right_panel_open {
+            theme.text
+        } else {
+            theme.text_secondary
+        }));
 
     let mut bar = row()
         .w_full()
@@ -414,10 +447,7 @@ fn header_model_row_meta(
     fallback: Option<&kumo_proto::ProviderModelInfo>,
     provider: Option<&str>,
 ) -> String {
-    model_row_meta(
-        header_model_info(s, entry_id, model_id, fallback),
-        provider,
-    )
+    model_row_meta(header_model_info(s, entry_id, model_id, fallback), provider)
 }
 
 /// One model row: CHECK in the left gutter when it is the bot's model, the
@@ -492,7 +522,11 @@ fn header_model_row(theme: &UiTheme, spec: HeaderModelRowSpec) -> El {
         .center_y()
         .child(text(primary).font(ts::LABEL).color(ink).truncate());
     if selected {
-        name_row = name_row.child(text("geçerli").font(ts::CAPTION).color(theme.text_secondary));
+        name_row = name_row.child(
+            text("geçerli")
+                .font(ts::CAPTION)
+                .color(theme.text_secondary),
+        );
     }
     let row_h = if meta.is_empty() {
         MODEL_ROW_H
@@ -551,30 +585,38 @@ fn header_model_row(theme: &UiTheme, spec: HeaderModelRowSpec) -> El {
     } else {
         row_el = row_el.child(el().size(14.0, 14.0));
     }
-    row_el = row_el
-        .child(body)
-        .child(
-            el()
-                .key(format!("{key}-pin"))
-                .role("button")
-                .label(star_label.clone())
-                .help(star_label)
-                .focusable(true)
-                .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
-                .size(hit::SM, hit::SM)
-                .radius(radius::ROW)
-                .fill(with_alpha(theme.text, 0.0))
-                .hover(theme.hover_fill)
-                .token_hover_motion(mot::hover(), mot::hover())
-                .center()
-                .on_press(move |st: &mut AppState| {
-                    st.toggle_header_pinned_model(&pin_entry, &pin_model);
-                })
-                .child(
-                    icon(if pinned { &icons::STAR } else { &icons::STAR_OUTLINE }, 16.0)
-                        .color(if pinned { theme.accent } else { theme.text_secondary }),
-                ),
-        );
+    row_el = row_el.child(body).child(
+        el().key(format!("{key}-pin"))
+            .role("button")
+            .label(star_label.clone())
+            .help(star_label)
+            .focusable(true)
+            .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+            .size(hit::SM, hit::SM)
+            .radius(radius::ROW)
+            .fill(with_alpha(theme.text, 0.0))
+            .hover(theme.hover_fill)
+            .token_hover_motion(mot::hover(), mot::hover())
+            .center()
+            .on_press(move |st: &mut AppState| {
+                st.toggle_header_pinned_model(&pin_entry, &pin_model);
+            })
+            .child(
+                icon(
+                    if pinned {
+                        &icons::STAR
+                    } else {
+                        &icons::STAR_OUTLINE
+                    },
+                    16.0,
+                )
+                .color(if pinned {
+                    theme.accent
+                } else {
+                    theme.text_secondary
+                }),
+            ),
+    );
     row_el
 }
 
@@ -646,18 +688,19 @@ fn picker_row_el(
                     .color(theme.text_secondary),
             )
             .child(el().grow(1.0)),
-        PickerRow::SectionHead { key, label } => row()
-            .key(key.clone())
-            .w_full()
-            .h(22.0)
-            .center_y()
-            .child(
+        PickerRow::SectionHead { key, label } => {
+            row().key(key.clone()).w_full().h(22.0).center_y().child(
                 text(label.clone())
                     .font(ts::LABEL)
                     .color(theme.text_secondary)
                     .truncate(),
-            ),
-        PickerRow::StateLine { key, text: line_text, kind } => {
+            )
+        }
+        PickerRow::StateLine {
+            key,
+            text: line_text,
+            kind,
+        } => {
             let (font, color, wrap) = match kind {
                 PickerStateKind::Error => (ts::LABEL, theme.danger, true),
                 PickerStateKind::Busy => (ts::LABEL, theme.text_secondary, false),
@@ -676,16 +719,13 @@ fn picker_row_el(
                 line
             }
         }
-        PickerRow::Overflow { key, hidden } => row()
-            .key(key.clone())
-            .w_full()
-            .h(28.0)
-            .center_y()
-            .child(
+        PickerRow::Overflow { key, hidden } => {
+            row().key(key.clone()).w_full().h(28.0).center_y().child(
                 text(format!("+{hidden} daha — aramayı daralt"))
                     .font(ts::CAPTION)
                     .color(theme.text_secondary),
-            ),
+            )
+        }
     }
 }
 
@@ -696,8 +736,7 @@ fn model_menu_kbd_hint(theme: &UiTheme, key_label: &str, action: &str) -> El {
         .gap(4.0)
         .center_y()
         .child(
-            el()
-                .h(18.0)
+            el().h(18.0)
                 .px(5.0)
                 .radius(radius::ROW)
                 .fill(theme.inset)
@@ -836,8 +875,7 @@ fn header_rail_row(theme: &UiTheme, entry: &HeaderRailEntry, selected: bool) -> 
             st.header_model_selected = 0;
         })
         .child(
-            el()
-                .size(RAIL_BADGE_SIZE, RAIL_BADGE_SIZE)
+            el().size(RAIL_BADGE_SIZE, RAIL_BADGE_SIZE)
                 .radius(radius::ROW)
                 .fill(theme.inset)
                 .center()
@@ -852,8 +890,7 @@ fn header_rail_row(theme: &UiTheme, entry: &HeaderRailEntry, selected: bool) -> 
         .child(el().grow(1.0));
     if entry.is_current {
         row_el = row_el.child(
-            el()
-                .size(CURRENT_DOT_SIZE, CURRENT_DOT_SIZE)
+            el().size(CURRENT_DOT_SIZE, CURRENT_DOT_SIZE)
                 .radius(radius::ROW)
                 .fill(theme.accent),
         );
@@ -896,7 +933,11 @@ fn header_pane_head(theme: &UiTheme, entry: &HeaderRailEntry, refreshing: bool) 
         );
     }
     if entry.is_current {
-        head = head.child(text("geçerli").font(ts::CAPTION).color(theme.text_secondary));
+        head = head.child(
+            text("geçerli")
+                .font(ts::CAPTION)
+                .color(theme.text_secondary),
+        );
     }
     head
 }
@@ -915,7 +956,10 @@ fn model_menu_body_cap(win_h: f32, y: f32, chrome_h: f32, effort_h: f32) -> f32 
     const CARD_MAX_FRACTION: f32 = 0.66;
     let win_cap = (win_h - y - 12.0 - chrome_h - effort_h).max(140.0);
     let fraction_cap = (win_h * CARD_MAX_FRACTION - chrome_h - effort_h).max(140.0);
-    win_cap.min(BODY_MAX).min(fraction_cap).clamp(140.0, win_cap)
+    win_cap
+        .min(BODY_MAX)
+        .min(fraction_cap)
+        .clamp(140.0, win_cap)
 }
 
 /// Header model menu: full-window scrim (tap closes) plus an absolute Popover
@@ -943,7 +987,11 @@ pub fn model_menu_overlay(
     const RAIL_W: f32 = 168.0;
     // The panel's side slot is as wide as the user dragged it (main_width is
     // passed in for that reason), so the card keeps its 56 pt clear of it.
-    let panel_w = if s.right_panel_open { panel_width(s, main_width) } else { 0.0 };
+    let panel_w = if s.right_panel_open {
+        panel_width(s, main_width)
+    } else {
+        0.0
+    };
     // Narrow windows shrink the card instead of pushing it off-screen.
     let card_w = CARD_W.min((win_w - panel_w - 16.0).max(280.0));
     // Narrow cards shrink the rail share instead of crushing the model pane.
@@ -1096,8 +1144,7 @@ pub fn model_menu_overlay(
                     // per keystroke: the rail may sit on the bot's
                     // provider, but the answer to "where is this model?"
                     // is not one provider deep.
-                    st.header_model_pending_query =
-                        Some(st.header_model_edit.text.clone());
+                    st.header_model_pending_query = Some(st.header_model_edit.text.clone());
                     st.header_model_pending_since_poll = st.last_poll_secs;
                     st.header_rail_focus = None;
                     st.header_model_selected = 0;
@@ -1106,53 +1153,55 @@ pub fn model_menu_overlay(
                 // its row), Tab (or Alt+arrows) steps the rail, Alt+Down
                 // focuses the effort chips, Alt+P pins the cursor row,
                 // Enter activates, Escape closes.
-                .on_key(|st: &mut AppState, ev: &rune::KeyEvent, tx: &mut rune::Tx| -> bool {
-                    match &ev.key {
-                        Key::Down if ev.mods.alt => {
-                            if let Some(choices) = st.header_effort() {
-                                let key = match &choices.selected {
-                                    Some(level) => format!("header-effort-{level}"),
-                                    None => "header-effort-default".to_string(),
-                                };
-                                tx.focus(key, false);
+                .on_key(
+                    |st: &mut AppState, ev: &rune::KeyEvent, tx: &mut rune::Tx| -> bool {
+                        match &ev.key {
+                            Key::Down if ev.mods.alt => {
+                                if let Some(choices) = st.header_effort() {
+                                    let key = match &choices.selected {
+                                        Some(level) => format!("header-effort-{level}"),
+                                        None => "header-effort-default".to_string(),
+                                    };
+                                    tx.focus(key, false);
+                                }
+                                true
                             }
-                            true
-                        }
-                        Key::Down => {
-                            st.header_model_move(true);
-                            reveal_cursor_row(st, tx);
-                            true
-                        }
-                        Key::Up => {
-                            st.header_model_move(false);
-                            reveal_cursor_row(st, tx);
-                            true
-                        }
-                        Key::Enter => {
-                            st.header_model_activate_selected();
-                            true
-                        }
-                        Key::Escape => {
-                            st.close_header_model_menu();
-                            true
-                        }
-                        Key::Left if ev.mods.alt => {
-                            st.header_rail_move(false);
-                            true
-                        }
-                        Key::Right if ev.mods.alt => {
-                            st.header_rail_move(true);
-                            true
-                        }
-                        Key::Text(t) if ev.mods.alt && t == "p" => {
-                            if let Some((entry_id, model_id)) = st.header_cursor_row() {
-                                st.toggle_header_pinned_model(&entry_id, &model_id);
+                            Key::Down => {
+                                st.header_model_move(true);
+                                reveal_cursor_row(st, tx);
+                                true
                             }
-                            true
+                            Key::Up => {
+                                st.header_model_move(false);
+                                reveal_cursor_row(st, tx);
+                                true
+                            }
+                            Key::Enter => {
+                                st.header_model_activate_selected();
+                                true
+                            }
+                            Key::Escape => {
+                                st.close_header_model_menu();
+                                true
+                            }
+                            Key::Left if ev.mods.alt => {
+                                st.header_rail_move(false);
+                                true
+                            }
+                            Key::Right if ev.mods.alt => {
+                                st.header_rail_move(true);
+                                true
+                            }
+                            Key::Text(t) if ev.mods.alt && t == "p" => {
+                                if let Some((entry_id, model_id)) = st.header_cursor_row() {
+                                    st.toggle_header_pinned_model(&entry_id, &model_id);
+                                }
+                                true
+                            }
+                            _ => false,
                         }
-                        _ => false,
-                    }
-                })
+                    },
+                )
                 .build(kit)
                 // Tab is focus navigation, so it never reaches the field's
                 // on_key: the preview phase is where the rail step lives.
@@ -1204,9 +1253,13 @@ pub fn model_menu_overlay(
                     .color(theme.text),
             )
     } else if !has_providers {
-        list_state(theme, kit, &catalog_error, "Tekrar dene", |st: &mut AppState| {
-            st.refresh_providers()
-        })
+        list_state(
+            theme,
+            kit,
+            &catalog_error,
+            "Tekrar dene",
+            |st: &mut AppState| st.refresh_providers(),
+        )
     } else if !s.header_effective_model_query().trim().is_empty() && total_models == 0 {
         // A query that matches nothing is a filter story, not a setup one: it
         // says what was searched and offers the way back to the rows.
@@ -1218,11 +1271,7 @@ pub fn model_menu_overlay(
             .center()
             .gap(8.0)
             .child(icon(&icons::MAGNIFYING_GLASS, 20.0).color(theme.text_secondary))
-            .child(
-                text("Eşleşen model yok")
-                    .font(ts::TITLE)
-                    .color(theme.text),
-            )
+            .child(text("Eşleşen model yok").font(ts::TITLE).color(theme.text))
             .child(
                 text(format!(
                     "«{}» aramasıyla eşleşen model yok.",
@@ -1480,8 +1529,7 @@ pub fn model_menu_overlay(
                     format!("Efor: {label_text}")
                 };
                 chip_row = chip_row.child(
-                    el()
-                        .key(chip_key)
+                    el().key(chip_key)
                         .role("button")
                         .label(chip_label)
                         .focusable(true)
@@ -1489,8 +1537,19 @@ pub fn model_menu_overlay(
                         .h(hit::SM)
                         .px(10.0)
                         .radius(radius::ROW)
-                        .fill(if selected { theme.selected_fill } else { theme.inset })
-                        .border(1.0, if selected { theme.border_strong } else { theme.border })
+                        .fill(if selected {
+                            theme.selected_fill
+                        } else {
+                            theme.inset
+                        })
+                        .border(
+                            1.0,
+                            if selected {
+                                theme.border_strong
+                            } else {
+                                theme.border
+                            },
+                        )
                         .hover(theme.hover_fill)
                         .token_hover_motion(mot::hover(), mot::hover())
                         .center()
@@ -1502,7 +1561,7 @@ pub fn model_menu_overlay(
                             move |st: &mut AppState,
                                   ev: &rune::KeyEvent,
                                   tx: &mut rune::Tx|
-                             -> bool {
+                                  -> bool {
                                 match &ev.key {
                                     _ if matches!(ev.key, Key::Enter)
                                         || matches!(&ev.key, Key::Text(t) if t == " ") =>
@@ -1592,8 +1651,7 @@ pub fn model_menu_overlay(
         .w(win_w)
         .h(win_h)
         .child(
-            el()
-                .key("header-model-menu-scrim")
+            el().key("header-model-menu-scrim")
                 .absolute(0.0, 0.0)
                 .size(win_w, win_h)
                 .fill(rune::Color {
@@ -1643,12 +1701,12 @@ fn status_strip(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     // the warning hue rides only in the dot, the words in secondary ink.
     // Offline keeps a faint danger wash so the recovery actions read urgent.
     let (fill, ink, label_ink) = match s.connection {
-        ConnectionStatus::Connecting => {
-            (with_alpha(theme.warning, 0.0), theme.warning, theme.text_secondary)
-        }
-        ConnectionStatus::Offline => {
-            (with_alpha(theme.danger, 0.08), theme.danger, theme.text)
-        }
+        ConnectionStatus::Connecting => (
+            with_alpha(theme.warning, 0.0),
+            theme.warning,
+            theme.text_secondary,
+        ),
+        ConnectionStatus::Offline => (with_alpha(theme.danger, 0.08), theme.danger, theme.text),
         ConnectionStatus::Live => return el().key("status-strip").h(0.0),
     };
     let mut out = row()
@@ -1661,12 +1719,7 @@ fn status_strip(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .gap(8.0)
         .fill(fill)
         .center_y()
-        .child(
-            el()
-                .size(8.0, 8.0)
-                .radius(radius::ROW)
-                .fill(ink),
-        )
+        .child(el().size(8.0, 8.0).radius(radius::ROW).fill(ink))
         // The status words are the state itself: they swap in place (CUT — no roll or
         // crossfade for a word that reports a connection) and the box takes the new
         // words' width (STEP) on the strip's spring. Neither is motion this strip could
@@ -1683,31 +1736,32 @@ fn status_strip(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .motion_intent(MotionIntent::CUT | MotionIntent::STEP),
         );
     if s.connection == ConnectionStatus::Offline {
-        out = out.child(
-            Button::new("Yeniden bağlan")
-                .variant(ButtonVariant::Ghost)
-                .on_press(|st: &mut AppState| {
-                    st.connection = ConnectionStatus::Connecting;
-                    st.send_command(crate::state::UiCommand::Reconnect);
-                })
-                .build(kit)
-                .key("status-reconnect")
-                // It mounts and unmounts with the strip: fade it with the strip instead
-                // of popping a 120×24 button in at full opacity (gate: `pop-in`).
-                .transition(Transition::opacity()),
-        )
-        // Snapshot-only escape hatch next to reconnect: pulls a fresh bot
-        // list without touching the socket (Dalga 1 LoadBots).
-        .child(
-            Button::new("Botları yenile")
-                .variant(ButtonVariant::Ghost)
-                .on_press(|st: &mut AppState| {
-                    st.send_command(crate::state::UiCommand::LoadBots);
-                })
-                .build(kit)
-                .key("status-refresh-bots")
-                .transition(Transition::opacity()),
-        );
+        out = out
+            .child(
+                Button::new("Yeniden bağlan")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|st: &mut AppState| {
+                        st.connection = ConnectionStatus::Connecting;
+                        st.send_command(crate::state::UiCommand::Reconnect);
+                    })
+                    .build(kit)
+                    .key("status-reconnect")
+                    // It mounts and unmounts with the strip: fade it with the strip instead
+                    // of popping a 120×24 button in at full opacity (gate: `pop-in`).
+                    .transition(Transition::opacity()),
+            )
+            // Snapshot-only escape hatch next to reconnect: pulls a fresh bot
+            // list without touching the socket (Dalga 1 LoadBots).
+            .child(
+                Button::new("Botları yenile")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(|st: &mut AppState| {
+                        st.send_command(crate::state::UiCommand::LoadBots);
+                    })
+                    .build(kit)
+                    .key("status-refresh-bots")
+                    .transition(Transition::opacity()),
+            );
     }
     // Slice 3+4: the strip is 0 → 30 pt of layout. It opens from its top edge on the
     // settle pair; the commit is data-driven, so poll_app asks Rune to animate it
@@ -1781,7 +1835,3 @@ mod rail_badge_tests {
         assert_eq!(initials(&rail_badge_glyph("", "Tümü")), Some("T"));
     }
 }
-
-
-
-

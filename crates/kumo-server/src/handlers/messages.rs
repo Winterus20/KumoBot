@@ -64,8 +64,8 @@ fn sanitize_upload_filename(raw: &str) -> String {
     }
     let stem = cleaned.split('.').next().unwrap_or("").to_ascii_uppercase();
     const RESERVED: [&str; 13] = [
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6",
-        "COM7", "COM8", "COM9",
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9",
     ];
     let mut cleaned = if RESERVED.contains(&stem.as_str()) {
         match cleaned.rfind('.') {
@@ -246,8 +246,8 @@ pub async fn send_message(
     }
     if !req.attachment_ids.is_empty() {
         let found = state.db.get_attachments(&req.attachment_ids).await?;
-        let all_unbound = found.len() == req.attachment_ids.len()
-            && found.iter().all(|a| a.message_id.is_none());
+        let all_unbound =
+            found.len() == req.attachment_ids.len() && found.iter().all(|a| a.message_id.is_none());
         if !all_unbound {
             return Err(ApiError::bad_request(
                 "attachment ids must reference existing unbound uploads",

@@ -272,11 +272,14 @@ fn stamp_opt_str(hash: &mut u64, value: Option<&str>) {
 }
 
 fn stamp_opt_bool(hash: &mut u64, value: Option<bool>) {
-    stamp_bytes(hash, &[match value {
-        None => 0,
-        Some(false) => 1,
-        Some(true) => 2,
-    }]);
+    stamp_bytes(
+        hash,
+        &[match value {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        }],
+    );
 }
 
 /// Order-sensitive stamp of a pin/recents pair list (display order is
@@ -390,8 +393,7 @@ impl AppState {
             && self.last_poll_secs - self.header_model_pending_since_poll
                 >= HEADER_QUERY_DEBOUNCE_SECS;
         if due {
-            self.header_model_query =
-                self.header_model_pending_query.take().unwrap_or_default();
+            self.header_model_query = self.header_model_pending_query.take().unwrap_or_default();
         }
     }
 
@@ -527,10 +529,7 @@ impl AppState {
         }
         let proj = std::sync::Arc::new(self.build_header_projection(key));
         let mut cache = self.header_projection.borrow_mut();
-        let version = cache
-            .as_ref()
-            .map(|(v, _)| v.wrapping_add(1))
-            .unwrap_or(1);
+        let version = cache.as_ref().map(|(v, _)| v.wrapping_add(1)).unwrap_or(1);
         *cache = Some((version, proj.clone()));
         proj
     }
@@ -666,7 +665,11 @@ impl AppState {
             visible,
             pinned: refs(&self.header_pinned_models),
             recents: refs(&self.header_recents),
-            efforts: self.header_effort_memory.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            efforts: self
+                .header_effort_memory
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
             custom: self
                 .header_custom_models
                 .iter()
@@ -714,8 +717,11 @@ impl AppState {
             };
             self.header_pinned_models = pairs(&prefs.pinned);
             self.header_recents = pairs(&prefs.recents);
-            self.header_effort_memory =
-                prefs.efforts.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            self.header_effort_memory = prefs
+                .efforts
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
             self.header_custom_models = prefs
                 .custom
                 .iter()
@@ -842,7 +848,11 @@ impl AppState {
 
     pub fn toggle_header_pinned_model(&mut self, entry_id: &str, model_id: &str) {
         let key = (entry_id.to_string(), model_id.to_string());
-        if let Some(pos) = self.header_pinned_models.iter().position(|existing| existing == &key) {
+        if let Some(pos) = self
+            .header_pinned_models
+            .iter()
+            .position(|existing| existing == &key)
+        {
             self.header_pinned_models.remove(pos);
         } else {
             self.header_pinned_models.push(key);
@@ -881,7 +891,10 @@ impl AppState {
         if in_live {
             return false;
         }
-        let ids = self.header_custom_models.entry(entry_id.to_string()).or_default();
+        let ids = self
+            .header_custom_models
+            .entry(entry_id.to_string())
+            .or_default();
         if ids.iter().any(|id| id == model_id) {
             return false;
         }
@@ -955,10 +968,7 @@ impl AppState {
         // answered in that provider; the pinned pane is the fallback below).
         rail.iter()
             .position(|e| e.is_current && e.count > 0)
-            .or_else(|| {
-                rail.iter()
-                    .position(|e| !e.is_pinned && e.count > 0)
-            })
+            .or_else(|| rail.iter().position(|e| !e.is_pinned && e.count > 0))
             .or_else(|| rail.iter().position(|e| e.count > 0))
             .or(Some(0))
     }
@@ -1124,7 +1134,10 @@ impl AppState {
     /// hidden id to bring back into the menu.
     pub fn provider_select_available(&self, entry_id: &str) -> bool {
         let ids = self.provider_card_model_ids(entry_id);
-        !ids.is_empty() && ids.iter().any(|id| !self.header_model_visible(entry_id, id))
+        !ids.is_empty()
+            && ids
+                .iter()
+                .any(|id| !self.header_model_visible(entry_id, id))
     }
 
     /// Bulk-hide availability: at least one visible id in the view.
@@ -1257,9 +1270,8 @@ impl AppState {
         // their own catalog bases; only the bot's own entry loads through
         // the bot's base/key (below).
         let current_entry_id = self.selected_bot_current_entry_id();
-        let is_current = |e: &ProviderCatalogEntry| {
-            current_entry_id.as_deref() == Some(e.id.as_str())
-        };
+        let is_current =
+            |e: &ProviderCatalogEntry| current_entry_id.as_deref() == Some(e.id.as_str());
         let mut ordered: Vec<&ProviderCatalogEntry> = entries
             .iter()
             .filter(|e| e.available || is_current(e))
@@ -1408,20 +1420,14 @@ impl AppState {
         if self.provider_busy_label(entry_id).is_some() {
             return false;
         }
-        let Some(entry) = self
-            .providers
-            .iter()
-            .find(|e| e.id == entry_id)
-            .cloned()
-        else {
+        let Some(entry) = self.providers.iter().find(|e| e.id == entry_id).cloned() else {
             return false;
         };
         if !self.begin_provider_action(entry_id, "Modeller yükleniyor…") {
             return false;
         }
         let profile = self.selected_bot_profile().cloned();
-        let is_current =
-            self.selected_bot_current_entry_id().as_deref() == Some(entry.id.as_str());
+        let is_current = self.selected_bot_current_entry_id().as_deref() == Some(entry.id.as_str());
         let base_url = if is_current {
             profile
                 .as_ref()
@@ -1491,15 +1497,13 @@ impl AppState {
             return;
         };
         let bot_key = format!("bot:{}", profile.id);
-        let cached_levels = [&entry_id, &bot_key]
-            .iter()
-            .any(|key| {
-                self.provider_models.get(*key).is_some_and(|models| {
-                    models
-                        .iter()
-                        .any(|m| m.id == model_id && !m.supported_efforts.is_empty())
-                })
-            });
+        let cached_levels = [&entry_id, &bot_key].iter().any(|key| {
+            self.provider_models.get(*key).is_some_and(|models| {
+                models
+                    .iter()
+                    .any(|m| m.id == model_id && !m.supported_efforts.is_empty())
+            })
+        });
         if cached_levels {
             return;
         }
@@ -1516,10 +1520,7 @@ impl AppState {
         }
         self.bot_edit.acp_effort.clear();
         if let Some(bot_id) = self.selected_bot.clone() {
-            if let Some(edit) = self
-                .form_edits
-                .get_mut(&format!("bot:{bot_id}:acp_effort"))
-            {
+            if let Some(edit) = self.form_edits.get_mut(&format!("bot:{bot_id}:acp_effort")) {
                 edit.text.clear();
                 edit.anchor = 0;
                 edit.focus = 0;
@@ -1601,8 +1602,7 @@ impl AppState {
             return false;
         }
         let since = self.header_model_effort_probe_since_ms;
-        if since != 0
-            && super::helpers::epoch_ms().saturating_sub(since) > EFFORT_PROBE_TIMEOUT_MS
+        if since != 0 && super::helpers::epoch_ms().saturating_sub(since) > EFFORT_PROBE_TIMEOUT_MS
         {
             self.header_model_effort_probe_since_ms = 0;
             self.clear_draft_effort_for_levelless_pick();
@@ -1723,8 +1723,7 @@ impl AppState {
                         continue;
                     }
                 } else {
-                    let folded_display =
-                        info.and_then(|m| m.display_name.as_deref()).map(fold_tr);
+                    let folded_display = info.and_then(|m| m.display_name.as_deref()).map(fold_tr);
                     let matched = model_search_matches_folded(
                         &fold_tr(model_id),
                         folded_display.as_deref(),
@@ -1778,15 +1777,18 @@ impl AppState {
             if is_current {
                 if let Some(p) = profile {
                     if !p.model.trim().is_empty() && !id_index.contains(&p.model) {
-                        models.insert(0, ProviderModelInfo {
-                            id: p.model.clone(),
-                            display_name: None,
-                            is_free: false,
-                            context_window: None,
-                            supported_efforts: Vec::new(),
-                            default_effort: None,
-                            ..Default::default()
-                        });
+                        models.insert(
+                            0,
+                            ProviderModelInfo {
+                                id: p.model.clone(),
+                                display_name: None,
+                                is_free: false,
+                                context_window: None,
+                                supported_efforts: Vec::new(),
+                                default_effort: None,
+                                ..Default::default()
+                            },
+                        );
                         id_index.insert(p.model.clone());
                     }
                 }
@@ -1891,8 +1893,7 @@ impl AppState {
         }
         if groups.is_empty() && self.providers.is_empty() {
             if let Some(p) = profile {
-                let matches =
-                    query.is_empty() || fold_tr(&p.model).contains(&query);
+                let matches = query.is_empty() || fold_tr(&p.model).contains(&query);
                 groups.push(HeaderModelGroup {
                     // Sentinel distinct from ALL_RAIL_ID (""), which is the
                     // cross-provider result pane.
@@ -2124,8 +2125,7 @@ impl AppState {
                     .flat_map(|(_, _, idxs)| idxs.iter().copied())
                     .collect();
                 pane_refreshing = pane_group_idx.iter().any(|&i| groups[i].busy);
-                let total: usize =
-                    pane_group_idx.iter().map(|&i| groups[i].models.len()).sum();
+                let total: usize = pane_group_idx.iter().map(|&i| groups[i].models.len()).sum();
                 let mut shown = 0usize;
                 for (primary_id, label, idxs) in &display {
                     if shown >= HEADER_ALL_PANE_LIMIT {
@@ -2145,10 +2145,7 @@ impl AppState {
                         if shown < HEADER_ALL_PANE_LIMIT {
                             if let Some(err) = &group.error {
                                 render_rows.push(PickerRow::StateLine {
-                                    key: format!(
-                                        "header-model-pane-error-{}",
-                                        group.entry_id
-                                    ),
+                                    key: format!("header-model-pane-error-{}", group.entry_id),
                                     text: err.clone(),
                                     kind: PickerStateKind::Error,
                                 });
@@ -2212,12 +2209,7 @@ impl AppState {
                             .iter()
                             .copied()
                             .find(|&i| groups[i].error.is_some())
-                            .or_else(|| {
-                                pane_group_idx
-                                    .iter()
-                                    .copied()
-                                    .find(|&i| groups[i].busy)
-                            })
+                            .or_else(|| pane_group_idx.iter().copied().find(|&i| groups[i].busy))
                             .unwrap_or(pane_group_idx[0]);
                         let group = &groups[gi];
                         let (text, kind) = if let Some(err) = &group.error {
@@ -2229,7 +2221,10 @@ impl AppState {
                         } else if let Some(detail) = &group.status_detail {
                             (detail.clone(), PickerStateKind::Detail)
                         } else {
-                            ("Sağlayıcı hazır değil".to_string(), PickerStateKind::NotReady)
+                            (
+                                "Sağlayıcı hazır değil".to_string(),
+                                PickerStateKind::NotReady,
+                            )
                         };
                         render_rows.push(PickerRow::StateLine {
                             key: format!("header-model-pane-state-{}", entry.id),
@@ -2247,17 +2242,13 @@ impl AppState {
                             let group = &groups[gi];
                             if let Some(err) = &group.error {
                                 render_rows.push(PickerRow::StateLine {
-                                    key: format!(
-                                        "header-model-pane-error-{}",
-                                        group.entry_id
-                                    ),
+                                    key: format!("header-model-pane-error-{}", group.entry_id),
                                     text: err.clone(),
                                     kind: PickerStateKind::Error,
                                 });
                             }
                             for m in &group.models {
-                                let key =
-                                    format!("header-model-{}-{}", group.entry_id, m.id);
+                                let key = format!("header-model-{}-{}", group.entry_id, m.id);
                                 let flat_idx = flat_rows.len();
                                 flat_rows.push((group.entry_id.clone(), m.id.clone()));
                                 flat_keys.push(key.clone());
@@ -2354,8 +2345,7 @@ impl AppState {
             .clone()
             .unwrap_or_default()
             .acp_preset;
-        let entry_id =
-            self.entry_id_for_model(profile.provider, current_preset, &profile.model)?;
+        let entry_id = self.entry_id_for_model(profile.provider, current_preset, &profile.model)?;
         let info = self
             .provider_models
             .get(&entry_id)?
@@ -2377,8 +2367,7 @@ impl AppState {
                 .unwrap_or_default()
                 .to_string()
         };
-        let selected = if !stored.is_empty()
-            && info.supported_efforts.iter().any(|e| e == &stored)
+        let selected = if !stored.is_empty() && info.supported_efforts.iter().any(|e| e == &stored)
         {
             Some(stored)
         } else {
@@ -2405,9 +2394,7 @@ impl AppState {
         }
         if let Some(p) = self.selected_bot_profile().cloned() {
             let preset = p.provider_config.clone().unwrap_or_default().acp_preset;
-            if let Some(entry_id) =
-                self.entry_id_for_model(p.provider, preset, &p.model)
-            {
+            if let Some(entry_id) = self.entry_id_for_model(p.provider, preset, &p.model) {
                 self.header_effort_memory
                     .remove(&format!("{entry_id}:{}", p.model));
                 self.persist_header_extra_prefs();
@@ -2415,10 +2402,7 @@ impl AppState {
         }
         self.bot_edit.acp_effort.clear();
         if let Some(bot_id) = self.selected_bot.clone() {
-            if let Some(edit) = self
-                .form_edits
-                .get_mut(&format!("bot:{bot_id}:acp_effort"))
-            {
+            if let Some(edit) = self.form_edits.get_mut(&format!("bot:{bot_id}:acp_effort")) {
                 edit.text.clear();
                 edit.anchor = 0;
                 edit.focus = 0;
@@ -2443,19 +2427,14 @@ impl AppState {
         }
         if let Some(p) = self.selected_bot_profile().cloned() {
             let preset = p.provider_config.clone().unwrap_or_default().acp_preset;
-            if let Some(entry_id) =
-                self.entry_id_for_model(p.provider, preset, &p.model)
-            {
+            if let Some(entry_id) = self.entry_id_for_model(p.provider, preset, &p.model) {
                 let model = p.model.clone();
                 self.record_effort_memory(&entry_id, &model, effort);
             }
         }
         self.bot_edit.acp_effort = effort.to_string();
         if let Some(bot_id) = self.selected_bot.clone() {
-            if let Some(edit) = self
-                .form_edits
-                .get_mut(&format!("bot:{bot_id}:acp_effort"))
-            {
+            if let Some(edit) = self.form_edits.get_mut(&format!("bot:{bot_id}:acp_effort")) {
                 edit.text = effort.to_string();
                 let end = edit.text.len();
                 edit.anchor = end;
@@ -2533,8 +2512,7 @@ impl AppState {
             return None;
         }
         let stored = self.bot_edit.acp_effort.trim().to_string();
-        let selected = if !stored.is_empty()
-            && info.supported_efforts.iter().any(|e| e == &stored)
+        let selected = if !stored.is_empty() && info.supported_efforts.iter().any(|e| e == &stored)
         {
             Some(stored)
         } else {
@@ -2571,10 +2549,7 @@ impl AppState {
         self.record_effort_memory(&memory_key, &model, effort);
         self.bot_edit.acp_effort = effort.to_string();
         if let Some(bot_id) = self.selected_bot.clone() {
-            if let Some(edit) = self
-                .form_edits
-                .get_mut(&format!("bot:{bot_id}:acp_effort"))
-            {
+            if let Some(edit) = self.form_edits.get_mut(&format!("bot:{bot_id}:acp_effort")) {
                 edit.text = effort.to_string();
                 let end = edit.text.len();
                 edit.anchor = end;
@@ -2589,15 +2564,13 @@ impl AppState {
     pub fn select_draft_effort_default(&mut self) {
         if let Some(entry_id) = self.draft_entry_id_for_model(self.bot_edit.model.trim()) {
             let model = self.bot_edit.model.trim().to_string();
-            self.header_effort_memory.remove(&format!("{entry_id}:{model}"));
+            self.header_effort_memory
+                .remove(&format!("{entry_id}:{model}"));
             self.persist_header_extra_prefs();
         }
         self.bot_edit.acp_effort.clear();
         if let Some(bot_id) = self.selected_bot.clone() {
-            if let Some(edit) = self
-                .form_edits
-                .get_mut(&format!("bot:{bot_id}:acp_effort"))
-            {
+            if let Some(edit) = self.form_edits.get_mut(&format!("bot:{bot_id}:acp_effort")) {
                 edit.text.clear();
                 edit.anchor = 0;
                 edit.focus = 0;
@@ -2619,8 +2592,9 @@ impl AppState {
             .map(|m| {
                 // A previously picked effort for this exact model wins
                 // over its default; unsupported memories are ignored.
-                if let Some(memory) =
-                    self.header_effort_memory.get(&format!("{cache_key}:{model_id}"))
+                if let Some(memory) = self
+                    .header_effort_memory
+                    .get(&format!("{cache_key}:{model_id}"))
                 {
                     if m.supported_efforts.iter().any(|e| e == memory) {
                         return memory.clone();
@@ -2694,9 +2668,7 @@ impl AppState {
         // miss stays unknown until its probe resolves.
         let effort_apply = self
             .cached_model_default_effort(entry_id, model_id)
-            .or_else(|| {
-                self.cached_model_default_effort(&format!("bot:{}", profile.id), model_id)
-            });
+            .or_else(|| self.cached_model_default_effort(&format!("bot:{}", profile.id), model_id));
         self.bot_edit.provider = entry.provider;
         self.bot_edit.acp_preset = entry.acp_preset;
         self.bot_edit.model = model_id.to_string();
@@ -2713,8 +2685,7 @@ impl AppState {
                         .get(&format!("bot:{}", profile.id))
                         .and_then(|ms| ms.iter().find(|m| m.id == model_id))
                 });
-            let unknown_acp =
-                entry.provider == ProviderKind::AcpExternal && cached.is_none();
+            let unknown_acp = entry.provider == ProviderKind::AcpExternal && cached.is_none();
             if !unknown_acp && !self.bot_edit.acp_effort.is_empty() {
                 self.bot_edit.acp_effort.clear();
                 effort_cleared = true;
@@ -2728,20 +2699,14 @@ impl AppState {
             edit.focus = end;
         }
         if let Some(effort) = &effort_apply {
-            if let Some(edit) = self
-                .form_edits
-                .get_mut(&format!("bot:{bot_id}:acp_effort"))
-            {
+            if let Some(edit) = self.form_edits.get_mut(&format!("bot:{bot_id}:acp_effort")) {
                 edit.text = effort.clone();
                 let end = edit.text.len();
                 edit.anchor = end;
                 edit.focus = end;
             }
         } else if effort_cleared {
-            if let Some(edit) = self
-                .form_edits
-                .get_mut(&format!("bot:{bot_id}:acp_effort"))
-            {
+            if let Some(edit) = self.form_edits.get_mut(&format!("bot:{bot_id}:acp_effort")) {
                 edit.text.clear();
                 edit.anchor = 0;
                 edit.focus = 0;
@@ -2785,11 +2750,9 @@ impl AppState {
         if known_levels || probe_levels {
             self.header_model_menu_open = true;
             self.header_rail_focus = Some(product_primary_id(&entry.id).to_string());
-            self.header_model_selected =
-                self.header_flat_index_of(entry_id, model_id).unwrap_or(0);
+            self.header_model_selected = self.header_flat_index_of(entry_id, model_id).unwrap_or(0);
             if probe_levels {
-                self.header_model_effort_probe =
-                    Some((entry.id.clone(), model_id.to_string()));
+                self.header_model_effort_probe = Some((entry.id.clone(), model_id.to_string()));
                 self.header_model_effort_probe_sent = false;
                 self.header_model_effort_probe_since_ms = super::helpers::epoch_ms();
                 self.queue_header_effort_probe(&entry.id, model_id);
@@ -2843,8 +2806,10 @@ mod projection_tests {
                 })
                 .collect()
         };
-        s.provider_models.insert("bench-a".to_string(), mk("bench-a", models_a));
-        s.provider_models.insert("bench-b".to_string(), mk("bench-b", models_b));
+        s.provider_models
+            .insert("bench-a".to_string(), mk("bench-a", models_a));
+        s.provider_models
+            .insert("bench-b".to_string(), mk("bench-b", models_b));
         s
     }
 
@@ -2854,7 +2819,10 @@ mod projection_tests {
         let p1 = s.header_projection();
         let v1 = s.header_projection_version_now();
         let p2 = s.header_projection();
-        assert!(std::sync::Arc::ptr_eq(&p1, &p2), "second call reuses the projection");
+        assert!(
+            std::sync::Arc::ptr_eq(&p1, &p2),
+            "second call reuses the projection"
+        );
         assert_eq!(v1, s.header_projection_version_now(), "no rebuild, no bump");
 
         // A landed list (written outside header methods, as events.rs
@@ -2884,10 +2852,9 @@ mod projection_tests {
         s.toggle_header_pinned_model("bench-a", "bench-a/model-1");
         assert!(s.is_header_pinned("bench-a", "bench-a/model-1"));
         let proj = s.header_projection();
-        assert!(proj.pinned_set.contains(&(
-            "bench-a".to_string(),
-            "bench-a/model-1".to_string()
-        )));
+        assert!(proj
+            .pinned_set
+            .contains(&("bench-a".to_string(), "bench-a/model-1".to_string())));
         assert!(proj
             .pinned_by_entry
             .get("bench-a")
@@ -2908,7 +2875,10 @@ mod projection_tests {
             .find(|e| e.id == ALL_RAIL_ID)
             .expect("all-results rail row")
             .count;
-        assert!(all_count > HEADER_ALL_PANE_LIMIT, "fixture exceeds the cap: {all_count}");
+        assert!(
+            all_count > HEADER_ALL_PANE_LIMIT,
+            "fixture exceeds the cap: {all_count}"
+        );
         assert_eq!(proj.flat_rows.len(), HEADER_ALL_PANE_LIMIT);
         assert_eq!(proj.all_overflow, all_count - HEADER_ALL_PANE_LIMIT);
         assert!(
@@ -2928,7 +2898,10 @@ mod projection_tests {
         s.header_model_pending_query = Some("model-1".to_string());
         s.header_model_pending_since_poll = s.last_poll_secs;
         let p2 = s.header_projection();
-        assert!(std::sync::Arc::ptr_eq(&p1, &p2), "pending query is not due yet");
+        assert!(
+            std::sync::Arc::ptr_eq(&p1, &p2),
+            "pending query is not due yet"
+        );
 
         // Past the deadline the effective query flips and rebuilds once.
         s.last_poll_secs += 1.0;
@@ -2973,9 +2946,9 @@ mod projection_tests {
             .render_rows
             .iter()
             .filter_map(|r| match r {
-                PickerRow::Model { entry_id, model_id, .. } => {
-                    Some((entry_id.clone(), model_id.clone()))
-                }
+                PickerRow::Model {
+                    entry_id, model_id, ..
+                } => Some((entry_id.clone(), model_id.clone())),
                 _ => None,
             })
             .collect();
@@ -3015,7 +2988,8 @@ mod projection_tests {
         s.header_model_query = "model-".to_string();
         let proj = s.header_projection();
         assert!(
-            !proj.render_rows
+            !proj
+                .render_rows
                 .iter()
                 .any(|r| matches!(r, PickerRow::SectionHead { .. })),
             "searching hides the recents section"
@@ -3203,7 +3177,8 @@ mod projection_tests {
             "openai-compat".to_string(),
             vec![info("gpt-old"), info("gpt-new")],
         );
-        s.provider_models.insert("openrouter".to_string(), vec![info("or-model")]);
+        s.provider_models
+            .insert("openrouter".to_string(), vec![info("or-model")]);
         let bot_id = s.selected_bot.clone().expect("demo bot selected");
         if let Some(bot) = s.bots.iter_mut().find(|b| b.id == bot_id) {
             bot.provider = ProviderKind::OpenAiCompat;
@@ -3218,8 +3193,16 @@ mod projection_tests {
     fn same_kind_current_is_one_rail_by_base_then_cache() {
         let s = same_kind_state();
         let proj = s.header_projection();
-        let a = proj.groups.iter().find(|g| g.entry_id == "openai-compat").unwrap();
-        let b = proj.groups.iter().find(|g| g.entry_id == "openrouter").unwrap();
+        let a = proj
+            .groups
+            .iter()
+            .find(|g| g.entry_id == "openai-compat")
+            .unwrap();
+        let b = proj
+            .groups
+            .iter()
+            .find(|g| g.entry_id == "openrouter")
+            .unwrap();
         assert!(a.is_current, "the bot's own card is current");
         assert!(!b.is_current, "a same-kind sibling is not current");
         let currents = proj.rail.iter().filter(|e| e.is_current).count();
@@ -3363,7 +3346,10 @@ mod projection_tests {
         assert_eq!(proj.rail[0].count, 2);
         assert_eq!(
             proj.flat_rows,
-            owned_rows(&[("acp_kilocode", "kilo-cli/auto"), ("acp_kilocode", "kilo/gpt-x")])
+            owned_rows(&[
+                ("acp_kilocode", "kilo-cli/auto"),
+                ("acp_kilocode", "kilo/gpt-x")
+            ])
         );
     }
 
@@ -3388,9 +3374,7 @@ mod projection_tests {
             .render_rows
             .iter()
             .filter_map(|r| match r {
-                PickerRow::GroupHead { label, count, .. } => {
-                    Some((label.as_str(), *count))
-                }
+                PickerRow::GroupHead { label, count, .. } => Some((label.as_str(), *count)),
                 _ => None,
             })
             .collect();
@@ -3410,14 +3394,24 @@ mod projection_tests {
     #[test]
     fn pane_error_strip_speaks_above_a_cached_list() {
         let mut s = two_provider_state(3, 2);
-        s.provider_errors
-            .insert("bench-a".to_string(), "Bağlantı zaman aşımına uğradı.".to_string());
+        s.provider_errors.insert(
+            "bench-a".to_string(),
+            "Bağlantı zaman aşımına uğradı.".to_string(),
+        );
         s.header_rail_focus = Some("bench-a".to_string());
         let proj = s.header_projection();
         let strip_pos = proj
             .render_rows
             .iter()
-            .position(|r| matches!(r, PickerRow::StateLine { kind: PickerStateKind::Error, .. }))
+            .position(|r| {
+                matches!(
+                    r,
+                    PickerRow::StateLine {
+                        kind: PickerStateKind::Error,
+                        ..
+                    }
+                )
+            })
             .expect("the refresh failure gets its strip even with cached models");
         let strip_text = match &proj.render_rows[strip_pos] {
             PickerRow::StateLine { text, .. } => text.clone(),
@@ -3429,7 +3423,10 @@ mod projection_tests {
             .iter()
             .position(|r| matches!(r, PickerRow::Model { .. }))
             .expect("cached models stay listed");
-        assert!(strip_pos < first_model_pos, "the strip speaks before the rows it failed to refresh");
+        assert!(
+            strip_pos < first_model_pos,
+            "the strip speaks before the rows it failed to refresh"
+        );
         // bench-a is the current entry, so the demo bot's model joins
         // its three cached rows as the synthetic current-model pin;
         // the strip itself is render-only and never enters flat_rows.
@@ -3454,7 +3451,10 @@ mod projection_tests {
         s.provider_errors.remove("bench-a");
         let proj = s.header_projection();
         assert!(
-            !proj.render_rows.iter().any(|r| matches!(r, PickerRow::StateLine { .. })),
+            !proj
+                .render_rows
+                .iter()
+                .any(|r| matches!(r, PickerRow::StateLine { .. })),
             "no strip once the error clears"
         );
     }
@@ -3462,7 +3462,8 @@ mod projection_tests {
     #[test]
     fn all_results_error_strip_rides_with_its_group() {
         let mut s = two_provider_state(2, 2);
-        s.provider_errors.insert("bench-b".to_string(), "Yetkisiz erişim.".to_string());
+        s.provider_errors
+            .insert("bench-b".to_string(), "Yetkisiz erişim.".to_string());
         s.header_model_query = "model-0".to_string();
         let proj = s.header_projection();
         assert!(
@@ -3474,7 +3475,11 @@ mod projection_tests {
             "the failing group's strip rides in the cross-provider pane: {:?}",
             proj.render_rows
         );
-        assert_eq!(proj.flat_rows.len(), 2, "both providers' matches stay listed");
+        assert_eq!(
+            proj.flat_rows.len(),
+            2,
+            "both providers' matches stay listed"
+        );
     }
 
     #[test]
@@ -3505,15 +3510,33 @@ mod projection_tests {
             s.bot_edit.acp_effort.is_empty(),
             "the previous model's stale level must not stay drafted"
         );
-        assert!(!s.tick_header_effort_probe(), "the failed state does not re-fire every poll");
+        assert!(
+            !s.tick_header_effort_probe(),
+            "the failed state does not re-fire every poll"
+        );
 
         // Retry re-arms from the failure line: loading again, and the
         // targeted load goes out on the free rail.
         s.provider_busy.remove("acp-oc");
-        assert!(s.retry_header_effort_probe(), "retry accepts a failed probe");
-        assert!(!s.header_effort_probe_failed(), "retry clears the failure state");
-        assert!(s.header_model_effort_probe_sent, "the retried load went out on the free rail");
-        assert!(!s.tick_header_effort_probe(), "a fresh probe is inside its timeout");
-        assert!(!s.retry_header_effort_probe(), "retry is a no-op while a probe is pending");
+        assert!(
+            s.retry_header_effort_probe(),
+            "retry accepts a failed probe"
+        );
+        assert!(
+            !s.header_effort_probe_failed(),
+            "retry clears the failure state"
+        );
+        assert!(
+            s.header_model_effort_probe_sent,
+            "the retried load went out on the free rail"
+        );
+        assert!(
+            !s.tick_header_effort_probe(),
+            "a fresh probe is inside its timeout"
+        );
+        assert!(
+            !s.retry_header_effort_probe(),
+            "retry is a no-op while a probe is pending"
+        );
     }
 }

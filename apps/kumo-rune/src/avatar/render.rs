@@ -9,9 +9,9 @@ use crate::avatar::color::{auto_eye_color, matte, shade, tint, to_rune_color, Rg
 use crate::avatar::definition::{hash_string, AvatarDefinition, AvatarMood};
 use crate::avatar::eyes::{eye_outline, mouth_outline, EyeSpot, Pt};
 use crate::avatar::marks;
+use crate::avatar::motion::{compute_pose, AvatarState, Pose, PoseInput};
 use crate::avatar::path;
 use crate::avatar::ribbons;
-use crate::avatar::motion::{compute_pose, AvatarState, Pose, PoseInput};
 
 /// Internal gaze travel in viewBox units at scale 1 (eye centres
 /// inside the shape, before the El-level body turn). Kept small on
@@ -34,7 +34,11 @@ const DEFAULT_SIZE: f32 = 32.0;
 /// Bottom-centre anchor of a flattened silhouette: the squash pivot
 /// (grounded deform, never centre-scaled) and the face-ride reference.
 fn bottom_anchor(subs: &[Vec<Pt>]) -> Pt {
-    let max_y = subs.iter().flatten().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+    let max_y = subs
+        .iter()
+        .flatten()
+        .map(|p| p[1])
+        .fold(f32::NEG_INFINITY, f32::max);
     match contour_bbox_center(subs) {
         Some(c) if max_y.is_finite() => [c[0], max_y],
         _ => [50.0, 92.0],
@@ -52,25 +56,44 @@ fn deform_subs(subs: &[Vec<Pt>], squash: f32, hop_dy: f32) -> Vec<Vec<Pt>> {
     let sy = (1.0 + squash).clamp(0.68, 1.38);
     let sx = (1.0 - squash * 0.62).clamp(0.72, 1.32);
     subs.iter()
-        .map(|sub| sub.iter().map(|p| [
-            anchor[0] + (p[0] - anchor[0]) * sx,
-            anchor[1] + (p[1] - anchor[1]) * sy + hop_dy,
-        ]).collect())
+        .map(|sub| {
+            sub.iter()
+                .map(|p| {
+                    [
+                        anchor[0] + (p[0] - anchor[0]) * sx,
+                        anchor[1] + (p[1] - anchor[1]) * sy + hop_dy,
+                    ]
+                })
+                .collect()
+        })
         .collect()
 }
 
 /// Eye LOD factor by element size (WP-B): size <= 28 -> x1.5 (cap),
 /// size <= 40 -> x1.35, larger -> definition scale unchanged.
 pub(crate) fn eye_lod_factor(size: f32) -> f32 {
-    if !size.is_finite() || size <= 0.0 { return 1.0; }
-    if size <= 28.0 { 1.5 } else if size <= 40.0 { 1.35 } else { 1.0 }
+    if !size.is_finite() || size <= 0.0 {
+        return 1.0;
+    }
+    if size <= 28.0 {
+        1.5
+    } else if size <= 40.0 {
+        1.35
+    } else {
+        1.0
+    }
 }
 
 fn clean_size(size: Option<f32>) -> f32 {
-    match size { Some(s) if s.is_finite() && s > 0.0 => s, _ => DEFAULT_SIZE }
+    match size {
+        Some(s) if s.is_finite() && s > 0.0 => s,
+        _ => DEFAULT_SIZE,
+    }
 }
 
-fn ribbon_width(size: Option<f32>) -> f32 { (clean_size(size) * 0.045).clamp(1.2, 4.0) }
+fn ribbon_width(size: Option<f32>) -> f32 {
+    (clean_size(size) * 0.045).clamp(1.2, 4.0)
+}
 
 /// Flattened silhouette shifted by (dx, dy) — the crescent layers of the
 /// matte volume stack peek out from behind the main fill with this.
@@ -94,18 +117,29 @@ fn circle_path(centre: Pt, r: f32) -> Path {
 }
 
 fn lift_dy(pose: &Pose) -> f32 {
-    let lift = if pose.lift.is_finite() { pose.lift.clamp(0.0, 2.5) } else { 0.0 };
+    let lift = if pose.lift.is_finite() {
+        pose.lift.clamp(0.0, 2.5)
+    } else {
+        0.0
+    };
     -lift * LIFT_SCALE
 }
 
 fn with_alpha(c: Color, a: f32) -> Color {
-    Color { a: c.a * a.clamp(0.0, 1.0), ..c }
+    Color {
+        a: c.a * a.clamp(0.0, 1.0),
+        ..c
+    }
 }
 
 fn path_from_points(pts: &[Pt]) -> Path {
     let mut p = Path::new();
     for (i, pt) in pts.iter().enumerate() {
-        p = if i == 0 { p.move_to(*pt) } else { p.line_to(*pt) };
+        p = if i == 0 {
+            p.move_to(*pt)
+        } else {
+            p.line_to(*pt)
+        };
     }
     p.close()
 }
@@ -120,7 +154,11 @@ fn path_from_subpaths(subs: &[Vec<Pt>]) -> Path {
             continue;
         }
         for (i, pt) in sub.iter().enumerate() {
-            p = if i == 0 { p.move_to(*pt) } else { p.line_to(*pt) };
+            p = if i == 0 {
+                p.move_to(*pt)
+            } else {
+                p.line_to(*pt)
+            };
         }
         if sub.len() > 1 && sub[0] == sub[sub.len() - 1] {
             p = p.close();
@@ -145,7 +183,11 @@ const CONTOUR_EPS: f32 = 0.005;
 /// down with the eyes instead of up against them.
 fn contour_angles(pose: &Pose) -> (f32, f32) {
     let (yaw, _, _) = turn_for_pose(pose);
-    let gy = if pose.gaze_y.is_finite() { pose.gaze_y.clamp(-1.0, 1.0) } else { 0.0 };
+    let gy = if pose.gaze_y.is_finite() {
+        pose.gaze_y.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
     (yaw, -gy * 0.3)
 }
 
@@ -154,7 +196,10 @@ fn contour_angles(pose: &Pose) -> (f32, f32) {
 /// (which bakes the projection) and `bot_avatar_live_el` (which must not
 /// re-apply the El-level turn on top) key off this one result, so a frame
 /// never mixes the two paths.
-fn contour_projection(def: &AvatarDefinition, pose: &Pose) -> Option<(f32, f32, path::CachedSubpaths)> {
+fn contour_projection(
+    def: &AvatarDefinition,
+    pose: &Pose,
+) -> Option<(f32, f32, path::CachedSubpaths)> {
     let (yaw, pitch) = contour_angles(pose);
     if yaw.abs() <= CONTOUR_EPS && pitch.abs() <= CONTOUR_EPS {
         return None;
@@ -205,14 +250,23 @@ fn project_subpaths(subs: &[Vec<Pt>], yaw: f32, pitch: f32) -> Vec<Vec<Pt>> {
     match contour_bbox_center(subs) {
         Some(centre) => subs
             .iter()
-            .map(|sub| sub.iter().map(|p| project_contour_point(*p, centre, yaw, pitch)).collect())
+            .map(|sub| {
+                sub.iter()
+                    .map(|p| project_contour_point(*p, centre, yaw, pitch))
+                    .collect()
+            })
             .collect(),
         None => subs.to_vec(),
     }
 }
 
 fn eye_spots_sized(def: &AvatarDefinition, pose: &Pose, lod: f32) -> [EyeSpot; 2] {
-    let s = def.eyes.scale * if lod.is_finite() && lod > 0.0 { lod } else { 1.0 };
+    let s = def.eyes.scale
+        * if lod.is_finite() && lod > 0.0 {
+            lod
+        } else {
+            1.0
+        };
     let w = EYE_W * s;
     let h = EYE_H * s;
     let centers = def.eye_centers();
@@ -242,18 +296,38 @@ fn eye_spots_sized(def: &AvatarDefinition, pose: &Pose, lod: f32) -> [EyeSpot; 2
 /// time_secs/still drive mark and ribbon animation (eyes come from pose).
 /// Signature is frozen (WP-B); size-aware paths go through the sized
 /// helper via bot_avatar_el / bot_avatar_live_el.
-pub fn avatar_shape(def: &AvatarDefinition, pose: &Pose, body: Rgb, time_secs: f64, still: bool) -> Shape {
+pub fn avatar_shape(
+    def: &AvatarDefinition,
+    pose: &Pose,
+    body: Rgb,
+    time_secs: f64,
+    still: bool,
+) -> Shape {
     avatar_shape_at_size(def, pose, body, time_secs, still, None)
 }
 
-fn avatar_shape_at_size(def: &AvatarDefinition, pose: &Pose, body: Rgb, time_secs: f64, still: bool, size: Option<f32>) -> Shape {
+fn avatar_shape_at_size(
+    def: &AvatarDefinition,
+    pose: &Pose,
+    body: Rgb,
+    time_secs: f64,
+    still: bool,
+    size: Option<f32>,
+) -> Shape {
     avatar_shape_inner(def, pose, body, time_secs, still, size).0
 }
 
 /// Shape builder plus the contour decision it made, so
 /// `bot_avatar_live_el` never re-derives (and possibly disagrees with)
 /// whether the silhouette turn is already baked into the points.
-fn avatar_shape_inner(def: &AvatarDefinition, pose: &Pose, body: Rgb, time_secs: f64, still: bool, size: Option<f32>) -> (Shape, bool) {
+fn avatar_shape_inner(
+    def: &AvatarDefinition,
+    pose: &Pose,
+    body: Rgb,
+    time_secs: f64,
+    still: bool,
+    size: Option<f32>,
+) -> (Shape, bool) {
     let lod = size.map(eye_lod_factor).unwrap_or(1.0);
     let body = matte(body);
     let body_color = to_rune_color(body);
@@ -277,9 +351,20 @@ fn avatar_shape_inner(def: &AvatarDefinition, pose: &Pose, body: Rgb, time_secs:
     // Squash-and-stretch deform: the click hop (pose.squash/hop_dy)
     // plus a breath swell riding `lift`. Face features below apply the
     // same anchor ride so they never detach from the deforming body.
-    let squash = (if pose.squash.is_finite() { pose.squash.clamp(-0.35, 0.45) } else { 0.0 })
-        + (if pose.lift.is_finite() { (pose.lift * 0.05).clamp(0.0, 0.06) } else { 0.0 });
-    let hop_dy = if pose.hop_dy.is_finite() { pose.hop_dy.clamp(-9.0, 3.0) } else { 0.0 };
+    let squash = (if pose.squash.is_finite() {
+        pose.squash.clamp(-0.35, 0.45)
+    } else {
+        0.0
+    }) + (if pose.lift.is_finite() {
+        (pose.lift * 0.05).clamp(0.0, 0.06)
+    } else {
+        0.0
+    });
+    let hop_dy = if pose.hop_dy.is_finite() {
+        pose.hop_dy.clamp(-9.0, 3.0)
+    } else {
+        0.0
+    };
     let anchor: Pt = match &layers {
         Some(subs) => bottom_anchor(subs),
         None => [def.eyes.x, 92.0],
@@ -297,7 +382,11 @@ fn avatar_shape_inner(def: &AvatarDefinition, pose: &Pose, body: Rgb, time_secs:
             (0.5, 3.3, with_alpha(to_rune_color(shade(body, 0.45)), 0.95)),
             (0.25, 2.1, with_alpha(to_rune_color(shade(body, 0.28)), 0.9)),
             (-1.9, -3.0, with_alpha(to_rune_color(tint(body, 0.62)), 0.5)),
-            (-1.2, -1.9, with_alpha(to_rune_color(tint(body, 0.38)), 0.55)),
+            (
+                -1.2,
+                -1.9,
+                with_alpha(to_rune_color(tint(body, 0.38)), 0.55),
+            ),
         ];
         for (dx, dy, col) in stack {
             shape = shape.fill_path(&translated_path(&subs, dx, dy), col);
@@ -306,7 +395,12 @@ fn avatar_shape_inner(def: &AvatarDefinition, pose: &Pose, body: Rgb, time_secs:
     } else {
         let shade_color = to_rune_color(shade(body, 0.35));
         shape = shape
-            .stroke_svg(&def.body_path, ribbon_width(size), LineCap::Round, shade_color)
+            .stroke_svg(
+                &def.body_path,
+                ribbon_width(size),
+                LineCap::Round,
+                shade_color,
+            )
             .fill_svg(&def.body_path, body_color);
     }
     let lift = lift_dy(pose);
@@ -314,21 +408,35 @@ fn avatar_shape_inner(def: &AvatarDefinition, pose: &Pose, body: Rgb, time_secs:
         let centre: Pt = [def.eyes.x, def.eyes.y - 4.0];
         if pose.ribbon_working.is_finite() && pose.ribbon_working > 0.0 {
             let pts = ribbons::working_arc(centre, 42.0, 40.0, time_secs, still);
-            let wc = with_alpha(to_rune_color(shade(body, 0.55)), pose.ribbon_working.clamp(0.0, 1.0) * 0.75);
+            let wc = with_alpha(
+                to_rune_color(shade(body, 0.55)),
+                pose.ribbon_working.clamp(0.0, 1.0) * 0.75,
+            );
             shape = shape.stroke(pts, ribbon_width(size) * 0.85, wc);
         }
         if pose.ribbon_done.is_finite() && pose.ribbon_done > 0.0 {
             let done = pose.ribbon_done.clamp(0.0, 1.0);
-            for (i, ring) in ribbons::done_rings(centre, 42.0, 40.0, pose.ribbon_done, time_secs, still).into_iter().enumerate() {
+            for (i, ring) in
+                ribbons::done_rings(centre, 42.0, 40.0, pose.ribbon_done, time_secs, still)
+                    .into_iter()
+                    .enumerate()
+            {
                 let col = to_rune_color(tint(body, [0.2, 0.45, 0.7][i]));
-                shape = shape.stroke(ring, ribbon_width(size) * 0.8, with_alpha(col, done * (0.85 - i as f32 * 0.15)));
+                shape = shape.stroke(
+                    ring,
+                    ribbon_width(size) * 0.8,
+                    with_alpha(col, done * (0.85 - i as f32 * 0.15)),
+                );
             }
         }
         if pose.sparkle.is_finite() && pose.sparkle > 0.0 && pose.sparkle < 1.0 {
             let p = pose.sparkle;
             let centre: Pt = [def.eyes.x, def.eyes.y - 6.0 + lift];
             for part in marks::sparkle_parts(centre, p, still) {
-                shape = shape.fill_path(&path_from_points(&part), with_alpha(to_rune_color(tint(body, 0.55)), (1.0 - p) * 0.9));
+                shape = shape.fill_path(
+                    &path_from_points(&part),
+                    with_alpha(to_rune_color(tint(body, 0.55)), (1.0 - p) * 0.9),
+                );
             }
         }
     }
@@ -336,7 +444,10 @@ fn avatar_shape_inner(def: &AvatarDefinition, pose: &Pose, body: Rgb, time_secs:
     if mark_weight > 0.5 {
         // Phase-1: mark drawn over the full body at the eye-pair centre
         // (vendor shrinks the body away; see README differences).
-        let centre: Pt = [def.eyes.x, def.eyes.y - 2.0 + lift + (def.eyes.y - anchor[1]) * squash + hop_dy];
+        let centre: Pt = [
+            def.eyes.x,
+            def.eyes.y - 2.0 + lift + (def.eyes.y - anchor[1]) * squash + hop_dy,
+        ];
         let unit = 42.0;
         if pose.bang >= pose.dots {
             for part in marks::bang_parts(centre, unit, time_secs, still) {
@@ -363,16 +474,26 @@ fn avatar_shape_inner(def: &AvatarDefinition, pose: &Pose, body: Rgb, time_secs:
             shape = shape.fill_path(&path_from_points(&pts), eye_color);
             if gleam && spot.open > spot.h * 0.45 {
                 let r = (spot.w.min(spot.open) * 0.27).max(0.7);
-                let gc: Pt = [spot.x - spot.w * 0.15, spot.y + spot.shift - spot.open * 0.20];
+                let gc: Pt = [
+                    spot.x - spot.w * 0.15,
+                    spot.y + spot.shift - spot.open * 0.20,
+                ];
                 shape = shape.fill_path(&circle_path(gc, r), with_alpha(body_color, 0.85));
             }
         }
         // Mouth: small arc about 9 units below the eyes, width from eye
         // spacing, following gaze partially and lift fully (eyes.rs pattern).
         let s = def.eyes.scale * lod;
-        let mouth_centre: Pt = [def.eyes.x + pose.gaze_x * GAZE_X * s * 0.6, def.eyes.y + 9.0 + pose.gaze_y * GAZE_Y * s * 0.6 + lift];
-        let mouth_centre: Pt = [mouth_centre[0], mouth_centre[1] + (mouth_centre[1] - anchor[1]) * squash + hop_dy];
-        let mouth_w = (def.eyes.spacing * 0.72 * s * (1.0 - squash * 0.62).clamp(0.72, 1.32)).max(1.0);
+        let mouth_centre: Pt = [
+            def.eyes.x + pose.gaze_x * GAZE_X * s * 0.6,
+            def.eyes.y + 9.0 + pose.gaze_y * GAZE_Y * s * 0.6 + lift,
+        ];
+        let mouth_centre: Pt = [
+            mouth_centre[0],
+            mouth_centre[1] + (mouth_centre[1] - anchor[1]) * squash + hop_dy,
+        ];
+        let mouth_w =
+            (def.eyes.spacing * 0.72 * s * (1.0 - squash * 0.62).clamp(0.72, 1.32)).max(1.0);
         let mouth_pts = mouth_outline(mouth_centre, mouth_w, pose.mouth);
         shape = shape.fill_path(&path_from_points(&mouth_pts), with_alpha(eye_color, 0.92));
     }
@@ -395,9 +516,23 @@ pub fn still_pose(state: AvatarState, mood: AvatarMood) -> Pose {
 }
 
 /// Still avatar element sized size x size. This is the BotList/chat default.
-pub fn bot_avatar_el(def: &AvatarDefinition, size: f32, body: Rgb, state: AvatarState, mood: AvatarMood) -> El {
+pub fn bot_avatar_el(
+    def: &AvatarDefinition,
+    size: f32,
+    body: Rgb,
+    state: AvatarState,
+    mood: AvatarMood,
+) -> El {
     let pose = still_pose(state, mood);
-    canvas(avatar_shape_at_size(def, &pose, body, 0.0, true, Some(size))).size(size, size)
+    canvas(avatar_shape_at_size(
+        def,
+        &pose,
+        body,
+        0.0,
+        true,
+        Some(size),
+    ))
+    .size(size, size)
 }
 
 /// Body turn from the final pose gaze: (yaw, vertical squash, lean),
@@ -407,8 +542,16 @@ pub fn bot_avatar_el(def: &AvatarDefinition, size: f32, body: Rgb, state: Avatar
 /// The eyes additionally parallax inside the shape via GAZE travel,
 /// which is what sells the depth on top of the flat silhouette.
 fn turn_for_pose(pose: &Pose) -> (f32, f32, f32) {
-    let gx = if pose.gaze_x.is_finite() { pose.gaze_x.clamp(-1.0, 1.0) } else { 0.0 };
-    let gy = if pose.gaze_y.is_finite() { pose.gaze_y.clamp(-1.0, 1.0) } else { 0.0 };
+    let gx = if pose.gaze_x.is_finite() {
+        pose.gaze_x.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
+    let gy = if pose.gaze_y.is_finite() {
+        pose.gaze_y.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    };
     // Upstream LOOK_YAW is 0.32 rad max (OBA motion.ts); the flat port
     // runs stronger after the 0.85 look share (effective ~0.47 rad)
     // so the turn reads at slot size (user-tuned 2026-12-11). Pitch
@@ -464,14 +607,32 @@ mod tests {
     #[test]
     fn still_shape_builds() {
         let def = fallback_cloud();
-        let shape = avatar_shape(&def, &still_pose(AvatarState::Idle, AvatarMood::Happy), [20, 179, 165], 0.0, true);
+        let shape = avatar_shape(
+            &def,
+            &still_pose(AvatarState::Idle, AvatarMood::Happy),
+            [20, 179, 165],
+            0.0,
+            true,
+        );
         let _ = shape;
-        let _el = bot_avatar_el(&def, 28.0, [20, 179, 165], AvatarState::Idle, AvatarMood::Neutral);
+        let _el = bot_avatar_el(
+            &def,
+            28.0,
+            [20, 179, 165],
+            AvatarState::Idle,
+            AvatarMood::Neutral,
+        );
     }
     #[test]
     fn live_shape_builds_for_each_state() {
         let def = fallback_cloud();
-        for state in [AvatarState::Thinking, AvatarState::Working, AvatarState::Waiting, AvatarState::Blocked, AvatarState::Done] {
+        for state in [
+            AvatarState::Thinking,
+            AvatarState::Working,
+            AvatarState::Waiting,
+            AvatarState::Blocked,
+            AvatarState::Done,
+        ] {
             let pose = still_pose(state, AvatarMood::Neutral);
             let _ = avatar_shape(&def, &pose, [255, 106, 26], 1.0, false);
         }
@@ -494,7 +655,12 @@ mod tests {
         let pose = Pose::default();
         let base = eye_spots_sized(&def, &pose, 1.0);
         let small = eye_spots_sized(&def, &pose, eye_lod_factor(28.0));
-        assert!((small[0].w / base[0].w - 1.5).abs() < 1e-6, "w {} vs {}", small[0].w, base[0].w);
+        assert!(
+            (small[0].w / base[0].w - 1.5).abs() < 1e-6,
+            "w {} vs {}",
+            small[0].w,
+            base[0].w
+        );
         assert!((small[0].h / base[0].h - 1.5).abs() < 1e-6);
         assert_eq!(small[0].x, base[0].x, "centres (no gaze) unchanged by LOD");
     }
@@ -502,16 +668,39 @@ mod tests {
     fn gaze_travel_is_visible_and_stays_in_box() {
         let def = fallback_cloud();
         let rest = eye_spots_sized(&def, &Pose::default(), 1.0);
-        let full = eye_spots_sized(&def, &Pose { gaze_x: 1.0, gaze_y: 1.0, ..Pose::default() }, 1.0);
+        let full = eye_spots_sized(
+            &def,
+            &Pose {
+                gaze_x: 1.0,
+                gaze_y: 1.0,
+                ..Pose::default()
+            },
+            1.0,
+        );
         assert!(
             full[0].x - rest[0].x > 1.5,
             "full gaze travels {} units (small parallax; El turn carries the eyes)",
             full[0].x - rest[0].x
         );
-        assert!(full[0].y - rest[0].y > 0.8, "vertical travel {}", full[0].y - rest[0].y);
-        let back = eye_spots_sized(&def, &Pose { gaze_x: -1.0, gaze_y: -1.0, ..Pose::default() }, 1.5);
+        assert!(
+            full[0].y - rest[0].y > 0.8,
+            "vertical travel {}",
+            full[0].y - rest[0].y
+        );
+        let back = eye_spots_sized(
+            &def,
+            &Pose {
+                gaze_x: -1.0,
+                gaze_y: -1.0,
+                ..Pose::default()
+            },
+            1.5,
+        );
         for spot in full.iter().chain(back.iter()) {
-            assert!(spot.x > 5.0 && spot.x < 95.0 && spot.y > 3.0 && spot.y < 97.0, "eye stays in box: {spot:?}");
+            assert!(
+                spot.x > 5.0 && spot.x < 95.0 && spot.y > 3.0 && spot.y < 97.0,
+                "eye stays in box: {spot:?}"
+            );
         }
     }
 
@@ -519,41 +708,88 @@ mod tests {
     fn turn_for_pose_turns_with_gaze_and_rests_at_zero() {
         let (yaw, sy, lean) = turn_for_pose(&Pose::default());
         assert_eq!((yaw, sy, lean), (0.0, 1.0, 0.0), "rest pose: no turn");
-        let look = Pose { gaze_x: 1.0, gaze_y: 1.0, ..Pose::default() };
+        let look = Pose {
+            gaze_x: 1.0,
+            gaze_y: 1.0,
+            ..Pose::default()
+        };
         let (yaw, sy, lean) = turn_for_pose(&look);
-        assert!(yaw > 0.45 && yaw < 0.65, "full right gaze yaws ~0.55rad: {yaw}");
+        assert!(
+            yaw > 0.45 && yaw < 0.65,
+            "full right gaze yaws ~0.55rad: {yaw}"
+        );
         assert!(sy < 0.94 && sy > 0.86, "full down gaze squashes: {sy}");
-        let up = Pose { gaze_y: -1.0, ..Pose::default() };
+        let up = Pose {
+            gaze_y: -1.0,
+            ..Pose::default()
+        };
         let (_, sy_up, _) = turn_for_pose(&up);
         assert!(sy_up > 0.94, "upward gaze squashes less: {sy_up}");
         assert!(lean > 0.07 && lean < 0.13, "lean at full gaze: {lean}");
-        let left = Pose { gaze_x: -1.0, gaze_y: 0.0, ..Pose::default() };
+        let left = Pose {
+            gaze_x: -1.0,
+            gaze_y: 0.0,
+            ..Pose::default()
+        };
         let (yaw, _, lean) = turn_for_pose(&left);
-        assert!(yaw < -0.3 && lean < -0.03, "left gaze turns left: {yaw} {lean}");
+        assert!(
+            yaw < -0.3 && lean < -0.03,
+            "left gaze turns left: {yaw} {lean}"
+        );
     }
 
     #[test]
     fn eyes_ride_body_turn_without_internal_distortion() {
         let def = fallback_cloud();
         let rest = eye_spots_sized(&def, &Pose::default(), 1.0);
-        let right = eye_spots_sized(&def, &Pose { gaze_x: 1.0, ..Pose::default() }, 1.0);
-        assert!((right[0].w - rest[0].w).abs() < 1e-6, "far eye width unchanged");
-        assert!((right[1].w - rest[1].w).abs() < 1e-6, "near eye width unchanged");
-        assert!(right[0].x - rest[0].x > 1.5, "eyes still shift toward the look: {}", right[0].x - rest[0].x);
+        let right = eye_spots_sized(
+            &def,
+            &Pose {
+                gaze_x: 1.0,
+                ..Pose::default()
+            },
+            1.0,
+        );
+        assert!(
+            (right[0].w - rest[0].w).abs() < 1e-6,
+            "far eye width unchanged"
+        );
+        assert!(
+            (right[1].w - rest[1].w).abs() < 1e-6,
+            "near eye width unchanged"
+        );
+        assert!(
+            right[0].x - rest[0].x > 1.5,
+            "eyes still shift toward the look: {}",
+            right[0].x - rest[0].x
+        );
     }
 
     #[test]
     fn render_smoke_still_and_live_every_state() {
         let def = fallback_cloud();
-        for state in [AvatarState::Idle, AvatarState::Thinking, AvatarState::Working, AvatarState::Waiting, AvatarState::Blocked, AvatarState::Done] {
+        for state in [
+            AvatarState::Idle,
+            AvatarState::Thinking,
+            AvatarState::Working,
+            AvatarState::Waiting,
+            AvatarState::Blocked,
+            AvatarState::Done,
+        ] {
             let still = still_pose(state, AvatarMood::Happy);
             let shape = avatar_shape(&def, &still, [20, 179, 165], 0.0, true);
             assert!(!shape.is_empty(), "still {state:?}");
             let mut live_pose = still;
-            live_pose.mouth = 1.0; live_pose.lift = 1.0; live_pose.ribbon_working = 1.0; live_pose.ribbon_done = 1.0;
+            live_pose.mouth = 1.0;
+            live_pose.lift = 1.0;
+            live_pose.ribbon_working = 1.0;
+            live_pose.ribbon_done = 1.0;
             let live_shape = avatar_shape(&def, &live_pose, [20, 179, 165], 1.25, false);
             assert!(!live_shape.is_empty(), "live {state:?}");
-            assert!(live_shape.ops.len() > shape.ops.len(), "live {state:?} should add ribbon strokes");
+            assert!(
+                live_shape.ops.len() > shape.ops.len(),
+                "live {state:?} should add ribbon strokes"
+            );
             for size in [28.0f32, 40.0, 104.0] {
                 let _ = bot_avatar_el(&def, size, [20, 179, 165], state, AvatarMood::Neutral);
                 let _ = bot_avatar_live_el(&def, size, [20, 179, 165], &live_pose, 1.25, false);
@@ -568,13 +804,25 @@ mod tests {
         let pose = still_pose(AvatarState::Working, AvatarMood::Neutral);
         assert_eq!(pose.ribbon_working, 0.0);
         let shape = avatar_shape(&def, &pose, [255, 106, 26], 0.0, true);
-        assert!(shape.ops.len() >= 5, "volume stroke + fill + 2 eyes + mouth, ops={}", shape.ops.len());
+        assert!(
+            shape.ops.len() >= 5,
+            "volume stroke + fill + 2 eyes + mouth, ops={}",
+            shape.ops.len()
+        );
         let mut ribbon_pose = pose;
         ribbon_pose.ribbon_working = 1.0;
         let still_with_flag = avatar_shape(&def, &ribbon_pose, [255, 106, 26], 3.0, true);
         let live_with_flag = avatar_shape(&def, &ribbon_pose, [255, 106, 26], 3.0, false);
-        assert_eq!(still_with_flag.ops.len(), shape.ops.len(), "still gate must suppress ribbons");
-        assert_eq!(live_with_flag.ops.len(), shape.ops.len() + 1, "live adds exactly the working sweep");
+        assert_eq!(
+            still_with_flag.ops.len(),
+            shape.ops.len(),
+            "still gate must suppress ribbons"
+        );
+        assert_eq!(
+            live_with_flag.ops.len(),
+            shape.ops.len() + 1,
+            "live adds exactly the working sweep"
+        );
     }
 
     fn bbox_of(subs: &[Vec<Pt>]) -> (f32, f32, f32, f32) {
@@ -602,33 +850,73 @@ mod tests {
         pose.sparkle = 0.5;
         let shape = avatar_shape(&def, &pose, [20, 179, 165], 1.0, false);
         assert!(!shape.is_empty());
-        assert!(shape.ops.len() > rest.ops.len(), "sparkles add ops: {} vs {}", shape.ops.len(), rest.ops.len());
+        assert!(
+            shape.ops.len() > rest.ops.len(),
+            "sparkles add ops: {} vs {}",
+            shape.ops.len(),
+            rest.ops.len()
+        );
     }
     #[test]
     fn deform_subs_stretches_crouches_and_lifts() {
-        let subs = vec![vec![[20.0, 20.0], [80.0, 20.0], [80.0, 80.0], [20.0, 80.0], [20.0, 20.0]]];
+        let subs = vec![vec![
+            [20.0, 20.0],
+            [80.0, 20.0],
+            [80.0, 80.0],
+            [20.0, 80.0],
+            [20.0, 20.0],
+        ]];
         let (x0, y0, x1, y1) = bbox_of(&subs);
         let up = deform_subs(&subs, 0.3, -6.0);
         let (ux0, uy0, ux1, uy1) = bbox_of(&up);
-        assert!(uy1 - uy0 > (y1 - y0) * 1.2, "stretch grows height: {} -> {}", y1 - y0, uy1 - uy0);
-        assert!(ux1 - ux0 < x1 - x0, "stretch narrows width (volume): {} -> {}", x1 - x0, ux1 - ux0);
+        assert!(
+            uy1 - uy0 > (y1 - y0) * 1.2,
+            "stretch grows height: {} -> {}",
+            y1 - y0,
+            uy1 - uy0
+        );
+        assert!(
+            ux1 - ux0 < x1 - x0,
+            "stretch narrows width (volume): {} -> {}",
+            x1 - x0,
+            ux1 - ux0
+        );
         assert!(uy0 < y0 - 3.0, "hop lifts the top: {y0} -> {uy0}");
-        assert!((uy1 - (y1 - 6.0)).abs() < 0.5, "bottom anchor rides hop_dy only: {uy1}");
+        assert!(
+            (uy1 - (y1 - 6.0)).abs() < 0.5,
+            "bottom anchor rides hop_dy only: {uy1}"
+        );
         let crouch = deform_subs(&subs, -0.24, 2.0);
         let (_, cy0, _, cy1) = bbox_of(&crouch);
-        assert!(cy1 - cy0 < (y1 - y0) * 0.85, "crouch shrinks height: {}", cy1 - cy0);
+        assert!(
+            cy1 - cy0 < (y1 - y0) * 0.85,
+            "crouch shrinks height: {}",
+            cy1 - cy0
+        );
         assert_eq!(deform_subs(&subs, 0.0, 0.0), subs, "rest is identity");
     }
     #[test]
     fn contour_projection_is_identity_at_rest() {
-        let subs = vec![vec![[10.0, 20.0], [90.0, 20.0], [90.0, 80.0], [10.0, 80.0], [10.0, 20.0]]];
+        let subs = vec![vec![
+            [10.0, 20.0],
+            [90.0, 20.0],
+            [90.0, 80.0],
+            [10.0, 80.0],
+            [10.0, 20.0],
+        ]];
         assert_eq!(project_subpaths(&subs, 0.0, 0.0), subs);
     }
 
     #[test]
     fn contour_projection_yaw_narrows_width_preserves_height() {
         // Rectangle corners only: pitch=0 keeps Y verbatim, yaw foreshortens X.
-        let subs = vec![vec![[10.0, 20.0], [90.0, 20.0], [90.0, 80.0], [10.0, 80.0], [10.0, 20.0]]];
+        let subs = vec![vec![
+            [10.0, 20.0],
+            [90.0, 20.0],
+            [90.0, 80.0],
+            [10.0, 80.0],
+            [10.0, 20.0],
+        ]];
         let (x0, y0, x1, y1) = bbox_of(&subs);
         let (w0, h0) = (x1 - x0, y1 - y0);
         let turned = project_subpaths(&subs, 0.5, 0.0);
@@ -636,20 +924,42 @@ mod tests {
         let (tw, th) = (tx1 - tx0, ty1 - ty0);
         assert!(tw < w0 * 0.97, "yaw 0.5 narrows width: {tw} < {w0}");
         assert!(tw > w0 * 0.80, "width does not collapse: {tw} vs {w0}");
-        assert!((th - h0).abs() < 0.01, "pitch 0 preserves height: {th} vs {h0}");
+        assert!(
+            (th - h0).abs() < 0.01,
+            "pitch 0 preserves height: {th} vs {h0}"
+        );
         for p in turned.iter().flatten() {
-            assert!(p[0].is_finite() && p[1].is_finite(), "finite projected point {p:?}");
+            assert!(
+                p[0].is_finite() && p[1].is_finite(),
+                "finite projected point {p:?}"
+            );
         }
     }
 
     #[test]
     fn contour_angles_reuse_yaw_and_scale_pitch() {
-        let (yaw, pitch) = contour_angles(&Pose { gaze_x: 1.0, gaze_y: 1.0, ..Pose::default() });
-        let (turn_yaw, _, _) = turn_for_pose(&Pose { gaze_x: 1.0, ..Pose::default() });
+        let (yaw, pitch) = contour_angles(&Pose {
+            gaze_x: 1.0,
+            gaze_y: 1.0,
+            ..Pose::default()
+        });
+        let (turn_yaw, _, _) = turn_for_pose(&Pose {
+            gaze_x: 1.0,
+            ..Pose::default()
+        });
         assert_eq!(yaw, turn_yaw, "yaw comes straight from turn_for_pose");
-        assert!((pitch + 0.3).abs() < 1e-6, "down gaze pitches -0.3 (normal tilts down): {pitch}");
-        let (_, up_pitch) = contour_angles(&Pose { gaze_y: -1.0, ..Pose::default() });
-        assert!((up_pitch - 0.3).abs() < 1e-6, "up gaze pitches 0.3: {up_pitch}");
+        assert!(
+            (pitch + 0.3).abs() < 1e-6,
+            "down gaze pitches -0.3 (normal tilts down): {pitch}"
+        );
+        let (_, up_pitch) = contour_angles(&Pose {
+            gaze_y: -1.0,
+            ..Pose::default()
+        });
+        assert!(
+            (up_pitch - 0.3).abs() < 1e-6,
+            "up gaze pitches 0.3: {up_pitch}"
+        );
     }
 
     /// The dome apex (face centre) must move WITH the gaze vertically:
@@ -658,24 +968,57 @@ mod tests {
     #[test]
     fn contour_pitch_tilts_dome_with_the_gaze() {
         let subs = vec![vec![[50.0, 50.0]]];
-        let (_, down_pitch) = contour_angles(&Pose { gaze_y: 1.0, ..Pose::default() });
+        let (_, down_pitch) = contour_angles(&Pose {
+            gaze_y: 1.0,
+            ..Pose::default()
+        });
         let down = project_subpaths(&subs, 0.0, down_pitch);
-        assert!(down[0][0][1] > 50.0, "down gaze: apex moves down to {}", down[0][0][1]);
-        let (_, up_pitch) = contour_angles(&Pose { gaze_y: -1.0, ..Pose::default() });
+        assert!(
+            down[0][0][1] > 50.0,
+            "down gaze: apex moves down to {}",
+            down[0][0][1]
+        );
+        let (_, up_pitch) = contour_angles(&Pose {
+            gaze_y: -1.0,
+            ..Pose::default()
+        });
         let up = project_subpaths(&subs, 0.0, up_pitch);
-        assert!(up[0][0][1] < 50.0, "up gaze: apex moves up to {}", up[0][0][1]);
+        assert!(
+            up[0][0][1] < 50.0,
+            "up gaze: apex moves up to {}",
+            up[0][0][1]
+        );
     }
     #[test]
     fn contour_decision_needs_parseable_path_and_notable_turn() {
         let def = fallback_cloud();
-        assert!(contour_projection(&def, &Pose::default()).is_none(), "rest pose stays flat SVG");
-        let gaze = Pose { gaze_x: 1.0, gaze_y: 1.0, ..Pose::default() };
-        assert!(contour_projection(&def, &gaze).is_some(), "turning gaze projects the cloud");
+        assert!(
+            contour_projection(&def, &Pose::default()).is_none(),
+            "rest pose stays flat SVG"
+        );
+        let gaze = Pose {
+            gaze_x: 1.0,
+            gaze_y: 1.0,
+            ..Pose::default()
+        };
+        assert!(
+            contour_projection(&def, &gaze).is_some(),
+            "turning gaze projects the cloud"
+        );
         let mut broken = def.clone();
         broken.body_path = "M10".to_string();
-        assert!(contour_projection(&broken, &gaze).is_none(), "unparseable body falls back to SVG");
+        assert!(
+            contour_projection(&broken, &gaze).is_none(),
+            "unparseable body falls back to SVG"
+        );
         // Both element constructors still build under a turning gaze.
-        let _ = bot_avatar_el(&def, 40.0, [20, 179, 165], AvatarState::Idle, AvatarMood::Happy);
+        let _ = bot_avatar_el(
+            &def,
+            40.0,
+            [20, 179, 165],
+            AvatarState::Idle,
+            AvatarMood::Happy,
+        );
         let _ = bot_avatar_live_el(&def, 40.0, [20, 179, 165], &gaze, 1.0, false);
     }
 }

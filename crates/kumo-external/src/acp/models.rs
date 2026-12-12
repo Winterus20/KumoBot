@@ -22,7 +22,9 @@ pub async fn probe_acp_models(
     cwd: &Path,
     env: &BTreeMap<String, String>,
 ) -> ExternalResult<Vec<ProviderModelInfo>> {
-    Ok(probe_acp_models_with_efforts(preset, cfg, cwd, env, None).await?.0)
+    Ok(probe_acp_models_with_efforts(preset, cfg, cwd, env, None)
+        .await?
+        .0)
 }
 
 /// Probe real supported effort levels for a specific ACP model (`session/new` -> `session/set_config_option`).
@@ -33,8 +35,7 @@ pub async fn probe_acp_model_efforts(
     env: &BTreeMap<String, String>,
     model_id: &str,
 ) -> ExternalResult<ProviderModelInfo> {
-    let (_, probed) =
-        probe_acp_models_with_efforts(preset, cfg, cwd, env, Some(model_id)).await?;
+    let (_, probed) = probe_acp_models_with_efforts(preset, cfg, cwd, env, Some(model_id)).await?;
     // The core always builds an entry when a model was named.
     Ok(probed.expect("effort probe builds a model entry"))
 }
@@ -99,8 +100,7 @@ pub async fn probe_acp_models_with_efforts(
             {
                 Ok(res) => {
                     if let Some(configs) = res.get("configOptions").and_then(|v| v.as_array()) {
-                        let (_eid, efforts, def) =
-                            extract_effort_options_from_configs(configs);
+                        let (_eid, efforts, def) = extract_effort_options_from_configs(configs);
                         supported_efforts = efforts;
                         default_effort = def;
                     }

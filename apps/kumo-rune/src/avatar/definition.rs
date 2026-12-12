@@ -36,7 +36,10 @@ pub struct AvatarDefinition {
 impl AvatarDefinition {
     pub fn eye_centers(&self) -> [[f32; 2]; 2] {
         let h = self.eyes.spacing / 2.0;
-        [[self.eyes.x - h, self.eyes.y], [self.eyes.x + h, self.eyes.y]]
+        [
+            [self.eyes.x - h, self.eyes.y],
+            [self.eyes.x + h, self.eyes.y],
+        ]
     }
 }
 
@@ -124,7 +127,10 @@ fn json_string_after(text: &str, key: &str) -> Option<String> {
                 '/' => out.push('/'),
                 'n' => out.push('\n'),
                 't' => out.push('\t'),
-                other => { out.push('\\'); out.push(other); }
+                other => {
+                    out.push('\\');
+                    out.push(other);
+                }
             },
             _ => out.push(ch),
         }
@@ -135,7 +141,8 @@ fn json_string_after(text: &str, key: &str) -> Option<String> {
 fn json_number_after(text: &str, key: &str) -> Option<f32> {
     let at = text.find(&format!("\"{key}\""))?;
     let rest = &text[at + key.len() + 2..];
-    let num: String = rest.trim_start_matches(|c: char| [' ', '\n', '\t', '\r', ':'].contains(&c))
+    let num: String = rest
+        .trim_start_matches(|c: char| [' ', '\n', '\t', '\r', ':'].contains(&c))
         .chars()
         .take_while(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | 'e' | 'E' | '+'))
         .collect();
@@ -154,12 +161,19 @@ pub fn parse_definition_json(text: &str) -> Option<AvatarDefinition> {
         id,
         name,
         body_path,
-        eyes: AvatarEyes { x: num("x")?, y: num("y")?, spacing: num("spacing")?, scale: num("scale")? },
+        eyes: AvatarEyes {
+            x: num("x")?,
+            y: num("y")?,
+            spacing: num("spacing")?,
+            scale: num("scale")?,
+        },
     })
 }
 
 /// OKLCH hue presets mirrored from kumo-proto APPEARANCE_HUE_PRESETS.
-pub const HUE_PRESETS: [f32; 10] = [15.0, 35.0, 55.0, 95.0, 145.0, 175.0, 205.0, 255.0, 290.0, 320.0];
+pub const HUE_PRESETS: [f32; 10] = [
+    15.0, 35.0, 55.0, 95.0, 145.0, 175.0, 205.0, 255.0, 290.0, 320.0,
+];
 pub const FALLBACK_BODY_ID: &str = "cloud";
 
 /// FNV-1a over UTF-16 code units, vendor hashString parity (bot ids are ASCII).
@@ -259,7 +273,11 @@ pub enum AvatarMood {
 
 impl AvatarMood {
     pub fn resolve(stored: Option<&str>) -> Self {
-        if stored.map(str::trim) == Some("happy") { AvatarMood::Happy } else { AvatarMood::Neutral }
+        if stored.map(str::trim) == Some("happy") {
+            AvatarMood::Happy
+        } else {
+            AvatarMood::Neutral
+        }
     }
 }
 
@@ -283,21 +301,53 @@ mod tests {
     fn hue_resolution() {
         assert_eq!(resolve_hue(Some(205.0), "anything"), 205.0);
         assert!(HUE_PRESETS.contains(&resolve_hue(Some(999.0), "bot-a")));
-        assert_eq!(resolve_body_color(None, "cloud", "bot-a"), [0x14, 0xb3, 0xa5]);
+        assert_eq!(
+            resolve_body_color(None, "cloud", "bot-a"),
+            [0x14, 0xb3, 0xa5]
+        );
     }
     #[test]
     fn custom_color_wins_over_hue_and_gallery() {
-        assert_eq!(resolve_body_color_ex(Some("#112233"), Some(205.0), "cloud", "bot-a"), [0x11, 0x22, 0x33]);
+        assert_eq!(
+            resolve_body_color_ex(Some("#112233"), Some(205.0), "cloud", "bot-a"),
+            [0x11, 0x22, 0x33]
+        );
         // Invalid custom falls through to the preset hue.
         let via_hue = resolve_body_color_ex(Some("nope"), Some(205.0), "cloud", "bot-a");
         assert_eq!(via_hue, hue_to_rgb(205.0));
     }
     // All 30 gallery bodies: 16 vendor JSON + 7 TS starters (WP-A) + 7 abstract shapes (WP-E).
     const ALL_BODY_IDS: [&str; 30] = [
-        "barbell", "blob", "book", "brain", "bull", "bunny", "camera", "capsule",
-        "cat", "chat", "circle", "cloud", "controller", "diamond", "drop", "egg",
-        "ghost", "hexagon", "lightbulb", "magnifier", "mug", "paint-brush", "palette",
-        "rocket", "shield", "sprout", "squircle", "star", "watering-can", "witch-hat",
+        "barbell",
+        "blob",
+        "book",
+        "brain",
+        "bull",
+        "bunny",
+        "camera",
+        "capsule",
+        "cat",
+        "chat",
+        "circle",
+        "cloud",
+        "controller",
+        "diamond",
+        "drop",
+        "egg",
+        "ghost",
+        "hexagon",
+        "lightbulb",
+        "magnifier",
+        "mug",
+        "paint-brush",
+        "palette",
+        "rocket",
+        "shield",
+        "sprout",
+        "squircle",
+        "star",
+        "watering-can",
+        "witch-hat",
     ];
     #[test]
     fn all_gallery_bodies_resolve_to_themselves() {
@@ -308,8 +358,16 @@ mod tests {
             let parsed = gallery_body(id)
                 .unwrap_or_else(|| panic!("parse_definition_json returned None for {id}"));
             assert_eq!(parsed.id, id);
-            for v in [parsed.eyes.x, parsed.eyes.y, parsed.eyes.spacing, parsed.eyes.scale] {
-                assert!(v.is_finite() && v > 0.0, "eyes of {id} not finite positive: {v}");
+            for v in [
+                parsed.eyes.x,
+                parsed.eyes.y,
+                parsed.eyes.spacing,
+                parsed.eyes.scale,
+            ] {
+                assert!(
+                    v.is_finite() && v > 0.0,
+                    "eyes of {id} not finite positive: {v}"
+                );
             }
         }
     }

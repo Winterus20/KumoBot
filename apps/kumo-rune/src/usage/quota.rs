@@ -42,7 +42,11 @@ pub(super) fn quota_bar(
             );
         }
         None => {
-            let status = if unlimited { "Sınırsız" } else { "Bilinmiyor" };
+            let status = if unlimited {
+                "Sınırsız"
+            } else {
+                "Bilinmiyor"
+            };
             out = out
                 .child(
                     row()
@@ -51,15 +55,10 @@ pub(super) fn quota_bar(
                         .center_y()
                         .child(text(label.to_string()).font(ts::LABEL).color(theme.text))
                         .child(el().grow(1.0))
-                        .child(
-                            text(status)
-                                .font(ts::LABEL)
-                                .color(theme.text_secondary),
-                        ),
+                        .child(text(status).font(ts::LABEL).color(theme.text_secondary)),
                 )
                 .child(
-                    el()
-                        .key(format!("usage-quota-track-{}", label))
+                    el().key(format!("usage-quota-track-{}", label))
                         .w_full()
                         .h(8.0)
                         .radius(radius::ROW)
@@ -78,7 +77,11 @@ pub(super) fn quota_bar(
     out
 }
 
-pub(super) fn quota_details(used: Option<u64>, size: Option<u64>, reset_at: Option<&str>) -> Vec<String> {
+pub(super) fn quota_details(
+    used: Option<u64>,
+    size: Option<u64>,
+    reset_at: Option<&str>,
+) -> Vec<String> {
     let mut parts = Vec::new();
     match (used, size) {
         (Some(u), Some(s)) => parts.push(format!("{} / {} kullanıldı", fmt_int(u), fmt_int(s))),

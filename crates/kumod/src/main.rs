@@ -310,7 +310,7 @@ mod tests {
             port: args.port,
             data_dir: args.data_dir,
             plugins_dir: args.plugins_dir,
-                workspace_dir: args.workspace_dir,
+            workspace_dir: args.workspace_dir,
             auto_approve_builtin_plugins: args.auto_approve_plugins,
             master_key: None,
             max_iterations: args.max_iterations,

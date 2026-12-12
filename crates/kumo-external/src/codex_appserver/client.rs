@@ -240,11 +240,7 @@ where
 /// Spawn the codex child with the same OS-command construction as the
 /// ACP transport (Windows .cmd shim via cmd.exe /C) but a cleared,
 /// allowlisted environment instead of the daemon's full one.
-fn spawn_codex_child(
-    binary: &Path,
-    args: &[String],
-    cwd: Option<&Path>,
-) -> std::io::Result<Child> {
+fn spawn_codex_child(binary: &Path, args: &[String], cwd: Option<&Path>) -> std::io::Result<Child> {
     let mut cmd = crate::acp::build_os_command(binary, args);
     cmd.env_clear();
     for (key, value) in filtered_child_env(std::env::vars_os()) {
@@ -298,9 +294,10 @@ impl CodexClientHandle {
             .write_all(line.as_bytes())
             .await
             .map_err(|e| process_failed(format!("codex app-server stdin write failed: {e}")))?;
-        stdin.flush().await.map_err(|e| {
-            process_failed(format!("codex app-server stdin flush failed: {e}"))
-        })?;
+        stdin
+            .flush()
+            .await
+            .map_err(|e| process_failed(format!("codex app-server stdin flush failed: {e}")))?;
         Ok(())
     }
 
@@ -334,16 +331,16 @@ pub(super) struct CodexAppServerClient {
 
 impl std::fmt::Debug for CodexAppServerClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("CodexAppServerClient").finish_non_exhaustive()
+        f.debug_struct("CodexAppServerClient")
+            .finish_non_exhaustive()
     }
 }
 
 impl CodexAppServerClient {
     pub(super) async fn spawn(binary: &Path, cwd: Option<&Path>) -> ExternalResult<Self> {
         let args = codex_app_server_args();
-        let mut child = spawn_codex_child(binary, &args, cwd).map_err(|e| {
-            process_failed(format!("failed to spawn 'codex app-server': {e}"))
-        })?;
+        let mut child = spawn_codex_child(binary, &args, cwd)
+            .map_err(|e| process_failed(format!("failed to spawn 'codex app-server': {e}")))?;
         let stdin = child
             .stdin
             .take()
@@ -413,9 +410,8 @@ impl CodexAppServerClient {
                             }
                         }
                         Err(err) => {
-                            reader_error = Some(format!(
-                                "codex app-server stdout reader failed: {err}"
-                            ));
+                            reader_error =
+                                Some(format!("codex app-server stdout reader failed: {err}"));
                             break;
                         }
                     }
@@ -423,9 +419,8 @@ impl CodexAppServerClient {
                 // Child stdout closed (or the reader failed): fail every
                 // waiter instead of letting them run into their request
                 // timeouts, reporting the real cause when there is one.
-                let failure = reader_error.unwrap_or_else(|| {
-                    "codex app-server process exited".to_string()
-                });
+                let failure =
+                    reader_error.unwrap_or_else(|| "codex app-server process exited".to_string());
                 let mut guard = pending.lock().await;
                 for (_, tx) in guard.drain() {
                     let _ = tx.send(Err(process_failed(failure.clone())));

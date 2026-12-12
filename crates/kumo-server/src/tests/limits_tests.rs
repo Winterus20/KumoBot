@@ -216,12 +216,10 @@ async fn api_timeout_returns_408_and_ws_still_upgrades() {
     // `oneshot` cannot carry hyper's `OnUpgrade` extension, so axum answers 426
     // before the upgrade runs. The scoping in `build_router` keeps the deadline on
     // the `/api` sub-router only; this asserts the observable outcome (101).
-    let h = setup_test_app_with_limits(
-        ServerLimits {
-            request_timeout: std::time::Duration::from_millis(50),
-            ..ServerLimits::default()
-        },
-    )
+    let h = setup_test_app_with_limits(ServerLimits {
+        request_timeout: std::time::Duration::from_millis(50),
+        ..ServerLimits::default()
+    })
     .await;
     let server = spawn_server(h.state.clone()).await;
     let client = RawWsClient::connect(server.addr, "/ws").await;
@@ -311,8 +309,7 @@ async fn http_get_status(addr: SocketAddr, path: &str) -> u16 {
     let mut stream = TcpStream::connect(addr).await.unwrap();
     stream
         .write_all(
-            format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")
-                .as_bytes(),
+            format!("GET {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes(),
         )
         .await
         .unwrap();
@@ -328,12 +325,10 @@ async fn http_get_status(addr: SocketAddr, path: &str) -> u16 {
 
 #[tokio::test]
 async fn open_websocket_does_not_consume_an_api_concurrency_permit() {
-    let h = setup_test_app_with_limits(
-        ServerLimits {
-            concurrency_limit: 1,
-            ..ServerLimits::default()
-        },
-    )
+    let h = setup_test_app_with_limits(ServerLimits {
+        concurrency_limit: 1,
+        ..ServerLimits::default()
+    })
     .await;
     let server = spawn_server(h.state.clone()).await;
 

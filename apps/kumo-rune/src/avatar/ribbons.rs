@@ -18,16 +18,22 @@ const ARC_STEPS: usize = 36;
 const RING_STEPS: usize = 40;
 
 fn clean_radius(v: f32, fallback: f32) -> f32 {
-    if v.is_finite() && v > 0.0 { v } else { fallback }
+    if v.is_finite() && v > 0.0 {
+        v
+    } else {
+        fallback
+    }
 }
 
 fn ellipse_arc(center: Pt, rx: f32, ry: f32, start: f32, sweep: f32, steps: usize) -> Vec<Pt> {
     let (sin, cos) = (RIBBON_TILT.sin(), RIBBON_TILT.cos());
-    (0..=steps).map(|i| {
-        let a = start + sweep * (i as f32 / steps as f32);
-        let (x, y) = (a.cos() * rx, a.sin() * ry);
-        [center[0] + x * cos - y * sin, center[1] + x * sin + y * cos]
-    }).collect()
+    (0..=steps)
+        .map(|i| {
+            let a = start + sweep * (i as f32 / steps as f32);
+            let (x, y) = (a.cos() * rx, a.sin() * ry);
+            [center[0] + x * cos - y * sin, center[1] + x * sin + y * cos]
+        })
+        .collect()
 }
 
 /// Working ring: an elliptical arc wrapping the body with one rotating
@@ -41,7 +47,10 @@ pub fn working_arc(center: Pt, rx: f32, ry: f32, time_secs: f64, still: bool) ->
     } else {
         (core::f32::consts::TAU as f64 * time_secs / WORKING_TURN_SECS) as f32
     };
-    let (start, sweep) = (phase + WORKING_GAP / 2.0, core::f32::consts::TAU - WORKING_GAP);
+    let (start, sweep) = (
+        phase + WORKING_GAP / 2.0,
+        core::f32::consts::TAU - WORKING_GAP,
+    );
     ellipse_arc(center, rx, ry, start, sweep, ARC_STEPS)
 }
 
@@ -49,25 +58,57 @@ pub fn working_arc(center: Pt, rx: f32, ry: f32, time_secs: f64, still: bool) ->
 /// Ring radii grow with the ring index and expand slightly as `ribbon_done`
 /// fades 1 -> 0, so the cage reads as bursting outward while it dissolves.
 /// The renderer fades each ring's alpha by `ribbon_done` as well.
-pub fn done_rings(center: Pt, rx: f32, ry: f32, ribbon_done: f32, time_secs: f64, still: bool) -> Vec<Vec<Pt>> {
+pub fn done_rings(
+    center: Pt,
+    rx: f32,
+    ry: f32,
+    ribbon_done: f32,
+    time_secs: f64,
+    still: bool,
+) -> Vec<Vec<Pt>> {
     let rx = clean_radius(rx, 42.0);
     let ry = clean_radius(ry, 40.0);
-    let done = if ribbon_done.is_finite() { ribbon_done.clamp(0.0, 1.0) } else { 0.0 };
-    let drift = if still || !time_secs.is_finite() { 0.0 } else { (0.8 * time_secs) as f32 };
-    (0..3).map(|i| {
-        let scale = 1.02 + i as f32 * 0.13 + (1.0 - done) * 0.18;
-        let start = i as f32 * 0.9 + drift;
-        let mut pts = ellipse_arc(center, rx * scale, ry * scale, start, core::f32::consts::TAU, RING_STEPS);
-        if let Some(first) = pts.first().copied() { pts.push(first); }
-        pts
-    }).collect()
+    let done = if ribbon_done.is_finite() {
+        ribbon_done.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let drift = if still || !time_secs.is_finite() {
+        0.0
+    } else {
+        (0.8 * time_secs) as f32
+    };
+    (0..3)
+        .map(|i| {
+            let scale = 1.02 + i as f32 * 0.13 + (1.0 - done) * 0.18;
+            let start = i as f32 * 0.9 + drift;
+            let mut pts = ellipse_arc(
+                center,
+                rx * scale,
+                ry * scale,
+                start,
+                core::f32::consts::TAU,
+                RING_STEPS,
+            );
+            if let Some(first) = pts.first().copied() {
+                pts.push(first);
+            }
+            pts
+        })
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn finite(pts: &[Pt]) -> bool { pts.iter().all(|p| p[0].is_finite() && p[1].is_finite()) }
-    fn max_radius(pts: &[Pt], c: Pt) -> f32 { pts.iter().map(|p| (p[0] - c[0]).hypot(p[1] - c[1])).fold(0.0f32, f32::max) }
+    fn finite(pts: &[Pt]) -> bool {
+        pts.iter().all(|p| p[0].is_finite() && p[1].is_finite())
+    }
+    fn max_radius(pts: &[Pt], c: Pt) -> f32 {
+        pts.iter()
+            .map(|p| (p[0] - c[0]).hypot(p[1] - c[1]))
+            .fold(0.0f32, f32::max)
+    }
     #[test]
     fn working_arc_sweeps_unless_still() {
         let c = [50.0, 50.0];
@@ -86,7 +127,11 @@ mod tests {
         let rings = done_rings(c, 42.0, 40.0, 1.0, 0.0, false);
         assert_eq!(rings.len(), 3);
         for ring in &rings {
-            assert_eq!(ring.len(), RING_STEPS + 2, "closed ring repeats its first point");
+            assert_eq!(
+                ring.len(),
+                RING_STEPS + 2,
+                "closed ring repeats its first point"
+            );
             assert!(finite(ring));
             assert_eq!(ring.first(), ring.last());
         }
@@ -96,6 +141,8 @@ mod tests {
         let faded = done_rings(c, 42.0, 40.0, 0.0, 0.0, false);
         assert!(max_radius(&faded[0], c) > max_radius(&rings[0], c));
         // Bad radii fall back instead of poisoning the outline.
-        assert!(done_rings(c, f32::NAN, -1.0, f32::NAN, f64::NAN, false).iter().all(|r| finite(r)));
+        assert!(done_rings(c, f32::NAN, -1.0, f32::NAN, f64::NAN, false)
+            .iter()
+            .all(|r| finite(r)));
     }
 }

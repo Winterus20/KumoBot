@@ -409,10 +409,7 @@ mod tests {
     fn allowlist_keeps_os_home_and_xdg_and_drops_daemon_secrets() {
         let overlay = BTreeMap::from([
             ("OPENCODE_API_KEY".to_string(), "vault-key".to_string()),
-            (
-                "XDG_CONFIG_HOME".to_string(),
-                "/profile/config".to_string(),
-            ),
+            ("XDG_CONFIG_HOME".to_string(), "/profile/config".to_string()),
         ]);
         let env = build_child_env(
             pairs(&[
@@ -509,9 +506,6 @@ mod tests {
             pairs(&[("PATH", "p"), ("SECRET_TOKEN", "s")]),
             &BTreeMap::new(),
         );
-        assert_eq!(
-            env,
-            BTreeMap::from([("PATH".to_string(), "p".to_string())])
-        );
+        assert_eq!(env, BTreeMap::from([("PATH".to_string(), "p".to_string())]));
     }
 }

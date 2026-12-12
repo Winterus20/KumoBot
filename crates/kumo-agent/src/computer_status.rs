@@ -90,7 +90,10 @@ mod tests {
     fn off_mode_produces_no_block() {
         // The default config is Off, and Off stays silent even when the
         // remaining fields carry non-default values: no block, no bytes.
-        assert_eq!(build_computer_status_update(&ComputerConfig::default()), None);
+        assert_eq!(
+            build_computer_status_update(&ComputerConfig::default()),
+            None
+        );
         assert_eq!(
             build_computer_status_update(&cfg(
                 ComputerMode::Off,

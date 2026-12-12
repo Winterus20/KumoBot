@@ -12,7 +12,13 @@ pub(super) fn timeline_scroll_spec(s: &AppState) -> ScrollSpec {
     }
 }
 
-pub(super) fn timeline(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme, main_width: f32, panel_w: f32) -> El {
+pub(super) fn timeline(
+    s: &AppState,
+    kit: &Arc<Kit>,
+    theme: &UiTheme,
+    main_width: f32,
+    panel_w: f32,
+) -> El {
     if s.timeline.is_empty() {
         return empty_state(s, theme);
     }
@@ -80,23 +86,22 @@ pub(super) fn timeline(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme, main_width
                         .virtual_rows(
                             s.timeline.len(),
                             88.0,
-                            |st: &AppState, i: usize| std::borrow::Cow::Owned(st.timeline[i].key(st)),
+                            |st: &AppState, i: usize| {
+                                std::borrow::Cow::Owned(st.timeline[i].key(st))
+                            },
                             move |st: &AppState, i: usize| {
                                 // Per-row measure box, centered in the full-width
                                 // viewport: rows keep their exact geometry, the
                                 // wells beside them stay inside the scroll area.
-                                row()
-                                    .w_full()
-                                    .center()
-                                    .child(
-                                        el().w(content_w).hold_landing_width().child(render_item(
-                                            st,
-                                            &kit2,
-                                            &theme2,
-                                            &st.timeline[i],
-                                            content_w,
-                                        )),
-                                    )
+                                row().w_full().center().child(
+                                    el().w(content_w).hold_landing_width().child(render_item(
+                                        st,
+                                        &kit2,
+                                        &theme2,
+                                        &st.timeline[i],
+                                        content_w,
+                                    )),
+                                )
                             },
                         )
                         .virtual_rows_version(s.timeline_version),
@@ -193,11 +198,7 @@ pub(super) fn format_elapsed_secs(secs: f64) -> String {
 /// avatar + phase word + elapsed time once the turn earns it.
 fn turn_presence(s: &AppState, theme: &UiTheme) -> Option<El> {
     let bot_id = s.selected_bot.as_deref()?;
-    if !s.is_bot_busy(bot_id)
-        || s.messages
-            .iter()
-            .any(|m| m.bot_id == bot_id && m.streaming)
-    {
+    if !s.is_bot_busy(bot_id) || s.messages.iter().any(|m| m.bot_id == bot_id && m.streaming) {
         return None;
     }
     let p = s.selected_bot_profile()?;
@@ -343,11 +344,7 @@ fn orphan_send_errors(s: &AppState, theme: &UiTheme, content_w: f32) -> El {
                         .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
                         .center_y()
                         .on_press(move |st: &mut AppState| st.retry_failed_send_at(idx))
-                        .child(
-                            text("Tekrar gönder")
-                                .font(ts::LABEL)
-                                .color(theme.danger),
-                        ),
+                        .child(text("Tekrar gönder").font(ts::LABEL).color(theme.danger)),
                 ),
         );
     }
@@ -411,17 +408,25 @@ fn starter_chips(p: &kumo_proto::BotProfile, theme: &UiTheme) -> El {
                     tx.focus_when_shown("composer-input", false);
                 })
                 .child(
-                    col()
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .child(text(prompt.to_string()).font(ts::LABEL).color(theme.text).truncate()),
+                    col().grow(1.0).min_w(0.0).child(
+                        text(prompt.to_string())
+                            .font(ts::LABEL)
+                            .color(theme.text)
+                            .truncate(),
+                    ),
                 ),
         );
     }
     col_el
 }
 
-fn render_item(s: &AppState, kit: &Kit, theme: &UiTheme, item: &TimelineItem, content_w: f32) -> El {
+fn render_item(
+    s: &AppState,
+    kit: &Kit,
+    theme: &UiTheme,
+    item: &TimelineItem,
+    content_w: f32,
+) -> El {
     match item {
         TimelineItem::Day(day) => row()
             .key(format!("day-{day}"))
@@ -429,13 +434,24 @@ fn render_item(s: &AppState, kit: &Kit, theme: &UiTheme, item: &TimelineItem, co
             .center()
             .child(text(day.clone()).font(ts::CAPTION).color(theme.text_faint)),
         TimelineItem::User(i) => {
-            let (fill, ink) = s.selected_bot_profile().map(crate::bot_list::bot_identity_pair)
+            let (fill, ink) = s
+                .selected_bot_profile()
+                .map(crate::bot_list::bot_identity_pair)
                 .unwrap_or((theme.accent, theme.accent_fg));
-            user_row(theme, &s.messages[*i], &s.attachment_thumbs, content_w, fill, ink)
+            user_row(
+                theme,
+                &s.messages[*i],
+                &s.attachment_thumbs,
+                content_w,
+                fill,
+                ink,
+            )
         }
         TimelineItem::Assistant(i) => assistant_row(s, kit, theme, &s.messages[*i]),
         TimelineItem::Worked(i) => worked_row(s, theme, &s.messages[*i]),
-        TimelineItem::Approval(i) => approval_card::render(s, kit, theme, &s.approvals[*i], content_w),
+        TimelineItem::Approval(i) => {
+            approval_card::render(s, kit, theme, &s.approvals[*i], content_w)
+        }
     }
 }
 
@@ -473,8 +489,7 @@ fn user_row(
         {
             if let Some(img) = thumbs.get(&att.id) {
                 bubble_body = bubble_body.child(
-                    el()
-                        .key(format!("att-thumb-{}", att.id))
+                    el().key(format!("att-thumb-{}", att.id))
                         .size(56.0, 56.0)
                         .radius(radius::ROW)
                         .pixels_fit(img.pixels(), rune::SurfaceFit::Fill),
@@ -484,7 +499,11 @@ fn user_row(
         let label = if att.size_bytes == 0 {
             att.filename.clone()
         } else {
-            format!("{} · {}", att.filename, crate::composer::human_bytes(att.size_bytes))
+            format!(
+                "{} · {}",
+                att.filename,
+                crate::composer::human_bytes(att.size_bytes)
+            )
         };
         bubble_body = bubble_body.child(
             row()
@@ -575,11 +594,7 @@ fn user_row(
                         .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
                         .center_y()
                         .on_press(move |st: &mut AppState| st.retry_failed_send(&retry_id))
-                        .child(
-                            text("Tekrar gönder")
-                                .font(ts::LABEL)
-                                .color(theme.danger),
-                        ),
+                        .child(text("Tekrar gönder").font(ts::LABEL).color(theme.danger)),
                 ),
         )
 }
@@ -643,19 +658,24 @@ fn assistant_row(s: &AppState, kit: &Kit, theme: &UiTheme, m: &ChatMsg) -> El {
         .rev()
         .find(|x| x.bot_id == m.bot_id)
         .is_some_and(|x| x.id == m.id);
-    let mut body = col().key(format!("msg-body-{}", m.id)).grow(1.0).min_w(0.0).gap(6.0);
+    let mut body = col()
+        .key(format!("msg-body-{}", m.id))
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(6.0);
     // Segments render in arrival order: a thinking block (thinking text
     // with its following tool calls inside it), then text, then the next
     // thinking block. Tool calls with no preceding thinking render in
     // their own standalone block. Messages built the old way (no segments) reconstruct
     // as tools first, text last.
     let legacy: Vec<MsgSegment>;
-    let segs: &[MsgSegment] = if m.segments.is_empty() && (!m.tools.is_empty() || !m.text.is_empty()) {
-        legacy = legacy_segments(m);
-        &legacy
-    } else {
-        &m.segments
-    };
+    let segs: &[MsgSegment] =
+        if m.segments.is_empty() && (!m.tools.is_empty() || !m.text.is_empty()) {
+            legacy = legacy_segments(m);
+            &legacy
+        } else {
+            &m.segments
+        };
     // Global tool index per segment: tool-row keys count regular calls in
     // arrival order, independent of how blocks group them.
     let mut tool_idx_of: Vec<usize> = vec![usize::MAX; segs.len()];
@@ -697,7 +717,6 @@ fn assistant_row(s: &AppState, kit: &Kit, theme: &UiTheme, m: &ChatMsg) -> El {
             }));
         } else if let Some(tool) = regular_tool_of(&segs[i]) {
             let start = i;
-
 
             let mut tools: Vec<(usize, &ToolLine)> = vec![(i, tool)];
             i += 1;
@@ -789,7 +808,9 @@ fn assistant_row(s: &AppState, kit: &Kit, theme: &UiTheme, m: &ChatMsg) -> El {
         }
     }
     if m.streaming {
-        let ident_fill = s.selected_bot_profile().map(|p| crate::bot_list::bot_identity_pair(p).0)
+        let ident_fill = s
+            .selected_bot_profile()
+            .map(|p| crate::bot_list::bot_identity_pair(p).0)
             .unwrap_or(theme.accent);
         // Sin-alpha pulse on the poll clock (working_dot pattern);
         // avatar motion off pins the bar at a static alpha.
@@ -803,8 +824,7 @@ fn assistant_row(s: &AppState, kit: &Kit, theme: &UiTheme, m: &ChatMsg) -> El {
             .gap(8.0)
             .center_y()
             .child(
-                el()
-                    .w(28.0)
+                el().w(28.0)
                     .h(3.0)
                     .radius(radius::ROW)
                     .fill(with_alpha(ident_fill, alpha.clamp(0.35, 0.95))),
@@ -855,10 +875,7 @@ fn assistant_row(s: &AppState, kit: &Kit, theme: &UiTheme, m: &ChatMsg) -> El {
                 .wrap(),
         );
     }
-    let mut r = row()
-        .key(format!("row-{}", m.id))
-        .w_full()
-        .gap(10.0);
+    let mut r = row().key(format!("row-{}", m.id)).w_full().gap(10.0);
     if let Some(p) = s.selected_bot_profile() {
         // Gutter liveness is the newest *streaming* row of this bot:
         // a finished row landing above it (history shape, replay)
@@ -909,7 +926,14 @@ pub(super) fn thinking_label(
     // Verb tense carries the state (running -> running, done -> ran); the
     // count and the error tally ride after it. The block itself is the
     // collapsed trace, so the one visible line reads like a sentence.
-    let mut label = format!("{arrow} {}", if any_running { "Çalışıyor" } else { "Çalıştı" });
+    let mut label = format!(
+        "{arrow} {}",
+        if any_running {
+            "Çalışıyor"
+        } else {
+            "Çalıştı"
+        }
+    );
     if tool_count > 0 {
         label.push_str(&format!(" · {tool_count} araç"));
     }
@@ -926,7 +950,11 @@ pub(super) fn thinking_accessible(
     any_running: bool,
     error_count: usize,
 ) -> String {
-    let mut label = String::from(if any_running { "Çalışıyor" } else { "Çalıştı" });
+    let mut label = String::from(if any_running {
+        "Çalışıyor"
+    } else {
+        "Çalıştı"
+    });
     if tool_count > 0 {
         label.push_str(&format!(", {tool_count} araç çağrısı"));
     }
@@ -1020,7 +1048,6 @@ pub(super) fn streaming_phase_label(segs: &[MsgSegment]) -> String {
     "Düşünüyor…".to_string()
 }
 
-
 /// The worked-for line: duration only. The calls themselves render in
 /// place inside the assistant segments now, so this row no longer lists
 /// them (that repetition was the wall of cards in the old view).
@@ -1077,7 +1104,6 @@ pub(super) fn synthetic_summary(s: &str) -> Option<String> {
     synthetic_status_text(s)
 }
 
-
 /// Header name for one call: thoughts read as thinking, and a raw
 /// "call_..." id (some runtimes name the call, not the tool) reads as a
 /// generic label instead of an opaque identifier.
@@ -1097,8 +1123,7 @@ pub(super) fn tool_display_name(name: &str) -> String {
 /// webfetch); otherwise the generic label stands.
 pub(super) fn tool_display_name_for(t: &ToolLine) -> String {
     if t.name.starts_with("call_") {
-        let cleaned =
-            synthetic_status_text(&t.target).or_else(|| synthetic_status_text(&t.output));
+        let cleaned = synthetic_status_text(&t.target).or_else(|| synthetic_status_text(&t.output));
         if let Some(head) = cleaned {
             if !head.is_empty() && !head.starts_with("call_") {
                 return head;
@@ -1107,7 +1132,6 @@ pub(super) fn tool_display_name_for(t: &ToolLine) -> String {
     }
     tool_display_name(&t.name)
 }
-
 
 /// The target words shown in a tool-row header: a synthetic target (JSON
 /// or plain form) is cleaned and dropped when it only repeats the shown
@@ -1128,7 +1152,6 @@ fn clean_header_target(t: &ToolLine) -> String {
         None => t.target.clone(),
     }
 }
-
 
 /// Thinking text carried by a segment: a Thinking segment, or a legacy
 /// thought Tool segment (its output is the reasoning text).
@@ -1264,8 +1287,8 @@ fn thinking_block(b: ThinkingBlock<'_>) -> El {
                         open,
                         last_tool,
                     ))
-                        .font(ts::CAPTION)
-                        .color(theme.text_secondary),
+                    .font(ts::CAPTION)
+                    .color(theme.text_secondary),
                 ),
         );
     if open {
@@ -1297,7 +1320,6 @@ fn thinking_block(b: ThinkingBlock<'_>) -> El {
     }
     out
 }
-
 
 /// One labelled detail section (arguments / result) at the mono inset
 /// pattern the timeline already used for raw tool output.
@@ -1356,11 +1378,7 @@ fn tool_row(theme: &UiTheme, msg_id: &str, idx: usize, t: &ToolLine) -> El {
         .center_y()
         .gap(8.0)
         .child(text(status).font(ts::LABEL).color(status_ink))
-        .child(
-            text(display_name)
-                .font(ts::MONO)
-                .color(theme.text),
-        );
+        .child(text(display_name).font(ts::MONO).color(theme.text));
     if !clean_target.is_empty() {
         head = head.child(
             col().grow(1.0).min_w(0.0).child(

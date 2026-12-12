@@ -33,10 +33,14 @@ pub(super) fn log_panel(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .center_y()
                 .child(text("Günlük").font(ts::TITLE).color(theme.text))
                 .child(
-                    text(format!("{} / {} kayıt", filtered.len(), s.plugin_logs.len()))
-                        .font(ts::CAPTION)
-                        .color(theme.text_faint)
-                        .key("plugin-log-count"),
+                    text(format!(
+                        "{} / {} kayıt",
+                        filtered.len(),
+                        s.plugin_logs.len()
+                    ))
+                    .font(ts::CAPTION)
+                    .color(theme.text_faint)
+                    .key("plugin-log-count"),
                 )
                 .child(el().grow(1.0)),
         );
@@ -61,11 +65,18 @@ pub(super) fn log_panel(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .fill(theme.inset);
     for level in PluginLogLevelFilter::ALL {
         let is_active = s.plugin_log_level == level;
-        let fill = if is_active { theme.accent } else { with_alpha(theme.text, 0.0) };
-        let ink = if is_active { theme.accent_fg } else { theme.text_secondary };
+        let fill = if is_active {
+            theme.accent
+        } else {
+            with_alpha(theme.text, 0.0)
+        };
+        let ink = if is_active {
+            theme.accent_fg
+        } else {
+            theme.text_secondary
+        };
         seg = seg.child(
-            el()
-                .key(format!("log-level-{}", level.label()))
+            el().key(format!("log-level-{}", level.label()))
                 .role("button")
                 .label(format!("Düzey filtresi: {}", level.label()))
                 .focusable(true)
@@ -78,16 +89,26 @@ pub(super) fn log_panel(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .token_hover_motion(mot::hover(), mot::hover())
                 .center()
                 .on_press(move |st: &mut AppState| st.plugin_log_level = level)
-                .child(row().gap(6.0).center_y().child(icon(level_icon(level), 14.0).color(ink)).child(text(level.label()).font(ts::LABEL).color(ink))),
+                .child(
+                    row()
+                        .gap(6.0)
+                        .center_y()
+                        .child(icon(level_icon(level), 14.0).color(ink))
+                        .child(text(level.label()).font(ts::LABEL).color(ink)),
+                ),
         );
     }
 
-    let mut filter_row = row().key("plugin-log-filters").w_full().gap(8.0).center_y().child(seg);
+    let mut filter_row = row()
+        .key("plugin-log-filters")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(seg);
     if let Some(pid) = &s.plugin_log_plugin {
         filter_row = filter_row
             .child(
-                el()
-                    .h(28.0)
+                el().h(28.0)
                     .px(10.0)
                     .radius(radius::CARD)
                     .fill(theme.selected_fill)
@@ -174,10 +195,13 @@ pub(super) fn log_panel(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             .padding(4.0);
         if total > 200 {
             list = list.child(
-                text(format!("…{} eski kayıt gizli (en yeni 200 kayıt).", total - 200))
-                    .font(ts::CAPTION)
-                    .color(theme.text_faint)
-                    .key("plugin-log-hidden-note"),
+                text(format!(
+                    "…{} eski kayıt gizli (en yeni 200 kayıt).",
+                    total - 200
+                ))
+                .font(ts::CAPTION)
+                .color(theme.text_faint)
+                .key("plugin-log-hidden-note"),
             );
         }
         for e in shown.iter() {
