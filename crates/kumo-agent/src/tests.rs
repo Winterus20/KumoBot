@@ -3,8 +3,8 @@ use super::*;
 use async_trait::async_trait;
 use kumo_memory::MemoryConfig;
 use kumo_proto::{
-    AcpPreset, ApprovalDecision, ComputerConfig, ComputerMode, CreateBotRequest,
-    DecideApprovalRequest, ProviderConfig, WireProtocol,
+    AcpPreset, ApprovalDecision, ComputerConfig, ComputerMode, ComputerPermissionLevel,
+    CreateBotRequest, DecideApprovalRequest, ProviderConfig, WireProtocol,
 };
 use kumo_provider::{MockProvider, MockTurn, NormalizedUsage};
 use kumo_store::QuotaObservation;
@@ -2086,6 +2086,179 @@ async fn usage_meter_update_replaces_previous_meter_and_keeps_other_updates() {
     );
     // Draining is destructive: the queue is empty for the next request.
     assert!(env.agent.drain_system_updates(&env.bot_id).is_empty());
+}
+
+#[tokio::test]
+async fn surface_tool_without_control_is_fail_closed() {
+    // Faz C §4.2/§7: `ComputerControl: None` -> dürüst ret, araç ilanda
+    // kalır (gizlenmez), sürücüye hiç gidilmez.
+    let env = AgentTestEnv::new("computer_no_control", AgentConfig::default()).await;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    env.agent.set_external_tools(Arc::new(SurfaceExternalTools {
+        calls: calls.clone(),
+    }));
+
+    let mut bot = env.primary_bot.clone();
+    bot.computer = ComputerConfig {
+        mode: ComputerMode::Computer,
+        mcp_servers: vec!["computer-b1".to_string()],
+        ..Default::default()
+    };
+
+    // İlan korunur: allowlist'li sürücü aracı model yüzeyinde görünür.
+    let names: Vec<String> = env
+        .agent
+        .collect_tools_for_bot(&bot)
+        .await
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect();
+    assert!(
+        names.iter().any(|n| n == "mcp__computer-b1__click"),
+        "tool stays advertised while control is unwired: {names:?}"
+    );
+
+    let ctx = TurnContext {
+        bot_id: env.bot_id.clone(),
+        bot: bot.clone(),
+        turn_id: "turn_no_control".into(),
+        delegation_depth: 0,
+        cancel: CancelToken::default(),
+        route_switches: Arc::new(Mutex::new(0)),
+    };
+    let (output, is_error) = env
+        .agent
+        .execute_single_tool(
+            &ctx,
+            &kumo_proto::ToolCallDto {
+                id: "c1".into(),
+                name: "mcp__computer-b1__click".into(),
+                arguments: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(is_error, "unwired control must fail closed: {output}");
+    assert!(
+        output.contains("computer control is not wired in this build"),
+        "honest refusal: {output}"
+    );
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "provider must never be consulted"
+    );
+
+    // Allowlist dışı sürücü aracı (§1.7) aynı yolda reddedilir.
+    let (output, is_error) = env
+        .agent
+        .execute_single_tool(
+            &ctx,
+            &kumo_proto::ToolCallDto {
+                id: "c2".into(),
+                name: "mcp__computer-b1__run_script".into(),
+                arguments: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(is_error, "run_script must be refused: {output}");
+    assert!(
+        output.contains("forbidden") || output.contains("not exposed for computer use"),
+        "{output}"
+    );
+    assert!(calls.lock().unwrap().is_empty(), "still no provider call");
+}
+
+#[tokio::test]
+async fn unwired_and_browser_mode_refusals_precede_any_approval_prompt() {
+    // Küçük #7: Sor/Siki'de önce prompt sonra ret olmamalı — mode ve
+    // wired kontrolleri approval öncesinde (dispatch surface) reddeder.
+    // Onay satırı hiç oluşmazsa ve çağrı beklemeden dönerse sıra doğrudur.
+    let env = AgentTestEnv::new("computer_preflight", AgentConfig::default()).await;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    env.agent.set_external_tools(Arc::new(SurfaceExternalTools {
+        calls: calls.clone(),
+    }));
+    // Kontrol bağlı değil (set_computer_control hiç çağrılmadı).
+
+    async fn call_click(bot: BotProfile, agent: AgentLoop) -> (String, bool) {
+        let ctx = TurnContext {
+            bot_id: bot.id.clone(),
+            bot,
+            turn_id: "turn_preflight".into(),
+            delegation_depth: 0,
+            cancel: CancelToken::default(),
+            route_switches: Arc::new(Mutex::new(0)),
+        };
+        agent
+            .execute_single_tool(
+                &ctx,
+                &kumo_proto::ToolCallDto {
+                    id: "c1".into(),
+                    name: "mcp__computer-b1__click".into(),
+                    arguments: json!({}),
+                },
+            )
+            .await
+            .unwrap()
+    }
+
+    // (a) Computer modu + Sor + unwired: wired ret prompt öncesi.
+    let mut bot = env.primary_bot.clone();
+    bot.computer = ComputerConfig {
+        mode: ComputerMode::Computer,
+        permission_level: ComputerPermissionLevel::Sor,
+        mcp_servers: vec!["computer-b1".to_string()],
+        ..Default::default()
+    };
+    let (output, is_error) = call_click(bot.clone(), env.agent.clone()).await;
+    assert!(is_error, "unwired must fail closed: {output}");
+    assert!(
+        output.contains("computer control is not wired in this build"),
+        "wired refusal before any prompt: {output}"
+    );
+    assert!(
+        env.gate.list(None).await.unwrap().is_empty(),
+        "no approval row may be created for an unwired call"
+    );
+
+    // (b) Browser modu + Siki + unwired: mode ret prompt öncesi (mode metni).
+    bot.computer.mode = ComputerMode::Browser;
+    bot.computer.permission_level = ComputerPermissionLevel::Siki;
+    let (output, is_error) = call_click(bot, env.agent.clone()).await;
+    assert!(is_error, "Browser mode must refuse the driver: {output}");
+    assert!(
+        output.contains("only available in Bilgisayarım/Sanal Makine mode"),
+        "mode refusal before any prompt: {output}"
+    );
+    assert!(
+        env.gate.list(None).await.unwrap().is_empty(),
+        "no approval row may be created for a Browser-mode driver call"
+    );
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "provider must never be consulted"
+    );
+}
+
+#[tokio::test]
+async fn computer_status_block_marks_unwired_control() {
+    // Faz C §4/§7 durum metni: Computer modunda kontrol bağlı değilse
+    // blok bunu dürüstçe söyler; Off/Browser baytları değişmez.
+    let env = AgentTestEnv::new("computer_status_unwired", AgentConfig::default()).await;
+    let mut bot = env.primary_bot.clone();
+    bot.computer = ComputerConfig {
+        mode: ComputerMode::Computer,
+        ..Default::default()
+    };
+    env.agent.push_computer_status_for(&env.bot_id, &bot);
+    let drained = env.agent.drain_system_updates(&env.bot_id);
+    assert!(
+        drained
+            .iter()
+            .any(|block| block.contains("mode=computer") && block.contains("control=unwired")),
+        "unwired control is visible in the block: {drained:?}"
+    );
 }
 
 #[tokio::test]

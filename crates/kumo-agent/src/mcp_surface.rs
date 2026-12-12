@@ -59,8 +59,9 @@ pub(crate) use kumo_proto::{
 };
 use kumo_proto::{
     computer_surface_is_on, forbidden_mcp_tool, is_computer_surface_server,
-    mcp_surface_claim_from_tool_name, mcp_tool_segment_from_tool_name, ComputerConfig,
-    ForbiddenMcpTool, FORBIDDEN_TOOL_UNVERIFIABLE_NAME, MCP_NONASCII_SEGMENT_MARKER,
+    is_model_surface_tool_allowed, mcp_surface_claim_from_tool_name,
+    mcp_tool_segment_from_tool_name, ComputerConfig, ForbiddenMcpTool,
+    FORBIDDEN_TOOL_UNVERIFIABLE_NAME, MCP_NONASCII_SEGMENT_MARKER,
 };
 
 /// Echo a hostile name into a rejection message as **one printable line**.
@@ -217,6 +218,26 @@ pub(crate) fn computer_surface_denial(
     }
     if let Some(server_id) = mcp_server_id_from_tool_name(tool_name) {
         if computer_surface_allowed(computer, server_id) {
+            // Faz C §1.7: a `computer-` driver server only ever shows the
+            // 37-tool model allowlist. `is_model_surface_tool_allowed`
+            // is the single proto source (prefix-guarded: `browser-`
+            // servers return `true` here and keep their B1-wire rules).
+            // Advertise and dispatch share this verdict because
+            // `mcp_tool_advertised` delegates to this fn.
+            if server_id.starts_with("computer-") {
+                if let Some(raw_tool) = mcp_tool_segment_from_tool_name(tool_name) {
+                    if !is_model_surface_tool_allowed(server_id, raw_tool) {
+                        return Some(format!(
+                            "MCP tool '{tool}' on server '{server}' is not exposed for computer use: \
+                             tool '{tool}' is not in the computer tool allowlist \
+                             (tool name '{name}' rejected)",
+                            tool = single_line_echo(raw_tool),
+                            server = single_line_echo(server_id),
+                            name = single_line_echo(tool_name),
+                        ));
+                    }
+                }
+            }
             return None;
         }
         let cause = if computer_surface_is_on(computer.mode) {
@@ -941,5 +962,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn computer_driver_allowlist_gates_advertise_and_dispatch_together() {
+        // Faz C §1.7/§7.2: on an allowlisted `computer-` server only the
+        // 37-tool model allowlist is shown and callable; everything else
+        // (renamed runners included) is hidden and refused — and the
+        // two sides agree by construction (one shared verdict).
+        let cfg = computer(
+            ComputerMode::Computer,
+            &["computer-ccddeeff", "browser-ccddeeff"],
+        );
+        for tool in ["click", "get_window_state", "type_text", "list_windows"] {
+            let fqn = format_mcp_tool_name("computer-ccddeeff", tool);
+            assert!(advertised(&cfg, &fqn), "allowlisted tool shown: {fqn}");
+            assert!(callable(&cfg, &fqn), "allowlisted tool callable: {fqn}");
+        }
+        for tool in [
+            "run_script",
+            "evaluate_script",
+            "clipboard_read",
+            "set_config",
+        ] {
+            let fqn = format_mcp_tool_name("computer-ccddeeff", tool);
+            assert!(
+                !advertised(&cfg, &fqn),
+                "non-allowlisted tool hidden: {fqn}"
+            );
+            let denial = computer_surface_denial(&cfg, &fqn)
+                .unwrap_or_else(|| panic!("{fqn} must be denied"));
+            assert!(
+                denial.contains("not exposed for computer use") || denial.contains("forbidden"),
+                "honest denial for {fqn}: {denial}"
+            );
+            assert!(!denial.contains('\n'), "one line: {denial}");
+        }
+        // §1.7 prefix guard regression: `browser-` tools are NOT squeezed
+        // through the driver allowlist.
+        let fqn = format_mcp_tool_name("browser-ccddeeff", "browser_navigate");
+        assert!(advertised(&cfg, &fqn), "browser surface untouched: {fqn}");
+        assert!(callable(&cfg, &fqn), "browser surface untouched: {fqn}");
+        // Off still hides the driver surface entirely.
+        let off = computer(ComputerMode::Off, &["computer-ccddeeff"]);
+        let fqn = format_mcp_tool_name("computer-ccddeeff", "click");
+        assert!(!advertised(&off, &fqn));
+        assert!(!callable(&off, &fqn));
     }
 }

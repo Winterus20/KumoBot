@@ -1,6 +1,7 @@
 //! Thin agent state-machine loop, streaming, cancellation, loop breaker, and tool dispatch.
 
 mod background;
+pub mod computer_gate;
 mod computer_status;
 mod control;
 mod delegation;
@@ -18,6 +19,7 @@ mod turn_entry;
 mod turn_loop;
 pub mod usage_meter;
 
+pub use computer_gate::ComputerControlPort;
 pub use tools::{
     builtin_tool_defs, resolve_workspace_path, validate_tool_args, validate_tool_args_for,
 };
@@ -241,6 +243,10 @@ pub(crate) struct AgentLoopInner {
     pub(crate) workspace_root: PathBuf,
     pub(crate) config: AgentConfig,
     pub(crate) external_tools: RwLock<Option<Arc<dyn ExternalToolProvider>>>,
+    /// Shared computer-control lock (§4.2): `None` in builds that never
+    /// wired one — computer-surface calls then fail closed (§7) while
+    /// the tools stay advertised.
+    pub(crate) computer_control: RwLock<Option<Arc<dyn ComputerControlPort>>>,
     pub(crate) external_agents: RwLock<Option<ExternalAgentManager>>,
     pub(crate) custom_providers: RwLock<HashMap<String, Arc<dyn ModelProvider>>>,
     pub(crate) system_updates: Mutex<HashMap<String, VecDeque<String>>>,

@@ -1,6 +1,7 @@
 //! AgentLoop construction, external/provider registration, per-bot route and
 //! system-update state, usage-meter refresh, and turn cancellation/status.
 
+use super::computer_gate::ComputerControlPort;
 use super::computer_status::build_computer_status_update;
 use super::reroute::rail_target_for_bot;
 use super::support::{is_computer_block, is_usage_meter_block};
@@ -11,7 +12,7 @@ use kumo_bots::BotManager;
 use kumo_external::ExternalAgentManager;
 use kumo_hooks::PluginManager;
 use kumo_memory::MemoryEngine;
-use kumo_proto::{BotProfile, EventEnvelope, ProviderConfig, ProviderKind};
+use kumo_proto::{BotProfile, ComputerMode, EventEnvelope, ProviderConfig, ProviderKind};
 use kumo_provider::{ExternalToolProvider, ModelProvider};
 use kumo_security::{ApprovalGate, Vault};
 use kumo_store::{Db, QuotaView};
@@ -45,6 +46,7 @@ impl AgentLoop {
                 workspace_root: workspace_root.into(),
                 config,
                 external_tools: RwLock::new(None),
+                computer_control: RwLock::new(None),
                 external_agents: RwLock::new(None),
                 custom_providers: RwLock::new(HashMap::new()),
                 system_updates: Mutex::new(HashMap::new()),
@@ -59,6 +61,35 @@ impl AgentLoop {
         if let Ok(mut guard) = self.inner.external_tools.write() {
             *guard = Some(provider);
         }
+    }
+
+    /// Wires the shared computer-control lock (§4.2). kumod injects the
+    /// single instance also held by server state; a second instance
+    /// would make the park/epoch invariants meaningless.
+    pub fn set_computer_control(&self, control: Arc<dyn ComputerControlPort>) {
+        if let Ok(mut guard) = self.inner.computer_control.write() {
+            *guard = Some(control);
+        }
+    }
+
+    /// The wired computer-control lock, if any (§4.2 `Some` = production
+    /// path; `None` fails computer-surface calls closed at dispatch).
+    pub(crate) fn computer_control(&self) -> Option<Arc<dyn ComputerControlPort>> {
+        self.inner
+            .computer_control
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Queues the hand-back notice (§4.4 step 2) at the message tail:
+    /// control returned to the bot, so the next mutation waits for a
+    /// fresh read. Called by the server's takeover path on `hand_back`.
+    pub fn push_computer_control_returned(&self, bot_id: &str) {
+        self.push_system_update(
+            bot_id,
+            "<system-update type=\"computer\">control returned; re-read state before acting</system-update>",
+        );
     }
 
     pub fn set_external_agents(&self, manager: ExternalAgentManager) {
@@ -177,7 +208,35 @@ impl AgentLoop {
     /// the system-update queue belongs to the chat being driven, and the two
     /// must never be able to diverge (m4).
     pub(crate) fn push_computer_status_for(&self, bot_id: &str, bot: &BotProfile) {
-        let block = build_computer_status_update(&bot.computer);
+        // Live fields ride inside the same block (§4/§7 durum metni):
+        // for Computer/Vm modes the model must see whether the control
+        // lock is wired at all, who holds it, and whether a fresh read
+        // is pending. Browser mode never gains suffix bytes, and an
+        // unwired lock in a test/default build keeps `Off` silent.
+        let block = build_computer_status_update(&bot.computer).map(|block| {
+            let suffix = match bot.computer.mode {
+                ComputerMode::Computer | ComputerMode::Vm => match self.computer_control() {
+                    None => " control=unwired".to_string(),
+                    Some(control) => {
+                        let mut suffix = format!(
+                            " holder={} parked={}",
+                            control.holder(bot_id).as_str(),
+                            control.parked_calls(bot_id)
+                        );
+                        if control.needs_fresh_read(bot_id) {
+                            suffix.push_str(" fresh_read=pending");
+                        }
+                        suffix
+                    }
+                },
+                ComputerMode::Browser | ComputerMode::Off => String::new(),
+            };
+            if suffix.is_empty() {
+                block
+            } else {
+                block.replacen("</system-update>", &format!("{suffix}</system-update>"), 1)
+            }
+        });
         let Ok(mut guard) = self.inner.system_updates.lock() else {
             return;
         };

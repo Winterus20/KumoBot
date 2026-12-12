@@ -338,47 +338,113 @@ impl AgentLoop {
                     // external provider is ever consulted.
                     (denial, true)
                 } else {
-                    // Computer-action approval, after the forbidden/allowlist
-                    // gate above and before the provider is ever consulted:
-                    // a forbidden tool never reaches an approval prompt, a
-                    // denied computer action never reaches the provider, and
-                    // general-purpose servers pass through untouched (the
-                    // gate helper decides by server surface and level).
-                    match self
-                        .require_computer_action_approval(ctx, other, effective_args.clone())
-                        .await?
-                    {
-                        Ok(()) => {
-                            let ext = self
-                                .inner
-                                .external_tools
-                                .read()
-                                .ok()
-                                .and_then(|g| g.clone());
-                            if let Some(provider) = ext {
-                                let name = other.to_string();
-                                let args = effective_args.clone();
-                                let out = tools::with_tool_timeout(
-                                    other,
-                                    self.inner.config.tool_timeout,
-                                    async move {
-                                        let text =
-                                            provider.call_tool(&name, args).await.map_err(|e| {
-                                                format!("external tool '{name}' error: {e}")
-                                            })?;
-                                        Ok(tools::cap_tool_output(
-                                            text,
-                                            tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES,
-                                        ))
-                                    },
-                                )
-                                .await;
-                                split_result(out)
-                            } else {
-                                (format!("unknown tool '{other}'"), true)
+                    // Pre-approval driver refusals, at this dispatch
+                    // surface and before any Sor/Siki prompt: a
+                    // computer-driver call in Browser/Off mode (§7) or
+                    // with unwired control (§4.2) is refused here, so
+                    // the user is never prompted for a call that
+                    // cannot run. Advertise parity is untouched — the
+                    // surface/advertise verdicts above still decide
+                    // visibility exactly as before (an unwired tool
+                    // stays advertised and fails closed here).
+                    let driver_call = super::computer_gate::computer_driver_call(other);
+                    let driver_control = if driver_call.is_some() {
+                        self.computer_control()
+                    } else {
+                        None
+                    };
+                    let preflight_denial = driver_call.as_ref().and_then(|(_, raw_tool)| {
+                        super::computer_gate::computer_driver_preflight_denial(
+                            ctx.bot.computer.mode,
+                            raw_tool,
+                            driver_control.is_some(),
+                        )
+                    });
+                    if let Some(denial) = preflight_denial {
+                        (denial, true)
+                    } else {
+                        // Computer-action approval, after the forbidden/
+                        // allowlist gate above (and the preflight refusals
+                        // just above) and before the provider is ever
+                        // consulted: a forbidden tool never reaches an
+                        // approval prompt, a denied computer action never
+                        // reaches the provider, and general-purpose
+                        // servers pass through untouched (the gate helper
+                        // decides by server surface and level).
+                        match self
+                            .require_computer_action_approval(ctx, other, effective_args.clone())
+                            .await?
+                        {
+                            Ok(()) => {
+                                let ext = self
+                                    .inner
+                                    .external_tools
+                                    .read()
+                                    .ok()
+                                    .and_then(|g| g.clone());
+                                if let Some(provider) = ext {
+                                    if let Some((server_id, raw_tool)) = driver_call {
+                                        // Computer-driver surface (Faz C):
+                                        // park + epoch + taze-okuma +
+                                        // güvenli form + post-state all
+                                        // live in the gate; the approval
+                                        // above already ran (order:
+                                        // forbidden/allowlist -> mode/
+                                        // wired preflight -> approval ->
+                                        // park). The unwired arm stays as
+                                        // a fail-closed backstop (§4.2)
+                                        // even though preflight ran first.
+                                        match driver_control {
+                                            None => (
+                                                super::computer_gate::CONTROL_UNWIRED_REFUSAL
+                                                    .to_string(),
+                                                true,
+                                            ),
+                                            Some(control) => {
+                                                super::computer_gate::execute_computer_tool_call(
+                                                    provider.as_ref(),
+                                                    control.as_ref(),
+                                                    &ctx.cancel,
+                                                    &ctx.bot_id,
+                                                    &tc.id,
+                                                    &server_id,
+                                                    &raw_tool,
+                                                    other,
+                                                    effective_args.clone(),
+                                                    ctx.bot.computer.mode,
+                                                    self.inner.config.tool_timeout,
+                                                )
+                                                .await
+                                            }
+                                        }
+                                    } else {
+                                        let name = other.to_string();
+                                        let args = effective_args.clone();
+                                        let out = tools::with_tool_timeout(
+                                            other,
+                                            self.inner.config.tool_timeout,
+                                            async move {
+                                                let text = provider
+                                                    .call_tool(&name, args)
+                                                    .await
+                                                    .map_err(|e| {
+                                                        format!("external tool '{name}' error: {e}")
+                                                    })?;
+                                                Ok(tools::cap_tool_output(
+                                                    text,
+                                                    tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES,
+                                                ))
+                                            },
+                                        )
+                                        .await;
+                                        split_result(out)
+                                    }
+                                } else {
+                                    (format!("unknown tool '{other}'"), true)
+                                }
                             }
+                            Err(denial) => (denial, true),
                         }
-                        Err(denial) => (denial, true),
                     }
                 }
             }

@@ -52,6 +52,59 @@ pub(crate) fn computer_action_gate(
     }
 }
 
+/// Argument keys whose values are model-typed free text (what would be
+/// typed into a field, submitted as an input, or entered as a secret).
+/// Matched case-insensitively, at any nesting depth of the arguments.
+const COMPUTER_PAYLOAD_MASKED_KEYS: &[&str] = &["text", "value", "input", "password"];
+
+/// F2 (SEC-FINAL): the mask replacing one sensitive value in the
+/// persisted `ComputerAction` approval payload. The key and the value's
+/// character length stay visible (the approval card still shows what
+/// kind of action is being asked about); the value itself never does.
+fn masked_computer_payload_value(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(text) => {
+            serde_json::Value::String(format!("••• (masked length={})", text.chars().count()))
+        }
+        _ => serde_json::Value::String("••• (masked)".to_string()),
+    }
+}
+
+/// Returns `args` with every [`COMPUTER_PAYLOAD_MASKED_KEYS`] value
+/// masked, recursively through nested objects and arrays.
+///
+/// The approval row is durable and broadcast to clients, and it is
+/// written BEFORE the computer gate's form rule runs — so without this
+/// mask, a value the form gate would refuse anyway (e.g. a password
+/// typed into a sensitive field) is still stored verbatim from the
+/// model's arguments. Only the payload copy is masked; the caller
+/// keeps the original arguments for dispatch.
+fn mask_computer_action_arguments(args: &serde_json::Value) -> serde_json::Value {
+    match args {
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.iter()
+                .map(|(key, value)| {
+                    let masked = COMPUTER_PAYLOAD_MASKED_KEYS
+                        .iter()
+                        .any(|sensitive| key.eq_ignore_ascii_case(sensitive));
+                    (
+                        key.clone(),
+                        if masked {
+                            masked_computer_payload_value(value)
+                        } else {
+                            mask_computer_action_arguments(value)
+                        },
+                    )
+                })
+                .collect(),
+        ),
+        serde_json::Value::Array(items) => {
+            serde_json::Value::Array(items.iter().map(mask_computer_action_arguments).collect())
+        }
+        other => other.clone(),
+    }
+}
+
 impl AgentLoop {
     /// Records a durable "allow always" policy so the same action stops prompting.
     pub async fn set_tool_policy(
@@ -188,10 +241,15 @@ impl AgentLoop {
             ComputerActionGate::RequireApproval => {
                 // `server_id` is `Some` here by construction of the verdict.
                 let server_id = server_id.unwrap_or_default();
+                // F2: the payload is persisted on the durable approval row
+                // and broadcast, before the form gate ever runs — sensitive
+                // argument values are masked here so the stored row never
+                // carries raw model-typed text (keys/lengths stay visible
+                // on the approval card).
                 let payload = serde_json::json!({
                     "tool": tool_name,
                     "server": server_id,
-                    "arguments": args,
+                    "arguments": mask_computer_action_arguments(&args),
                 });
                 self.require_tool_approval(
                     ctx,
@@ -520,6 +578,112 @@ mod tests {
                 ComputerActionGate::NotComputerSurface
             );
         }
+    }
+
+    #[test]
+    fn computer_action_payload_masks_sensitive_values_but_keeps_labels() {
+        // F2: the payload copy stored on the durable approval row must
+        // never carry the raw model-typed text, at any depth — while the
+        // keys (card labels) and non-sensitive arguments stay intact.
+        let args = json!({
+            "element_token": "s1:0",
+            "x": 10,
+            "url": "https://example.invalid/form",
+            "text": "hunter2-secret",
+            "value": "typed-value-123",
+            "input": "raw-input-456",
+            "Password": "parola-gizli-789",
+            "nested": { "text": "nested-secret", "label": "keep-me" },
+            "steps": [{ "value": "array-secret" }],
+        });
+
+        let masked = mask_computer_action_arguments(&args);
+        let rendered = masked.to_string();
+        for secret in [
+            "hunter2-secret",
+            "typed-value-123",
+            "raw-input-456",
+            "parola-gizli-789",
+            "nested-secret",
+            "array-secret",
+        ] {
+            assert!(
+                !rendered.contains(secret),
+                "raw value must be masked: {secret}"
+            );
+        }
+        assert!(
+            rendered.contains("•••"),
+            "mask replaces the values: {rendered}"
+        );
+
+        // Labels and lengths stay visible; the mask carries the length.
+        assert_eq!(masked["text"], json!("••• (masked length=14)"));
+        assert!(masked.as_object().unwrap().contains_key("Password"));
+        assert_eq!(masked["nested"]["label"], json!("keep-me"));
+        // Non-sensitive arguments pass through untouched.
+        assert_eq!(masked["element_token"], json!("s1:0"));
+        assert_eq!(masked["x"], json!(10));
+        assert_eq!(masked["url"], json!("https://example.invalid/form"));
+
+        // Non-string sensitive values are masked without echoing them.
+        let masked_number = mask_computer_action_arguments(&json!({ "password": 12345678 }));
+        assert!(
+            !masked_number.to_string().contains("12345678"),
+            "numeric secret never echoes: {masked_number}"
+        );
+
+        // The caller's original arguments are untouched (dispatch keeps them).
+        assert_eq!(args["text"], json!("hunter2-secret"));
+    }
+
+    #[tokio::test]
+    async fn computer_action_approval_row_never_stores_raw_typed_text() {
+        // F2 end to end: at Sor the approval is requested (and denied by
+        // the harness approver) — the durable row the gate persists must
+        // contain the mask, never the typed text, even though the form
+        // gate would only refuse it later, after this row exists.
+        let approve = Arc::new(AtomicBool::new(false));
+        let env = ComputerGateEnv::new("masked_payload", approve).await;
+        let ctx = env.ctx(ComputerPermissionLevel::Sor);
+
+        let result = env
+            .agent
+            .require_computer_action_approval(
+                &ctx,
+                "mcp__browser-b1__browser_navigate",
+                json!({
+                    "text": "hunter2-secret",
+                    "url": "https://example.invalid/form",
+                    "element_token": "s1:0",
+                }),
+            )
+            .await;
+        assert!(
+            matches!(&result, Ok(Err(denied)) if denied.contains("denied")),
+            "harness approver denies: {result:?}"
+        );
+
+        let stored = env.gate.list(None).await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].kind, ApprovalKind::ComputerAction);
+        let rendered = stored[0].payload.to_string();
+        assert!(
+            !rendered.contains("hunter2-secret"),
+            "durable row must not store the raw text: {rendered}"
+        );
+        assert!(
+            rendered.contains("•••"),
+            "the mask is stored instead: {rendered}"
+        );
+        assert!(
+            rendered.contains("text"),
+            "the label stays on the card payload: {rendered}"
+        );
+        assert!(
+            rendered.contains("https://example.invalid/form"),
+            "non-sensitive arguments stay readable: {rendered}"
+        );
     }
 
     struct RecordingTools {
