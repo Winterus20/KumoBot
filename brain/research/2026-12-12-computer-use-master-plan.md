@@ -206,3 +206,21 @@ Faz 0'ın tanılama kalemleri ve Faz A'nın tamamı uygulandı; iki spike koşul
 - Linux Wayland'da host kontrolü bilinçli fail-closed; açılma koşulu real-seat input-safety kanıtıdır, plan dışıdır.
 - Anthropic activation classifier ve OpenAI iç runtime bileşen adları birincil kaynakta doğrulanamadı; bizde karşılığı classifier varsaymak değil, kapı + provenance disiplinidir.
 - Benchmark yüzdeleri koşulludur (adım bütçesi, kod izni, a11y kullanımı); koşulsuz tek sayı iddiası yapılmamalıdır.
+
+---
+
+## Wave 1 (Faz B + riskler) kapandı (2026-12-12)
+
+| Dilim | Hüküm |
+|---|---|
+| B1 + B1-wire + B1-wirefix + 2 | RCE-eşdeğeri araçlar (kapalı küme + kelime-segmenti desen + camelCase) üç yüzeyde yasak; fail-closed keşif; politika imzası v4; native homoglif reddi (nonascii marker); Copilot ComputerAction eşlemesi. Native kapı Faz A'da, ACP/Copilot bağlaması bu wave'de kapandı. |
+| B4 + B4-fix | ComputerAction onay kapısı: Rahat = audit'li otomatik, Sor/Şiki = her eylemde onay; `always` asla yazılmaz (üç katman); ACP explicit-none + sole-always fallback dışlama; tespit sertleştirme (çıplak önek/case/title-verb/yaprak). Sor ≡ Şiki bugün özdeş (dürüst not). |
+| B2 + B2-wire + B2-fix + 2 + fix2 | Kalıcı profil dizini sözleşmesi testli; Real profil uygulandı fail-closed (platform yolu, kilit reddi unix'te/Windows'ta WARN, sessiz izole yok); ikili çözümü (env otoriter `KUMO_PLAYWRIGHT_MCP` + legacy alias WARN → pinli 0.0.87 → MANIFEST'li sibling → PATH; node/Chrome yoksa fail-closed); Playwright kalıcı kurulum `data/tools/playwright-mcp-0.0.87` (MANIFEST.json kalıcı kanıt). |
+| P1 + P1-fix + P1-fix2 + P1-fix3 | Compaction `updated_at` koruması; route provenance parmak izi (ayar-only yazımlar route'u düşürmez; saat geri adımı `!=`); ACP sıfır-spawn `load→resume→new` fallback. |
+| Risk araştırmaları | [cua kapanışı](2026-12-12-computer-use-risk-kapanisi.md) (Store bounded full-trust MSIX PASS, AppContainer ölçülmedi, `list_windows` display kapısı → keşif EnumWindows ile O-8'e, sağlık probu `status` değil izinli call, daemon'u KumoBot başlatır); [iç riskler](2026-12-12-ic-riskler-kapanis-plani.md) (V-R2 düzeltmeleri dahil). |
+
+**Kapı kanıtı:** 1327 workspace test 0 kırık, clippy `-D warnings` temiz, fmt temiz, ts-rs drift yok. Commit `990ee70` (`feat/computer-use`, yerel; push/PR sorusu açık). Dal notu: eşzamanlı oturum `fix/avatar-hop-akiciligi`'nde çalışmış; Wave 1 `feat/computer-use`'a taşındı (commit `fea6cd1` avatar dalında kaldı).
+
+**Kalan riskler:** 7b genel sunucu keşif penceresi (desen katmanı heuristik, kabul edilmiş risk); canlı resume smoke'u yapılmadı (tek kalan saha kanıtı); AppContainer ölçülmedi; çok-monitör testleri yapılmadı. `call_tool` savunması C1'e devredildi.
+
+**Faz C kapıları:** Kontrat [v3.1](2026-12-12-computer-use-faz-c-kontrat.md) — standart tier, tren C2+C4+C3, O-1..O-12. Kapılar B1/B2/B4/P1 merge durumunda; BL2/B1-wire/B4/P1 artık commit'li (`990ee70`). Bkz. [Wave 1 günlüğü](../log/2026-12-12-computer-use-wave1.md).
