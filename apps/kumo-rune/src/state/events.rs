@@ -238,9 +238,20 @@ impl AppState {
             }
             ClientEvent::ProviderTestDone { rail_id, response } => {
                 self.provider_busy.remove(&rail_id);
+                // A live auth failure means the cached catalog probe lied
+                // (signed out behind the daemon's back); reload the
+                // catalog so the card drops back to its login state.
+                let auth_failed = rail_id == "copilot_sdk"
+                    && response
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.to_ascii_lowercase().contains("authenticat"));
                 self.provider_test_status
                     .insert(rail_id.clone(), (response.ok, now_hhmm()));
                 self.provider_test_results.insert(rail_id, response);
+                if auth_failed {
+                    self.refresh_providers();
+                }
                 // The test held the rail busy while the header menu
                 // queued its loads; retry the queue now.
                 if self.header_model_menu_open {
@@ -297,7 +308,16 @@ impl AppState {
                     Some(rail_id) => {
                         self.provider_busy.remove(&rail_id);
                         self.provider_install_jobs.remove(&rail_id);
+                        // Models/test auth failures surface here too: the
+                        // daemon clears its probe cache on them, so reload
+                        // the catalog and let the card fall back to its
+                        // login state (with the sign-in button).
+                        let auth_failed = rail_id == "copilot_sdk"
+                            && message.to_ascii_lowercase().contains("authenticat");
                         self.provider_errors.insert(rail_id, message);
+                        if auth_failed {
+                            self.refresh_providers();
+                        }
                     }
                     None => {
                         self.providers_loading = false;

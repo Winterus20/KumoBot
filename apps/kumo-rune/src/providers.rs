@@ -532,6 +532,25 @@ fn setup_section(
                     })
                     .build(kit),
                 );
+            // Copilot keeps a sign-in affordance even while Ready: the
+            // auth probes are cached, so a sign-out done elsewhere
+            // (`gh auth logout`) only surfaces on the next live call —
+            // and re-login must be reachable from here, not just from
+            // the DeviceSignIn state the card may never re-enter.
+            if entry.id == "copilot_sdk" && !pending {
+                primary = primary.child(
+                    Button::new("Tekrar giriş yap")
+                        .variant(ButtonVariant::Ghost)
+                        .disabled(disabled)
+                        .on_press({
+                            let rail_id = rail_id.clone();
+                            move |st: &mut AppState| {
+                                st.request_provider_login(&rail_id, ProviderLoginAction::Start)
+                            }
+                        })
+                        .build(kit),
+                );
+            }
             let manual_update =
                 show_update && entry.install_kind == Some(ProviderInstallKind::ManualOnly);
             if show_update && !manual_update {
@@ -557,6 +576,11 @@ fn setup_section(
                 .w_full()
                 .gap(8.0)
                 .child(primary);
+            // A re-login started from the Ready card lands in the same
+            // pending panel the DeviceSignIn state uses.
+            if pending {
+                out = out.child(pending_login(s, kit, theme, entry, disabled));
+            }
             // A manual-only update has nothing to press: show its
             // command instead (same honest fallback as install).
             if manual_update {
@@ -652,6 +676,18 @@ fn setup_section(
                             }
                         })
                         .build(kit),
+                );
+                out = out.child(
+                    text(
+                        if entry.setup_step == ProviderSetupStep::PasteOAuthCode {
+                            "Tarayıcıda girişinizi tamamlayın; istenirse kod buraya yapıştırılır."
+                        } else {
+                            "Sonraki adımda tarayıcı adresi ve tek kullanımlık kod burada belirir; onayınız otomatik algılanır."
+                        },
+                    )
+                    .font(ts::LABEL)
+                    .color(theme.text_secondary)
+                    .wrap(),
                 );
                 if entry.setup_step == ProviderSetupStep::PasteOAuthCode
                     && s.provider_code_target.as_deref() != Some(entry.id.as_str())

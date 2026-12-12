@@ -348,7 +348,13 @@ pub async fn list_provider_models(
                 .external_agents
                 .list_copilot_models()
                 .await
-                .map_err(|e| provider_setup_error(e.to_string()))?;
+                .map_err(|e| {
+                    let message = e.to_string();
+                    if is_auth_failure(&message) {
+                        kumo_provider::auth_probe::clear_probe_cache();
+                    }
+                    provider_setup_error(message)
+                })?;
             Ok(Json(models))
         }
         ProviderKind::Anthropic => {
@@ -458,9 +464,27 @@ pub async fn test_provider(
         }
         ProviderKind::CopilotSdk => {
             let resp = state.external_agents.test_copilot().await;
+            if resp
+                .error
+                .as_deref()
+                .is_some_and(is_auth_failure)
+            {
+                kumo_provider::auth_probe::clear_probe_cache();
+            }
             Ok(Json(resp))
         }
     }
+}
+
+/// Whether a provider error means "the account fell out of sign-in" (the
+/// Copilot SDK answers `Not authenticated. Please authenticate first.`).
+/// The catalog's auth probes are cached for minutes, so a sign-out that
+/// happens behind the daemon's back (e.g. `gh auth logout` in a terminal)
+/// keeps the card reading "Ready" until something clears the cache; the
+/// first hard auth failure from a live call is that something.
+fn is_auth_failure(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("not authenticated") || lower.contains("please authenticate")
 }
 
 /// Keep only free models (the no-credentials OpenCode list shape).
@@ -544,6 +568,16 @@ mod tests {
         merge_acp_model_probe(&mut models, model("free-text", &["high"]));
         assert_eq!(models.len(), 2);
         assert_eq!(models[1].id, "free-text");
+    }
+
+    #[test]
+    fn auth_failure_detection_matches_sdk_wording() {
+        assert!(is_auth_failure(
+            "Copilot list_models failed: RPC error -32603: Request models.list failed with message: Not authenticated. Please authenticate first."
+        ));
+        assert!(is_auth_failure("NOT AUTHENTICATED"));
+        assert!(!is_auth_failure("connection refused"));
+        assert!(!is_auth_failure(""));
     }
 
     #[test]
