@@ -53,8 +53,8 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. **Oturum başında tam m
 <!-- BEGIN GENERATED:research -->
 - [research/README.md](research/README.md) — araştırma standardı ve kök docs/ köprüsü; tam harita ve docs listesi orada.
 Toplam 81 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
-- [Faz C Kontratı](research/2026-12-12-computer-use-faz-c-kontrat.md)
 - [Computer Use Master Planı](research/2026-12-12-computer-use-master-plan.md)
+- [Faz C Kontratı](research/2026-12-12-computer-use-faz-c-kontrat.md)
 - [R1 — Açık risk ölçümleri: cua-driver kaynaklı riskler](research/2026-12-12-computer-use-risk-kapanisi.md)
 - [R2 — İç Risklerin Kapanış Planı](research/2026-12-12-ic-riskler-kapanis-plani.md)
 - [Araştırma: Genel Tarama — Rakip Durumu ve "Alabileceklerimiz" (2026-12-12)](research/2026-12-12-genel-tarama-rakip-onerileri.md)
@@ -70,7 +70,8 @@ Toplam 81 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 189 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 190 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-12** — [2026-12-12 — Computer Use Wave 2 (Faz C, standard tier)](log/2026-12-12-computer-use-faz-c.md)
 - **2026-12-12** — [2026-12-12 — Computer Use Wave 1 (Faz B kalıntıları + risk düzeltmeleri)](log/2026-12-12-computer-use-wave1.md)
 - **2026-12-12** — [2026-12-12 — Computer Use uygulaması (Faz 0 kapanışı + Faz A)](log/2026-12-12-computer-use-uygulama.md)
 - **2026-12-12** — [2026-12-12 — CLI kaldırma, izole profil, token çipi](log/2026-12-12-kaldirma-izolasyon-token-cipi.md)
@@ -85,7 +86,6 @@ Toplam 189 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-12** — [2026-12-12 — OpenCode model seçiminde düşünme seviyesi yoklaması (probe)](log/2026-12-12-opencode-seviye-yoklamasi.md)
 - **2026-12-12** — [2026-12-12 — Model seçimi sonrası menüyü açık tut (düşünme seviyesi akışı)](log/2026-12-12-model-seviyesi-acik-menu.md)
 - **2026-12-12** — [2026-12-12 — Copilot SDK model listesi: HTTP katalog önce, SDK yedek + TTL önbelleği](log/2026-12-12-copilot-model-listesi-hizi.md)
-- **2026-12-12** — [2026-12-12 — Model listeleri: disk önbelleği + açılışta arka plan ön-yüklemesi](log/2026-12-12-model-listesi-onbellegi.md)
 <!-- END GENERATED:log -->
 
 ---

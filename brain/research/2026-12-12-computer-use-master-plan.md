@@ -224,3 +224,43 @@ Faz 0'ın tanılama kalemleri ve Faz A'nın tamamı uygulandı; iki spike koşul
 **Kalan riskler:** 7b genel sunucu keşif penceresi (desen katmanı heuristik, kabul edilmiş risk); canlı resume smoke'u yapılmadı (tek kalan saha kanıtı); AppContainer ölçülmedi; çok-monitör testleri yapılmadı. `call_tool` savunması C1'e devredildi.
 
 **Faz C kapıları:** Kontrat [v3.1](2026-12-12-computer-use-faz-c-kontrat.md) — standart tier, tren C2+C4+C3, O-1..O-12. Kapılar B1/B2/B4/P1 merge durumunda; BL2/B1-wire/B4/P1 artık commit'li (`990ee70`). Bkz. [Wave 1 günlüğü](../log/2026-12-12-computer-use-wave1.md).
+
+---
+
+## Faz C (Wave 2) — standard tier (2026-12-12)
+
+Kontrat [v3.1](2026-12-12-computer-use-faz-c-kontrat.md) standard tier olarak uygulandı; tren C2 + C4 + C3 üzerine C1 köprüsüdür (O-1..O-12). **Kapı kanıtı:** 1503 passed, 0 failed, 4 ignored (workspace); clippy `-D warnings` temiz, fmt temiz; ts-rs drift: `EventKind.ts` + `index.ts` modified, 18 yeni `Computer*.ts` (hepsi C2 `fcbcfac`'de). Kod commit'leri: C1 `1df0ce3`, C2 `fcbcfac`, C3 `61eb299`, C4 `396d937` (`feat/computer-use`, yerel). Ayrıntı [Wave 2 günlüğünde](../log/2026-12-12-computer-use-faz-c.md).
+
+### Dilim tablosu
+
+| Dilim | Hüküm |
+|---|---|
+| **C1 — cua-driver köprüsü** | `computer-<8>` kimliği; daemon RAII (serve + shim); izole home üçlü env; sürücü çözümleme env → pinned → PATH (sürüm aralığı dışı fail-closed); `probe_daemon` call probu; trait borusu (`call_tool_payload` + `structured_json`); `allowlist ∩ forbidden = ∅`; kayıt denetimi **WARN + default-deny** (§1.7 sapması kabul edildi); manager son kapısı; `roots` yok. |
+| **C2 — proto / uçlar / oturum** (+ fix, fix2) | Proto tipleri ( `ComputerConfig` değişmedi), kilit, 6 uç, oturum yöneticisi, tek örnek bootstrap, istemci bayt yolu. C2-fix: hedef zinciri (gözlem → sync → DTO), Browser teardown, start/frame kilitleri, tek deadline. C2-fix2: claim-çalma düzeltmesi vb. — hüküm kapı koşusuyla verildi (1503 passed, 0 failed, 4 ignored). |
+| **C4 — kapı + post-state** (+ fix, fix2) | Kapı sırası, park + epoch; post-state üç sınıf (`snapshot_id` kıstas değil); güvenli form pre-ağaç + `is_password`; masaüstü taze-okuma (`note_desktop_ok`). |
+| **C3 — Devral / Esc / kare** (+ fix, fix2) | Devral toggle alt-orta; Esc = Durdur; kare poll 3/10 sn dürüst tazelik; single-flight; pending yönü. |
+| **O-11 — izole kurulum** | UAC'siz izole kurulum/kaldırma **PASS**. Stok installer tüm daemon'ları öldürür riski → guard'lı akış şart. |
+
+### Probe hükümleri
+
+| Probe | Hüküm |
+|---|---|
+| Oturum içi masaüstü (C1) | Çalışıyor — izole home + serve/shim ile oturum içi masaüstüne bağlanıldı, çağrı trait borusundan geçti. |
+| `--direct` | **Kısmi:** arka plan tıklama ölçülmedi; üretim yolu serve + shim'de kaldı. Ölçülmeden --direct iddiası kurulmaz. |
+| `version_check` (üçlü env) | İzole eve bakıldı; **belirleyici değişken doğrulanmadı** (O-6 açık). |
+| Allowlist → 409 eşlemesi | Sahte-driver fixture'ı olmadığı için uçtan uca **testsiz** — dürüstlük notu olarak kalır; kapanış iddiası kurulmaz. |
+
+### Kalan riskler
+
+- Kapı kapandı: 1503 passed, 0 failed, 4 ignored (workspace); clippy `-D warnings` temiz, fmt temiz; C2-fix2 hükmü kapı koşusuna dahil.
+- Allowlist → 409 e2e kanıtı yok (fixture eksik).
+- `--direct` arka plan tıklama ölçülmedi.
+- O-6 probe belirsizliği (version_check belirleyici env) ve O-12 pid kanalı açık.
+- Çok monitör / AppContainer test edilmedi.
+- Stok installer riski: guard'lı akış olmadan izole kurulum/kaldırma yapılmaz.
+
+### Faz D'ye notlar
+
+- Wave 3 = Faz D (bot başına konteyner + görsel girdi yolu) ve canlı smoke; Faz C kapısı yeşil olmadan başlanmaz.
+- Kapı sonrası işleri tamamlandı: bu bölümdeki yer-tutucu satırlar patch'lendi, kod commit'leri atıldı (`1df0ce3`/`fcbcfac`/`61eb299`/`396d937`), `state.md` Wave 2 satırı kapandı işaretlendi.
+- Faz D tasarımında devralınacak dersler: yorum vaadi testle kilitlenir (C4 taze-okuma), fast-path denetimi atlayamaz (C1 kayıt denetimi), aynı generation ile claim çalınmaz (C2-fix2) — bkz. [lessons.md](../lessons.md) 2026-12-12 maddeleri.
