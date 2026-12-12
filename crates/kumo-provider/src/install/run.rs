@@ -250,6 +250,26 @@ pub(crate) async fn run_install_streaming(
 /// the installer exited cleanly or the version actually moved. The recipe
 /// rerun update path (no self-upgrade command) needs the same proof as the
 /// self-upgrade path; without it a crashed installer reported success.
+/// Subcommand arguments of a spec's self-update display command
+/// (`"opencode upgrade"` -> `["upgrade"]`, `"agy update"` -> `["update"]`).
+/// The first token is the binary name the display string was written with;
+/// the detected binary path replaces it at spawn time. A missing or
+/// argument-less command falls back to the historical `"upgrade"`.
+pub(crate) fn upgrade_args(command: Option<&str>) -> Vec<String> {
+    let fallback = || vec!["upgrade".to_string()];
+    let Some(command) = command else {
+        return fallback();
+    };
+    let mut tokens = command.split_whitespace();
+    let _ = tokens.next();
+    let args: Vec<String> = tokens.map(str::to_string).collect();
+    if args.is_empty() {
+        fallback()
+    } else {
+        args
+    }
+}
+
 pub(crate) fn run_confirmed(
     is_update: bool,
     had_existing: bool,
@@ -347,11 +367,14 @@ async fn build_command(
 ) -> Result<PreparedCommand, RunFailure> {
     if use_upgrade {
         // The binary auto-detects its own install method, so no
-        // package-manager knowledge is needed here.
+        // package-manager knowledge is needed here. The subcommand comes
+        // from the spec's own upgrade command (`opencode upgrade`,
+        // `agy update`) — it differs per CLI and must not be assumed.
         let binary = existing.as_deref().expect("upgrade requires a binary");
-        let display = format!("{} upgrade", binary.display());
+        let args = upgrade_args(spec.upgrade_command.as_deref());
+        let display = format!("{} {}", binary.display(), args.join(" "));
         let mut cmd = Command::new(binary);
-        cmd.arg("upgrade")
+        cmd.args(&args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

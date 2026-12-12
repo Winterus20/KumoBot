@@ -65,6 +65,17 @@
     }
 
     #[test]
+    fn upgrade_args_come_from_the_spec_command() {
+        // Each CLI names its self-update differently; hardcoding `upgrade`
+        // ran `agy upgrade`, which agy rejects as an unexpected argument.
+        assert_eq!(upgrade_args(Some("opencode upgrade")).join(" "), "upgrade");
+        assert_eq!(upgrade_args(Some("agy update")).join(" "), "update");
+        assert_eq!(upgrade_args(None).join(" "), "upgrade");
+        assert_eq!(upgrade_args(Some("agy")).join(" "), "upgrade");
+        assert_eq!(upgrade_args(Some("")).join(" "), "upgrade");
+    }
+
+    #[test]
     fn version_is_newer_compares_numeric_components() {
         assert!(version_is_newer("2.4.5", "2.4.6"));
         assert!(!version_is_newer("2.4.6", "2.4.6"));
