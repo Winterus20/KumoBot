@@ -2,7 +2,7 @@
 
 > **Canlı snapshot.** Bu dosya yalnız güncel durumu taşır; bütçe **≤20 KB**. Tarihli kayıtlar [archive/state-history-2026-12.md](archive/state-history-2026-12.md) ve [log/](log/) altındadır; buraya changelog maddesi eklenmez. Ayrıntı ilgili günlüğe yazılır, buradaki satır güncellenir.
 
-**Son güncelleme:** 2026-12-12 (PR #25 merge + `v0.1.0-pre-alpha.8` yayımlandı; bkz. [günlük](log/2026-12-12-github-kapanis.md))
+**Son güncelleme:** 2026-12-12 (branch durumu canlıda yeniden doğrulandı: yalnız `main`, açık PR yok; bkz. [günlük](log/2026-12-12-branch-durumu-yeniden-dogrulama.md))
 
 ## Aktif Faz
 
@@ -30,6 +30,7 @@
 
 ## Son Oturum Bağlantısı
 
+- [2026-12-12 — Branch durumu yeniden doğrulandı](log/2026-12-12-branch-durumu-yeniden-dogrulama.md): "açık PR/dal" özetinin bayat olduğu canlıda doğrulandı; düzeltme zaten `94289dd` ile uygulanmış (PR #24 kapalı, #23/#25 merged, uzakta yalnız `main`, yerelde yalnız `main`). Kalan tek iş: `_tmp-test.md` silme kararı kullanıcıda.
 - [2026-12-12 — Branch birleşme durumu netleştirildi](log/2026-12-12-branch-birlesme.md): PR #24 içeriği #25 squash ile `main`'de evrilmiş hâliyle mevcut olduğundan PR superseded olarak kapatıldı (açık hâli CONFLICTING'ti; literal merge kalibrasyonu geriletirdi); uzak dal silindi, yerel 5 eski dal temizlendi. Uzakta yalnız `main`, açık PR yok.
 - [2026-12-12 — GitHub kapanışı: PR #25 merge + pre-alpha.8](log/2026-12-12-github-kapanis.md): `feat/sol-panel-rail` (64 commit) push edildi, PR #25 squash auto-merge ile `b0d3a0a` olarak merge oldu; ilk CI Linux E0308 (`44cdeb8` fix), ikinci koşu tamamen yeşil; anotasyonlu `v0.1.0-pre-alpha.8` tag + pre-release yayımlandı. Akıcılık ölçüm kolu bu oturumda bırakıldı (kullanıcı başka sohbette çözdüğünü bildirdi); yarım ölçüm değişiklikleri ayıklandı.
 - [2026-12-12 — Akıcılık düzeltmesi uygulandı](log/2026-12-12-akicilik-duzeltmesi.md): tekerlek FastStart yayına geçti; sağ panel yerleşimi artık tek `mot::panel()` yayından sürülüyor (gate izinde kenar aralığı −6,8/+16,7 pt → 0,00 pt; kare CPU p95 6,11 → 4,66 ms, bütçe aşan kare 7 → 2); poll yolundan bot klonu + fotoğraf url kopyası + gövde JSON tekrar ayrıştırması kaldırıldı. nextest 181/181 + clippy temiz. Görsel his (tekerlek/panel) kullanıcı onayı bekliyor; uzun sohbet kaydırma maliyeti için sıradaki iş canlı frame-profile + release karşılaştırması.
