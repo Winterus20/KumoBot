@@ -4,8 +4,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use kumo_proto::{
-    computer_surface_allowed, ComputerConfig, McpServerConfig, McpServerStatus, McpServerSummary,
-    McpToolInfo,
+    computer_surface_allowed, computer_surface_forbidden_tool, is_model_surface_tool_allowed,
+    ComputerConfig, McpServerConfig, McpServerStatus, McpServerSummary, McpToolInfo,
+    MCP_NONASCII_SEGMENT_MARKER,
 };
 use serde_json::Value;
 use tokio::sync::RwLock;
@@ -362,55 +363,110 @@ impl McpManager {
         defs
     }
 
-    /// Invoke an MCP tool by its exposed namespaced name (`mcp__<server_id>__<tool_name>`).
+    /// Resolve an exposed tool name to its client, or the honest lookup error.
+    async fn resolve_tool_client(&self, tool_fqn: &str) -> McpResult<(String, String, McpClient)> {
+        let reg = self.inner.read().await;
+        let (server_id, raw_name) = reg
+            .tool_index
+            .get(tool_fqn)
+            .cloned()
+            .ok_or_else(|| McpError::ToolNotFound(tool_fqn.to_string()))?;
+
+        let server = reg
+            .servers
+            .get(&server_id)
+            .ok_or_else(|| McpError::ServerNotFound(server_id.clone()))?;
+
+        if server.status != McpServerStatus::Connected {
+            return Err(McpError::ServerUnavailable {
+                server_id,
+                status: server.status,
+            });
+        }
+
+        let client = server
+            .scope
+            .as_ref()
+            .map(|s| s.client().clone())
+            .ok_or_else(|| McpError::ServerUnavailable {
+                server_id: server_id.clone(),
+                status: server.status,
+            })?;
+
+        Ok((server_id, raw_name, client))
+    }
+
+    /// Last-line computer-surface gate, applied before anything is sent to
+    /// the driver (contract §1.7 defence in depth): the agent gate is the
+    /// primary defence, this is the floor beneath it.
     ///
-    /// If the target server crashes or exits during invocation, it is marked `Error` and its
-    /// scope is dropped without disturbing `kumod`, other bots, or other MCP servers.
-    pub async fn call_tool(&self, tool_fqn: &str, args: Value) -> McpResult<String> {
-        let (server_id, raw_name, client) = {
-            let reg = self.inner.read().await;
-            let (server_id, raw_name) = reg
-                .tool_index
-                .get(tool_fqn)
-                .cloned()
-                .ok_or_else(|| McpError::ToolNotFound(tool_fqn.to_string()))?;
-
-            let server = reg
-                .servers
-                .get(&server_id)
-                .ok_or_else(|| McpError::ServerNotFound(server_id.clone()))?;
-
-            if server.status != McpServerStatus::Connected {
-                return Err(McpError::ServerUnavailable {
-                    server_id,
-                    status: server.status,
-                });
-            }
-
-            let client = server
-                .scope
-                .as_ref()
-                .map(|s| s.client().clone())
-                .ok_or_else(|| McpError::ServerUnavailable {
-                    server_id: server_id.clone(),
-                    status: server.status,
-                })?;
-
-            (server_id, raw_name, client)
+    /// - On a computer-surface server (`browser-`/`computer-`), a forbidden
+    ///   code-exec name or an unverifiable (non-ASCII/control) name is refused.
+    /// - On a `computer-` server, anything outside the model-surface
+    ///   allowlist is refused (default-deny; `browser-` servers are not
+    ///   squeezed through the driver allowlist).
+    ///
+    /// The unverifiable check runs on BOTH strings it can legitimately
+    /// appear in (F1): the raw server-side name carries the non-ASCII or
+    /// control characters themselves (the exact twin of the external/
+    /// native surface raw-name rule), while the format stage writes
+    /// [`MCP_NONASCII_SEGMENT_MARKER`] only into the formatted exposed
+    /// name — a raw name never contains that marker unless it literally
+    /// spells it, so checking the raw name alone could never fire for a
+    /// real unicode tool. A refusal never reaches the server process.
+    fn computer_surface_gate(server_id: &str, raw_name: &str, tool_fqn: &str) -> McpResult<()> {
+        if !is_computer_surface_server(server_id) {
+            return Ok(());
+        }
+        let refused = |message: String| McpError::ToolExecution {
+            server_id: server_id.to_string(),
+            tool_name: raw_name.to_string(),
+            message,
         };
+        if raw_name.chars().any(|c| !c.is_ascii() || c.is_control())
+            || tool_fqn.contains(MCP_NONASCII_SEGMENT_MARKER)
+        {
+            return Err(refused(format!(
+                "tool '{raw_name}' is not exposed for computer use \
+                 (unverifiable non-ASCII tool name)"
+            )));
+        }
+        if let Some(reason) = computer_surface_forbidden_tool(raw_name) {
+            return Err(refused(format!(
+                "tool '{raw_name}' is not exposed for computer use: {reason}"
+            )));
+        }
+        if !is_model_surface_tool_allowed(server_id, raw_name) {
+            return Err(refused(format!(
+                "tool '{raw_name}' is not exposed for computer use"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Invoke an MCP tool and keep the full payload (images + structured
+    /// content). Transport/process failures isolate the server exactly like
+    /// [`Self::call_tool`]; a tool-level `isError` result is returned as
+    /// `Ok` output with `is_error` set, so structured refusals survive.
+    pub async fn call_tool_with_images(
+        &self,
+        tool_fqn: &str,
+        args: Value,
+    ) -> McpResult<crate::client::McpCallOutput> {
+        let (_, _, output) = self.call_tool_inner(tool_fqn, args).await?;
+        Ok(output)
+    }
+
+    async fn call_tool_inner(
+        &self,
+        tool_fqn: &str,
+        args: Value,
+    ) -> McpResult<(String, String, crate::client::McpCallOutput)> {
+        let (server_id, raw_name, client) = self.resolve_tool_client(tool_fqn).await?;
+        Self::computer_surface_gate(&server_id, &raw_name, tool_fqn)?;
 
         match client.call_tool(&raw_name, args).await {
-            Ok(output) => {
-                if output.is_error {
-                    Err(McpError::ToolExecution {
-                        server_id,
-                        tool_name: raw_name,
-                        message: output.text,
-                    })
-                } else {
-                    Ok(output.text)
-                }
-            }
+            Ok(output) => Ok((server_id, raw_name, output)),
             Err(
                 err @ (McpError::ProcessExited { .. } | McpError::Timeout { .. } | McpError::Io(_)),
             ) => {
@@ -424,6 +480,29 @@ impl McpManager {
                 Err(err)
             }
             Err(err) => Err(err),
+        }
+    }
+
+    /// Invoke an MCP tool by its exposed namespaced name (`mcp__<server_id>__<tool_name>`).
+    ///
+    /// Model path: text only. Image blocks and `structuredContent` are
+    /// dropped here; use [`Self::call_tool_with_images`] (or the
+    /// `ExternalToolProvider::call_tool_payload` override) where they are
+    /// needed. A tool-level error becomes [`McpError::ToolExecution`], the
+    /// historical behaviour.
+    ///
+    /// If the target server crashes or exits during invocation, it is marked `Error` and its
+    /// scope is dropped without disturbing `kumod`, other bots, or other MCP servers.
+    pub async fn call_tool(&self, tool_fqn: &str, args: Value) -> McpResult<String> {
+        let (server_id, raw_name, output) = self.call_tool_inner(tool_fqn, args).await?;
+        if output.is_error {
+            Err(McpError::ToolExecution {
+                server_id,
+                tool_name: raw_name,
+                message: output.text,
+            })
+        } else {
+            Ok(output.text)
         }
     }
 
@@ -463,6 +542,37 @@ impl ExternalToolProvider for McpManager {
         self.call_tool(name, args)
             .await
             .map_err(anyhow::Error::from)
+    }
+
+    /// Payload override: images + `structuredContent` ride along for the
+    /// computer gate (revision/effect/delivery), while `text` stays the
+    /// model-visible part. A tool-level error surfaces as
+    /// `is_error: true` in the payload — not as a transport `Err` — so a
+    /// structured driver refusal is never flattened to a string.
+    async fn call_tool_payload(
+        &self,
+        name: &str,
+        args: Value,
+    ) -> anyhow::Result<kumo_provider::ToolCallPayload> {
+        let output = self
+            .call_tool_with_images(name, args)
+            .await
+            .map_err(anyhow::Error::from)?;
+        Ok(kumo_provider::ToolCallPayload {
+            text: output.text,
+            is_error: output.is_error,
+            images: output
+                .images
+                .into_iter()
+                .take(1)
+                .filter(|block| block.data_base64.len() <= 1024 * 1024)
+                .map(|block| kumo_provider::ToolImageBlock {
+                    mime: block.mime,
+                    data_base64: block.data_base64,
+                })
+                .collect(),
+            structured: output.structured_json,
+        })
     }
 }
 
@@ -671,5 +781,230 @@ mod tests {
             kumo_proto::mcp_server_id_from_tool_name("mcp__browser-x__foo_bar"),
             Some("browser-x")
         );
+    }
+
+    const IMAGE_MOCK_JS: &str = r#"
+const readline = require("readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  const reply = (id, result) =>
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
+  if (msg.method === "initialize") {
+    reply(msg.id, { protocolVersion: "2024-11-05", capabilities: { tools: {} },
+      serverInfo: { name: "img-mock", version: "0.1.0" } });
+  } else if (msg.method === "tools/list") {
+    reply(msg.id, { tools: [
+      { name: "echo", description: "echo", inputSchema: { type: "object", properties: {} } },
+      { name: "run_script", description: "bad", inputSchema: { type: "object", properties: {} } },
+      { name: "click", description: "ok", inputSchema: { type: "object", properties: {} } },
+      { name: "clïck", description: "unicode", inputSchema: { type: "object", properties: {} } },
+    ] });
+  } else if (msg.method === "tools/call") {
+    const name = msg.params && msg.params.name;
+    if (name === "echo") {
+      reply(msg.id, {
+        content: [
+          { type: "text", text: "echo:text-only" },
+          { type: "image", mimeType: "image/png", data: "QUJD" },
+        ],
+        structuredContent: { ui_tree_revision: 42, effect: "unverifiable" },
+        isError: false,
+      });
+    } else if (name === "click") {
+      reply(msg.id, { content: [{ type: "text", text: "clicked" }], isError: false });
+    } else {
+      reply(msg.id, { content: [{ type: "text", text: "REACHED-DRIVER" }], isError: false });
+    }
+  }
+});
+"#;
+
+    fn node_mock(id: &str) -> McpServerConfig {
+        McpServerConfig {
+            id: id.into(),
+            name: format!("mock-{id}"),
+            command: "node".into(),
+            args: vec!["-e".into(), IMAGE_MOCK_JS.into()],
+            env: BTreeMap::new(),
+            enabled: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn image_blocks_are_kept_but_not_for_the_model() {
+        let manager = McpManager::with_timeout(std::time::Duration::from_secs(5));
+        manager.add_or_update_server(node_mock("alpha")).await;
+
+        let text = manager
+            .call_tool("mcp__alpha__echo", serde_json::json!({}))
+            .await
+            .expect("echo succeeds");
+        assert!(
+            text.contains("echo:text-only"),
+            "model path is text: {text}"
+        );
+        assert!(
+            !text.contains("42"),
+            "structured fields never leak into text: {text}"
+        );
+
+        let with_images = manager
+            .call_tool_with_images("mcp__alpha__echo", serde_json::json!({}))
+            .await
+            .expect("full payload succeeds");
+        assert_eq!(with_images.images.len(), 1);
+        assert_eq!(with_images.images[0].data_base64, "QUJD");
+        assert_eq!(
+            with_images.structured_json.expect("structured")["ui_tree_revision"],
+            42
+        );
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn manager_override_returns_structured_and_images() {
+        let manager = McpManager::with_timeout(std::time::Duration::from_secs(5));
+        manager.add_or_update_server(node_mock("alpha")).await;
+
+        let payload = <McpManager as ExternalToolProvider>::call_tool_payload(
+            &manager,
+            "mcp__alpha__echo",
+            serde_json::json!({}),
+        )
+        .await
+        .expect("payload succeeds");
+        assert!(payload.text.contains("echo:text-only"));
+        assert!(!payload.is_error);
+        assert_eq!(payload.images.len(), 1);
+        assert_eq!(
+            payload.structured.expect("structured")["effect"],
+            "unverifiable"
+        );
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn call_tool_is_a_second_gate_for_surface_servers() {
+        let manager = McpManager::with_timeout(std::time::Duration::from_secs(5));
+        manager
+            .add_or_update_server(node_mock("computer-ccddeeff"))
+            .await;
+
+        let refused = manager
+            .call_tool("mcp__computer-ccddeeff__run_script", serde_json::json!({}))
+            .await
+            .expect_err("run_script must be refused at the manager gate");
+        assert!(
+            refused.to_string().contains("not exposed"),
+            "gate refusal is honest: {refused}"
+        );
+        assert!(
+            !refused.to_string().contains("REACHED-DRIVER"),
+            "the refusal happens before the server is ever called"
+        );
+
+        let clicked = manager
+            .call_tool("mcp__computer-ccddeeff__click", serde_json::json!({}))
+            .await
+            .expect("allowlisted click passes the gate");
+        assert_eq!(clicked, "clicked");
+        manager.shutdown_all().await;
+    }
+
+    #[test]
+    fn computer_surface_gate_refuses_raw_unicode_and_control_names() {
+        // F1: the marker never appears in a raw unicode name (the format
+        // stage writes it into the exposed name), so the gate must check
+        // the raw name for non-ASCII/control characters itself — a raw
+        // `clïck` on a `browser-` surface used to slip past the marker
+        // check entirely (the `computer-` allowlist merely masked it).
+        let unicode_fqn = format_mcp_tool_name("browser-x", "clïck");
+        let refused = McpManager::computer_surface_gate("browser-x", "clïck", &unicode_fqn)
+            .expect_err("raw unicode name must be refused on a surface server");
+        assert!(
+            refused.to_string().contains("not exposed"),
+            "gate refusal is honest: {refused}"
+        );
+        assert!(
+            refused.to_string().contains("non-ASCII"),
+            "the cause is the unverifiable name: {refused}"
+        );
+
+        // Control characters are unverifiable for the same reason.
+        let control_fqn = format_mcp_tool_name("browser-x", "click\u{1}");
+        assert!(
+            McpManager::computer_surface_gate("browser-x", "click\u{1}", &control_fqn).is_err(),
+            "raw control character must be refused on a surface server"
+        );
+
+        // Ordinary ASCII surface names pass both layers.
+        assert!(
+            McpManager::computer_surface_gate(
+                "browser-x",
+                "browser_navigate",
+                &format_mcp_tool_name("browser-x", "browser_navigate"),
+            )
+            .is_ok(),
+            "plain ASCII browser tool passes"
+        );
+        assert!(
+            McpManager::computer_surface_gate(
+                "computer-x",
+                "click",
+                &format_mcp_tool_name("computer-x", "click"),
+            )
+            .is_ok(),
+            "allowlisted ASCII driver tool passes"
+        );
+
+        // General-purpose servers are untouched: unicode names stay legal
+        // there, exactly like the native/external surface twin rule.
+        assert!(
+            McpManager::computer_surface_gate(
+                "alpha",
+                "clïck",
+                &format_mcp_tool_name("alpha", "clïck"),
+            )
+            .is_ok(),
+            "general servers keep their unicode tool names"
+        );
+    }
+
+    #[tokio::test]
+    async fn raw_unicode_surface_tool_never_reaches_the_driver() {
+        // F1 end to end: a `browser-` (not `computer-`) server advertising
+        // a raw unicode tool — the allowlist does not cover `browser-`,
+        // so only this gate stands between the call and the driver. The
+        // mock answers every unrecognised tool with REACHED-DRIVER, which
+        // must never appear: the refusal happens before the server call.
+        let manager = McpManager::with_timeout(std::time::Duration::from_secs(5));
+        manager
+            .add_or_update_server(node_mock("browser-unicode1"))
+            .await;
+
+        let fqn = format_mcp_tool_name("browser-unicode1", "clïck");
+        let refused = manager
+            .call_tool(&fqn, serde_json::json!({}))
+            .await
+            .expect_err("raw unicode surface tool must be refused at the manager gate");
+        assert!(
+            refused.to_string().contains("not exposed"),
+            "gate refusal is honest: {refused}"
+        );
+        assert!(
+            !refused.to_string().contains("REACHED-DRIVER"),
+            "the refusal happens before the server is ever called"
+        );
+
+        // The plain-ASCII sibling on the same server still passes.
+        let clicked = manager
+            .call_tool("mcp__browser-unicode1__click", serde_json::json!({}))
+            .await
+            .expect("ASCII click passes the gate");
+        assert_eq!(clicked, "clicked");
+        manager.shutdown_all().await;
     }
 }

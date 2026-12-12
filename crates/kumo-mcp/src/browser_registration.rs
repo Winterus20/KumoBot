@@ -127,7 +127,7 @@ pub fn browser_server_id(bot_id: &str) -> String {
 /// Last [`BROWSER_SERVER_ID_SUFFIX_LEN`] ASCII alphanumerics of `bot_id`,
 /// kept in order. A fully non-alphanumeric id falls back to `"0"` so the
 /// clone id never degenerates to the bare prefix.
-fn browser_id_suffix(bot_id: &str) -> String {
+pub(crate) fn browser_id_suffix(bot_id: &str) -> String {
     let mut suffix: String = bot_id
         .chars()
         .rev()

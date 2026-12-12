@@ -260,9 +260,85 @@ pub trait ModelProvider: Send + Sync {
     ) -> ProviderResult<()>;
 }
 
+/// One image block carried by a tool result (MCP `image` content).
+///
+/// The model path stays text-only: blocks are kept for non-model channels
+/// (e.g. the computer frame slot) and dropped before anything reaches a
+/// model. At most one block, at most 1 MiB of base64 — enforced by the
+/// producing side (`kumo-mcp`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolImageBlock {
+    pub mime: String,
+    pub data_base64: String,
+}
+
+/// Full payload of an external tool call: text plus the machine-readable
+/// parts the plain [`ExternalToolProvider::call_tool`] string cannot carry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCallPayload {
+    pub text: String,
+    pub is_error: bool,
+    /// At most one block, at most 1 MiB of base64 (empty on the text path).
+    #[serde(default)]
+    pub images: Vec<ToolImageBlock>,
+    /// The call's `structuredContent`, when the server sent one. This is
+    /// the source for driver revision/effect/delivery fields — never parse
+    /// them out of `text`.
+    #[serde(default)]
+    pub structured: Option<serde_json::Value>,
+}
+
 /// Pluggable external tool provider (implemented by `mcp::McpManager` without circular imports).
 #[async_trait]
 pub trait ExternalToolProvider: Send + Sync {
     async fn list_tools(&self) -> Vec<ChatToolDef>;
     async fn call_tool(&self, name: &str, args: serde_json::Value) -> anyhow::Result<String>;
+
+    /// Payload-returning call. The default wraps [`Self::call_tool`] into a
+    /// text-only payload, so existing implementations compile unchanged;
+    /// providers that can carry images/structured content (the MCP manager)
+    /// override it.
+    async fn call_tool_payload(
+        &self,
+        name: &str,
+        args: serde_json::Value,
+    ) -> anyhow::Result<ToolCallPayload> {
+        let text = self.call_tool(name, args).await?;
+        Ok(ToolCallPayload {
+            text,
+            is_error: false,
+            images: Vec::new(),
+            structured: None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod payload_tests {
+    use super::*;
+
+    struct TextOnly;
+
+    #[async_trait]
+    impl ExternalToolProvider for TextOnly {
+        async fn list_tools(&self) -> Vec<ChatToolDef> {
+            Vec::new()
+        }
+
+        async fn call_tool(&self, name: &str, _args: serde_json::Value) -> anyhow::Result<String> {
+            Ok(format!("ran {name}"))
+        }
+    }
+
+    #[tokio::test]
+    async fn payload_method_defaults_to_call_tool() {
+        let payload = TextOnly
+            .call_tool_payload("echo", serde_json::json!({}))
+            .await
+            .expect("default payload wraps call_tool");
+        assert_eq!(payload.text, "ran echo");
+        assert!(!payload.is_error);
+        assert!(payload.images.is_empty());
+        assert_eq!(payload.structured, None);
+    }
 }

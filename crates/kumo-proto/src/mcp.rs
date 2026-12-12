@@ -297,6 +297,105 @@ fn forbidden_code_exec_class(key: &str) -> Option<&'static str> {
     None
 }
 
+/// The exact cua-driver (0.73.7) tools the model surface may see on a
+/// `computer-` server (37 names; Faz C contract §1.7).
+///
+/// This is policy data, not driver configuration: the driver still advertises
+/// its full 63-tool surface and the dispatch gate plus the MCP manager's
+/// last-line check enforce this list (default-deny). Matching is by
+/// normalized **whole** name, the same rule as [`FORBIDDEN_MCP_TOOL_NAMES`]
+/// — never a prefix or substring. The list must never intersect
+/// [`computer_surface_forbidden_tool`]; that invariant is pinned by test so
+/// an editing mistake here cannot silently open code execution.
+pub const COMPUTER_TOOL_ALLOWLIST: &[&str] = &[
+    // Reading.
+    "list_windows",
+    "list_apps",
+    "get_window_state",
+    "get_desktop_state",
+    "zoom",
+    "get_screen_size",
+    "get_cursor_position",
+    "get_agent_cursor_state",
+    "check_permissions",
+    "health_report",
+    "debug_window_info",
+    "get_session",
+    "list_sessions",
+    "verify_state",
+    "get_guide",
+    "parse_visual_regions",
+    // Actions.
+    "click",
+    "double_click",
+    "right_click",
+    "drag",
+    "scroll",
+    "type_text",
+    "press_key",
+    "hotkey",
+    "set_value",
+    "invoke_menu",
+    "bring_to_front",
+    "launch_app",
+    "kill_app",
+    "set_window_frame",
+    "move_cursor",
+    "set_agent_cursor_enabled",
+    "set_agent_cursor_badge",
+    "set_agent_cursor_motion",
+    "set_agent_cursor_theme",
+    "start_session",
+    "end_session",
+];
+
+/// Whether the model surface may call `raw_tool` on `server_id`.
+///
+/// Applies **only** to `computer-` servers (the cua-driver surface, whose
+/// allowlist is [`COMPUTER_TOOL_ALLOWLIST`]). Every other server — including
+/// `browser-` servers, whose tools must not be squeezed through the driver
+/// allowlist — returns `true` here and is governed by
+/// [`computer_surface_forbidden_tool`] instead. This prefix guard is the
+/// regression the contract pins: `browser_navigate` on a `browser-` server
+/// passes, `run_script` on a `computer-` server is refused.
+///
+/// On a `computer-` server the verdict is default-deny: the normalized
+/// whole name must be in the allowlist, must not hit the forbidden-tool
+/// layers (exact set or word-pattern family), and must not carry the
+/// non-ASCII [`MCP_NONASCII_SEGMENT_MARKER`] (an unverifiable raw name).
+pub fn is_model_surface_tool_allowed(server_id: &str, raw_tool: &str) -> bool {
+    if !server_id.starts_with("computer-") {
+        return true;
+    }
+    if raw_tool.contains(MCP_NONASCII_SEGMENT_MARKER) {
+        return false;
+    }
+    if computer_surface_forbidden_tool(raw_tool).is_some() {
+        return false;
+    }
+    let key = forbidden_match_key(raw_tool);
+    COMPUTER_TOOL_ALLOWLIST
+        .iter()
+        .any(|allowed| forbidden_match_key(allowed) == key)
+}
+
+/// FNV-1a 64-bit fingerprint of frame bytes: pure, no I/O.
+///
+/// The single source shared by the server (frame slot / DTO) and the agent
+/// gate (post-state comparison): the same bytes always yield the same
+/// value, and a one-byte change yields a different one. It is a change
+/// detector, not a security hash.
+pub fn frame_fingerprint(bytes: &[u8]) -> u64 {
+    const FNV1A64_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV1A64_PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash = FNV1A64_OFFSET;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(FNV1A64_PRIME);
+    }
+    hash
+}
+
 /// Version tag of the forbidden-tool **rule** itself: the exact set plus the
 /// pattern families above.
 ///
@@ -1154,6 +1253,84 @@ mod tests {
         assert_eq!(mcp_server_id_from_tool_name("mcp__noseparator"), None);
         assert_eq!(mcp_server_id_from_tool_name("fs_read"), None);
         assert_eq!(mcp_server_id_from_tool_name(""), None);
+    }
+
+    #[test]
+    fn allowlist_never_contains_a_forbidden_tool() {
+        assert_eq!(COMPUTER_TOOL_ALLOWLIST.len(), 37);
+        let mut sorted: Vec<&&str> = COMPUTER_TOOL_ALLOWLIST.iter().collect();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), 37, "allowlist names are unique");
+        for name in COMPUTER_TOOL_ALLOWLIST {
+            assert_eq!(
+                computer_surface_forbidden_tool(name),
+                None,
+                "allowlisted {name} must never be a code-exec class tool"
+            );
+            assert!(is_model_surface_tool_allowed("computer-ccddeeff", name));
+        }
+    }
+
+    #[test]
+    fn browser_prefix_is_not_gated_by_the_computer_allowlist() {
+        // Regression (contract §1.7): the allowlist is the cua-driver
+        // surface only. A `browser-` server keeps its own tools; a
+        // `computer-` server is default-denied outside the list.
+        assert!(is_model_surface_tool_allowed(
+            "browser-ccddeeff",
+            "browser_navigate"
+        ));
+        assert!(!is_model_surface_tool_allowed(
+            "computer-ccddeeff",
+            "browser_navigate"
+        ));
+        assert!(!is_model_surface_tool_allowed(
+            "computer-ccddeeff",
+            "run_script"
+        ));
+        assert!(is_model_surface_tool_allowed("computer-ccddeeff", "click"));
+        // Normalized whole-name matching: case/separator variants of an
+        // allowed name pass, variants of a forbidden one still refuse.
+        assert!(is_model_surface_tool_allowed("computer-ccddeeff", "Click"));
+        assert!(!is_model_surface_tool_allowed(
+            "computer-ccddeeff",
+            "runScript"
+        ));
+        // General servers are never gated by this function.
+        assert!(is_model_surface_tool_allowed("github", "anything"));
+    }
+
+    #[test]
+    fn forbidden_pattern_layer_catches_devtools_names() {
+        for name in [
+            "run_code",
+            "evaluate_script",
+            "execute_script",
+            "set_input_files",
+        ] {
+            assert!(
+                computer_surface_forbidden_tool(name).is_some(),
+                "{name} is a code-exec class name"
+            );
+        }
+        assert_eq!(
+            computer_surface_forbidden_tool("browser_script_snapshot"),
+            None
+        );
+    }
+
+    #[test]
+    fn frame_fingerprint_is_stable_and_change_sensitive() {
+        assert_eq!(frame_fingerprint(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(
+            frame_fingerprint(b"frame-bytes"),
+            frame_fingerprint(b"frame-bytes")
+        );
+        assert_ne!(
+            frame_fingerprint(b"frame-bytes"),
+            frame_fingerprint(b"frame-bytez")
+        );
     }
 
     #[test]

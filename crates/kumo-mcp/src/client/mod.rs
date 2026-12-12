@@ -17,11 +17,28 @@ const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
 type PendingMap = Arc<StdMutex<HashMap<u64, oneshot::Sender<McpResult<Value>>>>>;
 
+/// One image block carried by an MCP `tools/call` result.
+///
+/// Kept for non-model channels (the computer frame slot). The model path
+/// (`call_tool`) always drops blocks and returns text only. Hard cap,
+/// enforced at extraction: at most one block, at most 1 MiB of base64.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpImageBlock {
+    pub mime: String,
+    pub data_base64: String,
+}
+
 /// Output returned by an MCP `tools/call` invocation.
 #[derive(Debug, Clone)]
 pub struct McpCallOutput {
     pub text: String,
     pub is_error: bool,
+    /// At most one block, at most 1 MiB of base64 (see [`McpImageBlock`]).
+    pub images: Vec<McpImageBlock>,
+    /// The result's `structuredContent`, when the server sent one. Driver
+    /// revision/effect/delivery fields live here and cannot be recovered
+    /// from `text`.
+    pub structured_json: Option<Value>,
 }
 
 struct McpClientInner {

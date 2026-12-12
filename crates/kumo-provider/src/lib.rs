@@ -40,7 +40,7 @@ pub use pricing::{
 pub use types::{
     ChatMessage, ChatToolDef, ExternalToolProvider, ModelProvider, ProviderError,
     ProviderErrorClass, ProviderRequest, ProviderResult, ProviderStreamChunk, ProviderUsage,
-    StreamAccumulator, ToolChoice,
+    StreamAccumulator, ToolCallPayload, ToolChoice, ToolImageBlock,
 };
 
 /// Timeout for establishing a TCP/TLS connection to a provider.
