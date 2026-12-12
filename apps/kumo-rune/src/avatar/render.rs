@@ -5,7 +5,7 @@
 
 use rune::{canvas, Color, El, LineCap, Path, Shape};
 
-use crate::avatar::color::{auto_eye_color, shade, tint, to_rune_color, Rgb};
+use crate::avatar::color::{auto_eye_color, matte, shade, tint, to_rune_color, Rgb};
 use crate::avatar::definition::{hash_string, AvatarDefinition, AvatarMood};
 use crate::avatar::eyes::{eye_outline, mouth_outline, EyeSpot, Pt};
 use crate::avatar::marks;
@@ -22,8 +22,8 @@ use crate::avatar::motion::{compute_pose, AvatarState, Pose, PoseInput};
 /// clamped inside the box.
 const GAZE_X: f32 = 5.0;
 const GAZE_Y: f32 = 3.5;
-const EYE_W: f32 = 4.0;
-const EYE_H: f32 = 11.0;
+const EYE_W: f32 = 4.8;
+const EYE_H: f32 = 10.5;
 /// Lift units -> viewBox units for the face features (no Shape transform
 /// exists, so the silhouette stays put and eyes/mouth carry the lift).
 const LIFT_SCALE: f32 = 5.0;
@@ -42,9 +42,28 @@ fn clean_size(size: Option<f32>) -> f32 {
     match size { Some(s) if s.is_finite() && s > 0.0 => s, _ => DEFAULT_SIZE }
 }
 
-/// Volume ring stroke width in points (widths are not view_box-scaled).
-fn volume_width(size: Option<f32>) -> f32 { (clean_size(size) * 0.10).clamp(1.5, 8.0) }
 fn ribbon_width(size: Option<f32>) -> f32 { (clean_size(size) * 0.045).clamp(1.2, 4.0) }
+
+/// Flattened silhouette shifted by (dx, dy) — the crescent layers of the
+/// matte volume stack peek out from behind the main fill with this.
+fn translated_path(subs: &[Vec<Pt>], dx: f32, dy: f32) -> Path {
+    let shifted: Vec<Vec<Pt>> = subs
+        .iter()
+        .map(|sub| sub.iter().map(|p| [p[0] + dx, p[1] + dy]).collect())
+        .collect();
+    path_from_subpaths(&shifted)
+}
+
+/// Small filled disc (eye gleam), 20 steps in viewBox units.
+fn circle_path(centre: Pt, r: f32) -> Path {
+    let pts: Vec<Pt> = (0..20)
+        .map(|i| {
+            let a = i as f32 / 20.0 * core::f32::consts::TAU;
+            [centre[0] + a.cos() * r, centre[1] + a.sin() * r]
+        })
+        .collect();
+    path_from_points(&pts)
+}
 
 fn lift_dy(pose: &Pose) -> f32 {
     let lift = if pose.lift.is_finite() { pose.lift.clamp(0.0, 2.5) } else { 0.0 };
@@ -208,31 +227,47 @@ fn avatar_shape_at_size(def: &AvatarDefinition, pose: &Pose, body: Rgb, time_sec
 /// whether the silhouette turn is already baked into the points.
 fn avatar_shape_inner(def: &AvatarDefinition, pose: &Pose, body: Rgb, time_secs: f64, still: bool, size: Option<f32>) -> (Shape, bool) {
     let lod = size.map(eye_lod_factor).unwrap_or(1.0);
+    let body = matte(body);
     let body_color = to_rune_color(body);
     let eye_color = to_rune_color(auto_eye_color(body));
-    // Volume (WP-B spike re-check): rune-core Path.subpaths and
-    // Subpath.points are pub(crate) with no public points/segments
-    // accessor, so polygon-offset slicing is unreachable from this crate.
-    // Fallback per plan: thick shade stroke ring before the flat fill.
-    // Visible in still poses too; stroke widths stay in points, hence the
-    // size-aware width.
-    let shade_color = to_rune_color(shade(body, 0.35));
-    // Body silhouette: when the pose actually turns and the path parses,
-    // project the flattened outline itself (dome depth + yaw/pitch). The
-    // volume ring strokes the same projected compound path, then one
-    // NonZero fill keeps holes/hollow parts intact. Anything else (rest
-    // pose, unparseable path) keeps the flat SVG body verbatim.
+    // Layered matte volume (2026-12-12 redesign): the old uniform shade
+    // stroke ring read as a sticker outline at every size. The silhouette
+    // is now stacked from flattened copies — a light-tinted copy shifted
+    // up-left and a shade copy shifted down peek out from behind the main
+    // fill as a two-tone crescent (top-left key light, underside shade),
+    // with no contour line running all the way around. When the pose
+    // turns, the same stack uses the dome-projected outline; holes keep
+    // NonZero semantics via the compound path. Unparseable bodies keep
+    // the legacy SVG fill behind a thin shade ring.
     let contour = contour_projection(def, pose);
     let contoured = contour.is_some();
     let mut shape = Shape::new();
-    if let Some((yaw, pitch, subs)) = contour {
-        let projected_path = path_from_subpaths(&project_subpaths(&subs, yaw, pitch));
-        shape = shape
-            .stroke_path(&projected_path, volume_width(size), LineCap::Round, shade_color)
-            .fill_path(&projected_path, body_color);
+    let layers: Option<Vec<Vec<Pt>>> = match &contour {
+        Some((yaw, pitch, subs)) => Some(project_subpaths(subs, *yaw, *pitch)),
+        None => path::cached_subpaths(&def.body_path).map(|s| (*s).clone()),
+    };
+    if let Some(subs) = &layers {
+        // Posterised dome stack: five translated silhouette copies in
+        // stepped shade/tint tones behind the main fill (vendor volume
+        // approximation on the shapes API). Deep shade peeks out at the
+        // bottom-right, tint steps at the top-left key light; the bands
+        // read as soft form shading at slot sizes and as deliberate
+        // tone steps in the large editor preview.
+        let stack: [(f32, f32, Color); 5] = [
+            (0.8, 4.6, with_alpha(to_rune_color(shade(body, 0.66)), 0.95)),
+            (0.5, 3.3, with_alpha(to_rune_color(shade(body, 0.45)), 0.95)),
+            (0.25, 2.1, with_alpha(to_rune_color(shade(body, 0.28)), 0.9)),
+            (-1.9, -3.0, with_alpha(to_rune_color(tint(body, 0.62)), 0.5)),
+            (-1.2, -1.9, with_alpha(to_rune_color(tint(body, 0.38)), 0.55)),
+        ];
+        for (dx, dy, col) in stack {
+            shape = shape.fill_path(&translated_path(subs, dx, dy), col);
+        }
+        shape = shape.fill_path(&path_from_subpaths(subs), body_color);
     } else {
+        let shade_color = to_rune_color(shade(body, 0.35));
         shape = shape
-            .stroke_svg(&def.body_path, volume_width(size), LineCap::Round, shade_color)
+            .stroke_svg(&def.body_path, ribbon_width(size), LineCap::Round, shade_color)
             .fill_svg(&def.body_path, body_color);
     }
     let lift = lift_dy(pose);
@@ -240,7 +275,8 @@ fn avatar_shape_inner(def: &AvatarDefinition, pose: &Pose, body: Rgb, time_secs:
         let centre: Pt = [def.eyes.x, def.eyes.y - 4.0];
         if pose.ribbon_working.is_finite() && pose.ribbon_working > 0.0 {
             let pts = ribbons::working_arc(centre, 42.0, 40.0, time_secs, still);
-            shape = shape.stroke(pts, ribbon_width(size), with_alpha(eye_color, pose.ribbon_working.clamp(0.0, 1.0) * 0.9));
+            let wc = with_alpha(to_rune_color(shade(body, 0.55)), pose.ribbon_working.clamp(0.0, 1.0) * 0.75);
+            shape = shape.stroke(pts, ribbon_width(size) * 0.85, wc);
         }
         if pose.ribbon_done.is_finite() && pose.ribbon_done > 0.0 {
             let done = pose.ribbon_done.clamp(0.0, 1.0);
@@ -268,18 +304,27 @@ fn avatar_shape_inner(def: &AvatarDefinition, pose: &Pose, body: Rgb, time_secs:
     } else {
         let spots = eye_spots_sized(def, pose, lod);
         let squints = [pose.squint_l, pose.squint_r];
+        // Gleam: a body-tinted bead highlight inside pill eyes (never on
+        // arc/slit looks, never on a near-closed blink) — the glossy cue
+        // that keeps the eyes alive at 28pt.
+        let gleam = pose.eyes.arc < 0.35 && pose.eyes.slit < 0.35;
         for (spot, squint) in spots.iter().zip(squints.iter()) {
             let _ = squint;
             let pts = eye_outline(pose.eyes, spot);
             shape = shape.fill_path(&path_from_points(&pts), eye_color);
+            if gleam && spot.open > spot.h * 0.45 {
+                let r = (spot.w.min(spot.open) * 0.27).max(0.7);
+                let gc: Pt = [spot.x - spot.w * 0.15, spot.y + spot.shift - spot.open * 0.20];
+                shape = shape.fill_path(&circle_path(gc, r), with_alpha(body_color, 0.85));
+            }
         }
         // Mouth: small arc about 9 units below the eyes, width from eye
         // spacing, following gaze partially and lift fully (eyes.rs pattern).
         let s = def.eyes.scale * lod;
         let mouth_centre: Pt = [def.eyes.x + pose.gaze_x * GAZE_X * s * 0.6, def.eyes.y + 9.0 + pose.gaze_y * GAZE_Y * s * 0.6 + lift];
-        let mouth_w = (def.eyes.spacing * 0.6 * s).max(1.0);
+        let mouth_w = (def.eyes.spacing * 0.72 * s).max(1.0);
         let mouth_pts = mouth_outline(mouth_centre, mouth_w, pose.mouth);
-        shape = shape.fill_path(&path_from_points(&mouth_pts), eye_color);
+        shape = shape.fill_path(&path_from_points(&mouth_pts), with_alpha(eye_color, 0.92));
     }
     (shape.view_box(100.0, 100.0), contoured)
 }
@@ -466,9 +511,9 @@ mod tests {
         }
     }
     #[test]
-    fn still_pose_has_volume_but_no_ribbons() {
+    fn still_pose_has_layers_but_no_ribbons() {
         let def = fallback_cloud();
-        // Working still pose: volume ring present (stroke+fill+eyes+mouth ops),
+        // Working still pose: crescent layers present (light+shade+fill+eyes+mouth ops),
         // ribbon flag zeroed by reduced motion and gated by still=true.
         let pose = still_pose(AvatarState::Working, AvatarMood::Neutral);
         assert_eq!(pose.ribbon_working, 0.0);

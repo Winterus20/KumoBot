@@ -97,13 +97,13 @@ fn slot_photo_tile(
         .key(key)
         .size(size, size)
         .radius(radius::SHEET)
-        .fill(crate::avatar::color::to_rune_color(rgb))
+        .fill(crate::avatar::color::to_rune_color(crate::avatar::color::matte(rgb)))
         .center()
         .child(
             text(slot_initial(bot))
                 .font(ts::TITLE)
                 .color(crate::avatar::color::to_rune_color(
-                    crate::avatar::color::auto_eye_color(rgb),
+                    crate::avatar::color::auto_eye_color(crate::avatar::color::matte(rgb)),
                 )),
         )
 }

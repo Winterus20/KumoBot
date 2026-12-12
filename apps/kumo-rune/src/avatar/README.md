@@ -62,10 +62,13 @@ gallery_default_color, hash_string.
 - Ribbons (WP-B, `ribbons.rs`): a sweeping elliptical working arc with a
   rotating gap, and three expanding Done rings in body tint shades that
   fade with `ribbon_done` over 4 s. Never drawn when still/reduced.
-- Volume (WP-B): a thick shade-coloured stroke ring around the body,
-  drawn before the flat fill and visible in still poses too. Stroke
-  widths stay in points, so the ring/ribbon widths scale with element
-  size on the `bot_avatar_el` / `bot_avatar_live_el` paths.
+- Volume (2026-12-12 redesign): layered matte silhouette — the resolved
+  body colour passes through `color::matte`, then a posterised dome stack
+  of five translated silhouette copies (stepped shade tones peeking out
+  bottom-right, tint steps top-left) is drawn behind the main fill, so
+  soft form shading models the body with no sticker outline. Visible in
+  still poses too; the turning contour path feeds the same stack. Ribbon
+  widths stay in points and scale with element size as before.
 - Eye LOD (WP-B): element size <= 28 pt scales eyes x1.5, <= 40 pt x1.35
   (applies on the sized `bot_avatar_el` / `bot_avatar_live_el` paths;
   direct `avatar_shape` keeps the definition scale).
@@ -83,8 +86,9 @@ gallery_default_color, hash_string.
    slice stacks with OKLCH tint/shade mixes. WP-B spike re-check found no
    public point access on rune-core `Path` (`subpaths`/`points` are
    pub(crate), no points/segments accessor), so polygon-offset slicing is
-   unreachable from this crate; instead a shade stroke ring is drawn
-   before the flat fill (still poses included). This remains a visual
+   unreachable from this crate; instead flattened silhouette copies
+   (tint up-left, shade down) are drawn behind the flat fill as crescent
+   layers (still poses included). This remains a visual
    difference from the vendor volume.
 2. Contour turn, not slice-stack orbit: the body path is parsed
    (`avatar/path.rs`) and its silhouette is orthographically projected

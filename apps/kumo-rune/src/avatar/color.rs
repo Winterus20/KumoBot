@@ -47,6 +47,15 @@ pub fn tint(c: Rgb, t: f32) -> Rgb {
     mix(c, [255, 255, 255], t)
 }
 
+/// Matte finish for avatar bodies (2026-12-12 redesign): pull the raw
+/// resolved colour 10% toward its own luminance grey and 5% toward white.
+/// Hue family and identity stay, the flat neon slab becomes a softer
+/// ceramic tone that layers (light crescent / shade crescent) can model.
+pub fn matte(c: Rgb) -> Rgb {
+    let lum = (0.2126 * c[0] as f32 + 0.7152 * c[1] as f32 + 0.0722 * c[2] as f32).round() as u8;
+    mix(mix(c, [lum, lum, lum], 0.10), [255, 255, 255], 0.05)
+}
+
 fn luminance(c: Rgb) -> f32 {
     let ch = |v: u8| {
         let s = v as f32 / 255.0;
@@ -154,6 +163,14 @@ mod tests {
     fn oklch_preset_sane() {
         let c = oklch(0.68, 0.16, 15.0);
         assert!(c[0] > 140 && c[1] > 50 && c[2] < 140, "unexpected {:?}", c);
+    }
+    #[test]
+    fn matte_softens_saturation_and_keeps_hue_family() {
+        let m = matte([20, 179, 165]);
+        let spread = |c: Rgb| c.iter().max().unwrap() - c.iter().min().unwrap();
+        assert!(spread(m) < spread([20, 179, 165]), "matte desaturates: {m:?}");
+        assert!(m[1] >= 165, "matte stays vivid: {m:?}");
+        assert!(matte([244, 244, 244]).iter().all(|v| *v > 235), "near-white stays near-white");
     }
     #[test]
     fn identity_pair_picks_readable_ink_and_deepens_dark_grounds() {
