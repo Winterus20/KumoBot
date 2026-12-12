@@ -28,7 +28,7 @@ Master plandaki Faz 0 kalanını (always-policy boşluğu + tanılama) ve Faz A'
 
 ## Doğrulama ve Kanıtlar
 
-- **Son tam koşu: 950 test, 0 hata.** Dağılım: kumo-rune 383, external 147, agent 152, proto 98, server 82, store 63, security 19, cli 6.
+- **Kapı: 1211 test, clippy -D warnings temiz, fmt temiz, drift yok.** `cargo test --workspace`, 0 hata (önceki 950'lik crate dağılımı bu tam koşuyla geçersiz).
 - **Playwright spike kanıtı:** `C:\Users\Yigit\AppData\Local\Temp\opencode\pw-spike` — `driver.mjs`, `result-main.json`, `result-dual.json`, `result-probe.json`, `result-list.json`, `spike-screenshot.png`. 25 araç, iki profil eşzamanlı, close sonrası kırık yok, image response omit + dosya yolu; ağda example.com yok (probe google/localhost).
 - **cua-driver spike kanıtı:** `C:\Users\Yigit\AppData\Local\Temp\opencode\cua-spike` — imza `01-authenticode.txt` (Cua AI Inc) + `01-sha256.txt`, araç tanımları `03-describe-*.txt`, tıklama `05a/05b`, bounded `07-bounded.*`, dayanıklılık `09-resilience.ps1`, geri alma `10-rollback.ps1`. Sonuç PASS; tıklamada `effect=unverifiable` (yalnız UIA `type_text` confirmed).
 - **Copilot aynı-ad çakışması:** düzeltildi (kimlik adı değil `id` anahtarı).
