@@ -189,6 +189,11 @@ pub(crate) const DRIVER_UNVERIFIED_LINE: &str = "Sürücü kimliği doğrulanmad
 /// Shown while the human holds the control (Faz C §7, Devralındı row).
 pub(crate) const TAKEOVER_WAITING_LINE: &str = "Devralındı, bot bekliyor";
 
+/// Shown on the same "Kontrol" row when no control lock is wired
+/// (`holder: None`, SEC-F4): neither side holds anything, so the row
+/// says so instead of naming a fabricated holder.
+pub(crate) const CONTROL_UNWIRED_LINE: &str = "Kontrol bağlı değil";
+
 /// Shown after a hand-back until the bot's first fresh read lands
 /// (Faz C §4.4): the first mutation after a takeover is refused.
 pub(crate) const NEEDS_FRESH_READ_LINE: &str = "İlk okuma bekleniyor";
@@ -251,10 +256,15 @@ pub(crate) mod button {
     /// The one bottom-center toggle's text for the current holder
     /// (Faz C §4.1): "Devral" while the bot drives, "Ajana geri ver"
     /// while the human holds. Never a modal, never auto-returned.
-    pub(crate) fn takeover_label(holder: kumo_proto::ComputerControlHolder) -> &'static str {
+    /// `None` (unwired, SEC-F4) reads neutral — the toggle's visibility
+    /// gate already hides it then, so this is only the total fallback.
+    pub(crate) fn takeover_label(
+        holder: Option<kumo_proto::ComputerControlHolder>,
+    ) -> &'static str {
         match holder {
-            kumo_proto::ComputerControlHolder::Bot => TAKE_OVER,
-            kumo_proto::ComputerControlHolder::User => HAND_BACK,
+            Some(kumo_proto::ComputerControlHolder::Bot) => TAKE_OVER,
+            Some(kumo_proto::ComputerControlHolder::User) => HAND_BACK,
+            None => super::CONTROL_UNWIRED_LINE,
         }
     }
 
@@ -483,14 +493,15 @@ mod tests {
             driver_reason_label(Reason::NotStarted),
             DRIVER_UNVERIFIED_LINE,
             TAKEOVER_WAITING_LINE,
+            CONTROL_UNWIRED_LINE,
             NEEDS_FRESH_READ_LINE,
             TAKING_OVER_LINE,
             HANDING_BACK_LINE,
             UWP_LINE,
             FOREGROUND_LINE,
             button::STOP_ESC_HINT,
-            button::takeover_label(ComputerControlHolder::Bot),
-            button::takeover_label(ComputerControlHolder::User),
+            button::takeover_label(Some(ComputerControlHolder::Bot)),
+            button::takeover_label(Some(ComputerControlHolder::User)),
         ]
         .into_iter()
         .map(str::to_string)
@@ -593,10 +604,16 @@ mod tests {
 
     #[test]
     fn takeover_button_text_toggles_with_the_holder() {
-        assert_eq!(button::takeover_label(ComputerControlHolder::Bot), "Devral");
         assert_eq!(
-            button::takeover_label(ComputerControlHolder::User),
+            button::takeover_label(Some(ComputerControlHolder::Bot)),
+            "Devral"
+        );
+        assert_eq!(
+            button::takeover_label(Some(ComputerControlHolder::User)),
             "Ajana geri ver"
         );
+        // Unwired (`None`): neutral text, never a fabricated holder action.
+        assert_eq!(button::takeover_label(None), CONTROL_UNWIRED_LINE);
+        assert_eq!(CONTROL_UNWIRED_LINE, "Kontrol bağlı değil");
     }
 }

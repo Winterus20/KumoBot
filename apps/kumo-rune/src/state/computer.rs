@@ -57,15 +57,18 @@ impl AppState {
     /// there is nothing to hand over.
     pub fn computer_takeover_toggle_visible(&self, bot_id: &str) -> bool {
         self.computer_sessions.get(bot_id).is_some_and(|s| {
-            matches!(
-                s.state,
-                ComputerSessionState::Ready
-                    | ComputerSessionState::BotDriving
-                    | ComputerSessionState::UserDriving
-                    | ComputerSessionState::BotWaiting
-                    | ComputerSessionState::LoginPending
-                    | ComputerSessionState::ApprovalPending
-            )
+            // Unwired (`holder: None`, SEC-F4): there is no holder to
+            // take from or hand back to — the toggle stays hidden.
+            s.holder.is_some()
+                && matches!(
+                    s.state,
+                    ComputerSessionState::Ready
+                        | ComputerSessionState::BotDriving
+                        | ComputerSessionState::UserDriving
+                        | ComputerSessionState::BotWaiting
+                        | ComputerSessionState::LoginPending
+                        | ComputerSessionState::ApprovalPending
+                )
         })
     }
 
@@ -176,8 +179,10 @@ impl AppState {
             return;
         };
         let action = match session.holder {
-            ComputerControlHolder::Bot => ComputerTakeoverAction::Take,
-            ComputerControlHolder::User => ComputerTakeoverAction::HandBack,
+            Some(ComputerControlHolder::Bot) => ComputerTakeoverAction::Take,
+            Some(ComputerControlHolder::User) => ComputerTakeoverAction::HandBack,
+            // Unwired: no holder proven, nothing to take or hand back.
+            None => return,
         };
         let request_id = format!("{}-{}", bot_id, self.next_id("takeover"));
         self.computer_pending_takeover
@@ -485,7 +490,7 @@ mod tests {
             "the landed snapshot clears the pending marker"
         );
         assert_eq!(
-            computer_labels::button::takeover_label(ComputerControlHolder::User),
+            computer_labels::button::takeover_label(Some(ComputerControlHolder::User)),
             "Ajana geri ver"
         );
         s.toggle_computer_takeover("bot-1");
@@ -744,6 +749,32 @@ mod tests {
     }
 
     #[test]
+    fn unwired_holder_hides_the_toggle_and_sends_no_takeover() {
+        // SEC-F4: `holder: None` (unwired) proves no holder — the
+        // toggle must not offer Devral/Ajana-geri-ver against a
+        // fabricated Bot, and a stray press sends nothing.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut raw = serde_json::to_value(dto("bot-1", "ready", "bot")).unwrap();
+        raw["holder"] = serde_json::Value::Null;
+        let session: ComputerSessionDto = serde_json::from_value(raw).unwrap();
+        assert_eq!(session.holder, None);
+        let mut s = app_with(session);
+        s.cmd_tx = Some(tx);
+        assert!(
+            !s.computer_takeover_toggle_visible("bot-1"),
+            "no holder, no toggle"
+        );
+        s.toggle_computer_takeover("bot-1");
+        assert!(
+            s.computer_pending_takeover.is_empty(),
+            "an unwired press marks no flight"
+        );
+        let (_, takeovers) = count_commands(&mut rx);
+        assert_eq!(takeovers, 0, "an unwired press sends no takeover");
+        assert_eq!(computer_labels::CONTROL_UNWIRED_LINE, "Kontrol bağlı değil");
+    }
+
+    #[test]
     fn session_envelope_lands_in_apply_computer_session() {
         // The ComputerSessionChanged arm (events.rs) funnels here; the
         // envelope round-trip itself is proto's contract test.
@@ -751,7 +782,7 @@ mod tests {
         s.apply_computer_session(dto("bot-9", "bot_waiting", "user"));
         let session = s.computer_session("bot-9").expect("snapshot stored");
         assert_eq!(session.state, ComputerSessionState::BotWaiting);
-        assert_eq!(session.holder, ComputerControlHolder::User);
+        assert_eq!(session.holder, Some(ComputerControlHolder::User));
         assert_eq!(
             computer_labels::TAKEOVER_WAITING_LINE,
             "Devralındı, bot bekliyor"

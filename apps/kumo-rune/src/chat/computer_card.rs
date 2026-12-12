@@ -205,13 +205,28 @@ pub(crate) fn computer_card(
                 theme,
             ));
         }
-        if session.holder == ComputerControlHolder::User {
-            card = card.child(kv_inner(
-                Some("panel-computer-control"),
-                "Kontrol",
-                computer_labels::TAKEOVER_WAITING_LINE.to_string(),
-                theme,
-            ));
+        // One "Kontrol" row for the holder fact: the human holding
+        // control keeps the takeover line; `holder: None` (unwired,
+        // SEC-F4) reads neutral on the same row instead of naming a
+        // fabricated holder. Bot-held draws no row, as before.
+        match session.holder {
+            Some(ComputerControlHolder::User) => {
+                card = card.child(kv_inner(
+                    Some("panel-computer-control"),
+                    "Kontrol",
+                    computer_labels::TAKEOVER_WAITING_LINE.to_string(),
+                    theme,
+                ));
+            }
+            None => {
+                card = card.child(kv_inner(
+                    Some("panel-computer-control"),
+                    "Kontrol",
+                    computer_labels::CONTROL_UNWIRED_LINE.to_string(),
+                    theme,
+                ));
+            }
+            Some(ComputerControlHolder::Bot) => {}
         }
         if let Some(action) = pending_takeover {
             card = card.child(note_line(

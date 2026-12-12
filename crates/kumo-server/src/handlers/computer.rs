@@ -51,8 +51,9 @@ pub async fn get_computer_session(
     Ok(Json(dto))
 }
 
-/// `POST /api/bots/{id}/computer/start` — the only place a driver daemon
-/// may be spawned (explicit user action; contract §1.6). Idempotent.
+/// `POST /api/bots/{id}/computer/start` — the only place the direct
+/// driver shim clone may be registered (explicit user action; contract
+/// §1.6). Idempotent.
 pub async fn start_computer_session(
     State(state): State<AppState>,
     Path(id): Path<String>,

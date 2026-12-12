@@ -6,6 +6,7 @@ import type { ComputerLastAction } from "./ComputerLastAction";
 import type { ComputerMode } from "./ComputerMode";
 import type { ComputerSessionState } from "./ComputerSessionState";
 import type { ComputerTargetInfo } from "./ComputerTargetInfo";
+import type { VmSessionInfo } from "./VmSessionInfo";
 
 /**
  * Full computer session snapshot for one bot. Carries no frame bytes and
@@ -32,7 +33,16 @@ target: ComputerTargetInfo | null,
  * Candidate windows (at most 5). Empty in the standard tier, where
  * discovery belongs to the driver.
  */
-targets: Array<ComputerTargetInfo>, holder: ComputerControlHolder, 
+targets: Array<ComputerTargetInfo>, 
+/**
+ * Who holds control, when a control lock is wired. `None` means no
+ * control is wired (unwired) — no holder is proven, so the DTO must
+ * stay neutral instead of claiming `Bot` (SEC-F4). Payloads written
+ * before this field was optional still parse: a present `holder`
+ * (`"bot"`/`"user"`) deserializes to `Some(...)`, an absent or
+ * `null` one to `None`.
+ */
+holder: ComputerControlHolder | null, 
 /**
  * RFC3339 instant the current holder took control.
  */
@@ -65,4 +75,9 @@ liveness_age_ms: number | null, last_action: ComputerLastAction | null,
  * (frozen contract): the driver reports no label in this slice, so
  * the server always sends the empty default.
  */
-session_label: string, };
+session_label: string, 
+/**
+ * VM snapshot; `None` outside VM mode. No producer in this slice —
+ * the server sends `None` rather than fabricating a VM (D4 stub).
+ */
+vm: VmSessionInfo | null, };

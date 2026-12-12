@@ -1,53 +1,66 @@
 //! Per-bot cua-driver sidecar registration (computer-use Faz C, slice C1).
 //!
-//! Topology (contract §1.2): the daemon is kumod's child and kumod itself
-//! never speaks to it — it only hands the daemon's pipe name to the stdio
-//! MCP shim (`cua-driver mcp --socket …`), which the `McpManager` owns.
-//! That keeps ADR-0002 intact: external processes are reached exclusively
-//! through stdio MCP; the daemon is process supervision, not a channel.
-//! The shim is registered **only** from an explicit start action
-//! (`ensure_computer_clone`): nothing here runs at boot, and no tool call
-//! ever lazily spawns a daemon.
+//! Topology — **direct, single process** (switched from serve+shim after
+//! PROBE-2, `%TEMP%\opencode\probe2\`): there is no `cua-driver serve`
+//! daemon and no named pipe. The one and only child is the stdio MCP shim
+//! itself, spawned by the `McpManager` as `cua-driver mcp --direct` and
+//! owned RAII-style by `McpServerScope` (the existing manager pattern):
+//! removing the server (or dropping the scope) kills the shim, and stdin
+//! EOF shuts it down cleanly (PROBE-2 measured exit 0 on EOF). That keeps
+//! ADR-0002 intact: external processes are reached exclusively through
+//! stdio MCP. There is no pid file and no orphan-daemon concept left —
+//! see [`sweep_orphan_computer_daemons`]. The shim is registered **only**
+//! from an explicit start action (`ensure_computer_clone`): nothing here
+//! runs at boot, and no tool call ever lazily spawns a shim.
 //!
-//! Readiness is measured with an allowed `call get_screen_size` probe —
-//! never `status`, whose exit 0 hides an incompatible daemon (contract §7).
+//! Readiness is measured through the shim with an allowed
+//! `get_screen_size` tool call — never `status`, whose exit 0 hides an
+//! incompatible driver (contract §7). The standalone health probe
+//! ([`probe_direct_shim`]) spawns a short-lived ephemeral direct shim and
+//! makes the same call over JSON-RPC; registration itself re-verifies the
+//! call through the live registered shim before reporting `Registered`.
 //!
-//! Isolation honesty (contract §1.3/§1.5 + O-11 rehearsal): the per-bot
-//! `CUA_DRIVER_RS_HOME` scopes config/pid/cache, but that variable alone
-//! does **not** scope `version_check.json` — with only it set, the C1 probe
-//! (2026-12-13) measured the cache rewritten in the **global** home while
-//! the isolated home stayed empty. The O-11 rehearsal set the env
-//! **triple** (`HOME` + `USERPROFILE` + `CUA_DRIVER_RS_HOME`, all pointed
-//! at the isolated home) and the write went to the isolated home with the
-//! real home untouched (`%TEMP%\opencode\o11-rehearsal\evidence\`); which
-//! of the three variables is decisive was **not** isolated by that
-//! rehearsal, so all three are set together (belt and braces) and no claim
-//! is made that any single one is the mechanism. Daemon children here
-//! always receive the triple; `probe_daemon` still reports where the cache
-//! actually is instead of assuming. Kumod never triggers the write itself:
-//! `check_for_update` is outside the model allowlist.
+//! Boundary note (PROBE-2 evidence limit): the direct-vs-serve equality
+//! was measured on the UIA click surface only (background clicks,
+//! minimize/closed refusals, with foreground and cursor unchanged).
+//! Canvas/foreground delivery targets were **not** measured in direct
+//! mode, so no direct-mode claim is made for them here.
+//!
+//! Isolation honesty (contract §1.3/§1.5 + O-11 rehearsal + PROBE-2 m3):
+//! the per-bot `CUA_DRIVER_RS_HOME` scopes config/cache, but for
+//! `version_check.json` it is **ineffective** — PROBE-2 (m3) isolated the
+//! decisive variable: the cache home is `HOME` (falling back to
+//! `USERPROFILE` when `HOME` is unset); with only `CUA_DRIVER_RS_HOME`
+//! set, the write went to the **global** home, while `HOME`-only and
+//! `USERPROFILE`-only both landed in the isolated home. The cache TTL is
+//! 60 minutes (the driver's help text claiming 20 h is wrong — measured).
+//! All three variables are still set together on the shim child
+//! (harmless; belt and braces for any other driver path that does read
+//! `CUA_DRIVER_RS_HOME`), and [`probe_direct_shim`] still reports where
+//! the cache actually is instead of assuming. Kumod never triggers the
+//! write itself: `check_for_update` is outside the model allowlist.
 //!
 //! Install-time rule (O-11, decision recorded): the stock `install.ps1`
-//! alone is **not safe to run** — it is not daemon-neutral and
-//! unconditionally stops every `cua-driver` process on the machine. Only
-//! the *guarded* flow is safe: check for running daemons first and
-//! defer/report instead of installing while another bot's daemon lives.
-//! No vendored installer patch: a forked installer drifts
-//! from upstream SHA verification, which is the very evidence the pin
-//! rests on. The version pin is always explicit
-//! (`CUA_DRIVER_RS_VERSION=0.73.7`): the tag installer bakes 0.73.6, and
-//! acceptance is verified with `cua-driver --version` in
-//! [`resolve_driver`]. Removal must verify daemon exit and retry around
-//! the freshly-downloaded-exe lock (O-11); [`ComputerDaemon::shutdown`]
-//! reaps the child so the deleter can check exit first.
+//! alone is **not safe to run** — it is not process-neutral and
+//! unconditionally stops every `cua-driver` process on the machine
+//! (in direct mode: every live bot shim). Only the *guarded* flow is
+//! safe: check for running driver processes first and defer/report
+//! instead of installing while another bot's shim lives. No vendored
+//! installer patch: a forked installer drifts from upstream SHA
+//! verification, which is the very evidence the pin rests on. The
+//! version pin is always explicit (`CUA_DRIVER_RS_VERSION=0.73.7`): the
+//! tag installer bakes 0.73.6, and acceptance is verified with
+//! `cua-driver --version` in [`resolve_driver`]. Removal must verify
+//! shim exit and retry around the freshly-downloaded-exe lock (O-11);
+//! `stop_computer_clone` removes the registration, whose scope drop
+//! kills and reaps the shim child so the deleter can check exit first.
 
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::Mutex as StdMutex;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use kumo_proto::{
@@ -55,8 +68,7 @@ use kumo_proto::{
     MCP_NONASCII_SEGMENT_MARKER,
 };
 use serde_json::json;
-use tokio::process::{Child, Command};
-use tokio::task::JoinHandle;
+use tokio::process::Command;
 use tracing::{debug, warn};
 
 use super::browser_registration::browser_id_suffix;
@@ -69,7 +81,7 @@ use crate::client::McpImageBlock;
 pub const COMPUTER_SERVER_ID_PREFIX: &str = "computer-";
 
 /// Environment override naming the cua-driver binary (absolute path, or a
-/// relative path resolved against the daemon's working directory).
+/// relative path resolved against the shim's working directory).
 pub const COMPUTER_DRIVER_BIN_ENV: &str = "KUMO_COMPUTER_DRIVER_BIN";
 
 /// The pinned cua-driver version this slice is written against.
@@ -98,22 +110,10 @@ pub const CORE_COMPUTER_TOOLS: &[&str] = &[
 const ACCEPTED_MAJOR_MINOR: (u64, u64) = (0, 73);
 const ACCEPTED_MIN_PATCH: u64 = 7;
 
-/// Total readiness budget for a freshly spawned daemon (contract §1.2:
-/// 3 s budget). The retry cadence is 250 ms ([`DAEMON_READY_POLL_INTERVAL`],
-/// nominally 20 attempts — [`DAEMON_READY_MAX_ATTEMPTS`]); the 3 s deadline
-/// is authoritative, so a slow probe cuts the loop before attempt 20.
-const DAEMON_READY_BUDGET: Duration = Duration::from_secs(3);
-/// Poll cadence between readiness probes (contract §1.2: 20×250 ms).
-const DAEMON_READY_POLL_INTERVAL: Duration = Duration::from_millis(250);
-/// Nominal readiness attempt cap (contract §1.2: 20×250 ms); the
-/// [`DAEMON_READY_BUDGET`] deadline may cut the loop earlier.
-const DAEMON_READY_MAX_ATTEMPTS: usize = 20;
-/// Per-attempt probe timeout while spawning. Lower than the standalone
-/// probe budget so several readiness attempts fit inside
-/// [`DAEMON_READY_BUDGET`]; a single 3 s probe would eat the whole window.
-const READINESS_PROBE_TIMEOUT: Duration = Duration::from_millis(500);
-/// Single (standalone) health-probe budget (`call get_screen_size`,
-/// contract §7: 3 s, once at `start`).
+/// Single (standalone) direct-shim health-probe budget (`get_screen_size`
+/// through an ephemeral `mcp --direct` shim, contract §7: 3 s). The whole
+/// ephemeral exchange — spawn, `initialize`, `tools/call`, EOF shutdown —
+/// must fit inside it.
 const PROBE_CALL_TIMEOUT: Duration = Duration::from_secs(3);
 /// Version probe budget (`cua-driver --version`).
 const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
@@ -131,13 +131,9 @@ pub fn computer_server_id(bot_id: &str) -> String {
     format!("{COMPUTER_SERVER_ID_PREFIX}{}", browser_id_suffix(bot_id))
 }
 
-/// Named-pipe endpoint of one bot's daemon: `\\.\pipe\kumo-computer-<8>`.
-pub fn computer_pipe_name(bot_id: &str) -> String {
-    format!(r"\\.\pipe\kumo-computer-{}", browser_id_suffix(bot_id))
-}
-
 /// Per-bot driver home: `<home>/computer/<bot_id>/cua-driver-home`
-/// (the runtime `CUA_DRIVER_RS_HOME`: config/pid/cache).
+/// (the runtime `CUA_DRIVER_RS_HOME`: config/cache — direct mode has no
+/// pid file).
 pub fn computer_driver_home(home: &Path, bot_id: &str) -> PathBuf {
     home.join("computer").join(bot_id).join("cua-driver-home")
 }
@@ -463,267 +459,42 @@ pub fn resolve_driver(home: &Path) -> DriverResolution {
 }
 
 // ---------------------------------------------------------------------------
-// Daemon process (§1.2: serve first, ready by call probe, RAII)
+// Direct shim (§1.2 as switched: single `mcp --direct` process, no daemon)
 // ---------------------------------------------------------------------------
+//
+// There is deliberately no daemon handle type any more: the only
+// cua-driver process is the MCP shim the `McpManager` spawns from the
+// clone config ([`clone_config_for_bot`]) and owns via `McpServerScope`.
+// Readiness is the `get_screen_size` probe through that shim —
+// [`probe_direct_shim`] for a standalone check (ephemeral shim) and the
+// post-registration call inside [`ensure_computer_clone_with_config`]
+// for the live path. No `serve`, no `--socket`, no pid file.
 
-/// Poll `probe` until it reports ready, the child dies, or `budget` runs
-/// out. Extracted so the timeout path is unit-testable without a real
-/// driver.
-async fn wait_until_ready<P, Fut, A>(
-    mut probe: P,
-    mut alive: A,
-    budget: Duration,
-) -> Result<(), String>
-where
-    P: FnMut() -> Fut,
-    Fut: std::future::Future<Output = bool>,
-    A: FnMut() -> bool,
-{
-    let deadline = Instant::now() + budget;
-    let mut attempts = 0usize;
-    loop {
-        if !alive() {
-            return Err("computer daemon exited before becoming ready".to_string());
-        }
-        attempts += 1;
-        if probe().await {
-            return Ok(());
-        }
-        if attempts >= DAEMON_READY_MAX_ATTEMPTS || Instant::now() >= deadline {
-            return Err(format!(
-                "computer daemon did not become ready within {}s ({attempts} probes)",
-                budget.as_secs()
-            ));
-        }
-        tokio::time::sleep(DAEMON_READY_POLL_INTERVAL).await;
-    }
-}
+/// The arguments of the one direct shim: exactly `["mcp", "--direct"]`.
+/// `--socket` is absent (no daemon endpoint exists in direct mode) and
+/// `--permission-mode`/`--text-only` are deliberately not passed
+/// (Wave 2 standard tier; text-only would break frame capture).
+pub const DIRECT_SHIM_ARGS: [&str; 2] = ["mcp", "--direct"];
 
-/// The per-bot `cua-driver serve` child. RAII: `Drop` kills it;
-/// [`Self::shutdown`] asks it to stop first (`stop --socket`), then kills.
-pub struct ComputerDaemon {
-    child: StdMutex<Option<Child>>,
-    stderr_task: StdMutex<Option<JoinHandle<()>>>,
-    pipe: String,
-    driver_path: PathBuf,
-    home: PathBuf,
-    driver_home: PathBuf,
-    bot_id: String,
-}
-
-impl std::fmt::Debug for ComputerDaemon {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ComputerDaemon")
-            .field("pipe", &self.pipe)
-            .field("driver_path", &self.driver_path)
-            .field("bot_id", &self.bot_id)
-            .field("alive", &self.is_alive())
-            .finish()
-    }
-}
-
-fn child_is_alive(child: &StdMutex<Option<Child>>) -> bool {
-    match child.lock() {
-        Ok(mut guard) => match guard.as_mut() {
-            Some(child) => matches!(child.try_wait(), Ok(None)),
-            None => false,
-        },
-        Err(_) => false,
-    }
-}
-
-impl ComputerDaemon {
-    /// Start `serve --socket <pipe> --pid-file <driver_home>/daemon.pid`
-    /// with the isolated per-bot home, then wait until the daemon answers
-    /// the allowed `call get_screen_size` probe. `status` is never used
-    /// for readiness (contract §7). No autostart surface is touched and no
-    /// `--permission-mode` is passed (Wave 2 standard tier).
-    pub async fn spawn(driver_path: &Path, home: &Path, bot_id: &str) -> Result<Self, String> {
-        let driver_home = computer_driver_home(home, bot_id);
-        std::fs::create_dir_all(&driver_home)
-            .map_err(|err| format!("could not create {}: {err}", driver_home.display()))?;
-        let pipe = computer_pipe_name(bot_id);
-        let pid_file = driver_home.join("daemon.pid");
-
-        let mut cmd = Command::new(driver_path);
-        cmd.args(["serve", "--socket", &pipe, "--pid-file"])
-            .arg(&pid_file)
-            .env("CUA_DRIVER_RS_HOME", &driver_home)
-            .env("HOME", &driver_home)
-            .env("USERPROFILE", &driver_home)
-            .env("DO_NOT_TRACK", "1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-        let mut child = cmd.spawn().map_err(|err| {
-            format!(
-                "failed to start computer daemon '{}': {err}",
-                driver_path.display()
-            )
-        })?;
-        let stderr_task = child.stderr.take().map(|stream| {
-            tokio::spawn(async move {
-                let mut lines = BufReader::new(stream).lines();
-                while let Ok(Some(line)) = lines.next_line().await {
-                    let trimmed = line.trim();
-                    if !trimmed.is_empty() {
-                        debug!(daemon_stderr = %trimmed, "computer daemon stderr");
-                    }
-                }
-            })
-        });
-        let child_slot = StdMutex::new(Some(child));
-
-        let probe_driver = driver_path.to_path_buf();
-        let probe_pipe = pipe.clone();
-        let probe_home = driver_home.clone();
-        let alive_slot = &child_slot;
-        wait_until_ready(
-            || {
-                let drv = probe_driver.clone();
-                let pipe = probe_pipe.clone();
-                let home = probe_home.clone();
-                async move {
-                    matches!(
-                        probe_daemon_with_timeout(
-                            &drv,
-                            &pipe,
-                            Some(&home),
-                            READINESS_PROBE_TIMEOUT,
-                        )
-                        .await
-                        .outcome,
-                        DriverProbeOutcome::Healthy { .. }
-                    )
-                }
-            },
-            || child_is_alive(alive_slot),
-            DAEMON_READY_BUDGET,
-        )
-        .await
-        .map_err(|err| {
-            if let Ok(mut guard) = child_slot.lock() {
-                if let Some(mut child) = guard.take() {
-                    let _ = child.start_kill();
-                }
-            }
-            format!("computer daemon spawn failed: {err}")
-        })?;
-
-        Ok(Self {
-            child: child_slot,
-            stderr_task: StdMutex::new(stderr_task),
-            pipe,
-            driver_path: driver_path.to_path_buf(),
-            home: home.to_path_buf(),
-            driver_home,
-            bot_id: bot_id.to_string(),
-        })
-    }
-
-    /// This daemon's named-pipe endpoint.
-    pub fn pipe(&self) -> &str {
-        &self.pipe
-    }
-
-    /// The resolved driver binary this daemon runs.
-    pub fn driver_path(&self) -> &Path {
-        &self.driver_path
-    }
-
-    /// The daemon data home (`<home>` passed to [`Self::spawn`]).
-    pub fn home(&self) -> &Path {
-        &self.home
-    }
-
-    /// The isolated per-bot driver home (`CUA_DRIVER_RS_HOME`).
-    pub fn driver_home(&self) -> &Path {
-        &self.driver_home
-    }
-
-    /// Whether the daemon child is still running.
-    pub fn is_alive(&self) -> bool {
-        child_is_alive(&self.child)
-    }
-
-    /// Ask the daemon to stop (`stop --socket <pipe>`), then kill and reap
-    /// the child. The stop request is best-effort: the kill is the backstop.
-    pub async fn shutdown(self) {
-        let mut stop_cmd = Command::new(&self.driver_path);
-        stop_cmd
-            .args(["stop", "--socket", &self.pipe])
-            .env("CUA_DRIVER_RS_HOME", &self.driver_home)
-            .env("HOME", &self.driver_home)
-            .env("USERPROFILE", &self.driver_home)
-            .env("DO_NOT_TRACK", "1")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        if let Ok(Ok(output)) =
-            tokio::time::timeout(Duration::from_secs(5), stop_cmd.output()).await
-        {
-            if !output.status.success() {
-                debug!(
-                    pipe = %self.pipe,
-                    status = %output.status,
-                    "computer daemon stop request was not successful; killing"
-                );
-            }
-        }
-        let child = self.child.lock().ok().and_then(|mut guard| guard.take());
-        if let Some(mut child) = child {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
-        }
-        if let Ok(mut guard) = self.stderr_task.lock() {
-            if let Some(task) = guard.take() {
-                task.abort();
-            }
-        }
-        // V-C1 #5: a graceful stop may leave the daemon pid file behind,
-        // which the boot sweep would later report as a false orphan WARN.
-        // Remove it only after the child is reaped (best-effort: a failed
-        // removal resurfaces as one sweep WARN, never as an error here).
-        let pid_file = self.driver_home.join("daemon.pid");
-        if let Err(err) = std::fs::remove_file(&pid_file) {
-            if err.kind() != std::io::ErrorKind::NotFound {
-                debug!(
-                    pid_file = %pid_file.display(),
-                    error = %err,
-                    "could not remove daemon pid file on shutdown"
-                );
-            }
-        }
-    }
-}
-
-impl Drop for ComputerDaemon {
-    fn drop(&mut self) {
-        // NOTE (V-C1 #5, documented limitation): dropping only kills the
-        // direct `serve` child synchronously (`start_kill`). Any
-        // grandchildren the driver itself spawns are not job-object
-        // managed and can outlive this handle; no field test covers that
-        // yet, so no containment is claimed. The boot sweep (§1.6) only
-        // warns about the leftover pid file by design.
-        if let Ok(mut guard) = self.child.lock() {
-            if let Some(mut child) = guard.take() {
-                let _ = child.start_kill();
-            }
-        }
-        if let Ok(mut guard) = self.stderr_task.lock() {
-            if let Some(task) = guard.take() {
-                task.abort();
-            }
-        }
-    }
+/// Apply the isolated-home env triple to one shim child command. The
+/// triple goes **only** to the shim child now (there is no daemon child):
+/// `HOME` is the decisive variable for the driver's `version_check.json`
+/// home (PROBE-2 m3: `HOME`, falling back to `USERPROFILE`), while
+/// `CUA_DRIVER_RS_HOME` is ineffective for that file — all three are set
+/// anyway (harmless; other driver paths may read it).
+fn apply_driver_home_env(cmd: &mut Command, driver_home: &Path) {
+    cmd.env("CUA_DRIVER_RS_HOME", driver_home)
+        .env("HOME", driver_home)
+        .env("USERPROFILE", driver_home)
+        .env("DO_NOT_TRACK", "1");
 }
 
 // ---------------------------------------------------------------------------
-// Health probe (§7: allowed `call` only; `status` exit code never trusted)
+// Health probe (§7: allowed `get_screen_size` call only; `status` exit
+// code never trusted)
 // ---------------------------------------------------------------------------
 
-/// Verdict of one daemon health probe.
+/// Verdict of one direct-shim health probe.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriverProbeOutcome {
     Healthy { contract: String },
@@ -783,61 +554,42 @@ pub(crate) fn classify_probe_output(
 
 /// The user's global driver home (`~/.cua-driver`), if determinable.
 fn global_driver_home() -> Option<PathBuf> {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
+    // HOME first, USERPROFILE as fallback — the driver's own resolution
+    // order (PROBE-2 m3; see the probe docs above).
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
         .map(|home| PathBuf::from(home).join(".cua-driver"))
 }
 
-/// Probe a daemon with the allowed `call get_screen_size` (3 s budget).
+/// Probe the driver through a short-lived ephemeral direct shim with the
+/// allowed `get_screen_size` tool call (3 s budget for the whole exchange).
 ///
-/// `isolated_home` is the bot's `CUA_DRIVER_RS_HOME`; it is used both as
-/// the probe environment and to answer the version-check question: the
-/// cache is reported from the isolated home when present there, otherwise
-/// from the global home (with a WARN) — the driver writes the global file
-/// regardless of `CUA_DRIVER_RS_HOME` (C1 probe measurement), and this
+/// There is no daemon to probe any more: the probe spawns
+/// `cua-driver mcp --direct`, speaks JSON-RPC over stdio (`initialize`,
+/// `notifications/initialized`, `tools/call get_screen_size`), then closes
+/// stdin — PROBE-2 measured a clean exit 0 on EOF — and kills the child as
+/// the backstop. `status` is never consulted (contract §7).
+///
+/// `isolated_home` is the bot's driver home; it is used both as the probe
+/// environment (the env triple, via [`apply_driver_home_env`]) and to
+/// answer the version-check question: the cache is reported from the
+/// isolated home when present there, otherwise from the global home (with
+/// a WARN) — the driver resolves that home from `HOME` (fallback
+/// `USERPROFILE`), ignoring `CUA_DRIVER_RS_HOME` (PROBE-2 m3), and this
 /// report must not claim isolation that does not exist.
-pub async fn probe_daemon(
+pub async fn probe_direct_shim(
     driver_path: &Path,
-    pipe: &str,
     isolated_home: Option<&Path>,
 ) -> DriverProbeReport {
-    probe_daemon_with_timeout(driver_path, pipe, isolated_home, PROBE_CALL_TIMEOUT).await
+    probe_direct_shim_with_timeout(driver_path, isolated_home, PROBE_CALL_TIMEOUT).await
 }
 
-/// [`probe_daemon`] with an explicit per-attempt timeout (readiness polling
-/// uses a shorter budget so several attempts fit the 3 s readiness window).
-async fn probe_daemon_with_timeout(
-    driver_path: &Path,
-    pipe: &str,
-    isolated_home: Option<&Path>,
-    timeout: Duration,
-) -> DriverProbeReport {
-    let mut cmd = Command::new(driver_path);
-    cmd.args(["call", "--socket", pipe, "get_screen_size", "{}"])
-        .stdin(Stdio::null())
-        .env("DO_NOT_TRACK", "1");
-    if let Some(home) = isolated_home {
-        cmd.env("CUA_DRIVER_RS_HOME", home)
-            .env("HOME", home)
-            .env("USERPROFILE", home);
-    }
-    let outcome = match tokio::time::timeout(timeout, cmd.output()).await {
-        Ok(Ok(output)) => classify_probe_output(
-            output.status.code(),
-            &String::from_utf8_lossy(&output.stdout),
-            &String::from_utf8_lossy(&output.stderr),
-        ),
-        Ok(Err(err)) => DriverProbeOutcome::Failed {
-            detail: format!("could not run health probe: {err}"),
-        },
-        Err(_elapsed) => DriverProbeOutcome::Failed {
-            detail: format!("health probe timed out after {timeout:?}"),
-        },
-    };
-
-    // With the O-11 env triple the cache lands under
-    // `<isolated>/.cua-driver/version_check.json`; a bare
-    // `<isolated>/version_check.json` is also accepted (direct writers).
+/// Where the driver's `version_check.json` cache actually is, relative to
+/// the isolated home (contract V-R1 md.3).
+fn version_check_report(isolated_home: Option<&Path>) -> (Option<PathBuf>, bool) {
+    // With the env triple the cache lands under
+    // `<isolated>/.cua-driver/version_check.json` (`HOME` is decisive);
+    // a bare `<isolated>/version_check.json` is also accepted.
     let isolated_candidate = isolated_home.and_then(|home| {
         [
             home.join(".cua-driver").join("version_check.json"),
@@ -846,7 +598,7 @@ async fn probe_daemon_with_timeout(
         .into_iter()
         .find(|path| path.is_file())
     });
-    let (version_check_path, version_check_isolated) = match isolated_candidate {
+    match isolated_candidate {
         Some(path) => (Some(path), true),
         None => match global_driver_home()
             .map(|home| home.join("version_check.json"))
@@ -856,15 +608,194 @@ async fn probe_daemon_with_timeout(
                 warn!(
                     path = %path.display(),
                     "driver version-check cache lives in the global home, \
-                     not the isolated bot home (driver ignores \
-                     CUA_DRIVER_RS_HOME for this file); kumod never triggers \
-                     it (check_for_update is not exposed)"
+                     not the isolated bot home (the driver resolves this \
+                     file's home from HOME/USERPROFILE and ignores \
+                     CUA_DRIVER_RS_HOME for it); kumod never triggers it \
+                     (check_for_update is not exposed)"
                 );
                 (Some(path), false)
             }
             None => (None, false),
         },
+    }
+}
+
+/// One line of JSON-RPC to the ephemeral shim's stdin.
+async fn write_probe_line(
+    stdin: &mut tokio::process::ChildStdin,
+    value: &serde_json::Value,
+) -> Result<(), String> {
+    let mut line = serde_json::to_vec(value).map_err(|err| err.to_string())?;
+    line.push(b'\n');
+    stdin
+        .write_all(&line)
+        .await
+        .map_err(|err| format!("writing to direct shim stdin failed: {err}"))?;
+    stdin
+        .flush()
+        .await
+        .map_err(|err| format!("flushing direct shim stdin failed: {err}"))
+}
+
+/// Read JSON-RPC lines until the response for `id` arrives (notifications
+/// and foreign ids are skipped; a bounded line count stops a
+/// misbehaving shim flooding the probe).
+async fn read_probe_response(
+    stdout: &mut BufReader<tokio::process::ChildStdout>,
+    id: u64,
+) -> Result<serde_json::Value, String> {
+    for _ in 0..16 {
+        let mut line = String::new();
+        let read = stdout
+            .read_line(&mut line)
+            .await
+            .map_err(|err| format!("reading direct shim stdout failed: {err}"))?;
+        if read == 0 {
+            return Err("direct shim closed stdout before answering".to_string());
+        }
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+            continue;
+        };
+        if value.get("id").and_then(|v| v.as_u64()) == Some(id) {
+            return Ok(value);
+        }
+    }
+    Err(format!("direct shim never answered request {id}"))
+}
+
+/// Extract the text of a `tools/call` result (`content[].text` joined).
+fn probe_result_text(response: &serde_json::Value) -> String {
+    let Some(result) = response.get("result") else {
+        return String::new();
     };
+    let mut parts: Vec<&str> = Vec::new();
+    if let Some(content) = result.get("content").and_then(|c| c.as_array()) {
+        for item in content {
+            if let Some(text) = item.get("text").and_then(|t| t.as_str()) {
+                parts.push(text);
+            }
+        }
+    }
+    parts.join("\n")
+}
+
+/// [`probe_direct_shim`] with an explicit whole-exchange timeout.
+async fn probe_direct_shim_with_timeout(
+    driver_path: &Path,
+    isolated_home: Option<&Path>,
+    timeout: Duration,
+) -> DriverProbeReport {
+    if let Some(home) = isolated_home {
+        let _ = std::fs::create_dir_all(home);
+    }
+    let exchange = async {
+        let mut cmd = Command::new(driver_path);
+        cmd.args(DIRECT_SHIM_ARGS)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        if let Some(home) = isolated_home {
+            apply_driver_home_env(&mut cmd, home);
+        } else {
+            cmd.env("DO_NOT_TRACK", "1");
+        }
+        let mut child = cmd.spawn().map_err(|err| {
+            format!(
+                "could not start direct shim '{}': {err}",
+                driver_path.display()
+            )
+        })?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "direct shim has no stdin".to_string())?;
+        let mut stdout = BufReader::new(
+            child
+                .stdout
+                .take()
+                .ok_or_else(|| "direct shim has no stdout".to_string())?,
+        );
+
+        // Same deliberately-empty capabilities as the real client: never
+        // grant `roots` (see `client::rpc::initialize_params`).
+        write_probe_line(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {},
+                    "clientInfo": { "name": "kumobot", "version": env!("CARGO_PKG_VERSION") },
+                },
+            }),
+        )
+        .await?;
+        let init = read_probe_response(&mut stdout, 1).await?;
+        if init.get("error").is_some() {
+            return Err(format!("direct shim rejected initialize: {init}"));
+        }
+        write_probe_line(
+            &mut stdin,
+            &json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        )
+        .await?;
+        write_probe_line(
+            &mut stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "get_screen_size", "arguments": {} },
+            }),
+        )
+        .await?;
+        let call = read_probe_response(&mut stdout, 2).await?;
+
+        // EOF shutdown (measured exit 0) first: give the shim a short
+        // grace window to exit on stdin EOF, then kill as the backstop
+        // (an immediate kill would race the graceful EOF exit).
+        drop(stdin);
+        if tokio::time::timeout(Duration::from_millis(200), child.wait())
+            .await
+            .is_err()
+        {
+            let _ = child.start_kill();
+        }
+
+        if let Some(error) = call.get("error") {
+            return Ok(classify_probe_output(
+                Some(1),
+                &format!("get_screen_size failed: {error}"),
+                "",
+            ));
+        }
+        let is_error = call
+            .get("result")
+            .and_then(|result| result.get("isError"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let text = probe_result_text(&call);
+        // Reuse the pure classifier: a tool-level error reads as a failed
+        // call, a clean answer as exit-0 output. The incompatibility and
+        // empty-output closures apply identically.
+        Ok(classify_probe_output(
+            Some(if is_error { 1 } else { 0 }),
+            &text,
+            "",
+        ))
+    };
+
+    let outcome = match tokio::time::timeout(timeout, exchange).await {
+        Ok(Ok(outcome)) => outcome,
+        Ok(Err(detail)) => DriverProbeOutcome::Failed { detail },
+        Err(_elapsed) => DriverProbeOutcome::Failed {
+            detail: format!("direct shim health probe timed out after {timeout:?}"),
+        },
+    };
+    let (version_check_path, version_check_isolated) = version_check_report(isolated_home);
 
     DriverProbeReport {
         outcome,
@@ -874,7 +805,7 @@ async fn probe_daemon_with_timeout(
 }
 
 // ---------------------------------------------------------------------------
-// Clone registration (§1.2/§1.7: shim only after daemon is ready; audit)
+// Clone registration (§1.2/§1.7: direct shim registration + audit)
 // ---------------------------------------------------------------------------
 
 /// Outcome of [`ensure_computer_clone`]. Only the `Registered` /
@@ -899,19 +830,19 @@ impl ComputerCloneOutcome {
     }
 }
 
-/// The shim config for one bot: `cua-driver mcp --socket <pipe>` — nothing
-/// else. In particular `--direct` and `--text-only` are deliberately absent
-/// (contract §1.2/O-1, §1.7/O-3), and the env carries only the isolated
-/// driver home (the full O-11 env triple — V-C1 #8 belt-and-braces: the
-/// shim never starts a daemon, but the triple keeps any shim-side cache
-/// write inside the isolated home too) plus telemetry-off. The MCP `roots`
-/// capability is likewise never granted (see `client::rpc::initialize_params`).
-pub fn clone_config_for_bot(
-    home: &Path,
-    bot_id: &str,
-    pipe: &str,
-    driver_path: &Path,
-) -> McpServerConfig {
+/// The shim config for one bot: `cua-driver mcp --direct` — nothing else
+/// ([`DIRECT_SHIM_ARGS`]). There is no `--socket` (direct mode has no
+/// daemon endpoint; PROBE-2 measured the direct shim owning its runtime
+/// in-process), and `--permission-mode`/`--text-only` are deliberately
+/// absent (Wave 2 standard tier; text-only would break frame capture).
+/// The env carries the isolated driver home as the full triple
+/// (`HOME` + `USERPROFILE` + `CUA_DRIVER_RS_HOME`): `HOME` is decisive
+/// for the driver's `version_check.json` home and `CUA_DRIVER_RS_HOME`
+/// is ineffective for that file (PROBE-2 m3), but all three are set
+/// (harmless) and go only to this shim child. Plus telemetry-off. The
+/// MCP `roots` capability is likewise never granted (see
+/// `client::rpc::initialize_params`).
+pub fn clone_config_for_bot(home: &Path, bot_id: &str, driver_path: &Path) -> McpServerConfig {
     let mut env = BTreeMap::new();
     let driver_home = computer_driver_home(home, bot_id).display().to_string();
     env.insert("CUA_DRIVER_RS_HOME".to_string(), driver_home.clone());
@@ -922,13 +853,15 @@ pub fn clone_config_for_bot(
         id: computer_server_id(bot_id),
         name: COMPUTER_SERVER_NAME.to_string(),
         command: driver_path.display().to_string(),
-        args: vec!["mcp".to_string(), "--socket".to_string(), pipe.to_string()],
+        args: DIRECT_SHIM_ARGS.iter().map(|arg| arg.to_string()).collect(),
         env,
         enabled: true,
     }
 }
 
-/// Register the bot's computer clone now that its daemon is ready.
+/// Register the bot's computer clone: spawn the direct shim
+/// (`cua-driver mcp --direct`, owned by the manager's `McpServerScope`)
+/// and run the registration audit.
 ///
 /// Registration-time audit (contract §1.7), fail-closed where the contract
 /// demands it:
@@ -938,13 +871,25 @@ pub fn clone_config_for_bot(
 ///    advertises `run_script` etc.) → loud WARN per tool, registration
 ///    proceeds, and every call is still default-denied by the allowlist
 ///    gate at dispatch and again in the manager. Refusing the whole clone
-///    here would make the real pinned driver unregistrable.
+///    here would make the real pinned driver unregistrable;
+/// 4. the readiness measure — an allowed `get_screen_size` call through
+///    the live shim — fails or answers empty → clone removed, `NotReady`.
 pub async fn ensure_computer_clone(
     mcp: &McpManager,
     bot_id: &str,
-    daemon: &ComputerDaemon,
+    home: &Path,
+    driver_path: &Path,
 ) -> ComputerCloneOutcome {
-    let config = clone_config_for_bot(daemon.home(), bot_id, daemon.pipe(), daemon.driver_path());
+    let driver_home = computer_driver_home(home, bot_id);
+    if let Err(err) = std::fs::create_dir_all(&driver_home) {
+        return ComputerCloneOutcome::NotReady {
+            detail: format!(
+                "could not create driver home {}: {err}",
+                driver_home.display()
+            ),
+        };
+    }
+    let config = clone_config_for_bot(home, bot_id, driver_path);
     ensure_computer_clone_with_config(mcp, bot_id, config).await
 }
 
@@ -1026,55 +971,60 @@ pub(crate) async fn ensure_computer_clone_with_config(
         }
     }
 
+    // Readiness (contract §7): the allowed `get_screen_size` call through
+    // the live direct shim. A handshake plus a tools/list is not proof the
+    // runtime answers; an empty answer is not proof either. Any failure
+    // removes the clone again — `Registered` must mean the shim answered.
+    let probe_fqn = format_mcp_tool_name(&server_id, "get_screen_size");
+    match mcp.call_tool(&probe_fqn, json!({})).await {
+        Ok(text) if !text.trim().is_empty() => {}
+        Ok(_) => {
+            let detail = "direct shim readiness probe get_screen_size returned empty".to_string();
+            warn!(bot_id = %bot_id, server_id = %server_id, detail = %detail,
+                  "computer clone not registered");
+            mcp.remove_server(&server_id).await;
+            return ComputerCloneOutcome::NotReady { detail };
+        }
+        Err(err) => {
+            let detail = format!("direct shim readiness probe failed: {err}");
+            warn!(bot_id = %bot_id, server_id = %server_id, detail = %detail,
+                  "computer clone not registered");
+            mcp.remove_server(&server_id).await;
+            return ComputerCloneOutcome::NotReady { detail };
+        }
+    }
+
     ComputerCloneOutcome::Registered { server_id }
 }
 
-/// Remove the bot's computer clone (kills the MCP shim child). The daemon
-/// itself is stopped by its owner (`ComputerDaemon::shutdown`); this never
-/// touches the process by pipe name.
+/// Remove the bot's computer clone. In direct mode this *is* the whole
+/// teardown: removing the registration drops the `McpServerScope`, which
+/// kills the one `mcp --direct` child (stdin EOF would also exit it
+/// cleanly). There is no separate daemon process to stop.
 pub async fn stop_computer_clone(mcp: &McpManager, bot_id: &str) -> bool {
     mcp.remove_server(&computer_server_id(bot_id)).await
 }
 
 // ---------------------------------------------------------------------------
-// Boot orphan sweep gate (contract §1.6 / O-6 — CLOSED in this slice)
+// Boot orphan sweep (contract §1.6 — no-op in direct mode)
 // ---------------------------------------------------------------------------
+//
+// The signature is preserved for the existing boot caller, but the body is
+// a deliberate no-op: in direct mode there is no daemon process, hence no
+// orphan can exist and no pid file is ever written. (The O-6 gate constant
+// that used to guard the old pid-file scan was unused outside this file
+// and is removed with it.)
 
-/// O-6 boot-sweep gate. The `stop --socket` semantics against a daemon
-/// kumod did not spawn are **not** probed in this slice, so the gate stays
-/// closed and boot reconciliation only warns. Opening it requires the O-6
-/// probe evidence first (contract O-6); `taskkill` is never used.
-pub const O6_BOOT_SWEEP_GATE_OPEN: bool = false;
-
-/// Count orphaned per-bot daemon pid files under `<home>/computer/*` and
-/// WARN about each one. Never stops, starts, or signals anything: with the
-/// O-6 gate closed this is the whole behaviour, and it is pinned by test
-/// (`boot_orphan_sweep_is_gated_by_o6`).
+/// Boot sweep over per-bot computer daemons — a no-op in direct mode:
+/// direct mode: no daemon to sweep, so no orphan can exist and the count
+/// is always 0. Kept with its original signature for the boot caller;
+/// never stops, starts, signals, creates, or removes anything.
 pub fn sweep_orphan_computer_daemons(home: &Path) -> usize {
-    let mut found = 0;
-    let Ok(entries) = std::fs::read_dir(home.join("computer")) else {
-        return 0;
-    };
-    for entry in entries.flatten() {
-        let pid_file = entry.path().join("cua-driver-home").join("daemon.pid");
-        if pid_file.is_file() {
-            found += 1;
-            if O6_BOOT_SWEEP_GATE_OPEN {
-                // Unreachable until the O-6 probe evidences `stop --socket`
-                // against a foreign daemon; kept as the single future seam.
-                warn!(
-                    pid_file = %pid_file.display(),
-                    "orphan computer daemon may still be running (O-6 probe pending)"
-                );
-            } else {
-                warn!(
-                    pid_file = %pid_file.display(),
-                    "orphan computer daemon may still be running (O-6 probe pending)"
-                );
-            }
-        }
-    }
-    found
+    debug!(
+        home = %home.display(),
+        "direct mode: no daemon to sweep"
+    );
+    0
 }
 
 // ---------------------------------------------------------------------------
@@ -1201,16 +1151,17 @@ pub(crate) fn frame_from_image_block(
     }
 }
 
-/// Capture one frame through the bot's registered clone.
+/// Capture one frame through the bot's registered (direct) clone.
 ///
 /// `seq` is the caller's counter (the session owner increments it only on
 /// a fresh capture); this function never invents sequence numbers. The
-/// C1 probe (2026-12-13) measured `get_desktop_state` returning an image
-/// block during an open session via the serve+shim path (480px capture,
-/// overlay excluded), so the desktop path is a real attempt whose failure
-/// modes surface as `NoFrame` — not a pre-refusal. `--direct` was probed
-/// for overlay state only (enabled, position tracked); a background click
-/// in direct mode was **not** measured, so serve+shim stays the topology.
+/// desktop path is a real attempt whose failure modes surface as
+/// `NoFrame` — not a pre-refusal: the C1 probe measured
+/// `get_desktop_state` returning an image block during an open session,
+/// and PROBE-2 measured the same image-bearing state replies through
+/// `mcp --direct`. Boundary: that direct evidence covers the UIA click
+/// surface; canvas/foreground delivery targets were not measured in
+/// direct mode (see the module-level boundary note).
 pub async fn capture_frame(
     mcp: &McpManager,
     bot_id: &str,
@@ -1383,16 +1334,27 @@ mod tests {
     }
 
     #[test]
-    fn computer_clone_args_are_exact() {
+    fn computer_clone_args_are_exact_direct_shim() {
         let home = temp_home("args");
         let driver = home.join("cua-driver.exe");
-        let pipe = computer_pipe_name("bot_args");
-        let config = clone_config_for_bot(&home, "bot_args", &pipe, &driver);
+        let config = clone_config_for_bot(&home, "bot_args", &driver);
         assert_eq!(config.id, computer_server_id("bot_args"));
         assert_eq!(config.command, driver.display().to_string());
+        // The direct topology, exactly: `mcp --direct` and nothing else.
+        assert_eq!(config.args, vec!["mcp".to_string(), "--direct".to_string()]);
         assert_eq!(
             config.args,
-            vec!["mcp".to_string(), "--socket".to_string(), pipe.clone()]
+            DIRECT_SHIM_ARGS
+                .iter()
+                .map(|a| a.to_string())
+                .collect::<Vec<_>>()
+        );
+        assert!(
+            !config.args.iter().any(|a| a == "--socket"
+                || a == "--text-only"
+                || a.starts_with("--permission-mode")),
+            "no socket/text-only/bounded flags: {:?}",
+            config.args
         );
         assert_eq!(
             config.env.len(),
@@ -1406,13 +1368,6 @@ mod tests {
         assert_eq!(config.env["CUA_DRIVER_RS_HOME"], driver_home);
         assert_eq!(config.env["HOME"], driver_home);
         assert_eq!(config.env["USERPROFILE"], driver_home);
-        assert!(
-            !config.args.iter().any(|a| a == "--direct"
-                || a == "--text-only"
-                || a.starts_with("--permission-mode")),
-            "no direct/text-only/bounded flags: {:?}",
-            config.args
-        );
         assert!(!config.env.contains_key("CUA_DRIVER_RS_INSTALL_DIR"));
     }
 
@@ -1512,33 +1467,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn daemon_spawn_failure_is_honest() {
+    async fn direct_probe_failure_is_honest() {
+        // A nonexistent binary must fail the ephemeral direct-shim probe
+        // honestly — and direct mode writes no pid file and leaks no
+        // daemon process to clean up after.
         let home = temp_home("spawnfail");
         let missing = home.join("no-such-driver.exe");
-        let err = ComputerDaemon::spawn(&missing, &home, "bot_spawnfail")
-            .await
-            .expect_err("a nonexistent binary must fail spawn honestly");
-        assert!(err.contains("failed to start"), "{err}");
+        let driver_home = computer_driver_home(&home, "bot_spawnfail");
+        let report = probe_direct_shim(&missing, Some(&driver_home)).await;
+        let DriverProbeOutcome::Failed { detail } = &report.outcome else {
+            panic!(
+                "a nonexistent binary must fail the probe, got {:?}",
+                report.outcome
+            );
+        };
+        assert!(detail.contains("could not start direct shim"), "{detail}");
+        assert!(detail.contains("no-such-driver.exe"), "{detail}");
         assert!(
-            !computer_driver_home(&home, "bot_spawnfail")
-                .join("daemon.pid")
-                .exists(),
-            "no process may leak from a failed spawn"
+            !driver_home.join("daemon.pid").exists(),
+            "direct mode has no pid file to leak"
         );
         let _ = std::fs::remove_dir_all(&home);
-    }
-
-    #[tokio::test]
-    async fn daemon_ready_probe_times_out() {
-        let err = wait_until_ready(|| async { false }, || true, Duration::from_millis(300))
-            .await
-            .expect_err("a probe that never answers must time out");
-        assert!(err.contains("did not become ready"), "{err}");
-
-        let err = wait_until_ready(|| async { true }, || false, Duration::from_secs(1))
-            .await
-            .expect_err("a dead child must fail before readiness");
-        assert!(err.contains("exited before becoming ready"), "{err}");
     }
 
     #[test]
@@ -1566,25 +1515,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn probe_reports_version_check_path() {
+    async fn direct_probe_reports_version_check_path() {
         let home = computer_driver_home(&temp_home("vc"), "bot_vc");
         std::fs::create_dir_all(&home).unwrap();
         let vc = home.join("version_check.json");
         std::fs::write(&vc, "{}").unwrap();
 
-        let report = probe_daemon(
-            Path::new("kumo-c1-no-such-driver.exe"),
-            r"\\.\pipe\kumo-computer-test",
-            Some(&home),
-        )
-        .await;
+        let report = probe_direct_shim(Path::new("kumo-c1-no-such-driver.exe"), Some(&home)).await;
         assert!(matches!(report.outcome, DriverProbeOutcome::Failed { .. }));
         assert_eq!(report.version_check_path.as_deref(), Some(vc.as_path()));
         assert!(report.version_check_isolated);
     }
 
     #[test]
-    fn probe_daemon_prefers_call_over_status() {
+    fn probe_classification_prefers_call_over_status() {
         // Contract §7: `status` may exit 0 on an incompatible daemon; the
         // `call` probe is the only health verdict. Classification sees the
         // call result only.
@@ -1707,20 +1651,20 @@ mod tests {
     }
 
     #[test]
-    fn boot_orphan_sweep_is_gated_by_o6() {
-        const {
-            assert!(!O6_BOOT_SWEEP_GATE_OPEN, "the O-6 gate starts closed");
-        }
+    fn boot_sweep_is_noop_in_direct_mode() {
+        // Direct mode spawns no daemon process and writes no pid file, so
+        // there is never an orphan to count — even a stale pid file left
+        // by an old serve-mode install is neither counted nor touched.
         let home = temp_home("orphan");
         let pid_file = computer_driver_home(&home, "bot_orphan").join("daemon.pid");
         std::fs::create_dir_all(pid_file.parent().unwrap()).unwrap();
         std::fs::write(&pid_file, "4242").unwrap();
 
         let found = sweep_orphan_computer_daemons(&home);
-        assert_eq!(found, 1);
+        assert_eq!(found, 0, "direct mode: no daemon to sweep");
         assert!(
             pid_file.exists(),
-            "with the gate closed the sweep stops nothing and removes nothing"
+            "the no-op sweep stops nothing and removes nothing"
         );
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -1776,7 +1720,15 @@ if (process.env.KUMO_MOCK_DIE_AFTER_LIST === "1") {
             id: computer_server_id(bot_id),
             name: COMPUTER_SERVER_NAME.to_string(),
             command: "node".to_string(),
-            args: vec!["-e".to_string(), FAKE_TOOLS_JS.to_string()],
+            // Mirrors the real direct shim argv (`mcp --direct` follows the
+            // script): node leaves them in `process.argv`, which the mock
+            // ignores — i.e. the mock accepts the direct-mode arguments.
+            args: vec![
+                "-e".to_string(),
+                FAKE_TOOLS_JS.to_string(),
+                "mcp".to_string(),
+                "--direct".to_string(),
+            ],
             env,
             enabled: true,
         }
@@ -1810,7 +1762,7 @@ if (process.env.KUMO_MOCK_DIE_AFTER_LIST === "1") {
         let bot_id = "bot_gated_tools";
         let config = fake_driver_config(
             bot_id,
-            "get_window_state,get_desktop_state,list_windows,click,type_text,run_script",
+            "get_window_state,get_desktop_state,list_windows,click,type_text,get_screen_size,run_script",
         );
         // V-C1 ORTA #2: capture the WARN lines — deleting the audit WARN
         // must turn this test red (browser `CaptureSubscriber` pattern).
@@ -1850,7 +1802,8 @@ if (process.env.KUMO_MOCK_DIE_AFTER_LIST === "1") {
         // back as a Ready-equivalent `server_id`.
         let mcp = McpManager::with_timeout(Duration::from_secs(5));
         let bot_id = "bot_dead_shim";
-        let core = "get_window_state,get_desktop_state,list_windows,click,type_text";
+        let core =
+            "get_window_state,get_desktop_state,list_windows,click,type_text,get_screen_size";
 
         let first =
             ensure_computer_clone_with_config(&mcp, bot_id, fake_driver_config(bot_id, core)).await;
@@ -1919,7 +1872,8 @@ if (process.env.KUMO_MOCK_DIE_AFTER_LIST === "1") {
         // refused by the fresh audit instead of short-circuiting.
         let mcp = McpManager::with_timeout(Duration::from_secs(5));
         let bot_id = "bot_connected_thin";
-        let core = "get_window_state,get_desktop_state,list_windows,click,type_text";
+        let core =
+            "get_window_state,get_desktop_state,list_windows,click,type_text,get_screen_size";
 
         let first =
             ensure_computer_clone_with_config(&mcp, bot_id, fake_driver_config(bot_id, core)).await;
@@ -1957,15 +1911,15 @@ if (process.env.KUMO_MOCK_DIE_AFTER_LIST === "1") {
     #[tokio::test]
     #[ignore = "field test: needs a real cua-driver 0.73.7 binary (KUMO_COMPUTER_DRIVER_BIN)"]
     async fn driver_surface_matches_fixture() {
-        let (mcp, daemon, _home) = field_daemon().await;
-        let bot_id = daemon.bot_id.clone();
-        let outcome = ensure_computer_clone(&mcp, &bot_id, &daemon).await;
+        let bot_id = "bot_fieldcycle_surface";
+        let (mcp, home, bin) = field_setup();
+        let outcome = ensure_computer_clone(&mcp, bot_id, &home, &bin).await;
         assert!(
             outcome.server_id().is_some(),
             "clone registers: {outcome:?}"
         );
         let summary = mcp
-            .get_server(&computer_server_id(&bot_id))
+            .get_server(&computer_server_id(bot_id))
             .await
             .expect("clone tracked");
         let advertised: BTreeSet<String> =
@@ -1981,27 +1935,26 @@ if (process.env.KUMO_MOCK_DIE_AFTER_LIST === "1") {
             "real 0.73.7 surface differs from fixture"
         );
         mcp.shutdown_all().await;
-        daemon.shutdown().await;
     }
 
     /// Field test (ignored in CI): full cycle against the real driver —
-    /// daemon start, clone register, `get_screen_size`, desktop frame,
-    /// clean shutdown.
+    /// direct shim register, `get_screen_size`, desktop frame, clean
+    /// shutdown (clone removal kills the one shim process).
     ///
     /// Run with:
     /// `KUMO_COMPUTER_DRIVER_BIN=<abs path to cua-driver 0.73.7> cargo test -p kumo-mcp --lib real_driver_full_cycle -- --ignored --nocapture`
     #[tokio::test]
     #[ignore = "field test: needs a real cua-driver 0.73.7 binary (KUMO_COMPUTER_DRIVER_BIN)"]
     async fn real_driver_full_cycle() {
-        let (mcp, daemon, home) = field_daemon().await;
-        let bot_id = daemon.bot_id.clone();
-        let outcome = ensure_computer_clone(&mcp, &bot_id, &daemon).await;
+        let bot_id = "bot_fieldcycle_full";
+        let (mcp, home, bin) = field_setup();
+        let outcome = ensure_computer_clone(&mcp, bot_id, &home, &bin).await;
         assert!(
             outcome.server_id().is_some(),
             "clone registers: {outcome:?}"
         );
 
-        let size_fqn = format_mcp_tool_name(&computer_server_id(&bot_id), "get_screen_size");
+        let size_fqn = format_mcp_tool_name(&computer_server_id(bot_id), "get_screen_size");
         let size_text = mcp
             .call_tool(&size_fqn, serde_json::json!({}))
             .await
@@ -2011,29 +1964,29 @@ if (process.env.KUMO_MOCK_DIE_AFTER_LIST === "1") {
             "{size_text}"
         );
 
-        let frame = capture_frame(&mcp, &bot_id, FrameTarget::Desktop { max_dim: 480 }, 1).await;
+        let frame = capture_frame(&mcp, bot_id, FrameTarget::Desktop { max_dim: 480 }, 1).await;
         assert!(
             matches!(frame, FrameOutcome::Frame { .. }),
-            "isolated daemon must yield a desktop frame, got {frame:?}"
+            "the direct shim must yield a desktop frame, got {frame:?}"
         );
 
-        assert!(stop_computer_clone(&mcp, &bot_id).await);
+        // Direct mode: removing the clone is the whole teardown — the
+        // scope drop kills the one `mcp --direct` child.
+        assert!(stop_computer_clone(&mcp, bot_id).await);
         mcp.shutdown_all().await;
-        daemon.shutdown().await;
         let _ = std::fs::remove_dir_all(&home);
     }
 
-    async fn field_daemon() -> (McpManager, ComputerDaemon, PathBuf) {
+    /// Field-test setup: manager + isolated home + resolved driver path.
+    /// No daemon is spawned — registration itself starts the direct shim.
+    fn field_setup() -> (McpManager, PathBuf, PathBuf) {
         let bin = std::env::var(COMPUTER_DRIVER_BIN_ENV)
             .expect("KUMO_COMPUTER_DRIVER_BIN=<abs path to cua-driver 0.73.7>");
         let home = temp_home("field");
-        let daemon = ComputerDaemon::spawn(Path::new(&bin), &home, "bot_fieldcycle")
-            .await
-            .expect("isolated daemon starts");
         (
             McpManager::with_timeout(Duration::from_secs(30)),
-            daemon,
             home,
+            PathBuf::from(bin),
         )
     }
 }

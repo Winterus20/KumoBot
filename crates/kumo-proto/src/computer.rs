@@ -1,4 +1,5 @@
-//! Computer-use session contract types (Phase C, slice C2).
+//! Computer-use session contract types (Phase C, slice C2; Phase D slice
+//! D4 adds the additive `VmSessionInfo` snapshot, contract O-D6).
 //!
 //! Runtime-only surface: session state, driver status, frame metadata and
 //! the takeover/target/stop request-response pairs. No frames or secrets
@@ -9,7 +10,7 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::bot::ComputerMode;
+use crate::bot::{ComputerMode, VmPlacement};
 
 /// Computer session state. The variant set mirrors the Rune label
 /// dictionary one-to-one (11 variants) so the UI never grows a second enum.
@@ -206,6 +207,41 @@ pub struct ComputerLastAction {
     pub detail: Option<String>,
 }
 
+/// Power state of a bot's VM, as shown in the session DTO. The vocabulary
+/// mirrors the `kumo-computer` supervisor surface (Faz D kontratı §2.1) —
+/// one enum, defined on the wire so the DTO never grows a second one.
+/// `Stopped` is the neutral default: a VM that never started must not be
+/// shown as running.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum VmPower {
+    Provisioning,
+    Running,
+    Saved,
+    #[default]
+    Stopped,
+    Failed,
+}
+
+/// VM snapshot inside [`ComputerSessionDto`] (additive, O-D6): a `None` on
+/// the DTO means the bot is not in VM mode — the server never invents a VM
+/// identity.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct VmSessionInfo {
+    #[serde(default)]
+    pub vm_id: String,
+    #[serde(default)]
+    pub power: VmPower,
+    /// Reuses the existing placement enum unchanged (Faz D §5.1).
+    #[serde(default)]
+    pub placement: VmPlacement,
+    /// Single honest detail line (e.g. why provisioning was refused).
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
 /// Full computer session snapshot for one bot. Carries no frame bytes and
 /// no secrets.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -233,8 +269,14 @@ pub struct ComputerSessionDto {
     /// discovery belongs to the driver.
     #[serde(default)]
     pub targets: Vec<ComputerTargetInfo>,
+    /// Who holds control, when a control lock is wired. `None` means no
+    /// control is wired (unwired) — no holder is proven, so the DTO must
+    /// stay neutral instead of claiming `Bot` (SEC-F4). Payloads written
+    /// before this field was optional still parse: a present `holder`
+    /// (`"bot"`/`"user"`) deserializes to `Some(...)`, an absent or
+    /// `null` one to `None`.
     #[serde(default)]
-    pub holder: ComputerControlHolder,
+    pub holder: Option<ComputerControlHolder>,
     /// RFC3339 instant the current holder took control.
     #[serde(default)]
     pub holder_since: Option<String>,
@@ -263,6 +305,10 @@ pub struct ComputerSessionDto {
     /// the server always sends the empty default.
     #[serde(default)]
     pub session_label: String,
+    /// VM snapshot; `None` outside VM mode. No producer in this slice —
+    /// the server sends `None` rather than fabricating a VM (D4 stub).
+    #[serde(default)]
+    pub vm: Option<VmSessionInfo>,
 }
 
 /// Takeover toggle action (`Devral` / `Ajana geri ver`).
@@ -348,13 +394,18 @@ mod tests {
         // Empty object: every field defaults (additive contract).
         let dto: ComputerSessionDto = serde_json::from_str("{}").unwrap();
         assert_eq!(dto.state, ComputerSessionState::Off);
-        assert_eq!(dto.holder, ComputerControlHolder::Bot);
+        // No holder field at all: unwired/neutral, never a fabricated Bot.
+        assert_eq!(dto.holder, None);
         assert_eq!(dto.mode, ComputerMode::Off);
         assert!(!dto.driver.available);
         assert!(dto.target.is_none());
         assert!(dto.targets.is_empty());
         assert!(dto.frame.is_none());
         assert!(dto.liveness_age_ms.is_none());
+        // Additive VM field: absent means "not VM mode", never a fake VM.
+        assert!(dto.vm.is_none());
+        let null_vm: ComputerSessionDto = serde_json::from_str(r#"{"vm":null}"#).unwrap();
+        assert!(null_vm.vm.is_none());
 
         // Pre-field payload: only the identity fields present.
         let dto: ComputerSessionDto =
@@ -372,6 +423,27 @@ mod tests {
         let frame: ComputerFrameInfo = serde_json::from_str("{}").unwrap();
         assert_eq!(frame.source, ComputerFrameSource::Window);
         assert_eq!(frame.seq, 0);
+    }
+
+    #[test]
+    fn holder_option_backward_compat() {
+        // Pre-Option payloads carried a plain `holder` string: both
+        // values still parse, as `Some(...)`.
+        let bot: ComputerSessionDto = serde_json::from_str(r#"{"holder":"bot"}"#).unwrap();
+        assert_eq!(bot.holder, Some(ComputerControlHolder::Bot));
+        let user: ComputerSessionDto = serde_json::from_str(r#"{"holder":"user"}"#).unwrap();
+        assert_eq!(user.holder, Some(ComputerControlHolder::User));
+        // Absent or explicit-null holder (unwired) reads neutral `None`.
+        let absent: ComputerSessionDto = serde_json::from_str("{}").unwrap();
+        assert_eq!(absent.holder, None);
+        let null: ComputerSessionDto = serde_json::from_str(r#"{"holder":null}"#).unwrap();
+        assert_eq!(null.holder, None);
+        // Serializing `None` emits an explicit null (not a dropped field
+        // shape consumers could mistake), and it round-trips back.
+        let json = serde_json::to_string(&absent).unwrap();
+        assert!(json.contains(r#""holder":null"#), "{json}");
+        let back: ComputerSessionDto = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.holder, None);
     }
 
     #[test]
@@ -442,7 +514,7 @@ mod tests {
                 bound_at: "2026-12-12T00:00:00Z".into(),
             }),
             targets: Vec::new(),
-            holder: ComputerControlHolder::User,
+            holder: Some(ComputerControlHolder::User),
             holder_since: Some("2026-12-12T00:00:00Z".into()),
             parked_calls: 1,
             needs_fresh_read: false,
@@ -468,6 +540,12 @@ mod tests {
                 detail: None,
             }),
             session_label: "kumo".into(),
+            vm: Some(VmSessionInfo {
+                vm_id: "kumo-vm-12345678".into(),
+                power: VmPower::Saved,
+                placement: VmPlacement::Local,
+                detail: Some("saved state".into()),
+            }),
         };
         let json = serde_json::to_string(&dto).unwrap();
         let back: ComputerSessionDto = serde_json::from_str(&json).unwrap();
@@ -503,5 +581,52 @@ mod tests {
         let bare: ComputerTakeoverRequest = serde_json::from_str(r#"{"action":"take"}"#).unwrap();
         assert!(bare.request_id.is_empty());
         assert!(serde_json::from_str::<ComputerTakeoverRequest>(r#"{"request_id":"r2"}"#).is_err());
+    }
+
+    #[test]
+    fn vm_power_wire_names_and_default() {
+        let expected = ["provisioning", "running", "saved", "stopped", "failed"];
+        let variants = [
+            VmPower::Provisioning,
+            VmPower::Running,
+            VmPower::Saved,
+            VmPower::Stopped,
+            VmPower::Failed,
+        ];
+        assert_eq!(variants.len(), 5);
+        for (variant, name) in variants.iter().zip(expected) {
+            let wire = serde_json::to_value(variant).unwrap();
+            assert_eq!(wire.as_str().unwrap(), name);
+            let back: VmPower = serde_json::from_value(wire).unwrap();
+            assert_eq!(&back, variant);
+        }
+        // Neutral default: never shown as running before anything ran.
+        assert_eq!(VmPower::default(), VmPower::Stopped);
+    }
+
+    #[test]
+    fn vm_session_info_defaults_and_roundtrips() {
+        // Absent fields default individually (additive contract).
+        let info: VmSessionInfo = serde_json::from_str("{}").unwrap();
+        assert!(info.vm_id.is_empty());
+        assert_eq!(info.power, VmPower::Stopped);
+        assert_eq!(info.placement, VmPlacement::Local);
+        assert!(info.detail.is_none());
+
+        let full = VmSessionInfo {
+            vm_id: "kumo-vm-12345678".into(),
+            power: VmPower::Running,
+            placement: VmPlacement::Vps,
+            detail: None,
+        };
+        let json = serde_json::to_string(&full).unwrap();
+        assert!(json.contains(r#""placement":"vps""#), "{json}");
+        assert!(json.contains(r#""power":"running""#), "{json}");
+        let back: VmSessionInfo = serde_json::from_str(&json).unwrap();
+        assert_eq!(full, back);
+
+        // Nested in the DTO: a pre-VM payload stays VM-less.
+        let dto: ComputerSessionDto = serde_json::from_str(r#"{"bot_id":"bot_1"}"#).unwrap();
+        assert!(dto.vm.is_none());
     }
 }

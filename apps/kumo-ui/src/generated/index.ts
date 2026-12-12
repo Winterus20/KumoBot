@@ -105,5 +105,7 @@ export type { UpdateBotRequest } from "./UpdateBotRequest";
 export type { UpdateMemoryPinRequest } from "./UpdateMemoryPinRequest";
 export type { VaultKeyEntry } from "./VaultKeyEntry";
 export type { VmPlacement } from "./VmPlacement";
+export type { VmPower } from "./VmPower";
+export type { VmSessionInfo } from "./VmSessionInfo";
 export type { WireProtocol } from "./WireProtocol";
 export type { JsonValue } from "./serde_json/JsonValue";

@@ -9,14 +9,12 @@
 use std::path::Path;
 
 use kumo_mcp::computer_registration::{
-    capture_frame, ensure_computer_clone, probe_daemon, resolve_driver, stop_computer_clone,
-    ComputerCloneOutcome, ComputerDaemon,
-    ComputerDriverUnavailableReason as LocalUnavailableReason, DriverProbeOutcome,
-    DriverProbeReport, DriverResolution, DriverSource, FrameOutcome, FrameTarget,
+    capture_frame, ensure_computer_clone, resolve_driver, stop_computer_clone,
+    ComputerCloneOutcome, ComputerDriverUnavailableReason as LocalUnavailableReason,
+    DriverResolution, DriverSource, FrameOutcome, FrameTarget,
 };
 use kumo_mcp::McpManager;
 use kumo_proto::{ComputerDriverSource, ComputerDriverStatus, ComputerDriverUnavailableReason};
-use tracing::warn;
 
 pub use kumo_mcp::computer_registration::{
     FrameOutcome as DriverFrameOutcome, FrameTarget as DriverFrameTarget,
@@ -78,81 +76,29 @@ pub fn status_from_resolution(resolution: &DriverResolution) -> ComputerDriverSt
     }
 }
 
-/// Resolve + probe the driver binary under `home` (no daemon is spawned).
+/// Resolve + probe the driver binary under `home` (no shim is spawned).
 pub fn resolve_status(home: &Path) -> (DriverResolution, ComputerDriverStatus) {
     let resolution = resolve_driver(home);
     let status = status_from_resolution(&resolution);
     (resolution, status)
 }
 
-/// Apply one `call get_screen_size` probe verdict to the DTO status.
-/// Health is the probe verdict only — a `status` exit 0 never overrides it
-/// (contract §7 measurement table).
-pub fn apply_probe_report(status: &mut ComputerDriverStatus, report: &DriverProbeReport) {
-    match &report.outcome {
-        DriverProbeOutcome::Healthy { .. } => {}
-        DriverProbeOutcome::NotRunning => {
-            status.available = false;
-            status.reason = Some(ComputerDriverUnavailableReason::SpawnFailed);
-            if status.detail.is_none() {
-                status.detail = Some("driver daemon is not running".to_string());
-            }
-        }
-        DriverProbeOutcome::Incompatible { detail } => {
-            status.available = false;
-            status.reason = Some(ComputerDriverUnavailableReason::Incompatible);
-            // The driver's own sentence, carried verbatim (contract §7).
-            status.detail = Some(detail.clone());
-        }
-        DriverProbeOutcome::Failed { detail } => {
-            status.available = false;
-            status.reason = Some(ComputerDriverUnavailableReason::HandshakeFailed);
-            if status.detail.is_none() {
-                status.detail = Some(detail.clone());
-            }
-        }
-    }
-    if !report.version_check_isolated {
-        if let Some(path) = &report.version_check_path {
-            warn!(
-                version_check_path = %path.display(),
-                "computer driver writes its version cache outside the isolated home"
-            );
-            if status.detail.is_none() {
-                status.detail = Some(format!(
-                    "driver version cache is written outside the isolated home: {}",
-                    path.display()
-                ));
-            }
-        }
-    }
-}
-
-/// Spawn the per-bot daemon (`cua-driver serve --socket <pipe>`).
-pub async fn spawn_daemon(
-    driver_path: &Path,
-    home: &Path,
-    bot_id: &str,
-) -> Result<ComputerDaemon, String> {
-    ComputerDaemon::spawn(driver_path, home, bot_id).await
-}
-
-/// Probe a spawned daemon with the allowed `call` (3 s budget inside C1).
-pub async fn probe(driver_path: &Path, pipe: &str, isolated_home: &Path) -> DriverProbeReport {
-    probe_daemon(driver_path, pipe, Some(isolated_home)).await
-}
-
-/// Register the MCP shim clone for a ready daemon.
+/// Register the per-bot direct MCP shim clone (`cua-driver mcp --direct`,
+/// owned RAII-style by the manager's scope). Registration includes the
+/// live-shim `get_screen_size` readiness probe, so no separate probe step
+/// precedes it.
 pub async fn ensure_clone(
     mcp: &McpManager,
     bot_id: &str,
-    daemon: &ComputerDaemon,
+    home: &Path,
+    driver_path: &Path,
 ) -> ComputerCloneOutcome {
-    ensure_computer_clone(mcp, bot_id, daemon).await
+    ensure_computer_clone(mcp, bot_id, home, driver_path).await
 }
 
-/// Remove the MCP shim clone (kills the shim child; the daemon is stopped
-/// separately by its owner).
+/// Remove the MCP shim clone: dropping the registration drops its scope,
+/// which kills and reaps the direct shim child. There is no separate
+/// daemon process to stop.
 pub async fn stop_clone(mcp: &McpManager, bot_id: &str) -> bool {
     stop_computer_clone(mcp, bot_id).await
 }
@@ -266,55 +212,5 @@ mod tests {
             status.reason,
             Some(ComputerDriverUnavailableReason::MissingBinary)
         );
-    }
-
-    #[test]
-    fn incompatible_daemon_sets_driver_reason() {
-        let mut status = ComputerDriverStatus {
-            available: true,
-            source: Some(ComputerDriverSource::Pinned),
-            version: Some("0.73.7".into()),
-            binary_path: Some("C:/tools/cua-driver.exe".into()),
-            identity_verified: true,
-            reason: None,
-            detail: None,
-        };
-        let report = DriverProbeReport {
-            outcome: DriverProbeOutcome::Incompatible {
-                detail: "incompatible daemon: contract version 0.5.0 does not match SDK 0.9.0"
-                    .into(),
-            },
-            version_check_path: None,
-            version_check_isolated: true,
-        };
-        apply_probe_report(&mut status, &report);
-        assert!(!status.available);
-        assert_eq!(
-            status.reason,
-            Some(ComputerDriverUnavailableReason::Incompatible)
-        );
-        assert!(status
-            .detail
-            .as_deref()
-            .unwrap_or_default()
-            .contains("does not match"));
-    }
-
-    #[test]
-    fn healthy_probe_leaves_status_available() {
-        let mut status = ComputerDriverStatus {
-            available: true,
-            ..Default::default()
-        };
-        let report = DriverProbeReport {
-            outcome: DriverProbeOutcome::Healthy {
-                contract: "ok".into(),
-            },
-            version_check_path: None,
-            version_check_isolated: true,
-        };
-        apply_probe_report(&mut status, &report);
-        assert!(status.available);
-        assert_eq!(status.reason, None);
     }
 }

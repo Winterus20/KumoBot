@@ -1004,12 +1004,13 @@ fn computer_deps(state: &AppState) -> crate::computer::session::SessionDeps<'_> 
 /// Helper unit test (honest scope): drives `write_computer_allowlist_id`
 /// directly and pins its idempotence. It does NOT drive `start` — the
 /// manager calls this helper mid-start, but reaching that point needs a
-/// fake cua-driver daemon (spawn + probe + clone), which no test fixture
-/// provides; the HTTP-level start paths that are reachable without one
-/// are covered in `server::tests` (`start_without_driver_is_409_and_get_reports_reason`,
+/// fake cua-driver direct shim (clone registration + readiness probe),
+/// which no test fixture provides; the HTTP-level start paths that are
+/// reachable without one are covered in `server::tests`
+/// (`start_without_driver_is_409_and_get_reports_reason`,
 /// `start_with_mode_off_is_409`). Honest scope (#4): `start` Phase B/C,
 /// the generation-discard commit, the ≈100 s concurrent-start poll
-/// timeout and `stop`'s unlocked daemon shutdown are likewise outside
+/// timeout and `stop`'s unlocked clone teardown are likewise outside
 /// every test's reach for the same fixture reason.
 #[tokio::test]
 async fn allowlist_helper_writes_id_once_unit() {
@@ -1049,7 +1050,7 @@ async fn allowlist_helper_writes_id_once_unit() {
 /// fails the helper with the contract message. The manager maps exactly
 /// this error to the start 409 `could not allowlist the driver server`
 /// (see `ComputerSessionManager::start`); that HTTP mapping is NOT
-/// exercised here because it needs a fake driver daemon to reach the
+/// exercised here because it needs a fake direct shim to reach the
 /// allowlist step — no such fixture exists, so this test claims only the
 /// helper error, not a 409.
 #[tokio::test]
@@ -1178,7 +1179,7 @@ async fn computer_session_of_fresh_bot_is_off_not_live() {
         .unwrap();
     assert_eq!(dto.state, kumo_proto::ComputerSessionState::Off);
     assert!(dto.frame.is_none(), "no frame without a session");
-    assert_eq!(dto.holder, kumo_proto::ComputerControlHolder::Bot);
+    assert_eq!(dto.holder, Some(kumo_proto::ComputerControlHolder::Bot));
 }
 
 #[tokio::test]

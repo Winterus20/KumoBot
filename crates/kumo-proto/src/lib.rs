@@ -132,6 +132,8 @@ mod tests {
         ComputerTargetInfo::export_all(&cfg).unwrap();
         ComputerLastAction::export_all(&cfg).unwrap();
         ComputerSessionDto::export_all(&cfg).unwrap();
+        VmPower::export_all(&cfg).unwrap();
+        VmSessionInfo::export_all(&cfg).unwrap();
         ComputerTakeoverAction::export_all(&cfg).unwrap();
         ComputerTakeoverRequest::export_all(&cfg).unwrap();
         ComputerTakeoverResponse::export_all(&cfg).unwrap();
@@ -229,7 +231,7 @@ mod tests {
                     bot_id: "bot_1".into(),
                     server_id: "computer-12345678".into(),
                     state: ComputerSessionState::Ready,
-                    holder: ComputerControlHolder::User,
+                    holder: Some(ComputerControlHolder::User),
                     ..Default::default()
                 }),
             },

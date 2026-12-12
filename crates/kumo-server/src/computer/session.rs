@@ -2,8 +2,8 @@
 //! lifecycle, takeover application, target binding, the boot sweep, and
 //! DTO snapshot derivation (contract §1.6/§2/§3/§4).
 //!
-//! The manager owns no processes directly: daemon/clone operations go
-//! through `driver.rs` (the single C1 boundary), the lock lives in
+//! The manager owns no processes directly: direct-shim clone operations
+//! go through `driver.rs` (the single C1 boundary), the lock lives in
 //! `kumo_security::ComputerControl` (shared with `kumo-agent`), and every
 //! transition is published as a persisted `ComputerSessionChanged` event.
 
@@ -15,9 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use kumo_agent::computer_gate::{ComputerAppKind as GateAppKind, ComputerControlPort};
 use kumo_agent::AgentLoop;
 use kumo_bots::BotManager;
-use kumo_mcp::computer_registration::{
-    computer_server_id, sweep_orphan_computer_daemons, ComputerDaemon,
-};
+use kumo_mcp::computer_registration::{computer_server_id, sweep_orphan_computer_daemons};
 use kumo_mcp::McpManager;
 use kumo_proto::{
     bound_computer_targets, ComputerAppKind, ComputerControlHolder, ComputerDriverStatus,
@@ -40,11 +38,11 @@ use crate::AppState;
 pub const COMPUTER_DISCONNECT_AFTER: Duration = Duration::from_secs(10);
 
 /// A concurrent `start` that finds the session `Starting` (or a `stop`
-/// still shutting the old daemon down, see `SessionInner::stopping`)
+/// still tearing the old clone down, see `SessionInner::stopping`)
 /// polls every 25 ms for at most 4_000 rounds — ≈100 s total — and then
 /// fails with `start timed out` instead of stealing the claim. Stealing
-/// (bumping the generation and spawning a second daemon) was rejected:
-/// both starts would race the same per-bot daemon home / MCP server id,
+/// (bumping the generation and registering a second shim) was rejected:
+/// both starts would race the same per-bot driver home / MCP server id,
 /// and the loser's cleanup (`stop_clone` under that same id) could tear
 /// down the winner's shim. Timing out preserves the single-owner
 /// invariant; the caller can simply retry, and if the first start later
@@ -136,21 +134,24 @@ fn age_of(t: Instant, now: Instant) -> Duration {
 /// Map the driver's `list_apps` `kind` string to the DTO app kind. Only
 /// the driver's own data counts; anything unknown stays `Unknown`.
 /// Pure `Disconnected` decision for the GET-time refresh: a `Ready`
-/// session with a daemon fires when the MCP shim reports dead, or when
-/// the last successful driver call is older than
-/// [`COMPUTER_DISCONNECT_AFTER`]. No liveness stamp means "never proven
-/// live" and never fires on age alone — real `start`s stamp liveness on
-/// the healthy probe, so a stamp-less `Ready` session is a fabricated
-/// one (tests), not a production state. Extracted so the transition is
-/// unit-testable without a fake daemon process.
+/// session with a registered direct clone fires when the MCP shim
+/// reports dead (`Error`/`Disconnected` row), or when the last
+/// successful driver call is older than [`COMPUTER_DISCONNECT_AFTER`].
+/// No liveness stamp means "never proven live" and never fires on age
+/// alone — real `start`s stamp liveness on the healthy readiness probe
+/// inside registration, so a stamp-less `Ready` session is a fabricated
+/// one (tests), not a production state. In direct mode there is no
+/// daemon handle to poll: `has_clone` is the registration-presence flag
+/// and the MCP row status is the liveness signal. Extracted so the
+/// transition is unit-testable without a fake shim process.
 pub fn disconnected_should_fire(
     state: ComputerSessionState,
-    has_daemon: bool,
+    has_clone: bool,
     mcp_dead: bool,
     last_driver_ok_at: Option<Instant>,
     now: Instant,
 ) -> bool {
-    if state != ComputerSessionState::Ready || !has_daemon {
+    if state != ComputerSessionState::Ready || !has_clone {
         return false;
     }
     if mcp_dead {
@@ -179,7 +180,13 @@ pub(crate) struct SessionInner {
     pub state: ComputerSessionState,
     pub state_since: String,
     pub driver: ComputerDriverStatus,
-    pub daemon: Option<ComputerDaemon>,
+    /// Whether this session's direct MCP clone registration is believed
+    /// present. Direct mode has no daemon handle: the shim child is owned
+    /// by the `McpManager` scope, so this flag (set at start commit, taken
+    /// by a claiming start / owning stop) is the in-memory record that a
+    /// registration exists to tear down. Liveness itself is read from the
+    /// MCP row status, never from this flag.
+    pub clone_active: bool,
     pub target: Option<ComputerTargetInfo>,
     pub targets: Vec<ComputerTargetInfo>,
     pub frame: Option<CachedFrame>,
@@ -189,14 +196,14 @@ pub(crate) struct SessionInner {
     /// Bumped by `stop` (and mode-off teardown). An in-flight `start`
     /// captures the generation when it claims `Starting`; if the value
     /// moved by commit time, a stop intervened and the start must discard
-    /// its daemon instead of resurrecting the session.
+    /// its clone instead of resurrecting the session.
     pub start_generation: u64,
-    /// Set by `stop` while it shuts the taken daemon down *outside* the
-    /// lock (stop-clone + daemon shutdown are slow awaits and must not
-    /// block GET/takeover/target). A concurrent `start` polls while this
-    /// is set instead of claiming the session and spawning a second
-    /// daemon into the middle of the teardown. Cleared by the owning
-    /// `stop` when it re-locks to settle the final state.
+    /// Set by `stop` while it tears the taken clone down *outside* the
+    /// lock (stop-clone / scope drop is a slow await and must not block
+    /// GET/takeover/target). A concurrent `start` polls while this is set
+    /// instead of claiming the session and registering a second shim into
+    /// the middle of the teardown. Cleared by the owning `stop` when it
+    /// re-locks to settle the final state.
     pub stopping: bool,
 }
 
@@ -211,7 +218,7 @@ impl SessionInner {
                 reason: Some(ComputerDriverUnavailableReason::NotStarted),
                 ..Default::default()
             },
-            daemon: None,
+            clone_active: false,
             target: None,
             targets: Vec::new(),
             frame: None,
@@ -227,7 +234,7 @@ impl SessionInner {
     }
 
     pub(crate) fn is_started(&self) -> bool {
-        self.daemon.is_some()
+        self.clone_active
             && matches!(
                 self.state,
                 ComputerSessionState::Starting
@@ -244,7 +251,7 @@ impl SessionInner {
 
     fn dto_state(
         &self,
-        holder: ComputerControlHolder,
+        holder: Option<ComputerControlHolder>,
         parked_calls: u32,
         turn_active: bool,
     ) -> ComputerSessionState {
@@ -253,7 +260,7 @@ impl SessionInner {
             | ComputerSessionState::BotDriving
             | ComputerSessionState::UserDriving
             | ComputerSessionState::BotWaiting => {
-                if holder == ComputerControlHolder::User {
+                if holder == Some(ComputerControlHolder::User) {
                     if parked_calls > 0 {
                         ComputerSessionState::BotWaiting
                     } else {
@@ -276,15 +283,13 @@ impl SessionInner {
         turn_active: bool,
         now: Instant,
     ) -> ComputerSessionDto {
-        let holder = control
-            .map(|c| c.holder(&self.bot_id))
-            .unwrap_or(ComputerControlHolder::Bot);
-        // SEC-F4: an unwired control proves no holder — the frozen
-        // proto holder has only `Bot`/`User` (non-Optional), so no
-        // neutral holder value exists without a proto change. Never
-        // derive a driving state from the fallback: unwired calls
-        // fail closed, so a turn flag alone must not claim
-        // `BotDriving`; the session reports its base state instead.
+        // SEC-F4: an unwired control proves no holder — `holder` stays
+        // `None` (neutral) instead of falling back to a fabricated
+        // `Bot`. The driving-state derivation below keeps the same
+        // fail-closed guard: unwired calls fail closed, so a turn flag
+        // alone must not claim `BotDriving`; the session reports its
+        // base state instead.
+        let holder = control.map(|c| c.holder(&self.bot_id));
         let effective_turn_active = turn_active && control.is_some();
         let parked_calls = control.map(|c| c.parked_calls(&self.bot_id)).unwrap_or(0);
         let needs_fresh_read = control
@@ -352,6 +357,8 @@ impl SessionInner {
             liveness_age_ms,
             last_action,
             session_label: String::new(),
+            // D4 stub: no VM producer in this slice; never fabricate one.
+            vm: None,
         }
     }
 }
@@ -500,7 +507,7 @@ impl ComputerSessionManager {
     /// no) stored window the ledger is ignored entirely and the kind
     /// stays `Unknown` until a same-window bind/`list_apps` kind lands.
     /// Returns the bound target, if any. Never spawns anything and
-    /// never touches the daemon.
+    /// never touches the clone registration.
     pub async fn sync_target_from_observation(&self, bot_id: &str) -> Option<ComputerTargetInfo> {
         let arc = self.session_for(bot_id);
         let (notify_kind, target) = {
@@ -667,7 +674,7 @@ impl ComputerSessionManager {
     }
 
     async fn refresh_disconnected(&self, deps: &SessionDeps<'_>, inner: &mut SessionInner) -> bool {
-        if inner.state != ComputerSessionState::Ready || inner.daemon.is_none() {
+        if inner.state != ComputerSessionState::Ready || !inner.clone_active {
             return false;
         }
         let mcp_dead = match deps.mcp.get_server(&inner.server_id).await {
@@ -682,7 +689,7 @@ impl ComputerSessionManager {
             .and_then(|c| c.last_driver_ok_at(&inner.bot_id));
         let stale = disconnected_should_fire(
             inner.state,
-            inner.daemon.is_some(),
+            inner.clone_active,
             mcp_dead,
             last_ok,
             Instant::now(),
@@ -700,12 +707,13 @@ impl ComputerSessionManager {
     /// untouched (no respawn, no second allowlist write).
     ///
     /// Lock discipline: the session lock is held only for short state
-    /// reads/commits. The long work (old-daemon teardown, spawn, probe,
-    /// clone registration, allowlist DB write) runs unlocked between
-    /// claiming `Starting` and committing `Ready`, so GET/stop/takeover/
-    /// target stay responsive while a start is in flight. A `stop`
-    /// during the unlocked window bumps `start_generation`; the commit
-    /// then discards the freshly spawned daemon instead of resurrecting
+    /// reads/commits. The long work (old-clone teardown, clone
+    /// registration — whose readiness probe runs through the live direct
+    /// shim — allowlist DB write) runs unlocked between claiming
+    /// `Starting` and committing `Ready`, so GET/stop/takeover/target
+    /// stay responsive while a start is in flight. A `stop` during the
+    /// unlocked window bumps `start_generation`; the commit then
+    /// discards the freshly registered clone instead of resurrecting
     /// a stopped session. A second concurrent `start` that finds
     /// `Starting` waits (polls) and then re-evaluates the settled state.
     /// If a stop intervenes during that wait the outcome is
@@ -716,7 +724,7 @@ impl ComputerSessionManager {
     /// cleared) before the waiter's next poll, the `Starting` branch —
     /// and its generation check — is never reached, so the waiter
     /// re-evaluates the settled state, takes a fresh claim under the
-    /// current generation, and proceeds to spawn. Callers that need a
+    /// current generation, and proceeds to register. Callers that need a
     /// deterministic verdict after racing a stop should retry `start`
     /// once they observe the settled/cancelled outcome. The wait is
     /// bounded (≈100 s, [`START_POLL_MAX_POLLS`] ×
@@ -724,7 +732,7 @@ impl ComputerSessionManager {
     /// rather than stealing the claim — see the constants for why.
     /// (Honest scope, #4: Phase B/C, the generation-discard commit and
     /// this poll timeout are NOT exercised by any unit test — reaching
-    /// them needs a fake cua-driver daemon fixture, which does not
+    /// them needs a fake cua-driver direct-shim fixture, which does not
     /// exist; the tests below pin only the lock-free state derivations.)
     pub async fn start(
         &self,
@@ -756,10 +764,25 @@ impl ComputerSessionManager {
         // fast path, or wait out a concurrent start.
         let mut waited: u32 = 0;
         let mut wait_generation: Option<u64> = None;
-        let (old_daemon, generation) = loop {
+        let (had_clone, generation) = loop {
             let mut inner = arc.lock().await;
-            let already_up = inner.state == ComputerSessionState::Ready
-                && inner.daemon.as_ref().map(|d| d.is_alive()).unwrap_or(false);
+            // Direct mode has no daemon liveness poll: a `Ready` session
+            // is only already-up while its MCP row is present and not
+            // dead (`Error`/`Disconnected` — the same signal the GET-time
+            // refresh uses). A missing row is not live either, so a dead
+            // or vanished shim falls through to a fresh claim below.
+            let already_up = if inner.state == ComputerSessionState::Ready && inner.clone_active {
+                matches!(
+                    deps.mcp.get_server(&inner.server_id).await,
+                    Some(summary)
+                        if !matches!(
+                            summary.status,
+                            McpServerStatus::Error | McpServerStatus::Disconnected
+                        )
+                )
+            } else {
+                false
+            };
             if already_up {
                 let dto = inner.to_dto(
                     mode,
@@ -769,9 +792,9 @@ impl ComputerSessionManager {
                 );
                 return Ok(dto);
             }
-            // A `stop` is shutting the old daemon down outside the lock:
+            // A `stop` is tearing the old clone down outside the lock:
             // poll like `Starting` (below) instead of claiming the
-            // session mid-teardown and racing its shutdown.
+            // session mid-teardown and racing its scope drop.
             if inner.stopping {
                 if waited >= START_POLL_MAX_POLLS {
                     drop(inner);
@@ -788,12 +811,12 @@ impl ComputerSessionManager {
                 // ≈100 s ceiling (4_000 × 25 ms, see START_POLL_MAX_POLLS):
                 // on expiry fail with `start timed out` — never fall
                 // through and steal the `Starting` claim with the same
-                // generation, which would spawn a second daemon racing
+                // generation, which would register a second shim racing
                 // the first under the same server id. Generation check
                 // below applies only while still observed `Starting`:
                 // a stop that already settled exits this branch on the
                 // next poll and the waiter re-evaluates the settled
-                // state (fresh claim + spawn) — race-dependent vs. the
+                // state (fresh claim + register) — race-dependent vs. the
                 // cancelled outcome here; see the `start` doc.
                 if waited >= START_POLL_MAX_POLLS {
                     drop(inner);
@@ -816,24 +839,25 @@ impl ComputerSessionManager {
                 tokio::time::sleep(START_POLL_INTERVAL).await;
                 continue;
             }
-            let old_daemon = inner.daemon.take();
+            let had_clone = inner.clone_active;
+            inner.clone_active = false;
             inner.set_state(ComputerSessionState::Starting);
             let generation = inner.start_generation;
-            break (old_daemon, generation);
+            break (had_clone, generation);
         };
 
-        // Phase B (no lock): tear down the previous daemon, resolve the
-        // driver, spawn + probe, register the clone, allowlist it.
-        if let Some(old) = old_daemon {
+        // Phase B (no lock): tear down the previous clone (scope drop
+        // kills its shim), resolve the driver, register the clone —
+        // registration itself probes the live direct shim — allowlist it.
+        if had_clone {
             driver::stop_clone(deps.mcp, bot_id).await;
-            old.shutdown().await;
         }
 
         let Some(home) = home else {
             let status = ComputerDriverStatus {
                 available: false,
                 reason: Some(ComputerDriverUnavailableReason::MissingBinary),
-                detail: Some("daemon data home is unknown (in-memory database)".to_string()),
+                detail: Some("driver data home is unknown (in-memory database)".to_string()),
                 ..Default::default()
             };
             return Err(self
@@ -865,49 +889,15 @@ impl ComputerSessionManager {
         Self::publish_start_status(&arc, generation, &status).await;
 
         let driver_path = resolution.path.clone().unwrap_or_default();
-        let daemon = match driver::spawn_daemon(&driver_path, home, bot_id).await {
-            Ok(daemon) => daemon,
-            Err(detail) => {
-                status.available = false;
-                status.reason = Some(ComputerDriverUnavailableReason::SpawnFailed);
-                status.detail = Some(detail.clone());
-                let message = format!(
-                    "driver unavailable: {}: {}",
-                    driver::reason_token(ComputerDriverUnavailableReason::SpawnFailed),
-                    detail
-                );
-                return Err(self
-                    .fail_start(&arc, deps, mode, generation, status, message)
-                    .await);
-            }
-        };
 
-        // Health = the allowed `call` probe verdict (never `status` exit).
-        let isolated_home = kumo_mcp::computer_registration::computer_driver_home(home, bot_id);
-        let report = driver::probe(&driver_path, daemon.pipe(), &isolated_home).await;
-        driver::apply_probe_report(&mut status, &report);
-        if !matches!(
-            report.outcome,
-            kumo_mcp::computer_registration::DriverProbeOutcome::Healthy { .. }
-        ) {
-            let reason = status
-                .reason
-                .unwrap_or(ComputerDriverUnavailableReason::SpawnFailed);
-            let detail = status.detail.clone().unwrap_or_default();
-            let message = unavailable_message(reason, status.version.as_deref(), Some(&detail));
-            daemon.shutdown().await;
-            return Err(self
-                .fail_start(&arc, deps, mode, generation, status, message)
-                .await);
-        }
-        // Liveness: the healthy probe is a successful driver call; stamp
-        // it now so the GET-time `Disconnected` age check has a baseline
-        // even before the first agent read or frame lands.
-        self.note_driver_ok(bot_id);
-        Self::publish_start_status(&arc, generation, &status).await;
-
-        // Register the MCP shim, then allowlist its id (contract §1.2).
-        let outcome = driver::ensure_clone(deps.mcp, bot_id, &daemon).await;
+        // Register the direct MCP shim, then allowlist its id
+        // (contract §1.2). Direct mode has no separate spawn/probe step:
+        // registration spawns the one `mcp --direct` child (owned by the
+        // manager scope) and its readiness verdict is the allowed
+        // `get_screen_size` call through that live shim — a `NotReady`
+        // outcome guarantees the clone was removed again, so there is
+        // nothing to tear down on this arm.
+        let outcome = driver::ensure_clone(deps.mcp, bot_id, home, &driver_path).await;
         let server_id = match outcome.server_id() {
             Some(server_id) => server_id.to_string(),
             None => {
@@ -918,19 +908,38 @@ impl ComputerSessionManager {
                     _ => String::new(),
                 };
                 status.available = false;
-                status.reason = Some(ComputerDriverUnavailableReason::HandshakeFailed);
+                // Preserve the old standalone-probe verdict split: a
+                // driver answering with its incompatibility sentence is
+                // `Incompatible`, every other registration failure is a
+                // handshake failure (the old clone-failure arm).
+                let lowered = detail.to_ascii_lowercase();
+                let reason =
+                    if lowered.contains("incompatible") || lowered.contains("does not match") {
+                        ComputerDriverUnavailableReason::Incompatible
+                    } else {
+                        ComputerDriverUnavailableReason::HandshakeFailed
+                    };
+                status.reason = Some(reason);
                 status.detail = Some(detail.clone());
-                let message = format!(
-                    "driver unavailable: {}: {}",
-                    driver::reason_token(ComputerDriverUnavailableReason::HandshakeFailed),
-                    detail
-                );
-                daemon.shutdown().await;
+                let message = if reason == ComputerDriverUnavailableReason::Incompatible {
+                    unavailable_message(reason, status.version.as_deref(), Some(&detail))
+                } else {
+                    format!(
+                        "driver unavailable: {}: {}",
+                        driver::reason_token(reason),
+                        detail
+                    )
+                };
                 return Err(self
                     .fail_start(&arc, deps, mode, generation, status, message)
                     .await);
             }
         };
+        // Liveness: registration's readiness probe is a successful
+        // driver call; stamp it now so the GET-time `Disconnected` age
+        // check has a baseline even before the first agent read or
+        // frame lands (the commit below stamps again, as before).
+        self.note_driver_ok(bot_id);
 
         if let Err(err) = write_computer_allowlist_id(deps, bot_id, &server_id).await {
             warn!(bot_id = %bot_id, error = %err, "could not allowlist the computer driver server");
@@ -938,7 +947,6 @@ impl ComputerSessionManager {
             status.reason = Some(ComputerDriverUnavailableReason::HandshakeFailed);
             status.detail = Some(err);
             driver::stop_clone(deps.mcp, bot_id).await;
-            daemon.shutdown().await;
             return Err(self
                 .fail_start(
                     &arc,
@@ -952,7 +960,6 @@ impl ComputerSessionManager {
         }
 
         // Phase C (short lock): commit only if no stop intervened.
-        let mut daemon_opt = Some(daemon);
         let dto = {
             let mut inner = arc.lock().await;
             if inner.start_generation != generation || inner.state != ComputerSessionState::Starting
@@ -961,7 +968,7 @@ impl ComputerSessionManager {
             } else {
                 inner.driver = status;
                 inner.server_id = server_id;
-                inner.daemon = daemon_opt.take();
+                inner.clone_active = true;
                 inner.set_state(ComputerSessionState::Ready);
                 Some(inner.to_dto(
                     mode,
@@ -972,12 +979,10 @@ impl ComputerSessionManager {
             }
         };
         let Some(dto) = dto else {
-            // Stopped while starting: discard the daemon we just brought
-            // up; the stop already published the settled state.
-            if let Some(daemon) = daemon_opt {
-                driver::stop_clone(deps.mcp, bot_id).await;
-                daemon.shutdown().await;
-            }
+            // Stopped while starting: discard the clone we just brought
+            // up (scope drop kills its shim); the stop already published
+            // the settled state.
+            driver::stop_clone(deps.mcp, bot_id).await;
             return Err(StartFailure {
                 message: "start cancelled: session was stopped".to_string(),
             });
@@ -1002,8 +1007,8 @@ impl ComputerSessionManager {
 
     /// Settle a failed start into `NoDriver` (short lock + emit) unless a
     /// stop already settled the session, in which case the stop's state
-    /// wins and only the error travels back. Callers do their own daemon/
-    /// clone cleanup unlocked before calling this.
+    /// wins and only the error travels back. Callers do their own clone
+    /// cleanup unlocked before calling this.
     async fn fail_start(
         &self,
         arc: &Arc<TokioMutex<SessionInner>>,
@@ -1047,19 +1052,19 @@ impl ComputerSessionManager {
     ) -> StopOutcome {
         let arc = self.session_for(bot_id);
         // Phase 1 (short lock): cancel any in-flight start and take the
-        // daemon out. The slow shutdown (stop-clone + daemon shutdown)
-        // runs unlocked below (#5) — holding the lock across those
-        // awaits blocked GET/takeover/target for their whole duration.
+        // clone registration out. The slow teardown (stop-clone / scope
+        // drop) runs unlocked below (#5) — holding the lock across that
+        // await blocked GET/takeover/target for its whole duration.
         // `stopping` marks the unlocked window so `start` polls instead
         // of claiming the session mid-teardown (see `start`).
-        let (daemon, generation, was_active, previous) = {
+        let (had_clone, generation, was_active, previous) = {
             let mut inner = arc.lock().await;
             // Cancel any in-flight start: its commit checks this
-            // generation and discards its daemon instead of resurrecting
+            // generation and discards its clone instead of resurrecting
             // the session.
             inner.start_generation += 1;
             let generation = inner.start_generation;
-            let was_active = inner.daemon.is_some()
+            let was_active = inner.clone_active
                 || matches!(
                     inner.state,
                     ComputerSessionState::Starting
@@ -1071,29 +1076,30 @@ impl ComputerSessionManager {
                     control.stop(bot_id);
                 }
             }
-            let daemon = inner.daemon.take();
+            let had_clone = inner.clone_active;
+            inner.clone_active = false;
             inner.frame = None;
             let previous = inner.state;
-            if daemon.is_some() {
-                // Shutdown owner: state settles in phase 3, after the
-                // old daemon is actually down.
+            if had_clone {
+                // Teardown owner: state settles in phase 3, after the
+                // old shim is actually down.
                 inner.stopping = true;
             }
-            (daemon, generation, was_active, previous)
+            (had_clone, generation, was_active, previous)
         };
 
-        // No daemon to shut down (never started, already stopped, or a
-        // concurrent stop is the shutdown owner): settle inline under
+        // No clone to tear down (never started, already stopped, or a
+        // concurrent stop is the teardown owner): settle inline under
         // the (re-taken) short lock. A concurrent owner's `stopping`
         // flag is left untouched — it clears it in its own phase 3.
-        let Some(daemon) = daemon else {
+        if !had_clone {
             let mut inner = arc.lock().await;
             inner.frame = None;
             // Generation guard (same pattern as phase 3's
             // `settled_here`): if a new `start` committed `Ready`
             // between the phase-1 bump and this re-lock, its generation
             // has moved on — settle nothing here, or the inline stop
-            // would flip the live session to `Stopped` while its daemon
+            // would flip the live session to `Stopped` while its shim
             // keeps running (leaked). Only the DTO is returned.
             let settled_here = inner.start_generation == generation;
             if settled_here {
@@ -1121,11 +1127,11 @@ impl ComputerSessionManager {
                 stopped: was_active,
                 session: dto,
             };
-        };
+        }
 
-        // Phase 2 (no lock): shut the old daemon + shim down.
+        // Phase 2 (no lock): tear the old clone down — dropping the
+        // registration drops its scope, which kills the direct shim.
         driver::stop_clone(deps.mcp, bot_id).await;
-        daemon.shutdown().await;
 
         // Phase 3 (short lock): clear `stopping` and settle the state,
         // unless a later stop already settled it (generation moved —
@@ -1450,18 +1456,19 @@ pub async fn emit_session_changed(deps: &SessionDeps<'_>, dto: &ComputerSessionD
 pub struct ComputerSweepReport {
     /// In-memory sessions pulled back to `Off` (frames cleared).
     pub sessions_reset: usize,
-    /// Orphan daemon pid files found under `<home>/computer/*`.
+    /// Orphans reported by the C1 sweep under `<home>/computer/*`.
+    /// Direct mode has no daemon process and no pid file, so the C1
+    /// sweep is a no-op and this is always 0.
     pub orphans_warned: usize,
-    /// Whether the sweep attempted to stop an orphan. Always `false` in
-    /// this slice: the C1 sweep is warn-only in both O-6 gate states (the
-    /// stop path against a foreign daemon is unimplemented pending the
-    /// O-6 probe), so reporting a derived value here would be theatre.
+    /// Whether the sweep attempted to stop an orphan. Always `false`:
+    /// direct mode has no orphan process to stop (the C1 sweep creates,
+    /// stops, and removes nothing).
     pub orphan_stop_attempted: bool,
 }
 
 /// Boot reconciliation (contract §1.6): reset in-memory sessions to `Off`
 /// and clear frame/observation slots. Starts and stops **no** process;
-/// orphan daemons are only warned about while the O-6 gate is closed.
+/// the C1 orphan sweep is a no-op in direct mode (always 0).
 pub(crate) async fn sweep_sessions(
     manager: &ComputerSessionManager,
     home: Option<&Path>,
@@ -1483,22 +1490,22 @@ pub(crate) async fn sweep_sessions(
         }
     }
     if let Some(home) = home {
+        // Direct mode: no daemon exists, so the C1 sweep is a deliberate
+        // no-op (always 0) and no stop is ever attempted.
         report.orphans_warned = sweep_orphan_computer_daemons(home);
-        // C1's sweep only ever warns (contract §1.6/O-6); it attempts no
-        // stop in either gate state, hence the field stays `false`.
         report.orphan_stop_attempted = false;
     }
     report
 }
 
-/// Daemon-start sweep (re-exported from `kumo_server` for `kumod`).
+/// Boot sweep (re-exported from `kumo_server` for `kumod`).
 pub async fn sweep_computer_sessions(state: AppState) -> ComputerSweepReport {
     let home = crate::handlers::resolve_data_home(&state).await;
     sweep_sessions(&state.computer_sessions, home.as_deref()).await
 }
 
 /// Synchronous computer teardown for the mode-off PATCH path and bot
-/// deletion: stops the session (daemon + shim) without touching the
+/// deletion: stops the session (direct shim clone) without touching the
 /// allowlist entry.
 pub async fn teardown_computer_session(state: &AppState, bot_id: &str, mode: ComputerMode) {
     let deps = SessionDeps {
@@ -1552,9 +1559,9 @@ mod tests {
         // captured frame and no liveness stamp the DTO invents neither.
         // The GET-time `Disconnected` transition itself is decided by
         // `disconnected_should_fire` and covered by
-        // `disconnected_decision_matrix` below (a fake daemon process is
-        // not available to unit tests, so no HTTP-level transition test
-        // is claimed here).
+        // `disconnected_decision_matrix` below (a fake direct-shim
+        // process is not available to unit tests, so no HTTP-level
+        // transition test is claimed here).
         let mut inner = SessionInner::new("bot_1");
         inner.state = ComputerSessionState::Ready;
         let dto = inner.to_dto(ComputerMode::Computer, None, false, Instant::now());
@@ -1572,7 +1579,8 @@ mod tests {
         assert!(!disconnected_should_fire(ready, true, false, fresh, now));
         // (b) trigger: stamp older than the disconnect age -> fires. This
         // is the path `start` now feeds by stamping liveness on the
-        // healthy probe (and the gate re-stamps on every good read).
+        // healthy registration probe (and the gate re-stamps on every
+        // good read).
         assert!(disconnected_should_fire(ready, true, false, stale, now));
         // Exactly at the boundary does not fire (strictly older than).
         assert!(!disconnected_should_fire(
@@ -1587,7 +1595,7 @@ mod tests {
         assert!(disconnected_should_fire(ready, true, true, None, now));
         // No stamp alone never fires (never fabricated).
         assert!(!disconnected_should_fire(ready, true, false, None, now));
-        // Non-Ready states and daemon-less records never fire.
+        // Non-Ready states and clone-less records never fire.
         assert!(!disconnected_should_fire(
             ComputerSessionState::Off,
             true,
@@ -1627,6 +1635,7 @@ mod tests {
             Instant::now(),
         );
         assert_eq!(user.state, ComputerSessionState::UserDriving);
+        assert_eq!(user.holder, Some(ComputerControlHolder::User));
 
         let _guard = control.note_parked("bot_1");
         let waiting = inner.to_dto(
@@ -1643,13 +1652,14 @@ mod tests {
     fn unwired_control_dto_never_claims_bot_driving() {
         // SEC-F4: with no wired control every call fails closed, so
         // the DTO must not claim "bot sürüyor" from a bare turn flag.
-        // The frozen proto holder has no neutral variant (only
-        // `Bot`/`User`, non-Optional), so neutrality rides on the
-        // derived state: base `Ready`, never a driving state.
+        // Neutrality rides on both axes now: the derived state stays
+        // at its base (`Ready`, never a driving state) and the holder
+        // itself is `None` — no fabricated `Bot`.
         let mut inner = SessionInner::new("bot_1");
         inner.state = ComputerSessionState::Ready;
         let dto = inner.to_dto(ComputerMode::Computer, None, true, Instant::now());
         assert_eq!(dto.state, ComputerSessionState::Ready);
+        assert_eq!(dto.holder, None, "unwired control proves no holder");
         assert_eq!(dto.parked_calls, 0);
         assert!(dto.holder_since.is_none());
         assert!(!dto.needs_fresh_read);
@@ -1658,6 +1668,7 @@ mod tests {
         inner.state = ComputerSessionState::BotDriving;
         let dto = inner.to_dto(ComputerMode::Computer, None, true, Instant::now());
         assert_eq!(dto.state, ComputerSessionState::Ready);
+        assert_eq!(dto.holder, None);
 
         // Some-arm regression guard: wired control + active turn
         // keeps the existing `BotDriving` derivation and holder.
@@ -1665,7 +1676,7 @@ mod tests {
         inner.state = ComputerSessionState::Ready;
         let wired = inner.to_dto(ComputerMode::Computer, Some(&control), true, Instant::now());
         assert_eq!(wired.state, ComputerSessionState::BotDriving);
-        assert_eq!(wired.holder, ComputerControlHolder::Bot);
+        assert_eq!(wired.holder, Some(ComputerControlHolder::Bot));
     }
 
     #[tokio::test]
@@ -1828,8 +1839,8 @@ mod tests {
 
     #[test]
     fn stop_next_state_matrix() {
-        // #5 helper (the unlocked shutdown itself needs a fake daemon
-        // process, which no fixture provides — see start_never_spawns…
+        // #5 helper (the unlocked teardown itself needs a fake direct
+        // shim, which no fixture provides — see start_never_spawns…
         // honesty note below).
         use ComputerSessionState as S;
         assert_eq!(stop_next_state(true, S::Ready), S::Off);
@@ -1911,26 +1922,27 @@ mod tests {
         );
 
         // A kindless re-read of a new window re-binds without inventing a
-        // kind, and sync never spawns or resurrects a daemon.
+        // kind, and sync never spawns or resurrects a clone.
         shared.note_target_app_kind("bot_1", ComputerAppKind::Unknown);
         control.note_observation("bot_1", kumo_security::Observation::now(43, 8, 4));
         let synced = manager.sync_target_from_observation("bot_1").await.unwrap();
         assert_eq!((synced.pid, synced.window_id), (43, 8));
         assert_eq!(synced.app_kind, ComputerAppKind::Unknown);
-        assert!(arc.lock().await.daemon.is_none(), "sync never spawns");
+        assert!(!arc.lock().await.clone_active, "sync never spawns");
     }
 
     #[tokio::test]
     async fn start_never_spawns_from_an_agent_call() {
         // Observation/liveness notes (the agent-call path) must leave the
-        // daemon untouched: only POST .../start may spawn (contract §1.6).
-        // Honest scope (#4): `start` Phase B/C (daemon spawn/probe/clone,
-        // allowlist write), the generation-discard commit in Phase C,
-        // the ≈100 s concurrent-start poll timeout and the `stop`
-        // unlocked-shutdown path are NOT covered by any test here —
-        // they need a fake cua-driver daemon fixture and none exists;
-        // only pure state derivations and this no-spawn invariant are
-        // pinned.
+        // clone untouched: only POST .../start may register one
+        // (contract §1.6).
+        // Honest scope (#4): `start` Phase B/C (clone registration +
+        // readiness probe, allowlist write), the generation-discard
+        // commit in Phase C, the ≈100 s concurrent-start poll timeout
+        // and the `stop` unlocked-teardown path are NOT covered by any
+        // test here — they need a fake cua-driver direct-shim fixture
+        // and none exists; only pure state derivations and this
+        // no-spawn invariant are pinned.
         let manager = ComputerSessionManager::new(Some(Arc::new(ComputerControl::new())));
         manager.note_driver_ok("bot_1");
         manager
@@ -1938,12 +1950,12 @@ mod tests {
             .await;
         let arc = manager.session_for("bot_1");
         let inner = arc.lock().await;
-        assert!(inner.daemon.is_none(), "no daemon may appear from a read");
+        assert!(!inner.clone_active, "no clone may appear from a read");
         assert_eq!(inner.state, ComputerSessionState::Off);
     }
 
     #[tokio::test]
-    async fn boot_orphan_sweep_is_gated_by_o6() {
+    async fn boot_orphan_sweep_is_noop_in_direct_mode() {
         let root = std::env::temp_dir().join(format!(
             "kumo_computer_sweep_{}",
             std::time::SystemTime::now()
@@ -1971,10 +1983,13 @@ mod tests {
         }
 
         let report = sweep_sessions(&manager, Some(&root)).await;
-        assert_eq!(report.orphans_warned, 1, "pid file counted + warned");
+        // Direct mode: there is no daemon and no pid file is ever read,
+        // so even a leftover `daemon.pid` from a serve-mode install is
+        // ignored — the C1 sweep is a no-op and always reports 0.
+        assert_eq!(report.orphans_warned, 0, "direct-mode sweep is a no-op");
         assert!(
             !report.orphan_stop_attempted,
-            "O-6 gate closed: sweep never stops a foreign daemon"
+            "direct-mode sweep never stops anything"
         );
         assert_eq!(report.sessions_reset, 1);
         let arc = manager.session_for("bot_1");
