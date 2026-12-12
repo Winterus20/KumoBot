@@ -10,7 +10,7 @@ use rune_kit::{Button, ButtonVariant, Kit, TextArea};
 use crate::icons;
 use crate::mot;
 use crate::state::{AppState, DraftAttachStatus, LastTurnUsage};
-use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, UiTheme};
+use crate::theme::{hit, radius, ts, with_alpha, UiTheme, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH};
 
 fn queue_strip(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     let mut out = col().key("queue-strip").gap(6.0);
@@ -38,14 +38,12 @@ fn queue_strip(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                         .color(theme.text_secondary),
                 )
                 .child(
-                    col()
-                        .grow(1.0)
-                        .child(
-                            text(item.text.clone())
-                                .font(ts::LABEL)
-                                .color(theme.text)
-                                .truncate(),
-                        ),
+                    col().grow(1.0).child(
+                        text(item.text.clone())
+                            .font(ts::LABEL)
+                            .color(theme.text)
+                            .truncate(),
+                    ),
                 )
                 .child(
                     Button::new("Düzenle")
@@ -124,27 +122,41 @@ fn fmt_tokens(n: u64) -> String {
 }
 
 /// (short chip text, hover detail) for a last-turn usage summary.
-/// Cache read and write are separate axes; an unknown axis is "—" in
-/// both texts, never "0", and locally-estimated counts are marked
-/// "(tahmini)" in the detail instead of reading as provider-reported.
+/// Cache read and write are separate axes; the accounting layer reports
+/// them as measured counts (zero when the runtime exposed no cache axis),
+/// so an `Option` `None` is only a defensive case and renders as "—".
+/// Locally-estimated counts are marked with a "~" prefix in both texts.
 fn token_chip_texts(u: &LastTurnUsage) -> (String, String) {
-    let fmt_cache = |axis: Option<u64>| axis.map(fmt_tokens).unwrap_or_else(|| "—".to_string());
-    let fmt_cache_detail =
-        |axis: Option<u64>| axis.map(fmt_tokens).unwrap_or_else(|| "— (bilinmiyor)".to_string());
+    let mark_num = |v: u64| {
+        let text = fmt_tokens(v);
+        if u.estimated {
+            format!("~{text}")
+        } else {
+            text
+        }
+    };
+    let mark_cache = |axis: Option<u64>| match axis {
+        Some(v) => mark_num(v),
+        None => "—".to_string(),
+    };
+    let mark_cache_detail = |axis: Option<u64>| match axis {
+        Some(v) => mark_num(v),
+        None => "— (bilinmiyor)".to_string(),
+    };
     let short = format!(
         "{} giriş · {} önbellek okuma · {} önbellek yazma · {} çıkış",
-        fmt_tokens(u.input),
-        fmt_cache(u.cache_read),
-        fmt_cache(u.cache_write),
-        fmt_tokens(u.output)
+        mark_num(u.input),
+        mark_cache(u.cache_read),
+        mark_cache(u.cache_write),
+        mark_num(u.output)
     );
     let estimated = if u.estimated { " (tahmini)" } else { "" };
     let detail = format!(
-        "Son tur: {} giriş · {} önbellek okuma · {} önbellek yazma · {} çıkış tokenı{estimated}",
-        fmt_tokens(u.input),
-        fmt_cache_detail(u.cache_read),
-        fmt_cache_detail(u.cache_write),
-        fmt_tokens(u.output),
+        "Son bildirilen tur: {} giriş · {} önbellek okuma · {} önbellek yazma · {} çıkış tokenı{estimated}",
+        mark_num(u.input),
+        mark_cache_detail(u.cache_read),
+        mark_cache_detail(u.cache_write),
+        mark_num(u.output),
     );
     (short, detail)
 }
@@ -182,13 +194,19 @@ fn token_chip(s: &AppState, theme: &UiTheme) -> Option<El> {
 fn attachments_strip(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     let mut out = col().key("draft-attachments").gap(6.0);
     for att in &s.draft_attachments {
-        let size = att.size_bytes.map(|n| format!(" · {}", human_bytes(n))).unwrap_or_default();
+        let size = att
+            .size_bytes
+            .map(|n| format!(" · {}", human_bytes(n)))
+            .unwrap_or_default();
         let (line, failed) = match &att.status {
-            DraftAttachStatus::Uploading => (format!("{} ({size}) yükleniyor…", att.filename), false),
-            DraftAttachStatus::Ready => (format!("{} ({size})", att.filename), false),
-            DraftAttachStatus::Failed(err) => {
-                (format!("{} ({size}) yüklenemedi: {err}", att.filename), true)
+            DraftAttachStatus::Uploading => {
+                (format!("{} ({size}) yükleniyor…", att.filename), false)
             }
+            DraftAttachStatus::Ready => (format!("{} ({size})", att.filename), false),
+            DraftAttachStatus::Failed(err) => (
+                format!("{} ({size}) yüklenemedi: {err}", att.filename),
+                true,
+            ),
         };
         let mut chip = row()
             .key(format!("draft-att-{}", att.local_id))
@@ -202,8 +220,12 @@ fn attachments_strip(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             .child(
                 text(line)
                     .font(ts::LABEL)
-                    .color(if failed { theme.warning } else { theme.text_secondary })
-                    .truncate()
+                    .color(if failed {
+                        theme.warning
+                    } else {
+                        theme.text_secondary
+                    })
+                    .truncate(),
             );
         if failed {
             let retry_id = att.local_id.clone();
@@ -229,15 +251,28 @@ fn attachments_strip(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
 fn segment(s: &AppState, theme: &UiTheme) -> El {
     // The active segment wears the bot's identity ground (the same pair as
     // the user bubble): composer state reads as identity, not interaction.
-    let (bot_fill, bot_ink) = s.selected_bot_profile().map(crate::bot_list::bot_identity_pair)
+    let (bot_fill, bot_ink) = s
+        .selected_bot_profile()
+        .map(crate::bot_list::bot_identity_pair)
         .unwrap_or((theme.accent, theme.accent_fg));
     let seg = |auto: bool, label2: &'static str| {
         let active = s.approval_mode_auto == auto;
-        let fill = if active { bot_fill } else { with_alpha(theme.text, 0.0) };
-        let ink = if active { bot_ink } else { theme.text_secondary };
-        el()
-            .role("button")
-            .label(if auto { "Onay modu: Otomatik" } else { "Onay modu: Sor" })
+        let fill = if active {
+            bot_fill
+        } else {
+            with_alpha(theme.text, 0.0)
+        };
+        let ink = if active {
+            bot_ink
+        } else {
+            theme.text_secondary
+        };
+        el().role("button")
+            .label(if auto {
+                "Onay modu: Otomatik"
+            } else {
+                "Onay modu: Sor"
+            })
             .focusable(true)
             .h(hit::XS)
             .px(10.0)
@@ -248,14 +283,26 @@ fn segment(s: &AppState, theme: &UiTheme) -> El {
             .center()
             .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
             .on_press(move |st: &mut AppState| st.approval_mode_auto = auto)
-            .child(row().gap(5.0).center_y().child(icon(if auto { &icons::ZAP } else { &icons::APPROVALS }, 13.0).color(ink)).child(text(label2).font(ts::LABEL).color(ink)))
+            .child(
+                row()
+                    .gap(5.0)
+                    .center_y()
+                    .child(
+                        icon(if auto { &icons::ZAP } else { &icons::APPROVALS }, 13.0).color(ink),
+                    )
+                    .child(text(label2).font(ts::LABEL).color(ink)),
+            )
     };
     row()
         .key("approval-mode-segment")
         .role("group")
         .label(format!(
             "Onay modu: {}",
-            if s.approval_mode_auto { "Otomatik" } else { "Sor" }
+            if s.approval_mode_auto {
+                "Otomatik"
+            } else {
+                "Sor"
+            }
         ))
         .gap(2.0)
         .padding(4.0)
@@ -272,7 +319,12 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_botto
         .map(|b| s.is_bot_busy(&b.id))
         .unwrap_or(false);
 
-    let mut out = col().key("composer-zone").w_full().gap(8.0).px(16.0).pt(12.0)
+    let mut out = col()
+        .key("composer-zone")
+        .w_full()
+        .gap(8.0)
+        .px(16.0)
+        .pt(12.0)
         // Safe-area bottom inset (home indicator/browser chrome): zero on desktop.
         .pb(12.0 + safe_bottom);
     if !s.queue.is_empty() {
@@ -290,11 +342,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_botto
         out = out.child(attachments_strip(s, kit, theme));
     }
     if let Some(note) = &s.bench_note {
-        out = out.child(
-            text(note.clone())
-                .font(ts::CAPTION)
-                .color(theme.text_faint),
-        );
+        out = out.child(text(note.clone()).font(ts::CAPTION).color(theme.text_faint));
     }
     // Last-turn token chip: present only when per-turn usage exists in
     // state (see `last_turn_usage`); absent data leaves layout untouched.
@@ -315,7 +363,9 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_botto
     let send_disabled = !busy
         && ((s.draft.text.trim().is_empty() && !s.draft_has_ready_attachment())
             || s.draft_has_pending_attachment());
-    let (accent_fill, accent_ink) = s.selected_bot_profile().map(crate::bot_list::bot_identity_pair)
+    let (accent_fill, accent_ink) = s
+        .selected_bot_profile()
+        .map(crate::bot_list::bot_identity_pair)
         .unwrap_or((theme.accent, theme.accent_fg));
     let (send_label, send_fill, send_ink, send_glyph) = if busy {
         ("Durdur", theme.raised, theme.danger, &icons::STOP)
@@ -359,88 +409,83 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_botto
         _ => "Mesaj yazın…".to_string(),
     };
     let mut bar = row()
-            .key("composer")
-            .w_full()
-            .px(12.0)
-            .py(10.0)
-            .gap(8.0)
-            .radius(radius::SHEET)
-            .fill(theme.composer_fill)
-            .border(1.0, theme.border)
-            // The pill is one step above the pane (`composer_fill` = raised)
-            // and sealed by its hairline, so no shadow is needed here; the
-            // recesses inside it (segment, chips) stay `inset`.
-            .center_y()
-            .child(
-                el()
-                    .key("composer-attach")
-                    .role("button")
-                    .label("Ekle")
-                    .help("Ekle")
-                    .focusable(true)
-                    .size(hit::SM, hit::SM)
-                    .radius(radius::SHEET)
-                    // Hover makes the attach target obvious under the
-                    // pointer (send-button pattern): tint fades in on the
-                    // hover token instead of the glyph sitting inert.
-                    .fill(with_alpha(theme.text, 0.0))
-                    .hover(theme.hover_fill)
-                    .token_hover_motion(mot::hover(), mot::hover())
-                    .center()
-                    .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
-                    .on_press(|_st: &mut AppState, tx: &mut rune::Tx| {
-                        let mut options = rune::FileDialogOptions::new();
-                        options.title = "Dosya seç".to_string();
-                        tx.pick_files(options, |st: &mut AppState, result, _tx| {
-                            if let Ok(Some(handles)) = result {
-                                st.attach_file_handles(&handles);
+        .key("composer")
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .radius(radius::SHEET)
+        .fill(theme.composer_fill)
+        .border(1.0, theme.border)
+        // The pill is one step above the pane (`composer_fill` = raised)
+        // and sealed by its hairline, so no shadow is needed here; the
+        // recesses inside it (segment, chips) stay `inset`.
+        .center_y()
+        .child(
+            el().key("composer-attach")
+                .role("button")
+                .label("Ekle")
+                .help("Ekle")
+                .focusable(true)
+                .size(hit::SM, hit::SM)
+                .radius(radius::SHEET)
+                // Hover makes the attach target obvious under the
+                // pointer (send-button pattern): tint fades in on the
+                // hover token instead of the glyph sitting inert.
+                .fill(with_alpha(theme.text, 0.0))
+                .hover(theme.hover_fill)
+                .token_hover_motion(mot::hover(), mot::hover())
+                .center()
+                .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                .on_press(|_st: &mut AppState, tx: &mut rune::Tx| {
+                    let mut options = rune::FileDialogOptions::new();
+                    options.title = "Dosya seç".to_string();
+                    tx.pick_files(options, |st: &mut AppState, result, _tx| {
+                        if let Ok(Some(handles)) = result {
+                            st.attach_file_handles(&handles);
+                        }
+                    });
+                })
+                .child(icon(&icons::PLUS, 18.0).color(theme.text_secondary)),
+        )
+        .child(
+            col().grow(1.0).min_w(0.0).child(
+                TextArea::new(&s.draft)
+                    .plain()
+                    .auto_grow(1, 6)
+                    .width(None)
+                    .placeholder(composer_placeholder)
+                    .label("Mesaj")
+                    // Ctrl+Enter-send preference: plain Return inserts a newline and
+                    // primary-modifier+Return submits (vendor TextArea semantics);
+                    // off (the default) keeps Enter-to-send exactly as before.
+                    .return_inserts_newline(s.rune_prefs.send_shortcut_ctrl_enter)
+                    // Task-8: the model accessor makes the draft field focusable
+                    // (Rune focuses a text field only when `input.access` exists)
+                    // and is where the palette hands focus back to on close.
+                    .on_edit(|st: &mut AppState| &mut st.draft)
+                    .on_submit(|st: &mut AppState, _tx: &mut rune::Tx| st.send_or_queue_draft())
+                    .on_input_paste(
+                        |st: &mut AppState,
+                         content: &rune::ClipboardContent,
+                         _tx: &mut rune::Tx| {
+                            if !content.files().is_empty() {
+                                st.attach_paths(content.files());
+                                return true;
                             }
-                        });
-                    })
-                    .child(icon(&icons::PLUS, 18.0).color(theme.text_secondary)),
-            )
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .child(
-                        TextArea::new(&s.draft)
-                            .plain()
-                            .auto_grow(1, 6)
-                            .width(None)
-                            .placeholder(composer_placeholder)
-                            .label("Mesaj")
-                            // Ctrl+Enter-send preference: plain Return inserts a newline and
-                            // primary-modifier+Return submits (vendor TextArea semantics);
-                            // off (the default) keeps Enter-to-send exactly as before.
-                            .return_inserts_newline(s.rune_prefs.send_shortcut_ctrl_enter)
-                            // Task-8: the model accessor makes the draft field focusable
-                            // (Rune focuses a text field only when `input.access` exists)
-                            // and is where the palette hands focus back to on close.
-                            .on_edit(|st: &mut AppState| &mut st.draft)
-                            .on_submit(|st: &mut AppState, _tx: &mut rune::Tx| {
-                                st.send_or_queue_draft()
-                            })
-                            .on_input_paste(
-                                |st: &mut AppState, content: &rune::ClipboardContent, _tx: &mut rune::Tx| {
-                                    if !content.files().is_empty() {
-                                        st.attach_paths(content.files());
-                                        return true;
-                                    }
-                                    if let Some(image) = content.image() {
-                                        let bytes = image.png().to_vec();
-                                        st.attach_bytes("pano-gorseli.png", Some("image/png"), bytes);
-                                        return true;
-                                    }
-                                    false
-                                },
-                            )
-                            .build(kit)
-                            // Task-8: where the command palette hands focus back.
-                            .key("composer-input"),
-                    ),
-            )
-            ;
+                            if let Some(image) = content.image() {
+                                let bytes = image.png().to_vec();
+                                st.attach_bytes("pano-gorseli.png", Some("image/png"), bytes);
+                                return true;
+                            }
+                            false
+                        },
+                    )
+                    .build(kit)
+                    // Task-8: where the command palette hands focus back.
+                    .key("composer-input"),
+            ),
+        );
     if !narrow {
         // <600pt: the Ask/Auto segment (~110pt) leaves the row so the
         // textarea keeps a usable share of the ~356pt column. Dictation is
@@ -500,7 +545,12 @@ mod tests {
 
     #[test]
     fn send_is_icon_only_with_tooltip_and_disabled_while_empty() {
-        let mut rt = Runtime::new(state_with_bot(), composer_view, (900.0, 400.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(
+            state_with_bot(),
+            composer_view,
+            (900.0, 400.0),
+            Env::new(true, 1.0),
+        );
         rt.frame(1.0 / 60.0);
 
         // Empty draft: icon-only, labelled, tooltip'd, dimmed, unfocusable.
@@ -512,10 +562,16 @@ mod tests {
             "square hit::SM box, no text width: {:?}",
             send.rect
         );
-        assert!((send.opacity - 0.4).abs() < 0.01, "empty draft dims to 40%: {}", send.opacity);
+        assert!(
+            (send.opacity - 0.4).abs() < 0.01,
+            "empty draft dims to 40%: {}",
+            send.opacity
+        );
         assert!(!send.focusable, "disabled send takes no focus");
         assert!(
-            rt.elements().iter().all(|e| e.text.as_deref() != Some("Gönder")),
+            rt.elements()
+                .iter()
+                .all(|e| e.text.as_deref() != Some("Gönder")),
             "the word Gönder is not drawn anywhere"
         );
 
@@ -530,15 +586,27 @@ mod tests {
         }
         let send = send_info(&rt);
         assert_eq!(send.label.as_deref(), Some("Gönder"));
-        assert!((send.opacity - 1.0).abs() < 0.01, "ready send is full opacity: {}", send.opacity);
+        assert!(
+            (send.opacity - 1.0).abs() < 0.01,
+            "ready send is full opacity: {}",
+            send.opacity
+        );
         assert!(send.focusable, "ready send is focusable");
 
         // Busy: same button identity becomes the stop square.
         rt.update(|s: &mut AppState, _tx| s.busy_bot = Some("bot-1".to_string()));
         rt.frame(1.0 / 60.0);
         let stop = send_info(&rt);
-        assert_eq!(stop.label.as_deref(), Some("Durdur"), "busy flip swaps the label");
-        assert_eq!(stop.help.as_deref(), Some("Durdur"), "busy flip swaps the tooltip");
+        assert_eq!(
+            stop.label.as_deref(),
+            Some("Durdur"),
+            "busy flip swaps the label"
+        );
+        assert_eq!(
+            stop.help.as_deref(),
+            Some("Durdur"),
+            "busy flip swaps the tooltip"
+        );
         assert!((stop.opacity - 1.0).abs() < 0.01, "stop is never dimmed");
     }
 
@@ -552,9 +620,15 @@ mod tests {
             output: 3_210,
         };
         let (short, detail) = token_chip_texts(&usage);
-        assert_eq!(short, "12.400 giriş · — önbellek okuma · — önbellek yazma · 3.210 çıkış");
+        assert_eq!(
+            short,
+            "12.400 giriş · — önbellek okuma · — önbellek yazma · 3.210 çıkış"
+        );
         assert!(detail.contains("— (bilinmiyor)"), "detail: {detail}");
-        assert!(!short.contains("0 önbellek"), "unknown cache is never 0: {short}");
+        assert!(
+            !short.contains("0 önbellek"),
+            "unknown cache is never 0: {short}"
+        );
     }
 
     #[test]
@@ -567,9 +641,15 @@ mod tests {
             output: 0,
         };
         let (short, detail) = token_chip_texts(&usage);
-        assert_eq!(short, "900 giriş · 128.400 önbellek okuma · 2.500 önbellek yazma · 0 çıkış");
+        assert_eq!(
+            short,
+            "900 giriş · 128.400 önbellek okuma · 2.500 önbellek yazma · 0 çıkış"
+        );
         assert!(!detail.contains('—'), "known cache needs no dash: {detail}");
-        assert!(!detail.contains("tahmini"), "reported counts carry no estimate mark: {detail}");
+        assert!(
+            !detail.contains("tahmini"),
+            "reported counts carry no estimate mark: {detail}"
+        );
     }
 
     #[test]
@@ -583,10 +663,16 @@ mod tests {
             output: 5,
         };
         let (short, detail) = token_chip_texts(&usage);
-        assert_eq!(short, "10 giriş · 0 önbellek okuma · — önbellek yazma · 5 çıkış");
-        assert!(detail.contains("0 önbellek okuma"), "detail: {detail}");
+        assert_eq!(
+            short,
+            "~10 giriş · ~0 önbellek okuma · — önbellek yazma · ~5 çıkış"
+        );
+        assert!(detail.contains("~0 önbellek okuma"), "detail: {detail}");
         assert!(detail.contains("— (bilinmiyor)"), "detail: {detail}");
-        assert!(detail.ends_with("(tahmini)"), "estimated counts are marked: {detail}");
+        assert!(
+            detail.ends_with("(tahmini)"),
+            "estimated counts are marked: {detail}"
+        );
     }
 
     #[test]
@@ -658,10 +744,12 @@ mod tests {
             .expect("token chip laid out once usage exists");
         assert_eq!(
             chip.label.as_deref(),
-            Some("12.400 giriş · 128.400 önbellek okuma · — önbellek yazma · 3.210 çıkış")
+            Some("~12.400 giriş · ~128.400 önbellek okuma · — önbellek yazma · ~3.210 çıkış")
         );
         assert!(
-            chip.help.as_deref().is_some_and(|h| h.ends_with("(tahmini)")),
+            chip.help
+                .as_deref()
+                .is_some_and(|h| h.ends_with("(tahmini)")),
             "estimated counts keep their mark in the detail: {:?}",
             chip.help
         );
@@ -709,7 +797,10 @@ mod tests {
         // Plain Enter now inserts a newline and submits nothing.
         rt.key(KeyEvent::from(Key::Enter));
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.draft.text, "merhaba\n", "plain Enter inserts a newline");
+        assert_eq!(
+            rt.state.draft.text, "merhaba\n",
+            "plain Enter inserts a newline"
+        );
         assert!(sent_user_texts(&rt).is_empty(), "plain Enter must not send");
         assert!(rt.state.busy_bot.is_none());
 
@@ -717,10 +808,18 @@ mod tests {
         // Mods contract) submits through the same on_submit path.
         rt.key(KeyEvent {
             key: Key::Enter,
-            mods: Mods { cmd: true, ctrl: true, ..Mods::default() },
+            mods: Mods {
+                cmd: true,
+                ctrl: true,
+                ..Mods::default()
+            },
         });
         rt.frame(1.0 / 60.0);
-        assert_eq!(sent_user_texts(&rt), ["merhaba"], "primary+Enter submits (trimmed)");
+        assert_eq!(
+            sent_user_texts(&rt),
+            ["merhaba"],
+            "primary+Enter submits (trimmed)"
+        );
         assert!(rt.state.draft.text.is_empty(), "draft clears on send");
         assert_eq!(rt.state.busy_bot.as_deref(), Some("bot-1"));
     }

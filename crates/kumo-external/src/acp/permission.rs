@@ -1,17 +1,126 @@
+use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use kumo_proto::{ApprovalKind, ApprovalStatus};
 use serde_json::{json, Value};
 use tokio::sync::Notify;
 
-use kumo_security::ApprovalGate;
+use kumo_security::{ApprovalGate, ToolPolicyIdentity};
 
 use tracing::warn;
 
 use crate::ExternalAgentEvent;
 
 use super::transport::ACP_APPROVAL_TIMEOUT;
+
+/// One in-memory "allow for this session" grant: bot, ACP session id,
+/// approval-kind bucket and the exact title. Deriving `Hash`/`Eq` keeps the
+/// set lookup a single exact comparison with no prefix widening.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct SessionGrantKey {
+    bot_id: String,
+    session_id: String,
+    tool: String,
+    title: String,
+}
+
+type SessionGrantCache = Mutex<HashSet<SessionGrantKey>>;
+
+/// In-memory "allow for this ACP session" memory.
+///
+/// An external agent has no provenance for a durable grant: every request it
+/// raises is created explicit-none at the gate, so an "always" click in the
+/// Approval Center can never write a `tool_policies` row. A title-scoped
+/// allowance may still exist, but only here: nothing is persisted, so a
+/// restart forgets every grant, and an identical title from a different
+/// session or bot still prompts.
+fn session_allow_cache() -> &'static SessionGrantCache {
+    static CACHE: OnceLock<SessionGrantCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn session_grant_key(bot_id: &str, session_id: &str, tool: &str, title: &str) -> SessionGrantKey {
+    SessionGrantKey {
+        bot_id: bot_id.to_string(),
+        session_id: session_id.to_string(),
+        tool: tool.to_string(),
+        title: title.to_string(),
+    }
+}
+
+/// Creates a pending approval request and waits for its decision.
+///
+/// `policy` is the gate-produced identity derived from validated arguments
+/// ([`ToolPolicyIdentity::from_gated_args`]). `None` marks the row
+/// explicit-none, which is the only shape external-agent requests may use:
+/// their payload carries no trusted tool name, so an always decision must
+/// stand as allow-once. The gate's broadcaster is private, so this waits by
+/// polling `get`, mirroring the gate's own no-broadcaster path.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn request_tool_approval_and_wait(
+    gate: &ApprovalGate,
+    bot_id: Option<String>,
+    kind: ApprovalKind,
+    summary: String,
+    payload: Value,
+    timeout: Duration,
+    cancel_notify: &Notify,
+    policy: Option<&ToolPolicyIdentity>,
+) -> ApprovalStatus {
+    let timeout = if timeout.is_zero() {
+        ACP_APPROVAL_TIMEOUT
+    } else {
+        timeout
+    };
+    let request = match gate
+        .request_tool_approval(bot_id, kind, summary, payload, policy)
+        .await
+    {
+        Ok(request) => request,
+        Err(err) => {
+            warn!(error = %err, "failed to create external-agent approval request");
+            return ApprovalStatus::Denied;
+        }
+    };
+
+    if let Ok(Some(existing)) = gate.get(&request.id).await {
+        if existing.status != ApprovalStatus::Pending {
+            return existing.status;
+        }
+    }
+
+    let deadline = tokio::time::sleep(timeout);
+    tokio::pin!(deadline);
+
+    loop {
+        tokio::select! {
+            _ = cancel_notify.notified() => {
+                let _ = gate.expire(&request.id, "cancelled").await;
+                return ApprovalStatus::Expired;
+            }
+            _ = &mut deadline => {
+                let _ = gate.expire(&request.id, "timeout").await;
+                return ApprovalStatus::Expired;
+            }
+            _ = tokio::time::sleep(Duration::from_millis(200)) => {
+                match gate.get(&request.id).await {
+                    Ok(Some(latest)) if latest.status != ApprovalStatus::Pending => {
+                        return latest.status;
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        // Fail closed: an unreadable approval must never act
+                        // as an allow.
+                        warn!(error = %err, "failed to read external-agent approval status");
+                        return ApprovalStatus::Denied;
+                    }
+                }
+            }
+        }
+    }
+}
 
 /// Permission bridge context passed to an ACP session so session/request_permission
 /// flows cleanly into KumoBot ApprovalGate.
@@ -49,17 +158,17 @@ pub(super) async fn handle_permission_request(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    let session_id = params
+        .get("sessionId")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
 
-    // Durable allow-always identity: ACP kind (fallback: tool name) grants
-    // only titles carrying the stored title prefix. See ApprovalGate
-    // tool_policy_allows / record_tool_policy for the matching semantics.
-    // A durable grant is only meaningful for a specific title: short or
-    // generic titles (including the fallback label) must never be recorded
-    // or matched, because the prefix rule would widen them to future calls.
+    // Session-scoped allowance identity: approval-kind bucket (fallback: tool
+    // name) plus the exact title. This is in-memory only; the durable grant
+    // path is closed for external agents because their approvals are
+    // explicit-none at the gate.
     let policy_tool = policy_tool_name(tool_call, kind_str);
-    let policy_pattern = title.clone();
-    let policy_usable = policy_pattern.chars().count() >= 8
-        && policy_pattern != "External agent tool action";
 
     let Some(ctx) = perm_ctx else {
         if let Some(tx) = &event_tx {
@@ -73,14 +182,14 @@ pub(super) async fn handle_permission_request(
         return choose_permission_outcome(&options, false, false);
     };
 
-    // Fast path: a stored grant already covers this action, so the gate is
-    // skipped entirely (no ApprovalNeeded event, no prompt). The durable
-    // scope is honored by preferring allow_always over allow_once.
-    if policy_usable
-        && ctx
-            .approval_gate
-            .tool_policy_allows(&ctx.bot_id, &policy_tool, &policy_pattern)
-            .await
+    // Fast path: this exact action (bot + ACP session + kind + title) was
+    // already allowed in this process, so the gate is skipped entirely (no
+    // ApprovalNeeded event, no prompt, no DB write).
+    let grant_key = session_grant_key(&ctx.bot_id, &session_id, &policy_tool, &title);
+    if session_allow_cache()
+        .lock()
+        .map(|cache| cache.contains(&grant_key))
+        .unwrap_or(false)
     {
         return choose_permission_outcome(&options, true, true);
     }
@@ -94,41 +203,29 @@ pub(super) async fn handle_permission_request(
             .await;
     }
 
-    let timeout = if ctx.timeout.is_zero() {
-        ACP_APPROVAL_TIMEOUT
-    } else {
-        ctx.timeout
-    };
-
-    let status = ctx
-        .approval_gate
-        .request_and_wait(
-            Some(ctx.bot_id.clone()),
-            approval_kind,
-            title,
-            params.clone(),
-            timeout,
-            Some(cancel_notify),
-        )
-        .await
-        .unwrap_or(ApprovalStatus::Denied);
-
+    let status = request_tool_approval_and_wait(
+        &ctx.approval_gate,
+        Some(ctx.bot_id.clone()),
+        approval_kind,
+        title,
+        params.clone(),
+        ctx.timeout,
+        cancel_notify,
+        // Explicit-none: the external agent controls the payload, so it can
+        // never carry a trusted tool identity. An always decision stands as
+        // allow-once and records nothing durable.
+        None,
+    )
+    .await;
     let approved = status == ApprovalStatus::Approved;
-    let mut prefer_always = false;
-    if approved && policy_usable && has_allow_always_option(&options) {
-        // The gate currently has no separate always choice, so an approval
-        // while the agent offers allow_always is recorded as a durable
-        // grant and honored with the always scope below. A failed record
-        // must not pretend durability: fall back to the once scope.
-        match ctx
-            .approval_gate
-            .record_tool_policy(&ctx.bot_id, &policy_tool, &policy_pattern)
-            .await
-        {
-            Ok(()) => prefer_always = true,
-            Err(err) => {
-                warn!(error = %err, bot_id = %ctx.bot_id, "failed to record allow-always policy; falling back to allow-once");
-            }
+
+    // The adapter's own allow_always option is honored so it stops asking;
+    // its scope is this ACP session at most, and our in-memory memory covers
+    // the repeats it still raises. The database is never touched.
+    let prefer_always = approved && has_allow_always_option(&options);
+    if approved {
+        if let Ok(mut cache) = session_allow_cache().lock() {
+            cache.insert(grant_key);
         }
     }
     choose_permission_outcome(&options, approved, prefer_always)

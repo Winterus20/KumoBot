@@ -74,7 +74,7 @@ async fn setup_state() -> TestState {
     let bot_manager = BotManager::new(db.clone(), event_tx.clone());
     let primary = bot_manager
         .create_bot(CreateBotRequest {
-                computer: None,
+            computer: None,
             name: "Kumo Prime".to_string(),
             role: Some(BotRole::Primary),
             provider: ProviderKind::OpenAiCompat,
@@ -242,24 +242,23 @@ async fn telemetry_breaks_down_usage_by_rail_with_windows_wallet_and_today() {
         .record_usage(usage("TokenHarbor", false, true))
         .await
         .unwrap();
-    let obs = |provider: &str,
-               window: &str,
-               remaining: Option<f64>,
-               wallet: Option<f64>,
-               at: &str| QuotaObservation {
-        bot_id: String::new(),
-        provider: provider.to_string(),
-        source: "probe".to_string(),
-        window_label: window.to_string(),
-        wallet_usd: wallet,
-        remaining_percentage: remaining,
-        used: None,
-        size: None,
-        reset_at: None,
-        is_unlimited: false,
-        raw_json: "{}".to_string(),
-        observed_at: at.to_string(),
-    };
+    let obs =
+        |provider: &str, window: &str, remaining: Option<f64>, wallet: Option<f64>, at: &str| {
+            QuotaObservation {
+                bot_id: String::new(),
+                provider: provider.to_string(),
+                source: "probe".to_string(),
+                window_label: window.to_string(),
+                wallet_usd: wallet,
+                remaining_percentage: remaining,
+                used: None,
+                size: None,
+                reset_at: None,
+                is_unlimited: false,
+                raw_json: "{}".to_string(),
+                observed_at: at.to_string(),
+            }
+        };
     h.state
         .db
         .record_quota_observation(obs(
@@ -316,11 +315,10 @@ async fn telemetry_breaks_down_usage_by_rail_with_windows_wallet_and_today() {
 #[tokio::test]
 async fn create_bot_rejects_blank_name_with_400() {
     let h = setup_state().await;
-    let err =
-        match create_bot(State(h.state.clone()), Json(test_create_bot_request("   "))).await {
-            Ok(_) => panic!("blank bot name must be rejected"),
-            Err(err) => err,
-        };
+    let err = match create_bot(State(h.state.clone()), Json(test_create_bot_request("   "))).await {
+        Ok(_) => panic!("blank bot name must be rejected"),
+        Err(err) => err,
+    };
     assert_eq!(err.status, StatusCode::BAD_REQUEST);
     assert!(
         err.message.contains("bot name cannot be empty"),
@@ -586,8 +584,7 @@ async fn bot_chat_clear_flushes_archives_resets_and_memory_pin_roundtrip() {
     };
     assert_eq!(err.status, StatusCode::NOT_FOUND);
 
-    let err = match list_bot_memories(State(h.state.clone()), Path("missing-bot".into())).await
-    {
+    let err = match list_bot_memories(State(h.state.clone()), Path("missing-bot".into())).await {
         Ok(_) => panic!("memories of a missing bot must fail"),
         Err(err) => err,
     };
@@ -647,14 +644,10 @@ async fn upload_then_send_binds_attachment_and_writes_file() {
 
     let mut headers = HeaderMap::new();
     headers.insert("x-upload-filename", "rapor.pdf".parse().unwrap());
-    let uploaded = upload_attachment(
-        State(h.state.clone()),
-        headers,
-        Body::from("PDF-BYTES"),
-    )
-    .await
-    .unwrap()
-    .0;
+    let uploaded = upload_attachment(State(h.state.clone()), headers, Body::from("PDF-BYTES"))
+        .await
+        .unwrap()
+        .0;
     assert_eq!(uploaded.filename, "rapor.pdf");
     assert_eq!(uploaded.size_bytes, 9);
     assert!(uploaded.message_id.is_none());
@@ -674,7 +667,10 @@ async fn upload_then_send_binds_attachment_and_writes_file() {
     .unwrap()
     .0;
     let msgs = h.state.db.list_active_messages(&bot_id).await.unwrap();
-    let user = msgs.iter().find(|m| m.id == ack.user_message_id).expect("user msg");
+    let user = msgs
+        .iter()
+        .find(|m| m.id == ack.user_message_id)
+        .expect("user msg");
     assert_eq!(user.attachments.len(), 1);
     assert_eq!(
         user.attachments[0].message_id.as_deref(),
@@ -682,14 +678,22 @@ async fn upload_then_send_binds_attachment_and_writes_file() {
     );
 
     // The model context carries the manifest with the workspace path.
-    let ctx = h.state.memory.build_context(&bot_id, "", &[]).await.unwrap();
+    let ctx = h
+        .state
+        .memory
+        .build_context(&bot_id, "", &[])
+        .await
+        .unwrap();
     let joined = ctx
         .messages
         .iter()
         .map(|m| m.content.clone())
         .collect::<Vec<_>>()
         .join("\n");
-    assert!(joined.contains(&uploaded.rel_path), "manifest missing: {joined}");
+    assert!(
+        joined.contains(&uploaded.rel_path),
+        "manifest missing: {joined}"
+    );
 
     // Traversal in the supplied name collapses to the base name.
     let mut headers = HeaderMap::new();
@@ -725,7 +729,8 @@ async fn send_message_rejects_empty_content_with_400() {
     };
     assert_eq!(err.status, StatusCode::BAD_REQUEST);
     assert!(
-        err.message.contains("message content cannot be empty without attachments"),
+        err.message
+            .contains("message content cannot be empty without attachments"),
         "{}",
         err.message
     );
@@ -774,10 +779,9 @@ async fn vault_key_empty_secret_400_and_set_list_delete_roundtrip() {
     assert_eq!(keys.len(), 1);
     assert_eq!(keys[0].key_name, "handler_test_key");
 
-    let Json(deleted) =
-        delete_vault_key(State(h.state.clone()), Path("handler_test_key".into()))
-            .await
-            .unwrap();
+    let Json(deleted) = delete_vault_key(State(h.state.clone()), Path("handler_test_key".into()))
+        .await
+        .unwrap();
     assert_eq!(deleted.key_name, "handler_test_key");
     assert!(deleted.deleted);
 
@@ -851,6 +855,7 @@ async fn decide_approval_unknown_id_is_404() {
             decision: ApprovalDecision::Approve,
             decided_by: "handler-test".into(),
             reason: None,
+            always: false,
         }),
     )
     .await

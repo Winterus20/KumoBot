@@ -1,8 +1,12 @@
 //! Per-bot Playwright MCP clone registration (computer-use Wave 3).
 //!
 //! Each bot that has computer use switched on gets its own stdio MCP server,
-//! `browser-<bot_id>`, so two bots never share one browser profile or output
-//! directory. The template is the spike-verified Playwright MCP invocation:
+//! `browser-<8-char suffix>` (see [`browser_server_id`]), so two bots never
+//! share one browser profile or output directory. The id is deliberately short:
+//! the exposed tool name is `mcp__<server_id>__<tool_name>` and the tool
+//! registry rejects names longer than 64, so the clone id must leave room for
+//! the longest Playwright tool. The template is the spike-verified Playwright
+//! MCP invocation:
 //!
 //! ```text
 //! node <cli.js> --browser=chrome \
@@ -44,9 +48,19 @@ pub const PINNED_PLAYWRIGHT_MCP_VERSION: &str = "0.0.87";
 
 /// Prefix every per-bot browser clone id carries.
 ///
-/// `kumo-agent`'s computer-surface gate (`mcp_surface`) keys off this prefix
-/// (`browser-` / `computer-`), so the id shape is part of that contract.
+/// Both computer-surface predicate implementations key off this prefix: the
+/// `kumo-agent` dispatch gate (`mcp_surface`) and
+/// `kumo-mcp::is_computer_surface_server` (also consumed by `kumo-external`'s
+/// ACP/Copilot scope). The prefix is therefore a cross-crate contract and
+/// must not change without updating both predicate sites atomically. Only the
+/// suffix is shortened.
 pub const BROWSER_SERVER_ID_PREFIX: &str = "browser-";
+
+/// Number of trailing alphanumeric bot-id characters embedded in the clone id.
+///
+/// Bot ids are `bot_<32 hex>` (`kumo-store`), so eight characters are the
+/// last eight hex digits: 32 bits of suffix entropy, deterministic per bot.
+const BROWSER_SERVER_ID_SUFFIX_LEN: usize = 8;
 
 /// Display name shown in the MCP panel for every browser clone.
 pub const BROWSER_SERVER_NAME: &str = "Browser (Playwright MCP)";
@@ -54,9 +68,42 @@ pub const BROWSER_SERVER_NAME: &str = "Browser (Playwright MCP)";
 /// Executable that runs the Playwright MCP `cli.js`.
 pub const BROWSER_MCP_COMMAND: &str = "node";
 
-/// `browser-<bot_id>` for the bot's clone.
+/// Short deterministic id for the bot's clone: `browser-` + the last eight
+/// alphanumeric characters of `bot_id`.
+///
+/// For a real bot id (`bot_00112233445566778899aabbccddeeff`) this is
+/// `browser-ccddeeff` (16 chars). The exposed tool name is
+/// `mcp__<server_id>__<tool_name>`: 5 + 16 + 2 + 23 (`browser_take_screenshot`,
+/// the longest Playwright tool) = 46, comfortably inside the tool registry's
+/// 64-char limit (`kumo-agent::tools::registry`). Before this change
+/// `browser-` + the full 36-char bot id produced 66-char names that the
+/// registry dropped silently.
+///
+/// The suffix is derived from the bot id alone, so the same bot always yields
+/// the same id and clone registration stays idempotent. It is filtered to
+/// ASCII alphanumerics: underscores/hyphens in the id would otherwise allow a
+/// `__` sequence, which is reserved as the MCP tool-name separator.
 pub fn browser_server_id(bot_id: &str) -> String {
-    format!("{BROWSER_SERVER_ID_PREFIX}{bot_id}")
+    format!("{BROWSER_SERVER_ID_PREFIX}{}", browser_id_suffix(bot_id))
+}
+
+/// Last [`BROWSER_SERVER_ID_SUFFIX_LEN`] ASCII alphanumerics of `bot_id`,
+/// kept in order. A fully non-alphanumeric id falls back to `"0"` so the
+/// clone id never degenerates to the bare prefix.
+fn browser_id_suffix(bot_id: &str) -> String {
+    let mut suffix: String = bot_id
+        .chars()
+        .rev()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(BROWSER_SERVER_ID_SUFFIX_LEN)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if suffix.is_empty() {
+        suffix.push('0');
+    }
+    suffix
 }
 
 /// `<home>/computer/<bot_id>/browser-profile` (`--user-data-dir`).
@@ -91,7 +138,10 @@ pub fn browser_mcp_cli_path(home: &Path) -> PathBuf {
 /// Pure half of [`browser_mcp_cli_path`]: override (if any) wins over the
 /// pinned path. Empty/whitespace overrides count as unset.
 fn cli_path_for(home: &Path, override_path: Option<&str>) -> PathBuf {
-    match override_path.map(str::trim).filter(|value| !value.is_empty()) {
+    match override_path
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
         Some(path) => PathBuf::from(path),
         None => pinned_browser_cli_path(home),
     }
@@ -124,7 +174,10 @@ pub fn clone_config_for_bot(
                 "--user-data-dir={}",
                 browser_profile_dir(home, bot_id).display()
             ),
-            format!("--output-dir={}", browser_output_dir(home, bot_id).display()),
+            format!(
+                "--output-dir={}",
+                browser_output_dir(home, bot_id).display()
+            ),
             "--image-responses=omit".to_string(),
         ],
         env: BTreeMap::new(),
@@ -148,23 +201,14 @@ pub fn ensure_clone_dirs(home: &Path, bot_id: &str) -> std::io::Result<()> {
 pub enum BrowserCloneOutcome {
     /// Config inserted into the manager now (handshake may still be pending
     /// or failed; the config is the user intent and is checked separately).
-    Registered {
-        server_id: String,
-    },
+    Registered { server_id: String },
     /// A clone with this id is already tracked; nothing was touched, so a
     /// live headed browser keeps its state.
-    AlreadyRegistered {
-        server_id: String,
-    },
+    AlreadyRegistered { server_id: String },
     /// `cli.js` does not exist; nothing registered, nothing allowlisted.
-    MissingCli {
-        cli_path: PathBuf,
-    },
+    MissingCli { cli_path: PathBuf },
     /// The per-bot directories could not be created; nothing registered.
-    DirError {
-        path: PathBuf,
-        error: String,
-    },
+    DirError { path: PathBuf, error: String },
 }
 
 impl BrowserCloneOutcome {
@@ -181,10 +225,10 @@ impl BrowserCloneOutcome {
 
 /// Registers the per-bot browser clone if (and only if) it is not tracked yet.
 ///
-/// Idempotent by design: an existing `browser-<bot_id>` entry is left
-/// completely untouched (no respawn, no config rewrite) so a live headed
-/// browser is never disturbed by an unrelated bot update. Missing CLI and
-/// directory failures only WARN; the caller's bot create/update proceeds.
+/// Idempotent by design: an existing clone entry (same [`browser_server_id`])
+/// is left completely untouched (no respawn, no config rewrite) so a live
+/// headed browser is never disturbed by an unrelated bot update. Missing CLI
+/// and directory failures only WARN; the caller's bot create/update proceeds.
 pub async fn ensure_browser_clone(
     mcp: &McpManager,
     bot_id: &str,
@@ -265,12 +309,74 @@ mod tests {
         let cli = pinned_browser_cli_path(&home);
         let config = clone_config_for_bot("bot_abc", &home, &cli, true);
 
-        assert_eq!(config.id, "browser-bot_abc");
+        assert_eq!(config.id, "browser-botabc");
         assert_eq!(config.id, browser_server_id("bot_abc"));
         assert_eq!(config.name, "Browser (Playwright MCP)");
         assert_eq!(config.command, "node");
         assert!(config.enabled);
         assert!(config.env.is_empty(), "no secret may reach the browser");
+    }
+
+    #[test]
+    fn clone_id_is_short_deterministic_and_fits_the_tool_name_limit() {
+        // Real bot id shape: `bot_` + 32 hex (`kumo-store`).
+        let bot_id = "bot_00112233445566778899aabbccddeeff";
+        let id = browser_server_id(bot_id);
+        assert_eq!(id, "browser-ccddeeff", "last eight hex digits");
+        assert_eq!(id.len(), 16);
+        assert_eq!(id, browser_server_id(bot_id), "same bot, same id");
+        assert!(!id.contains("__"), "no reserved MCP separator: {id}");
+        assert!(
+            id.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'),
+            "registry alphabet only: {id}"
+        );
+
+        // The exposed name must stay inside the registry's 64-char limit:
+        // mcp__ (5) + id (16) + __ (2) + tool (23) = 46.
+        let longest = crate::format_mcp_tool_name(&id, "browser_take_screenshot");
+        assert_eq!(
+            longest, "mcp__browser-ccddeeff__browser_take_screenshot",
+            "id and tool are joined verbatim"
+        );
+        assert_eq!(longest.len(), 46);
+        for tool in [
+            "browser_navigate",
+            "browser_evaluate",
+            "browser_take_screenshot",
+        ] {
+            let name = crate::format_mcp_tool_name(&id, tool);
+            assert!(
+                name.len() <= 64,
+                "{name} ({} chars) would be dropped by the registry",
+                name.len()
+            );
+        }
+
+        // Two bots that differ only in their last characters never collide,
+        // and identical tails are the only way to share a clone id.
+        let other = "bot_00112233445566778899aabbccddeefe";
+        assert_ne!(browser_server_id(other), id);
+        assert_eq!(
+            browser_server_id("bot_ffffffffffffffffffffffffccddeeff"),
+            id
+        );
+    }
+
+    #[test]
+    fn clone_id_suffix_never_forges_the_namespace_separator() {
+        // Separators are dropped, not mapped, so `__` cannot be constructed
+        // even from short or hostile ids.
+        assert_eq!(browser_server_id("bot_a__b"), "browser-botab");
+        assert_eq!(browser_server_id("__"), "browser-0");
+        assert_eq!(browser_server_id("bot_ünïcode"), "browser-botncode");
+        for id in [
+            browser_server_id("bot_a__b"),
+            browser_server_id("__"),
+            browser_server_id("bot_ünïcode"),
+        ] {
+            assert!(!id.contains("__"), "{id} must not carry the separator");
+        }
     }
 
     #[test]
@@ -317,7 +423,10 @@ mod tests {
                 "clone must not pass {forbidden}"
             );
         }
-        assert!(config.args.iter().any(|arg| arg == "--image-responses=omit"));
+        assert!(config
+            .args
+            .iter()
+            .any(|arg| arg == "--image-responses=omit"));
         // Headed means no headless switch at all, not `--headless=false`.
         assert!(!config.args.iter().any(|arg| arg.starts_with("--headless")));
     }
@@ -331,9 +440,9 @@ mod tests {
 
         assert!(!config.enabled);
         // The template is unchanged so a later install can reuse it verbatim.
-        assert_eq!(config.id, "browser-bot_missing");
+        assert_eq!(config.id, "browser-tmissing");
         assert_eq!(config.args.len(), 5);
-        assert_eq!(config.args[0], cli.to_string_lossy());
+        assert_eq!(config.args[0], cli.to_string_lossy().into_owned());
     }
 
     #[test]
@@ -360,7 +469,10 @@ mod tests {
             PathBuf::from(override_path)
         );
         // Empty / whitespace overrides count as unset.
-        assert_eq!(cli_path_for(&home, Some("   ")), pinned_browser_cli_path(&home));
+        assert_eq!(
+            cli_path_for(&home, Some("   ")),
+            pinned_browser_cli_path(&home)
+        );
         assert_eq!(cli_path_for(&home, None), pinned_browser_cli_path(&home));
     }
 
@@ -374,7 +486,9 @@ mod tests {
         assert!(browser_output_dir(&home, "bot_dirs").is_dir());
         assert_eq!(
             browser_profile_dir(&home, "bot_dirs"),
-            home.join("computer").join("bot_dirs").join("browser-profile")
+            home.join("computer")
+                .join("bot_dirs")
+                .join("browser-profile")
         );
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -396,6 +510,8 @@ mod tests {
     async fn missing_cli_registers_nothing() {
         let home = temp_home("async_missing");
         let mcp = McpManager::new();
+        // A developer's real override must not leak into this test.
+        std::env::remove_var(BROWSER_MCP_CLI_ENV);
 
         let outcome = ensure_browser_clone(&mcp, "bot_missing", &home).await;
 
@@ -413,18 +529,20 @@ mod tests {
     async fn existing_cli_registers_once_and_is_then_left_untouched() {
         let home = temp_home("async_register");
         let mcp = McpManager::new();
+        // A developer's real override must not leak into this test.
+        std::env::remove_var(BROWSER_MCP_CLI_ENV);
         write_fake_cli(&home);
 
         let first = ensure_browser_clone(&mcp, "bot_register", &home).await;
         assert_eq!(
             first,
             BrowserCloneOutcome::Registered {
-                server_id: "browser-bot_register".to_string()
+                server_id: "browser-register".to_string()
             },
             "first ensure inserts the clone"
         );
-        assert_eq!(first.server_id(), Some("browser-bot_register"));
-        assert!(mcp.get_server("browser-bot_register").await.is_some());
+        assert_eq!(first.server_id(), Some("browser-register"));
+        assert!(mcp.get_server("browser-register").await.is_some());
         assert!(browser_profile_dir(&home, "bot_register").is_dir());
         assert!(browser_output_dir(&home, "bot_register").is_dir());
 
@@ -432,7 +550,7 @@ mod tests {
         assert_eq!(
             second,
             BrowserCloneOutcome::AlreadyRegistered {
-                server_id: "browser-bot_register".to_string()
+                server_id: "browser-register".to_string()
             },
             "second ensure must not rewrite or respawn the clone"
         );

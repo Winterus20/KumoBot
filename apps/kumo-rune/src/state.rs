@@ -16,16 +16,17 @@ use std::path::PathBuf;
 use rune::time::Instant;
 
 use kumo_proto::{
-    AcpPreset, ApprovalDecision, ApprovalRequest, ApprovalStatus, ArchivedBotSummary, AttachmentDto,
-    BotAppearance, BotDeleteMode, BotProfile, BotRole, CreateBotRequest,
-    EventEnvelope, EventKind, HealthResponse, McpServerSummary, MessageDto, MessageRole, PluginLogEntry, PluginPermissions,
-    PluginStatus, PluginSummary, ProviderConfig, ProviderKind, UiActionResponse, UiBadgeTone, UiBlock,
-    ProviderUsageSummary, QuotaSummary, QuotaWindowSummary, TelemetrySummary, UiFormField,
-    UpdateBotRequest, UiPanel, VaultKeyEntry, ProviderCatalogEntry, ProviderInstallAction,
-    ProviderAuthKind, ProviderInstallKind, ProviderInstallPhase, ProviderInstallState,
-    ProviderInstallResponse, ProviderLoginAction, ProviderLoginPhase,
-    ProviderLoginResponse, ProviderLogoutResponse, ProviderModelInfo, ProviderSetupStep, ProviderTestResponse, WireProtocol,
-    ModelRef, UiModelPrefs, APPEARANCE_IMAGE_MAX_CHARS,
+    AcpPreset, ApprovalDecision, ApprovalRequest, ApprovalStatus, ArchivedBotSummary,
+    AttachmentDto, BotAppearance, BotDeleteMode, BotProfile, BotRole, CreateBotRequest,
+    EventEnvelope, EventKind, HealthResponse, McpServerSummary, MessageDto, MessageRole, ModelRef,
+    PluginLogEntry, PluginPermissions, PluginStatus, PluginSummary, ProviderAuthKind,
+    ProviderCatalogEntry, ProviderConfig, ProviderInstallAction, ProviderInstallKind,
+    ProviderInstallPhase, ProviderInstallResponse, ProviderInstallState, ProviderKind,
+    ProviderLoginAction, ProviderLoginPhase, ProviderLoginResponse, ProviderLogoutResponse,
+    ProviderModelInfo, ProviderSetupStep, ProviderTestResponse, ProviderUsageSummary, QuotaSummary,
+    QuotaWindowSummary, TelemetrySummary, ToolPolicyDto, UiActionResponse, UiBadgeTone, UiBlock,
+    UiFormField, UiModelPrefs, UiPanel, UpdateBotRequest, VaultKeyEntry, WireProtocol,
+    APPEARANCE_IMAGE_MAX_CHARS,
 };
 use rune::{FileHandle, TextEdit};
 
@@ -48,32 +49,28 @@ mod helpers;
 mod models_cache;
 mod palette;
 mod screens;
-mod tick;
-mod types;
 #[cfg(test)]
 mod tests;
+mod tick;
+mod types;
 
+pub use header::{PickerRow, PickerStateKind};
 pub use helpers::{
     avatar_done_pulse, day_label, fold_tr, human_model_label, human_model_name,
     model_capability_label, model_capability_suffix, model_context_label, model_context_suffix,
-    model_price_label, model_price_suffix, model_row_meta, model_row_primary,
-    model_search_matches, model_search_matches_folded, normalized_search_text, panel_form_key,
-    pose_changed, time_label,
+    model_price_label, model_price_suffix, model_row_meta, model_row_primary, model_search_matches,
+    model_search_matches_folded, normalized_search_text, panel_form_key, pose_changed, time_label,
 };
-pub use header::{PickerRow, PickerStateKind};
 pub use types::{
     BotContextMenu, BotCreateState, BotEditState, ChatMsg, ClientEvent, ConnectionStatus,
-    DraftAttachStatus, DraftAttachment, DraftSource, FailedSend, HeaderEffort,
-    HeaderModelGroup, HeaderRailEntry, LastTurnUsage, MsgSegment, PaletteAction, PaletteItem,
-    PluginLogLevelFilter,
+    DraftAttachStatus, DraftAttachment, DraftSource, FailedSend, HeaderEffort, HeaderModelGroup,
+    HeaderRailEntry, LastTurnUsage, MsgSegment, PaletteAction, PaletteItem, PluginLogLevelFilter,
     ProviderInstallJobView, ProviderViewFilter, ProvidersStatusFilter, QueuedDraft, RailTab,
-    ThemePref, TimelineItem,
-    ToolLine, UiCommand,
+    ThemePref, TimelineItem, ToolLine, UiCommand,
 };
 // Private helpers shared by the impl submodules (via their `super::*` glob).
 use helpers::{
-    collect_form_defaults, demo_bot, demo_panel, dto_to_msg, now_hhmm, now_stamp,
-    thought_summary,
+    collect_form_defaults, demo_bot, demo_panel, dto_to_msg, now_hhmm, now_stamp, thought_summary,
 };
 
 /// Locally persisted Rune behaviour/display prefs (native:
@@ -82,10 +79,10 @@ use helpers::{
 /// readers to these fields; this wave owns the fields + persistence.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunePrefs {
-    pub default_open_thinking: bool, // default false
-    pub default_open_approval: bool, // default false
-    pub avatar_gaze_enabled: bool, // default true
-    pub chat_stick_bottom: bool, // default true
+    pub default_open_thinking: bool,    // default false
+    pub default_open_approval: bool,    // default false
+    pub avatar_gaze_enabled: bool,      // default true
+    pub chat_stick_bottom: bool,        // default true
     pub send_shortcut_ctrl_enter: bool, // default false (Enter sends)
 }
 
@@ -113,17 +110,19 @@ pub enum SettingsSection {
     Connection,
     Mcp,
     Vault,
+    Permissions,
     Archive,
 }
 
 impl SettingsSection {
-    pub const ALL: [SettingsSection; 7] = [
+    pub const ALL: [SettingsSection; 8] = [
         SettingsSection::Appearance,
         SettingsSection::Shortcuts,
         SettingsSection::Providers,
         SettingsSection::Connection,
         SettingsSection::Mcp,
         SettingsSection::Vault,
+        SettingsSection::Permissions,
         SettingsSection::Archive,
     ];
 
@@ -135,6 +134,7 @@ impl SettingsSection {
             Self::Connection => "Bağlantı",
             Self::Mcp => "MCP",
             Self::Vault => "Vault",
+            Self::Permissions => "İzinler",
             Self::Archive => "Arşiv",
         }
     }
@@ -148,6 +148,7 @@ impl SettingsSection {
             Self::Connection => "baglanti",
             Self::Mcp => "mcp",
             Self::Vault => "vault",
+            Self::Permissions => "izinler",
             Self::Archive => "arsiv",
         }
     }
@@ -266,7 +267,8 @@ pub struct AppState {
     /// pinned set) built once per content change instead of per call.
     /// RefCell because the view path borrows `&AppState`: one projection
     /// serves the whole frame. Keyed by a content stamp (HeaderProjectionKey).
-    pub header_projection: std::cell::RefCell<Option<(u64, std::sync::Arc<header::HeaderProjection>)>>,
+    pub header_projection:
+        std::cell::RefCell<Option<(u64, std::sync::Arc<header::HeaderProjection>)>>,
     /// Version of the cached projection (timeline_version pattern),
     /// bumped on every rebuild and mirrored here by mutating header calls.
     pub header_projection_version: u64,
@@ -448,6 +450,19 @@ pub struct AppState {
     pub vault_saving: bool,
     pub vault_loading: bool,
     pub vault_delete_confirm: Option<String>,
+    /// Settings > İzinler: durable `allow always` grants of the bot the
+    /// list belongs to (`tool_policies_bot` is the bot the rows were
+    /// fetched for, so a stale response for another bot never lands).
+    pub tool_policies: Vec<ToolPolicyDto>,
+    pub tool_policies_bot: Option<String>,
+    pub tool_policies_loading: bool,
+    pub tool_policies_error: Option<String>,
+    /// Transient success/info line of the last revoke ("İzin geri alındı."
+    /// / "İzin zaten kaldırılmıştı.").
+    pub tool_policies_note: Option<String>,
+    /// Row key of the revoke request in flight (single-flight like the
+    /// vault delete confirm so double presses cannot duplicate the call).
+    pub tool_policies_revoking: Option<String>,
     /// Rail id whose provider vault-key delete awaits confirmation
     /// (two-step pattern from the Settings vault list).
     pub provider_vault_delete_confirm: Option<String>,
@@ -558,6 +573,13 @@ fn clear_edit(e: &mut TextEdit) {
     e.text.clear();
     e.anchor = 0;
     e.focus = 0;
+}
+
+/// Stable row key of one listed grant: `(tool, pattern)`. The unit
+/// separator keeps a tool name and a matcher containing `|` apart; a NULL
+/// pattern (grant covers every candidate) maps to the empty tail.
+pub fn tool_policy_key(tool: &str, pattern: Option<&str>) -> String {
+    format!("{tool}\u{1f}{}", pattern.unwrap_or(""))
 }
 
 fn edit_with(text: &str) -> TextEdit {

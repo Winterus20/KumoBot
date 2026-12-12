@@ -1,12 +1,13 @@
 //! Public turn entry points (`run_turn`/`start_turn`), per-bot lock acquisition,
 //! and turn preparation.
 
-use std::sync::{Arc, Mutex};
-use kumo_proto::{BotProfile, EventKind, MessageRole, SendMessageResponse};
-use uuid::Uuid;
-use kumo_store::{NewMessage, StoreError};
-use super::{AgentError, AgentLoop, AgentResult, CancelToken, TurnContext, ActiveTurnGuard};
+use super::control::{apply_route_overlay, route_is_stale};
 use super::support::estimate_tokens;
+use super::{ActiveTurnGuard, AgentError, AgentLoop, AgentResult, CancelToken, TurnContext};
+use kumo_proto::{BotProfile, EventKind, MessageRole, SendMessageResponse};
+use kumo_store::{NewMessage, StoreError};
+use std::sync::{Arc, Mutex};
+use uuid::Uuid;
 
 impl AgentLoop {
     /// Runs a complete user turn to completion and returns `SendMessageResponse`.
@@ -84,7 +85,8 @@ impl AgentLoop {
         user_text: &str,
         attachment_ids: &[String],
     ) -> AgentResult<SendMessageResponse> {
-        self.start_turn_inner(bot_id, user_text, attachment_ids).await
+        self.start_turn_inner(bot_id, user_text, attachment_ids)
+            .await
     }
 
     async fn start_turn_inner(
@@ -208,26 +210,23 @@ impl AgentLoop {
             .ok_or_else(|| AgentError::BotNotFound(bot_id.to_string()))?;
 
         // A stored bot route (written by `switch_model` in an earlier turn
-        // of this bot's chat, or by the host exhaustion reroute below) wins over
-        // the persisted profile.
+        // of this bot's chat, or by the host exhaustion reroute below) wins
+        // over the persisted profile only while the persisted profile has not
+        // changed since the route was recorded.
         //
-        // A route is a turn-start copy carrying provider/model/base_url/
-        // provider_config replacements, not a whole-profile snapshot: only
-        // those fields are overlaid, so every other field (notably `computer`,
-        // which the writers copy verbatim from an older turn) always comes
-        // from the freshly loaded DB profile. Otherwise a route written while
-        // computer use was Browser would resurrect that mode after the user
-        // disables it (stale route).
+        // A route is a routing-field replacement, not a whole-profile
+        // snapshot: it is applied through `apply_route_overlay`, so every
+        // other field (notably `computer`, which the writers copy verbatim
+        // from an older turn) always comes from the freshly loaded DB profile.
+        // Its `updated_at` is the provenance stamp of the profile it was
+        // derived from; a strictly newer DB stamp means the user rewrote the
+        // bot from the UI after the route was recorded, so the DB wins and the
+        // route is cleared instead of shadowing the user's change.
         if let Some(route) = self.bot_route(bot_id) {
-            if route.id == bot.id {
-                bot.provider = route.provider;
-                bot.model = route.model;
-                bot.base_url = route.base_url;
-                bot.provider_config = route.provider_config;
-                // Keep the stored route in sync with the sanitized view, so the
-                // turn loop's re-application of the route can never re-introduce
-                // a stale non-provider field later in this turn.
-                self.set_bot_route(bot_id, bot.clone());
+            if route_is_stale(&bot, &route) {
+                self.clear_bot_route(bot_id);
+            } else {
+                apply_route_overlay(&mut bot, &route);
             }
         }
         bot = self.host_reroute_if_exhausted(bot_id, bot).await;
@@ -236,8 +235,8 @@ impl AgentLoop {
         // and still be unbound, otherwise the send fails cleanly.
         if !attachment_ids.is_empty() {
             let found = self.inner.db.get_attachments(attachment_ids).await?;
-            let all_unbound = found.len() == attachment_ids.len()
-                && found.iter().all(|a| a.message_id.is_none());
+            let all_unbound =
+                found.len() == attachment_ids.len() && found.iter().all(|a| a.message_id.is_none());
             if !all_unbound {
                 return Err(StoreError::Validation(
                     "attachment ids must reference existing unbound uploads".into(),

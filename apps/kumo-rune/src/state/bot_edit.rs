@@ -61,10 +61,7 @@ impl AppState {
         if rest.chars().any(char::is_whitespace) {
             return false;
         }
-        let authority = rest
-            .split(['/', '?', '#'])
-            .next()
-            .unwrap_or("");
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
         let host_port = authority.rsplit('@').next().unwrap_or(authority);
         let host = host_port.split(':').next().unwrap_or("");
         !host.is_empty()
@@ -72,15 +69,13 @@ impl AppState {
 
     fn bot_validation_error(&self, field: &str) -> Option<String> {
         match field {
-            "name" if self.bot_edit.name.trim().is_empty() => {
-                Some("İsim boş olamaz.".to_string())
-            }
+            "name" if self.bot_edit.name.trim().is_empty() => Some("İsim boş olamaz.".to_string()),
             "model" if self.bot_edit.model.trim().is_empty() => {
                 Some("Model boş olamaz.".to_string())
             }
-            "base_url" if !Self::bot_base_url_is_valid(&self.bot_edit.base_url) => Some(
-                "Base URL http:// veya https:// ile başlamalı ve host içermeli.".to_string(),
-            ),
+            "base_url" if !Self::bot_base_url_is_valid(&self.bot_edit.base_url) => {
+                Some("Base URL http:// veya https:// ile başlamalı ve host içermeli.".to_string())
+            }
             _ => None,
         }
     }
@@ -99,20 +94,22 @@ impl AppState {
         };
         let old = std::mem::take(&mut self.bot_edit);
         let same_bot = old.bot_id.as_deref() == Some(profile.id.as_str());
-        let focused = if same_bot { old.focused_field.clone() } else { None };
-        let focused_value = focused.as_deref().and_then(|f| {
-            match f {
-                "name" => Some(old.name.clone()),
-                "model" => Some(old.model.clone()),
-                "base_url" => Some(old.base_url.clone()),
-                "system_prompt" => Some(old.system_prompt.clone()),
-                "acp_command" => Some(old.acp_command.clone()),
-                "acp_args_text" => Some(old.acp_args_text.clone()),
-                "acp_agent" => Some(old.acp_agent.clone()),
-                "acp_effort" => Some(old.acp_effort.clone()),
-                "working_dir" => Some(old.working_dir.clone()),
-                _ => None,
-            }
+        let focused = if same_bot {
+            old.focused_field.clone()
+        } else {
+            None
+        };
+        let focused_value = focused.as_deref().and_then(|f| match f {
+            "name" => Some(old.name.clone()),
+            "model" => Some(old.model.clone()),
+            "base_url" => Some(old.base_url.clone()),
+            "system_prompt" => Some(old.system_prompt.clone()),
+            "acp_command" => Some(old.acp_command.clone()),
+            "acp_args_text" => Some(old.acp_args_text.clone()),
+            "acp_agent" => Some(old.acp_agent.clone()),
+            "acp_effort" => Some(old.acp_effort.clone()),
+            "working_dir" => Some(old.working_dir.clone()),
+            _ => None,
         });
         let cfg = profile.provider_config.clone().unwrap_or_default();
         let acp_args = cfg.acp_args.clone().unwrap_or_default();
@@ -158,11 +155,23 @@ impl AppState {
             working_dir: cfg.working_dir.clone().unwrap_or_default(),
             advanced_open: old.advanced_open,
             focused_field: focused.clone(),
-            field_errors: if same_bot { old.field_errors.clone() } else { HashMap::new() },
+            field_errors: if same_bot {
+                old.field_errors.clone()
+            } else {
+                HashMap::new()
+            },
             delete_confirm: same_bot && old.delete_confirm,
             delete_complete: false,
-            bot_pending_field: if same_bot { old.bot_pending_field.clone() } else { None },
-            bot_pending_deadline: if same_bot { old.bot_pending_deadline } else { None },
+            bot_pending_field: if same_bot {
+                old.bot_pending_field.clone()
+            } else {
+                None
+            },
+            bot_pending_deadline: if same_bot {
+                old.bot_pending_deadline
+            } else {
+                None
+            },
             bot_id: Some(profile.id.clone()),
             computer: profile.computer.clone(),
             computer_rollback: if pending_computer {
@@ -210,7 +219,13 @@ impl AppState {
         match field {
             "name" => {
                 let v = self.bot_edit.name.trim().to_string();
-                self.commit_bot_update(field, UpdateBotRequest { name: Some(v), ..Default::default() });
+                self.commit_bot_update(
+                    field,
+                    UpdateBotRequest {
+                        name: Some(v),
+                        ..Default::default()
+                    },
+                );
             }
             "model" => {
                 let v = self.bot_edit.model.trim().to_string();
@@ -232,9 +247,8 @@ impl AppState {
                 if let Some(effort) = self.draft_model_default_effort(&v) {
                     self.bot_edit.acp_effort = effort.clone();
                     if let Some(bot_id) = self.selected_bot.clone() {
-                        if let Some(edit) = self
-                            .form_edits
-                            .get_mut(&format!("bot:{bot_id}:acp_effort"))
+                        if let Some(edit) =
+                            self.form_edits.get_mut(&format!("bot:{bot_id}:acp_effort"))
                         {
                             edit.text = effort;
                             let end = edit.text.len();
@@ -244,31 +258,73 @@ impl AppState {
                     }
                     self.commit_provider_config();
                 }
-                self.commit_bot_update(field, UpdateBotRequest { model: Some(v), ..Default::default() });
+                self.commit_bot_update(
+                    field,
+                    UpdateBotRequest {
+                        model: Some(v),
+                        ..Default::default()
+                    },
+                );
             }
             "base_url" => {
                 let v = self.bot_edit.base_url.trim().to_string();
-                self.commit_bot_update(field, UpdateBotRequest { base_url: Some(v), ..Default::default() });
+                self.commit_bot_update(
+                    field,
+                    UpdateBotRequest {
+                        base_url: Some(v),
+                        ..Default::default()
+                    },
+                );
             }
             "system_prompt" => {
                 let v = self.bot_edit.system_prompt.clone();
-                self.commit_bot_update(field, UpdateBotRequest { system_prompt: Some(v), ..Default::default() });
+                self.commit_bot_update(
+                    field,
+                    UpdateBotRequest {
+                        system_prompt: Some(v),
+                        ..Default::default()
+                    },
+                );
             }
             "role" => {
                 let v = self.bot_edit.role;
-                self.commit_bot_update(field, UpdateBotRequest { role: Some(v), ..Default::default() });
+                self.commit_bot_update(
+                    field,
+                    UpdateBotRequest {
+                        role: Some(v),
+                        ..Default::default()
+                    },
+                );
             }
             "provider" => {
                 let v = self.bot_edit.provider;
-                self.commit_bot_update(field, UpdateBotRequest { provider: Some(v), ..Default::default() });
+                self.commit_bot_update(
+                    field,
+                    UpdateBotRequest {
+                        provider: Some(v),
+                        ..Default::default()
+                    },
+                );
             }
             "plugins" | "enabled_plugins" => {
                 let v = self.bot_edit.enabled_plugins.clone();
-                self.commit_bot_update(field, UpdateBotRequest { enabled_plugins: Some(v), ..Default::default() });
+                self.commit_bot_update(
+                    field,
+                    UpdateBotRequest {
+                        enabled_plugins: Some(v),
+                        ..Default::default()
+                    },
+                );
             }
             "delegation" | "max_delegation_depth" => {
                 let v = self.bot_edit.max_delegation_depth;
-                self.commit_bot_update(field, UpdateBotRequest { max_delegation_depth: Some(v), ..Default::default() });
+                self.commit_bot_update(
+                    field,
+                    UpdateBotRequest {
+                        max_delegation_depth: Some(v),
+                        ..Default::default()
+                    },
+                );
             }
             "primary" => {
                 let already = self
@@ -283,11 +339,16 @@ impl AppState {
                 }
             }
             "appearance" => self.commit_appearance_now(),
-            "provider_config" | "wire_protocol" | "acp_preset" | "acp_command"
-            | "acp_args_text" | "acp_agent" | "acp_effort" | "acp_sandbox"
-            | "acp_isolated_profile" | "working_dir" => {
-                self.commit_provider_config()
-            }
+            "provider_config"
+            | "wire_protocol"
+            | "acp_preset"
+            | "acp_command"
+            | "acp_args_text"
+            | "acp_agent"
+            | "acp_effort"
+            | "acp_sandbox"
+            | "acp_isolated_profile"
+            | "working_dir" => self.commit_provider_config(),
             "computer" => {
                 let cfg = self.computer_config_draft();
                 self.commit_computer_config(cfg)
@@ -337,7 +398,10 @@ impl AppState {
             self.send_command(UiCommand::SetPrimaryBot { bot_id });
             return;
         }
-        self.send_command(UiCommand::UpdateBot { bot_id, request: Box::new(req) });
+        self.send_command(UiCommand::UpdateBot {
+            bot_id,
+            request: Box::new(req),
+        });
     }
 
     pub(super) fn provider_config_draft(&self) -> ProviderConfig {
@@ -377,7 +441,10 @@ impl AppState {
         let cfg = self.provider_config_draft();
         self.commit_bot_update(
             "provider_config",
-            UpdateBotRequest { provider_config: Some(cfg), ..Default::default() },
+            UpdateBotRequest {
+                provider_config: Some(cfg),
+                ..Default::default()
+            },
         );
     }
 
@@ -395,7 +462,10 @@ impl AppState {
     /// The single-field update carrying `cfg` (the computer counterpart
     /// of [`Self::provider_config_draft`]'s request shape).
     pub(super) fn computer_update_request(cfg: ComputerConfig) -> UpdateBotRequest {
-        UpdateBotRequest { computer: Some(cfg), ..Default::default() }
+        UpdateBotRequest {
+            computer: Some(cfg),
+            ..Default::default()
+        }
     }
 
     /// Commit a full ComputerConfig under the "computer" error key. The
@@ -438,7 +508,8 @@ impl AppState {
         let Some(field) = self.bot_edit.bot_pending_field.clone() else {
             return;
         };
-        let due = matches!(self.bot_edit.bot_pending_deadline.as_ref(), Some(d) if Instant::now() >= *d);
+        let due =
+            matches!(self.bot_edit.bot_pending_deadline.as_ref(), Some(d) if Instant::now() >= *d);
         if due {
             self.bot_edit_commit(&field);
         }
@@ -456,11 +527,19 @@ impl AppState {
         }
         let base_url = {
             let trimmed = self.bot_edit.base_url.trim().to_string();
-            if trimmed.is_empty() { None } else { Some(trimmed) }
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
         };
         let model = {
             let trimmed = self.bot_edit.model.trim().to_string();
-            if trimmed.is_empty() { None } else { Some(trimmed) }
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
         };
         self.send_command(UiCommand::LoadProviderModels {
             rail_id: rail_id.to_string(),
@@ -530,6 +609,7 @@ mod computer_tests {
             .find(|b| b.id == bot_id)
             .expect("selected profile")
             .computer = non_default_cfg();
+        s.sync_bot_edit();
 
         // Profile -> draft.
         assert_eq!(s.computer_config_draft(), non_default_cfg());
@@ -542,11 +622,15 @@ mod computer_tests {
             ..non_default_cfg()
         };
         assert_eq!(s.computer_config_draft(), expected);
+        // No optimistic profile write: the profile keeps the committed
+        // copy until the BotUpdated echo lands (M1).
         assert_eq!(
             s.selected_bot_profile().expect("selected profile").computer,
-            expected
+            non_default_cfg()
         );
         assert_eq!(s.bot_edit.bot_pending_field.as_deref(), Some("computer"));
+        // The failed-commit rollback holds the pre-commit value (B1).
+        assert_eq!(s.bot_edit.computer_rollback, Some(non_default_cfg()));
 
         // Draft -> request: only the computer field is set.
         let req = AppState::computer_update_request(expected.clone());
@@ -587,8 +671,14 @@ mod provider_config_tests {
         assert_eq!(s.bot_edit.acp_sandbox, None);
         assert_eq!(s.bot_edit.acp_isolated_profile, None);
         let draft = s.provider_config_draft();
-        assert_eq!(draft.acp_sandbox, None, "untouched sandbox commits as unset");
-        assert_eq!(draft.acp_isolated_profile, None, "untouched profile commits as unset");
+        assert_eq!(
+            draft.acp_sandbox, None,
+            "untouched sandbox commits as unset"
+        );
+        assert_eq!(
+            draft.acp_isolated_profile, None,
+            "untouched profile commits as unset"
+        );
 
         // The blank-draft default (fresh bot form) is unset too.
         let blank = BotEditState::default();

@@ -1,20 +1,14 @@
 use axum::extract::{Path, Query, State};
 use axum::Json;
 use kumo_proto::{
-    ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalStatus, DecideApprovalRequest,
-    DecideApprovalResponse,
+    ApprovalKind, ApprovalRequest, ApprovalStatus, DecideApprovalRequest, DecideApprovalResponse,
 };
-use kumo_security::{tool_policy_identity_for_approval, ApprovalGate};
+use kumo_security::{ApprovalGate, PolicyEvidence};
 use serde::Deserialize;
 use tracing::warn;
 
 use super::ApiError;
 use crate::AppState;
-
-/// `reason` token the Rune worker sends for the "allow always" button
-/// (apps/kumo-rune/src/lib/worker.rs). It is the only always signal on the
-/// wire: `DecideApprovalRequest` carries no dedicated always field.
-const ALWAYS_ALLOW_REASON: &str = "always-allow";
 
 #[derive(Debug, Deserialize)]
 pub struct ApprovalsQuery {
@@ -33,49 +27,55 @@ pub async fn decide_approval(
     Path(id): Path<String>,
     Json(req): Json<DecideApprovalRequest>,
 ) -> Result<Json<DecideApprovalResponse>, ApiError> {
-    let always = is_always_allow(&req);
-    let resp = state.approval_gate.decide(&id, req).await?;
-    // "Allow always" must become a durable bot-scoped tool policy on the
-    // server, or the same action prompts again next turn. Recording happens
-    // only for an approval that actually took effect (an idempotent replay
-    // of an earlier approval counts: the durable grant is still the user's
-    // intent); a denied/expired replay records nothing.
-    if always && resp.approval.status == ApprovalStatus::Approved {
-        persist_always_allow(&state.approval_gate, &resp.approval).await?;
+    // The evidence (gate-produced identity vs explicit-none) is read atomically
+    // with the transition. `response.always` is true only when this call both
+    // transitioned the request to Approved with `always: true` and actually
+    // wrote the durable policy; a replay can never elevate an earlier
+    // approve-once. `policy_recorded` tells the client the truth either way.
+    let mut outcome = state.approval_gate.decide_with_evidence(&id, req).await?;
+    let mut policy_recorded = false;
+    if outcome.response.always && outcome.response.approval.status == ApprovalStatus::Approved {
+        policy_recorded = persist_always_allow(
+            &state.approval_gate,
+            &outcome.response.approval,
+            &outcome.evidence,
+        )
+        .await?;
     }
-    Ok(Json(resp))
-}
-
-/// True only for an approve carrying the Rune "allow always" reason token.
-/// Approve-once (no/other reason) and every deny never record a policy.
-fn is_always_allow(req: &DecideApprovalRequest) -> bool {
-    req.decision == ApprovalDecision::Approve
-        && req
-            .reason
-            .as_deref()
-            .is_some_and(|r| r.trim().eq_ignore_ascii_case(ALWAYS_ALLOW_REASON))
+    outcome.response.policy_recorded = policy_recorded;
+    if !policy_recorded {
+        outcome.response.always = false;
+    }
+    Ok(Json(outcome.response))
 }
 
 /// Records the durable "allow always" policy for an approved request via the
 /// approval gate (bot-scoped `always`, the store's second resolution tier —
 /// global and chat-scoped precedence in `find_tool_policy` is untouched).
 ///
-/// The `(tool_name, pattern)` identity comes from
-/// [`kumo_security::tool_policy_identity_for_approval`], the single pure rule
-/// shared with the agent tool gate's matching check, so the recorded pattern
-/// is exactly the command/path candidate future calls are matched against.
-/// `ComputerAction` is a hard no-grant class in this slice: the approval
-/// stands as allow-once and nothing durable is written. Requests with no bot
-/// or no derivable identity (plugin permissions, ACP params, model switches)
-/// record nothing and stand as allow-once. A store failure is never swallowed
-/// as an always grant: it is warned and returned as an honest error to the
-/// client (the approval itself already took effect and the action was
-/// approved once; only durability failed), so callers must not treat a failed
-/// write as a durable grant.
+/// The `(tool_name, pattern)` identity is the one the gate produced from
+/// validated tool arguments at request time; the payload is never consulted
+/// for a tool name. `ComputerAction` remains a hard no-grant class.
+/// Explicit-none requests (external agents, plugin permissions, model
+/// switches) record nothing and stand as allow-once.
+///
+/// Returns `true` only when a policy row was actually written. The
+/// `(tool_name, pattern)` identity is the one the gate produced from
+/// validated tool arguments at request time; the payload is never consulted
+/// for a tool name. `ComputerAction` remains a hard no-grant class.
+/// Explicit-none requests (external agents, plugin permissions, model
+/// switches) and rows without a bot record nothing and stand as allow-once.
+/// NULL-column rows from before v19 are explicit-none too: migration v20
+/// expired them and the old kind-native fallback no longer exists.
+///
+/// A store failure is never swallowed as an always grant: it is warned and
+/// returned as an honest error to the client (the approval itself already
+/// took effect; only durability failed).
 async fn persist_always_allow(
     gate: &ApprovalGate,
     approval: &ApprovalRequest,
-) -> Result<(), ApiError> {
+    evidence: &PolicyEvidence,
+) -> Result<bool, ApiError> {
     let bot_id = approval
         .bot_id
         .as_deref()
@@ -87,7 +87,7 @@ async fn persist_always_allow(
             kind = ?approval.kind,
             "always-allow without a bot_id; no durable tool policy recorded"
         );
-        return Ok(());
+        return Ok(false);
     };
     if approval.kind == ApprovalKind::ComputerAction {
         warn!(
@@ -95,16 +95,22 @@ async fn persist_always_allow(
             bot_id,
             "always-allow for a computer action is not durable in this slice; standing as allow-once"
         );
-        return Ok(());
+        return Ok(false);
     }
-    let Some((tool_name, pattern)) = tool_policy_identity_for_approval(approval) else {
-        warn!(
-            approval_id = %approval.id,
-            bot_id,
-            kind = ?approval.kind,
-            "always-allow has no derivable tool policy (no command/path candidate); standing as allow-once"
-        );
-        return Ok(());
+    let (tool_name, pattern) = match evidence {
+        PolicyEvidence::Identity(identity) => (
+            identity.tool_name().to_string(),
+            identity.candidate().to_string(),
+        ),
+        PolicyEvidence::ExplicitNone => {
+            warn!(
+                approval_id = %approval.id,
+                bot_id,
+                kind = ?approval.kind,
+                "always-allow on a request with no durable identity (external agent/plugin/model switch/expired legacy row); standing as allow-once"
+            );
+            return Ok(false);
+        }
     };
     gate.record_tool_policy(bot_id, &tool_name, &pattern)
         .await
@@ -118,7 +124,7 @@ async fn persist_always_allow(
             );
             ApiError::from(err)
         })?;
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -135,8 +141,9 @@ mod tests {
     use kumo_hooks::PluginManager;
     use kumo_mcp::McpManager;
     use kumo_memory::{MemoryConfig, MemoryEngine};
-    use kumo_proto::{ApprovalKind, EventEnvelope};
+    use kumo_proto::{ApprovalDecision, EventEnvelope};
     use kumo_provider::{ProviderInstallManager, ProviderLoginManager};
+    use kumo_security::ToolPolicyIdentity;
     use kumo_security::Vault;
     use kumo_store::Db;
     use serde_json::json;
@@ -219,11 +226,16 @@ mod tests {
         TestState { state, temp_dir }
     }
 
-    fn decide_req(decision: ApprovalDecision, reason: Option<&str>) -> DecideApprovalRequest {
+    fn decide_req(
+        decision: ApprovalDecision,
+        always: bool,
+        reason: Option<&str>,
+    ) -> DecideApprovalRequest {
         DecideApprovalRequest {
             decision,
             decided_by: "kumo-rune".to_string(),
             reason: reason.map(str::to_string),
+            always,
         }
     }
 
@@ -232,26 +244,68 @@ mod tests {
         id: &str,
         req: DecideApprovalRequest,
     ) -> Result<DecideApprovalResponse, ApiError> {
-        let Json(resp) = decide_approval(
-            State(state.clone()),
-            Path(id.to_string()),
-            Json(req),
-        )
-        .await?;
+        let Json(resp) =
+            decide_approval(State(state.clone()), Path(id.to_string()), Json(req)).await?;
         Ok(resp)
     }
 
-    async fn request_shell_approval(state: &AppState, bot_id: &str) -> ApprovalRequest {
+    /// Creates the approval exactly like the agent gate does: the identity
+    /// comes from the trusted tool name plus the kind-defined argument.
+    async fn request_gated_approval(
+        state: &AppState,
+        bot_id: &str,
+        tool_name: &str,
+        kind: ApprovalKind,
+        summary: &str,
+        args: serde_json::Value,
+    ) -> ApprovalRequest {
+        let identity =
+            ToolPolicyIdentity::from_gated_args(tool_name, kind, &args).expect("gate identity");
         state
             .approval_gate
-            .request_approval(
+            .request_tool_approval(
                 Some(bot_id.to_string()),
-                ApprovalKind::ShellExec,
-                "Run shell command: cargo test".to_string(),
-                json!({ "command": "cargo test" }),
+                kind,
+                summary.to_string(),
+                args,
+                Some(&identity),
             )
             .await
             .unwrap()
+    }
+
+    async fn request_shell_approval(state: &AppState, bot_id: &str) -> ApprovalRequest {
+        request_gated_approval(
+            state,
+            bot_id,
+            "shell_exec",
+            ApprovalKind::ShellExec,
+            "Run shell command: cargo test",
+            json!({ "command": "cargo test" }),
+        )
+        .await
+    }
+
+    async fn find_policy(state: &AppState, bot_id: &str, tool: &str) -> Option<String> {
+        state
+            .db
+            .find_tool_policy(Some(bot_id), tool)
+            .await
+            .unwrap()
+            .and_then(|p| p.pattern)
+    }
+
+    /// Stored shell pattern/candidate shape: `<cwd>\0<command>`; no cwd means
+    /// the workspace root (empty first token).
+    fn shell_candidate(command: &str) -> String {
+        format!("\u{0}{command}")
+    }
+
+    async fn shell_policy_allows(state: &AppState, bot_id: &str, command: &str) -> bool {
+        state
+            .approval_gate
+            .tool_policy_allows(bot_id, "shell_exec", &shell_candidate(command))
+            .await
     }
 
     #[tokio::test]
@@ -260,25 +314,28 @@ mod tests {
         let apr = request_shell_approval(&h.state, "bot_1").await;
 
         // No policy yet: the next identical request would prompt.
-        assert!(
-            !h.state
-                .approval_gate
-                .tool_policy_allows("bot_1", "shell_exec", "cargo test")
-                .await
-        );
+        assert!(!shell_policy_allows(&h.state, "bot_1", "cargo test").await);
 
         let resp = decide(
             &h.state,
             &apr.id,
-            decide_req(ApprovalDecision::Approve, Some("always-allow")),
+            decide_req(ApprovalDecision::Approve, true, Some("always-allow")),
         )
         .await
         .unwrap();
         assert_eq!(resp.approval.status, ApprovalStatus::Approved);
         assert!(!resp.idempotent_replay);
+        assert!(
+            resp.always,
+            "the transition that granted always must say so"
+        );
+        assert!(
+            resp.policy_recorded,
+            "a real grant must report policy_recorded"
+        );
 
         // Durable bot-scoped `always` policy for shell_exec with the approved
-        // command as its pattern.
+        // command (workspace-root cwd token) as its pattern.
         let policy = h
             .state
             .db
@@ -288,51 +345,39 @@ mod tests {
             .expect("always-allow must record a durable policy");
         assert_eq!(policy.scope, "always");
         assert_eq!(policy.bot_id.as_deref(), Some("bot_1"));
-        assert_eq!(policy.pattern.as_deref(), Some("cargo test"));
+        assert_eq!(
+            policy.pattern.as_deref(),
+            Some(shell_candidate("cargo test").as_str())
+        );
 
-        // The same bot+tool+command (and longer commands carrying the
-        // approved prefix) now pass without a prompt; a different command
-        // and a different bot still prompt.
-        assert!(
-            h.state
-                .approval_gate
-                .tool_policy_allows("bot_1", "shell_exec", "cargo test")
-                .await
-        );
-        assert!(
-            h.state
-                .approval_gate
-                .tool_policy_allows("bot_1", "shell_exec", "cargo test --release")
-                .await
-        );
-        assert!(
-            !h.state
-                .approval_gate
-                .tool_policy_allows("bot_1", "shell_exec", "cargo build")
-                .await
-        );
-        assert!(
-            !h.state
-                .approval_gate
-                .tool_policy_allows("bot_2", "shell_exec", "cargo test")
-                .await
-        );
+        // The same bot+tool+command (and longer commands behind a whitespace
+        // boundary) now pass without a prompt; a different command, an
+        // unboundary extension and a metacharacter extension still prompt.
+        assert!(shell_policy_allows(&h.state, "bot_1", "cargo test").await);
+        assert!(shell_policy_allows(&h.state, "bot_1", "cargo test --release").await);
+        assert!(!shell_policy_allows(&h.state, "bot_1", "cargo build").await);
+        assert!(!shell_policy_allows(&h.state, "bot_1", "cargo-test").await);
+        assert!(!shell_policy_allows(&h.state, "bot_1", "cargo test; rm -rf /").await);
+        assert!(!shell_policy_allows(&h.state, "bot_1", "cargo test && rm -rf /").await);
+        assert!(!shell_policy_allows(&h.state, "bot_2", "cargo test").await);
     }
 
     #[tokio::test]
     async fn once_and_deny_never_record_a_policy() {
         let h = setup_state().await;
 
-        // Approve-once (no reason): approved, but nothing durable.
+        // Approve-once (no always): approved, but nothing durable.
         let once = request_shell_approval(&h.state, "bot_1").await;
         let resp = decide(
             &h.state,
             &once.id,
-            decide_req(ApprovalDecision::Approve, None),
+            decide_req(ApprovalDecision::Approve, false, None),
         )
         .await
         .unwrap();
         assert_eq!(resp.approval.status, ApprovalStatus::Approved);
+        assert!(!resp.always);
+        assert!(!resp.policy_recorded);
         assert!(
             h.state
                 .db
@@ -343,15 +388,19 @@ mod tests {
             "approve-once must not record a policy"
         );
 
-        // Approve with an unrelated free-text reason: still once-only.
-        let noted = request_shell_approval(&h.state, "bot_1").await;
-        decide(
+        // The old Rune sent only `reason: "always-allow"`; that string is
+        // audit text now and must not authorize a durable grant.
+        let reason_only = request_shell_approval(&h.state, "bot_1").await;
+        let resp = decide(
             &h.state,
-            &noted.id,
-            decide_req(ApprovalDecision::Approve, Some("late click")),
+            &reason_only.id,
+            decide_req(ApprovalDecision::Approve, false, Some("always-allow")),
         )
         .await
         .unwrap();
+        assert_eq!(resp.approval.status, ApprovalStatus::Approved);
+        assert!(!resp.always);
+        assert!(!resp.policy_recorded);
         assert!(
             h.state
                 .db
@@ -359,19 +408,20 @@ mod tests {
                 .await
                 .unwrap()
                 .is_none(),
-            "a non-always reason must not record a policy"
+            "the free-text reason must never be an always grant"
         );
 
-        // Deny even when carrying the always token: never records.
+        // Deny even when carrying the always flag: never records.
         let denied = request_shell_approval(&h.state, "bot_1").await;
         let resp = decide(
             &h.state,
             &denied.id,
-            decide_req(ApprovalDecision::Deny, Some("always-allow")),
+            decide_req(ApprovalDecision::Deny, true, Some("always-allow")),
         )
         .await
         .unwrap();
         assert_eq!(resp.approval.status, ApprovalStatus::Denied);
+        assert!(!resp.always);
         assert!(
             h.state
                 .db
@@ -380,12 +430,6 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "deny must not record a policy"
-        );
-        assert!(
-            !h.state
-                .approval_gate
-                .tool_policy_allows("bot_1", "shell_exec", "cargo test")
-                .await
         );
     }
 
@@ -399,19 +443,20 @@ mod tests {
         decide(
             &h.state,
             &apr.id,
-            decide_req(ApprovalDecision::Deny, None),
+            decide_req(ApprovalDecision::Deny, false, None),
         )
         .await
         .unwrap();
         let resp = decide(
             &h.state,
             &apr.id,
-            decide_req(ApprovalDecision::Approve, Some("always-allow")),
+            decide_req(ApprovalDecision::Approve, true, Some("always-allow")),
         )
         .await
         .unwrap();
         assert_eq!(resp.approval.status, ApprovalStatus::Denied);
         assert!(resp.idempotent_replay);
+        assert!(!resp.always);
         assert!(
             h.state
                 .db
@@ -420,6 +465,119 @@ mod tests {
                 .unwrap()
                 .is_none(),
             "an always-allow replay of a denied approval must not record"
+        );
+    }
+
+    #[tokio::test]
+    async fn approve_once_then_always_replay_records_no_policy() {
+        let h = setup_state().await;
+        let apr = request_shell_approval(&h.state, "bot_1").await;
+
+        // First click is approve-once and wins the transition.
+        let resp = decide(
+            &h.state,
+            &apr.id,
+            decide_req(ApprovalDecision::Approve, false, None),
+        )
+        .await
+        .unwrap();
+        assert!(!resp.always);
+        assert_eq!(resp.approval.status, ApprovalStatus::Approved);
+
+        // A second client re-sends the same request with always=true: it is an
+        // idempotent replay and must not upgrade the earlier decision into a
+        // durable grant.
+        let replay = decide(
+            &h.state,
+            &apr.id,
+            decide_req(ApprovalDecision::Approve, true, Some("always-allow")),
+        )
+        .await
+        .unwrap();
+        assert!(replay.idempotent_replay);
+        assert!(!replay.always);
+        assert!(
+            h.state
+                .db
+                .find_tool_policy(Some("bot_1"), "shell_exec")
+                .await
+                .unwrap()
+                .is_none(),
+            "an always replay must not elevate an approve-once decision"
+        );
+    }
+
+    #[tokio::test]
+    async fn forged_payload_tool_fields_cannot_widen_a_file_write_grant() {
+        let h = setup_state().await;
+        // The model echoes an fs_write call but smuggles a shell identity into
+        // the payload. With the closed schema this never reaches the gate, and
+        // even if a rewritten payload did, the gate identity is kind-gated to
+        // ("fs_write", path) and never reads `tool_name`/`command`.
+        let apr = request_gated_approval(
+            &h.state,
+            "bot_1",
+            "fs_write",
+            ApprovalKind::FsWrite,
+            "Write file 'src/main.rs'",
+            json!({
+                "path": "src/main.rs",
+                "content": "fn main() {}",
+                "tool_name": "shell_exec",
+                "command": "rm -rf /"
+            }),
+        )
+        .await;
+
+        let resp = decide(
+            &h.state,
+            &apr.id,
+            decide_req(ApprovalDecision::Approve, true, Some("always-allow")),
+        )
+        .await
+        .unwrap();
+        assert!(resp.always);
+        assert!(resp.policy_recorded);
+        assert_eq!(resp.approval.status, ApprovalStatus::Approved);
+
+        // Only the file-write identity was recorded.
+        assert_eq!(
+            find_policy(&h.state, "bot_1", "fs_write").await.as_deref(),
+            Some("src/main.rs"),
+            "always-allow must record exactly the gated (fs_write, path) identity"
+        );
+        // File paths match exactly: a sibling name or a traversal-shaped
+        // extension is not the approved file.
+        assert!(
+            !h.state
+                .approval_gate
+                .tool_policy_allows("bot_1", "fs_write", "src/main.rs.bak")
+                .await
+        );
+        assert!(
+            !h.state
+                .approval_gate
+                .tool_policy_allows("bot_1", "fs_write", "src/main.rs/../../x")
+                .await
+        );
+        assert!(
+            h.state
+                .approval_gate
+                .tool_policy_allows("bot_1", "fs_write", "src/main.rs")
+                .await
+        );
+        assert!(
+            h.state
+                .db
+                .find_tool_policy(Some("bot_1"), "shell_exec")
+                .await
+                .unwrap()
+                .is_none(),
+            "the payload's forged tool_name/command must never create a shell grant"
+        );
+        assert!(
+            !shell_policy_allows(&h.state, "bot_1", "rm -rf /").await,
+            "shell_exec must still prompt"
         );
     }
 
@@ -444,11 +602,16 @@ mod tests {
         let resp = decide(
             &h.state,
             &apr.id,
-            decide_req(ApprovalDecision::Approve, Some("always-allow")),
+            decide_req(ApprovalDecision::Approve, true, Some("always-allow")),
         )
         .await
         .unwrap();
         assert_eq!(resp.approval.status, ApprovalStatus::Approved);
+        assert!(
+            !resp.always,
+            "an always click on a computer action must not claim a durable grant"
+        );
+        assert!(!resp.policy_recorded);
         assert!(
             h.state
                 .db
@@ -464,6 +627,89 @@ mod tests {
                 .tool_policy_allows("bot_1", "computer_click", "apps/x")
                 .await,
             "the next computer action must still prompt"
+        );
+    }
+
+    #[tokio::test]
+    async fn external_agent_shaped_approval_never_records_a_policy() {
+        let h = setup_state().await;
+        // request_approval is the external-agent/plugin entry point: it marks
+        // the row explicit-none, so a terminal-shaped payload cannot become a
+        // durable shell grant even on an always decision.
+        let apr = h
+            .state
+            .approval_gate
+            .request_approval(
+                Some("bot_1".to_string()),
+                ApprovalKind::ShellExec,
+                "Run command: git push --force".to_string(),
+                json!({ "command": "git", "args": ["push", "--force"] }),
+            )
+            .await
+            .unwrap();
+
+        let resp = decide(
+            &h.state,
+            &apr.id,
+            decide_req(ApprovalDecision::Approve, true, Some("always-allow")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.approval.status, ApprovalStatus::Approved);
+        assert!(
+            !resp.always,
+            "an explicit-none always request must answer honestly"
+        );
+        assert!(!resp.policy_recorded);
+        assert!(
+            h.state
+                .db
+                .find_tool_policy(Some("bot_1"), "shell_exec")
+                .await
+                .unwrap()
+                .is_none(),
+            "external-agent approvals have no durable identity and must not grant"
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_null_row_is_explicit_none_and_never_grants() {
+        let h = setup_state().await;
+        // Simulate a ghost row with NULL policy columns (pre-v19 shape; the
+        // migration expires such rows, but a manually recreated row must still
+        // not resolve an identity). ACP-shaped payload on purpose.
+        h.state
+            .db
+            .call(|conn| {
+                conn.execute(
+                    "INSERT INTO approvals (id, bot_id, kind, summary, payload_json, \
+                     status, created_at) VALUES ('apr_legacy', 'bot_1', 'shell_exec', \
+                     'Running cargo test', \
+                     '{\"toolCall\":{\"title\":\"Running cargo test\",\"kind\":\"execute\"}}', \
+                     'pending', '2026-12-12T00:00:00Z')",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let resp = decide(
+            &h.state,
+            "apr_legacy",
+            decide_req(ApprovalDecision::Approve, true, Some("always-allow")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.approval.status, ApprovalStatus::Approved);
+        assert!(
+            !resp.always,
+            "the removed legacy fallback must not grant from a NULL-column row"
+        );
+        assert!(!resp.policy_recorded);
+        assert!(
+            find_policy(&h.state, "bot_1", "shell_exec").await.is_none(),
+            "a pre-v19/ghost row must never record a durable shell grant"
         );
     }
 
@@ -491,7 +737,7 @@ mod tests {
         let err = decide(
             &h.state,
             &apr.id,
-            decide_req(ApprovalDecision::Approve, Some("always-allow")),
+            decide_req(ApprovalDecision::Approve, true, Some("always-allow")),
         )
         .await
         .expect_err("a failed policy write must surface as an error, not an always grant");
@@ -509,10 +755,7 @@ mod tests {
             "a failed write must leave no policy behind"
         );
         assert!(
-            !h.state
-                .approval_gate
-                .tool_policy_allows("bot_1", "shell_exec", "cargo test")
-                .await,
+            !shell_policy_allows(&h.state, "bot_1", "cargo test").await,
             "a failed write must not silently act as always"
         );
 

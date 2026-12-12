@@ -495,6 +495,39 @@ CREATE TABLE IF NOT EXISTS ui_prefs (
         sql: "",
         add_columns: &[("bots", "computer_json", "TEXT NOT NULL DEFAULT '{}'")],
     },
+    Migration {
+        version: 19,
+        name: "approval_policy_identity",
+        // A durable "allow always" grant must be keyed by an identity the
+        // approval gate produced from validated tool arguments, not by the
+        // model-supplied payload. The gate writes both columns at request
+        // time: an identity `(tool, candidate)`, or empty strings meaning
+        // "this request can never become a durable grant". NULL in both
+        // columns therefore only marks rows written before v19; migration v20
+        // expires those while they are still pending, and no fallback reads
+        // them afterwards.
+        //
+        // `always` is the audit echo of the decision that took effect (1 only
+        // when this row transitioned to Approved with an explicit always
+        // request). Replay never rewrites it.
+        sql: "",
+        add_columns: &[
+            ("approvals", "policy_tool", "TEXT"),
+            ("approvals", "policy_candidate", "TEXT"),
+            ("approvals", "always", "INTEGER NOT NULL DEFAULT 0"),
+        ],
+    },
+    Migration {
+        version: 20,
+        name: "approvals_expire_legacy_pending",
+        // V7/M1: the pre-v19 kind-native fallback is gone, so an approval row
+        // that was still pending across the upgrade can never become a grant
+        // again. Expiring it is the honest state: the asking turn has already
+        // timed out or will re-prompt with the new identity. Only `pending`
+        // rows are touched; decided rows keep their audit status.
+        sql: "UPDATE approvals SET status = 'expired' WHERE status = 'pending';",
+        add_columns: &[],
+    },
 ];
 
 #[cfg(test)]
@@ -521,11 +554,149 @@ mod tests {
             migration.add_columns,
             &[("bots", "computer_json", "TEXT NOT NULL DEFAULT '{}'")]
         );
-        assert_eq!(MIGRATIONS.last().unwrap().version, 18);
+        assert_eq!(MIGRATIONS.last().unwrap().version, 20);
         let mut versions: Vec<i64> = MIGRATIONS.iter().map(|m| m.version).collect();
         versions.sort_unstable();
         versions.dedup();
         assert_eq!(versions.len(), MIGRATIONS.len(), "versions stay unique");
+    }
+
+    #[test]
+    fn v19_declares_approval_policy_identity_idempotently() {
+        let migration = MIGRATIONS
+            .iter()
+            .find(|m| m.version == 19)
+            .expect("migration v19 exists");
+        assert_eq!(migration.name, "approval_policy_identity");
+        assert_eq!(
+            migration.add_columns,
+            &[
+                ("approvals", "policy_tool", "TEXT"),
+                ("approvals", "policy_candidate", "TEXT"),
+                ("approvals", "always", "INTEGER NOT NULL DEFAULT 0"),
+            ]
+        );
+        assert_eq!(MIGRATIONS.last().unwrap().version, 20);
+    }
+
+    #[test]
+    fn v20_expires_every_pending_approval_at_upgrade() {
+        let migration = MIGRATIONS
+            .iter()
+            .find(|m| m.version == 20)
+            .expect("migration v20 exists");
+        assert_eq!(migration.name, "approvals_expire_legacy_pending");
+        assert_eq!(
+            migration.sql,
+            "UPDATE approvals SET status = 'expired' WHERE status = 'pending';"
+        );
+        assert!(migration.add_columns.is_empty());
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::schema::run_migrations(&mut conn).unwrap();
+
+        // A pending row (stale ACP shell row from a previous daemon) and an
+        // already-decided row, then simulate the v20 upgrade path.
+        conn.execute_batch(
+            "DELETE FROM schema_migrations WHERE version >= 20;
+             INSERT INTO approvals (id, bot_id, kind, summary, payload_json, status, created_at)
+             VALUES ('apr_pending', 'bot_1', 'shell_exec', 'Running cargo test',
+                     '{\"toolCall\":{\"title\":\"Running cargo test\",\"kind\":\"execute\"}}',
+                     'pending', '2026-01-01T00:00:00Z');
+             INSERT INTO approvals (id, bot_id, kind, summary, payload_json, status, created_at)
+             VALUES ('apr_approved', 'bot_1', 'shell_exec', 'Running cargo build',
+                     '{\"command\":\"cargo build\"}', 'approved', '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+
+        crate::schema::run_migrations(&mut conn).unwrap();
+
+        let (pending_status, approved_status): (String, String) = conn
+            .query_row(
+                "SELECT (SELECT status FROM approvals WHERE id = 'apr_pending'),
+                        (SELECT status FROM approvals WHERE id = 'apr_approved')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(pending_status, "expired");
+        assert_eq!(approved_status, "approved");
+        let latest: i64 = conn
+            .query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(latest, 20);
+    }
+
+    #[test]
+    fn v19_applies_to_a_pre_v19_database_and_reapplies_cleanly() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::schema::run_migrations(&mut conn).unwrap();
+
+        // Rewind to a pre-v19 shape: the approval columns are gone, but a
+        // pending row written by the old schema still exists (in flight).
+        conn.execute_batch(
+            "ALTER TABLE approvals DROP COLUMN policy_tool;
+             ALTER TABLE approvals DROP COLUMN policy_candidate;
+             ALTER TABLE approvals DROP COLUMN always;
+             DELETE FROM schema_migrations WHERE version >= 19;
+             INSERT INTO approvals (id, bot_id, kind, summary, payload_json, status, created_at)
+             VALUES ('apr_legacy', 'bot_legacy', 'shell_exec', 'Run cargo test',
+                     '{\"command\":\"cargo test\"}', 'pending', '2026-01-01T00:00:00Z');",
+        )
+        .unwrap();
+        assert!(!column_names(&conn, "approvals")
+            .iter()
+            .any(|c| c == "policy_tool"));
+
+        crate::schema::run_migrations(&mut conn).unwrap();
+
+        for column in ["policy_tool", "policy_candidate", "always"] {
+            assert_eq!(
+                column_names(&conn, "approvals")
+                    .iter()
+                    .filter(|c| *c == column)
+                    .count(),
+                1,
+                "migration v19 must add approvals.{column} exactly once"
+            );
+        }
+        let (name, latest): (String, i64) = conn
+            .query_row(
+                "SELECT (SELECT name FROM schema_migrations WHERE version = 19),
+                        (SELECT MAX(version) FROM schema_migrations)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(name, "approval_policy_identity");
+        assert_eq!(latest, 20);
+        // The pre-v19 row keeps NULL policy columns; migration v20 expires it
+        // and the removed kind-native fallback never reads it again.
+        let (policy_tool, policy_candidate, always): (Option<String>, Option<String>, i64) = conn
+            .query_row(
+                "SELECT policy_tool, policy_candidate, always FROM approvals \
+                 WHERE id = 'apr_legacy'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(policy_tool, None);
+        assert_eq!(policy_candidate, None);
+        assert_eq!(always, 0);
+
+        crate::schema::run_migrations(&mut conn).unwrap();
+        for column in ["policy_tool", "policy_candidate", "always"] {
+            assert_eq!(
+                column_names(&conn, "approvals")
+                    .iter()
+                    .filter(|c| *c == column)
+                    .count(),
+                1,
+                "re-running migrations must stay a no-op"
+            );
+        }
     }
 
     #[test]
@@ -566,7 +737,9 @@ mod tests {
             )
             .unwrap();
         assert_eq!(name, "bot_computer_json");
-        assert_eq!(latest, 18);
+        // Pinned to the newest migration rather than a literal, so adding a
+        // later migration does not make the v18 upgrade test stale.
+        assert_eq!(latest, MIGRATIONS.last().unwrap().version);
         let computer_json: String = conn
             .query_row(
                 "SELECT computer_json FROM bots WHERE id = 'bot_legacy'",

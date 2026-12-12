@@ -123,7 +123,12 @@ impl AppState {
                 self.busy_bot = Some(bot_id);
                 self.busy_turn = Some(turn_id);
             }
-            ClientEvent::SendFailed { bot_id, content, attachment_ids, error } => {
+            ClientEvent::SendFailed {
+                bot_id,
+                content,
+                attachment_ids,
+                error,
+            } => {
                 // Mark the optimistic row, unstick the busy flag the send
                 // set, retain the payload for retry_failed_send, and
                 // drain the queue (TurnError parity): the failed send
@@ -194,8 +199,21 @@ impl AppState {
                 self.daemon_health_error = None;
             }
             ClientEvent::Envelope(env) => self.apply_envelope(*env),
+            // The decide response's policy outcome lands before the resolved
+            // envelope; reconcile now, while the pending marker still exists
+            // (apply_approval clears it, taking the rollback evidence with it).
+            ClientEvent::ApprovalPolicyOutcome {
+                id,
+                policy_recorded,
+            } => {
+                self.reconcile_always_outcome(&id, policy_recorded);
+                self.rebuild_timeline();
+            }
             ClientEvent::WsStatus(status) => {
-                #[cfg(target_arch = "wasm32")] web_sys::console::log_1(&wasm_bindgen::JsValue::from_str("WSDBG2 state wsstatus applied"));
+                #[cfg(target_arch = "wasm32")]
+                web_sys::console::log_1(&wasm_bindgen::JsValue::from_str(
+                    "WSDBG2 state wsstatus applied",
+                ));
                 self.connection = status;
             }
             ClientEvent::PanelsLoaded(panels) => {
@@ -254,11 +272,12 @@ impl AppState {
             ClientEvent::ProviderLoginDone { rail_id, response } => {
                 self.provider_busy.remove(&rail_id);
                 if let Some(err) = &response.error {
-                    self.provider_errors
-                        .insert(rail_id.clone(), err.clone());
+                    self.provider_errors.insert(rail_id.clone(), err.clone());
                 }
-                if matches!(response.phase, ProviderLoginPhase::Completed | ProviderLoginPhase::Cancelled)
-                {
+                if matches!(
+                    response.phase,
+                    ProviderLoginPhase::Completed | ProviderLoginPhase::Cancelled
+                ) {
                     self.provider_login_sessions.remove(&rail_id);
                     if self.provider_code_target.as_deref() == Some(rail_id.as_str()) {
                         self.provider_code_target = None;
@@ -273,19 +292,25 @@ impl AppState {
                     self.queue_header_model_loads();
                 }
             }
-            ClientEvent::ProviderInstallProgress { rail_id, session_id, phase, tail } => {
+            ClientEvent::ProviderInstallProgress {
+                rail_id,
+                session_id,
+                phase,
+                tail,
+            } => {
                 // Worker poll of the daemon job: refresh the live job
                 // view in place (creating it if a failure cleared it
                 // and the poll is still running).
-                let job = self.provider_install_jobs.entry(rail_id.clone()).or_insert_with(|| {
-                    ProviderInstallJobView {
+                let job = self
+                    .provider_install_jobs
+                    .entry(rail_id.clone())
+                    .or_insert_with(|| ProviderInstallJobView {
                         session_id: String::new(),
                         phase: ProviderInstallPhase::Pending,
                         tail: String::new(),
                         action: ProviderInstallAction::Install,
                         started_at: Instant::now(),
-                    }
-                });
+                    });
                 if !session_id.is_empty() {
                     job.session_id = session_id;
                 }
@@ -304,12 +329,15 @@ impl AppState {
                     .get(&rail_id)
                     .is_some_and(|job| job.action == ProviderInstallAction::Uninstall);
                 self.provider_install_jobs.remove(&rail_id);
-                if was_uninstall && response.ok {
+                // Cached models belong to the CLI account that just went
+                // away. Drop them when the removal landed, or whenever the
+                // terminal job reports the CLI is gone even though it
+                // failed/partially succeeded.
+                if !response.installed || (was_uninstall && response.ok) {
                     self.invalidate_provider_models(&rail_id);
                 }
                 if let Some(err) = &response.error {
-                    self.provider_errors
-                        .insert(rail_id.clone(), err.clone());
+                    self.provider_errors.insert(rail_id.clone(), err.clone());
                 }
                 self.provider_install_results.insert(rail_id, response);
                 if self.header_model_menu_open {
@@ -322,7 +350,8 @@ impl AppState {
             ClientEvent::ProviderLogoutDone { rail_id, response } => {
                 self.provider_busy.remove(&rail_id);
                 let signed_out = response.ok;
-                self.provider_logout_results.insert(rail_id.clone(), response);
+                self.provider_logout_results
+                    .insert(rail_id.clone(), response);
                 if signed_out {
                     // The catalog reload (worker-side on success) flips
                     // the card to its login state; drop any stale
@@ -406,8 +435,7 @@ impl AppState {
                 // A landed save (deleted == false) clears the token
                 // input; a failed save never reaches this event, so
                 // the typed secret survives for a retry.
-                if !deleted && self.provider_token_target.as_deref() == Some(rail_id.as_str())
-                {
+                if !deleted && self.provider_token_target.as_deref() == Some(rail_id.as_str()) {
                     self.provider_token_target = None;
                     clear_edit(&mut self.provider_token_edit);
                 }
@@ -466,9 +494,7 @@ impl AppState {
                 // of being discarded behind the Offline flip. The
                 // next successful envelope/snapshot clears it and
                 // returns the connection to Live (note_transport_success).
-                self.bench_note = Some(format!(
-                    "Hata: {message} — Yeniden bağlanmayı deneyin."
-                ));
+                self.bench_note = Some(format!("Hata: {message} — Yeniden bağlanmayı deneyin."));
                 // A failed decide call surfaces only as this generic
                 // failure: roll its optimistic card back to Pending
                 // (and the approval mode it flipped) so the decision
@@ -479,7 +505,11 @@ impl AppState {
                 }
                 self.rebuild_timeline();
             }
-            ClientEvent::DaemonStatusLoaded { health, cursor, base_url } => {
+            ClientEvent::DaemonStatusLoaded {
+                health,
+                cursor,
+                base_url,
+            } => {
                 self.daemon_loading = false;
                 self.daemon_base_url = base_url;
                 self.daemon_cursor = cursor;
@@ -548,6 +578,41 @@ impl AppState {
                     Err(e) => self.vault_error = Some(e),
                 }
             }
+            ClientEvent::ToolPoliciesLoaded { bot_id, result } => {
+                // A response for a bot the pane no longer lists is stale
+                // (the user switched bots before it landed): drop it whole,
+                // including its loading flag, so the newer request keeps
+                // owning the pane.
+                if self.tool_policies_bot.as_deref() != Some(bot_id.as_str()) {
+                    return;
+                }
+                self.tool_policies_loading = false;
+                self.tool_policies_revoking = None;
+                match result {
+                    Ok(list) => {
+                        self.tool_policies = list;
+                        self.tool_policies_error = None;
+                    }
+                    Err(e) => self.tool_policies_error = Some(e),
+                }
+            }
+            ClientEvent::ToolPolicyRevoked(result) => {
+                self.tool_policies_revoking = None;
+                match result {
+                    Ok(removed) => {
+                        self.tool_policies_note = Some(if removed > 0 {
+                            "İzin geri alındı.".to_string()
+                        } else {
+                            "İzin zaten kaldırılmıştı.".to_string()
+                        });
+                        self.tool_policies_error = None;
+                    }
+                    Err(e) => {
+                        self.tool_policies_note = None;
+                        self.tool_policies_error = Some(e);
+                    }
+                }
+            }
             ClientEvent::PluginsLoaded(list) => {
                 self.plugins = list;
                 self.plugins_loading = false;
@@ -585,8 +650,8 @@ impl AppState {
                     if self.bot_edit.bot_pending_deadline.is_none() {
                         self.bot_edit.bot_pending_field = None;
                     }
-                    let appearance_saved = was_appearance_saving
-                        || committed_field.as_deref() == Some("appearance");
+                    let appearance_saved =
+                        was_appearance_saving || committed_field.as_deref() == Some("appearance");
                     if appearance_saved {
                         self.appearance_saved_note = Some("Görünüm kaydedildi.".to_string());
                     }
@@ -614,6 +679,23 @@ impl AppState {
                         "provider_config".to_string()
                     }
                 });
+                if key == "computer" {
+                    // The computer draft shows the pick before the server
+                    // confirms it; a rejected commit restores the
+                    // pre-commit snapshot taken by commit_computer_config
+                    // so the chips stop looking saved. The profile was
+                    // never written optimistically, so the draft is the
+                    // only copy that needs the rollback. Clearing the
+                    // pending marker lets the next echo seed the draft
+                    // from the server's confirmed copy again.
+                    if self.bot_edit.bot_pending_field.as_deref() == Some("computer") {
+                        self.bot_edit.bot_pending_field = None;
+                        self.bot_edit.bot_pending_deadline = None;
+                    }
+                    if let Some(prev) = self.bot_edit.computer_rollback.take() {
+                        self.bot_edit.computer = prev;
+                    }
+                }
                 if key == "appearance" {
                     self.appearance_error = Some(message.clone());
                 }
@@ -705,7 +787,11 @@ impl AppState {
                     self.apply_tool_result(&b, &turn_id, &tool_name, &output_preview, is_error);
                 }
             }
-            EventKind::TurnCompleted { turn_id, message, usage } => {
+            EventKind::TurnCompleted {
+                turn_id,
+                message,
+                usage,
+            } => {
                 let b = message.bot_id.clone();
                 // Per-turn usage feeds the composer token chip for this
                 // bot (uncached bucket + cache axes as reported); a
@@ -776,12 +862,7 @@ impl AppState {
                 resolved_model,
             } => {
                 if let Some(b) = env_bot {
-                    self.apply_turn_model_resolved(
-                        &b,
-                        &turn_id,
-                        &requested_model,
-                        &resolved_model,
-                    );
+                    self.apply_turn_model_resolved(&b, &turn_id, &requested_model, &resolved_model);
                 }
             }
             EventKind::ApprovalRequested { approval }
@@ -995,7 +1076,11 @@ mod usage_and_uninstall_tests {
                 command: None,
                 output: None,
                 detail: None,
-                error: if ok { None } else { Some("başarısız".to_string()) },
+                error: if ok {
+                    None
+                } else {
+                    Some("başarısız".to_string())
+                },
                 next_step: ProviderSetupStep::Ready,
             },
         }
@@ -1020,7 +1105,8 @@ mod usage_and_uninstall_tests {
         // Uninstall success: the removed CLI's cached models drop
         // everywhere, like a sign-out.
         let mut s = AppState::new();
-        s.provider_models.insert("acp_opencode".to_string(), cached.clone());
+        s.provider_models
+            .insert("acp_opencode".to_string(), cached.clone());
         s.provider_install_jobs.insert(
             "acp_opencode".to_string(),
             ProviderInstallJobView {

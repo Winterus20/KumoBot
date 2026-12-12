@@ -20,6 +20,7 @@ async fn approval_decide_endpoint_is_idempotent_and_vault_masks_secrets() {
         decision: ApprovalDecision::Approve,
         decided_by: "tester".into(),
         reason: None,
+        always: false,
     };
 
     let resp1 = h
@@ -45,6 +46,7 @@ async fn approval_decide_endpoint_is_idempotent_and_vault_masks_secrets() {
         decision: ApprovalDecision::Deny,
         decided_by: "second-client".into(),
         reason: None,
+        always: false,
     };
     let resp2 = h
         .router
@@ -177,7 +179,7 @@ async fn providers_catalog_test_and_bot_provider_config_roundtrip() {
 
     // POST /api/bots with TokenHarbor provider_config
     let create_th = CreateBotRequest {
-                computer: None,
+        computer: None,
         name: "TokenHarbor Prime".into(),
         role: Some(BotRole::Worker),
         provider: ProviderKind::TokenHarbor,
@@ -396,7 +398,10 @@ async fn ui_model_prefs_default_empty_then_put_get_roundtrip() {
     assert_eq!(resp.status(), StatusCode::OK);
     let echoed: kumo_proto::UiModelPrefs = read_json(resp).await;
     assert_eq!(echoed.pinned.len(), 1);
-    assert_eq!(echoed.efforts.get("opencode/free-one").map(String::as_str), Some("high"));
+    assert_eq!(
+        echoed.efforts.get("opencode/free-one").map(String::as_str),
+        Some("high")
+    );
 
     // A fresh GET reads back exactly what was PUT (persisted via the store).
     let resp = h
@@ -495,9 +500,7 @@ async fn catalog_advertises_install_for_missing_cli_backed_rails() {
                 .unwrap_or("")
                 .contains("antigravity.google"));
         }
-        if entry.id == "acp_antigravity"
-            && entry.setup_step == ProviderSetupStep::PasteOAuthCode
-        {
+        if entry.id == "acp_antigravity" && entry.setup_step == ProviderSetupStep::PasteOAuthCode {
             assert!(
                 !entry.available,
                 "installed but signed-out Antigravity must not be available"

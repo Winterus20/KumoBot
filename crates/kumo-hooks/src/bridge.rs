@@ -338,6 +338,7 @@ impl LuauHostBridge for CoreLuauHostBridge {
                     decision,
                     decided_by,
                     reason,
+                    always: false,
                 },
             )
             .await

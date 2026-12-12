@@ -44,7 +44,10 @@ fn builtin_tool_defs_internal(include_fs_edit: bool) -> Vec<ChatToolDef> {
                     "path": { "type": "string", "description": "Relative path within workspace" },
                     "content": { "type": "string", "description": "Full UTF-8 file contents" }
                 },
-                "required": ["path", "content"]
+                "required": ["path", "content"],
+                // Closed shape: extra keys (a forged `tool_name`/`command`)
+                // must be rejected before the approval gate sees the call.
+                "additionalProperties": false
             }),
         },
         ChatToolDef {
@@ -67,7 +70,10 @@ fn builtin_tool_defs_internal(include_fs_edit: bool) -> Vec<ChatToolDef> {
                         "description": "\"cancel\" (default) kills the process group at the deadline. \"background\" is for work you expect to outlive the call: builds, test suites, servers, downloads. It returns a job id you can inspect or stop with shell_job."
                     }
                 },
-                "required": ["command"]
+                "required": ["command"],
+                // Closed shape: a payload key that is not part of the shell
+                // call (e.g. a forged `tool_name`) is rejected up front.
+                "additionalProperties": false
             }),
         },
         ChatToolDef {

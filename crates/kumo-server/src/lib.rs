@@ -16,7 +16,9 @@ mod tests;
 
 pub use handlers::cleanup_unbound_uploads;
 
-pub use handlers::{ApiError, CancelBotResponse, DeleteVaultKeyResponse};
+pub use handlers::{
+    sweep_browser_clones, ApiError, BrowserCloneSweep, CancelBotResponse, DeleteVaultKeyResponse,
+};
 pub use router::{build_router, serve_with_shutdown};
 pub use state::{AppState, QuotaRefresher, ServerLimits, MAX_REQUEST_BODY_BYTES};
 pub use static_ui::UI_DIR_ENV_VAR;

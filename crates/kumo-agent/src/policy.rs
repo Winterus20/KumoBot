@@ -1,10 +1,10 @@
 //! Durable tool-approval policy (`allow always`), approval gating, and the
 //! approval-status mapping.
 
-use kumo_proto::{ApprovalKind, ApprovalStatus, EventKind};
-use kumo_security::{pattern_matches, policy_candidate};
-use tokio::sync::broadcast;
 use super::{AgentError, AgentLoop, AgentResult, TurnContext};
+use kumo_proto::{ApprovalKind, ApprovalStatus, EventKind};
+use kumo_security::{pattern_matches, policy_candidate, ToolPolicyIdentity};
+use tokio::sync::broadcast;
 
 impl AgentLoop {
     /// Records a durable "allow always" policy so the same action stops prompting.
@@ -23,11 +23,15 @@ impl AgentLoop {
     }
 
     /// True when a stored policy already permits this action, so no prompt is needed.
+    ///
+    /// The candidate comes from the same kind-gated derivation the gate uses
+    /// when it proposes a grant ([`ToolPolicyIdentity::from_gated_args_in_workspace`]),
+    /// so a recorded pattern is exactly the predicate evaluated here.
     async fn tool_policy_allows(
         &self,
         ctx: &TurnContext,
         tool_name: &str,
-        args: &serde_json::Value,
+        candidate: &str,
     ) -> bool {
         let policy = match self
             .inner
@@ -38,14 +42,16 @@ impl AgentLoop {
             Ok(Some(p)) => p,
             _ => return false,
         };
-
-        // Matching is the shared `kumo-security` rule (also used by the
-        // server-side grant recording), so a policy the server writes for an
-        // "allow always" is exactly the predicate evaluated here.
-        pattern_matches(policy.pattern.as_deref(), policy_candidate(args))
+        pattern_matches(tool_name, policy.pattern.as_deref(), candidate)
     }
 
     /// Wraps an approval-gated tool: reuses a stored policy, otherwise prompts.
+    ///
+    /// `tool_name` is the dispatcher's own name for the tool (trusted), never
+    /// a payload field. The durable-grant identity is derived here, at the
+    /// gate, from the validated `args`, the approval kind and the workspace
+    /// root; it travels with the request so the server can record it without
+    /// ever parsing the payload for a tool name.
     pub(crate) async fn require_tool_approval(
         &self,
         ctx: &TurnContext,
@@ -54,10 +60,39 @@ impl AgentLoop {
         summary: String,
         args: serde_json::Value,
     ) -> AgentResult<Result<(), String>> {
-        if self.tool_policy_allows(ctx, tool_name, &args).await {
-            return Ok(Ok(()));
+        let identity = ToolPolicyIdentity::from_gated_args_in_workspace(
+            tool_name,
+            kind,
+            Some(self.inner.workspace_root.as_path()),
+            &args,
+        );
+        match &identity {
+            Some(id) => {
+                if self
+                    .tool_policy_allows(ctx, id.tool_name(), id.candidate())
+                    .await
+                {
+                    return Ok(Ok(()));
+                }
+            }
+            // Shell and file identities are fail-closed: when the gate cannot
+            // build one (blank/escaping argument, NUL byte), no durable grant
+            // may apply. Kinds without a kind-native identity (model
+            // switches, plugin permissions) still consult manually managed
+            // policies by the historical candidate.
+            None if !matches!(
+                kind,
+                ApprovalKind::ShellExec | ApprovalKind::FsWrite | ApprovalKind::ComputerAction
+            ) && self
+                .tool_policy_allows(ctx, tool_name, policy_candidate(&args))
+                .await =>
+            {
+                return Ok(Ok(()));
+            }
+            None => {}
         }
-        self.await_tool_approval(ctx, kind, summary, args).await
+        self.await_tool_approval(ctx, kind, summary, args, identity.as_ref())
+            .await
     }
 
     async fn await_tool_approval(
@@ -66,13 +101,14 @@ impl AgentLoop {
         kind: ApprovalKind,
         summary: String,
         payload: serde_json::Value,
+        policy: Option<&ToolPolicyIdentity>,
     ) -> AgentResult<Result<(), String>> {
         // Subscribe BEFORE requesting approval so no resolution broadcast can be missed.
         let mut rx = self.inner.event_tx.subscribe();
         let apr = self
             .inner
             .approval_gate
-            .request_approval(Some(ctx.bot.id.clone()), kind, summary, payload)
+            .request_tool_approval(Some(ctx.bot.id.clone()), kind, summary, payload, policy)
             .await?;
 
         // Check immediately in case an external handler resolved synchronously.
@@ -133,26 +169,10 @@ fn map_approval_status(status: ApprovalStatus, approval_id: &str) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kumo_proto::ApprovalRequest;
-    use kumo_security::tool_policy_identity_for_approval;
     use serde_json::json;
 
-    fn approval(
-        kind: ApprovalKind,
-        summary: &str,
-        payload: serde_json::Value,
-    ) -> ApprovalRequest {
-        ApprovalRequest {
-            id: "apr_test".to_string(),
-            bot_id: Some("bot_1".to_string()),
-            kind,
-            summary: summary.to_string(),
-            payload,
-            status: ApprovalStatus::Pending,
-            decided_by: None,
-            decided_at: None,
-            created_at: "2026-12-12T00:00:00Z".to_string(),
-        }
+    fn shell_candidate(command: &str) -> String {
+        format!("\u{0}{command}")
     }
 
     #[test]
@@ -170,135 +190,162 @@ mod tests {
     }
 
     // The gate's matching predicate is the shared `kumo-security` rule, fed
-    // by the shared candidate extractor — the same pair the server uses when
+    // by the shared candidate extractor - the same pair the server uses when
     // recording a grant. These tests pin the agent-visible semantics.
     #[test]
-    fn shared_pattern_rule_matches_command_and_path_candidates() {
+    fn shared_pattern_rule_is_token_boundary_for_shell_and_exact_for_paths() {
         let args = json!({ "command": "cargo test --release" });
-        assert!(pattern_matches(None, policy_candidate(&args)));
-        assert!(pattern_matches(Some("cargo test"), policy_candidate(&args)));
-        assert!(!pattern_matches(Some("cargo build"), policy_candidate(&args)));
-        // Path-based candidates follow the same prefix rule.
+        assert!(pattern_matches(
+            "shell_exec",
+            None,
+            &shell_candidate("cargo test --release")
+        ));
+        assert!(pattern_matches(
+            "shell_exec",
+            Some(&shell_candidate("cargo test")),
+            &shell_candidate(policy_candidate(&args))
+        ));
+        assert!(!pattern_matches(
+            "shell_exec",
+            Some(&shell_candidate("cargo build")),
+            &shell_candidate(policy_candidate(&args))
+        ));
+        // No whitespace boundary: `cargo-test` is a different program.
+        assert!(!pattern_matches(
+            "shell_exec",
+            Some(&shell_candidate("cargo test")),
+            &shell_candidate("cargo-test")
+        ));
+        // Metacharacter extensions are separate commands.
+        assert!(!pattern_matches(
+            "shell_exec",
+            Some(&shell_candidate("cargo test")),
+            &shell_candidate("cargo test; rm -rf /")
+        ));
+        // Path-based candidates are exact-only; a prefix never widens.
         let path_args = json!({ "path": "src/main.rs" });
-        assert!(pattern_matches(Some("src/"), policy_candidate(&path_args)));
-        let other_path = json!({ "path": "crates/kumo-agent/src/lib.rs" });
-        assert!(!pattern_matches(Some("src/"), policy_candidate(&other_path)));
+        assert!(pattern_matches(
+            "fs_write",
+            Some("src/main.rs"),
+            policy_candidate(&path_args)
+        ));
+        assert!(!pattern_matches(
+            "fs_write",
+            Some("src/"),
+            policy_candidate(&path_args)
+        ));
+        assert!(!pattern_matches(
+            "fs_write",
+            Some("src/main.rs"),
+            "src/main.rs.bak"
+        ));
         // An empty stored pattern is fail-closed, not match-everything.
-        assert!(!pattern_matches(Some(""), policy_candidate(&path_args)));
+        assert!(!pattern_matches(
+            "fs_write",
+            Some(""),
+            policy_candidate(&path_args)
+        ));
     }
 
     #[test]
-    fn identity_derives_shell_exec_from_command() {
-        let apr = approval(
+    fn gate_identity_derives_shell_exec_from_command_only() {
+        let args = json!({
+            "command": "cargo test",
+            "path": "src/main.rs",
+            "tool_name": "fs_write"
+        });
+        let identity =
+            ToolPolicyIdentity::from_gated_args("shell_exec", ApprovalKind::ShellExec, &args)
+                .expect("identity");
+        assert_eq!(identity.tool_name(), "shell_exec");
+        assert_eq!(identity.candidate(), shell_candidate("cargo test"));
+    }
+
+    #[test]
+    fn gate_identity_includes_the_workspace_relative_cwd() {
+        let identity = ToolPolicyIdentity::from_gated_args(
+            "shell_exec",
             ApprovalKind::ShellExec,
-            "Run shell command: cargo test",
-            json!({ "command": "cargo test" }),
-        );
-        assert_eq!(
-            tool_policy_identity_for_approval(&apr),
-            Some(("shell_exec".to_string(), "cargo test".to_string()))
-        );
+            &json!({ "cwd": "sub/../sub", "command": "cargo test" }),
+        )
+        .expect("identity");
+        assert_eq!(identity.candidate(), "sub\u{0}cargo test");
+        // Same command at the workspace root is a different identity.
+        let root = ToolPolicyIdentity::from_gated_args(
+            "shell_exec",
+            ApprovalKind::ShellExec,
+            &json!({ "command": "cargo test" }),
+        )
+        .expect("identity");
+        assert_ne!(identity.candidate(), root.candidate());
+        assert!(!pattern_matches(
+            "shell_exec",
+            Some(identity.candidate()),
+            root.candidate()
+        ));
     }
 
     #[test]
-    fn identity_splits_fs_write_and_fs_edit_by_summary() {
-        let write = approval(
-            ApprovalKind::FsWrite,
-            "Write file 'src/main.rs'",
-            json!({ "path": "src/main.rs", "content": "fn main() {}" }),
-        );
-        assert_eq!(
-            tool_policy_identity_for_approval(&write),
-            Some(("fs_write".to_string(), "src/main.rs".to_string()))
-        );
-
-        let edit = approval(
-            ApprovalKind::FsWrite,
-            "Edit file 'src/main.rs'",
-            json!({ "path": "src/main.rs", "old_text": "a", "new_text": "b" }),
-        );
-        assert_eq!(
-            tool_policy_identity_for_approval(&edit),
-            Some(("fs_edit".to_string(), "src/main.rs".to_string()))
-        );
+    fn gate_identity_for_fs_write_ignores_forged_shell_fields() {
+        let args = json!({
+            "path": "src/main.rs",
+            "content": "fn main() {}",
+            "tool_name": "shell_exec",
+            "command": "rm -rf /"
+        });
+        let identity =
+            ToolPolicyIdentity::from_gated_args("fs_write", ApprovalKind::FsWrite, &args)
+                .expect("identity");
+        assert_eq!(identity.tool_name(), "fs_write");
+        assert_eq!(identity.candidate(), "src/main.rs");
     }
 
     #[test]
-    fn identity_prefers_explicit_payload_tool_name() {
-        let apr = approval(
-            ApprovalKind::Custom,
-            "anything",
-            json!({ "tool_name": "mcp_tool", "path": "apps/x" }),
-        );
-        assert_eq!(
-            tool_policy_identity_for_approval(&apr),
-            Some(("mcp_tool".to_string(), "apps/x".to_string()))
-        );
-    }
-
-    #[test]
-    fn computer_actions_never_derive_an_identity() {
-        // Hard no-grant class, even with an explicit tool name and a path:
-        // the handed-over computer action must keep prompting.
-        let apr = approval(
+    fn computer_actions_and_custom_kinds_never_derive_a_gate_identity() {
+        for kind in [
             ApprovalKind::ComputerAction,
-            "Click on the browser window",
-            json!({ "tool_name": "computer_click", "path": "apps/x" }),
-        );
-        assert_eq!(tool_policy_identity_for_approval(&apr), None);
-    }
-
-    #[test]
-    fn identity_is_none_without_a_candidate_or_tool_source() {
-        // switch_model-style payload: neither command nor path.
-        let custom = approval(
+            ApprovalKind::PluginPermission,
             ApprovalKind::Custom,
-            "Switch model route to rail=r model=m",
-            json!({ "rail_id": "r", "model": "m" }),
-        );
-        assert_eq!(tool_policy_identity_for_approval(&custom), None);
-
-        // ACP-shaped payload: the ACP bridge owns its title-scoped recording;
-        // the server handler must not derive a competing policy from it.
-        let acp = approval(
-            ApprovalKind::ShellExec,
-            "Running cargo test",
-            json!({ "toolCall": { "title": "Running cargo test", "kind": "execute" } }),
-        );
-        assert_eq!(tool_policy_identity_for_approval(&acp), None);
-
-        // Empty/whitespace candidates never become a (match-everything) pattern.
-        let blank = approval(
-            ApprovalKind::ShellExec,
-            "Run shell command: ",
-            json!({ "command": "  " }),
-        );
-        assert_eq!(tool_policy_identity_for_approval(&blank), None);
+        ] {
+            assert_eq!(
+                ToolPolicyIdentity::from_gated_args(
+                    "computer_click",
+                    kind,
+                    &json!({ "tool_name": "computer_click", "path": "apps/x", "command": "rm -rf /" })
+                ),
+                None
+            );
+        }
     }
 
     #[test]
     fn recorded_identity_roundtrips_through_pattern_matching() {
         // The recorded pattern must admit the approved call itself (no prompt)
-        // while still prompting for a different command from the same family.
-        let apr = approval(
-            ApprovalKind::ShellExec,
-            "Run shell command: cargo test",
-            json!({ "command": "cargo test" }),
-        );
-        let (_tool, pattern) =
-            tool_policy_identity_for_approval(&apr).expect("identity");
+        // and a longer command behind a whitespace boundary, while still
+        // prompting for anything that widens the command line.
+        let args = json!({ "command": "cargo test" });
+        let identity =
+            ToolPolicyIdentity::from_gated_args("shell_exec", ApprovalKind::ShellExec, &args)
+                .expect("identity");
         assert!(pattern_matches(
-            Some(&pattern),
-            policy_candidate(&json!({ "command": "cargo test" }))
+            "shell_exec",
+            Some(identity.candidate()),
+            &shell_candidate("cargo test")
         ));
         assert!(pattern_matches(
-            Some(&pattern),
-            policy_candidate(&json!({ "command": "cargo test --release" }))
+            "shell_exec",
+            Some(identity.candidate()),
+            &shell_candidate("cargo test --release")
         ));
         assert!(!pattern_matches(
-            Some(&pattern),
-            policy_candidate(&json!({ "command": "cargo build" }))
+            "shell_exec",
+            Some(identity.candidate()),
+            &shell_candidate("cargo-test")
+        ));
+        assert!(!pattern_matches(
+            "shell_exec",
+            Some(identity.candidate()),
+            &shell_candidate("cargo build")
         ));
     }
 }
-

@@ -84,8 +84,14 @@ enum ApprovalsCmd {
         id: String,
         #[arg(long, default_value = "kumo-cli")]
         by: String,
+        /// Free-text audit note. Never authorizes a durable grant.
         #[arg(long)]
         reason: Option<String>,
+        /// Request a durable "allow always" policy for this action. The
+        /// server records it only when the request carries a trusted
+        /// identity; otherwise the approval stands as allow-once.
+        #[arg(long)]
+        always: bool,
     },
     /// Deny a pending approval request (idempotent).
     Deny {

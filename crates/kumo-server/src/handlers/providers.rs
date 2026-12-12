@@ -87,11 +87,7 @@ impl AcpModelsCache {
         (now.saturating_duration_since(*at) < ACP_MODELS_CACHE_TTL).then(|| models.clone())
     }
 
-    fn get_efforts(
-        &self,
-        key: &(String, String),
-        now: Instant,
-    ) -> Option<ProviderModelInfo> {
+    fn get_efforts(&self, key: &(String, String), now: Instant) -> Option<ProviderModelInfo> {
         let (at, probe) = self.efforts.get(key)?;
         (now.saturating_duration_since(*at) < ACP_MODELS_CACHE_TTL).then(|| probe.clone())
     }
@@ -185,14 +181,8 @@ fn acp_models_cache_generation() -> u64 {
     lock_acp_models_cache().generation()
 }
 
-fn store_acp_models(
-    generation: u64,
-    preset: AcpPreset,
-    at: Instant,
-    models: &[ProviderModelInfo],
-) {
-    let _ = lock_acp_models_cache()
-        .put_list(generation, &acp_preset_cache_key(preset), at, models);
+fn store_acp_models(generation: u64, preset: AcpPreset, at: Instant, models: &[ProviderModelInfo]) {
+    let _ = lock_acp_models_cache().put_list(generation, &acp_preset_cache_key(preset), at, models);
 }
 
 fn store_acp_model_efforts(
@@ -296,9 +286,10 @@ pub async fn install_provider(
         }));
     }
     let response = kumo_provider::install::install_cli(&spec, req.action).await;
-    if response.ok {
+    if response.ok || !response.installed {
         // A fresh install or update changes the probed CLI version and sign-in
-        // state, so the cached catalog answers must not outlive it.
+        // state, and even a failed/partial removal can leave the binary gone,
+        // so the cached catalog answers must not outlive either outcome.
         kumo_provider::auth_probe::clear_probe_cache();
         clear_acp_models_cache();
     }
@@ -319,12 +310,11 @@ pub async fn provider_install_status(
         .status(session_id, req.action)
         .await
         .filter(|snap| snap.rail_id == rail_id)
-        .ok_or_else(|| {
-            ApiError::not_found("provider install session not found or expired")
-        })?;
-    if snapshot.phase == ProviderInstallPhase::Completed {
-        // Mirror the synchronous install path: a finished install changes
-        // the probed CLI version/sign-in answers, so drop the cache.
+        .ok_or_else(|| ApiError::not_found("provider install session not found or expired"))?;
+    if snapshot.phase == ProviderInstallPhase::Completed || !snapshot.installed {
+        // Mirror the synchronous install path: a finished (or partially
+        // finished) job changes the probed CLI version/sign-in answers, so
+        // drop the cache.
         kumo_provider::auth_probe::clear_probe_cache();
         clear_acp_models_cache();
     }
@@ -350,7 +340,11 @@ const MODEL_PREFS_KEY: &str = "header_model_prefs";
 pub async fn get_model_prefs(
     State(state): State<AppState>,
 ) -> Result<Json<UiModelPrefs>, ApiError> {
-    match state.db.get_ui_pref(MODEL_PREFS_SCOPE, MODEL_PREFS_KEY).await? {
+    match state
+        .db
+        .get_ui_pref(MODEL_PREFS_SCOPE, MODEL_PREFS_KEY)
+        .await?
+    {
         Some(raw) => {
             let prefs: UiModelPrefs = serde_json::from_str(&raw).map_err(|err| {
                 ApiError::new(
@@ -663,12 +657,7 @@ pub async fn list_provider_models(
                                     merge_acp_model_probe(&mut models, probe);
                                     // Re-store the merged list so later
                                     // hits carry the probed efforts too.
-                                    store_acp_models(
-                                        generation,
-                                        preset,
-                                        Instant::now(),
-                                        &models,
-                                    );
+                                    store_acp_models(generation, preset, Instant::now(), &models);
                                 }
                                 Ok((_, None)) => {
                                     tracing::warn!(
@@ -864,11 +853,7 @@ pub async fn test_provider(
         }
         ProviderKind::CopilotSdk => {
             let resp = state.external_agents.test_copilot().await;
-            if resp
-                .error
-                .as_deref()
-                .is_some_and(is_auth_failure)
-            {
+            if resp.error.as_deref().is_some_and(is_auth_failure) {
                 kumo_provider::auth_probe::clear_probe_cache();
                 // A dead token leaves no catalogue to serve either: drop
                 // the cached list so the picker cannot offer rows the
@@ -928,9 +913,7 @@ fn retain_free_models(models: &mut Vec<ProviderModelInfo>) {
 /// OpenCode answers with paid models only once it holds credentials: an
 /// `opencode_api_key` in the Vault (injected as `OPENCODE_API_KEY`) or a
 /// non-empty CLI `auth.json` from an interactive sign-in.
-fn opencode_has_credentials(
-    vault: &kumo_security::Vault,
-) -> Result<bool, ApiError> {
+fn opencode_has_credentials(vault: &kumo_security::Vault) -> Result<bool, ApiError> {
     let has_vault_key = find_first_secret(vault, &["opencode_api_key"])?.is_some();
     Ok(has_vault_key || kumo_provider::auth_probe::opencode_has_auth_file())
 }
@@ -964,9 +947,8 @@ fn provider_test_hint(err: &kumo_provider::ProviderError) -> String {
         err,
         kumo_provider::ProviderError::ApiStatus { status: 403, .. }
     ) {
-        message.push_str(
-            " · Bu anahtar model listesini okuyamayabilir; sohbet yine de çalışabilir.",
-        );
+        message
+            .push_str(" · Bu anahtar model listesini okuyamayabilir; sohbet yine de çalışabilir.");
     }
     message
 }
@@ -1050,7 +1032,8 @@ mod tests {
         assert_eq!(err.status, StatusCode::BAD_REQUEST);
 
         let mut prefs = UiModelPrefs::default();
-        prefs.visible
+        prefs
+            .visible
             .insert("acp_opencode".to_string(), vec![" ".to_string()]);
         let err = validate_model_prefs(&prefs).expect_err("blank id must be rejected");
         assert_eq!(err.status, StatusCode::BAD_REQUEST);

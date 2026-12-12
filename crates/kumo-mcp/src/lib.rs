@@ -5,7 +5,7 @@ mod client;
 mod manager;
 
 pub use client::{McpCallOutput, McpClient};
-pub use manager::{format_mcp_tool_name, McpManager, McpServerScope};
+pub use manager::{format_mcp_tool_name, is_computer_surface_server, McpManager, McpServerScope};
 
 use kumo_proto::McpServerStatus;
 use thiserror::Error;

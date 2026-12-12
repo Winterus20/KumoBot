@@ -1,29 +1,25 @@
 //! Shared support for the loop phases: tool collection, provider resolution,
 //! secret lookup, system-update draining, event emission, and pure helpers.
 
+use super::mcp_surface;
+use super::tools;
+use super::tools::{ToolRegistry, ToolSource};
+use super::usage_meter::TurnUsage;
+use super::{AgentError, AgentLoop, AgentResult};
+use chrono::Utc;
+use kumo_bots::primary_management_tool_defs;
+use kumo_proto::{
+    mcp_surface_claim_from_tool_name, BotProfile, BotRole, EventEnvelope, EventKind, ProviderKind,
+    ToolCallDto,
+};
+use kumo_provider::{
+    build_tokenharbor_provider, vault_candidates_for_openai_base, vault_candidates_for_provider,
+    vault_key_for_openai_base, AnthropicProvider, ChatToolDef, ModelProvider, OpenAiCompatProvider,
+    ProviderError, DEFAULT_OPENAI_BASE_URL,
+};
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
-use chrono::Utc;
-use kumo_proto::{BotProfile, BotRole, EventEnvelope, EventKind, ProviderKind, ToolCallDto};
-use kumo_bots::primary_management_tool_defs;
-use kumo_provider::{
-    build_tokenharbor_provider,
-    vault_candidates_for_openai_base,
-    vault_candidates_for_provider,
-    vault_key_for_openai_base,
-    AnthropicProvider,
-    ChatToolDef,
-    DEFAULT_OPENAI_BASE_URL,
-    ModelProvider,
-    OpenAiCompatProvider,
-    ProviderError,
-};
-use super::usage_meter::TurnUsage;
-use super::tools::{ToolRegistry, ToolSource};
-use super::{AgentError, AgentLoop, AgentResult};
-use super::mcp_surface;
-use super::tools;
 
 impl AgentLoop {
     pub(crate) async fn collect_tools_for_bot(&self, bot: &BotProfile) -> Vec<ChatToolDef> {
@@ -96,6 +92,19 @@ impl AgentLoop {
                         );
                         continue;
                     }
+                } else if let Some(claim) = mcp_surface_claim_from_tool_name(&def.name) {
+                    // Tripwire (F14): the strict parser refuses this name but
+                    // its leading segment still claims a computer-surface
+                    // server. `format_mcp_tool_name` cannot produce such a
+                    // name, so hide it instead of advertising a tool the
+                    // dispatch gate would reject as unattributable.
+                    tracing::warn!(
+                        bot_id = %bot.id,
+                        server = %claim,
+                        tool = %def.name,
+                        "hiding malformed computer-surface MCP tool name"
+                    );
+                    continue;
                 }
                 if let Err(reason) = registry.insert(def, ToolSource::Mcp("mcp".to_string())) {
                     tracing::warn!(reason = %reason, "skipping MCP tool that collides");
@@ -152,14 +161,11 @@ impl AgentLoop {
                 )))
             }
             ProviderKind::Anthropic => {
-                let candidates =
-                    vault_candidates_for_provider(bot.provider, Some(&bot.id));
+                let candidates = vault_candidates_for_provider(bot.provider, Some(&bot.id));
                 let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
-                let api_key = self
-                    .find_first_secret(&candidate_refs)?
-                    .ok_or_else(|| {
-                        AgentError::MissingProviderKey("anthropic_api_key".to_string())
-                    })?;
+                let api_key = self.find_first_secret(&candidate_refs)?.ok_or_else(|| {
+                    AgentError::MissingProviderKey("anthropic_api_key".to_string())
+                })?;
                 let base_url = bot
                     .base_url
                     .as_deref()
@@ -169,14 +175,11 @@ impl AgentLoop {
                 Ok(Arc::new(AnthropicProvider::new(api_key, base_url)))
             }
             ProviderKind::TokenHarbor => {
-                let candidates =
-                    vault_candidates_for_provider(bot.provider, Some(&bot.id));
+                let candidates = vault_candidates_for_provider(bot.provider, Some(&bot.id));
                 let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
-                let api_key = self
-                    .find_first_secret(&candidate_refs)?
-                    .ok_or_else(|| {
-                        AgentError::MissingProviderKey("tokenharbor_api_key".to_string())
-                    })?;
+                let api_key = self.find_first_secret(&candidate_refs)?.ok_or_else(|| {
+                    AgentError::MissingProviderKey("tokenharbor_api_key".to_string())
+                })?;
                 let base_url = bot
                     .base_url
                     .as_deref()
@@ -200,7 +203,10 @@ impl AgentLoop {
     pub(crate) fn find_first_secret(&self, candidates: &[&str]) -> AgentResult<Option<String>> {
         // The provider-crate helper is the single read point (m3): it skips
         // empty values and trims, which this loop previously did not.
-        Ok(kumo_provider::find_first_secret(&self.inner.vault, candidates)?)
+        Ok(kumo_provider::find_first_secret(
+            &self.inner.vault,
+            candidates,
+        )?)
     }
 
     pub(crate) fn drain_system_updates(&self, bot_id: &str) -> Vec<String> {

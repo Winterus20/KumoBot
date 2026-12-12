@@ -230,15 +230,8 @@ pub(crate) async fn run_install_streaming(
                         StreamOutcome::Cancelled => {
                             return cancelled_response(spec, action, display, &ctx);
                         }
-                        StreamOutcome::TimedOut(message)
-                        | StreamOutcome::SpawnFailed(message) => {
-                            return failure_response(
-                                spec,
-                                action,
-                                Some(display),
-                                message,
-                                &ctx,
-                            );
+                        StreamOutcome::TimedOut(message) | StreamOutcome::SpawnFailed(message) => {
+                            return failure_response(spec, action, Some(display), message, &ctx);
                         }
                     }
                 }
@@ -313,8 +306,9 @@ pub(crate) async fn run_install_streaming(
 /// run counts only when the binary no longer resolves afterwards
 /// ([`uninstall_confirmed`]). A finished-but-still-resolving binary is
 /// reported honestly as `installed: true` with `ok: false`. No gate on
-/// a running ACP turn exists (there is no such record), so a failed
-/// removal simply leaves the rail installed.
+/// a running ACP turn exists (the manager caches a client per bot, but
+/// there is no rail→active-turn reverse index), so a failed removal
+/// simply leaves the rail installed.
 async fn run_uninstall_streaming(
     spec: &InstallSpec,
     ctx: StreamingContext,
@@ -665,8 +659,7 @@ fn resolve_npm_and_prefix() -> Result<(PathBuf, PathBuf), RunFailure> {
     let Some(npm) = resolve_cli_binary("npm") else {
         return Err(RunFailure {
             command: None,
-            message: "npm was not found on the daemon's PATH, so this cannot run here."
-                .to_string(),
+            message: "npm was not found on the daemon's PATH, so this cannot run here.".to_string(),
         });
     };
 
@@ -728,11 +721,7 @@ pub(crate) fn npm_uninstall_args(prefix: &Path, package: &str) -> Vec<String> {
     ]
 }
 
-fn prepare_npm_uninstall_command(
-    npm: &Path,
-    prefix: &Path,
-    package: &str,
-) -> PreparedCommand {
+fn prepare_npm_uninstall_command(npm: &Path, prefix: &Path, package: &str) -> PreparedCommand {
     let args = npm_uninstall_args(prefix, package);
     let display = format!("{} {}", npm.display(), args.join(" "));
     let mut cmd = Command::new(npm);
@@ -821,8 +810,7 @@ async fn prepare_powershell_script_command(
     url: &str,
     ctx: &StreamingContext,
 ) -> Result<PreparedCommand, RunFailure> {
-    let Some(powershell) =
-        resolve_cli_binary("powershell").or_else(|| resolve_cli_binary("pwsh"))
+    let Some(powershell) = resolve_cli_binary("powershell").or_else(|| resolve_cli_binary("pwsh"))
     else {
         return Err(RunFailure {
             command: None,
@@ -981,7 +969,10 @@ async fn fetch_archive_bytes(url: &str, display: &str) -> Result<Vec<u8>, RunFai
         },
         Ok(resp) => Err(RunFailure {
             command: Some(display.to_string()),
-            message: format!("Release archive download failed with HTTP {}", resp.status()),
+            message: format!(
+                "Release archive download failed with HTTP {}",
+                resp.status()
+            ),
         }),
         Err(err) => Err(RunFailure {
             command: Some(display.to_string()),
@@ -1010,14 +1001,15 @@ async fn execute_archive_step(
     if ctx.is_cancelled() {
         return Err(fail("Install cancelled.".to_string()));
     }
-    let stage =
-        std::env::temp_dir().join(format!("kumo-archive-extract-{}", std::process::id()));
+    let stage = std::env::temp_dir().join(format!("kumo-archive-extract-{}", std::process::id()));
     let archive_name = Path::new(asset)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "release.zip".to_string());
-    let archive_path = std::env::temp_dir()
-        .join(format!("kumo-archive-{}-{archive_name}", std::process::id()));
+    let archive_path = std::env::temp_dir().join(format!(
+        "kumo-archive-{}-{archive_name}",
+        std::process::id()
+    ));
     let cleanup = |stage: &Path, archive: &Path| {
         let _ = std::fs::remove_dir_all(stage);
         let _ = std::fs::remove_file(archive);
@@ -1069,10 +1061,7 @@ async fn execute_archive_step(
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(
-                    &target,
-                    std::fs::Permissions::from_mode(0o755),
-                );
+                let _ = std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755));
             }
             placed = true;
         }
@@ -1137,10 +1126,7 @@ async fn extract_archive(
         let prepared = PreparedCommand {
             command: cmd,
             display: format!("extract {program} {}", archive.display()),
-            timeout_message: format!(
-                "Extraction timed out after {}s.",
-                INSTALL_TIMEOUT.as_secs()
-            ),
+            timeout_message: format!("Extraction timed out after {}s.", INSTALL_TIMEOUT.as_secs()),
             spawn_error_prefix: "Failed to run the extractor",
             cleanup_path: None,
         };
@@ -1164,9 +1150,8 @@ async fn extract_archive(
     }
     Err(RunFailure {
         command: None,
-        message:
-            "No system extractor (tar, unzip, 7z) could unpack the release archive."
-                .to_string(),
+        message: "No system extractor (tar, unzip, 7z) could unpack the release archive."
+            .to_string(),
     })
 }
 
@@ -1225,10 +1210,7 @@ async fn spawn_and_stream_inner(
     let mut child = match prepared.command.spawn() {
         Ok(child) => child,
         Err(err) => {
-            return StreamOutcome::SpawnFailed(format!(
-                "{}: {err}",
-                prepared.spawn_error_prefix
-            ));
+            return StreamOutcome::SpawnFailed(format!("{}: {err}", prepared.spawn_error_prefix));
         }
     };
 
@@ -1271,10 +1253,9 @@ async fn spawn_and_stream_inner(
         Ok(Wait::Exited(Ok(status))) => StreamOutcome::Exited {
             exited_ok: status.success(),
         },
-        Ok(Wait::Exited(Err(err))) => StreamOutcome::SpawnFailed(format!(
-            "{}: {err}",
-            prepared.spawn_error_prefix
-        )),
+        Ok(Wait::Exited(Err(err))) => {
+            StreamOutcome::SpawnFailed(format!("{}: {err}", prepared.spawn_error_prefix))
+        }
     };
 
     // Reader tasks end at pipe EOF once the child is gone; bound the join

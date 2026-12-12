@@ -15,13 +15,48 @@ use super::transport::{
 };
 
 /// Parsed initialize response: negotiated version, advertised agent
-/// capabilities, authentication methods, and the raw result object.
+/// capabilities, session capabilities (load/resume/close gates),
+/// authentication methods, and the raw result object.
 #[derive(Debug, Clone, Default)]
 pub struct InitializeInfo {
     pub protocol_version: u64,
     pub agent_capabilities: Value,
+    /// `agentCapabilities.sessionCapabilities` verbatim. A capability is
+    /// advertised when its key is present and non-null: the schema's `{}`
+    /// means supported, omitted/`null` means unsupported.
+    pub session_capabilities: Value,
     pub auth_methods: Vec<Value>,
     pub raw: Value,
+}
+
+impl InitializeInfo {
+    /// ACP v1 gates `session/load` on the top-level `loadSession` boolean
+    /// (`sessionCapabilities` does not carry it yet; the schema notes the
+    /// two will be unified in a future version).
+    pub fn supports_load_session(&self) -> bool {
+        self.agent_capabilities
+            .get("loadSession")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    /// `sessionCapabilities.resume` advertised (present object, not null).
+    /// `session/resume` re-attaches a session without replaying history.
+    pub fn supports_session_resume(&self) -> bool {
+        self.session_capability("resume")
+    }
+
+    /// `sessionCapabilities.close` advertised (present object, not null).
+    /// Calling `session/close` without it is a protocol violation.
+    pub fn supports_session_close(&self) -> bool {
+        self.session_capability("close")
+    }
+
+    fn session_capability(&self, name: &str) -> bool {
+        self.session_capabilities
+            .get(name)
+            .is_some_and(|value| !value.is_null())
+    }
 }
 
 /// Operating modes advertised by the agent for one session.
@@ -116,6 +151,10 @@ pub(super) fn parse_initialize_info(res: Value) -> InitializeInfo {
         .get("agentCapabilities")
         .cloned()
         .unwrap_or_else(|| json!({}));
+    let session_capabilities = agent_capabilities
+        .get("sessionCapabilities")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
     let auth_methods = res
         .get("authMethods")
         .and_then(|v| v.as_array())
@@ -124,6 +163,7 @@ pub(super) fn parse_initialize_info(res: Value) -> InitializeInfo {
     InitializeInfo {
         protocol_version,
         agent_capabilities,
+        session_capabilities,
         auth_methods,
         raw: res,
     }
@@ -135,10 +175,7 @@ pub(super) fn parse_initialize_info(res: Value) -> InitializeInfo {
 /// (`auth.terminal`) and must never be sent to `authenticate`. Methods with
 /// no `type` predate the typed variants and are agent-type by default.
 pub(super) fn authenticatable_auth_method_id(method: &Value) -> Option<String> {
-    let method_type = method
-        .get("type")
-        .and_then(|v| v.as_str())
-        .map(str::trim);
+    let method_type = method.get("type").and_then(|v| v.as_str()).map(str::trim);
     if matches!(method_type, Some(t) if t.eq_ignore_ascii_case("terminal")) {
         return None;
     }
@@ -606,16 +643,47 @@ mod tests {
 
     #[test]
     fn parse_initialize_info_extracts_version_capabilities_and_auth_methods() {
-        let res = json!({ "protocolVersion": 1, "agentCapabilities": { "loadSession": true }, "authMethods": [{ "id": "agent-login", "name": "Agent login" }], "agentInfo": { "name": "mock" } });
+        let res = json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "loadSession": true,
+                "sessionCapabilities": { "close": {}, "resume": {} }
+            },
+            "authMethods": [{ "id": "agent-login", "name": "Agent login" }],
+            "agentInfo": { "name": "mock" }
+        });
         let info = parse_initialize_info(res.clone());
         assert_eq!(info.protocol_version, 1);
         assert_eq!(info.agent_capabilities["loadSession"], json!(true));
+        assert_eq!(
+            info.session_capabilities,
+            json!({ "close": {}, "resume": {} })
+        );
+        assert!(info.supports_load_session());
+        assert!(info.supports_session_resume());
+        assert!(info.supports_session_close());
         assert_eq!(info.auth_methods.len(), 1);
         assert_eq!(info.auth_methods[0]["id"], json!("agent-login"));
         assert_eq!(info.raw, res);
+
+        // No capabilities block: every optional lifecycle method stays off,
+        // so load/resume/close are never attempted.
         let bare = parse_initialize_info(json!({ "protocolVersion": 1 }));
         assert!(bare.auth_methods.is_empty());
         assert_eq!(bare.agent_capabilities, json!({}));
+        assert_eq!(bare.session_capabilities, json!({}));
+        assert!(!bare.supports_load_session());
+        assert!(!bare.supports_session_resume());
+        assert!(!bare.supports_session_close());
+
+        // Null capability entries mean unsupported (schema: omitted/null =
+        // not advertised, `{}` = supported).
+        let null_caps = parse_initialize_info(json!({
+            "protocolVersion": 1,
+            "agentCapabilities": { "sessionCapabilities": { "resume": null, "close": null } }
+        }));
+        assert!(!null_caps.supports_session_resume());
+        assert!(!null_caps.supports_session_close());
     }
 
     #[test]
@@ -623,9 +691,7 @@ mod tests {
         // Terminal methods run an interactive login command; they must never
         // be sent to `authenticate` (OpenCode/Antigravity login shape).
         assert_eq!(
-            authenticatable_auth_method_id(
-                &json!({ "id": "opencode-login", "type": "terminal" })
-            ),
+            authenticatable_auth_method_id(&json!({ "id": "opencode-login", "type": "terminal" })),
             None
         );
         assert_eq!(
@@ -642,7 +708,10 @@ mod tests {
             Some("agent-login".to_string())
         );
         // No usable id: nothing to call.
-        assert_eq!(authenticatable_auth_method_id(&json!({ "type": "agent" })), None);
+        assert_eq!(
+            authenticatable_auth_method_id(&json!({ "type": "agent" })),
+            None
+        );
         assert_eq!(authenticatable_auth_method_id(&json!({ "id": "  " })), None);
         assert_eq!(authenticatable_auth_method_id(&json!("agent-login")), None);
     }

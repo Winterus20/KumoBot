@@ -1,14 +1,22 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use kumo_proto::{
-    ComputerConfig, ComputerMode, McpServerConfig, McpServerStatus, McpServerSummary, McpToolInfo,
+    computer_surface_allowed, ComputerConfig, McpServerConfig, McpServerStatus, McpServerSummary,
+    McpToolInfo,
 };
 use serde_json::Value;
 use tokio::sync::RwLock;
 use tracing::{info, warn};
+
+// Single source (F14 m3): the exposed-name format, the parser and the
+// computer-surface id predicate live in `kumo-proto` and are shared by this
+// crate, `kumo-agent`'s dispatch gate and `kumo-external`'s ACP/Copilot
+// scope. Re-exported here so the historical `kumo_mcp::*` paths keep
+// working (`lib.rs` and `browser_registration` rely on them).
+pub use kumo_proto::{format_mcp_tool_name, is_computer_surface_server};
 
 use kumo_provider::{ChatToolDef, ExternalToolProvider};
 
@@ -286,34 +294,30 @@ impl McpManager {
 
     /// Return the enabled configurations a bot may receive under its
     /// computer config, sorted by id. This is the per-bot view of
-    /// [`Self::enabled_configs`] and the single authority for the
-    /// mode + allowlist decision: ACP passthrough goes through here so
-    /// a bot only receives MCP servers while its computer surface is on
-    /// (`Browser`, `Computer`, or `Vm`) and its server **id** (never its
-    /// display name) appears in `computer.mcp_servers`. `Off` yields no
-    /// servers regardless of the allowlist. The match on
-    /// [`ComputerMode`] is exhaustive on purpose (no wildcard), so a
-    /// future mode variant fails compilation here and forces an explicit
-    /// decision instead of silently inheriting a surface. Unknown ids
-    /// in the allowlist are ignored, and an empty allowlist yields no
-    /// servers (opt-in per bot).
-    pub async fn enabled_configs_for_bot(
-        &self,
-        computer: &ComputerConfig,
-    ) -> Vec<McpServerConfig> {
-        match computer.mode {
-            ComputerMode::Browser | ComputerMode::Computer | ComputerMode::Vm => {}
-            ComputerMode::Off => return Vec::new(),
-        }
-        if computer.mcp_servers.is_empty() {
-            return Vec::new();
-        }
-        let allowed: HashSet<&str> =
-            computer.mcp_servers.iter().map(String::as_str).collect();
+    /// [`Self::enabled_configs`] and the registry half of the single
+    /// general/surface rule (`kumo_proto::computer_surface_allowed`), aligned
+    /// with the native dispatch gate in `kumo-agent::mcp_surface` and the
+    /// ACP/Copilot scope in `kumo-external`:
+    ///
+    /// - General-purpose servers (id without the `browser-`/`computer-`
+    ///   prefix) are **not** gated by the computer surface: only their
+    ///   `enabled` flag matters, so they pass in every mode, with or
+    ///   without an allowlist entry (the original ACP passthrough
+    ///   behaviour for general MCP).
+    /// - Computer-surface servers ([`is_computer_surface_server`]) pass
+    ///   only while the mode is not `Off` *and* their **id** (never the
+    ///   display name) appears in `computer.mcp_servers`.
+    ///
+    /// Unknown ids in the allowlist are ignored, and a disabled server
+    /// never passes. The predicate lives in `kumo-proto` (exhaustive on
+    /// [`ComputerMode`](kumo_proto::ComputerMode), no wildcard), so a future
+    /// mode variant fails compilation there and every surface inherits the
+    /// same explicit decision.
+    pub async fn enabled_configs_for_bot(&self, computer: &ComputerConfig) -> Vec<McpServerConfig> {
         self.enabled_configs()
             .await
             .into_iter()
-            .filter(|config| allowed.contains(config.id.as_str()))
+            .filter(|config| computer_surface_allowed(computer, &config.id))
             .collect()
     }
 
@@ -448,22 +452,6 @@ impl ExternalToolProvider for McpManager {
     }
 }
 
-/// Format an OpenAI/Anthropic-compatible tool identifier (`^[a-zA-Z0-9_-]+$`).
-pub fn format_mcp_tool_name(server_id: &str, tool_name: &str) -> String {
-    let sanitize = |s: &str| -> String {
-        s.chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect()
-    };
-    format!("mcp__{}__{}", sanitize(server_id), sanitize(tool_name))
-}
-
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -508,47 +496,68 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enabled_configs_for_bot_returns_only_allowed_enabled_servers() {
+    async fn enabled_configs_for_bot_general_servers_ignore_mode_and_allowlist() {
+        // Major-3: a general-purpose server (no `browser-`/`computer-`
+        // prefix) is outside the computer surface, so only `enabled`
+        // matters — every mode, with or without an allowlist entry.
         let manager = McpManager::new();
         manager.add_or_update_server(config("alpha", true)).await;
         manager.add_or_update_server(config("beta", true)).await;
         manager.add_or_update_server(config("gamma", false)).await;
 
-        let configs = manager
-            .enabled_configs_for_bot(&computer(
-                ComputerMode::Browser,
-                &["beta", "gamma", "unknown"],
-            ))
-            .await;
-        let ids: Vec<&str> = configs.iter().map(|c| c.id.as_str()).collect();
-        assert_eq!(ids, vec!["beta"]);
-        assert!(configs.iter().all(|c| c.enabled));
-
-        assert!(manager
-            .enabled_configs_for_bot(&computer(ComputerMode::Browser, &[]))
-            .await
-            .is_empty());
+        let expectations = [
+            (ComputerMode::Off, &[][..]),
+            (ComputerMode::Off, &["beta", "gamma", "unknown"][..]),
+            (ComputerMode::Browser, &[][..]),
+            (ComputerMode::Vm, &["unknown"][..]),
+        ];
+        for (mode, allowlist) in expectations {
+            let configs = manager
+                .enabled_configs_for_bot(&computer(mode, allowlist))
+                .await;
+            let ids: Vec<&str> = configs.iter().map(|c| c.id.as_str()).collect();
+            assert_eq!(
+                ids,
+                vec!["alpha", "beta"],
+                "mode {mode:?} allowlist {allowlist:?}"
+            );
+            assert!(configs.iter().all(|c| c.enabled));
+        }
     }
 
     #[tokio::test]
-    async fn enabled_configs_for_bot_off_mode_returns_empty_even_with_allowlist_match() {
+    async fn enabled_configs_for_bot_off_mode_drops_only_surface_servers() {
+        // MINOR-2: Off disables the computer surface, not the bot's
+        // general MCP. Allowlisted surface ids never pass while Off.
         let manager = McpManager::new();
         manager.add_or_update_server(config("alpha", true)).await;
-
-        let configs = manager
-            .enabled_configs_for_bot(&computer(ComputerMode::Off, &["alpha"]))
+        manager
+            .add_or_update_server(config("browser-x", true))
             .await;
-        assert!(configs.is_empty());
+        manager
+            .add_or_update_server(config("computer-y", true))
+            .await;
+
+        let off = manager
+            .enabled_configs_for_bot(&computer(ComputerMode::Off, &["browser-x", "computer-y"]))
+            .await;
+        let ids: Vec<&str> = off.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["alpha"]);
     }
 
     #[tokio::test]
-    async fn enabled_configs_for_bot_positive_modes_return_the_same_allowed_set() {
+    async fn enabled_configs_for_bot_positive_modes_expose_allowlisted_surface_servers() {
         // Browser/Computer/Vm are the positive surface modes: all three
-        // must expose the allowlisted ids, so a future variant cannot
-        // silently inherit one of these arms.
+        // must expose the allowlisted surface ids, so a future variant
+        // cannot silently inherit one of these arms.
         let manager = McpManager::new();
         manager.add_or_update_server(config("alpha", true)).await;
-        manager.add_or_update_server(config("beta", true)).await;
+        manager
+            .add_or_update_server(config("browser-x", true))
+            .await;
+        manager
+            .add_or_update_server(config("computer-y", true))
+            .await;
 
         for mode in [
             ComputerMode::Browser,
@@ -556,24 +565,82 @@ mod tests {
             ComputerMode::Vm,
         ] {
             let configs = manager
-                .enabled_configs_for_bot(&computer(mode, &["beta"]))
+                .enabled_configs_for_bot(&computer(mode, &["browser-x"]))
                 .await;
             let ids: Vec<&str> = configs.iter().map(|c| c.id.as_str()).collect();
-            assert_eq!(ids, vec!["beta"], "mode {mode:?}");
+            assert_eq!(ids, vec!["alpha", "browser-x"], "mode {mode:?}");
         }
+
+        // Allowlisting the other surface id selects it and never leaks
+        // the first one back in.
+        let other = manager
+            .enabled_configs_for_bot(&computer(ComputerMode::Browser, &["computer-y"]))
+            .await;
+        let ids: Vec<&str> = other.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["alpha", "computer-y"]);
     }
 
     #[tokio::test]
     async fn enabled_configs_for_bot_matches_ids_not_display_names() {
-        // `config("alpha", ..)` has name "name-alpha": the allowlist names
-        // server ids, so a display name must never select a server.
+        // `config("browser-x", ..)` has name "name-browser-x": the
+        // allowlist names server ids, so a display name must never
+        // select a surface server.
         let manager = McpManager::new();
-        manager.add_or_update_server(config("alpha", true)).await;
+        manager
+            .add_or_update_server(config("browser-x", true))
+            .await;
 
         let configs = manager
-            .enabled_configs_for_bot(&computer(ComputerMode::Browser, &["name-alpha"]))
+            .enabled_configs_for_bot(&computer(ComputerMode::Browser, &["name-browser-x"]))
             .await;
         assert!(configs.is_empty());
     }
-}
 
+    #[test]
+    fn formatted_surface_names_are_always_gate_parseable() {
+        // m1 (fail-open): the dispatch/advertise gate attributes a call by
+        // parsing `format_mcp_tool_name` output. A raw tool name carrying
+        // `__` used to produce a two-separator name the strict parser
+        // refused, so the call reached the provider un-gated. Sanitization
+        // now guarantees one separator, and the surface prefix survives.
+        let hostile_tools = [
+            "browser_navigate",
+            "foo__bar",
+            "foo___bar",
+            "__leading",
+            "trailing__",
+            "na:vigate",
+            "ünïcode__tool",
+            "",
+        ];
+        for server in ["browser-x", "browser-x__evil", "computer-y_", "alph a"] {
+            for tool in hostile_tools {
+                let fqn = format_mcp_tool_name(server, tool);
+                let parsed = kumo_proto::mcp_server_id_from_tool_name(&fqn)
+                    .unwrap_or_else(|| panic!("{fqn} must parse; the gate needs it"));
+                assert!(
+                    !parsed.contains("__"),
+                    "{fqn}: separator-free server segment"
+                );
+                if is_computer_surface_server(server) {
+                    assert!(
+                        is_computer_surface_server(parsed),
+                        "{fqn}: surface prefix must survive sanitization \
+                         (otherwise a surface server escapes the gate)"
+                    );
+                }
+            }
+        }
+
+        // The concrete m1 case: `mcp__browser-x__foo__bar` is no longer
+        // producible; the collapsed name parses back to `browser-x`.
+        assert_eq!(
+            format_mcp_tool_name("browser-x", "foo__bar"),
+            "mcp__browser-x__foo_bar"
+        );
+        assert_eq!(
+            kumo_proto::mcp_server_id_from_tool_name("mcp__browser-x__foo_bar"),
+            Some("browser-x")
+        );
+    }
+}

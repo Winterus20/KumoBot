@@ -1,6 +1,7 @@
 //! In-conversation approval card (design/spec.md section 3.5): pending
-//! approvals render as a card with a mono detail block and three actions;
-//! decided approvals collapse to a one-line decision row.
+//! approvals render as a card with a mono detail block and its actions
+//! (three for most kinds; a computer action never offers a durable grant,
+//! so it has two); decided approvals collapse to a one-line decision row.
 
 use kumo_proto::{ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalStatus};
 use rune::{col, row, text, Curve, Easing, El, MotionIntent, Transition};
@@ -10,7 +11,10 @@ use crate::state::{time_label, AppState};
 use crate::theme::{radius, ts, UiTheme};
 
 fn kind_title(kind: ApprovalKind, summary: &str) -> String {
-    if !summary.is_empty() {
+    // ComputerAction titles never echo the free-form producer summary:
+    // that text is detail-block-only for this kind (see `detail_text`),
+    // so future producer copy cannot be promoted into the one-line title.
+    if kind != ApprovalKind::ComputerAction && !summary.is_empty() {
         return summary.to_string();
     }
     match kind {
@@ -22,8 +26,113 @@ fn kind_title(kind: ApprovalKind, summary: &str) -> String {
     }
 }
 
+/// The one-line reason a non-durable approval offers no "always" option: the
+/// server records such a decision as one-time only and asks again on the next
+/// call, so the button would promise a grant that does not exist. Shown both
+/// on the pending card (where the option is absent) and on the decided row
+/// when an always request could not become a policy.
+pub(crate) const ALWAYS_NOT_DURABLE_NOTE: &str = "Bu eylem için kalıcı izin verilemez.";
+
+fn payload_str<'a>(payload: &'a serde_json::Value, key: &str) -> Option<&'a str> {
+    payload.get(key).and_then(|v| v.as_str())
+}
+
+fn non_blank(value: Option<&str>) -> bool {
+    value.map(str::trim).is_some_and(|v| !v.is_empty())
+}
+
+/// External-agent reverse payloads (`sessionId`, `toolCall`, `options`) are
+/// explicit-none at the gate even when a display payload carries a shell-like
+/// `command` or `path`, so Rune must not offer them a durable grant.
+fn payload_is_external_agent(payload: &serde_json::Value) -> bool {
+    matches!(payload, serde_json::Value::Object(_))
+        && ["sessionId", "toolCall", "options"]
+            .iter()
+            .any(|key| payload.get(*key).is_some())
+}
+
+/// Lexical workspace-relative check mirroring the gate identity: absolute
+/// paths and `..` escapes cannot become a durable grant.
+fn workspace_relative_ok(raw: &str) -> bool {
+    if raw.contains('\0') {
+        return false;
+    }
+    let bytes = raw.as_bytes();
+    if raw.starts_with('/') || raw.starts_with('\\') || (bytes.len() >= 2 && bytes[1] == b':') {
+        return false;
+    }
+    let mut depth: usize = 0;
+    for part in raw.split(['/', '\\']) {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            _ => depth += 1,
+        }
+    }
+    true
+}
+
+/// True when an "always" decision for this approval can actually become a
+/// durable policy: a grantable kind, the trusted kind-native argument, a bot
+/// id, and no external-agent payload marker. Mirrors
+/// `ToolPolicyIdentity::from_gated_args_in_workspace` closely enough that the
+/// card never promises a grant the server will refuse.
+pub(crate) fn approval_always_durable(a: &ApprovalRequest) -> bool {
+    if !non_blank(a.bot_id.as_deref()) || payload_is_external_agent(&a.payload) {
+        return false;
+    }
+    match a.kind {
+        ApprovalKind::ShellExec => {
+            let Some(command) = payload_str(&a.payload, "command") else {
+                return false;
+            };
+            if !non_blank(Some(command)) || command.contains('\0') {
+                return false;
+            }
+            match payload_str(&a.payload, "cwd") {
+                Some(cwd) if !cwd.trim().is_empty() => workspace_relative_ok(cwd),
+                _ => true,
+            }
+        }
+        ApprovalKind::FsWrite => {
+            let Some(path) = payload_str(&a.payload, "path") else {
+                return false;
+            };
+            non_blank(Some(path)) && workspace_relative_ok(path)
+        }
+        // Computer actions, plugin permissions and custom/model-switch
+        // approvals never take a durable identity.
+        ApprovalKind::ComputerAction | ApprovalKind::PluginPermission | ApprovalKind::Custom => {
+            false
+        }
+    }
+}
+
 fn payload_text(a: &ApprovalRequest) -> String {
     a.payload.to_string()
+}
+
+/// Detail block text: the stored payload, with a ComputerAction's
+/// producer summary on the first line. The summary is detail-only for
+/// this kind because it never forms the one-line title (M2), and it
+/// rides above the payload so the detail block keeps the context the
+/// headline used to carry.
+fn detail_text(a: &ApprovalRequest) -> String {
+    let payload = payload_text(a);
+    if a.kind != ApprovalKind::ComputerAction {
+        return payload;
+    }
+    let summary = a.summary.trim();
+    if summary.is_empty() {
+        payload
+    } else {
+        format!("{summary}\n{payload}")
+    }
 }
 
 /// Max headline length in chars; longer text is cut with an ellipsis
@@ -122,26 +231,24 @@ fn shell_command_with_args(payload: &serde_json::Value) -> Option<String> {
 /// put one there. Object payloads use the verified tool-arg keys
 /// ("path" / "command" — kumo-agent tool_exec reads exactly those for its
 /// summaries); a bare string payload is only trusted as a shell command.
-/// Anything else (plugin/custom payloads, null, unknown shapes) yields
-/// `None` rather than an invented target.
+/// ComputerAction accepts only the explicit `target` key from the
+/// title-field allowlist: bare strings and the free-form `summary` key
+/// are not title evidence. Anything else yields `None` rather than an
+/// invented target.
 fn payload_target(kind: ApprovalKind, payload: &serde_json::Value) -> Option<String> {
-    // Computer approvals headline from the producer summary (the caller
-    // falls back to it when this yields nothing); the payload is only
-    // trusted for an explicit "target"/"summary" string put there by
-    // the action producer -- never path/command keys, for which this
-    // kind has no verified producer.
     if kind == ApprovalKind::ComputerAction {
         let raw = match payload {
-            serde_json::Value::String(s) => Some(s.clone()),
-            serde_json::Value::Object(map) => map
-                .get("target")
-                .or_else(|| map.get("summary"))
-                .and_then(|v| v.as_str())
-                .map(str::to_string),
-            _ => None,
-        }?;
+            serde_json::Value::Object(map) => {
+                map.get("target").and_then(|v| v.as_str())?.to_string()
+            }
+            _ => return None,
+        };
         let clipped = clip_headline(&raw);
-        return if clipped.is_empty() { None } else { Some(clipped) };
+        return if clipped.is_empty() {
+            None
+        } else {
+            Some(clipped)
+        };
     }
     // Only the two kinds with verified producer keys get a payload target;
     // for plugin/custom approvals a path-shaped payload is not evidence
@@ -185,25 +292,63 @@ fn payload_is_fs_edit(payload: &serde_json::Value) -> bool {
         .is_some_and(|s| !s.is_empty())
 }
 
+/// Tool name for a ComputerAction headline: only the explicit `tool`
+/// payload key (the other title-field allowlist entry besides `target`),
+/// and only when the value reads as a tool identifier (ASCII
+/// alphanumerics plus `_ - . :`), so prose cannot ride the tool slot
+/// into the title. Long identifiers clip like every headline part.
+fn computer_tool_name(payload: &serde_json::Value) -> Option<String> {
+    let raw = payload.get("tool")?.as_str()?.trim();
+    let is_identifier = !raw.is_empty()
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'));
+    if !is_identifier {
+        return None;
+    }
+    let clipped = clip_headline(raw);
+    if clipped.is_empty() {
+        None
+    } else {
+        Some(clipped)
+    }
+}
+
+/// ComputerAction headline phrase, built only from the allowlisted
+/// title fields (`tool`, `target`). The producer summary is deliberately
+/// absent (detail block only) and nothing is invented when both fields
+/// are missing.
+fn computer_action_phrase(payload: &serde_json::Value) -> Option<String> {
+    let tool = computer_tool_name(payload);
+    let target = payload_target(ApprovalKind::ComputerAction, payload);
+    match (tool, target) {
+        (Some(tool), Some(target)) => Some(format!("{tool} aracını {target} üzerinde çalıştırmak")),
+        (Some(tool), None) => Some(format!("{tool} aracını çalıştırmak")),
+        (None, Some(target)) => Some(format!("{target} üzerinde bilgisayar eylemi çalıştırmak")),
+        (None, None) => None,
+    }
+}
+
 /// Verb phrase for the card headline, built only from fields the card
 /// already carries: the payload target when the producer put one there,
 /// else the existing summary text, else the kind's plain infinitive.
-/// No target is ever invented.
+/// No target is ever invented. ComputerAction is the exception on
+/// purpose: its phrase comes only from `tool` + `target` and the
+/// summary never reaches the title.
 fn approval_action_phrase(
     kind: ApprovalKind,
     summary: &str,
     payload: &serde_json::Value,
 ) -> String {
+    if kind == ApprovalKind::ComputerAction {
+        return computer_action_phrase(payload)
+            .unwrap_or_else(|| "bilgisayar eylemi gerçekleştirmek".to_string());
+    }
     if let Some(target) = payload_target(kind, payload) {
-        // `payload_target` only yields `Some` for ShellExec | FsWrite |
-        // ComputerAction. Computer targets are action descriptions
-        // themselves (the summary pattern), so they stand as the
-        // phrase as-is; the else branch is FsWrite — there is
-        // deliberately no PluginPermission/Custom arm here.
+        // `payload_target` only yields `Some` for ShellExec | FsWrite
+        // here; there is deliberately no PluginPermission/Custom arm.
         return if kind == ApprovalKind::ShellExec {
             format!("{target} komutunu çalıştırmak")
-        } else if kind == ApprovalKind::ComputerAction {
-            target
         } else if payload_is_fs_edit(payload) {
             format!("{target} dosyasını düzenlemek")
         } else {
@@ -254,9 +399,9 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, a: &ApprovalRequest, con
     // not layout animation — is what can carry the geometry here.
     let card = match a.status {
         ApprovalStatus::Pending => pending_card(s, kit, theme, a, content_w),
-        ApprovalStatus::Approved => decision_row(theme, a, "İzin verildi", theme.success),
-        ApprovalStatus::Denied => decision_row(theme, a, "Reddedildi", theme.danger),
-        ApprovalStatus::Expired => decision_row(theme, a, "Süresi doldu", theme.text_faint),
+        ApprovalStatus::Approved => decision_row(s, theme, a, "İzin verildi", theme.success),
+        ApprovalStatus::Denied => decision_row(s, theme, a, "Reddedildi", theme.danger),
+        ApprovalStatus::Expired => decision_row(s, theme, a, "Süresi doldu", theme.text_faint),
     };
     // The timeline is a growth stack, so `animate_layout` springs this row's horizontal
     // layout: the card's 692 pt body becomes the decision row's width by travelling, and
@@ -274,13 +419,21 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, a: &ApprovalRequest, con
         .child_exit_motion(Curve::tween(0.12, Easing::EASE_IN))
 }
 
-fn decision_row(theme: &UiTheme, a: &ApprovalRequest, label: &str, ink: rune::Color) -> El {
-    let when = a
-        .decided_at
-        .as_deref()
-        .map(time_label)
-        .unwrap_or_default();
-    row()
+fn decision_row(
+    s: &AppState,
+    theme: &UiTheme,
+    a: &ApprovalRequest,
+    label: &str,
+    ink: rune::Color,
+) -> El {
+    let when = a.decided_at.as_deref().map(time_label).unwrap_or_default();
+    // Honest always: an always click that could not become a durable policy
+    // is remembered on the decision row instead of leaving the user with the
+    // impression of a standing rule.
+    let always_declined = s
+        .approval_details_open
+        .contains(&format!("always-not-durable:{}", a.id));
+    let mut row_el = row()
         .key(format!("approval-decided-{}", a.id))
         .w_full()
         .py(6.0)
@@ -294,7 +447,16 @@ fn decision_row(theme: &UiTheme, a: &ApprovalRequest, label: &str, ink: rune::Co
                 .color(ink)
                 .motion_intent(MotionIntent::CUT),
         )
-        .child(text(when).font(ts::CAPTION).color(theme.text_faint))
+        .child(text(when).font(ts::CAPTION).color(theme.text_faint));
+    if always_declined {
+        row_el = row_el.child(
+            text(ALWAYS_NOT_DURABLE_NOTE)
+                .key(format!("approval-always-not-durable-{}", a.id))
+                .font(ts::CAPTION)
+                .color(theme.text_faint),
+        );
+    }
+    row_el
 }
 
 /// Effective detail expansion for one pending approval: an explicit
@@ -306,14 +468,20 @@ fn detail_expanded(s: &AppState, approval_id: &str) -> bool {
     s.approval_details_open.contains(approval_id) || s.rune_prefs.default_open_approval
 }
 
-fn pending_card(s: &AppState, kit: &Kit, theme: &UiTheme, a: &ApprovalRequest, content_w: f32) -> El {
+fn pending_card(
+    s: &AppState,
+    kit: &Kit,
+    theme: &UiTheme,
+    a: &ApprovalRequest,
+    content_w: f32,
+) -> El {
     let bot_name = a
         .bot_id
         .as_deref()
         .and_then(|id| s.bots.iter().find(|b| b.id == id))
         .map(|b| b.name.as_str());
     let headline = approval_headline(bot_name, a.kind, &a.summary, &a.payload);
-    let full = payload_text(a);
+    let full = detail_text(a);
     let expanded = detail_expanded(s, &a.id);
     let shown = if expanded {
         full.clone()
@@ -344,53 +512,52 @@ fn pending_card(s: &AppState, kit: &Kit, theme: &UiTheme, a: &ApprovalRequest, c
         .variant(ButtonVariant::Submit)
         .on_press({
             let id = id.clone();
-            move |st: &mut AppState| {
-                st.decide_approval(&id, ApprovalDecision::Approve, false)
-            }
+            move |st: &mut AppState| st.decide_approval(&id, ApprovalDecision::Approve, false)
         })
         .build(kit)
         .key(format!("approval-allow-once-{}", a.id));
-    let allow_always = Button::new("Her zaman izin ver")
-        .variant(ButtonVariant::Outline)
-        .on_press({
-            let id = id.clone();
-            move |st: &mut AppState| {
-                st.decide_approval(&id, ApprovalDecision::Approve, true)
-            }
-        })
-        .build(kit)
-        .key(format!("approval-allow-always-{}", a.id));
+    // Honest always: the option exists only where the server can actually
+    // record a durable policy for this action. Computer actions, plugin
+    // permissions, custom/model-switch approvals and external-agent payloads
+    // are all explicit-none at the gate, so the button is not built at all
+    // rather than disabled (a disabled leftover would still be announced as a
+    // choice that cannot be taken).
+    let always_durable = approval_always_durable(a);
+    let allow_always = always_durable.then(|| {
+        Button::new("Her zaman izin ver")
+            .variant(ButtonVariant::Outline)
+            .on_press({
+                let id = id.clone();
+                move |st: &mut AppState| st.decide_approval(&id, ApprovalDecision::Approve, true)
+            })
+            .build(kit)
+            .key(format!("approval-allow-always-{}", a.id))
+    });
     let deny = Button::new("Reddet")
         .variant(ButtonVariant::Danger)
         .on_press({
             let id = id.clone();
-            move |st: &mut AppState| {
-                st.decide_approval(&id, ApprovalDecision::Deny, false)
-            }
+            move |st: &mut AppState| st.decide_approval(&id, ApprovalDecision::Deny, false)
         })
         .build(kit)
         .key(format!("approval-deny-{}", a.id));
     // Narrow card (content <400pt, e.g. 316pt at a 412pt window): the three
     // intrinsic buttons (~344pt plus gaps) overflow the card inner width —
     // Reddet's right edge measured 428 at 412 — so they stack. Wide keeps
-    // the single row. Same keyed container either way.
-    let actions = if content_w < 400.0 {
-        col()
-            .key(format!("approval-actions-{}", a.id))
-            .gap(8.0)
-            .child(allow_once)
-            .child(allow_always)
-            .child(deny)
+    // the single row. Same keyed container either way; a computer card
+    // simply holds one button fewer.
+    let mut actions = if content_w < 400.0 {
+        col().key(format!("approval-actions-{}", a.id)).gap(8.0)
     } else {
-        row()
-            .key(format!("approval-actions-{}", a.id))
-            .gap(8.0)
-            .child(allow_once)
-            .child(allow_always)
-            .child(deny)
+        row().key(format!("approval-actions-{}", a.id)).gap(8.0)
     };
+    actions = actions.child(allow_once);
+    if let Some(allow_always) = allow_always {
+        actions = actions.child(allow_always);
+    }
+    actions = actions.child(deny);
 
-    col()
+    let mut card = col()
         .key(format!("approval-{}", a.id))
         .role("group")
         .label(headline.clone())
@@ -409,23 +576,33 @@ fn pending_card(s: &AppState, kit: &Kit, theme: &UiTheme, a: &ApprovalRequest, c
                 .wrap()
                 .motion_intent(MotionIntent::CUT),
         )
-        .child(detail)
-        .child(actions)
-        .child(
-            // Wrapped: without it the sentence took its unwrapped intrinsic
-            // width and clipped at the card's right edge on narrow windows.
-            text(
-                "Onay beklerken sohbet açık kalır; bota mesaj yazmaya devam edebilirsiniz.",
-            )
+        .child(detail);
+    if !always_durable {
+        // The reason the third option is absent, stated once as a secondary
+        // caption directly above the actions it explains.
+        card = card.child(
+            text(ALWAYS_NOT_DURABLE_NOTE)
+                .key(format!("approval-always-note-{}", a.id))
+                .font(ts::CAPTION)
+                .color(theme.text_faint)
+                .wrap(),
+        );
+    }
+    card.child(actions).child(
+        // Wrapped: without it the sentence took its unwrapped intrinsic
+        // width and clipped at the card's right edge on narrow windows.
+        text("Onay beklerken sohbet açık kalır; bota mesaj yazmaya devam edebilirsiniz.")
             .font(ts::CAPTION)
             .color(theme.text_faint)
             .wrap(),
-        )
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rune::{Cx, Env, Runtime};
+    use std::sync::Arc;
 
     #[test]
     fn headline_shell_command_from_payload_args() {
@@ -450,7 +627,12 @@ mod tests {
             "args": ["test", "-p", "kumo-proto", 42, null],
         });
         assert_eq!(
-            approval_headline(Some("Alpha"), ApprovalKind::ShellExec, "Run command: cargo", &payload),
+            approval_headline(
+                Some("Alpha"),
+                ApprovalKind::ShellExec,
+                "Run command: cargo",
+                &payload
+            ),
             "Alpha cargo test -p kumo-proto komutunu çalıştırmak istiyor"
         );
     }
@@ -527,12 +709,7 @@ mod tests {
     #[test]
     fn headline_without_bot_keeps_existing_kind_title() {
         assert_eq!(
-            approval_headline(
-                None,
-                ApprovalKind::ShellExec,
-                "",
-                &serde_json::Value::Null,
-            ),
+            approval_headline(None, ApprovalKind::ShellExec, "", &serde_json::Value::Null,),
             "Şu komut çalıştırılsın mı?"
         );
         assert_eq!(
@@ -574,9 +751,9 @@ mod tests {
     }
 
     #[test]
-    fn headline_computer_action_uses_summary_then_explicit_target() {
-        // No explicit payload target: the producer summary is the
-        // headline action text.
+    fn headline_computer_action_uses_only_tool_and_target() {
+        // The producer summary never forms the title for this kind (it
+        // stays in the detail block): no summary evidence, no invention.
         assert_eq!(
             approval_headline(
                 Some("Alpha"),
@@ -584,29 +761,92 @@ mod tests {
                 "Sayfada formu doldur",
                 &serde_json::Value::Null,
             ),
-            "Alpha Sayfada formu doldur istiyor"
+            "Alpha bilgisayar eylemi gerçekleştirmek istiyor"
         );
-        // An explicit payload "target" stands as the action text.
-        let payload = serde_json::json!({ "target": "https://ornek.com sayfasını aç", "path": "x" });
+        // A bare string payload is not a title target either.
+        let payload = serde_json::Value::String("Sayfada formu doldur".to_string());
+        assert_eq!(payload_target(ApprovalKind::ComputerAction, &payload), None);
+        // Only the allowlisted `target` key is trusted; the free-form
+        // `summary` payload key is not.
+        let payload = serde_json::json!({
+            "target": "https://ornek.com",
+            "summary": "formu doldur",
+        });
         assert_eq!(
             approval_headline(Some("Alpha"), ApprovalKind::ComputerAction, "", &payload),
-            "Alpha https://ornek.com sayfasını aç istiyor"
+            "Alpha https://ornek.com üzerinde bilgisayar eylemi çalıştırmak istiyor"
+        );
+        // `tool` + `target`, both allowlisted, name the action.
+        let payload = serde_json::json!({
+            "tool": "computer_click",
+            "target": "https://ornek.com",
+        });
+        assert_eq!(
+            approval_headline(Some("Alpha"), ApprovalKind::ComputerAction, "", &payload),
+            "Alpha computer_click aracını https://ornek.com üzerinde çalıştırmak istiyor"
+        );
+        // Prose in the tool slot is rejected: not a tool identifier, so
+        // it cannot ride the title (injection-shaped copy stays out).
+        let payload = serde_json::json!({
+            "tool": "Lütfen formu doldur",
+            "target": "https://ornek.com",
+        });
+        assert_eq!(computer_tool_name(&payload), None);
+        assert_eq!(
+            approval_headline(Some("Alpha"), ApprovalKind::ComputerAction, "", &payload),
+            "Alpha https://ornek.com üzerinde bilgisayar eylemi çalıştırmak istiyor"
         );
         // path/command keys are not trusted for this kind.
         let payload = serde_json::json!({ "path": "src/main.rs", "command": "cargo" });
         assert_eq!(payload_target(ApprovalKind::ComputerAction, &payload), None);
-        // No bot, no summary: the kind's plain title.
+        // No bot, no allowlisted field: the kind's plain title.
         assert_eq!(
-            approval_headline(None, ApprovalKind::ComputerAction, "", &serde_json::Value::Null),
+            approval_headline(
+                None,
+                ApprovalKind::ComputerAction,
+                "Sayfada formu doldur",
+                &serde_json::Value::Null,
+            ),
             "Bu bilgisayar eylemine izin verilsin mi?"
         );
+    }
+
+    #[test]
+    fn detail_text_keeps_computer_summary_in_the_detail_block() {
+        let mut a = ApprovalRequest {
+            id: "apr".to_string(),
+            bot_id: None,
+            kind: ApprovalKind::ComputerAction,
+            summary: "Sayfada formu doldur".to_string(),
+            payload: serde_json::json!({ "tool": "computer_click" }),
+            status: ApprovalStatus::Pending,
+            decided_by: None,
+            decided_at: None,
+            created_at: String::new(),
+        };
+        let detail = detail_text(&a);
+        assert!(
+            detail.starts_with("Sayfada formu doldur\n"),
+            "computer summary leads the detail block: {detail}"
+        );
+        assert!(
+            detail.contains("computer_click"),
+            "payload follows: {detail}"
+        );
+        // Other kinds keep the payload-only detail block.
+        a.kind = ApprovalKind::ShellExec;
+        a.payload = serde_json::json!({ "command": "cargo test" });
+        assert_eq!(detail_text(&a), a.payload.to_string());
     }
 
     #[test]
     fn headline_folds_multiline_command_to_one_line() {
         let payload = serde_json::Value::String("cargo\ntest\r\n-p\trune".to_string());
         let headline = approval_headline(Some("Alpha"), ApprovalKind::ShellExec, "", &payload);
-        assert_eq!(headline, "Alpha cargo test -p rune komutunu çalıştırmak istiyor");
+        assert_eq!(
+            headline,
+            "Alpha cargo test -p rune komutunu çalıştırmak istiyor"
+        );
         assert!(
             !headline.contains('\n') && !headline.contains('\r') && !headline.contains('\t'),
             "{headline:?}"
@@ -622,7 +862,10 @@ mod tests {
             "cargo test",
             &serde_json::Value::Null,
         );
-        assert!(headline.chars().count() <= HEADLINE_MAX_CHARS, "{headline:?}");
+        assert!(
+            headline.chars().count() <= HEADLINE_MAX_CHARS,
+            "{headline:?}"
+        );
         assert!(headline.ends_with('…'), "{headline:?}");
         assert!(!headline.contains('\n'), "{headline:?}");
     }
@@ -659,5 +902,167 @@ mod tests {
         s.rune_prefs.default_open_approval = true;
         assert!(detail_expanded(&s, "a2"));
         assert!(detail_expanded(&s, "a1"), "explicit open still wins");
+    }
+
+    // -- F5: render-level option set -------------------------------------
+
+    fn card_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+        let (win_w, _win_h) = cx.window_size();
+        let theme = UiTheme::new(s.theme_pref.is_dark(cx.system_dark()));
+        let kit = Arc::new(theme.kit());
+        match s.approvals.first() {
+            Some(a) => render(s, &kit, &theme, a, (win_w - 56.0).max(0.0)),
+            None => col(),
+        }
+    }
+
+    fn card_runtime(a: ApprovalRequest) -> Runtime<AppState> {
+        let mut rt = Runtime::new(
+            AppState::new(),
+            card_view,
+            (900.0, 700.0),
+            Env::new(true, 1.0),
+        );
+        rt.update(move |s: &mut AppState, _tx| s.approvals.push(a));
+        rt.frame(1.0 / 60.0);
+        rt
+    }
+
+    fn pending_request(id: &str, kind: ApprovalKind) -> ApprovalRequest {
+        ApprovalRequest {
+            id: id.to_string(),
+            bot_id: None,
+            kind,
+            summary: String::new(),
+            payload: serde_json::Value::Null,
+            status: ApprovalStatus::Pending,
+            decided_by: None,
+            decided_at: None,
+            created_at: String::new(),
+        }
+    }
+
+    /// Actionable card buttons (one keyed element per choice, so a
+    /// missing choice is a missing key and nothing else).
+    fn approval_action_keys(rt: &Runtime<AppState>) -> Vec<String> {
+        rt.elements()
+            .into_iter()
+            .filter_map(|e| e.key)
+            .filter(|k| k.starts_with("approval-allow-") || k.starts_with("approval-deny-"))
+            .collect()
+    }
+
+    #[test]
+    fn computer_action_card_hides_the_always_option() {
+        let rt = card_runtime(pending_request("apr-c", ApprovalKind::ComputerAction));
+        let keys = approval_action_keys(&rt);
+        assert!(
+            keys.iter().any(|k| k == "approval-allow-once-apr-c"),
+            "{keys:?}"
+        );
+        assert!(keys.iter().any(|k| k == "approval-deny-apr-c"), "{keys:?}");
+        assert!(
+            !keys.iter().any(|k| k == "approval-allow-always-apr-c"),
+            "F5: computer approvals never offer a durable grant: {keys:?}"
+        );
+        // Keyboard/a11y parity: the omitted choice is not built at all,
+        // so Tab order and the screen reader see exactly two actions.
+        assert_eq!(
+            keys.len(),
+            2,
+            "only one-time and deny are actionable: {keys:?}"
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some(ALWAYS_NOT_DURABLE_NOTE)),
+            "the reason is stated as a secondary note"
+        );
+    }
+
+    #[test]
+    fn non_grant_kinds_and_external_agents_hide_the_always_option() {
+        let plugin = card_runtime(pending_request("apr-p", ApprovalKind::PluginPermission));
+        assert!(
+            !approval_action_keys(&plugin)
+                .iter()
+                .any(|k| k == "approval-allow-always-apr-p"),
+            "plugin permissions never become durable grants"
+        );
+        let custom = card_runtime(pending_request("apr-x", ApprovalKind::Custom));
+        assert!(
+            !approval_action_keys(&custom)
+                .iter()
+                .any(|k| k == "approval-allow-always-apr-x"),
+            "custom approvals never become durable grants"
+        );
+
+        // ACP reverse shape: a display `command` plus `sessionId` is still
+        // explicit-none at the gate, so no "always" is promised.
+        let mut a = pending_request("apr-a", ApprovalKind::ShellExec);
+        a.payload = serde_json::json!({
+            "sessionId": "s1",
+            "command": "git push --force",
+        });
+        let acp = card_runtime(a);
+        assert!(
+            !approval_action_keys(&acp)
+                .iter()
+                .any(|k| k == "approval-allow-always-apr-a"),
+            "external-agent approvals must not offer a durable grant"
+        );
+    }
+
+    #[test]
+    fn shell_exec_card_keeps_the_always_option_for_a_grantable_command() {
+        let mut a = pending_request("apr-s", ApprovalKind::ShellExec);
+        a.bot_id = Some("bot-1".to_string());
+        a.payload = serde_json::json!({ "command": "cargo test" });
+        let rt = card_runtime(a);
+        let keys = approval_action_keys(&rt);
+        for key in [
+            "approval-allow-once-apr-s",
+            "approval-allow-always-apr-s",
+            "approval-deny-apr-s",
+        ] {
+            assert!(keys.iter().any(|k| k == key), "missing {key}: {keys:?}");
+        }
+        assert_eq!(
+            keys.len(),
+            3,
+            "grantable approvals keep all three: {keys:?}"
+        );
+        assert!(
+            !rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref() == Some(ALWAYS_NOT_DURABLE_NOTE)),
+            "the non-durable note stays off grantable kinds"
+        );
+    }
+
+    #[test]
+    fn non_durable_always_outcomes_show_the_honest_note_on_the_decision_row() {
+        let mut a = pending_request("apr-d", ApprovalKind::ShellExec);
+        a.payload = serde_json::json!({ "command": "cargo test" });
+        let mut rt = card_runtime(a);
+        // The state records a declined/rolled-back always for this id.
+        rt.update(|s: &mut AppState, _tx| {
+            s.approval_details_open
+                .insert("always-not-durable:apr-d".to_string());
+        });
+        // Force a re-render now that the row is decided.
+        rt.update(|s: &mut AppState, _tx| {
+            if let Some(row) = s.approvals.iter_mut().find(|row| row.id == "apr-d") {
+                row.status = ApprovalStatus::Approved;
+                row.decided_at = Some("2026-12-12T00:00:00Z".to_string());
+            }
+        });
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|e| e.key.as_deref() == Some("approval-always-not-durable-apr-d")),
+            "the decided row states that no durable permission exists"
+        );
     }
 }

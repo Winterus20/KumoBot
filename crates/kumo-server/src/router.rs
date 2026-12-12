@@ -7,8 +7,8 @@ use axum::routing::{delete, get, patch, post};
 use axum::Extension;
 use axum::Router;
 use tokio::net::TcpListener;
-use tower::ServiceBuilder;
 use tower::timeout::TimeoutLayer;
+use tower::ServiceBuilder;
 use tower_http::trace::TraceLayer;
 use tracing::warn;
 
@@ -32,7 +32,10 @@ pub fn build_router(state: AppState) -> Router {
 /// Production entry points go through [`build_router`], which resolves the
 /// directory from the environment once per call; tests call this helper
 /// directly so they never depend on (or mutate) the ambient environment.
-pub(crate) fn build_router_with_static_dir(state: AppState, static_ui_dir: Option<PathBuf>) -> Router {
+pub(crate) fn build_router_with_static_dir(
+    state: AppState,
+    static_ui_dir: Option<PathBuf>,
+) -> Router {
     let limits = state.server_limits.clone();
 
     let api_router = Router::new()
@@ -44,6 +47,10 @@ pub(crate) fn build_router_with_static_dir(state: AppState, static_ui_dir: Optio
         .route("/bots/archived", get(handlers::list_archived_bots))
         .route("/bots/archived/{id}", delete(handlers::delete_archived_bot))
         .route("/bots/{id}/memories", get(handlers::list_bot_memories))
+        .route(
+            "/bots/{id}/tool-policies",
+            get(handlers::list_tool_policies).delete(handlers::delete_tool_policy),
+        )
         .route(
             "/bots/{id}/archived-messages",
             delete(handlers::delete_archived_messages),

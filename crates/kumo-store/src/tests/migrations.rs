@@ -173,27 +173,42 @@ async fn migration_v17_creates_ui_prefs_and_roundtrips() {
             Ok((version, has_table))
         })
         .unwrap();
-    assert_eq!(max_version, 17);
+    assert_eq!(
+        max_version,
+        crate::schema::MIGRATIONS.last().unwrap().version
+    );
     assert_eq!(has_ui_prefs, 1);
 
     // Unset scope/key reads back as None, then set/get round-trips and
     // re-setting the same key upserts instead of conflicting.
     assert_eq!(
-        db.get_ui_pref("global", "header_model_prefs").await.unwrap(),
+        db.get_ui_pref("global", "header_model_prefs")
+            .await
+            .unwrap(),
         None
     );
     db.set_ui_pref("global", "header_model_prefs", r#"{"visible":{}}"#)
         .await
         .unwrap();
     assert_eq!(
-        db.get_ui_pref("global", "header_model_prefs").await.unwrap().as_deref(),
+        db.get_ui_pref("global", "header_model_prefs")
+            .await
+            .unwrap()
+            .as_deref(),
         Some(r#"{"visible":{}}"#)
     );
-    db.set_ui_pref("global", "header_model_prefs", r#"{"visible":{"a":["m1"]}}"#)
-        .await
-        .unwrap();
+    db.set_ui_pref(
+        "global",
+        "header_model_prefs",
+        r#"{"visible":{"a":["m1"]}}"#,
+    )
+    .await
+    .unwrap();
     assert_eq!(
-        db.get_ui_pref("global", "header_model_prefs").await.unwrap().as_deref(),
+        db.get_ui_pref("global", "header_model_prefs")
+            .await
+            .unwrap()
+            .as_deref(),
         Some(r#"{"visible":{"a":["m1"]}}"#)
     );
     // Scopes are independent namespaces.

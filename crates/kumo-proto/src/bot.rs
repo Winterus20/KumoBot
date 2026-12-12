@@ -71,6 +71,11 @@ pub struct ProviderConfig {
     pub acp_effort: Option<String>,
     #[serde(default)]
     pub acp_sandbox: Option<bool>,
+    /// Bot-scoped CLI profile isolation for ACP/external agents.
+    /// `None` or `Some(false)` = the shared machine-wide profile (today's
+    /// behaviour); `Some(true)` = a per-bot config directory under the
+    /// daemon data dir, so the bot does not see the user's global CLI
+    /// settings or history. Ignored by agents without a profile redirect.
     #[serde(default)]
     pub acp_isolated_profile: Option<bool>,
     #[serde(default)]
@@ -218,7 +223,8 @@ pub struct ProviderCatalogEntry {
     #[serde(default)]
     pub update_command: Option<String>,
     /// Human-readable uninstall command, shown verbatim in the UI;
-    /// `None` when this provider cannot be uninstalled from the daemon.
+    /// `None` when the CLI is not installed or the daemon has no
+    /// unattended removal path for it (manual-only rails).
     #[serde(default)]
     pub uninstall_command: Option<String>,
     /// Whether this rail's CLI dependency is installed, missing, or none

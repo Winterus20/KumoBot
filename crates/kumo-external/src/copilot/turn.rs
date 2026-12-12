@@ -120,21 +120,31 @@ pub(super) fn completion_error(
 /// as deltas. `None` means the final content does not extend what was
 /// streamed (for example a delta was skipped after a subscription lag),
 /// so resending it would duplicate text the caller already has.
-pub(super) fn unsent_final_suffix<'a>(
-    final_content: &'a str,
-    streamed: &str,
-) -> Option<&'a str> {
+pub(super) fn unsent_final_suffix<'a>(final_content: &'a str, streamed: &str) -> Option<&'a str> {
     final_content.strip_prefix(streamed)
 }
 
 /// The Copilot session MCP servers a bot's computer config may receive:
-/// the Wave 1 ACP rule (`crate::mcp_scope::scope_mcp_configs`) — nothing
-/// while `mode` is Off, otherwise only enabled candidates named in
-/// `computer.mcp_servers`, converted to the SDK's stdio shape keyed by
-/// server name (falling back to id). Candidates with a blank key or a
-/// blank command cannot be launched and are dropped. The runtime's own
-/// ambient (user/workspace) MCP discovery is untouched: this only
-/// governs the Kumo-configured servers handed to the session.
+/// the shared scope rule (`crate::mcp_scope::scope_mcp_configs`, Major-3)
+/// — enabled general-purpose servers in every mode, plus enabled
+/// `browser-`/`computer-` surface servers only while `mode` is not Off
+/// and their id is named in `computer.mcp_servers` — converted to the
+/// SDK's stdio shape.
+///
+/// Keying (F19): the SDK consumes `Map<String, McpServerConfig>` and its
+/// stdio config carries no display-name field, so the map key is the only
+/// identity the runtime sees. The key is therefore always the server
+/// **id** — never the display name, which two distinct servers may share
+/// and which previously made one of them silently overwrite the other.
+/// Candidates with a blank id or a blank command cannot be launched and
+/// are dropped (a blank id is not addressable either).
+///
+/// A repeated id cannot become two entries: the **first** occurrence wins
+/// (production candidates arrive id-sorted, see `mcp_scope`), later
+/// duplicates are ignored with a `WARN` instead of overwriting the entry.
+///
+/// The runtime's own ambient (user/workspace) MCP discovery is untouched:
+/// this only governs the Kumo-configured servers handed to the session.
 pub(super) fn scoped_copilot_mcp_servers(
     computer: &ComputerConfig,
     candidates: &[McpServerConfig],
@@ -142,14 +152,18 @@ pub(super) fn scoped_copilot_mcp_servers(
     let scoped = crate::mcp_scope::scope_mcp_configs(computer, candidates);
     let mut servers = IndexMap::new();
     for config in scoped {
-        let key = if config.name.trim().is_empty() {
-            config.id.clone()
-        } else {
-            config.name.clone()
-        };
-        if key.trim().is_empty() || config.command.trim().is_empty() {
+        let key = config.id.trim();
+        if key.is_empty() || config.command.trim().is_empty() {
             continue;
         }
+        if servers.contains_key(key) {
+            warn!(
+                server_id = key,
+                "Duplicate Copilot MCP server id; keeping the first configuration and ignoring the later one"
+            );
+            continue;
+        }
+        let key = key.to_string();
         servers.insert(
             key,
             CopilotMcpServerConfig::Stdio(McpStdioServerConfig {
@@ -181,10 +195,11 @@ impl CopilotSdkManager {
 
     /// Like `run_turn`, but the session also receives the Kumo MCP servers
     /// this bot's computer config allows (see `scoped_copilot_mcp_servers`):
-    /// none while `computer.mode` is Off, otherwise only enabled servers
-    /// named in `computer.mcp_servers`. `mcp_candidates` is the daemon's
-    /// configured server set; enabled/allowlist/mode filtering happens
-    /// here, so the full set may be passed.
+    /// enabled general-purpose servers in every mode, plus only the enabled
+    /// `browser-`/`computer-` surface servers named in
+    /// `computer.mcp_servers` while the mode is on. `mcp_candidates` is the
+    /// daemon's configured server set; enabled/mode/allowlist filtering
+    /// happens here, so the full set may be passed.
     pub async fn run_turn_with_mcp_configs(
         &self,
         bot: &BotProfile,
@@ -487,8 +502,9 @@ impl CopilotSdkManager {
                                 // turn as produced: a model-availability
                                 // retry stays safe.
                                 if blocked {
-                                    let _ =
-                                        ev_tx.send(ExternalAgentEvent::Failed { error: text }).await;
+                                    let _ = ev_tx
+                                        .send(ExternalAgentEvent::Failed { error: text })
+                                        .await;
                                 } else {
                                     let _ = ev_tx
                                         .send(ExternalAgentEvent::Warning { message: text })

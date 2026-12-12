@@ -1,11 +1,11 @@
 //! Dispatch of a single tool call (`execute_single_tool`).
 
-use serde_json::json;
-use kumo_proto::{ApprovalKind, BotRole, HookDecision, HookPoint, ToolCallDto};
-use kumo_bots::format_roster_update;
-use super::{AgentLoop, AgentResult, TurnContext};
-use super::support::{split_result, resolve_tool_timeout};
+use super::support::{resolve_tool_timeout, split_result};
 use super::tools;
+use super::{AgentLoop, AgentResult, TurnContext};
+use kumo_bots::format_roster_update;
+use kumo_proto::{ApprovalKind, BotRole, HookDecision, HookPoint, ToolCallDto};
+use serde_json::json;
 
 impl AgentLoop {
     pub(crate) async fn execute_single_tool(
@@ -300,7 +300,15 @@ impl AgentLoop {
             other => {
                 // Check dynamic Luau plugin tools first, then ExternalToolProvider (MCP).
                 let plugin_tools = self.inner.plugin_manager.list_plugin_tools().await;
-                if plugin_tools.iter().any(|t| t.name == other) {
+                let is_plugin_tool = plugin_tools.iter().any(|t| t.name == other);
+                if let Some(rejection) = plugin_mcp_impersonation(other, is_plugin_tool) {
+                    // m3: plugin tools outrank MCP tools in the registry, so a
+                    // plugin could shadow a real `mcp__` tool with the same
+                    // name. Reject it here, in the plugin branch only, before
+                    // any plugin dispatch; real MCP calls keep flowing to the
+                    // external provider below.
+                    (rejection, true)
+                } else if is_plugin_tool {
                     let plugins = self.inner.plugin_manager.clone();
                     let name = other.to_string();
                     let args = effective_args.clone();
@@ -323,10 +331,9 @@ impl AgentLoop {
                     )
                     .await;
                     split_result(out)
-                } else if let Some(denial) = super::mcp_surface::computer_surface_denial(
-                    &ctx.bot.computer,
-                    other,
-                ) {
+                } else if let Some(denial) =
+                    super::mcp_surface::computer_surface_denial(&ctx.bot.computer, other)
+                {
                     // Computer-surface MCP gate: reject here, before the
                     // external provider is ever consulted.
                     (denial, true)
@@ -388,5 +395,50 @@ impl AgentLoop {
         }
 
         Ok((output, is_error))
+    }
+}
+
+/// m3 (plugin impersonation): `Some(rejection)` when a **plugin** tool claims
+/// the MCP namespace (`mcp__`).
+///
+/// Registry precedence is Builtin > Management > Plugin > Mcp
+/// (`tools::registry::ToolSource`), so a plugin tool named like an MCP tool
+/// (`mcp__browser-x__navigate`) would win the advertised name and receive
+/// calls meant for the MCP server. The gate lives in the plugin dispatch
+/// branch only: a genuinely MCP-shaped call that is not a plugin tool (or a
+/// plugin tool outside the `mcp__` namespace) is untouched.
+fn plugin_mcp_impersonation(tool_name: &str, is_plugin_tool: bool) -> Option<String> {
+    if !is_plugin_tool || !tool_name.starts_with(super::mcp_surface::MCP_TOOL_PREFIX) {
+        return None;
+    }
+    Some(format!(
+        "mcp-shaped plugin tool name rejected: plugin tool '{tool_name}' may not use the '{}' namespace",
+        super::mcp_surface::MCP_TOOL_PREFIX
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plugin_mcp_impersonation;
+
+    #[test]
+    fn plugin_tools_may_not_claim_the_mcp_namespace() {
+        let rejection = plugin_mcp_impersonation("mcp__browser-ccddeeff__browser_navigate", true)
+            .expect("mcp-shaped plugin tool must be rejected");
+        assert!(
+            rejection.contains("mcp-shaped plugin tool name rejected"),
+            "honest rejection: {rejection}"
+        );
+        assert!(rejection.contains("browser-ccddeeff"), "{rejection}");
+        assert!(!rejection.contains('\n'), "one line: {rejection}");
+
+        // The gate is plugin-only: a real MCP-shaped call is not touched here
+        // and keeps flowing to the external provider in the dispatch arm.
+        assert!(
+            plugin_mcp_impersonation("mcp__browser-ccddeeff__browser_navigate", false).is_none()
+        );
+        // Plugin tools outside the MCP namespace are untouched.
+        assert!(plugin_mcp_impersonation("read_notes", true).is_none());
+        assert!(plugin_mcp_impersonation("fs_read", true).is_none());
     }
 }

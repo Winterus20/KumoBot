@@ -5,4 +5,12 @@ import type { WireProtocol } from "./WireProtocol";
 /**
  * Optional provider-specific runtime configuration stored on a bot profile.
  */
-export type ProviderConfig = { wire_protocol: WireProtocol | null, acp_preset: AcpPreset | null, acp_command: string | null, acp_args: Array<string> | null, acp_agent: string | null, acp_effort: string | null, acp_sandbox: boolean | null, acp_isolated_profile: boolean | null, working_dir: string | null, };
+export type ProviderConfig = { wire_protocol: WireProtocol | null, acp_preset: AcpPreset | null, acp_command: string | null, acp_args: Array<string> | null, acp_agent: string | null, acp_effort: string | null, acp_sandbox: boolean | null, 
+/**
+ * Bot-scoped CLI profile isolation for ACP/external agents.
+ * `None` or `Some(false)` = the shared machine-wide profile (today's
+ * behaviour); `Some(true)` = a per-bot config directory under the
+ * daemon data dir, so the bot does not see the user's global CLI
+ * settings or history. Ignored by agents without a profile redirect.
+ */
+acp_isolated_profile: boolean | null, working_dir: string | null, };

@@ -47,4 +47,13 @@ Kullanıcı onayı sonrası üç özellik eklenmesi. Proto şeridi bitirdi; kald
 
 - Kaldırma Dalga 2 (script installer'lar: antigravity/cursor/grok) ve Dalga 3 (Claude iki kaynak) yazılmadı; tasarım hazır.
 - İzolasyon: login spawn'ları (`kumo-provider/login.rs`) profil env'ini henüz kullanmıyor; Antigravity/CommandCode kısmi.
-- `kumo-store` v18 test beklentileri ve rune computer satır testi eşzamanlı oturumda.
+- `kumo-store` v18 test beklentileri ve rune computer satır testi düzeltildi (40 tick settle + 17→18).
+
+## Denetim turu (4 ajan, commit 67d821b)
+
+- **Kaldırma:** 0 blocker, 2 major düzeltildi — (1) başarılı kaldırma şeridi artık `detail`'i gösteriyor ("Kurulum tamamlandı" yalanı bitti), (2) terminal iş `!installed` iken de katalogu yeniliyor ve model cache'i düşüyor (worker + events + server probe cache). Açık küçükler: npm varlığı tri-state, start yarışı, uçtan uca kaldırma testleri.
+- **İzolasyon güvenliği:** 2 blocker düzeltildi — (1) reverse terminal artık ACP çocuğuyla aynı env rejiminde (`env_clear` + allowlist + terminal overlay; `KUMO_MASTER_KEY` sızıntısı kapandı), (2) data_dir (Vault + profiller) reverse fs/terminal için protected root (okuma/yazma/cwd reddi). Major #3 fail-closed: redirect env'i olmayan presetler (antigravity/custom) ve spawn'a bağlanmamış Codex izole isteğinde hata; UI matrisi provider-duyarlı. Açık major #4: model listesi/test/probe bot profilini kullanmıyor (handler bot_id plumbing'i ayrı iş).
+- **Token/proto:** 0 blocker, 1 major — doküman gerçek veri modeline çekildi (cache ekseni ölçülen sayı; `None` yalnız savunma), çip tahmini sayıları "~" ile işaretliyor, tooltip "Son bildirilen tur", proto alan doc'ları eklendi.
+- **Test hükmü:** 1121 test; 7 kırmızı sahipliği kanıtlandı, mekanik düzeltildi.
+- **Ortam notu:** aynı ağaçta başka bir oturum approvals/computer işini canlı düzenliyor; denetim düzeltmeleri bu nedenle commit edilemedi ve ağaç o oturumun ara hâlinde derlenmiyor.
+

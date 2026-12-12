@@ -91,6 +91,9 @@ mod tests {
         ApprovalRequest::export_all(&cfg).unwrap();
         DecideApprovalRequest::export_all(&cfg).unwrap();
         DecideApprovalResponse::export_all(&cfg).unwrap();
+        ToolPolicyDto::export_all(&cfg).unwrap();
+        DeleteToolPolicyRequest::export_all(&cfg).unwrap();
+        DeleteToolPolicyResponse::export_all(&cfg).unwrap();
 
         HookPoint::export_all(&cfg).unwrap();
         HookDecision::export_all(&cfg).unwrap();

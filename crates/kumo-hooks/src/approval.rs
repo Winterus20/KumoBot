@@ -104,6 +104,7 @@ impl PluginManager {
                     DecideApprovalRequest {
                         decision: ApprovalDecision::Approve,
                         decided_by: "plugin_manager".to_string(),
+                        always: false,
                         reason: Some(format!("Approved permissions for plugin '{plugin_id}'")),
                     },
                 )
@@ -130,6 +131,7 @@ impl PluginManager {
                                 DecideApprovalRequest {
                                     decision: ApprovalDecision::Approve,
                                     decided_by: "plugin_manager".to_string(),
+                                    always: false,
                                     reason: Some(format!(
                                         "Approved permissions for plugin '{plugin_id}'"
                                     )),

@@ -17,6 +17,7 @@ mod usage;
 #[cfg(test)]
 mod tests;
 
+pub use approvals::{ApprovalPolicyRow, ApprovalTransition};
 pub use bots::BotCompactionState;
 pub use external_sessions::ExternalSessionRecord;
 pub use journal::JournalEntry;

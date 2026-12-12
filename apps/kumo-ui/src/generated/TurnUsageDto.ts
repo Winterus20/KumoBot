@@ -5,8 +5,11 @@
  *
  * Buckets mirror the normalized accounting the daemon records for the turn:
  * `uncached_input` excludes both cache axes. `cache_read`/`cache_write` are
- * `None` when the runtime reported no cache axis at all (rather than a
- * measured zero). `estimated` is `true` when the counts were derived locally
- * because the provider reported no usage.
+ * measured counts reported by the accounting layer; when the provider
+ * exposed no cache axis the layer reports a measured zero, so the wire
+ * value cannot distinguish "unreported" from "zero" (the `Option` only
+ * guards against a layer that has no bucket at all). `estimated` is `true`
+ * when at least one call of the turn was derived locally because the
+ * provider reported no usage.
  */
 export type TurnUsageDto = { uncached_input: number, cache_read: number | null, cache_write: number | null, output: number, estimated: boolean, };

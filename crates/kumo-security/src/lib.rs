@@ -4,7 +4,8 @@ mod approval;
 mod vault;
 
 pub use approval::{
-    pattern_matches, policy_candidate, tool_policy_identity_for_approval, ApprovalGate,
+    pattern_matches, policy_candidate, ApprovalDecisionOutcome, ApprovalGate, PolicyEvidence,
+    ToolPolicyIdentity,
 };
 use thiserror::Error;
 pub use vault::Vault;
@@ -207,6 +208,7 @@ mod tests {
                     decision: ApprovalDecision::Approve,
                     decided_by: "web_ui".into(),
                     reason: None,
+                    always: false,
                 },
             )
             .await
@@ -223,6 +225,7 @@ mod tests {
                     decision: ApprovalDecision::Deny,
                     decided_by: "telegram".into(),
                     reason: Some("late click".into()),
+                    always: false,
                 },
             )
             .await

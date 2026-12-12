@@ -98,9 +98,8 @@ pub(super) fn provider_section(s: &AppState, kit: &Kit, theme: &UiTheme, bot_id:
                 .token_hover_motion(mot::hover(), mot::hover())
                 .center_y();
             if available {
-                row_el = row_el.on_press(move |st: &mut AppState| {
-                    select_provider(st, kind, preset)
-                });
+                row_el =
+                    row_el.on_press(move |st: &mut AppState| select_provider(st, kind, preset));
             }
             let mut cell = col()
                 .key(format!("bot-provider-cell-{}", entry.id))
@@ -204,8 +203,7 @@ pub(super) fn provider_section(s: &AppState, kit: &Kit, theme: &UiTheme, bot_id:
                     line.push_str(&crate::state::model_price_suffix(model));
                     line.push_str(&crate::state::model_capability_suffix(model));
                     list = list.child(
-                        el()
-                            .key(format!("bot-model-{}", model.id))
+                        el().key(format!("bot-model-{}", model.id))
                             .role("button")
                             .label(if selected {
                                 format!("{}, seçili", model.id)
@@ -331,7 +329,15 @@ enum AcpIsolatedProfileSupport {
     Unsupported,
 }
 
-fn acp_isolated_profile_support(preset: Option<AcpPreset>) -> AcpIsolatedProfileSupport {
+fn acp_isolated_profile_support(
+    provider: ProviderKind,
+    preset: Option<AcpPreset>,
+) -> AcpIsolatedProfileSupport {
+    // Non-ACP rails have no profile redirect wired into their spawn yet;
+    // offering the toggle there would silently share the machine profile.
+    if provider != ProviderKind::AcpExternal {
+        return AcpIsolatedProfileSupport::Unsupported;
+    }
     match preset {
         Some(AcpPreset::Antigravity) | Some(AcpPreset::Custom) => {
             AcpIsolatedProfileSupport::Unsupported
@@ -360,7 +366,7 @@ fn acp_sandbox_effective(preset: Option<AcpPreset>) -> bool {
 /// unsupported presets get the honest note in place of the chips;
 /// picking isolated always carries its one consequence line.
 fn cli_profile_field(s: &AppState, theme: &UiTheme) -> El {
-    let support = acp_isolated_profile_support(s.bot_edit.acp_preset);
+    let support = acp_isolated_profile_support(s.bot_edit.provider, s.bot_edit.acp_preset);
     let mut out = col()
         .key("bot-acp-profile-field")
         .w_full()
@@ -423,53 +429,48 @@ fn cli_profile_field(s: &AppState, theme: &UiTheme) -> El {
 
 pub(super) fn advanced_section(s: &AppState, kit: &Kit, theme: &UiTheme, bot_id: &str) -> El {
     let open = s.bot_edit.advanced_open;
-    let mut out = col()
-        .key("bot-advanced")
-        .w_full()
-        .gap(12.0)
-        .child(
-            el()
-                .key("bot-advanced-toggle")
-                .role("button")
-                .label("Gelişmiş")
-                .focusable(true)
-                .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
-                .w_full()
-                .h(36.0)
-                .radius(radius::ROW)
-                .center_y()
-                .on_press(|st: &mut AppState| {
-                    st.bot_edit.advanced_open = !st.bot_edit.advanced_open;
-                })
-                .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .gap(2.0)
-                                .child(text("Gelişmiş").font(ts::TITLE).color(theme.text))
-                                .child(
-                                    text("Sağlayıcıya özel bağlantı ve ACP alanları.")
-                                        .font(ts::LABEL)
-                                        .color(theme.text_secondary),
-                                ),
+    let mut out = col().key("bot-advanced").w_full().gap(12.0).child(
+        el().key("bot-advanced-toggle")
+            .role("button")
+            .label("Gelişmiş")
+            .focusable(true)
+            .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+            .w_full()
+            .h(36.0)
+            .radius(radius::ROW)
+            .center_y()
+            .on_press(|st: &mut AppState| {
+                st.bot_edit.advanced_open = !st.bot_edit.advanced_open;
+            })
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .gap(2.0)
+                            .child(text("Gelişmiş").font(ts::TITLE).color(theme.text))
+                            .child(
+                                text("Sağlayıcıya özel bağlantı ve ACP alanları.")
+                                    .font(ts::LABEL)
+                                    .color(theme.text_secondary),
+                            ),
+                    )
+                    .child(
+                        icon(
+                            if open {
+                                &icons::CHEVRON_DOWN
+                            } else {
+                                &icons::PLUS
+                            },
+                            16.0,
                         )
-                        .child(
-                            icon(
-                                if open {
-                                    &icons::CHEVRON_DOWN
-                                } else {
-                                    &icons::PLUS
-                                },
-                                16.0,
-                            )
-                            .color(theme.text_secondary),
-                        ),
-                ),
-        );
+                        .color(theme.text_secondary),
+                    ),
+            ),
+    );
 
     if let Some(err) = error_line(s, "provider_config", theme) {
         out = out.child(err);
@@ -518,7 +519,11 @@ pub(super) fn advanced_section(s: &AppState, kit: &Kit, theme: &UiTheme, bot_id:
         let options: [(Option<AcpPreset>, &str, &str); 4] = [
             (None, "preset-none", "Otomatik"),
             (Some(AcpPreset::OpenCode), "preset-opencode", "OpenCode"),
-            (Some(AcpPreset::Antigravity), "preset-antigravity", "Antigravity"),
+            (
+                Some(AcpPreset::Antigravity),
+                "preset-antigravity",
+                "Antigravity",
+            ),
             (Some(AcpPreset::Custom), "preset-custom", "Özel"),
         ];
         for (value, key, label) in options {
@@ -542,7 +547,15 @@ pub(super) fn advanced_section(s: &AppState, kit: &Kit, theme: &UiTheme, bot_id:
                 .child(field_label("ACP ön ayarı", theme))
                 .child(seg),
         );
-        out = out.child(text_field(s, kit, theme, bot_id, "acp_command", "Komut", "örn. opencode"));
+        out = out.child(text_field(
+            s,
+            kit,
+            theme,
+            bot_id,
+            "acp_command",
+            "Komut",
+            "örn. opencode",
+        ));
         out = out.child(text_field(
             s,
             kit,
@@ -552,8 +565,24 @@ pub(super) fn advanced_section(s: &AppState, kit: &Kit, theme: &UiTheme, bot_id:
             "Argümanlar",
             "virgülle ayırın, örn. --foo, bar",
         ));
-        out = out.child(text_field(s, kit, theme, bot_id, "acp_agent", "Ajan", "örn. build"));
-        out = out.child(text_field(s, kit, theme, bot_id, "acp_effort", "Efor", "örn. high"));
+        out = out.child(text_field(
+            s,
+            kit,
+            theme,
+            bot_id,
+            "acp_agent",
+            "Ajan",
+            "örn. build",
+        ));
+        out = out.child(text_field(
+            s,
+            kit,
+            theme,
+            bot_id,
+            "acp_effort",
+            "Efor",
+            "örn. high",
+        ));
         let sandbox_effective = acp_sandbox_effective(s.bot_edit.acp_preset);
         let sandbox_desc = if sandbox_effective {
             "ACP ajanı kum havuzunda çalışır."
@@ -614,7 +643,7 @@ mod tests {
             None,
         ] {
             assert_eq!(
-                acp_isolated_profile_support(preset),
+                acp_isolated_profile_support(ProviderKind::AcpExternal, preset),
                 Supported,
                 "{preset:?} carries the isolated profile"
             );
@@ -622,7 +651,7 @@ mod tests {
         // Partial: the CLI may only partly honor the separation.
         for preset in [Some(AcpPreset::CommandCode), Some(AcpPreset::Cursor)] {
             assert_eq!(
-                acp_isolated_profile_support(preset),
+                acp_isolated_profile_support(ProviderKind::AcpExternal, preset),
                 Partial,
                 "{preset:?} carries the isolated profile only in part"
             );
@@ -631,9 +660,21 @@ mod tests {
         // shared profile.
         for preset in [Some(AcpPreset::Antigravity), Some(AcpPreset::Custom)] {
             assert_eq!(
-                acp_isolated_profile_support(preset),
+                acp_isolated_profile_support(ProviderKind::AcpExternal, preset),
                 Unsupported,
                 "{preset:?} has no isolated profile"
+            );
+        }
+        // Rails whose spawn has no profile redirect wired yet.
+        for provider in [
+            ProviderKind::CodexAppServer,
+            ProviderKind::CopilotSdk,
+            ProviderKind::OpenAiCompat,
+        ] {
+            assert_eq!(
+                acp_isolated_profile_support(provider, None),
+                Unsupported,
+                "{provider:?} has no profile redirect"
             );
         }
     }

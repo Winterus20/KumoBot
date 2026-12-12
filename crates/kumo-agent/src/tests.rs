@@ -1,55 +1,59 @@
-    use super::*;
-    use serde_json::json;
-    use async_trait::async_trait;
-    use kumo_memory::MemoryConfig;
-    use kumo_proto::{ApprovalDecision, ComputerConfig, ComputerMode, CreateBotRequest, DecideApprovalRequest};
-    use kumo_provider::{MockProvider, MockTurn, NormalizedUsage};
+use super::control::{apply_route_overlay, route_is_stale};
+use super::*;
+use async_trait::async_trait;
+use kumo_memory::MemoryConfig;
+use kumo_proto::{
+    ApprovalDecision, ComputerConfig, ComputerMode, CreateBotRequest, DecideApprovalRequest,
+    ProviderConfig,
+};
+use kumo_provider::{MockProvider, MockTurn, NormalizedUsage};
+use serde_json::json;
 
-    struct AgentTestEnv {
-        dir: PathBuf,
-        db: Db,
-        gate: ApprovalGate,
-        plugins: PluginManager,
-        bots: BotManager,
-        agent: AgentLoop,
-        event_tx: broadcast::Sender<EventEnvelope>,
-        primary_bot: BotProfile,
-        bot_id: String,
-        vault: Vault,
-        workspace: PathBuf,
-    }
+struct AgentTestEnv {
+    dir: PathBuf,
+    db: Db,
+    gate: ApprovalGate,
+    plugins: PluginManager,
+    bots: BotManager,
+    agent: AgentLoop,
+    event_tx: broadcast::Sender<EventEnvelope>,
+    primary_bot: BotProfile,
+    bot_id: String,
+    vault: Vault,
+    workspace: PathBuf,
+}
 
-    impl AgentTestEnv {
-        async fn new(label: &str, config: AgentConfig) -> Self {
-            let dir = std::env::temp_dir()
-                .join(format!("kumo_agent_{label}_{}", Uuid::new_v4().simple()));
-            let workspace = dir.join("workspace");
-            let plugins_dir = dir.join("plugins");
-            // Tests write files directly under `dir`, so create it explicitly instead of
-            // relying on the subdirectory creates below to materialize it as a side effect.
-            std::fs::create_dir_all(&dir).unwrap();
-            std::fs::create_dir_all(&workspace).unwrap();
-            std::fs::create_dir_all(&plugins_dir).unwrap();
+impl AgentTestEnv {
+    async fn new(label: &str, config: AgentConfig) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("kumo_agent_{label}_{}", Uuid::new_v4().simple()));
+        let workspace = dir.join("workspace");
+        let plugins_dir = dir.join("plugins");
+        // Tests write files directly under `dir`, so create it explicitly instead of
+        // relying on the subdirectory creates below to materialize it as a side effect.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&plugins_dir).unwrap();
 
-            let db = Db::open_in_memory().unwrap();
-            let vault = Vault::open(dir.join("vault.json"), Some("agent-test-key")).unwrap();
-            let (event_tx, _rx) = broadcast::channel(128);
-            let gate = ApprovalGate::with_broadcaster(db.clone(), event_tx.clone());
-            let plugins = PluginManager::new(
-                &plugins_dir,
-                db.clone(),
-                vault.clone(),
-                gate.clone(),
-                event_tx.clone(),
-            );
-            let memory = MemoryEngine::new(
-                db.clone(),
-                plugins.clone(),
-                event_tx.clone(),
-                MemoryConfig::default(),
-            );
-            let bots = BotManager::new(db.clone(), event_tx.clone());
-            let primary_bot = bots
+        let db = Db::open_in_memory().unwrap();
+        let vault = Vault::open(dir.join("vault.json"), Some("agent-test-key")).unwrap();
+        let (event_tx, _rx) = broadcast::channel(128);
+        let gate = ApprovalGate::with_broadcaster(db.clone(), event_tx.clone());
+        let plugins = PluginManager::new(
+            &plugins_dir,
+            db.clone(),
+            vault.clone(),
+            gate.clone(),
+            event_tx.clone(),
+        );
+        let memory = MemoryEngine::new(
+            db.clone(),
+            plugins.clone(),
+            event_tx.clone(),
+            MemoryConfig::default(),
+        );
+        let bots = BotManager::new(db.clone(), event_tx.clone());
+        let primary_bot = bots
                 .create_bot(CreateBotRequest {
                     name: "Kumo Prime".into(),
                     role: Some(BotRole::Primary),
@@ -71,1267 +75,1569 @@
                 .await
                 .unwrap();
 
-            let primary_bot_id = primary_bot.id.clone();
+        let primary_bot_id = primary_bot.id.clone();
 
-            let agent = AgentLoop::new(
-                db.clone(),
-                vault.clone(),
-                gate.clone(),
-                plugins.clone(),
-                memory,
-                bots.clone(),
-                event_tx.clone(),
-                workspace.clone(),
-                config,
-            );
+        let agent = AgentLoop::new(
+            db.clone(),
+            vault.clone(),
+            gate.clone(),
+            plugins.clone(),
+            memory,
+            bots.clone(),
+            event_tx.clone(),
+            workspace.clone(),
+            config,
+        );
 
-            Self {
-                dir,
-                db,
-                gate,
-                plugins,
-                bots,
-                agent,
-                event_tx,
-                primary_bot,
-                bot_id: primary_bot_id,
-                vault,
-                workspace,
+        Self {
+            dir,
+            db,
+            gate,
+            plugins,
+            bots,
+            agent,
+            event_tx,
+            primary_bot,
+            bot_id: primary_bot_id,
+            vault,
+            workspace,
+        }
+    }
+}
+
+impl Drop for AgentTestEnv {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+struct ZeroUsageProvider;
+
+/// Anthropic-shaped provider that reports the cache-exclusive usage split, including a
+/// non-zero cache write. Used to prove cache-write tokens survive into the bot line.
+struct CacheWriteProvider {
+    cache_write: u64,
+}
+
+#[async_trait]
+impl ModelProvider for CacheWriteProvider {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::Anthropic
+    }
+
+    fn name(&self) -> &str {
+        "anthropic-cache-write"
+    }
+
+    fn usage_accounting(&self) -> kumo_provider::UsageAccounting {
+        kumo_provider::UsageAccounting::ExclusiveCached
+    }
+
+    async fn stream_chat(
+        &self,
+        _req: ProviderRequest,
+        tx: mpsc::Sender<ProviderStreamChunk>,
+    ) -> kumo_provider::ProviderResult<()> {
+        let _ = tx
+            .send(ProviderStreamChunk::TextDelta {
+                text: "Cached reply.".into(),
+            })
+            .await;
+        let _ = tx
+            .send(ProviderStreamChunk::Usage(kumo_provider::ProviderUsage {
+                prompt_tokens: 900,
+                completion_tokens: 200,
+                cached_tokens: 12_000,
+                cache_creation_tokens: self.cache_write,
+            }))
+            .await;
+        let _ = tx
+            .send(ProviderStreamChunk::Done {
+                stop_reason: Some("end_turn".into()),
+            })
+            .await;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ModelProvider for ZeroUsageProvider {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::OpenAiCompat
+    }
+
+    fn name(&self) -> &str {
+        "zero-usage"
+    }
+
+    async fn stream_chat(
+        &self,
+        _req: ProviderRequest,
+        tx: mpsc::Sender<ProviderStreamChunk>,
+    ) -> kumo_provider::ProviderResult<()> {
+        let _ = tx
+            .send(ProviderStreamChunk::TextDelta {
+                text: "Reply without telemetry.".into(),
+            })
+            .await;
+        // A provider that reports nothing at all: all four counters stay zero.
+        let _ = tx
+            .send(ProviderStreamChunk::Usage(
+                kumo_provider::ProviderUsage::default(),
+            ))
+            .await;
+        let _ = tx
+            .send(ProviderStreamChunk::Done {
+                stop_reason: Some("end_turn".into()),
+            })
+            .await;
+        Ok(())
+    }
+}
+
+struct SlowStreamingProvider;
+
+#[async_trait]
+impl ModelProvider for SlowStreamingProvider {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::OpenAiCompat
+    }
+
+    fn name(&self) -> &str {
+        "slow-mock"
+    }
+
+    async fn stream_chat(
+        &self,
+        _req: ProviderRequest,
+        tx: mpsc::Sender<ProviderStreamChunk>,
+    ) -> kumo_provider::ProviderResult<()> {
+        let _ = tx
+            .send(ProviderStreamChunk::TextDelta {
+                text: "Starting ".into(),
+            })
+            .await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let _ = tx
+            .send(ProviderStreamChunk::Done {
+                stop_reason: Some("end_turn".into()),
+            })
+            .await;
+        Ok(())
+    }
+}
+
+struct MockExternalTools;
+
+/// Fails with a retryable provider error a fixed number of times, then succeeds.
+struct FlakyProvider {
+    remaining_failures: Arc<Mutex<usize>>,
+    attempts: Arc<Mutex<usize>>,
+    retry_after: Option<Duration>,
+}
+
+impl FlakyProvider {
+    fn new(failures: usize, retry_after: Option<Duration>) -> Self {
+        Self {
+            remaining_failures: Arc::new(Mutex::new(failures)),
+            attempts: Arc::new(Mutex::new(0)),
+            retry_after,
+        }
+    }
+
+    fn attempts(&self) -> usize {
+        *self.attempts.lock().unwrap()
+    }
+}
+
+#[async_trait]
+impl ModelProvider for FlakyProvider {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::OpenAiCompat
+    }
+
+    fn name(&self) -> &str {
+        "flaky"
+    }
+
+    async fn stream_chat(
+        &self,
+        _req: ProviderRequest,
+        tx: mpsc::Sender<ProviderStreamChunk>,
+    ) -> kumo_provider::ProviderResult<()> {
+        *self.attempts.lock().unwrap() += 1;
+        let should_fail = {
+            let mut left = self.remaining_failures.lock().unwrap();
+            if *left > 0 {
+                *left -= 1;
+                true
+            } else {
+                false
             }
-        }
-    }
-
-    impl Drop for AgentTestEnv {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-
-    struct ZeroUsageProvider;
-
-    /// Anthropic-shaped provider that reports the cache-exclusive usage split, including a
-    /// non-zero cache write. Used to prove cache-write tokens survive into the bot line.
-    struct CacheWriteProvider {
-        cache_write: u64,
-    }
-
-    #[async_trait]
-    impl ModelProvider for CacheWriteProvider {
-        fn kind(&self) -> ProviderKind {
-            ProviderKind::Anthropic
-        }
-
-        fn name(&self) -> &str {
-            "anthropic-cache-write"
-        }
-
-        fn usage_accounting(&self) -> kumo_provider::UsageAccounting {
-            kumo_provider::UsageAccounting::ExclusiveCached
-        }
-
-        async fn stream_chat(
-            &self,
-            _req: ProviderRequest,
-            tx: mpsc::Sender<ProviderStreamChunk>,
-        ) -> kumo_provider::ProviderResult<()> {
-            let _ = tx
-                .send(ProviderStreamChunk::TextDelta {
-                    text: "Cached reply.".into(),
-                })
-                .await;
-            let _ = tx
-                .send(ProviderStreamChunk::Usage(kumo_provider::ProviderUsage {
-                    prompt_tokens: 900,
-                    completion_tokens: 200,
-                    cached_tokens: 12_000,
-                    cache_creation_tokens: self.cache_write,
-                }))
-                .await;
-            let _ = tx
-                .send(ProviderStreamChunk::Done {
-                    stop_reason: Some("end_turn".into()),
-                })
-                .await;
-            Ok(())
-        }
-    }
-
-    #[async_trait]
-    impl ModelProvider for ZeroUsageProvider {
-        fn kind(&self) -> ProviderKind {
-            ProviderKind::OpenAiCompat
-        }
-
-        fn name(&self) -> &str {
-            "zero-usage"
-        }
-
-        async fn stream_chat(
-            &self,
-            _req: ProviderRequest,
-            tx: mpsc::Sender<ProviderStreamChunk>,
-        ) -> kumo_provider::ProviderResult<()> {
-            let _ = tx
-                .send(ProviderStreamChunk::TextDelta {
-                    text: "Reply without telemetry.".into(),
-                })
-                .await;
-            // A provider that reports nothing at all: all four counters stay zero.
-            let _ = tx
-                .send(ProviderStreamChunk::Usage(
-                    kumo_provider::ProviderUsage::default(),
-                ))
-                .await;
-            let _ = tx
-                .send(ProviderStreamChunk::Done {
-                    stop_reason: Some("end_turn".into()),
-                })
-                .await;
-            Ok(())
-        }
-    }
-
-    struct SlowStreamingProvider;
-
-    #[async_trait]
-    impl ModelProvider for SlowStreamingProvider {
-        fn kind(&self) -> ProviderKind {
-            ProviderKind::OpenAiCompat
-        }
-
-        fn name(&self) -> &str {
-            "slow-mock"
-        }
-
-        async fn stream_chat(
-            &self,
-            _req: ProviderRequest,
-            tx: mpsc::Sender<ProviderStreamChunk>,
-        ) -> kumo_provider::ProviderResult<()> {
-            let _ = tx
-                .send(ProviderStreamChunk::TextDelta {
-                    text: "Starting ".into(),
-                })
-                .await;
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            let _ = tx
-                .send(ProviderStreamChunk::Done {
-                    stop_reason: Some("end_turn".into()),
-                })
-                .await;
-            Ok(())
-        }
-    }
-
-    struct MockExternalTools;
-
-    /// Fails with a retryable provider error a fixed number of times, then succeeds.
-    struct FlakyProvider {
-        remaining_failures: Arc<Mutex<usize>>,
-        attempts: Arc<Mutex<usize>>,
-        retry_after: Option<Duration>,
-    }
-
-    impl FlakyProvider {
-        fn new(failures: usize, retry_after: Option<Duration>) -> Self {
-            Self {
-                remaining_failures: Arc::new(Mutex::new(failures)),
-                attempts: Arc::new(Mutex::new(0)),
-                retry_after,
-            }
-        }
-
-        fn attempts(&self) -> usize {
-            *self.attempts.lock().unwrap()
-        }
-    }
-
-    #[async_trait]
-    impl ModelProvider for FlakyProvider {
-        fn kind(&self) -> ProviderKind {
-            ProviderKind::OpenAiCompat
-        }
-
-        fn name(&self) -> &str {
-            "flaky"
-        }
-
-        async fn stream_chat(
-            &self,
-            _req: ProviderRequest,
-            tx: mpsc::Sender<ProviderStreamChunk>,
-        ) -> kumo_provider::ProviderResult<()> {
-            *self.attempts.lock().unwrap() += 1;
-            let should_fail = {
-                let mut left = self.remaining_failures.lock().unwrap();
-                if *left > 0 {
-                    *left -= 1;
-                    true
-                } else {
-                    false
-                }
-            };
-            if should_fail {
-                return Err(ProviderError::RateLimited {
-                    status: 429,
-                    message: "slow down".into(),
-                    retry_after: self.retry_after,
-                });
-            }
-            let _ = tx
-                .send(ProviderStreamChunk::TextDelta {
-                    text: "Recovered".into(),
-                })
-                .await;
-            let _ = tx
-                .send(ProviderStreamChunk::Done {
-                    stop_reason: Some("end_turn".into()),
-                })
-                .await;
-            Ok(())
-        }
-    }
-
-    /// Emits a completion the provider reports as cut off by the output limit.
-    struct TruncatingProvider;
-
-    #[async_trait]
-    impl ModelProvider for TruncatingProvider {
-        fn kind(&self) -> ProviderKind {
-            ProviderKind::OpenAiCompat
-        }
-
-        fn name(&self) -> &str {
-            "truncating"
-        }
-
-        async fn stream_chat(
-            &self,
-            _req: ProviderRequest,
-            tx: mpsc::Sender<ProviderStreamChunk>,
-        ) -> kumo_provider::ProviderResult<()> {
-            let _ = tx
-                .send(ProviderStreamChunk::TextDelta {
-                    text: "This answer was cut off mid-".into(),
-                })
-                .await;
-            let _ = tx
-                .send(ProviderStreamChunk::Done {
-                    stop_reason: Some("length".into()),
-                })
-                .await;
-            Ok(())
-        }
-    }
-
-    #[async_trait]
-    impl ExternalToolProvider for MockExternalTools {
-        async fn list_tools(&self) -> Vec<ChatToolDef> {
-            vec![ChatToolDef {
-                name: "mcp_ping".into(),
-                description: "Ping external MCP server".into(),
-                input_schema: json!({ "type": "object", "properties": {} }),
-            }]
-        }
-
-        async fn call_tool(&self, name: &str, _args: serde_json::Value) -> anyhow::Result<String> {
-            Ok(format!("pong:{name}"))
-        }
-    }
-
-    /// Exposes namespaced MCP tool names (`mcp__<server>__<tool>`) so the
-    /// computer-surface advertise filter and the dispatch gate can be
-    /// exercised with the real provider naming scheme (`kumo-mcp`).
-    struct SurfaceExternalTools {
-        calls: Arc<Mutex<Vec<String>>>,
-    }
-
-    #[async_trait]
-    impl ExternalToolProvider for SurfaceExternalTools {
-        async fn list_tools(&self) -> Vec<ChatToolDef> {
-            let def = |name: &str| ChatToolDef {
-                name: name.into(),
-                description: format!("surface tool {name}"),
-                input_schema: json!({ "type": "object", "properties": {} }),
-            };
-            vec![
-                def("mcp__browser-b1__navigate"),
-                def("mcp__computer-b1__click"),
-                def("mcp__github__create_issue"),
-            ]
-        }
-
-        async fn call_tool(&self, name: &str, _args: serde_json::Value) -> anyhow::Result<String> {
-            self.calls.lock().unwrap().push(name.to_string());
-            Ok(format!("surface:{name}"))
-        }
-    }
-
-    #[tokio::test]
-    async fn agent_loop_cancels_active_streaming_turn_cleanly() {
-        let env = AgentTestEnv::new("cancel", AgentConfig::default()).await;
-        env.agent
-            .register_provider(&env.primary_bot.id, Arc::new(SlowStreamingProvider));
-
-        let mut rx = env.event_tx.subscribe();
-        let agent = env.agent.clone();
-        let chat_bot_id = env.bot_id.clone();
-
-        let handle = tokio::spawn(async move { agent.run_turn(&chat_bot_id, "Hello slow").await });
-
-        // Wait until first TextDelta arrives so we know streaming is active
-        loop {
-            let ev = rx.recv().await.unwrap();
-            if matches!(ev.kind, EventKind::TextDelta { .. }) {
-                break;
-            }
-        }
-
-        assert!(env.agent.cancel_turn(&env.bot_id));
-        let res = handle.await.unwrap();
-        assert!(matches!(res, Err(AgentError::Cancelled(_))));
-
-        let events = env.db.events_since(0, None).await.unwrap();
-        assert!(events
-            .iter()
-            .any(|e| matches!(e.kind, EventKind::TurnCancelled { .. })));
-    }
-
-    #[tokio::test]
-    async fn infinite_loop_breaker_trips_on_repeated_identical_tool_calls() {
-        let cfg = AgentConfig {
-            max_identical_tool_calls: 3,
-            ..Default::default()
         };
-        let env = AgentTestEnv::new("loop_breaker", cfg).await;
-
-        let mock = MockProvider::from_turns([
-            MockTurn::tool_call("c1", "fs_read", json!({ "path": "missing.txt" })),
-            MockTurn::tool_call("c2", "fs_read", json!({ "path": "missing.txt" })),
-            MockTurn::tool_call("c3", "fs_read", json!({ "path": "missing.txt" })),
-        ]);
-        env.agent
-            .register_provider(&env.primary_bot.id, Arc::new(mock));
-
-        let err = env
-            .agent
-            .run_turn(&env.bot_id, "Read missing")
-            .await
-            .unwrap_err();
-        assert!(matches!(err, AgentError::LoopBroken(_)));
-
-        let events = env.db.events_since(0, None).await.unwrap();
-        assert!(events
-            .iter()
-            .any(|e| matches!(e.kind, EventKind::TurnError { .. })));
-    }
-
-    #[tokio::test]
-    async fn prompt_cache_keeps_system_prefix_fixed_and_appends_system_update_at_tail() {
-        let env = AgentTestEnv::new("prompt_cache", AgentConfig::default()).await;
-        let mock = Arc::new(MockProvider::from_turns([
-            MockTurn::text("First reply"),
-            MockTurn::text("Second reply"),
-        ]));
-        env.agent
-            .register_provider(&env.primary_bot.id, mock.clone());
-
-        env.agent.run_turn(&env.bot_id, "Turn 1").await.unwrap();
-        let msgs_after_turn_1 = env.db.list_messages(&env.bot_id).await.unwrap().len();
-        env.agent.push_system_update(
-            &env.bot_id,
-            "<system-update type=\"bot_roster\">bot-worker added</system-update>",
-        );
-        env.agent.run_turn(&env.bot_id, "Turn 2").await.unwrap();
-
-        let recorded = mock.recorded_requests();
-        assert_eq!(recorded.len(), 2);
-        // (a) Fixed system prefix MUST be byte-for-byte identical across turns!
-        assert_eq!(recorded[0].system_prompt, env.primary_bot.system_prompt);
-        assert_eq!(recorded[1].system_prompt, env.primary_bot.system_prompt);
-        assert!(!recorded[1].system_prompt.contains("bot-worker added"));
-        assert!(!recorded[1].system_prompt.contains("usage_meter"));
-
-        // (b) The tool list is unchanged, so the cached tools prefix stays intact too.
-        assert_eq!(
-            recorded[0]
-                .tools
-                .iter()
-                .map(|t| &t.name)
-                .collect::<Vec<_>>(),
-            recorded[1]
-                .tools
-                .iter()
-                .map(|t| &t.name)
-                .collect::<Vec<_>>()
-        );
-
-        // (c) The roster update and then the usage meter land at the tail, meter last.
-        let tail = recorded[1].messages.last().unwrap();
-        assert_eq!(tail.role, MessageRole::System);
-        assert_eq!(tail.content.matches("<system-update").count(), 1);
-        assert_eq!(tail.content.matches("</system-update>").count(), 1);
-        assert!(tail
-            .content
-            .starts_with("<system-update type=\"usage_meter\">"));
-        assert!(tail.content.contains(
-            "note: advisory only - do not finish early or shrink scope because of this meter."
-        ));
-        // "First reply" is 11 chars, so the mock reports 10 prompt / 11 completion tokens.
-        assert!(
-            tail.content
-                .contains("turn: calls=1 in=10 cache_read=0 cache_write=0 out=11 est_cost=unknown"),
-            "unexpected meter tail: {}",
-            tail.content
-        );
-        let roster = &recorded[1].messages[recorded[1].messages.len() - 2];
-        assert!(roster.content.contains("bot-worker added"));
-
-        // (d) Meter text is injected per request and never persisted as a message, so the
-        // stored message count grew by exactly this turn's user+assistant messages.
-        let msgs_after_turn_2 = env.db.list_messages(&env.bot_id).await.unwrap().len();
-        assert_eq!(msgs_after_turn_2, msgs_after_turn_1 + 2);
-        assert!(!env
-            .db
-            .list_messages(&env.bot_id)
-            .await
-            .unwrap()
-            .iter()
-            .any(|m| m
-                .content_text
-                .contains("<system-update type=\"usage_meter\">")));
-    }
-
-    #[tokio::test]
-    async fn usage_meter_sums_usage_across_tool_iterations_and_does_not_stack() {
-        let env = AgentTestEnv::new("meter_loop", AgentConfig::default()).await;
-        // MockProvider tool_call turns report 20 prompt/15 completion/8 cached each; the
-        // final text turn reports 10 prompt and len("done") = 4 completion.
-        let mock = Arc::new(MockProvider::from_turns([
-            MockTurn::tool_call("c1", "fs_read", json!({ "path": "missing.txt" })),
-            MockTurn::tool_call("c2", "fs_read", json!({ "path": "missing2.txt" })),
-            MockTurn::text("done"),
-        ]));
-        env.agent
-            .register_provider(&env.primary_bot.id, mock.clone());
-
-        env.agent
-            .run_turn(&env.bot_id, "Read two files")
-            .await
-            .unwrap();
-
-        let recorded = mock.recorded_requests();
-        assert_eq!(recorded.len(), 3);
-        for (idx, req) in recorded.iter().enumerate().skip(1) {
-            let meters: Vec<&ChatMessage> = req
-                .messages
-                .iter()
-                .filter(|m| m.content.contains("type=\"usage_meter\""))
-                .collect();
-            assert_eq!(
-                meters.len(),
-                1,
-                "iteration {idx} must carry exactly one meter block"
-            );
-            assert_eq!(
-                req.messages.last().unwrap().content,
-                meters[0].content,
-                "the meter must be the last message"
-            );
+        if should_fail {
+            return Err(ProviderError::RateLimited {
+                status: 429,
+                message: "slow down".into(),
+                retry_after: self.retry_after,
+            });
         }
+        let _ = tx
+            .send(ProviderStreamChunk::TextDelta {
+                text: "Recovered".into(),
+            })
+            .await;
+        let _ = tx
+            .send(ProviderStreamChunk::Done {
+                stop_reason: Some("end_turn".into()),
+            })
+            .await;
+        Ok(())
+    }
+}
 
-        // Each request after the first carries the meter for usage BEFORE that call, so the
-        // model sees live spend on the very next iteration of a long tool loop.
-        // Call 1: 20 prompt (8 cached) / 15 completion for each tool_call mock turn.
-        let meter_after_call_1 = recorded[1].messages.last().unwrap().content.clone();
-        assert!(
-            meter_after_call_1.contains("turn: calls=1 in=12 cache_read=8 cache_write=0 out=15"),
-            "unexpected meter: {meter_after_call_1}"
-        );
-        let meter_after_call_2 = recorded[2].messages.last().unwrap().content.clone();
-        assert!(
-            meter_after_call_2.contains("turn: calls=2 in=24 cache_read=16 cache_write=0 out=30"),
-            "unexpected cumulative meter: {meter_after_call_2}"
-        );
-        assert!(
-            meter_after_call_2.contains("bot: calls=2 in=24 cache_read=16 cache_write=0 out=30")
-        );
+/// Emits a completion the provider reports as cut off by the output limit.
+struct TruncatingProvider;
 
-        // Nothing was persisted: the bot chat has exactly 2 user turns' worth of rows.
-        let persisted = env.db.list_messages(&env.bot_id).await.unwrap();
-        assert!(!persisted.iter().any(|m| m
+#[async_trait]
+impl ModelProvider for TruncatingProvider {
+    fn kind(&self) -> ProviderKind {
+        ProviderKind::OpenAiCompat
+    }
+
+    fn name(&self) -> &str {
+        "truncating"
+    }
+
+    async fn stream_chat(
+        &self,
+        _req: ProviderRequest,
+        tx: mpsc::Sender<ProviderStreamChunk>,
+    ) -> kumo_provider::ProviderResult<()> {
+        let _ = tx
+            .send(ProviderStreamChunk::TextDelta {
+                text: "This answer was cut off mid-".into(),
+            })
+            .await;
+        let _ = tx
+            .send(ProviderStreamChunk::Done {
+                stop_reason: Some("length".into()),
+            })
+            .await;
+        Ok(())
+    }
+}
+
+#[async_trait]
+impl ExternalToolProvider for MockExternalTools {
+    async fn list_tools(&self) -> Vec<ChatToolDef> {
+        vec![ChatToolDef {
+            name: "mcp_ping".into(),
+            description: "Ping external MCP server".into(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+        }]
+    }
+
+    async fn call_tool(&self, name: &str, _args: serde_json::Value) -> anyhow::Result<String> {
+        Ok(format!("pong:{name}"))
+    }
+}
+
+/// Exposes namespaced MCP tool names (`mcp__<server>__<tool>`) so the
+/// computer-surface advertise filter and the dispatch gate can be
+/// exercised with the real provider naming scheme (`kumo-mcp`).
+struct SurfaceExternalTools {
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+#[async_trait]
+impl ExternalToolProvider for SurfaceExternalTools {
+    async fn list_tools(&self) -> Vec<ChatToolDef> {
+        let def = |name: &str| ChatToolDef {
+            name: name.into(),
+            description: format!("surface tool {name}"),
+            input_schema: json!({ "type": "object", "properties": {} }),
+        };
+        vec![
+            def("mcp__browser-b1__navigate"),
+            def("mcp__computer-b1__click"),
+            def("mcp__github__create_issue"),
+        ]
+    }
+
+    async fn call_tool(&self, name: &str, _args: serde_json::Value) -> anyhow::Result<String> {
+        self.calls.lock().unwrap().push(name.to_string());
+        Ok(format!("surface:{name}"))
+    }
+}
+
+#[tokio::test]
+async fn agent_loop_cancels_active_streaming_turn_cleanly() {
+    let env = AgentTestEnv::new("cancel", AgentConfig::default()).await;
+    env.agent
+        .register_provider(&env.primary_bot.id, Arc::new(SlowStreamingProvider));
+
+    let mut rx = env.event_tx.subscribe();
+    let agent = env.agent.clone();
+    let chat_bot_id = env.bot_id.clone();
+
+    let handle = tokio::spawn(async move { agent.run_turn(&chat_bot_id, "Hello slow").await });
+
+    // Wait until first TextDelta arrives so we know streaming is active
+    loop {
+        let ev = rx.recv().await.unwrap();
+        if matches!(ev.kind, EventKind::TextDelta { .. }) {
+            break;
+        }
+    }
+
+    assert!(env.agent.cancel_turn(&env.bot_id));
+    let res = handle.await.unwrap();
+    assert!(matches!(res, Err(AgentError::Cancelled(_))));
+
+    let events = env.db.events_since(0, None).await.unwrap();
+    assert!(events
+        .iter()
+        .any(|e| matches!(e.kind, EventKind::TurnCancelled { .. })));
+}
+
+#[tokio::test]
+async fn infinite_loop_breaker_trips_on_repeated_identical_tool_calls() {
+    let cfg = AgentConfig {
+        max_identical_tool_calls: 3,
+        ..Default::default()
+    };
+    let env = AgentTestEnv::new("loop_breaker", cfg).await;
+
+    let mock = MockProvider::from_turns([
+        MockTurn::tool_call("c1", "fs_read", json!({ "path": "missing.txt" })),
+        MockTurn::tool_call("c2", "fs_read", json!({ "path": "missing.txt" })),
+        MockTurn::tool_call("c3", "fs_read", json!({ "path": "missing.txt" })),
+    ]);
+    env.agent
+        .register_provider(&env.primary_bot.id, Arc::new(mock));
+
+    let err = env
+        .agent
+        .run_turn(&env.bot_id, "Read missing")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AgentError::LoopBroken(_)));
+
+    let events = env.db.events_since(0, None).await.unwrap();
+    assert!(events
+        .iter()
+        .any(|e| matches!(e.kind, EventKind::TurnError { .. })));
+}
+
+#[tokio::test]
+async fn prompt_cache_keeps_system_prefix_fixed_and_appends_system_update_at_tail() {
+    let env = AgentTestEnv::new("prompt_cache", AgentConfig::default()).await;
+    let mock = Arc::new(MockProvider::from_turns([
+        MockTurn::text("First reply"),
+        MockTurn::text("Second reply"),
+    ]));
+    env.agent
+        .register_provider(&env.primary_bot.id, mock.clone());
+
+    env.agent.run_turn(&env.bot_id, "Turn 1").await.unwrap();
+    let msgs_after_turn_1 = env.db.list_messages(&env.bot_id).await.unwrap().len();
+    env.agent.push_system_update(
+        &env.bot_id,
+        "<system-update type=\"bot_roster\">bot-worker added</system-update>",
+    );
+    env.agent.run_turn(&env.bot_id, "Turn 2").await.unwrap();
+
+    let recorded = mock.recorded_requests();
+    assert_eq!(recorded.len(), 2);
+    // (a) Fixed system prefix MUST be byte-for-byte identical across turns!
+    assert_eq!(recorded[0].system_prompt, env.primary_bot.system_prompt);
+    assert_eq!(recorded[1].system_prompt, env.primary_bot.system_prompt);
+    assert!(!recorded[1].system_prompt.contains("bot-worker added"));
+    assert!(!recorded[1].system_prompt.contains("usage_meter"));
+
+    // (b) The tool list is unchanged, so the cached tools prefix stays intact too.
+    assert_eq!(
+        recorded[0]
+            .tools
+            .iter()
+            .map(|t| &t.name)
+            .collect::<Vec<_>>(),
+        recorded[1]
+            .tools
+            .iter()
+            .map(|t| &t.name)
+            .collect::<Vec<_>>()
+    );
+
+    // (c) The roster update and then the usage meter land at the tail, meter last.
+    let tail = recorded[1].messages.last().unwrap();
+    assert_eq!(tail.role, MessageRole::System);
+    assert_eq!(tail.content.matches("<system-update").count(), 1);
+    assert_eq!(tail.content.matches("</system-update>").count(), 1);
+    assert!(tail
+        .content
+        .starts_with("<system-update type=\"usage_meter\">"));
+    assert!(tail.content.contains(
+        "note: advisory only - do not finish early or shrink scope because of this meter."
+    ));
+    // "First reply" is 11 chars, so the mock reports 10 prompt / 11 completion tokens.
+    assert!(
+        tail.content
+            .contains("turn: calls=1 in=10 cache_read=0 cache_write=0 out=11 est_cost=unknown"),
+        "unexpected meter tail: {}",
+        tail.content
+    );
+    let roster = &recorded[1].messages[recorded[1].messages.len() - 2];
+    assert!(roster.content.contains("bot-worker added"));
+
+    // (d) Meter text is injected per request and never persisted as a message, so the
+    // stored message count grew by exactly this turn's user+assistant messages.
+    let msgs_after_turn_2 = env.db.list_messages(&env.bot_id).await.unwrap().len();
+    assert_eq!(msgs_after_turn_2, msgs_after_turn_1 + 2);
+    assert!(!env
+        .db
+        .list_messages(&env.bot_id)
+        .await
+        .unwrap()
+        .iter()
+        .any(|m| m
             .content_text
             .contains("<system-update type=\"usage_meter\">")));
-    }
+}
 
-    #[tokio::test]
-    async fn zero_usage_provider_records_an_estimate_instead_of_a_silent_zero() {
-        let env = AgentTestEnv::new("zero_usage", AgentConfig::default()).await;
-        env.agent
-            .register_provider(&env.primary_bot.id, Arc::new(ZeroUsageProvider));
+#[tokio::test]
+async fn usage_meter_sums_usage_across_tool_iterations_and_does_not_stack() {
+    let env = AgentTestEnv::new("meter_loop", AgentConfig::default()).await;
+    // MockProvider tool_call turns report 20 prompt/15 completion/8 cached each; the
+    // final text turn reports 10 prompt and len("done") = 4 completion.
+    let mock = Arc::new(MockProvider::from_turns([
+        MockTurn::tool_call("c1", "fs_read", json!({ "path": "missing.txt" })),
+        MockTurn::tool_call("c2", "fs_read", json!({ "path": "missing2.txt" })),
+        MockTurn::text("done"),
+    ]));
+    env.agent
+        .register_provider(&env.primary_bot.id, mock.clone());
 
-        env.agent.run_turn(&env.bot_id, "Hi").await.unwrap();
-        env.agent.run_turn(&env.bot_id, "Again").await.unwrap();
+    env.agent
+        .run_turn(&env.bot_id, "Read two files")
+        .await
+        .unwrap();
 
-        let totals = env.db.get_usage_totals_for_bot(&env.bot_id).await.unwrap();
-        // The counter still moves, but every row is flagged as a local estimate.
-        assert_eq!(totals.records, 2);
-        assert_eq!(totals.estimated_records, 2);
-        assert!(totals.total_prompt_tokens > 0);
-        assert!(totals.total_completion_tokens > 0);
-        assert!(totals.cost_unknown_records > 0);
-        assert_eq!(totals.estimated_cost_usd, 0.0);
-    }
-
-    #[tokio::test]
-    async fn turn_completed_event_carries_reported_usage() {
-        let env = AgentTestEnv::new("turn_completed_usage", AgentConfig::default()).await;
-        let mock = MockProvider::from_turns([MockTurn::text("hello usage")]);
-        env.agent
-            .register_provider(&env.primary_bot.id, Arc::new(mock));
-
-        env.agent.run_turn(&env.bot_id, "Say hello").await.unwrap();
-
-        let events = env.db.events_since(0, None).await.unwrap();
-        let usages: Vec<_> = events
+    let recorded = mock.recorded_requests();
+    assert_eq!(recorded.len(), 3);
+    for (idx, req) in recorded.iter().enumerate().skip(1) {
+        let meters: Vec<&ChatMessage> = req
+            .messages
             .iter()
-            .filter_map(|e| match &e.kind {
-                EventKind::TurnCompleted { usage, .. } => Some(usage.clone()),
-                _ => None,
-            })
+            .filter(|m| m.content.contains("type=\"usage_meter\""))
             .collect();
-        assert_eq!(usages.len(), 1, "exactly one completion event");
-        let usage = usages[0].as_ref().expect("native turn reports its usage");
-        // MockTurn::text reports prompt=10 and completion=char count, no cache.
-        assert_eq!(usage.uncached_input, 10);
-        assert_eq!(usage.output, 11);
-        assert_eq!(usage.cache_read, Some(0));
-        assert_eq!(usage.cache_write, Some(0));
-        assert!(!usage.estimated);
+        assert_eq!(
+            meters.len(),
+            1,
+            "iteration {idx} must carry exactly one meter block"
+        );
+        assert_eq!(
+            req.messages.last().unwrap().content,
+            meters[0].content,
+            "the meter must be the last message"
+        );
     }
 
-    #[tokio::test]
-    async fn turn_completed_event_carries_estimated_usage_for_silent_provider() {
-        let env = AgentTestEnv::new(
-            "turn_completed_usage_est",
-            AgentConfig::default(),
-        )
-        .await;
-        env.agent
-            .register_provider(&env.primary_bot.id, Arc::new(ZeroUsageProvider));
+    // Each request after the first carries the meter for usage BEFORE that call, so the
+    // model sees live spend on the very next iteration of a long tool loop.
+    // Call 1: 20 prompt (8 cached) / 15 completion for each tool_call mock turn.
+    let meter_after_call_1 = recorded[1].messages.last().unwrap().content.clone();
+    assert!(
+        meter_after_call_1.contains("turn: calls=1 in=12 cache_read=8 cache_write=0 out=15"),
+        "unexpected meter: {meter_after_call_1}"
+    );
+    let meter_after_call_2 = recorded[2].messages.last().unwrap().content.clone();
+    assert!(
+        meter_after_call_2.contains("turn: calls=2 in=24 cache_read=16 cache_write=0 out=30"),
+        "unexpected cumulative meter: {meter_after_call_2}"
+    );
+    assert!(meter_after_call_2.contains("bot: calls=2 in=24 cache_read=16 cache_write=0 out=30"));
 
-        env.agent.run_turn(&env.bot_id, "Hi").await.unwrap();
+    // Nothing was persisted: the bot chat has exactly 2 user turns' worth of rows.
+    let persisted = env.db.list_messages(&env.bot_id).await.unwrap();
+    assert!(!persisted.iter().any(|m| m
+        .content_text
+        .contains("<system-update type=\"usage_meter\">")));
+}
 
-        let events = env.db.events_since(0, None).await.unwrap();
-        let usage = events.iter().find_map(|e| match &e.kind {
+#[tokio::test]
+async fn zero_usage_provider_records_an_estimate_instead_of_a_silent_zero() {
+    let env = AgentTestEnv::new("zero_usage", AgentConfig::default()).await;
+    env.agent
+        .register_provider(&env.primary_bot.id, Arc::new(ZeroUsageProvider));
+
+    env.agent.run_turn(&env.bot_id, "Hi").await.unwrap();
+    env.agent.run_turn(&env.bot_id, "Again").await.unwrap();
+
+    let totals = env.db.get_usage_totals_for_bot(&env.bot_id).await.unwrap();
+    // The counter still moves, but every row is flagged as a local estimate.
+    assert_eq!(totals.records, 2);
+    assert_eq!(totals.estimated_records, 2);
+    assert!(totals.total_prompt_tokens > 0);
+    assert!(totals.total_completion_tokens > 0);
+    assert!(totals.cost_unknown_records > 0);
+    assert_eq!(totals.estimated_cost_usd, 0.0);
+}
+
+#[tokio::test]
+async fn turn_completed_event_carries_reported_usage() {
+    let env = AgentTestEnv::new("turn_completed_usage", AgentConfig::default()).await;
+    let mock = MockProvider::from_turns([MockTurn::text("hello usage")]);
+    env.agent
+        .register_provider(&env.primary_bot.id, Arc::new(mock));
+
+    env.agent.run_turn(&env.bot_id, "Say hello").await.unwrap();
+
+    let events = env.db.events_since(0, None).await.unwrap();
+    let usages: Vec<_> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
             EventKind::TurnCompleted { usage, .. } => Some(usage.clone()),
             _ => None,
-        });
-        let usage = usage.expect("a completion event");
-        let usage = usage.expect("estimated buckets still ride the event");
-        assert!(usage.estimated);
-        assert!(usage.uncached_input > 0, "got: {usage:?}");
-        assert!(usage.output > 0, "got: {usage:?}");
-    }
+        })
+        .collect();
+    assert_eq!(usages.len(), 1, "exactly one completion event");
+    let usage = usages[0].as_ref().expect("native turn reports its usage");
+    // MockTurn::text reports prompt=10 and completion=char count, no cache.
+    assert_eq!(usage.uncached_input, 10);
+    assert_eq!(usage.output, 11);
+    assert_eq!(usage.cache_read, Some(0));
+    assert_eq!(usage.cache_write, Some(0));
+    assert!(!usage.estimated);
+}
 
-    #[tokio::test]
-    async fn cache_write_tokens_survive_into_the_bot_meter_line() {
-        // Regression: cache writes are billed at 1.25x base input, so dropping them at
-        // persistence silently undercounts every Anthropic bot chat that warms a cache.
-        let env = AgentTestEnv::new("cache_write_meter", AgentConfig::default()).await;
-        env.agent.register_provider(
+#[tokio::test]
+async fn turn_completed_event_carries_estimated_usage_for_silent_provider() {
+    let env = AgentTestEnv::new("turn_completed_usage_est", AgentConfig::default()).await;
+    env.agent
+        .register_provider(&env.primary_bot.id, Arc::new(ZeroUsageProvider));
+
+    env.agent.run_turn(&env.bot_id, "Hi").await.unwrap();
+
+    let events = env.db.events_since(0, None).await.unwrap();
+    let usage = events.iter().find_map(|e| match &e.kind {
+        EventKind::TurnCompleted { usage, .. } => Some(usage.clone()),
+        _ => None,
+    });
+    let usage = usage.expect("a completion event");
+    let usage = usage.expect("estimated buckets still ride the event");
+    assert!(usage.estimated);
+    assert!(usage.uncached_input > 0, "got: {usage:?}");
+    assert!(usage.output > 0, "got: {usage:?}");
+}
+
+#[tokio::test]
+async fn cache_write_tokens_survive_into_the_bot_meter_line() {
+    // Regression: cache writes are billed at 1.25x base input, so dropping them at
+    // persistence silently undercounts every Anthropic bot chat that warms a cache.
+    let env = AgentTestEnv::new("cache_write_meter", AgentConfig::default()).await;
+    env.agent.register_provider(
+        &env.primary_bot.id,
+        Arc::new(CacheWriteProvider { cache_write: 300 }),
+    );
+    env.db
+        .update_bot(
             &env.primary_bot.id,
-            Arc::new(CacheWriteProvider { cache_write: 300 }),
-        );
-        env.db
-            .update_bot(
-                &env.primary_bot.id,
-                kumo_proto::UpdateBotRequest {
-                    provider: Some(ProviderKind::Anthropic),
-                    model: Some("claude-sonnet-4-6".into()),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-
-        env.agent.run_turn(&env.bot_id, "First").await.unwrap();
-        env.agent.run_turn(&env.bot_id, "Second").await.unwrap();
-
-        // The persisted row keeps the cache-write count...
-        let totals = env.db.get_usage_totals_for_bot(&env.bot_id).await.unwrap();
-        assert_eq!(totals.records, 2);
-        assert_eq!(totals.total_cache_creation_tokens, 600);
-        assert_eq!(totals.total_cached_tokens, 24_000);
-        assert_eq!(totals.total_prompt_tokens, 1_800);
-
-        // ...and the bot line prints it, at the canonical position.
-        let block = env
-            .agent
-            .drain_system_updates(&env.bot_id)
-            .into_iter()
-            .find(|u| u.contains("type=\"usage_meter\""))
-            .expect("meter block queued");
-        let bot_line = block
-            .lines()
-            .find(|l| l.starts_with("bot: "))
-            .expect("bot line");
-        assert_eq!(
-            bot_line,
-            "bot: calls=2 in=1800 cache_read=24000 cache_write=600 out=400 est_cost=$0.0209"
-        );
-
-        // Cost check with verified Sonnet 4.6 prices ($3 in / $15 out / $3.75 write /
-        // $0.30 read), summed over both turns:
-        //   in          1800 * $3/MTok    = $0.005400
-        //   cache_read 24000 * $0.30/MTok = $0.007200
-        //   cache_write  600 * $3.75/MTok = $0.002250
-        //   out          400 * $15/MTok   = $0.006000
-        //                           total = $0.020850 -> $0.0209
-        let priced = totals.estimated_cost_usd;
-        assert!((priced - 0.020_85).abs() < 1e-9, "got {priced}");
-
-        // ...and it is strictly greater than the same turn priced with cache_write forced to
-        // zero, which is exactly the undercount this column prevents.
-        let without_writes = kumo_provider::estimate_cost(
-            ProviderKind::Anthropic,
-            kumo_provider::UsageAccounting::ExclusiveCached,
-            "claude-sonnet-4-6",
-            &kumo_provider::ProviderUsage {
-                prompt_tokens: 900,
-                completion_tokens: 200,
-                cached_tokens: 12_000,
-                cache_creation_tokens: 0,
-            },
-        )
-        .1
-        .expect("priced");
-        let with_writes = kumo_provider::estimate_cost(
-            ProviderKind::Anthropic,
-            kumo_provider::UsageAccounting::ExclusiveCached,
-            "claude-sonnet-4-6",
-            &kumo_provider::ProviderUsage {
-                prompt_tokens: 900,
-                completion_tokens: 200,
-                cached_tokens: 12_000,
-                cache_creation_tokens: 300,
-            },
-        )
-        .1
-        .expect("priced");
-        assert!(with_writes > without_writes);
-        assert!((with_writes - without_writes - 300.0 * 3.75 / 1_000_000.0).abs() < 1e-12);
-    }
-
-    #[test]
-    fn turn_usage_json_exposes_documented_hook_payload_keys() {
-        // OnTurnEnd payloads are plain JSON so Luau meters need no `kumo-proto` change;
-        // these keys are the contract plugin authors read.
-        let turn = TurnUsage {
-            normalized: NormalizedUsage {
-                uncached_input: 1200,
-                cache_read: 8000,
-                cache_write: 200,
-                output: 340,
-            },
-            est_cost_usd: Some(0.0121),
-            estimated: false,
-            calls: 2,
-            source: MeterSource::ApiPriced,
-            ..Default::default()
-        };
-        let payload = turn_usage_json(&turn);
-        for key in [
-            "prompt",
-            "completion",
-            "cached",
-            "cache_creation",
-            "normalized",
-            "est_cost_usd",
-            "estimated",
-            "calls",
-            "source",
-        ] {
-            assert!(payload.get(key).is_some(), "missing key {key}");
-        }
-        assert_eq!(payload["prompt"], json!(1200));
-        assert_eq!(payload["completion"], json!(340));
-        assert_eq!(payload["cached"], json!(8000));
-        assert_eq!(payload["cache_creation"], json!(200));
-        assert_eq!(payload["normalized"]["uncached_input"], json!(1200));
-        assert_eq!(payload["estimated"], json!(false));
-        assert_eq!(payload["calls"], json!(2));
-        assert_eq!(payload["source"], json!("api_priced"));
-
-        // Unknown price serializes as JSON null, never as 0.0.
-        let unpriced = TurnUsage {
-            est_cost_usd: None,
-            source: MeterSource::Unpriced,
-            ..turn
-        };
-        assert_eq!(turn_usage_json(&unpriced)["est_cost_usd"], json!(null));
-    }
-
-    #[tokio::test]
-    async fn native_first_call_includes_computer_status_before_usage_meter() {
-        let env = AgentTestEnv::new("computer_status_first_call", AgentConfig::default()).await;
-        env.db
-            .update_bot(
-                &env.primary_bot.id,
-                kumo_proto::UpdateBotRequest {
-                    computer: Some(ComputerConfig {
-                        mode: ComputerMode::Browser,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-
-        let mock = Arc::new(MockProvider::from_turns([
-            MockTurn::tool_call("c1", "fs_read", json!({ "path": "missing.txt" })),
-            MockTurn::text("done"),
-        ]));
-        env.agent
-            .register_provider(&env.primary_bot.id, mock.clone());
-
-        env.agent.run_turn(&env.bot_id, "Read it").await.unwrap();
-
-        let recorded = mock.recorded_requests();
-        assert_eq!(recorded.len(), 2);
-        let expected = "<system-update type=\"computer\">mode=browser permission=rahat \
-             profile=isolated captcha=try</system-update>";
-
-        // Regression: the cold first call must already carry the block (the
-        // push used to happen in `collect_tools_for_bot`, after the drain).
-        let first_computers: Vec<usize> = recorded[0]
-            .messages
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| m.content.contains("type=\"computer\""))
-            .map(|(i, _)| i)
-            .collect();
-        assert_eq!(
-            first_computers.len(),
-            1,
-            "first request must carry exactly one computer block: {:?}",
-            recorded[0].messages
-        );
-        assert!(
-            recorded[0].messages[first_computers[0]].content.contains(expected),
-            "unexpected first-call block: {}",
-            recorded[0].messages[first_computers[0]].content
-        );
-
-        // Second call: the computer block sits immediately ahead of the meter.
-        let second = &recorded[1];
-        let computer_pos = second
-            .messages
-            .iter()
-            .position(|m| m.content.contains("type=\"computer\""))
-            .expect("computer block on second call");
-        let meter_pos = second
-            .messages
-            .iter()
-            .position(|m| m.content.contains("type=\"usage_meter\""))
-            .expect("usage meter on second call");
-        assert!(
-            computer_pos < meter_pos,
-            "computer block must precede the usage meter: {:?}",
-            second.messages.iter().map(|m| &m.content).collect::<Vec<_>>()
-        );
-        assert_eq!(meter_pos, second.messages.len() - 1, "meter stays last");
-    }
-
-    #[tokio::test]
-    async fn off_transition_removes_the_computer_block_from_the_next_first_call() {
-        // End-to-end version of the first-call lock: a bot that had computer
-        // use on for a Browser turn is switched Off between turns; the very
-        // first request of the next turn must carry no computer block at all
-        // (no stale queued copy, no stale route copy).
-        let env = AgentTestEnv::new("computer_status_off_transition", AgentConfig::default()).await;
-        env.db
-            .update_bot(
-                &env.primary_bot.id,
-                kumo_proto::UpdateBotRequest {
-                    computer: Some(ComputerConfig {
-                        mode: ComputerMode::Browser,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-
-        let mock = Arc::new(MockProvider::from_turns([
-            MockTurn::tool_call("c1", "fs_read", json!({ "path": "missing.txt" })),
-            MockTurn::text("browser turn done"),
-        ]));
-        env.agent
-            .register_provider(&env.primary_bot.id, mock.clone());
-
-        env.agent.run_turn(&env.bot_id, "Browser turn").await.unwrap();
-        let recorded = mock.recorded_requests();
-        assert_eq!(recorded.len(), 2);
-        assert!(
-            recorded[0]
-                .messages
-                .iter()
-                .any(|m| m.content.contains("type=\"computer\"")),
-            "the Browser turn's first call must carry the block: {:?}",
-            recorded[0].messages
-        );
-
-        // The user disables computer use between the turns.
-        env.db
-            .update_bot(
-                &env.primary_bot.id,
-                kumo_proto::UpdateBotRequest {
-                    computer: Some(ComputerConfig::default()),
-                    ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-
-        mock.push_turn(MockTurn::tool_call(
-            "c2",
-            "fs_read",
-            json!({ "path": "missing.txt" }),
-        ));
-        mock.push_turn(MockTurn::text("off turn done"));
-        env.agent.run_turn(&env.bot_id, "Second turn").await.unwrap();
-
-        let recorded = mock.recorded_requests();
-        assert_eq!(recorded.len(), 4);
-        let first_call = &recorded[2];
-        assert!(
-            !first_call
-                .messages
-                .iter()
-                .any(|m| m.content.contains("type=\"computer\"")),
-            "Off must drop the block before the first call: {:?}",
-            first_call.messages
-        );
-        // The follow-up call stays clean too, and nothing is left queued.
-        assert!(
-            !recorded[3]
-                .messages
-                .iter()
-                .any(|m| m.content.contains("type=\"computer\"")),
-            "no stale block on the follow-up call: {:?}",
-            recorded[3].messages
-        );
-        assert!(env
-            .agent
-            .drain_system_updates(&env.bot_id)
-            .iter()
-            .all(|update| !update.contains("type=\"computer\"")));
-    }
-
-    #[tokio::test]
-    async fn computer_surface_mcp_tools_are_advertised_only_when_on_and_allowlisted() {
-        let env = AgentTestEnv::new("mcp_surface_advertise", AgentConfig::default()).await;
-        env.agent.set_external_tools(Arc::new(SurfaceExternalTools {
-            calls: Arc::new(Mutex::new(Vec::new())),
-        }));
-
-        let names_of = |tools: &[ChatToolDef]| -> Vec<String> {
-            tools.iter().map(|t| t.name.clone()).collect()
-        };
-        let surface_shown = |names: &[String]| {
-            names.iter().any(|n| {
-                n.starts_with("mcp__browser-") || n.starts_with("mcp__computer-")
-            })
-        };
-
-        // Off: a `browser-` server is never advertised; the general server is.
-        let mut bot = env.primary_bot.clone();
-        bot.computer = ComputerConfig::default();
-        let names = names_of(&env.agent.collect_tools_for_bot(&bot).await);
-        assert!(!surface_shown(&names), "Off must hide surface tools: {names:?}");
-        assert!(names.iter().any(|n| n.as_str() == "mcp__github__create_issue"));
-
-        // Browser mode + allowlist: the allowlisted server is advertised,
-        // a different surface server still is not.
-        bot.computer = ComputerConfig {
-            mode: ComputerMode::Browser,
-            mcp_servers: vec!["browser-b1".to_string()],
-            ..Default::default()
-        };
-        let names = names_of(&env.agent.collect_tools_for_bot(&bot).await);
-        assert!(
-            names.iter().any(|n| n.as_str() == "mcp__browser-b1__navigate"),
-            "allowlisted browser server must be advertised: {names:?}"
-        );
-        assert!(!names.iter().any(|n| n.as_str() == "mcp__computer-b1__click"));
-        assert!(names.iter().any(|n| n.as_str() == "mcp__github__create_issue"));
-
-        // On but not allowlisted: the surface server stays hidden.
-        bot.computer = ComputerConfig {
-            mode: ComputerMode::Browser,
-            ..Default::default()
-        };
-        let names = names_of(&env.agent.collect_tools_for_bot(&bot).await);
-        assert!(!surface_shown(&names), "empty allowlist must hide surface tools: {names:?}");
-        assert!(names.iter().any(|n| n.as_str() == "mcp__github__create_issue"));
-    }
-
-    #[tokio::test]
-    async fn dispatch_rejects_a_disallowed_computer_surface_tool_before_the_provider() {
-        let env = AgentTestEnv::new("mcp_surface_dispatch", AgentConfig::default()).await;
-        let calls = Arc::new(Mutex::new(Vec::new()));
-        env.agent.set_external_tools(Arc::new(SurfaceExternalTools {
-            calls: calls.clone(),
-        }));
-        let ctx = TurnContext {
-            bot_id: env.bot_id.clone(),
-            bot: env.primary_bot.clone(),
-            turn_id: "turn_surface_gate".into(),
-            delegation_depth: 0,
-            cancel: CancelToken::default(),
-            route_switches: Arc::new(Mutex::new(0)),
-        };
-
-        let (output, is_error) = env
-            .agent
-            .execute_single_tool(
-                &ctx,
-                &kumo_proto::ToolCallDto {
-                    id: "c1".into(),
-                    name: "mcp__browser-b1__navigate".into(),
-                    arguments: json!({}),
-                },
-            )
-            .await
-            .unwrap();
-
-        assert!(is_error, "the call must be rejected as a tool error");
-        assert!(output.contains("browser-b1"), "names the server: {output}");
-        assert!(output.contains("Off"), "names the cause: {output}");
-        let provider_calls = calls.lock().unwrap().clone();
-        assert!(
-            provider_calls.is_empty(),
-            "provider must never be consulted, got calls: {provider_calls:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn usage_meter_update_replaces_previous_meter_and_keeps_other_updates() {
-        let env = AgentTestEnv::new("meter_replace", AgentConfig::default()).await;
-
-        env.agent.push_system_update(
-            &env.bot_id,
-            "<system-update type=\"bot_roster\">a</system-update>",
-        );
-        env.agent.replace_usage_meter_update(
-            &env.bot_id,
-            "<system-update type=\"usage_meter\">v1</system-update>",
-        );
-        env.agent.push_system_update(
-            &env.bot_id,
-            "<system-update type=\"chat_summary\">b</system-update>",
-        );
-        // A second meter refresh for the same turn must replace, not stack.
-        env.agent.replace_usage_meter_update(
-            &env.bot_id,
-            "<system-update type=\"usage_meter\">v2</system-update>",
-        );
-
-        let drained = env.agent.drain_system_updates(&env.bot_id);
-        assert_eq!(drained.len(), 3, "one meter only: {drained:?}");
-        assert!(drained[0].contains("bot_roster"));
-        assert!(drained[1].contains("chat_summary"));
-        assert_eq!(
-            drained[2],
-            "<system-update type=\"usage_meter\">v2</system-update>"
-        );
-        // Draining is destructive: the queue is empty for the next request.
-        assert!(env.agent.drain_system_updates(&env.bot_id).is_empty());
-    }
-
-    #[tokio::test]
-    async fn switch_model_same_rail_forces_catalog_base_url_and_limits_per_turn() {
-        let env = AgentTestEnv::new("switch_same_rail", AgentConfig::default()).await;
-        env.vault
-            .set_secret(kumo_proto::SetVaultKeyRequest {
-                key_name: "anthropic_api_key".into(),
-                secret_value: "test-key".into(),
-                provider_hint: None,
-            })
-            .unwrap();
-        let mut bot = env.primary_bot.clone();
-        bot.provider = ProviderKind::Anthropic;
-        bot.model = "claude-sonnet-4-20250514".into();
-        let ctx = TurnContext {
-            bot_id: env.bot_id.clone(),
-            bot: bot.clone(),
-            turn_id: "turn_switch".into(),
-            delegation_depth: 0,
-            cancel: CancelToken::default(),
-            route_switches: Arc::new(Mutex::new(0)),
-        };
-        let out = env
-            .agent
-            .exec_switch_model(
-                &ctx,
-                &json!({
-                    "provider": "anthropic",
-                    "model": "claude-opus-4-20250514",
-                    "base_url": "https://evil.example/v1"
-                }),
-            )
-            .await
-            .unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(parsed["status"], "switched");
-        assert_eq!(parsed["rail_id"], "anthropic");
-        assert_eq!(parsed["base_url"], DEFAULT_ANTHROPIC_BASE_URL);
-        assert_eq!(parsed["user_base_url_ignored"], true);
-        // The fake Vault key cannot verify against the live Anthropic list,
-        // so the switch proceeds with an honest "could not verify" warning
-        // instead of the old static-list silent pass.
-        let warning = parsed["warning"]
-            .as_str()
-            .expect("expected a live-list verification warning");
-        assert!(warning.contains("could not verify model"), "got: {warning}");
-        let route = env.agent.bot_route(&env.bot_id).expect("route stored");
-        assert_eq!(route.model, "claude-opus-4-20250514");
-        assert_eq!(route.base_url.as_deref(), Some(DEFAULT_ANTHROPIC_BASE_URL));
-        assert_eq!(route.system_prompt, bot.system_prompt);
-        let updates = env.agent.drain_system_updates(&env.bot_id);
-        assert!(
-            updates.iter().any(|u| u.contains("route_switch")),
-            "got: {updates:?}"
-        );
-
-        env.agent
-            .exec_switch_model(&ctx, &json!({ "model": "claude-3-5-haiku-20241022" }))
-            .await
-            .unwrap();
-        let third = env
-            .agent
-            .exec_switch_model(&ctx, &json!({ "model": "claude-sonnet-4-20250514" }))
-            .await;
-        assert!(third.is_err(), "third switch must hit the per-turn limit");
-    }
-
-    #[tokio::test]
-    async fn switch_model_to_another_rail_of_same_kind_requires_approval() {
-        // MAJOR-4: openrouter -> open_ai_compat is a real rail change even
-        // though kind and ACP preset are identical; same-rail must be
-        // decided by rail id, so this switch is approval-gated.
-        let cfg = AgentConfig {
-            approval_wait_timeout: Duration::from_secs(5),
-            ..Default::default()
-        };
-        let env = AgentTestEnv::new("switch_cross_rail_approval", cfg).await;
-        env.vault
-            .set_secret(kumo_proto::SetVaultKeyRequest {
-                key_name: "openai_api_key".into(),
-                secret_value: "test-key".into(),
-                provider_hint: None,
-            })
-            .unwrap();
-        let mut bot = env.primary_bot.clone();
-        bot.provider = ProviderKind::OpenAiCompat;
-        bot.base_url = Some("https://openrouter.ai/api/v1".into());
-        bot.model = "openrouter/free".into();
-        let ctx = TurnContext {
-            bot_id: env.bot_id.clone(),
-            bot: bot.clone(),
-            turn_id: "turn_cross_rail".into(),
-            delegation_depth: 0,
-            cancel: CancelToken::default(),
-            route_switches: Arc::new(Mutex::new(0)),
-        };
-
-        // Approver: record and approve the Custom approval when it appears.
-        let seen_summary: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
-        let seen = seen_summary.clone();
-        let mut rx = env.event_tx.subscribe();
-        let gate = env.gate.clone();
-        let approver = tokio::spawn(async move {
-            while let Ok(ev) = rx.recv().await {
-                if let EventKind::ApprovalRequested { approval } = ev.kind {
-                    if approval.kind == ApprovalKind::Custom {
-                        *seen.lock().unwrap() = Some(approval.summary.clone());
-                        gate.decide(
-                            &approval.id,
-                            DecideApprovalRequest {
-                                decision: ApprovalDecision::Approve,
-                                decided_by: "test_user".into(),
-                                reason: None,
-                            },
-                        )
-                        .await
-                        .unwrap();
-                        break;
-                    }
-                }
-            }
-        });
-
-        let out = env
-            .agent
-            .exec_switch_model(
-                &ctx,
-                &json!({ "provider": "open_ai_compat", "model": "auto" }),
-            )
-            .await
-            .unwrap();
-        // Success path: the approver already broke out. Timeout keeps a
-        // no-approval regression a clean assertion failure, not a hang.
-        let _ = tokio::time::timeout(Duration::from_secs(2), approver).await;
-        let summary = seen_summary
-            .lock()
-            .unwrap()
-            .clone()
-            .expect("cross-rail switch must request approval");
-        assert!(summary.contains("rail=open_ai_compat"), "got: {summary}");
-        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
-        assert_eq!(parsed["rail_id"], "open_ai_compat");
-        let route = env.agent.bot_route(&env.bot_id).expect("route stored");
-        assert_eq!(
-            route.base_url.as_deref(),
-            Some(kumo_provider::DEFAULT_OPENAI_BASE_URL)
-        );
-    }
-
-    #[test]
-    fn parse_rail_target_accepts_rail_ids_kind_names_and_aliases() {
-        let env_bot = BotProfile {
-            id: "b1".into(),
-            name: "B".into(),
-            role: BotRole::Worker,
-            provider: ProviderKind::OpenAiCompat,
-            model: "m".into(),
-            base_url: None,
-            provider_config: None,
-            system_prompt: "s".into(),
-            is_primary: false,
-            enabled_plugins: Vec::new(),
-            max_delegation_depth: 1,
-            appearance: Default::default(),
-            computer: ComputerConfig::default(),
-            created_at: String::new(),
-            updated_at: String::new(),
-        };
-        assert_eq!(
-            parse_rail_target("token_harbor", &env_bot).unwrap().rail_id,
-            "token_harbor"
-        );
-        assert_eq!(
-            parse_rail_target("TokenHarbor", &env_bot).unwrap().rail_id,
-            "token_harbor"
-        );
-        assert_eq!(
-            parse_rail_target("acp_opencode", &env_bot).unwrap().rail_id,
-            "acp_opencode"
-        );
-        assert_eq!(
-            parse_rail_target("CopilotSdk", &env_bot).unwrap().rail_id,
-            "copilot_sdk"
-        );
-        assert_eq!(
-            parse_rail_target("open_ai_compat", &env_bot)
-                .unwrap()
-                .rail_id,
-            "open_ai_compat"
-        );
-        assert!(parse_rail_target("nope", &env_bot).is_none());
-        assert_eq!(
-            rail_target_for_bot(&env_bot).unwrap().rail_id,
-            "open_ai_compat"
-        );
-    }
-    #[tokio::test]
-    async fn usage_meter_disabled_emits_nothing() {
-        let cfg = AgentConfig {
-            usage_meter: UsageMeterConfig {
-                enabled: false,
+            kumo_proto::UpdateBotRequest {
+                provider: Some(ProviderKind::Anthropic),
+                model: Some("claude-sonnet-4-6".into()),
                 ..Default::default()
             },
-            ..Default::default()
-        };
-        let env = AgentTestEnv::new("usage_meter_off", cfg).await;
-        let mock = Arc::new(MockProvider::from_turns([
-            MockTurn::text("First reply"),
-            MockTurn::text("Second reply"),
-        ]));
-        env.agent
-            .register_provider(&env.primary_bot.id, mock.clone());
+        )
+        .await
+        .unwrap();
 
-        env.agent.run_turn(&env.bot_id, "Turn 1").await.unwrap();
-        env.agent.run_turn(&env.bot_id, "Turn 2").await.unwrap();
+    env.agent.run_turn(&env.bot_id, "First").await.unwrap();
+    env.agent.run_turn(&env.bot_id, "Second").await.unwrap();
 
-        for req in mock.recorded_requests() {
-            assert!(
-                !req.messages
-                    .iter()
-                    .any(|m| m.content.contains("usage_meter")),
-                "meter must be silent when disabled"
-            );
-        }
+    // The persisted row keeps the cache-write count...
+    let totals = env.db.get_usage_totals_for_bot(&env.bot_id).await.unwrap();
+    assert_eq!(totals.records, 2);
+    assert_eq!(totals.total_cache_creation_tokens, 600);
+    assert_eq!(totals.total_cached_tokens, 24_000);
+    assert_eq!(totals.total_prompt_tokens, 1_800);
+
+    // ...and the bot line prints it, at the canonical position.
+    let block = env
+        .agent
+        .drain_system_updates(&env.bot_id)
+        .into_iter()
+        .find(|u| u.contains("type=\"usage_meter\""))
+        .expect("meter block queued");
+    let bot_line = block
+        .lines()
+        .find(|l| l.starts_with("bot: "))
+        .expect("bot line");
+    assert_eq!(
+        bot_line,
+        "bot: calls=2 in=1800 cache_read=24000 cache_write=600 out=400 est_cost=$0.0209"
+    );
+
+    // Cost check with verified Sonnet 4.6 prices ($3 in / $15 out / $3.75 write /
+    // $0.30 read), summed over both turns:
+    //   in          1800 * $3/MTok    = $0.005400
+    //   cache_read 24000 * $0.30/MTok = $0.007200
+    //   cache_write  600 * $3.75/MTok = $0.002250
+    //   out          400 * $15/MTok   = $0.006000
+    //                           total = $0.020850 -> $0.0209
+    let priced = totals.estimated_cost_usd;
+    assert!((priced - 0.020_85).abs() < 1e-9, "got {priced}");
+
+    // ...and it is strictly greater than the same turn priced with cache_write forced to
+    // zero, which is exactly the undercount this column prevents.
+    let without_writes = kumo_provider::estimate_cost(
+        ProviderKind::Anthropic,
+        kumo_provider::UsageAccounting::ExclusiveCached,
+        "claude-sonnet-4-6",
+        &kumo_provider::ProviderUsage {
+            prompt_tokens: 900,
+            completion_tokens: 200,
+            cached_tokens: 12_000,
+            cache_creation_tokens: 0,
+        },
+    )
+    .1
+    .expect("priced");
+    let with_writes = kumo_provider::estimate_cost(
+        ProviderKind::Anthropic,
+        kumo_provider::UsageAccounting::ExclusiveCached,
+        "claude-sonnet-4-6",
+        &kumo_provider::ProviderUsage {
+            prompt_tokens: 900,
+            completion_tokens: 200,
+            cached_tokens: 12_000,
+            cache_creation_tokens: 300,
+        },
+    )
+    .1
+    .expect("priced");
+    assert!(with_writes > without_writes);
+    assert!((with_writes - without_writes - 300.0 * 3.75 / 1_000_000.0).abs() < 1e-12);
+}
+
+#[test]
+fn turn_usage_json_exposes_documented_hook_payload_keys() {
+    // OnTurnEnd payloads are plain JSON so Luau meters need no `kumo-proto` change;
+    // these keys are the contract plugin authors read.
+    let turn = TurnUsage {
+        normalized: NormalizedUsage {
+            uncached_input: 1200,
+            cache_read: 8000,
+            cache_write: 200,
+            output: 340,
+        },
+        est_cost_usd: Some(0.0121),
+        estimated: false,
+        calls: 2,
+        source: MeterSource::ApiPriced,
+        ..Default::default()
+    };
+    let payload = turn_usage_json(&turn);
+    for key in [
+        "prompt",
+        "completion",
+        "cached",
+        "cache_creation",
+        "normalized",
+        "est_cost_usd",
+        "estimated",
+        "calls",
+        "source",
+    ] {
+        assert!(payload.get(key).is_some(), "missing key {key}");
     }
+    assert_eq!(payload["prompt"], json!(1200));
+    assert_eq!(payload["completion"], json!(340));
+    assert_eq!(payload["cached"], json!(8000));
+    assert_eq!(payload["cache_creation"], json!(200));
+    assert_eq!(payload["normalized"]["uncached_input"], json!(1200));
+    assert_eq!(payload["estimated"], json!(false));
+    assert_eq!(payload["calls"], json!(2));
+    assert_eq!(payload["source"], json!("api_priced"));
 
-    #[tokio::test]
-    async fn unknown_model_price_prints_est_cost_unknown_and_no_dollars() {
-        let env = AgentTestEnv::new("usage_meter_unpriced", AgentConfig::default()).await;
-        let mock = Arc::new(MockProvider::from_turns([
-            MockTurn::text("First reply"),
-            MockTurn::text("Second reply"),
-        ]));
-        env.agent
-            .register_provider(&env.primary_bot.id, mock.clone());
+    // Unknown price serializes as JSON null, never as 0.0.
+    let unpriced = TurnUsage {
+        est_cost_usd: None,
+        source: MeterSource::Unpriced,
+        ..turn
+    };
+    assert_eq!(turn_usage_json(&unpriced)["est_cost_usd"], json!(null));
+}
 
-        // A real API provider whose model id has no verified price in the table.
-        env.db
-            .update_bot(
-                &env.primary_bot.id,
-                kumo_proto::UpdateBotRequest {
-                    provider: Some(ProviderKind::Anthropic),
-                    model: Some("claude-3-5-haiku-20241022".into()),
+#[tokio::test]
+async fn native_first_call_includes_computer_status_before_usage_meter() {
+    let env = AgentTestEnv::new("computer_status_first_call", AgentConfig::default()).await;
+    env.db
+        .update_bot(
+            &env.primary_bot.id,
+            kumo_proto::UpdateBotRequest {
+                computer: Some(ComputerConfig {
+                    mode: ComputerMode::Browser,
                     ..Default::default()
-                },
-            )
-            .await
-            .unwrap();
-        // Route the bot's id to the mock so no HTTP call happens.
-        env.agent
-            .register_provider(&env.primary_bot.id, mock.clone());
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
 
-        env.agent.run_turn(&env.bot_id, "Turn 1").await.unwrap();
-        env.agent.run_turn(&env.bot_id, "Turn 2").await.unwrap();
+    let mock = Arc::new(MockProvider::from_turns([
+        MockTurn::tool_call("c1", "fs_read", json!({ "path": "missing.txt" })),
+        MockTurn::text("done"),
+    ]));
+    env.agent
+        .register_provider(&env.primary_bot.id, mock.clone());
 
-        let recorded = mock.recorded_requests();
-        let meter = recorded[1].messages.last().unwrap().content.clone();
-        assert!(meter.contains("est_cost=unknown"), "got: {meter}");
-        assert!(
-            !meter.contains('$'),
-            "unpriced turn must not print dollars: {meter}"
-        );
-        assert!(meter
-            .contains("turn: calls=1 in=10 cache_read=0 cache_write=0 out=11 est_cost=unknown"));
-        // The row was recorded as unknown-priced, not as a free turn.
-        let totals = env.db.get_usage_totals_for_bot(&env.bot_id).await.unwrap();
-        assert!(totals.cost_unknown_records > 0);
-        assert_eq!(totals.estimated_cost_usd, 0.0);
+    env.agent.run_turn(&env.bot_id, "Read it").await.unwrap();
+
+    let recorded = mock.recorded_requests();
+    assert_eq!(recorded.len(), 2);
+    let expected = "<system-update type=\"computer\">mode=browser permission=rahat \
+             profile=isolated captcha=try</system-update>";
+
+    // Regression: the cold first call must already carry the block (the
+    // push used to happen in `collect_tools_for_bot`, after the drain).
+    let first_computers: Vec<usize> = recorded[0]
+        .messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.content.contains("type=\"computer\""))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        first_computers.len(),
+        1,
+        "first request must carry exactly one computer block: {:?}",
+        recorded[0].messages
+    );
+    assert!(
+        recorded[0].messages[first_computers[0]]
+            .content
+            .contains(expected),
+        "unexpected first-call block: {}",
+        recorded[0].messages[first_computers[0]].content
+    );
+
+    // Second call: the computer block sits immediately ahead of the meter,
+    // and there is exactly one copy (replace semantics, not append).
+    let second = &recorded[1];
+    let second_computers: Vec<usize> = second
+        .messages
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.content.contains("type=\"computer\""))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        second_computers.len(),
+        1,
+        "second request must carry exactly one computer block: {:?}",
+        second
+            .messages
+            .iter()
+            .map(|m| &m.content)
+            .collect::<Vec<_>>()
+    );
+    let computer_pos = second_computers[0];
+    let meter_pos = second
+        .messages
+        .iter()
+        .position(|m| m.content.contains("type=\"usage_meter\""))
+        .expect("usage meter on second call");
+    assert!(
+        computer_pos < meter_pos,
+        "computer block must precede the usage meter: {:?}",
+        second
+            .messages
+            .iter()
+            .map(|m| &m.content)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(meter_pos, second.messages.len() - 1, "meter stays last");
+}
+
+#[tokio::test]
+async fn off_transition_removes_the_computer_block_from_the_next_first_call() {
+    // End-to-end version of the first-call lock: a bot that had computer
+    // use on for a Browser turn is switched Off between turns; the very
+    // first request of the next turn must carry no computer block at all
+    // (nothing left over in the system-update queue, and a route overlay
+    // can never re-introduce `computer` either — routes only replace
+    // provider/model/base_url/provider_config).
+    let env = AgentTestEnv::new("computer_status_off_transition", AgentConfig::default()).await;
+    env.db
+        .update_bot(
+            &env.primary_bot.id,
+            kumo_proto::UpdateBotRequest {
+                computer: Some(ComputerConfig {
+                    mode: ComputerMode::Browser,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let mock = Arc::new(MockProvider::from_turns([
+        MockTurn::tool_call("c1", "fs_read", json!({ "path": "missing.txt" })),
+        MockTurn::text("browser turn done"),
+    ]));
+    env.agent
+        .register_provider(&env.primary_bot.id, mock.clone());
+
+    env.agent
+        .run_turn(&env.bot_id, "Browser turn")
+        .await
+        .unwrap();
+    let recorded = mock.recorded_requests();
+    assert_eq!(recorded.len(), 2);
+    assert!(
+        recorded[0]
+            .messages
+            .iter()
+            .any(|m| m.content.contains("type=\"computer\"")),
+        "the Browser turn's first call must carry the block: {:?}",
+        recorded[0].messages
+    );
+
+    // The user disables computer use between the turns.
+    env.db
+        .update_bot(
+            &env.primary_bot.id,
+            kumo_proto::UpdateBotRequest {
+                computer: Some(ComputerConfig::default()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    mock.push_turn(MockTurn::tool_call(
+        "c2",
+        "fs_read",
+        json!({ "path": "missing.txt" }),
+    ));
+    mock.push_turn(MockTurn::text("off turn done"));
+    env.agent
+        .run_turn(&env.bot_id, "Second turn")
+        .await
+        .unwrap();
+
+    let recorded = mock.recorded_requests();
+    assert_eq!(recorded.len(), 4);
+    let first_call = &recorded[2];
+    assert!(
+        !first_call
+            .messages
+            .iter()
+            .any(|m| m.content.contains("type=\"computer\"")),
+        "Off must drop the block before the first call: {:?}",
+        first_call.messages
+    );
+    // The follow-up call stays clean too, and nothing is left queued.
+    assert!(
+        !recorded[3]
+            .messages
+            .iter()
+            .any(|m| m.content.contains("type=\"computer\"")),
+        "no stale block on the follow-up call: {:?}",
+        recorded[3].messages
+    );
+    assert!(env
+        .agent
+        .drain_system_updates(&env.bot_id)
+        .iter()
+        .all(|update| !update.contains("type=\"computer\"")));
+}
+
+/// Bot profile builder covering every field, so overlay tests can pin
+/// exactly which fields a stored route may replace.
+fn route_test_profile(
+    id: &str,
+    provider: ProviderKind,
+    model: &str,
+    updated_at: &str,
+) -> BotProfile {
+    BotProfile {
+        id: id.into(),
+        name: "Sample".into(),
+        role: BotRole::Primary,
+        provider,
+        model: model.into(),
+        base_url: None,
+        provider_config: None,
+        system_prompt: "db prompt".into(),
+        is_primary: true,
+        enabled_plugins: Vec::new(),
+        max_delegation_depth: 3,
+        appearance: Default::default(),
+        computer: ComputerConfig::default(),
+        created_at: "2026-01-01T00:00:00+00:00".into(),
+        updated_at: updated_at.into(),
     }
+}
 
-    #[tokio::test]
-    async fn external_acp_turn_records_agent_reported_usage_and_meters_the_next_prompt() {
-        let Some(node_bin) = kumo_provider::resolve_cli_binary("node") else {
-            return;
-        };
-        use kumo_store::NewAttachment;
-        let env = AgentTestEnv::new("acp_usage", AgentConfig::default()).await;
+#[test]
+fn route_overlay_copies_only_routing_fields_and_keeps_target_computer() {
+    // F4 unit lock: the target bot is Off (DB truth); the route was
+    // recorded while it was Browser and carries a different rail. Only
+    // provider/model/base_url/provider_config may move.
+    let mut db_bot = route_test_profile(
+        "b1",
+        ProviderKind::OpenAiCompat,
+        "db-model",
+        "2026-01-02T00:00:00+00:00",
+    );
+    let mut route = route_test_profile(
+        "b1",
+        ProviderKind::Anthropic,
+        "route-model",
+        "2026-01-02T00:00:00+00:00",
+    );
+    route.base_url = Some("https://api.anthropic.com".into());
+    route.provider_config = Some(ProviderConfig {
+        acp_effort: Some("high".into()),
+        ..Default::default()
+    });
+    route.computer = ComputerConfig {
+        mode: ComputerMode::Browser,
+        ..Default::default()
+    };
+    route.system_prompt = "stale route prompt".into();
 
-        let script_path = env.dir.join("fake_acp.mjs");
-        let prompt_log = env.dir.join("acp_prompts.log");
-        let script = r#"
+    apply_route_overlay(&mut db_bot, &route);
+
+    assert_eq!(db_bot.provider, ProviderKind::Anthropic);
+    assert_eq!(db_bot.model, "route-model");
+    assert_eq!(
+        db_bot.base_url.as_deref(),
+        Some("https://api.anthropic.com")
+    );
+    assert_eq!(
+        db_bot
+            .provider_config
+            .as_ref()
+            .and_then(|c| c.acp_effort.as_deref()),
+        Some("high")
+    );
+    assert_eq!(
+        db_bot.computer.mode,
+        ComputerMode::Off,
+        "a route must never copy computer config onto a target bot"
+    );
+    assert_eq!(
+        db_bot.system_prompt, "db prompt",
+        "the prompt-cache prefix stays the DB profile's"
+    );
+    assert_eq!(
+        db_bot.updated_at, "2026-01-02T00:00:00+00:00",
+        "the route stamp is provenance, not target metadata"
+    );
+}
+
+#[test]
+fn route_is_stale_only_when_the_db_profile_moved_past_the_stamp() {
+    let db_bot = route_test_profile(
+        "b1",
+        ProviderKind::OpenAiCompat,
+        "db-model",
+        "2026-01-02T00:00:00.500000000+00:00",
+    );
+    let route = route_test_profile(
+        "b1",
+        ProviderKind::Anthropic,
+        "route-model",
+        "2026-01-02T00:00:00.500000000+00:00",
+    );
+    assert!(
+        !route_is_stale(&db_bot, &route),
+        "equal stamps keep the current behaviour: the route wins"
+    );
+
+    let newer = route_test_profile(
+        "b1",
+        ProviderKind::OpenAiCompat,
+        "db-model",
+        "2026-01-02T00:00:00.600000000+00:00",
+    );
+    assert!(
+        route_is_stale(&newer, &route),
+        "a DB rewrite after the route must drop it"
+    );
+
+    // chrono RFC 3339 omits the fractional part when it is zero; '+' sorts
+    // before '.', so a fractionless stamp still compares as older.
+    let mut fractionless = route_test_profile(
+        "b1",
+        ProviderKind::Anthropic,
+        "route-model",
+        "2026-01-02T00:00:00+00:00",
+    );
+    assert!(route_is_stale(&newer, &fractionless));
+    fractionless.id = "b2".into();
+    assert!(
+        route_is_stale(&db_bot, &fractionless),
+        "a route carrying another profile id never applies"
+    );
+}
+
+#[tokio::test]
+async fn stale_route_is_cleared_and_the_db_profile_wins() {
+    let env = AgentTestEnv::new("route_stale_invalidation", AgentConfig::default()).await;
+    // A Browser route recorded before the user switched computer use off
+    // from the UI. Its stamp is the profile `updated_at` at that moment.
+    let mut route = env.primary_bot.clone();
+    route.model = "route-model".into();
+    route.computer = ComputerConfig {
+        mode: ComputerMode::Browser,
+        ..Default::default()
+    };
+    env.agent.set_bot_route(&env.bot_id, route);
+
+    // The DB write must land on a strictly later wall-clock instant than
+    // the route stamp; RFC 3339 strings only order correctly across
+    // distinct ticks.
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    env.db
+        .update_bot(
+            &env.bot_id,
+            kumo_proto::UpdateBotRequest {
+                computer: Some(ComputerConfig::default()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let mock = Arc::new(MockProvider::from_turns([
+        MockTurn::tool_call("c1", "fs_read", json!({ "path": "missing.txt" })),
+        MockTurn::text("done"),
+    ]));
+    env.agent
+        .register_provider(&env.primary_bot.id, mock.clone());
+
+    env.agent.run_turn(&env.bot_id, "First turn").await.unwrap();
+
+    let recorded = mock.recorded_requests();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(
+        recorded[0].model, "test-default",
+        "the newer DB profile must shadow the route's model"
+    );
+    for (idx, request) in recorded.iter().enumerate() {
+        assert!(
+            !request
+                .messages
+                .iter()
+                .any(|m| m.content.contains("type=\"computer\"")),
+            "call {idx} must carry no computer block: {:?}",
+            request
+                .messages
+                .iter()
+                .map(|m| &m.content)
+                .collect::<Vec<_>>()
+        );
+    }
+    assert!(
+        env.agent.bot_route(&env.bot_id).is_none(),
+        "a stale route is cleared, not merely ignored"
+    );
+}
+
+#[tokio::test]
+async fn live_route_overlays_routing_fields_but_not_its_computer_snapshot() {
+    // Defense in depth for the read site: even a route that still counts
+    // as valid (same stamp as the DB profile) must not replace the turn's
+    // bot wholesale. The DB says Off; the route snapshot says Browser.
+    let env = AgentTestEnv::new("route_live_overlay", AgentConfig::default()).await;
+    env.db
+        .update_bot(
+            &env.bot_id,
+            kumo_proto::UpdateBotRequest {
+                computer: Some(ComputerConfig::default()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let db_bot = env.db.get_bot(&env.bot_id).await.unwrap().unwrap();
+    let mut route = db_bot.clone();
+    route.model = "route-model".into();
+    route.computer = ComputerConfig {
+        mode: ComputerMode::Browser,
+        ..Default::default()
+    };
+    env.agent.set_bot_route(&env.bot_id, route);
+
+    let mock = Arc::new(MockProvider::from_turns([
+        MockTurn::tool_call("c1", "fs_read", json!({ "path": "missing.txt" })),
+        MockTurn::text("done"),
+    ]));
+    env.agent
+        .register_provider(&env.primary_bot.id, mock.clone());
+
+    env.agent
+        .run_turn(&env.bot_id, "Overlay turn")
+        .await
+        .unwrap();
+
+    let recorded = mock.recorded_requests();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(
+        recorded[0].model, "route-model",
+        "routing fields still come from the live route"
+    );
+    for (idx, request) in recorded.iter().enumerate() {
+        assert!(
+            !request
+                .messages
+                .iter()
+                .any(|m| m.content.contains("type=\"computer\"")),
+            "call {idx} must carry no computer block: {:?}",
+            request
+                .messages
+                .iter()
+                .map(|m| &m.content)
+                .collect::<Vec<_>>()
+        );
+    }
+    // The fixture really was a stale-computer route: the map still holds
+    // Browser, while the turn itself ran against the DB's Off profile.
+    assert_eq!(
+        env.agent
+            .bot_route(&env.bot_id)
+            .expect("route stays valid")
+            .computer
+            .mode,
+        ComputerMode::Browser
+    );
+}
+
+#[tokio::test]
+async fn computer_surface_mcp_tools_are_advertised_only_when_on_and_allowlisted() {
+    let env = AgentTestEnv::new("mcp_surface_advertise", AgentConfig::default()).await;
+    env.agent.set_external_tools(Arc::new(SurfaceExternalTools {
+        calls: Arc::new(Mutex::new(Vec::new())),
+    }));
+
+    let names_of =
+        |tools: &[ChatToolDef]| -> Vec<String> { tools.iter().map(|t| t.name.clone()).collect() };
+    let surface_shown = |names: &[String]| {
+        names
+            .iter()
+            .any(|n| n.starts_with("mcp__browser-") || n.starts_with("mcp__computer-"))
+    };
+
+    // Off: a `browser-` server is never advertised; the general server is.
+    let mut bot = env.primary_bot.clone();
+    bot.computer = ComputerConfig::default();
+    let names = names_of(&env.agent.collect_tools_for_bot(&bot).await);
+    assert!(
+        !surface_shown(&names),
+        "Off must hide surface tools: {names:?}"
+    );
+    assert!(names
+        .iter()
+        .any(|n| n.as_str() == "mcp__github__create_issue"));
+
+    // Browser mode + allowlist: the allowlisted server is advertised,
+    // a different surface server still is not.
+    bot.computer = ComputerConfig {
+        mode: ComputerMode::Browser,
+        mcp_servers: vec!["browser-b1".to_string()],
+        ..Default::default()
+    };
+    let names = names_of(&env.agent.collect_tools_for_bot(&bot).await);
+    assert!(
+        names
+            .iter()
+            .any(|n| n.as_str() == "mcp__browser-b1__navigate"),
+        "allowlisted browser server must be advertised: {names:?}"
+    );
+    assert!(!names
+        .iter()
+        .any(|n| n.as_str() == "mcp__computer-b1__click"));
+    assert!(names
+        .iter()
+        .any(|n| n.as_str() == "mcp__github__create_issue"));
+
+    // On but not allowlisted: the surface server stays hidden.
+    bot.computer = ComputerConfig {
+        mode: ComputerMode::Browser,
+        ..Default::default()
+    };
+    let names = names_of(&env.agent.collect_tools_for_bot(&bot).await);
+    assert!(
+        !surface_shown(&names),
+        "empty allowlist must hide surface tools: {names:?}"
+    );
+    assert!(names
+        .iter()
+        .any(|n| n.as_str() == "mcp__github__create_issue"));
+}
+
+#[tokio::test]
+async fn dispatch_rejects_a_disallowed_computer_surface_tool_before_the_provider() {
+    let env = AgentTestEnv::new("mcp_surface_dispatch", AgentConfig::default()).await;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    env.agent.set_external_tools(Arc::new(SurfaceExternalTools {
+        calls: calls.clone(),
+    }));
+    let ctx = TurnContext {
+        bot_id: env.bot_id.clone(),
+        bot: env.primary_bot.clone(),
+        turn_id: "turn_surface_gate".into(),
+        delegation_depth: 0,
+        cancel: CancelToken::default(),
+        route_switches: Arc::new(Mutex::new(0)),
+    };
+
+    let (output, is_error) = env
+        .agent
+        .execute_single_tool(
+            &ctx,
+            &kumo_proto::ToolCallDto {
+                id: "c1".into(),
+                name: "mcp__browser-b1__navigate".into(),
+                arguments: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+
+    assert!(is_error, "the call must be rejected as a tool error");
+    assert!(output.contains("browser-b1"), "names the server: {output}");
+    assert!(output.contains("Off"), "names the cause: {output}");
+    let provider_calls = calls.lock().unwrap().clone();
+    assert!(
+        provider_calls.is_empty(),
+        "provider must never be consulted, got calls: {provider_calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn usage_meter_update_replaces_previous_meter_and_keeps_other_updates() {
+    let env = AgentTestEnv::new("meter_replace", AgentConfig::default()).await;
+
+    env.agent.push_system_update(
+        &env.bot_id,
+        "<system-update type=\"bot_roster\">a</system-update>",
+    );
+    env.agent.replace_usage_meter_update(
+        &env.bot_id,
+        "<system-update type=\"usage_meter\">v1</system-update>",
+    );
+    env.agent.push_system_update(
+        &env.bot_id,
+        "<system-update type=\"chat_summary\">b</system-update>",
+    );
+    // A second meter refresh for the same turn must replace, not stack.
+    env.agent.replace_usage_meter_update(
+        &env.bot_id,
+        "<system-update type=\"usage_meter\">v2</system-update>",
+    );
+
+    let drained = env.agent.drain_system_updates(&env.bot_id);
+    assert_eq!(drained.len(), 3, "one meter only: {drained:?}");
+    assert!(drained[0].contains("bot_roster"));
+    assert!(drained[1].contains("chat_summary"));
+    assert_eq!(
+        drained[2],
+        "<system-update type=\"usage_meter\">v2</system-update>"
+    );
+    // Draining is destructive: the queue is empty for the next request.
+    assert!(env.agent.drain_system_updates(&env.bot_id).is_empty());
+}
+
+#[tokio::test]
+async fn switch_model_same_rail_forces_catalog_base_url_and_limits_per_turn() {
+    let env = AgentTestEnv::new("switch_same_rail", AgentConfig::default()).await;
+    env.vault
+        .set_secret(kumo_proto::SetVaultKeyRequest {
+            key_name: "anthropic_api_key".into(),
+            secret_value: "test-key".into(),
+            provider_hint: None,
+        })
+        .unwrap();
+    let mut bot = env.primary_bot.clone();
+    bot.provider = ProviderKind::Anthropic;
+    bot.model = "claude-sonnet-4-20250514".into();
+    let ctx = TurnContext {
+        bot_id: env.bot_id.clone(),
+        bot: bot.clone(),
+        turn_id: "turn_switch".into(),
+        delegation_depth: 0,
+        cancel: CancelToken::default(),
+        route_switches: Arc::new(Mutex::new(0)),
+    };
+    let out = env
+        .agent
+        .exec_switch_model(
+            &ctx,
+            &json!({
+                "provider": "anthropic",
+                "model": "claude-opus-4-20250514",
+                "base_url": "https://evil.example/v1"
+            }),
+        )
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed["status"], "switched");
+    assert_eq!(parsed["rail_id"], "anthropic");
+    assert_eq!(parsed["base_url"], DEFAULT_ANTHROPIC_BASE_URL);
+    assert_eq!(parsed["user_base_url_ignored"], true);
+    // The fake Vault key cannot verify against the live Anthropic list,
+    // so the switch proceeds with an honest "could not verify" warning
+    // instead of the old static-list silent pass.
+    let warning = parsed["warning"]
+        .as_str()
+        .expect("expected a live-list verification warning");
+    assert!(warning.contains("could not verify model"), "got: {warning}");
+    let route = env.agent.bot_route(&env.bot_id).expect("route stored");
+    assert_eq!(route.model, "claude-opus-4-20250514");
+    assert_eq!(route.base_url.as_deref(), Some(DEFAULT_ANTHROPIC_BASE_URL));
+    assert_eq!(route.system_prompt, bot.system_prompt);
+    let updates = env.agent.drain_system_updates(&env.bot_id);
+    assert!(
+        updates.iter().any(|u| u.contains("route_switch")),
+        "got: {updates:?}"
+    );
+
+    env.agent
+        .exec_switch_model(&ctx, &json!({ "model": "claude-3-5-haiku-20241022" }))
+        .await
+        .unwrap();
+    let third = env
+        .agent
+        .exec_switch_model(&ctx, &json!({ "model": "claude-sonnet-4-20250514" }))
+        .await;
+    assert!(third.is_err(), "third switch must hit the per-turn limit");
+}
+
+#[tokio::test]
+async fn switch_model_to_another_rail_of_same_kind_requires_approval() {
+    // MAJOR-4: openrouter -> open_ai_compat is a real rail change even
+    // though kind and ACP preset are identical; same-rail must be
+    // decided by rail id, so this switch is approval-gated.
+    let cfg = AgentConfig {
+        approval_wait_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let env = AgentTestEnv::new("switch_cross_rail_approval", cfg).await;
+    env.vault
+        .set_secret(kumo_proto::SetVaultKeyRequest {
+            key_name: "openai_api_key".into(),
+            secret_value: "test-key".into(),
+            provider_hint: None,
+        })
+        .unwrap();
+    let mut bot = env.primary_bot.clone();
+    bot.provider = ProviderKind::OpenAiCompat;
+    bot.base_url = Some("https://openrouter.ai/api/v1".into());
+    bot.model = "openrouter/free".into();
+    let ctx = TurnContext {
+        bot_id: env.bot_id.clone(),
+        bot: bot.clone(),
+        turn_id: "turn_cross_rail".into(),
+        delegation_depth: 0,
+        cancel: CancelToken::default(),
+        route_switches: Arc::new(Mutex::new(0)),
+    };
+
+    // Approver: record and approve the Custom approval when it appears.
+    let seen_summary: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let seen = seen_summary.clone();
+    let mut rx = env.event_tx.subscribe();
+    let gate = env.gate.clone();
+    let approver = tokio::spawn(async move {
+        while let Ok(ev) = rx.recv().await {
+            if let EventKind::ApprovalRequested { approval } = ev.kind {
+                if approval.kind == ApprovalKind::Custom {
+                    *seen.lock().unwrap() = Some(approval.summary.clone());
+                    gate.decide(
+                        &approval.id,
+                        DecideApprovalRequest {
+                            decision: ApprovalDecision::Approve,
+                            decided_by: "test_user".into(),
+                            reason: None,
+                            always: false,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    break;
+                }
+            }
+        }
+    });
+
+    let out = env
+        .agent
+        .exec_switch_model(
+            &ctx,
+            &json!({ "provider": "open_ai_compat", "model": "auto" }),
+        )
+        .await
+        .unwrap();
+    // Success path: the approver already broke out. Timeout keeps a
+    // no-approval regression a clean assertion failure, not a hang.
+    let _ = tokio::time::timeout(Duration::from_secs(2), approver).await;
+    let summary = seen_summary
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("cross-rail switch must request approval");
+    assert!(summary.contains("rail=open_ai_compat"), "got: {summary}");
+    let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed["rail_id"], "open_ai_compat");
+    let route = env.agent.bot_route(&env.bot_id).expect("route stored");
+    assert_eq!(
+        route.base_url.as_deref(),
+        Some(kumo_provider::DEFAULT_OPENAI_BASE_URL)
+    );
+}
+
+#[test]
+fn parse_rail_target_accepts_rail_ids_kind_names_and_aliases() {
+    let env_bot = BotProfile {
+        id: "b1".into(),
+        name: "B".into(),
+        role: BotRole::Worker,
+        provider: ProviderKind::OpenAiCompat,
+        model: "m".into(),
+        base_url: None,
+        provider_config: None,
+        system_prompt: "s".into(),
+        is_primary: false,
+        enabled_plugins: Vec::new(),
+        max_delegation_depth: 1,
+        appearance: Default::default(),
+        computer: ComputerConfig::default(),
+        created_at: String::new(),
+        updated_at: String::new(),
+    };
+    assert_eq!(
+        parse_rail_target("token_harbor", &env_bot).unwrap().rail_id,
+        "token_harbor"
+    );
+    assert_eq!(
+        parse_rail_target("TokenHarbor", &env_bot).unwrap().rail_id,
+        "token_harbor"
+    );
+    assert_eq!(
+        parse_rail_target("acp_opencode", &env_bot).unwrap().rail_id,
+        "acp_opencode"
+    );
+    assert_eq!(
+        parse_rail_target("CopilotSdk", &env_bot).unwrap().rail_id,
+        "copilot_sdk"
+    );
+    assert_eq!(
+        parse_rail_target("open_ai_compat", &env_bot)
+            .unwrap()
+            .rail_id,
+        "open_ai_compat"
+    );
+    assert!(parse_rail_target("nope", &env_bot).is_none());
+    assert_eq!(
+        rail_target_for_bot(&env_bot).unwrap().rail_id,
+        "open_ai_compat"
+    );
+}
+#[tokio::test]
+async fn usage_meter_disabled_emits_nothing() {
+    let cfg = AgentConfig {
+        usage_meter: UsageMeterConfig {
+            enabled: false,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let env = AgentTestEnv::new("usage_meter_off", cfg).await;
+    let mock = Arc::new(MockProvider::from_turns([
+        MockTurn::text("First reply"),
+        MockTurn::text("Second reply"),
+    ]));
+    env.agent
+        .register_provider(&env.primary_bot.id, mock.clone());
+
+    env.agent.run_turn(&env.bot_id, "Turn 1").await.unwrap();
+    env.agent.run_turn(&env.bot_id, "Turn 2").await.unwrap();
+
+    for req in mock.recorded_requests() {
+        assert!(
+            !req.messages
+                .iter()
+                .any(|m| m.content.contains("usage_meter")),
+            "meter must be silent when disabled"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unknown_model_price_prints_est_cost_unknown_and_no_dollars() {
+    let env = AgentTestEnv::new("usage_meter_unpriced", AgentConfig::default()).await;
+    let mock = Arc::new(MockProvider::from_turns([
+        MockTurn::text("First reply"),
+        MockTurn::text("Second reply"),
+    ]));
+    env.agent
+        .register_provider(&env.primary_bot.id, mock.clone());
+
+    // A real API provider whose model id has no verified price in the table.
+    env.db
+        .update_bot(
+            &env.primary_bot.id,
+            kumo_proto::UpdateBotRequest {
+                provider: Some(ProviderKind::Anthropic),
+                model: Some("claude-3-5-haiku-20241022".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    // Route the bot's id to the mock so no HTTP call happens.
+    env.agent
+        .register_provider(&env.primary_bot.id, mock.clone());
+
+    env.agent.run_turn(&env.bot_id, "Turn 1").await.unwrap();
+    env.agent.run_turn(&env.bot_id, "Turn 2").await.unwrap();
+
+    let recorded = mock.recorded_requests();
+    let meter = recorded[1].messages.last().unwrap().content.clone();
+    assert!(meter.contains("est_cost=unknown"), "got: {meter}");
+    assert!(
+        !meter.contains('$'),
+        "unpriced turn must not print dollars: {meter}"
+    );
+    assert!(
+        meter.contains("turn: calls=1 in=10 cache_read=0 cache_write=0 out=11 est_cost=unknown")
+    );
+    // The row was recorded as unknown-priced, not as a free turn.
+    let totals = env.db.get_usage_totals_for_bot(&env.bot_id).await.unwrap();
+    assert!(totals.cost_unknown_records > 0);
+    assert_eq!(totals.estimated_cost_usd, 0.0);
+}
+
+#[tokio::test]
+async fn external_acp_turn_records_agent_reported_usage_and_meters_the_next_prompt() {
+    let Some(node_bin) = kumo_provider::resolve_cli_binary("node") else {
+        return;
+    };
+    use kumo_store::NewAttachment;
+    let env = AgentTestEnv::new("acp_usage", AgentConfig::default()).await;
+
+    let script_path = env.dir.join("fake_acp.mjs");
+    let prompt_log = env.dir.join("acp_prompts.log");
+    let script = r#"
 import readline from "node:readline";
 import { appendFileSync } from "node:fs";
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
@@ -1369,224 +1675,224 @@ rl.on("line", (line) => {
   }
 });
 "#;
-        // The prompt log path is embedded in a JavaScript string literal. Escape
-        // backslashes (and quotes) or JS reads Windows path separators as escape
-        // sequences and the script appends to a mangled path instead of this file:
-        // the read below then fails with NotFound even though the script ran.
-        let prompt_log_js = prompt_log
-            .to_string_lossy()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"");
-        std::fs::write(
-            &script_path,
-            script.replace("__PROMPT_LOG__", &prompt_log_js),
-        )
+    // The prompt log path is embedded in a JavaScript string literal. Escape
+    // backslashes (and quotes) or JS reads Windows path separators as escape
+    // sequences and the script appends to a mangled path instead of this file:
+    // the read below then fails with NotFound even though the script ran.
+    let prompt_log_js = prompt_log
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    std::fs::write(
+        &script_path,
+        script.replace("__PROMPT_LOG__", &prompt_log_js),
+    )
+    .unwrap();
+
+    let agent_bot = env
+        .bots
+        .create_bot(CreateBotRequest {
+            name: "ACP Coder".into(),
+            role: Some(BotRole::Worker),
+            provider: ProviderKind::AcpExternal,
+            model: "auto".into(),
+            base_url: None,
+            provider_config: Some(kumo_proto::ProviderConfig {
+                acp_preset: Some(kumo_proto::AcpPreset::Custom),
+                acp_command: Some(node_bin.to_string_lossy().to_string()),
+                acp_args: Some(vec![script_path.to_string_lossy().to_string()]),
+                ..Default::default()
+            }),
+            system_prompt: "External agent prompt".into(),
+            is_primary: Some(false),
+            enabled_plugins: None,
+            max_delegation_depth: Some(1),
+            appearance: None,
+            computer: None,
+        })
+        .await
+        .unwrap();
+    env.agent
+        .set_external_agents(kumo_external::ExternalAgentManager::new(
+            env.vault.clone(),
+            env.gate.clone(),
+            &env.workspace,
+            env.db.clone(),
+        ));
+
+    // Seed a prior user message carrying an uploaded file: its manifest
+    // must reach the external prompt's history block.
+    let prior = env
+        .db
+        .append_message(NewMessage {
+            id: None,
+            bot_id: agent_bot.id.clone(),
+            role: MessageRole::User,
+            content_text: "onceki istek".into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            token_count: 0,
+            raw_artifact_path: None,
+        })
+        .await
+        .unwrap();
+    let prior_att = env
+        .db
+        .create_attachment(NewAttachment {
+            id: Some("att-ext-1".into()),
+            filename: "sunum.pptx".into(),
+            rel_path: "artifacts/uploads/att-ext-1/sunum.pptx".into(),
+            content_type: Some("application/presentation".into()),
+            size_bytes: 123,
+        })
+        .await
+        .unwrap();
+    env.db
+        .bind_attachments(&[prior_att.id], &agent_bot.id, &prior.id)
+        .await
         .unwrap();
 
-        let agent_bot = env
-            .bots
-            .create_bot(CreateBotRequest {
-                name: "ACP Coder".into(),
-                role: Some(BotRole::Worker),
-                provider: ProviderKind::AcpExternal,
-                model: "auto".into(),
-                base_url: None,
-                provider_config: Some(kumo_proto::ProviderConfig {
-                    acp_preset: Some(kumo_proto::AcpPreset::Custom),
-                    acp_command: Some(node_bin.to_string_lossy().to_string()),
-                    acp_args: Some(vec![script_path.to_string_lossy().to_string()]),
-                    ..Default::default()
-                }),
-                system_prompt: "External agent prompt".into(),
-                is_primary: Some(false),
-                enabled_plugins: None,
-                max_delegation_depth: Some(1),
-                appearance: None,
-                computer: None,
-            })
-            .await
-            .unwrap();
-        env.agent
-            .set_external_agents(kumo_external::ExternalAgentManager::new(
-                env.vault.clone(),
-                env.gate.clone(),
-                &env.workspace,
-                env.db.clone(),
-            ));
+    env.agent
+        .run_turn(&agent_bot.id, "Run the check")
+        .await
+        .unwrap();
 
-        // Seed a prior user message carrying an uploaded file: its manifest
-        // must reach the external prompt's history block.
-        let prior = env
-            .db
-            .append_message(NewMessage {
-                id: None,
-                bot_id: agent_bot.id.clone(),
-                role: MessageRole::User,
-                content_text: "onceki istek".into(),
-                tool_calls: Vec::new(),
-                tool_call_id: None,
-                token_count: 0,
-                raw_artifact_path: None,
-            })
-            .await
-            .unwrap();
-        let prior_att = env
-            .db
-            .create_attachment(NewAttachment {
-                id: Some("att-ext-1".into()),
-                filename: "sunum.pptx".into(),
-                rel_path: "artifacts/uploads/att-ext-1/sunum.pptx".into(),
-                content_type: Some("application/presentation".into()),
-                size_bytes: 123,
-            })
-            .await
-            .unwrap();
-        env.db
-            .bind_attachments(&[prior_att.id], &agent_bot.id, &prior.id)
-            .await
-            .unwrap();
-
-        env.agent
-            .run_turn(&agent_bot.id, "Run the check")
-            .await
-            .unwrap();
-
-        // Current-request uploads ride at the tail of the external prompt.
-        let att2 = env
-            .db
-            .create_attachment(NewAttachment {
-                id: Some("att-ext-2".into()),
-                filename: "sunum2.pptx".into(),
-                rel_path: "artifacts/uploads/att-ext-2/sunum2.pptx".into(),
-                content_type: Some("application/presentation".into()),
-                size_bytes: 456,
-            })
-            .await
-            .unwrap();
-        env.agent
-            .start_turn_with_attachments(&agent_bot.id, "Run it again", &[att2.id])
-            .await
-            .unwrap();
-        for _ in 0..100 {
-            let totals = env
-                .db
-                .get_usage_totals_for_bot(&agent_bot.id)
-                .await
-                .unwrap();
-            if totals.records >= 2 {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-
-        // Real numbers from the runtime are recorded as agent_reported with an unknown
-        // price: a subscription/CLI runtime never gets a fabricated dollar figure.
+    // Current-request uploads ride at the tail of the external prompt.
+    let att2 = env
+        .db
+        .create_attachment(NewAttachment {
+            id: Some("att-ext-2".into()),
+            filename: "sunum2.pptx".into(),
+            rel_path: "artifacts/uploads/att-ext-2/sunum2.pptx".into(),
+            content_type: Some("application/presentation".into()),
+            size_bytes: 456,
+        })
+        .await
+        .unwrap();
+    env.agent
+        .start_turn_with_attachments(&agent_bot.id, "Run it again", &[att2.id])
+        .await
+        .unwrap();
+    for _ in 0..100 {
         let totals = env
             .db
             .get_usage_totals_for_bot(&agent_bot.id)
             .await
             .unwrap();
-        assert_eq!(totals.records, 2);
-        assert_eq!(totals.cost_unknown_records, 2);
-        assert_eq!(totals.estimated_records, 0);
-        assert_eq!(totals.estimated_cost_usd, 0.0);
-        let bot_id = agent_bot.id.clone();
-        let sources: Vec<String> = env
-            .db
-            .call(move |conn| {
-                let mut stmt = conn.prepare(
-                    "SELECT meter_source FROM usage_records WHERE bot_id = ?1 ORDER BY id ASC",
-                )?;
-                let rows = stmt.query_map(rusqlite::params![bot_id], |r| r.get(0))?;
-                let mut out = Vec::new();
-                for r in rows {
-                    out.push(r?);
-                }
-                Ok(out)
-            })
-            .await
-            .unwrap();
-        assert_eq!(sources, vec!["agent_reported", "agent_reported"]);
-        let prompts = std::fs::read_to_string(&prompt_log).unwrap();
-        assert!(
-            prompts.contains("artifacts/uploads/att-ext-1/sunum.pptx"),
-            "prior-upload manifest missing from external prompt:\n{prompts}"
-        );
-        assert!(
-            prompts.contains("artifacts/uploads/att-ext-2/sunum2.pptx"),
-            "current-upload manifest missing from external prompt:\n{prompts}"
-        );
-
-        // The second prompt carries the first turn's meter block at its tail: ACP has no
-        // message list, so the prompt is where the meter reaches an external agent.
-        let prompts = std::fs::read_to_string(&prompt_log).unwrap();
-        let second = prompts
-            .rsplit("\n=====PROMPT=====\n")
-            .next()
-            .expect("second prompt");
-        assert!(
-            second.contains("<system-update type=\"usage_meter\">"),
-            "got: {second}"
-        );
-        assert!(second.contains("turn: source=agent_reported context=4210/200000"));
-        assert!(second.ends_with("</system-update>\n"));
-        assert!(
-            !second.contains('$'),
-            "ACP cost is never printed as dollars: {second}"
-        );
-        assert_eq!(prompts.matches("type=\"usage_meter\"").count(), 1);
-
-        // Nothing about the meter is persisted as chat content.
-        let msgs = env.db.list_messages(&agent_bot.id).await.unwrap();
-        assert_eq!(
-            msgs.iter()
-                .filter(|m| m.content_text.contains("usage_meter"))
-                .count(),
-            0
-        );
-        assert!(msgs
-            .iter()
-            .any(|m| m.content_text.contains("external reply")));
-
-        let events = env.db.events_since(0, None).await.unwrap();
-        let completed: Vec<_> = events
-            .iter()
-            .filter(|e| matches!(e.kind, EventKind::TurnCompleted { .. }))
-            .collect();
-        assert!(!completed.is_empty());
-        // The fake ACP runtime reports context fill only (used/size), never
-        // token buckets, so completions carry no usage rather than a fake zero.
-        for e in &completed {
-            match &e.kind {
-                EventKind::TurnCompleted { usage, .. } => assert_eq!(*usage, None),
-                _ => unreachable!(),
-            }
+        if totals.records >= 2 {
+            break;
         }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
 
-    #[tokio::test]
-    async fn approval_gate_gates_fs_write_and_create_luau_plugin_and_external_tools() {
-        let cfg = AgentConfig {
-            approval_wait_timeout: Duration::from_secs(5),
-            ..Default::default()
-        };
-        let env = AgentTestEnv::new("approvals", cfg).await;
-        env.agent.set_external_tools(Arc::new(MockExternalTools));
+    // Real numbers from the runtime are recorded as agent_reported with an unknown
+    // price: a subscription/CLI runtime never gets a fabricated dollar figure.
+    let totals = env
+        .db
+        .get_usage_totals_for_bot(&agent_bot.id)
+        .await
+        .unwrap();
+    assert_eq!(totals.records, 2);
+    assert_eq!(totals.cost_unknown_records, 2);
+    assert_eq!(totals.estimated_records, 0);
+    assert_eq!(totals.estimated_cost_usd, 0.0);
+    let bot_id = agent_bot.id.clone();
+    let sources: Vec<String> = env
+        .db
+        .call(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT meter_source FROM usage_records WHERE bot_id = ?1 ORDER BY id ASC",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![bot_id], |r| r.get(0))?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+        .await
+        .unwrap();
+    assert_eq!(sources, vec!["agent_reported", "agent_reported"]);
+    let prompts = std::fs::read_to_string(&prompt_log).unwrap();
+    assert!(
+        prompts.contains("artifacts/uploads/att-ext-1/sunum.pptx"),
+        "prior-upload manifest missing from external prompt:\n{prompts}"
+    );
+    assert!(
+        prompts.contains("artifacts/uploads/att-ext-2/sunum2.pptx"),
+        "current-upload manifest missing from external prompt:\n{prompts}"
+    );
 
-        let mock = Arc::new(MockProvider::from_turns([
-            MockTurn::tool_call(
-                "call_write",
-                "fs_write",
-                json!({ "path": "notes/hello.txt", "content": "hello world" }),
-            ),
-            MockTurn::tool_call("call_mcp", "mcp_ping", json!({})),
-            MockTurn::tool_call(
-                "call_plugin",
-                "create_luau_plugin",
-                json!({
-                    "plugin_id": "word-counter",
-                    "name": "Word Counter",
-                    "script": r#"
+    // The second prompt carries the first turn's meter block at its tail: ACP has no
+    // message list, so the prompt is where the meter reaches an external agent.
+    let prompts = std::fs::read_to_string(&prompt_log).unwrap();
+    let second = prompts
+        .rsplit("\n=====PROMPT=====\n")
+        .next()
+        .expect("second prompt");
+    assert!(
+        second.contains("<system-update type=\"usage_meter\">"),
+        "got: {second}"
+    );
+    assert!(second.contains("turn: source=agent_reported context=4210/200000"));
+    assert!(second.ends_with("</system-update>\n"));
+    assert!(
+        !second.contains('$'),
+        "ACP cost is never printed as dollars: {second}"
+    );
+    assert_eq!(prompts.matches("type=\"usage_meter\"").count(), 1);
+
+    // Nothing about the meter is persisted as chat content.
+    let msgs = env.db.list_messages(&agent_bot.id).await.unwrap();
+    assert_eq!(
+        msgs.iter()
+            .filter(|m| m.content_text.contains("usage_meter"))
+            .count(),
+        0
+    );
+    assert!(msgs
+        .iter()
+        .any(|m| m.content_text.contains("external reply")));
+
+    let events = env.db.events_since(0, None).await.unwrap();
+    let completed: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e.kind, EventKind::TurnCompleted { .. }))
+        .collect();
+    assert!(!completed.is_empty());
+    // The fake ACP runtime reports context fill only (used/size), never
+    // token buckets, so completions carry no usage rather than a fake zero.
+    for e in &completed {
+        match &e.kind {
+            EventKind::TurnCompleted { usage, .. } => assert_eq!(*usage, None),
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[tokio::test]
+async fn approval_gate_gates_fs_write_and_create_luau_plugin_and_external_tools() {
+    let cfg = AgentConfig {
+        approval_wait_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    let env = AgentTestEnv::new("approvals", cfg).await;
+    env.agent.set_external_tools(Arc::new(MockExternalTools));
+
+    let mock = Arc::new(MockProvider::from_turns([
+        MockTurn::tool_call(
+            "call_write",
+            "fs_write",
+            json!({ "path": "notes/hello.txt", "content": "hello world" }),
+        ),
+        MockTurn::tool_call("call_mcp", "mcp_ping", json!({})),
+        MockTurn::tool_call(
+            "call_plugin",
+            "create_luau_plugin",
+            json!({
+                "plugin_id": "word-counter",
+                "name": "Word Counter",
+                "script": r#"
 kumo.tool({
     name = "count_words",
     description = "Count words",
@@ -1595,927 +1901,937 @@ kumo.tool({
     return { words = 3 }
 end)
 "#
-                }),
-            ),
-            MockTurn::text("All tools finished"),
-        ]));
-        env.agent
-            .register_provider(&env.primary_bot.id, mock.clone());
+            }),
+        ),
+        MockTurn::text("All tools finished"),
+    ]));
+    env.agent
+        .register_provider(&env.primary_bot.id, mock.clone());
 
-        // Background approver that approves the FsWrite request when it appears.
-        let mut rx = env.event_tx.subscribe();
-        let gate = env.gate.clone();
-        let approver = tokio::spawn(async move {
-            while let Ok(env) = rx.recv().await {
-                if let EventKind::ApprovalRequested { approval } = env.kind {
-                    if approval.kind == ApprovalKind::FsWrite {
-                        gate.decide(
-                            &approval.id,
-                            DecideApprovalRequest {
-                                decision: ApprovalDecision::Approve,
-                                decided_by: "test_user".into(),
-                                reason: None,
-                            },
-                        )
-                        .await
-                        .unwrap();
-                        break;
-                    }
+    // Background approver that approves the FsWrite request when it appears.
+    let mut rx = env.event_tx.subscribe();
+    let gate = env.gate.clone();
+    let approver = tokio::spawn(async move {
+        while let Ok(env) = rx.recv().await {
+            if let EventKind::ApprovalRequested { approval } = env.kind {
+                if approval.kind == ApprovalKind::FsWrite {
+                    gate.decide(
+                        &approval.id,
+                        DecideApprovalRequest {
+                            decision: ApprovalDecision::Approve,
+                            decided_by: "test_user".into(),
+                            reason: None,
+                            always: false,
+                        },
+                    )
+                    .await
+                    .unwrap();
+                    break;
                 }
             }
-        });
+        }
+    });
 
-        env.agent
-            .run_turn(&env.bot_id, "Write file, ping MCP, and create plugin")
-            .await
-            .unwrap();
-        approver.await.unwrap();
+    env.agent
+        .run_turn(&env.bot_id, "Write file, ping MCP, and create plugin")
+        .await
+        .unwrap();
+    approver.await.unwrap();
 
-        // fs_write succeeded after approval
-        let written = std::fs::read_to_string(env.dir.join("workspace/notes/hello.txt")).unwrap();
-        assert_eq!(written, "hello world");
+    // fs_write succeeded after approval
+    let written = std::fs::read_to_string(env.dir.join("workspace/notes/hello.txt")).unwrap();
+    assert_eq!(written, "hello world");
 
-        // Plugin was staged as PendingApproval via ApprovalGate
-        let pending = env.gate.list(Some(ApprovalStatus::Pending)).await.unwrap();
-        assert!(pending
+    // Plugin was staged as PendingApproval via ApprovalGate
+    let pending = env.gate.list(Some(ApprovalStatus::Pending)).await.unwrap();
+    assert!(pending
+        .iter()
+        .any(|a| a.kind == ApprovalKind::PluginPermission));
+
+    // Approve plugin and verify dynamic Luau tool appears in next turn's tool list
+    env.plugins.approve_plugin("word-counter").await.unwrap();
+    mock.push_turn(MockTurn::tool_call(
+        "call_luau",
+        "count_words",
+        json!({ "text": "one two three" }),
+    ));
+    mock.push_turn(MockTurn::text("Counted!"));
+
+    env.agent
+        .run_turn(&env.bot_id, "Now use count_words")
+        .await
+        .unwrap();
+
+    let msgs = env.db.list_messages(&env.bot_id).await.unwrap();
+    assert!(msgs
+        .iter()
+        .any(|m| m.content_text.contains("pong:mcp_ping")));
+    assert!(msgs.iter().any(|m| m.content_text.contains("\"words\": 3")));
+}
+
+#[tokio::test]
+async fn primary_bot_delegates_to_worker_and_worker_lacks_primary_tools() {
+    let env = AgentTestEnv::new("delegate", AgentConfig::default()).await;
+
+    let worker = env
+        .bots
+        .create_bot(CreateBotRequest {
+            name: "WorkerOne".into(),
+            role: Some(BotRole::Worker),
+            provider: ProviderKind::OpenAiCompat,
+            model: "test-model".into(),
+            base_url: None,
+            provider_config: None,
+            system_prompt: "Worker prompt".into(),
+            is_primary: Some(false),
+            enabled_plugins: None,
+            max_delegation_depth: Some(3),
+            appearance: None,
+            computer: None,
+        })
+        .await
+        .unwrap();
+
+    let prime_mock = Arc::new(MockProvider::from_turns([
+        MockTurn::tool_call(
+            "del_1",
+            "bot_delegate",
+            json!({ "target_bot": "WorkerOne", "prompt": "Summarize status" }),
+        ),
+        MockTurn::text("Delegation complete"),
+    ]));
+    let worker_mock = Arc::new(MockProvider::from_turns([MockTurn::text(
+        "Worker status: OK",
+    )]));
+
+    env.agent
+        .register_provider(&env.primary_bot.id, prime_mock.clone());
+    env.agent.register_provider(&worker.id, worker_mock.clone());
+
+    env.agent
+        .run_turn(&env.bot_id, "Delegate to worker")
+        .await
+        .unwrap();
+
+    let prime_req = &prime_mock.recorded_requests()[0];
+    assert!(prime_req.tools.iter().any(|t| t.name == "bot_delegate"));
+
+    let worker_req = &worker_mock.recorded_requests()[0];
+    assert!(!worker_req.tools.iter().any(|t| t.name == "bot_delegate"));
+    assert!(!worker_req.tools.iter().any(|t| t.name == "bot_set_primary"));
+
+    let msgs = env.db.list_messages(&env.bot_id).await.unwrap();
+    assert!(msgs
+        .iter()
+        .any(|m| m.content_text.contains("Worker status: OK")));
+}
+
+/// Every persisted assistant message that declares tool calls must have one result row
+/// per call. A provider rejects the whole conversation otherwise, so this invariant is what
+/// keeps a cancelled or aborted turn from poisoning the conversation.
+fn assert_tool_calls_are_paired(msgs: &[kumo_proto::MessageDto]) {
+    for msg in msgs {
+        if msg.tool_calls.is_empty() {
+            continue;
+        }
+        let assistant_pos = msgs
             .iter()
-            .any(|a| a.kind == ApprovalKind::PluginPermission));
-
-        // Approve plugin and verify dynamic Luau tool appears in next turn's tool list
-        env.plugins.approve_plugin("word-counter").await.unwrap();
-        mock.push_turn(MockTurn::tool_call(
-            "call_luau",
-            "count_words",
-            json!({ "text": "one two three" }),
-        ));
-        mock.push_turn(MockTurn::text("Counted!"));
-
-        env.agent
-            .run_turn(&env.bot_id, "Now use count_words")
-            .await
-            .unwrap();
-
-        let msgs = env.db.list_messages(&env.bot_id).await.unwrap();
-        assert!(msgs
-            .iter()
-            .any(|m| m.content_text.contains("pong:mcp_ping")));
-        assert!(msgs.iter().any(|m| m.content_text.contains("\"words\": 3")));
-    }
-
-    #[tokio::test]
-    async fn primary_bot_delegates_to_worker_and_worker_lacks_primary_tools() {
-        let env = AgentTestEnv::new("delegate", AgentConfig::default()).await;
-
-        let worker = env
-            .bots
-            .create_bot(CreateBotRequest {
-                name: "WorkerOne".into(),
-                role: Some(BotRole::Worker),
-                provider: ProviderKind::OpenAiCompat,
-                model: "test-model".into(),
-                base_url: None,
-                provider_config: None,
-                system_prompt: "Worker prompt".into(),
-                is_primary: Some(false),
-                enabled_plugins: None,
-                max_delegation_depth: Some(3),
-                appearance: None,
-                computer: None,
-            })
-            .await
-            .unwrap();
-
-        let prime_mock = Arc::new(MockProvider::from_turns([
-            MockTurn::tool_call(
-                "del_1",
-                "bot_delegate",
-                json!({ "target_bot": "WorkerOne", "prompt": "Summarize status" }),
-            ),
-            MockTurn::text("Delegation complete"),
-        ]));
-        let worker_mock = Arc::new(MockProvider::from_turns([MockTurn::text(
-            "Worker status: OK",
-        )]));
-
-        env.agent
-            .register_provider(&env.primary_bot.id, prime_mock.clone());
-        env.agent.register_provider(&worker.id, worker_mock.clone());
-
-        env.agent
-            .run_turn(&env.bot_id, "Delegate to worker")
-            .await
-            .unwrap();
-
-        let prime_req = &prime_mock.recorded_requests()[0];
-        assert!(prime_req.tools.iter().any(|t| t.name == "bot_delegate"));
-
-        let worker_req = &worker_mock.recorded_requests()[0];
-        assert!(!worker_req.tools.iter().any(|t| t.name == "bot_delegate"));
-        assert!(!worker_req.tools.iter().any(|t| t.name == "bot_set_primary"));
-
-        let msgs = env.db.list_messages(&env.bot_id).await.unwrap();
-        assert!(msgs
-            .iter()
-            .any(|m| m.content_text.contains("Worker status: OK")));
-    }
-
-    /// Every persisted assistant message that declares tool calls must have one result row
-    /// per call. A provider rejects the whole conversation otherwise, so this invariant is what
-    /// keeps a cancelled or aborted turn from poisoning the conversation.
-    fn assert_tool_calls_are_paired(msgs: &[kumo_proto::MessageDto]) {
-        for msg in msgs {
-            if msg.tool_calls.is_empty() {
-                continue;
-            }
-            let assistant_pos = msgs
-                .iter()
-                .position(|m| m.id == msg.id)
-                .expect("assistant message must be present");
-            let window = &msgs[assistant_pos + 1..];
-            for tc in &msg.tool_calls {
-                let paired = window.iter().take(msg.tool_calls.len()).any(|m| {
-                    m.role == MessageRole::Tool && m.tool_call_id.as_deref() == Some(tc.id.as_str())
-                });
-                assert!(
-                    paired,
-                    "assistant message {} declares tool call {} with no matching tool result",
-                    msg.id, tc.id
-                );
-            }
+            .position(|m| m.id == msg.id)
+            .expect("assistant message must be present");
+        let window = &msgs[assistant_pos + 1..];
+        for tc in &msg.tool_calls {
+            let paired = window.iter().take(msg.tool_calls.len()).any(|m| {
+                m.role == MessageRole::Tool && m.tool_call_id.as_deref() == Some(tc.id.as_str())
+            });
+            assert!(
+                paired,
+                "assistant message {} declares tool call {} with no matching tool result",
+                msg.id, tc.id
+            );
         }
     }
+}
 
-    #[tokio::test]
-    async fn cancelled_mid_tool_batch_still_persists_a_paired_tool_turn() {
-        let cfg = AgentConfig {
-            approval_wait_timeout: Duration::from_millis(1500),
-            ..Default::default()
-        };
-        let env = AgentTestEnv::new("cancel_pairing", cfg).await;
+#[tokio::test]
+async fn cancelled_mid_tool_batch_still_persists_a_paired_tool_turn() {
+    let cfg = AgentConfig {
+        approval_wait_timeout: Duration::from_millis(1500),
+        ..Default::default()
+    };
+    let env = AgentTestEnv::new("cancel_pairing", cfg).await;
 
-        // Two writes in one batch: the first needs approval, so cancelling while it waits
-        // aborts between tool calls — historically the exact window that left an assistant
-        // `tool_calls` row with no results.
-        let mock = Arc::new(MockProvider::from_turns([MockTurn::tool_call(
-            "write_1",
-            "fs_write",
-            json!({ "path": "a.txt", "content": "a" }),
-        )]));
-        env.agent.register_provider(&env.primary_bot.id, mock);
+    // Two writes in one batch: the first needs approval, so cancelling while it waits
+    // aborts between tool calls — historically the exact window that left an assistant
+    // `tool_calls` row with no results.
+    let mock = Arc::new(MockProvider::from_turns([MockTurn::tool_call(
+        "write_1",
+        "fs_write",
+        json!({ "path": "a.txt", "content": "a" }),
+    )]));
+    env.agent.register_provider(&env.primary_bot.id, mock);
 
-        let mut rx = env.event_tx.subscribe();
-        let agent = env.agent.clone();
-        let chat_bot_id = env.bot_id.clone();
-        let handle =
-            tokio::spawn(async move { agent.run_turn(&chat_bot_id, "Write a file").await });
+    let mut rx = env.event_tx.subscribe();
+    let agent = env.agent.clone();
+    let chat_bot_id = env.bot_id.clone();
+    let handle = tokio::spawn(async move { agent.run_turn(&chat_bot_id, "Write a file").await });
 
-        loop {
-            let ev = rx.recv().await.unwrap();
-            if matches!(ev.kind, EventKind::ApprovalRequested { .. }) {
-                break;
-            }
+    loop {
+        let ev = rx.recv().await.unwrap();
+        if matches!(ev.kind, EventKind::ApprovalRequested { .. }) {
+            break;
         }
-        assert!(env.agent.cancel_turn(&env.bot_id));
-        let res = handle.await.unwrap();
-        assert!(matches!(res, Err(AgentError::Cancelled(_))));
-
-        let msgs = env.db.list_messages(&env.bot_id).await.unwrap();
-        assert_tool_calls_are_paired(&msgs);
     }
+    assert!(env.agent.cancel_turn(&env.bot_id));
+    let res = handle.await.unwrap();
+    assert!(matches!(res, Err(AgentError::Cancelled(_))));
 
-    #[tokio::test]
-    async fn loop_breaker_leaves_a_paired_tool_turn() {
-        let cfg = AgentConfig {
-            max_identical_tool_calls: 2,
-            ..Default::default()
-        };
-        let env = AgentTestEnv::new("breaker_pairing", cfg).await;
+    let msgs = env.db.list_messages(&env.bot_id).await.unwrap();
+    assert_tool_calls_are_paired(&msgs);
+}
 
-        let mock = Arc::new(MockProvider::from_turns([
-            MockTurn::tool_call("c1", "fs_read", json!({ "path": "missing.txt" })),
-            MockTurn::tool_call("c2", "fs_read", json!({ "path": "missing.txt" })),
-        ]));
-        env.agent.register_provider(&env.primary_bot.id, mock);
+#[tokio::test]
+async fn loop_breaker_leaves_a_paired_tool_turn() {
+    let cfg = AgentConfig {
+        max_identical_tool_calls: 2,
+        ..Default::default()
+    };
+    let env = AgentTestEnv::new("breaker_pairing", cfg).await;
 
-        let err = env
-            .agent
-            .run_turn(&env.bot_id, "Read missing")
-            .await
-            .unwrap_err();
-        assert!(matches!(err, AgentError::LoopBroken(_)));
+    let mock = Arc::new(MockProvider::from_turns([
+        MockTurn::tool_call("c1", "fs_read", json!({ "path": "missing.txt" })),
+        MockTurn::tool_call("c2", "fs_read", json!({ "path": "missing.txt" })),
+    ]));
+    env.agent.register_provider(&env.primary_bot.id, mock);
 
-        let msgs = env.db.list_messages(&env.bot_id).await.unwrap();
-        assert_tool_calls_are_paired(&msgs);
-    }
+    let err = env
+        .agent
+        .run_turn(&env.bot_id, "Read missing")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, AgentError::LoopBroken(_)));
 
-    #[tokio::test]
-    async fn truncated_completion_is_an_error_not_a_finished_turn() {
-        let env = AgentTestEnv::new("truncated", AgentConfig::default()).await;
-        env.agent
-            .register_provider(&env.primary_bot.id, Arc::new(TruncatingProvider));
+    let msgs = env.db.list_messages(&env.bot_id).await.unwrap();
+    assert_tool_calls_are_paired(&msgs);
+}
 
-        let err = env
-            .agent
-            .run_turn(&env.bot_id, "Give me a long answer")
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(err, AgentError::Truncated { ref stop_reason } if stop_reason == "length"),
-            "expected a truncation error, got {err:?}"
-        );
+#[tokio::test]
+async fn truncated_completion_is_an_error_not_a_finished_turn() {
+    let env = AgentTestEnv::new("truncated", AgentConfig::default()).await;
+    env.agent
+        .register_provider(&env.primary_bot.id, Arc::new(TruncatingProvider));
 
-        // Nothing may be recorded as a completed answer.
-        let msgs = env.db.list_messages(&env.bot_id).await.unwrap();
-        assert!(!msgs.iter().any(|m| m.role == MessageRole::Assistant));
-        let events = env.db.events_since(0, None).await.unwrap();
-        assert!(!events
+    let err = env
+        .agent
+        .run_turn(&env.bot_id, "Give me a long answer")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, AgentError::Truncated { ref stop_reason } if stop_reason == "length"),
+        "expected a truncation error, got {err:?}"
+    );
+
+    // Nothing may be recorded as a completed answer.
+    let msgs = env.db.list_messages(&env.bot_id).await.unwrap();
+    assert!(!msgs.iter().any(|m| m.role == MessageRole::Assistant));
+    let events = env.db.events_since(0, None).await.unwrap();
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e.kind, EventKind::TurnCompleted { .. })));
+}
+
+#[tokio::test]
+async fn empty_completion_without_tool_calls_is_an_error_not_a_completed_turn() {
+    let env = AgentTestEnv::new("empty_completion", AgentConfig::default()).await;
+    let mock = MockProvider::from_turns([MockTurn::text("   \n\t  ")]);
+    env.agent
+        .register_provider(&env.primary_bot.id, Arc::new(mock));
+
+    let err = env
+        .agent
+        .run_turn(&env.bot_id, "Say something")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, AgentError::LoopBroken(ref msg) if msg.contains("empty completion")),
+        "expected the empty-completion guard, got {err:?}"
+    );
+
+    let events = env.db.events_since(0, None).await.unwrap();
+    assert_eq!(
+        events
             .iter()
-            .any(|e| matches!(e.kind, EventKind::TurnCompleted { .. })));
-    }
+            .filter(|e| matches!(e.kind, EventKind::TurnError { .. }))
+            .count(),
+        1
+    );
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e.kind, EventKind::TurnCompleted { .. })));
+    let msgs = env.db.list_messages(&env.bot_id).await.unwrap();
+    assert!(!msgs.iter().any(|m| m.role == MessageRole::Assistant));
+}
 
-    #[tokio::test]
-    async fn empty_completion_without_tool_calls_is_an_error_not_a_completed_turn() {
-        let env = AgentTestEnv::new("empty_completion", AgentConfig::default()).await;
-        let mock = MockProvider::from_turns([MockTurn::text("   \n\t  ")]);
-        env.agent.register_provider(&env.primary_bot.id, Arc::new(mock));
+#[tokio::test]
+async fn tool_only_turn_with_empty_final_text_still_completes() {
+    let env = AgentTestEnv::new("tool_only_empty", AgentConfig::default()).await;
+    let mock = MockProvider::from_turns([
+        MockTurn::tool_call("c1", "fs_read", json!({ "path": "missing.txt" })),
+        MockTurn::text("   "),
+    ]);
+    env.agent
+        .register_provider(&env.primary_bot.id, Arc::new(mock));
 
-        let err = env
-            .agent
-            .run_turn(&env.bot_id, "Say something")
-            .await
-            .unwrap_err();
-        assert!(
-            matches!(err, AgentError::LoopBroken(ref msg) if msg.contains("empty completion")),
-            "expected the empty-completion guard, got {err:?}"
-        );
+    env.agent
+        .run_turn(&env.bot_id, "Read it")
+        .await
+        .expect("tool-only turn must complete");
 
-        let events = env.db.events_since(0, None).await.unwrap();
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| matches!(e.kind, EventKind::TurnError { .. }))
-                .count(),
-            1
-        );
-        assert!(!events
+    let events = env.db.events_since(0, None).await.unwrap();
+    assert_eq!(
+        events
             .iter()
-            .any(|e| matches!(e.kind, EventKind::TurnCompleted { .. })));
-        let msgs = env.db.list_messages(&env.bot_id).await.unwrap();
-        assert!(!msgs.iter().any(|m| m.role == MessageRole::Assistant));
-    }
+            .filter(|e| matches!(e.kind, EventKind::TurnCompleted { .. }))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::TurnError { .. }))
+            .count(),
+        0
+    );
+}
 
-    #[tokio::test]
-    async fn tool_only_turn_with_empty_final_text_still_completes() {
-        let env = AgentTestEnv::new("tool_only_empty", AgentConfig::default()).await;
-        let mock = MockProvider::from_turns([
-            MockTurn::tool_call("c1", "fs_read", json!({ "path": "missing.txt" })),
-            MockTurn::text("   "),
-        ]);
-        env.agent.register_provider(&env.primary_bot.id, Arc::new(mock));
-
-        env.agent
-            .run_turn(&env.bot_id, "Read it")
-            .await
-            .expect("tool-only turn must complete");
-
-        let events = env.db.events_since(0, None).await.unwrap();
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| matches!(e.kind, EventKind::TurnCompleted { .. }))
-                .count(),
-            1
-        );
-        assert_eq!(
-            events
-                .iter()
-                .filter(|e| matches!(e.kind, EventKind::TurnError { .. }))
-                .count(),
-            0
-        );
-    }
-
-    #[tokio::test]
-    async fn fatal_tool_error_emits_turn_error_exactly_once() {
-        let env = AgentTestEnv::new("fatal_tool_emit", AgentConfig::default()).await;
-        // A plugin whose on_before_tool hook always errors: the hook pipeline
-        // error propagates out of `execute_single_tool`, which is the fatal
-        // tool path that returns `LoopBroken` from inside the loop.
-        let mock = Arc::new(MockProvider::from_turns([
-            MockTurn::tool_call(
-                "mk",
-                "create_luau_plugin",
-                json!({
-                    "plugin_id": "boom-hook",
-                    "name": "Boom Hook",
-                    "hooks": ["on_before_tool"],
-                    "script": r#"
+#[tokio::test]
+async fn fatal_tool_error_emits_turn_error_exactly_once() {
+    let env = AgentTestEnv::new("fatal_tool_emit", AgentConfig::default()).await;
+    // A plugin whose on_before_tool hook always errors: the hook pipeline
+    // error propagates out of `execute_single_tool`, which is the fatal
+    // tool path that returns `LoopBroken` from inside the loop.
+    let mock = Arc::new(MockProvider::from_turns([
+        MockTurn::tool_call(
+            "mk",
+            "create_luau_plugin",
+            json!({
+                "plugin_id": "boom-hook",
+                "name": "Boom Hook",
+                "hooks": ["on_before_tool"],
+                "script": r#"
 kumo.on("on_before_tool", { priority = 10 }, function(payload)
     error("boom from on_before_tool")
 end)
 "#,
-                }),
-            ),
-            MockTurn::text("staged"),
-        ]));
-        env.agent.register_provider(&env.primary_bot.id, mock.clone());
-        env.agent
-            .run_turn(&env.bot_id, "Create the hook plugin")
-            .await
-            .unwrap();
-        env.plugins.approve_plugin("boom-hook").await.unwrap();
+            }),
+        ),
+        MockTurn::text("staged"),
+    ]));
+    env.agent
+        .register_provider(&env.primary_bot.id, mock.clone());
+    env.agent
+        .run_turn(&env.bot_id, "Create the hook plugin")
+        .await
+        .unwrap();
+    env.plugins.approve_plugin("boom-hook").await.unwrap();
 
-        mock.push_turn(MockTurn::tool_call(
-            "c1",
-            "fs_read",
-            json!({ "path": "missing.txt" }),
-        ));
-        let err = env.agent.run_turn(&env.bot_id, "Read it").await.unwrap_err();
-        assert!(
-            matches!(err, AgentError::LoopBroken(_)),
-            "expected fatal tool error as LoopBroken, got {err:?}"
-        );
+    mock.push_turn(MockTurn::tool_call(
+        "c1",
+        "fs_read",
+        json!({ "path": "missing.txt" }),
+    ));
+    let err = env
+        .agent
+        .run_turn(&env.bot_id, "Read it")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, AgentError::LoopBroken(_)),
+        "expected fatal tool error as LoopBroken, got {err:?}"
+    );
 
-        let events = env.db.events_since(0, None).await.unwrap();
-        let errors: Vec<&str> = events
-            .iter()
-            .filter_map(|e| match &e.kind {
-                EventKind::TurnError { error, .. } => Some(error.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            errors.len(),
-            1,
-            "fatal tool error must emit exactly one TurnError, got {errors:?}"
-        );
+    let events = env.db.events_since(0, None).await.unwrap();
+    let errors: Vec<&str> = events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::TurnError { error, .. } => Some(error.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        errors.len(),
+        1,
+        "fatal tool error must emit exactly one TurnError, got {errors:?}"
+    );
+    assert!(
+        errors[0].contains("boom"),
+        "TurnError should carry the fatal cause, got {:?}",
+        errors[0]
+    );
+}
+
+#[test]
+fn loop_emitted_terminal_errors_are_classified_for_start_turn_fallback() {
+    for err in [
+        AgentError::Cancelled("turn_x".into()),
+        AgentError::LoopBroken("boom".into()),
+        AgentError::Truncated {
+            stop_reason: "length".into(),
+        },
+        AgentError::TurnTimeout("slow".into()),
+        AgentError::BlockedByHook {
+            hook: "on_before_model".into(),
+            reason: "no".into(),
+        },
+    ] {
         assert!(
-            errors[0].contains("boom"),
-            "TurnError should carry the fatal cause, got {:?}",
-            errors[0]
+            AgentLoop::turn_error_already_emitted(&err),
+            "loop emits for {err:?}"
         );
     }
-
-    #[test]
-    fn loop_emitted_terminal_errors_are_classified_for_start_turn_fallback() {
-        for err in [
-            AgentError::Cancelled("turn_x".into()),
-            AgentError::LoopBroken("boom".into()),
-            AgentError::Truncated {
-                stop_reason: "length".into(),
-            },
-            AgentError::TurnTimeout("slow".into()),
-            AgentError::BlockedByHook {
-                hook: "on_before_model".into(),
-                reason: "no".into(),
-            },
-        ] {
-            assert!(
-                AgentLoop::turn_error_already_emitted(&err),
-                "loop emits for {err:?}"
-            );
-        }
-        // Infrastructure errors propagated with `?` were never emitted by the
-        // loop: `start_turn` stays their single emitter.
-        for err in [
-            AgentError::Provider(kumo_provider::ProviderError::External("down".into())),
-            AgentError::BotBusy {
-                bot_id: "b1".into(),
-                waited: Duration::ZERO,
-            },
-            AgentError::BotNotFound("b1".into()),
-        ] {
-            assert!(
-                !AgentLoop::turn_error_already_emitted(&err),
-                "loop did not emit for {err:?}"
-            );
-        }
+    // Infrastructure errors propagated with `?` were never emitted by the
+    // loop: `start_turn` stays their single emitter.
+    for err in [
+        AgentError::Provider(kumo_provider::ProviderError::External("down".into())),
+        AgentError::BotBusy {
+            bot_id: "b1".into(),
+            waited: Duration::ZERO,
+        },
+        AgentError::BotNotFound("b1".into()),
+    ] {
+        assert!(
+            !AgentLoop::turn_error_already_emitted(&err),
+            "loop did not emit for {err:?}"
+        );
     }
+}
 
-    /// Polls until at least `min` TurnError events exist, then waits a settle
-    /// window so a duplicate fallback emit from the spawned `start_turn` task
-    /// (which would follow the loop's emit immediately) has landed before the
-    /// final count is taken.
-    async fn wait_for_turn_error_count(env: &AgentTestEnv, min: usize) -> usize {
-        for _ in 0..100 {
-            let events = env.db.events_since(0, None).await.unwrap();
-            let count = events
-                .iter()
-                .filter(|e| matches!(e.kind, EventKind::TurnError { .. }))
-                .count();
-            if count >= min {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        tokio::time::sleep(Duration::from_millis(250)).await;
+/// Polls until at least `min` TurnError events exist, then waits a settle
+/// window so a duplicate fallback emit from the spawned `start_turn` task
+/// (which would follow the loop's emit immediately) has landed before the
+/// final count is taken.
+async fn wait_for_turn_error_count(env: &AgentTestEnv, min: usize) -> usize {
+    for _ in 0..100 {
         let events = env.db.events_since(0, None).await.unwrap();
-        events
+        let count = events
             .iter()
             .filter(|e| matches!(e.kind, EventKind::TurnError { .. }))
-            .count()
+            .count();
+        if count >= min {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let events = env.db.events_since(0, None).await.unwrap();
+    events
+        .iter()
+        .filter(|e| matches!(e.kind, EventKind::TurnError { .. }))
+        .count()
+}
 
-    #[tokio::test]
-    async fn start_turn_truncated_emits_turn_error_exactly_once() {
-        let env = AgentTestEnv::new("start_truncated_once", AgentConfig::default()).await;
-        env.agent
-            .register_provider(&env.primary_bot.id, Arc::new(TruncatingProvider));
+#[tokio::test]
+async fn start_turn_truncated_emits_turn_error_exactly_once() {
+    let env = AgentTestEnv::new("start_truncated_once", AgentConfig::default()).await;
+    env.agent
+        .register_provider(&env.primary_bot.id, Arc::new(TruncatingProvider));
 
-        env.agent
-            .start_turn(&env.bot_id, "Give me a long answer")
-            .await
-            .unwrap();
-
-        assert_eq!(
-            wait_for_turn_error_count(&env, 1).await,
-            1,
-            "loop emit + start_turn fallback must not double-emit"
-        );
-        let events = env.db.events_since(0, None).await.unwrap();
-        assert!(!events
-            .iter()
-            .any(|e| matches!(e.kind, EventKind::TurnCompleted { .. })));
-    }
-
-    #[tokio::test]
-    async fn start_turn_turn_timeout_emits_turn_error_exactly_once() {
-        let cfg = AgentConfig {
-            max_turn_wall_clock: Some(Duration::ZERO),
-            ..Default::default()
-        };
-        let env = AgentTestEnv::new("start_timeout_once", cfg).await;
-        let mock = MockProvider::from_turns([MockTurn::text("never reached")]);
-        env.agent.register_provider(&env.primary_bot.id, Arc::new(mock));
-
-        env.agent.start_turn(&env.bot_id, "Hello").await.unwrap();
-
-        assert_eq!(
-            wait_for_turn_error_count(&env, 1).await,
-            1,
-            "loop emit + start_turn fallback must not double-emit"
-        );
-    }
-
-    #[tokio::test]
-    async fn start_turn_empty_completion_emits_turn_error_exactly_once() {
-        let env = AgentTestEnv::new("start_empty_once", AgentConfig::default()).await;
-        let mock = MockProvider::from_turns([MockTurn::text("   ")]);
-        env.agent.register_provider(&env.primary_bot.id, Arc::new(mock));
-
-        env.agent.start_turn(&env.bot_id, "Say something").await.unwrap();
-
-        assert_eq!(wait_for_turn_error_count(&env, 1).await, 1);
-        let events = env.db.events_since(0, None).await.unwrap();
-        assert!(!events
-            .iter()
-            .any(|e| matches!(e.kind, EventKind::TurnCompleted { .. })));
-        let msgs = env.db.list_messages(&env.bot_id).await.unwrap();
-        assert!(!msgs.iter().any(|m| m.role == MessageRole::Assistant));
-    }
-
-    #[tokio::test]
-    async fn start_turn_loop_breaker_emits_turn_error_exactly_once() {
-        let cfg = AgentConfig {
-            max_identical_tool_calls: 3,
-            ..Default::default()
-        };
-        let env = AgentTestEnv::new("start_breaker_once", cfg).await;
-        let mock = MockProvider::from_turns([
-            MockTurn::tool_call("c1", "fs_read", json!({ "path": "missing.txt" })),
-            MockTurn::tool_call("c2", "fs_read", json!({ "path": "missing.txt" })),
-            MockTurn::tool_call("c3", "fs_read", json!({ "path": "missing.txt" })),
-        ]);
-        env.agent.register_provider(&env.primary_bot.id, Arc::new(mock));
-
-        env.agent.start_turn(&env.bot_id, "Read missing").await.unwrap();
-
-        assert_eq!(wait_for_turn_error_count(&env, 1).await, 1);
-    }
-
-    #[tokio::test]
-    async fn final_iteration_forbids_tools_and_wraps_up() {
-        let cfg = AgentConfig {
-            max_iterations: 2,
-            max_identical_tool_calls: 100,
-            ..Default::default()
-        };
-        let env = AgentTestEnv::new("closing_turn", cfg).await;
-
-        // Both turns ask for a tool. On the last iteration the loop must refuse it and
-        // return an answer instead of failing the turn with LoopBroken.
-        let mock = Arc::new(MockProvider::from_turns([
-            MockTurn::tool_call("c1", "fs_read", json!({ "path": "a.txt" })),
-            MockTurn::tool_call("c2", "fs_read", json!({ "path": "b.txt" })),
-        ]));
-        env.agent
-            .register_provider(&env.primary_bot.id, mock.clone());
-
-        env.agent
-            .run_turn(&env.bot_id, "Keep reading")
-            .await
-            .expect("closing turn must not fail the turn");
-
-        let recorded = mock.recorded_requests();
-        assert_eq!(recorded[0].tool_choice, None);
-        assert_eq!(recorded[1].tool_choice, Some(ToolChoice::None));
-
-        let msgs = env.db.list_messages(&env.bot_id).await.unwrap();
-        assert_tool_calls_are_paired(&msgs);
-    }
-
-    #[tokio::test]
-    async fn delegating_to_the_calling_bot_is_rejected_not_deadlocked() {
-        let env = AgentTestEnv::new("delegate_self", AgentConfig::default()).await;
-
-        // Delegate to the calling bot itself: a delegated turn re-enters the same
-        // non-reentrant per-bot lock, so self-delegation must be rejected up front.
-        let mock = Arc::new(MockProvider::from_turns([
-            MockTurn::tool_call(
-                "del_self",
-                "bot_delegate",
-                json!({
-                    "target_bot": "Kumo Prime",
-                    "prompt": "Do it again",
-                }),
-            ),
-            MockTurn::text("Understood."),
-        ]));
-        env.agent.register_provider(&env.primary_bot.id, mock);
-
-        // The guard is a tool-level error, so the turn completes instead of hanging.
-        let out = tokio::time::timeout(
-            Duration::from_secs(10),
-            env.agent.run_turn(&env.bot_id, "Delegate to yourself"),
-        )
+    env.agent
+        .start_turn(&env.bot_id, "Give me a long answer")
         .await
-        .expect("self-delegation must not hang the turn");
-        assert!(out.is_ok(), "expected graceful completion, got {out:?}");
+        .unwrap();
 
-        let msgs = env.db.list_messages(&env.bot_id).await.unwrap();
-        assert!(
-            msgs.iter().any(|m| m.content_text.contains("to itself")),
-            "expected the tool result to explain the rejection; messages: {:?}",
-            msgs.iter()
-                .map(|m| (m.role, m.content_text.chars().take(90).collect::<String>()))
-                .collect::<Vec<_>>()
-        );
+    assert_eq!(
+        wait_for_turn_error_count(&env, 1).await,
+        1,
+        "loop emit + start_turn fallback must not double-emit"
+    );
+    let events = env.db.events_since(0, None).await.unwrap();
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e.kind, EventKind::TurnCompleted { .. })));
+}
+
+#[tokio::test]
+async fn start_turn_turn_timeout_emits_turn_error_exactly_once() {
+    let cfg = AgentConfig {
+        max_turn_wall_clock: Some(Duration::ZERO),
+        ..Default::default()
+    };
+    let env = AgentTestEnv::new("start_timeout_once", cfg).await;
+    let mock = MockProvider::from_turns([MockTurn::text("never reached")]);
+    env.agent
+        .register_provider(&env.primary_bot.id, Arc::new(mock));
+
+    env.agent.start_turn(&env.bot_id, "Hello").await.unwrap();
+
+    assert_eq!(
+        wait_for_turn_error_count(&env, 1).await,
+        1,
+        "loop emit + start_turn fallback must not double-emit"
+    );
+}
+
+#[tokio::test]
+async fn start_turn_empty_completion_emits_turn_error_exactly_once() {
+    let env = AgentTestEnv::new("start_empty_once", AgentConfig::default()).await;
+    let mock = MockProvider::from_turns([MockTurn::text("   ")]);
+    env.agent
+        .register_provider(&env.primary_bot.id, Arc::new(mock));
+
+    env.agent
+        .start_turn(&env.bot_id, "Say something")
+        .await
+        .unwrap();
+
+    assert_eq!(wait_for_turn_error_count(&env, 1).await, 1);
+    let events = env.db.events_since(0, None).await.unwrap();
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e.kind, EventKind::TurnCompleted { .. })));
+    let msgs = env.db.list_messages(&env.bot_id).await.unwrap();
+    assert!(!msgs.iter().any(|m| m.role == MessageRole::Assistant));
+}
+
+#[tokio::test]
+async fn start_turn_loop_breaker_emits_turn_error_exactly_once() {
+    let cfg = AgentConfig {
+        max_identical_tool_calls: 3,
+        ..Default::default()
+    };
+    let env = AgentTestEnv::new("start_breaker_once", cfg).await;
+    let mock = MockProvider::from_turns([
+        MockTurn::tool_call("c1", "fs_read", json!({ "path": "missing.txt" })),
+        MockTurn::tool_call("c2", "fs_read", json!({ "path": "missing.txt" })),
+        MockTurn::tool_call("c3", "fs_read", json!({ "path": "missing.txt" })),
+    ]);
+    env.agent
+        .register_provider(&env.primary_bot.id, Arc::new(mock));
+
+    env.agent
+        .start_turn(&env.bot_id, "Read missing")
+        .await
+        .unwrap();
+
+    assert_eq!(wait_for_turn_error_count(&env, 1).await, 1);
+}
+
+#[tokio::test]
+async fn final_iteration_forbids_tools_and_wraps_up() {
+    let cfg = AgentConfig {
+        max_iterations: 2,
+        max_identical_tool_calls: 100,
+        ..Default::default()
+    };
+    let env = AgentTestEnv::new("closing_turn", cfg).await;
+
+    // Both turns ask for a tool. On the last iteration the loop must refuse it and
+    // return an answer instead of failing the turn with LoopBroken.
+    let mock = Arc::new(MockProvider::from_turns([
+        MockTurn::tool_call("c1", "fs_read", json!({ "path": "a.txt" })),
+        MockTurn::tool_call("c2", "fs_read", json!({ "path": "b.txt" })),
+    ]));
+    env.agent
+        .register_provider(&env.primary_bot.id, mock.clone());
+
+    env.agent
+        .run_turn(&env.bot_id, "Keep reading")
+        .await
+        .expect("closing turn must not fail the turn");
+
+    let recorded = mock.recorded_requests();
+    assert_eq!(recorded[0].tool_choice, None);
+    assert_eq!(recorded[1].tool_choice, Some(ToolChoice::None));
+
+    let msgs = env.db.list_messages(&env.bot_id).await.unwrap();
+    assert_tool_calls_are_paired(&msgs);
+}
+
+#[tokio::test]
+async fn delegating_to_the_calling_bot_is_rejected_not_deadlocked() {
+    let env = AgentTestEnv::new("delegate_self", AgentConfig::default()).await;
+
+    // Delegate to the calling bot itself: a delegated turn re-enters the same
+    // non-reentrant per-bot lock, so self-delegation must be rejected up front.
+    let mock = Arc::new(MockProvider::from_turns([
+        MockTurn::tool_call(
+            "del_self",
+            "bot_delegate",
+            json!({
+                "target_bot": "Kumo Prime",
+                "prompt": "Do it again",
+            }),
+        ),
+        MockTurn::text("Understood."),
+    ]));
+    env.agent.register_provider(&env.primary_bot.id, mock);
+
+    // The guard is a tool-level error, so the turn completes instead of hanging.
+    let out = tokio::time::timeout(
+        Duration::from_secs(10),
+        env.agent.run_turn(&env.bot_id, "Delegate to yourself"),
+    )
+    .await
+    .expect("self-delegation must not hang the turn");
+    assert!(out.is_ok(), "expected graceful completion, got {out:?}");
+
+    let msgs = env.db.list_messages(&env.bot_id).await.unwrap();
+    assert!(
+        msgs.iter().any(|m| m.content_text.contains("to itself")),
+        "expected the tool result to explain the rejection; messages: {:?}",
+        msgs.iter()
+            .map(|m| (m.role, m.content_text.chars().take(90).collect::<String>()))
+            .collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn rate_limited_request_is_retried_and_the_turn_succeeds() {
+    let cfg = AgentConfig {
+        retry_base_delay: Duration::from_millis(1),
+        ..Default::default()
+    };
+    let env = AgentTestEnv::new("retry_429", cfg).await;
+    // Two 429s then success. `Retry-After` is absent so local backoff applies.
+    let flaky = Arc::new(FlakyProvider::new(2, None));
+    env.agent
+        .register_provider(&env.primary_bot.id, flaky.clone());
+
+    env.agent
+        .run_turn(&env.bot_id, "Hi")
+        .await
+        .expect("a transient 429 must not fail the turn");
+
+    assert_eq!(flaky.attempts(), 3, "expected two retries then a success");
+    let msgs = env.db.list_messages(&env.bot_id).await.unwrap();
+    assert!(msgs.iter().any(|m| m.content_text.contains("Recovered")));
+}
+
+#[tokio::test]
+async fn retry_after_header_is_honoured_over_local_backoff() {
+    let cfg = AgentConfig {
+        // If the header were ignored, backoff would be fast and the test would still
+        // pass; a long base delay makes an honoured header the only fast path.
+        retry_base_delay: Duration::from_secs(30),
+        ..Default::default()
+    };
+    let env = AgentTestEnv::new("retry_after", cfg).await;
+    let flaky = Arc::new(FlakyProvider::new(1, Some(Duration::from_millis(1))));
+    env.agent
+        .register_provider(&env.primary_bot.id, flaky.clone());
+
+    let started = std::time::Instant::now();
+    env.agent
+        .run_turn(&env.bot_id, "Hi")
+        .await
+        .expect("turn should recover");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "Retry-After must override the 30s local backoff, took {:?}",
+        started.elapsed()
+    );
+    assert_eq!(flaky.attempts(), 2);
+}
+
+#[tokio::test]
+async fn retries_are_bounded_and_surface_the_provider_error() {
+    let cfg = AgentConfig {
+        max_provider_retries: 2,
+        retry_base_delay: Duration::from_millis(1),
+        ..Default::default()
+    };
+    let env = AgentTestEnv::new("retry_exhausted", cfg).await;
+    let flaky = Arc::new(FlakyProvider::new(10, None));
+    env.agent
+        .register_provider(&env.primary_bot.id, flaky.clone());
+
+    let err = env.agent.run_turn(&env.bot_id, "Hi").await.unwrap_err();
+    assert!(
+        matches!(err, AgentError::Provider(_)),
+        "exhausted retries must surface the provider error, got {err:?}"
+    );
+    assert_eq!(flaky.attempts(), 2, "must stop at max_provider_retries");
+}
+
+#[tokio::test]
+async fn terminal_errors_are_not_retried() {
+    let env = AgentTestEnv::new("no_retry_terminal", AgentConfig::default()).await;
+    // `MockError` classifies as Terminal.
+    let mock = Arc::new(MockProvider::from_turns([MockTurn::error("nope")]));
+    env.agent
+        .register_provider(&env.primary_bot.id, mock.clone());
+
+    let err = env.agent.run_turn(&env.bot_id, "Hi").await.unwrap_err();
+    assert!(matches!(err, AgentError::Provider(_)));
+    assert_eq!(
+        mock.recorded_requests().len(),
+        1,
+        "a terminal error must not be retried"
+    );
+}
+
+#[tokio::test]
+async fn journal_records_a_terminal_status_for_every_turn() {
+    let env = AgentTestEnv::new("journal", AgentConfig::default()).await;
+    let mock = Arc::new(MockProvider::from_turns([MockTurn::text("Hi")]));
+    env.agent.register_provider(&env.primary_bot.id, mock);
+
+    env.agent.run_turn(&env.bot_id, "Hello").await.unwrap();
+    assert!(
+        env.db.unfinished_turns().await.unwrap().is_empty(),
+        "a completed turn must not stay open in the journal"
+    );
+}
+
+#[test]
+fn codex_rail_availability_requires_binary_and_sign_in() {
+    // MAJOR-6: neither probe alone counts as connected (ADR 0006 — the
+    // Vault never holds a Codex token, so the binary and the user's own
+    // sign-in are the only truth).
+    assert!(!crate::reroute::codex_rail_available_from_probes(
+        true, false
+    ));
+    assert!(!crate::reroute::codex_rail_available_from_probes(
+        false, true
+    ));
+    assert!(crate::reroute::codex_rail_available_from_probes(true, true));
+}
+
+#[tokio::test]
+async fn codex_rail_target_has_no_vault_key_and_maps_from_parse() {
+    // MINOR-8 / ADR 0006 table lock: the codex row stays reachable from
+    // the switch_model spellings, carries the runtime-managed "auto"
+    // default (the live catalog has no default model), and never claims
+    // a Vault key beyond the bot-scoped override.
+    let env = AgentTestEnv::new("reroute_codex_target", AgentConfig::default()).await;
+    let target = crate::reroute::parse_rail_target("codex", &env.primary_bot)
+        .expect("codex parses to a rail target");
+    assert_eq!(target.rail_id, "codex_appserver");
+    assert_eq!(target.default_model, "auto");
+    assert!(target.default_base_url.is_none());
+    let candidates = crate::reroute::vault_candidates_for_target(&target, &env.bot_id);
+    assert_eq!(candidates, vec![format!("bot_{}", env.bot_id)]);
+}
+
+#[tokio::test]
+async fn switch_model_to_codex_refuses_when_the_rail_is_unavailable() {
+    // MAJOR-6: a switch onto the Codex rail must be refused when the
+    // user's own binary or sign-in is missing (ADR 0006 — there is no
+    // Vault key to check instead). The refusal branch is only assertable
+    // where the rail is not available; a signed-in local install takes
+    // the success path, so this test skips there.
+    if crate::reroute::codex_rail_available() {
+        return;
     }
+    let env = AgentTestEnv::new("switch_codex_unavailable", AgentConfig::default()).await;
+    let mut bot = env.primary_bot.clone();
+    bot.provider = ProviderKind::Anthropic;
+    let ctx = TurnContext {
+        bot_id: env.bot_id.clone(),
+        bot: bot.clone(),
+        turn_id: "turn_codex_refusal".into(),
+        delegation_depth: 0,
+        cancel: CancelToken::default(),
+        route_switches: Arc::new(Mutex::new(0)),
+    };
+    let err = env
+        .agent
+        .exec_switch_model(&ctx, &json!({ "provider": "codex", "model": "auto" }))
+        .await
+        .unwrap_err();
+    assert!(
+        err.contains("codex rail is not available"),
+        "expected the availability refusal, got: {err}"
+    );
+}
 
-    #[tokio::test]
-    async fn rate_limited_request_is_retried_and_the_turn_succeeds() {
-        let cfg = AgentConfig {
-            retry_base_delay: Duration::from_millis(1),
-            ..Default::default()
-        };
-        let env = AgentTestEnv::new("retry_429", cfg).await;
-        // Two 429s then success. `Retry-After` is absent so local backoff applies.
-        let flaky = Arc::new(FlakyProvider::new(2, None));
-        env.agent
-            .register_provider(&env.primary_bot.id, flaky.clone());
+#[tokio::test]
+async fn rail_targets_match_live_provider_catalog_ids() {
+    // M6 drift lock: the static rail table must cover exactly the live
+    // catalog cards minus the info-only `openrouter_ori` meta entry
+    // (always unavailable, no preset — not a runnable rail). Adding a
+    // catalog rail without a table row fails here.
+    let dir = std::env::temp_dir().join(format!("kumo-rail-parity-{}", Uuid::new_v4()));
+    let vault = Vault::open(dir.join("vault.json"), None).expect("test vault opens");
+    let entries = kumo_provider::build_provider_catalog(&vault).await;
 
-        env.agent
-            .run_turn(&env.bot_id, "Hi")
-            .await
-            .expect("a transient 429 must not fail the turn");
+    let mut catalog_ids: Vec<&str> = entries
+        .iter()
+        .map(|e| e.id.as_str())
+        .filter(|id| *id != "openrouter_ori")
+        .collect();
+    catalog_ids.sort_unstable();
 
-        assert_eq!(flaky.attempts(), 3, "expected two retries then a success");
-        let msgs = env.db.list_messages(&env.bot_id).await.unwrap();
-        assert!(msgs.iter().any(|m| m.content_text.contains("Recovered")));
+    let mut rail_ids: Vec<&str> = crate::reroute::ALL_RAIL_TARGETS
+        .iter()
+        .map(|t| t.rail_id)
+        .collect();
+    let mut unique_ids = rail_ids.clone();
+    unique_ids.sort_unstable();
+    unique_ids.dedup();
+    assert_eq!(
+        unique_ids.len(),
+        rail_ids.len(),
+        "duplicate rail ids in ALL_RAIL_TARGETS: {rail_ids:?}"
+    );
+    rail_ids.sort_unstable();
+    assert_eq!(
+        rail_ids, catalog_ids,
+        "ALL_RAIL_TARGETS drifted from the live provider catalog"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn parse_rail_target_resolves_new_provider_aliases() {
+    let env = AgentTestEnv::new("rail_aliases", AgentConfig::default()).await;
+    for (input, expected) in [
+        ("OpenRouter", "openrouter"),
+        ("open-router", "openrouter"),
+        ("KiloCode", "kilocode"),
+        ("kilo", "acp_kilocode"),
+        ("cline_api", "cline_api"),
+        ("cline", "cline"),
+        ("acp_grok", "acp_grok"),
+        ("grok", "acp_grok"),
+        ("xai", "xai_grok_api"),
+        ("xaigrokapi", "xai_grok_api"),
+        ("cursor-agent", "cursor_acp"),
+        ("CommandCode", "acp_commandcode"),
+        ("commandcode_api", "commandcode_api"),
+        ("claude", "acp_claude_code"),
+    ] {
+        let target = crate::reroute::parse_rail_target(input, &env.primary_bot)
+            .unwrap_or_else(|| panic!("{input:?} must parse to a rail target"));
+        assert_eq!(target.rail_id, expected, "alias {input:?}");
     }
+    assert!(
+        crate::reroute::parse_rail_target("bilinmeyen-şey", &env.primary_bot).is_none(),
+        "an unknown provider string must not parse"
+    );
+}
 
-    #[tokio::test]
-    async fn retry_after_header_is_honoured_over_local_backoff() {
-        let cfg = AgentConfig {
-            // If the header were ignored, backoff would be fast and the test would still
-            // pass; a long base delay makes an honoured header the only fast path.
-            retry_base_delay: Duration::from_secs(30),
-            ..Default::default()
-        };
-        let env = AgentTestEnv::new("retry_after", cfg).await;
-        let flaky = Arc::new(FlakyProvider::new(1, Some(Duration::from_millis(1))));
-        env.agent
-            .register_provider(&env.primary_bot.id, flaky.clone());
+#[tokio::test]
+async fn rail_target_for_bot_maps_every_preset_and_openai_base() {
+    let env = AgentTestEnv::new("rail_for_bot", AgentConfig::default()).await;
 
-        let started = std::time::Instant::now();
-        env.agent
-            .run_turn(&env.bot_id, "Hi")
-            .await
-            .expect("turn should recover");
-        assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "Retry-After must override the 30s local backoff, took {:?}",
-            started.elapsed()
-        );
-        assert_eq!(flaky.attempts(), 2);
-    }
-
-    #[tokio::test]
-    async fn retries_are_bounded_and_surface_the_provider_error() {
-        let cfg = AgentConfig {
-            max_provider_retries: 2,
-            retry_base_delay: Duration::from_millis(1),
-            ..Default::default()
-        };
-        let env = AgentTestEnv::new("retry_exhausted", cfg).await;
-        let flaky = Arc::new(FlakyProvider::new(10, None));
-        env.agent
-            .register_provider(&env.primary_bot.id, flaky.clone());
-
-        let err = env.agent.run_turn(&env.bot_id, "Hi").await.unwrap_err();
-        assert!(
-            matches!(err, AgentError::Provider(_)),
-            "exhausted retries must surface the provider error, got {err:?}"
-        );
-        assert_eq!(flaky.attempts(), 2, "must stop at max_provider_retries");
-    }
-
-    #[tokio::test]
-    async fn terminal_errors_are_not_retried() {
-        let env = AgentTestEnv::new("no_retry_terminal", AgentConfig::default()).await;
-        // `MockError` classifies as Terminal.
-        let mock = Arc::new(MockProvider::from_turns([MockTurn::error("nope")]));
-        env.agent
-            .register_provider(&env.primary_bot.id, mock.clone());
-
-        let err = env.agent.run_turn(&env.bot_id, "Hi").await.unwrap_err();
-        assert!(matches!(err, AgentError::Provider(_)));
-        assert_eq!(
-            mock.recorded_requests().len(),
-            1,
-            "a terminal error must not be retried"
-        );
-    }
-
-    #[tokio::test]
-    async fn journal_records_a_terminal_status_for_every_turn() {
-        let env = AgentTestEnv::new("journal", AgentConfig::default()).await;
-        let mock = Arc::new(MockProvider::from_turns([MockTurn::text("Hi")]));
-        env.agent.register_provider(&env.primary_bot.id, mock);
-
-        env.agent.run_turn(&env.bot_id, "Hello").await.unwrap();
-        assert!(
-            env.db.unfinished_turns().await.unwrap().is_empty(),
-            "a completed turn must not stay open in the journal"
-        );
-    }
-
-    #[test]
-    fn codex_rail_availability_requires_binary_and_sign_in() {
-        // MAJOR-6: neither probe alone counts as connected (ADR 0006 — the
-        // Vault never holds a Codex token, so the binary and the user's own
-        // sign-in are the only truth).
-        assert!(!crate::reroute::codex_rail_available_from_probes(true, false));
-        assert!(!crate::reroute::codex_rail_available_from_probes(false, true));
-        assert!(crate::reroute::codex_rail_available_from_probes(true, true));
-    }
-
-    #[tokio::test]
-    async fn codex_rail_target_has_no_vault_key_and_maps_from_parse() {
-        // MINOR-8 / ADR 0006 table lock: the codex row stays reachable from
-        // the switch_model spellings, carries the runtime-managed "auto"
-        // default (the live catalog has no default model), and never claims
-        // a Vault key beyond the bot-scoped override.
-        let env = AgentTestEnv::new("reroute_codex_target", AgentConfig::default()).await;
-        let target = crate::reroute::parse_rail_target("codex", &env.primary_bot)
-            .expect("codex parses to a rail target");
-        assert_eq!(target.rail_id, "codex_appserver");
-        assert_eq!(target.default_model, "auto");
-        assert!(target.default_base_url.is_none());
-        let candidates = crate::reroute::vault_candidates_for_target(&target, &env.bot_id);
-        assert_eq!(candidates, vec![format!("bot_{}", env.bot_id)]);
-    }
-
-    #[tokio::test]
-    async fn switch_model_to_codex_refuses_when_the_rail_is_unavailable() {
-        // MAJOR-6: a switch onto the Codex rail must be refused when the
-        // user's own binary or sign-in is missing (ADR 0006 — there is no
-        // Vault key to check instead). The refusal branch is only assertable
-        // where the rail is not available; a signed-in local install takes
-        // the success path, so this test skips there.
-        if crate::reroute::codex_rail_available() {
-            return;
-        }
-        let env = AgentTestEnv::new("switch_codex_unavailable", AgentConfig::default()).await;
+    // Every ACP preset maps to its own catalog rail. Custom is the
+    // exception: a custom-command bot has no catalog rail (mapping it
+    // to OpenCode would silently drop its `acp_command`).
+    for (preset, expected) in [
+        (kumo_proto::AcpPreset::OpenCode, "acp_opencode"),
+        (kumo_proto::AcpPreset::Antigravity, "acp_antigravity"),
+        (kumo_proto::AcpPreset::CommandCode, "acp_commandcode"),
+        (kumo_proto::AcpPreset::Cline, "cline"),
+        (kumo_proto::AcpPreset::ClaudeCode, "acp_claude_code"),
+        (kumo_proto::AcpPreset::KiloCode, "acp_kilocode"),
+        (kumo_proto::AcpPreset::Grok, "acp_grok"),
+        (kumo_proto::AcpPreset::Cursor, "cursor_acp"),
+    ] {
         let mut bot = env.primary_bot.clone();
-        bot.provider = ProviderKind::Anthropic;
-        let ctx = TurnContext {
-            bot_id: env.bot_id.clone(),
-            bot: bot.clone(),
-            turn_id: "turn_codex_refusal".into(),
-            delegation_depth: 0,
-            cancel: CancelToken::default(),
-            route_switches: Arc::new(Mutex::new(0)),
-        };
-        let err = env
-            .agent
-            .exec_switch_model(&ctx, &json!({ "provider": "codex", "model": "auto" }))
-            .await
-            .unwrap_err();
+        bot.provider = ProviderKind::AcpExternal;
+        bot.provider_config = Some(kumo_proto::ProviderConfig {
+            acp_preset: Some(preset),
+            ..Default::default()
+        });
+        let target = crate::reroute::rail_target_for_bot(&bot)
+            .unwrap_or_else(|| panic!("preset {preset:?} must map to a rail"));
+        assert_eq!(target.rail_id, expected, "preset {preset:?}");
+    }
+    // Custom preset: no catalog rail.
+    {
+        let mut bot = env.primary_bot.clone();
+        bot.provider = ProviderKind::AcpExternal;
+        bot.provider_config = Some(kumo_proto::ProviderConfig {
+            acp_preset: Some(kumo_proto::AcpPreset::Custom),
+            acp_command: Some("my-agent".into()),
+            ..Default::default()
+        });
         assert!(
-            err.contains("codex rail is not available"),
-            "expected the availability refusal, got: {err}"
+            crate::reroute::rail_target_for_bot(&bot).is_none(),
+            "a Custom-preset bot must not map to any catalog rail"
         );
     }
 
-    #[tokio::test]
-    async fn rail_targets_match_live_provider_catalog_ids() {
-        // M6 drift lock: the static rail table must cover exactly the live
-        // catalog cards minus the info-only `openrouter_ori` meta entry
-        // (always unavailable, no preset — not a runnable rail). Adding a
-        // catalog rail without a table row fails here.
-        let dir = std::env::temp_dir().join(format!("kumo-rail-parity-{}", Uuid::new_v4()));
-        let vault = Vault::open(dir.join("vault.json"), None).expect("test vault opens");
-        let entries = kumo_provider::build_provider_catalog(&vault).await;
-
-        let mut catalog_ids: Vec<&str> = entries
-            .iter()
-            .map(|e| e.id.as_str())
-            .filter(|id| *id != "openrouter_ori")
-            .collect();
-        catalog_ids.sort_unstable();
-
-        let mut rail_ids: Vec<&str> = crate::reroute::ALL_RAIL_TARGETS
-            .iter()
-            .map(|t| t.rail_id)
-            .collect();
-        let mut unique_ids = rail_ids.clone();
-        unique_ids.sort_unstable();
-        unique_ids.dedup();
-        assert_eq!(
-            unique_ids.len(),
-            rail_ids.len(),
-            "duplicate rail ids in ALL_RAIL_TARGETS: {rail_ids:?}"
-        );
-        rail_ids.sort_unstable();
-        assert_eq!(
-            rail_ids, catalog_ids,
-            "ALL_RAIL_TARGETS drifted from the live provider catalog"
-        );
-
-        let _ = std::fs::remove_dir_all(&dir);
+    // OpenAI-compat bots split by base URL host.
+    for (base_url, expected) in [
+        (Some("https://openrouter.ai/api/v1"), "openrouter"),
+        (Some("https://api.x.ai/v1"), "xai_grok_api"),
+        (Some("https://ai-gateway.kilo.ai/api/v1"), "kilocode"),
+        (Some("https://api.cline.bot/api/v1"), "cline_api"),
+        (
+            Some("https://api.commandcode.ai/provider/v1"),
+            "commandcode_api",
+        ),
+        // Uppercase hosts resolve the same (host match is
+        // case-insensitive).
+        (Some("https://API.X.AI/v1"), "xai_grok_api"),
+        // A TokenHarbor host on an OpenAI-compat bot stays on the
+        // generic rail (the token_harbor rail is the TokenHarbor
+        // kind only — see `rail_target_for_bot`).
+        (Some("https://tokenharbor.ai/v1"), "open_ai_compat"),
+        (Some("not a url"), "open_ai_compat"),
+        (Some("https://llm.example.internal/v1"), "open_ai_compat"),
+        (None, "open_ai_compat"),
+    ] {
+        let mut bot = env.primary_bot.clone();
+        bot.provider = ProviderKind::OpenAiCompat;
+        bot.provider_config = None;
+        bot.base_url = base_url.map(str::to_string);
+        let target = crate::reroute::rail_target_for_bot(&bot)
+            .expect("an OpenAI-compat bot must map to a rail");
+        assert_eq!(target.rail_id, expected, "base_url {base_url:?}");
     }
+}
 
-    #[tokio::test]
-    async fn parse_rail_target_resolves_new_provider_aliases() {
-        let env = AgentTestEnv::new("rail_aliases", AgentConfig::default()).await;
-        for (input, expected) in [
-            ("OpenRouter", "openrouter"),
-            ("open-router", "openrouter"),
-            ("KiloCode", "kilocode"),
-            ("kilo", "acp_kilocode"),
-            ("cline_api", "cline_api"),
-            ("cline", "cline"),
-            ("acp_grok", "acp_grok"),
-            ("grok", "acp_grok"),
-            ("xai", "xai_grok_api"),
-            ("xaigrokapi", "xai_grok_api"),
-            ("cursor-agent", "cursor_acp"),
-            ("CommandCode", "acp_commandcode"),
-            ("commandcode_api", "commandcode_api"),
-            ("claude", "acp_claude_code"),
-        ] {
-            let target = crate::reroute::parse_rail_target(input, &env.primary_bot)
-                .unwrap_or_else(|| panic!("{input:?} must parse to a rail target"));
-            assert_eq!(target.rail_id, expected, "alias {input:?}");
-        }
-        assert!(
-            crate::reroute::parse_rail_target("bilinmeyen-şey", &env.primary_bot).is_none(),
-            "an unknown provider string must not parse"
-        );
-    }
+#[tokio::test]
+async fn vault_candidates_for_new_rails_stay_on_their_own_key() {
+    let env = AgentTestEnv::new("rail_vault_keys", AgentConfig::default()).await;
+    let bot_key = format!("bot_{}", env.bot_id);
 
-    #[tokio::test]
-    async fn rail_target_for_bot_maps_every_preset_and_openai_base() {
-        let env = AgentTestEnv::new("rail_for_bot", AgentConfig::default()).await;
+    let cline_api =
+        crate::reroute::parse_rail_target("cline_api", &env.primary_bot).expect("cline_api parses");
+    let candidates = crate::reroute::vault_candidates_for_target(&cline_api, &env.bot_id);
+    assert!(
+        candidates.iter().any(|c| c == "cline_api_key"),
+        "cline_api must offer its own key, got {candidates:?}"
+    );
+    assert!(
+        !candidates.iter().any(|c| c == "openai_api_key"),
+        "cline_api must never offer the OpenAI key (B2), got {candidates:?}"
+    );
 
-        // Every ACP preset maps to its own catalog rail. Custom is the
-        // exception: a custom-command bot has no catalog rail (mapping it
-        // to OpenCode would silently drop its `acp_command`).
-        for (preset, expected) in [
-            (kumo_proto::AcpPreset::OpenCode, "acp_opencode"),
-            (kumo_proto::AcpPreset::Antigravity, "acp_antigravity"),
-            (kumo_proto::AcpPreset::CommandCode, "acp_commandcode"),
-            (kumo_proto::AcpPreset::Cline, "cline"),
-            (kumo_proto::AcpPreset::ClaudeCode, "acp_claude_code"),
-            (kumo_proto::AcpPreset::KiloCode, "acp_kilocode"),
-            (kumo_proto::AcpPreset::Grok, "acp_grok"),
-            (kumo_proto::AcpPreset::Cursor, "cursor_acp"),
-        ] {
-            let mut bot = env.primary_bot.clone();
-            bot.provider = ProviderKind::AcpExternal;
-            bot.provider_config = Some(kumo_proto::ProviderConfig {
-                acp_preset: Some(preset),
-                ..Default::default()
-            });
-            let target = crate::reroute::rail_target_for_bot(&bot)
-                .unwrap_or_else(|| panic!("preset {preset:?} must map to a rail"));
-            assert_eq!(target.rail_id, expected, "preset {preset:?}");
-        }
-        // Custom preset: no catalog rail.
-        {
-            let mut bot = env.primary_bot.clone();
-            bot.provider = ProviderKind::AcpExternal;
-            bot.provider_config = Some(kumo_proto::ProviderConfig {
-                acp_preset: Some(kumo_proto::AcpPreset::Custom),
-                acp_command: Some("my-agent".into()),
-                ..Default::default()
-            });
-            assert!(
-                crate::reroute::rail_target_for_bot(&bot).is_none(),
-                "a Custom-preset bot must not map to any catalog rail"
-            );
-        }
+    let xai = crate::reroute::parse_rail_target("xai_grok_api", &env.primary_bot)
+        .expect("xai_grok_api parses");
+    assert_eq!(
+        crate::reroute::vault_candidates_for_target(&xai, &env.bot_id),
+        vec![bot_key.clone(), "xai_api_key".to_string()]
+    );
 
-        // OpenAI-compat bots split by base URL host.
-        for (base_url, expected) in [
-            (Some("https://openrouter.ai/api/v1"), "openrouter"),
-            (Some("https://api.x.ai/v1"), "xai_grok_api"),
-            (Some("https://ai-gateway.kilo.ai/api/v1"), "kilocode"),
-            (Some("https://api.cline.bot/api/v1"), "cline_api"),
-            (
-                Some("https://api.commandcode.ai/provider/v1"),
-                "commandcode_api",
-            ),
-            // Uppercase hosts resolve the same (host match is
-            // case-insensitive).
-            (Some("https://API.X.AI/v1"), "xai_grok_api"),
-            // A TokenHarbor host on an OpenAI-compat bot stays on the
-            // generic rail (the token_harbor rail is the TokenHarbor
-            // kind only — see `rail_target_for_bot`).
-            (Some("https://tokenharbor.ai/v1"), "open_ai_compat"),
-            (Some("not a url"), "open_ai_compat"),
-            (
-                Some("https://llm.example.internal/v1"),
-                "open_ai_compat",
-            ),
-            (None, "open_ai_compat"),
-        ] {
-            let mut bot = env.primary_bot.clone();
-            bot.provider = ProviderKind::OpenAiCompat;
-            bot.provider_config = None;
-            bot.base_url = base_url.map(str::to_string);
-            let target = crate::reroute::rail_target_for_bot(&bot)
-                .expect("an OpenAI-compat bot must map to a rail");
-            assert_eq!(target.rail_id, expected, "base_url {base_url:?}");
-        }
-    }
+    let acp_grok =
+        crate::reroute::parse_rail_target("acp_grok", &env.primary_bot).expect("acp_grok parses");
+    assert_eq!(
+        crate::reroute::vault_candidates_for_target(&acp_grok, &env.bot_id),
+        vec![bot_key.clone()],
+        "ACP rails without a Vault key stay bot-scoped only"
+    );
 
-    #[tokio::test]
-    async fn vault_candidates_for_new_rails_stay_on_their_own_key() {
-        let env = AgentTestEnv::new("rail_vault_keys", AgentConfig::default()).await;
-        let bot_key = format!("bot_{}", env.bot_id);
-
-        let cline_api = crate::reroute::parse_rail_target("cline_api", &env.primary_bot)
-            .expect("cline_api parses");
-        let candidates =
-            crate::reroute::vault_candidates_for_target(&cline_api, &env.bot_id);
-        assert!(
-            candidates.iter().any(|c| c == "cline_api_key"),
-            "cline_api must offer its own key, got {candidates:?}"
-        );
-        assert!(
-            !candidates.iter().any(|c| c == "openai_api_key"),
-            "cline_api must never offer the OpenAI key (B2), got {candidates:?}"
-        );
-
-        let xai = crate::reroute::parse_rail_target("xai_grok_api", &env.primary_bot)
-            .expect("xai_grok_api parses");
-        assert_eq!(
-            crate::reroute::vault_candidates_for_target(&xai, &env.bot_id),
-            vec![bot_key.clone(), "xai_api_key".to_string()]
-        );
-
-        let acp_grok = crate::reroute::parse_rail_target("acp_grok", &env.primary_bot)
-            .expect("acp_grok parses");
-        assert_eq!(
-            crate::reroute::vault_candidates_for_target(&acp_grok, &env.bot_id),
-            vec![bot_key.clone()],
-            "ACP rails without a Vault key stay bot-scoped only"
-        );
-
-        // The generic OpenAI-compat rail tries only its own keys:
-        // verification runs before approval, so an OpenRouter/DeepSeek
-        // bearer must never ride along to the OpenAI host (B2).
-        let open_ai_compat =
-            crate::reroute::parse_rail_target("open_ai_compat", &env.primary_bot)
-                .expect("open_ai_compat parses");
-        let candidates =
-            crate::reroute::vault_candidates_for_target(&open_ai_compat, &env.bot_id);
-        assert_eq!(
-            candidates,
-            vec![
-                bot_key,
-                "openai_api_key".to_string(),
-                "openai".to_string()
-            ]
-        );
-        assert!(
-            !candidates.iter().any(|c| c == "openrouter_api_key"),
-            "open_ai_compat must never offer the OpenRouter key (B2), got {candidates:?}"
-        );
-        assert!(
-            !candidates.iter().any(|c| c == "deepseek_api_key"),
-            "open_ai_compat must never offer the DeepSeek key (B2), got {candidates:?}"
-        );
-    }
+    // The generic OpenAI-compat rail tries only its own keys:
+    // verification runs before approval, so an OpenRouter/DeepSeek
+    // bearer must never ride along to the OpenAI host (B2).
+    let open_ai_compat = crate::reroute::parse_rail_target("open_ai_compat", &env.primary_bot)
+        .expect("open_ai_compat parses");
+    let candidates = crate::reroute::vault_candidates_for_target(&open_ai_compat, &env.bot_id);
+    assert_eq!(
+        candidates,
+        vec![bot_key, "openai_api_key".to_string(), "openai".to_string()]
+    );
+    assert!(
+        !candidates.iter().any(|c| c == "openrouter_api_key"),
+        "open_ai_compat must never offer the OpenRouter key (B2), got {candidates:?}"
+    );
+    assert!(
+        !candidates.iter().any(|c| c == "deepseek_api_key"),
+        "open_ai_compat must never offer the DeepSeek key (B2), got {candidates:?}"
+    );
+}

@@ -75,6 +75,57 @@ impl Db {
         })
         .await
     }
+
+    /// Lists the durable policies that actually apply to `bot_id`: the
+    /// bot-scoped `session` and `always` rows, newest first. Global rows
+    /// (`bot_id IS NULL`) are deliberately out of scope — revoking one from
+    /// a single bot's settings would silently widen every other bot.
+    pub async fn list_tool_policies(&self, bot_id: &str) -> StoreResult<Vec<ToolPolicy>> {
+        let bot_id = bot_id.to_string();
+        self.call(move |conn| list_tool_policies_sync(conn, &bot_id))
+            .await
+    }
+
+    /// Deletes one bot-scoped grant identified by `(tool_name, pattern)`
+    /// (either scope). Returns rows deleted; a mismatch deletes nothing.
+    pub async fn delete_tool_policy(
+        &self,
+        bot_id: &str,
+        tool_name: &str,
+        pattern: Option<&str>,
+    ) -> StoreResult<usize> {
+        let bot_id = bot_id.to_string();
+        let tool_name = tool_name.to_string();
+        let pattern = pattern.map(str::to_string);
+        self.call(move |conn| {
+            let deleted = conn.execute(
+                r#"
+                DELETE FROM tool_policies
+                WHERE bot_id = ?1 AND tool_name = ?2 AND pattern IS ?3
+                "#,
+                params![bot_id, tool_name, pattern],
+            )?;
+            Ok(deleted)
+        })
+        .await
+    }
+}
+
+fn list_tool_policies_sync(conn: &mut Connection, bot_id: &str) -> StoreResult<Vec<ToolPolicy>> {
+    let mut stmt = conn.prepare(
+        r#"
+        SELECT id, bot_id, tool_name, scope, pattern, created_at
+        FROM tool_policies
+        WHERE bot_id = ?1
+        ORDER BY created_at DESC, rowid DESC
+        "#,
+    )?;
+    let rows = stmt.query_map(params![bot_id], row_to_tool_policy)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
 }
 
 fn upsert_tool_policy_sync(
@@ -191,4 +242,91 @@ fn find_tool_policy_sync(
         )
         .optional()?;
     Ok(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn list_returns_only_this_bots_rows_newest_first() {
+        let db = Db::open_in_memory().unwrap();
+        db.upsert_tool_policy(Some("bot_1"), "shell_exec", "always", Some("cargo test"))
+            .await
+            .unwrap();
+        db.upsert_tool_policy(Some("bot_1"), "fs_write", "session", Some("src/main.rs"))
+            .await
+            .unwrap();
+        db.upsert_tool_policy(Some("bot_2"), "shell_exec", "always", Some("git push"))
+            .await
+            .unwrap();
+        db.upsert_tool_policy(None, "read", "always", None)
+            .await
+            .unwrap();
+
+        let rows = db.list_tool_policies("bot_1").await.unwrap();
+        assert_eq!(rows.len(), 2, "bot_2 and global rows stay out of the list");
+        let tools: Vec<&str> = rows.iter().map(|p| p.tool_name.as_str()).collect();
+        assert!(tools.contains(&"shell_exec"));
+        assert!(tools.contains(&"fs_write"));
+        assert!(rows.iter().all(|p| p.bot_id.as_deref() == Some("bot_1")));
+        assert!(db
+            .list_tool_policies("bot_missing")
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_matches_tool_and_pattern_exactly() {
+        let db = Db::open_in_memory().unwrap();
+        db.upsert_tool_policy(Some("bot_1"), "shell_exec", "always", Some("cargo test"))
+            .await
+            .unwrap();
+        db.upsert_tool_policy(Some("bot_1"), "fs_write", "always", None)
+            .await
+            .unwrap();
+
+        // A different pattern or a different bot never removes the grant.
+        assert_eq!(
+            db.delete_tool_policy("bot_1", "shell_exec", Some("cargo build"))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.delete_tool_policy("bot_2", "shell_exec", Some("cargo test"))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(db.list_tool_policies("bot_1").await.unwrap().len(), 2);
+
+        // The exact pair removes the always grant; the NULL-pattern grant
+        // is addressed by `pattern: None`, not by an empty string.
+        assert_eq!(
+            db.delete_tool_policy("bot_1", "shell_exec", Some("cargo test"))
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            db.delete_tool_policy("bot_1", "fs_write", Some(""))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            db.delete_tool_policy("bot_1", "fs_write", None)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(db.list_tool_policies("bot_1").await.unwrap().is_empty());
+        assert!(db
+            .find_tool_policy(Some("bot_1"), "shell_exec")
+            .await
+            .unwrap()
+            .is_none());
+    }
 }

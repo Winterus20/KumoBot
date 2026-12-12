@@ -1,20 +1,17 @@
 //! The native-API turn loop: orchestration, cancellation handling, and
 //! thought flushing.
 
-use serde_json::json;
+use super::control::apply_route_overlay;
+use super::support::{estimate_tokens, journal_step_index, tool_batch_signature, turn_usage_json};
+use super::usage_meter::{MeterSource, TurnUsage};
+use super::{AgentError, AgentLoop, AgentResult, InterruptCause, TurnContext};
 use kumo_proto::{EventKind, HookDecision, HookPoint, MessageRole, ToolCallDto, TurnUsageDto};
 use kumo_provider::{
-    estimate_cost,
-    is_external_provider,
-    resolve_context_window,
-    ChatMessage,
-    ProviderRequest,
+    estimate_cost, is_external_provider, resolve_context_window, ChatMessage, ProviderRequest,
     ToolChoice,
 };
 use kumo_store::{NewMessage, QuotaView, UsageRecord};
-use super::usage_meter::{MeterSource, TurnUsage};
-use super::{AgentError, AgentLoop, AgentResult, TurnContext, InterruptCause};
-use super::support::{turn_usage_json, tool_batch_signature, estimate_tokens, journal_step_index};
+use serde_json::json;
 
 /// Wire form of a turn's accumulated usage for `TurnCompleted`.
 ///
@@ -143,10 +140,13 @@ impl AgentLoop {
             // A stored bot route (`switch_model` earlier in this turn, or
             // the host reroute) takes effect at this iteration boundary: the
             // provider, model and tool set below re-resolve from the new bot.
-            // The system prompt prefix is never touched (prompt cache).
+            // Only routing fields overlay the turn's bot snapshot
+            // (`apply_route_overlay`): the system prompt prefix is never
+            // touched (prompt cache) and neither is `computer`, which stays
+            // the turn-start DB snapshot the first call already saw (F4).
             if let Some(route) = self.bot_route(&ctx.bot_id) {
                 if route.id == ctx.bot.id {
-                    ctx.bot = route;
+                    apply_route_overlay(&mut ctx.bot, &route);
                 }
             }
             if is_external_provider(ctx.bot.provider) {
@@ -157,9 +157,10 @@ impl AgentLoop {
                 return self.execute_external_turn(ctx, initial_user_text).await;
             }
             // Queue the computer-status block before the drain so the cold first
-            // call already carries it; `collect_tools_for_bot` re-pushes after
-            // the drain for the next iteration (replace semantics keep one).
-            self.push_computer_status(&ctx.bot);
+            // call already carries it. This is the single push site: the block is
+            // refreshed here each iteration with replace semantics (at most one
+            // queued copy), and nothing re-pushes after the drain.
+            self.push_computer_status_for(&ctx.bot_id, &ctx.bot);
             let queued_updates = self.drain_system_updates(&ctx.bot_id);
             // Budget against the model's real window so a small-context model compacts
             // sooner instead of failing the request with a provider 400.
@@ -902,7 +903,10 @@ mod tests {
             value["data"]["usage"]["uncached_input"],
             serde_json::json!(1200)
         );
-        assert_eq!(value["data"]["usage"]["cache_read"], serde_json::json!(8000));
+        assert_eq!(
+            value["data"]["usage"]["cache_read"],
+            serde_json::json!(8000)
+        );
         assert_eq!(value["data"]["usage"]["output"], serde_json::json!(340));
 
         let decoded: EventKind = serde_json::from_value(value.clone()).unwrap();

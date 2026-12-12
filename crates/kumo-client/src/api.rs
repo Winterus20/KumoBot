@@ -21,6 +21,7 @@ mod admin;
 mod bots;
 mod memory_events;
 mod plugins;
+mod policies;
 mod providers;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests;
@@ -191,18 +192,34 @@ impl KumoApiClient {
         body: Option<&serde_json::Value>,
         timeout: Duration,
     ) -> Result<(u16, String), ClientError> {
-        let mut builder = self.http.request(method, self.build_url(path)).timeout(timeout);
+        let mut builder = self
+            .http
+            .request(method, self.build_url(path))
+            .timeout(timeout);
         if let Some(body) = body {
             builder = builder.json(body);
         }
-        #[cfg(target_arch = "wasm32")] web_sys::console::log_1(&wasm_bindgen::JsValue::from_str(&format!("WSDBG2 send start {}", path)));
+        #[cfg(target_arch = "wasm32")]
+        web_sys::console::log_1(&wasm_bindgen::JsValue::from_str(&format!(
+            "WSDBG2 send start {}",
+            path
+        )));
         let response = builder.send().await?;
-        #[cfg(target_arch = "wasm32")] web_sys::console::log_1(&wasm_bindgen::JsValue::from_str(&format!("WSDBG2 send headers {}", response.status())));
+        #[cfg(target_arch = "wasm32")]
+        web_sys::console::log_1(&wasm_bindgen::JsValue::from_str(&format!(
+            "WSDBG2 send headers {}",
+            response.status()
+        )));
         let status = response.status();
         let status_text = status.canonical_reason().unwrap_or_default().to_string();
-        #[cfg(target_arch = "wasm32")] web_sys::console::log_1(&wasm_bindgen::JsValue::from_str("WSDBG2 body start"));
+        #[cfg(target_arch = "wasm32")]
+        web_sys::console::log_1(&wasm_bindgen::JsValue::from_str("WSDBG2 body start"));
         let text = response.text().await?;
-        #[cfg(target_arch = "wasm32")] web_sys::console::log_1(&wasm_bindgen::JsValue::from_str(&format!("WSDBG2 body done len={}", text.len())));
+        #[cfg(target_arch = "wasm32")]
+        web_sys::console::log_1(&wasm_bindgen::JsValue::from_str(&format!(
+            "WSDBG2 body done len={}",
+            text.len()
+        )));
         if !status.is_success() {
             return Err(ClientError::Http(ApiError::new(
                 status.as_u16(),
@@ -230,7 +247,8 @@ impl KumoApiClient {
                 source,
             });
         }
-        #[cfg(target_arch = "wasm32")] web_sys::console::log_1(&wasm_bindgen::JsValue::from_str("WSDBG2 decode start"));
+        #[cfg(target_arch = "wasm32")]
+        web_sys::console::log_1(&wasm_bindgen::JsValue::from_str("WSDBG2 decode start"));
         serde_json::from_str(&text).map_err(|source| ClientError::Decode {
             status,
             body_text: text,

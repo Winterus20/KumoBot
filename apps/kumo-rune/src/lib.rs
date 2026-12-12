@@ -17,26 +17,32 @@ mod bot_create;
 mod bot_list;
 mod bot_panel;
 mod chat;
+// The Bilgisayar card sits beside the right panel that renders it; declared
+// here because the card is not private to the chat column (the session
+// surfaces will call it too).
 mod command_palette;
 mod composer;
+#[path = "chat/computer_card.rs"]
+mod computer_card;
+mod computer_labels;
 mod empty_state;
 mod gorunum_editoru;
 mod icons;
 mod mot;
 mod plugins;
+#[path = "lib/poll.rs"]
+mod poll;
 mod providers;
 mod rail;
+#[path = "lib/root_view.rs"]
+mod root_view;
 mod sdui;
 mod settings;
 mod state;
 mod theme;
 mod usage;
-#[path = "lib/root_view.rs"]
-mod root_view;
 #[path = "lib/worker.rs"]
 mod worker;
-#[path = "lib/poll.rs"]
-mod poll;
 
 use std::sync::mpsc::Sender;
 use std::sync::Arc;
@@ -46,15 +52,12 @@ use kumo_client::{
     WsStatus,
 };
 use kumo_proto::{
-    DecideApprovalRequest, EventEnvelope, EventKind, ProviderInstallPhase,
-    ProviderInstallResponse, ProviderInstallStatusAction, ProviderInstallStatusRequest,
-    ProviderLoginPhase, ProviderLoginRequest, ProviderLogoutRequest, ProviderTestRequest,
-    SendMessageRequest,
+    DecideApprovalRequest, EventEnvelope, EventKind, ProviderInstallPhase, ProviderInstallResponse,
+    ProviderInstallStatusAction, ProviderInstallStatusRequest, ProviderLoginPhase,
+    ProviderLoginRequest, ProviderLogoutRequest, ProviderTestRequest, SendMessageRequest,
     SetVaultKeyRequest, UiActionRequest,
 };
-use rune::{
-    row, AppSpec, Cx, El, Key, KeyEvent, SpringPair, Transition, Tx, WindowOptions,
-};
+use rune::{row, AppSpec, Cx, El, Key, KeyEvent, SpringPair, Transition, Tx, WindowOptions};
 use rune_kit::Kit;
 
 use state::{AppState, ClientEvent, ConnectionStatus, DraftSource, RailTab, UiCommand};
@@ -63,7 +66,6 @@ use theme::UiTheme;
 use poll::poll_app;
 use root_view::{palette_shortcut, view};
 pub(crate) use worker::{base_url, cursor_dir};
-
 
 /// Entrypoint shared by the native binary (src/main.rs) and the web build.
 /// On wasm32 the wasm_bindgen(start) export is what the page calls when the

@@ -213,6 +213,28 @@ pub async fn bootstrap_state(
         tracing::info!(count = swept, "swept unbound uploads at startup");
     }
 
+    // Restart reconciliation: the MCP manager is process-local, so after a
+    // restart every per-bot browser clone is unregistered while the persisted
+    // allowlist still names it — the bot would keep a stale entry and start
+    // with zero browser tools. Register them again in the background: the
+    // listener must not wait on a roster of 30 s handshakes, and any failure
+    // inside the sweep is a WARN that can never take the daemon down (the
+    // returned state is already complete and independent of this task).
+    let sweep_state = state.clone();
+    tokio::spawn(async move {
+        let report = kumo_server::sweep_browser_clones(sweep_state).await;
+        if report.targeted > 0 {
+            info!(
+                targeted = report.targeted,
+                ensured = report.ensured,
+                failed = report.failed,
+                skipped_no_home = report.skipped_no_home,
+                skipped_missing_cli = report.skipped_missing_cli,
+                "browser clone restart sweep finished"
+            );
+        }
+    });
+
     Ok((state, channel_rx))
 }
 

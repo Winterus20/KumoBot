@@ -82,7 +82,6 @@ impl RailTab {
             RailTab::Settings => "Ayarlar",
         }
     }
-
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -444,64 +443,180 @@ impl PluginLogLevelFilter {
 /// No `Debug`: `FileHandle` (upload sources) does not implement it.
 #[derive(Clone)]
 pub enum UiCommand {
-    SendMessage { bot_id: String, content: String, attachment_ids: Vec<String> },
-    UploadDraftFile { local_id: String, filename: String, content_type: Option<String>, source: DraftSource },
-    CancelBot { bot_id: String },
-    DecideApproval { id: String, decision: ApprovalDecision, always: bool },
-    ClearChat { bot_id: String },
-    LoadBotMessages { bot_id: String },
+    SendMessage {
+        bot_id: String,
+        content: String,
+        attachment_ids: Vec<String>,
+    },
+    UploadDraftFile {
+        local_id: String,
+        filename: String,
+        content_type: Option<String>,
+        source: DraftSource,
+    },
+    CancelBot {
+        bot_id: String,
+    },
+    DecideApproval {
+        id: String,
+        decision: ApprovalDecision,
+        always: bool,
+    },
+    ClearChat {
+        bot_id: String,
+    },
+    LoadBotMessages {
+        bot_id: String,
+    },
     LoadBots,
     RefreshUsage,
     Reconnect,
     LoadPlugins,
-    ApprovePlugin { plugin_id: String },
-    ReloadPlugin { plugin_id: String },
-    UpdateAppearance { bot_id: String, appearance: BotAppearance },
+    ApprovePlugin {
+        plugin_id: String,
+    },
+    ReloadPlugin {
+        plugin_id: String,
+    },
+    UpdateAppearance {
+        bot_id: String,
+        appearance: BotAppearance,
+    },
     LoadPanels,
-    PanelAction { panel_id: String, action_id: String, payload: serde_json::Value },
+    PanelAction {
+        panel_id: String,
+        action_id: String,
+        payload: serde_json::Value,
+    },
     // Settings screen (Phase 3, D16): Daemon / MCP / Vault, executed against
     // KumoApiClient + KumoWsClient in main.rs (get_health / list_mcp_servers /
     // list_vault_keys / set_vault_key / delete_vault_key / set_base_url).
     LoadDaemonStatus,
-    SetDaemonBaseUrl { base_url: String },
+    SetDaemonBaseUrl {
+        base_url: String,
+    },
     ResetDaemonCursor,
     LoadMcpServers,
     LoadVaultKeys,
-    SetVaultKey { key_name: String, secret_value: String },
-    DeleteVaultKey { key_name: String },
+    SetVaultKey {
+        key_name: String,
+        secret_value: String,
+    },
+    DeleteVaultKey {
+        key_name: String,
+    },
+    // Settings > İzinler: durable tool policies per bot (`GET|DELETE
+    // /api/bots/{id}/tool-policies`); the worker answers
+    // ToolPoliciesLoaded / ToolPolicyRevoked.
+    LoadToolPolicies {
+        bot_id: String,
+    },
+    RevokeToolPolicy {
+        bot_id: String,
+        tool: String,
+        pattern: Option<String>,
+    },
     LoadProviders,
-    ProviderLogin { rail_id: String, action: ProviderLoginAction, session_id: Option<String>, auth_code: Option<String> },
-    ProviderLogout { rail_id: String },
-    InstallProvider { rail_id: String, action: ProviderInstallAction },
-    CancelProviderInstall { rail_id: String },
+    ProviderLogin {
+        rail_id: String,
+        action: ProviderLoginAction,
+        session_id: Option<String>,
+        auth_code: Option<String>,
+    },
+    ProviderLogout {
+        rail_id: String,
+    },
+    InstallProvider {
+        rail_id: String,
+        action: ProviderInstallAction,
+    },
+    CancelProviderInstall {
+        rail_id: String,
+    },
     LoadUiModelPrefs,
-    SaveUiModelPrefs { prefs: UiModelPrefs },
-    TestProvider { rail_id: String, provider: ProviderKind, acp_preset: Option<kumo_proto::AcpPreset>, base_url: Option<String>, model: Option<String> },
-    LoadProviderModels { rail_id: String, provider: ProviderKind, acp_preset: Option<kumo_proto::AcpPreset>, base_url: Option<String>, bot_id: Option<String>, model: Option<String>, open_models: bool },
-    SetProviderVaultKey { rail_id: String, key_name: String, secret_value: String },
-    DeleteProviderVaultKey { rail_id: String, key_name: String },
+    SaveUiModelPrefs {
+        prefs: UiModelPrefs,
+    },
+    TestProvider {
+        rail_id: String,
+        provider: ProviderKind,
+        acp_preset: Option<kumo_proto::AcpPreset>,
+        base_url: Option<String>,
+        model: Option<String>,
+    },
+    LoadProviderModels {
+        rail_id: String,
+        provider: ProviderKind,
+        acp_preset: Option<kumo_proto::AcpPreset>,
+        base_url: Option<String>,
+        bot_id: Option<String>,
+        model: Option<String>,
+        open_models: bool,
+    },
+    SetProviderVaultKey {
+        rail_id: String,
+        key_name: String,
+        secret_value: String,
+    },
+    DeleteProviderVaultKey {
+        rail_id: String,
+        key_name: String,
+    },
     // Bot editor autosave (right panel, no Kaydet button): single-field
     // PATCH via kumo-client update_bot; primary switch-on goes through the
     // dedicated SetPrimaryBot command (POST /api/bots/{id}/primary).
-    UpdateBot { bot_id: String, request: Box<UpdateBotRequest> },
+    UpdateBot {
+        bot_id: String,
+        request: Box<UpdateBotRequest>,
+    },
     // Bot list "Yeni Bot" form (bot_create.rs): one-shot create via
     // kumo-client create_bot; the worker answers BotCreated/BotCreateFailed.
-    CreateBot { request: Box<CreateBotRequest> },
-    SetPrimaryBot { bot_id: String },
-    DeleteBot { bot_id: String, mode: BotDeleteMode },
+    CreateBot {
+        request: Box<CreateBotRequest>,
+    },
+    SetPrimaryBot {
+        bot_id: String,
+    },
+    DeleteBot {
+        bot_id: String,
+        mode: BotDeleteMode,
+    },
     LoadArchivedBots,
-    DeleteArchivedBot { bot_id: String },
+    DeleteArchivedBot {
+        bot_id: String,
+    },
 }
 
 /// Events worker thread -> UI state (drained by poll_app in main.rs).
 #[derive(Debug, Clone)]
 pub enum ClientEvent {
     BotsLoaded(Vec<BotProfile>),
-    MessagesLoaded { bot_id: String, messages: Vec<MessageDto> },
-    UploadFinished { local_id: String, result: Result<AttachmentDto, String> },
-    TurnStarted { bot_id: String, turn_id: String },
-    SendFailed { bot_id: String, content: String, attachment_ids: Vec<String>, error: String },
+    MessagesLoaded {
+        bot_id: String,
+        messages: Vec<MessageDto>,
+    },
+    UploadFinished {
+        local_id: String,
+        result: Result<AttachmentDto, String>,
+    },
+    TurnStarted {
+        bot_id: String,
+        turn_id: String,
+    },
+    SendFailed {
+        bot_id: String,
+        content: String,
+        attachment_ids: Vec<String>,
+        error: String,
+    },
     Envelope(Box<EventEnvelope>),
+    /// The decide response's honest `policy_recorded` outcome, sent ahead of
+    /// the ApprovalResolved envelope (which clears the pending marker): false
+    /// means the always click stood as allow-once, never a standing rule.
+    ApprovalPolicyOutcome {
+        id: String,
+        policy_recorded: bool,
+    },
     WsStatus(ConnectionStatus),
     Failed(String),
     TelemetryLoaded(TelemetrySummary),
@@ -512,15 +627,29 @@ pub enum ClientEvent {
     BotUpdated(BotProfile),
     BotCreated(BotProfile),
     BotCreateFailed(String),
-    BotUpdateFailed { field: Option<String>, message: String },
-    BotDeleted { bot_id: String },
+    BotUpdateFailed {
+        field: Option<String>,
+        message: String,
+    },
+    BotDeleted {
+        bot_id: String,
+    },
     ArchivedBotsLoaded(Vec<ArchivedBotSummary>),
     ArchivedBotsFailed(String),
-    ArchivedBotDeleted { bot_id: String },
+    ArchivedBotDeleted {
+        bot_id: String,
+    },
     PanelsLoaded(Vec<UiPanel>),
-    PanelActionResult { panel_id: String, response: UiActionResponse },
+    PanelActionResult {
+        panel_id: String,
+        response: UiActionResponse,
+    },
     PanelsFailed(String),
-    DaemonStatusLoaded { health: Result<HealthResponse, String>, cursor: i64, base_url: String },
+    DaemonStatusLoaded {
+        health: Result<HealthResponse, String>,
+        cursor: i64,
+        base_url: String,
+    },
     DaemonHealth(HealthResponse),
     DaemonBaseUrlApplied(String),
     DaemonCursorReset,
@@ -528,20 +657,55 @@ pub enum ClientEvent {
     VaultKeysLoaded(Result<Vec<VaultKeyEntry>, String>),
     VaultKeySaved(Result<VaultKeyEntry, String>),
     VaultKeyDeleted(Result<String, String>),
+    ToolPoliciesLoaded {
+        bot_id: String,
+        result: Result<Vec<ToolPolicyDto>, String>,
+    },
+    /// Result of a revoke: `Ok(removed)` keeps "already gone" (0) apart
+    /// from a real revoke; the worker always follows with a list reload.
+    ToolPolicyRevoked(Result<usize, String>),
     ProvidersLoaded(Vec<ProviderCatalogEntry>),
     ProvidersFailed(String),
-    ProviderLoginDone { rail_id: String, response: ProviderLoginResponse },
-    ProviderLogoutDone { rail_id: String, response: ProviderLogoutResponse },
-    ProviderInstallProgress { rail_id: String, session_id: String, phase: ProviderInstallPhase, tail: String },
-    ProviderInstallDone { rail_id: String, response: ProviderInstallResponse },
+    ProviderLoginDone {
+        rail_id: String,
+        response: ProviderLoginResponse,
+    },
+    ProviderLogoutDone {
+        rail_id: String,
+        response: ProviderLogoutResponse,
+    },
+    ProviderInstallProgress {
+        rail_id: String,
+        session_id: String,
+        phase: ProviderInstallPhase,
+        tail: String,
+    },
+    ProviderInstallDone {
+        rail_id: String,
+        response: ProviderInstallResponse,
+    },
     /// Server header-model prefs load result: Some(prefs) on success
     /// (possibly the empty default), None when the load failed and the
     /// local prefs simply stay in charge (silent, best-effort sync).
     UiModelPrefsLoaded(Option<UiModelPrefs>),
-    ProviderTestDone { rail_id: String, response: ProviderTestResponse },
-    ProviderModelsLoaded { rail_id: String, models: Vec<ProviderModelInfo>, open_models: bool },
-    ProviderVaultDone { rail_id: String, key_name: String, deleted: bool },
-    ProviderActionFailed { rail_id: Option<String>, message: String },
+    ProviderTestDone {
+        rail_id: String,
+        response: ProviderTestResponse,
+    },
+    ProviderModelsLoaded {
+        rail_id: String,
+        models: Vec<ProviderModelInfo>,
+        open_models: bool,
+    },
+    ProviderVaultDone {
+        rail_id: String,
+        key_name: String,
+        deleted: bool,
+    },
+    ProviderActionFailed {
+        rail_id: Option<String>,
+        message: String,
+    },
 }
 
 /// Draft for the "Yeni Bot" create form (bot_create view + state).
@@ -775,4 +939,3 @@ pub enum ProvidersStatusFilter {
     Ready,
     NeedsStep,
 }
-

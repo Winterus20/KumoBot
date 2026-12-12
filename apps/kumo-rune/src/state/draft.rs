@@ -3,6 +3,8 @@
 
 use super::*;
 
+use crate::approval_card::approval_always_durable;
+
 /// Hard bound on decoded attachment thumbnails kept for the session.
 /// Thumbs are keyed by upload id and the map outlives individual
 /// messages; without a cap a long session of image sends accumulates
@@ -76,9 +78,7 @@ fn thumb_header_rejected(mime: &str, bytes: &[u8]) -> bool {
     let Some(format) = image_format_for_mime(mime) else {
         return false;
     };
-    match image::ImageReader::with_format(std::io::Cursor::new(bytes), format)
-        .into_dimensions()
-    {
+    match image::ImageReader::with_format(std::io::Cursor::new(bytes), format).into_dimensions() {
         Ok((w, h)) => crate::avatar::photo::too_large(bytes.len(), w, h),
         Err(_) => false,
     }
@@ -198,7 +198,11 @@ impl AppState {
     }
 
     pub fn retry_draft_attachment(&mut self, local_id: &str) {
-        let Some(att) = self.draft_attachments.iter().find(|a| a.local_id == local_id) else {
+        let Some(att) = self
+            .draft_attachments
+            .iter()
+            .find(|a| a.local_id == local_id)
+        else {
             return;
         };
         let (filename, content_type, source) = (
@@ -206,7 +210,11 @@ impl AppState {
             att.content_type.clone(),
             att.source.clone(),
         );
-        if let Some(att) = self.draft_attachments.iter_mut().find(|a| a.local_id == local_id) {
+        if let Some(att) = self
+            .draft_attachments
+            .iter_mut()
+            .find(|a| a.local_id == local_id)
+        {
             att.status = DraftAttachStatus::Uploading;
         }
         self.send_command(UiCommand::UploadDraftFile {
@@ -218,7 +226,11 @@ impl AppState {
     }
 
     pub fn apply_upload_finished(&mut self, local_id: &str, result: Result<AttachmentDto, String>) {
-        let Some(att) = self.draft_attachments.iter_mut().find(|a| a.local_id == local_id) else {
+        let Some(att) = self
+            .draft_attachments
+            .iter_mut()
+            .find(|a| a.local_id == local_id)
+        else {
             return;
         };
         match result {
@@ -478,19 +490,33 @@ impl AppState {
     }
 
     /// Record a decision locally and hand the decide call to the worker
-    /// (kumo-client decide_approval). always=true also flips the Ask/Auto
-    /// segment so the standing rule is visible immediately.
+    /// (kumo-client decide_approval).
+    ///
+    /// "Always" only flips the Ask/Auto segment when the server can actually
+    /// record a policy for this action. Non-durable approvals never leave the
+    /// user with a false standing rule; when the ask could not be honored the
+    /// decision row carries the honest one-line note instead. A denied request
+    /// carrying `always` (never sent by the card) keeps the historical marker
+    /// flip so the rollback path stays exact.
     pub fn decide_approval(&mut self, id: &str, decision: ApprovalDecision, always: bool) {
+        let durable = self
+            .approvals
+            .iter()
+            .find(|a| a.id == id)
+            .is_some_and(approval_always_durable);
         // Optimistic flip, tracked for rollback: the marker encodes
         // this approval's id, the decision kind and the pre-flip
-        // approval-mode value (only when `always` flipped it), so a
+        // approval-mode value (only when the flip happened), so a
         // failed decide call (ClientEvent::Failed) can restore the
         // card to Pending exactly. Server confirmation removes the
         // marker in apply_approval. The key lives in
         // approval_details_open under a prefix no card id carries, so
         // detail expansion (exact-id contains) never sees it.
+        let flips_auto = always
+            && (decision == ApprovalDecision::Deny
+                || (decision == ApprovalDecision::Approve && durable));
         let prev_auto = self.approval_mode_auto;
-        if always {
+        if flips_auto {
             self.approval_mode_auto = true;
         }
         let kind = if decision == ApprovalDecision::Deny {
@@ -498,13 +524,23 @@ impl AppState {
         } else {
             "approve"
         };
-        let auto = if always {
-            if prev_auto { "auto1" } else { "auto0" }
+        let auto = if flips_auto {
+            if prev_auto {
+                "auto1"
+            } else {
+                "auto0"
+            }
         } else {
             "keep"
         };
         self.approval_details_open
             .insert(format!("pending-decision:{id}:{kind}:{auto}"));
+        if always && decision == ApprovalDecision::Approve && !durable {
+            // Honest always: the click stands as allow-once, and the decided
+            // row says so instead of the Auto segment lying.
+            self.approval_details_open
+                .insert(format!("always-not-durable:{id}"));
+        }
         // Denied decisions pulse the bot avatar Blocked for 6 s
         // (bot_avatar_state reads avatar_blocked_until against the poll clock).
         let denied_bot = if decision == ApprovalDecision::Deny {
@@ -534,6 +570,43 @@ impl AppState {
             always,
         });
         self.rebuild_timeline();
+    }
+
+    /// Applies the server's honest always outcome to the local state.
+    ///
+    /// The decide response reports `policy_recorded`; when it is false the
+    /// always click stood as allow-once, so the optimistic Auto flip is rolled
+    /// back to the value carried by the pending marker and the decided row
+    /// gains the one-line honest note. The worker forwards the field as
+    /// `ClientEvent::ApprovalPolicyOutcome` ahead of the resolved envelope
+    /// (which clears the marker), and `apply_client_event` calls this hook.
+    pub fn reconcile_always_outcome(&mut self, id: &str, policy_recorded: bool) {
+        if policy_recorded {
+            return;
+        }
+        let prefix = format!("pending-decision:{id}:approve:");
+        let markers: Vec<String> = self
+            .approval_details_open
+            .iter()
+            .filter(|key| key.starts_with(&prefix))
+            .cloned()
+            .collect();
+        for marker in markers {
+            let auto = marker
+                .rsplit_once(':')
+                .map(|(_, auto)| auto)
+                .unwrap_or("keep");
+            match auto {
+                "auto1" => self.approval_mode_auto = true,
+                "auto0" => self.approval_mode_auto = false,
+                _ => {}
+            }
+            self.approval_details_open.remove(&marker);
+            self.approval_details_open
+                .insert(format!("pending-decision:{id}:approve:keep"));
+        }
+        self.approval_details_open
+            .insert(format!("always-not-durable:{id}"));
     }
 
     /// Rolls every still-unconfirmed optimistic approval decision
@@ -574,8 +647,16 @@ impl AppState {
                 }
             }
             match auto {
-                "auto1" => self.approval_mode_auto = true,
-                "auto0" => self.approval_mode_auto = false,
+                "auto1" => {
+                    self.approval_mode_auto = true;
+                    self.approval_details_open
+                        .insert(format!("always-not-durable:{id}"));
+                }
+                "auto0" => {
+                    self.approval_mode_auto = false;
+                    self.approval_details_open
+                        .insert(format!("always-not-durable:{id}"));
+                }
                 _ => {}
             }
         }
@@ -599,7 +680,8 @@ impl AppState {
             }
         }
         self.messages.retain(|m| m.bot_id != bot_id);
-        self.approvals.retain(|a| a.bot_id.as_deref() != Some(bot_id));
+        self.approvals
+            .retain(|a| a.bot_id.as_deref() != Some(bot_id));
         for att_id in &removed_att_ids {
             self.attachment_thumbs.remove(att_id);
         }
@@ -650,9 +732,15 @@ mod tests {
     #[test]
     fn thumb_size_gate_rejects_only_known_oversize() {
         let max = crate::avatar::photo::MAX_PICK_BYTES as u64;
-        assert!(!thumb_size_rejected(None), "unknown size passes to the post-read check");
+        assert!(
+            !thumb_size_rejected(None),
+            "unknown size passes to the post-read check"
+        );
         assert!(!thumb_size_rejected(Some(0)));
-        assert!(!thumb_size_rejected(Some(max)), "exactly at the bound decodes");
+        assert!(
+            !thumb_size_rejected(Some(max)),
+            "exactly at the bound decodes"
+        );
         assert!(thumb_size_rejected(Some(max + 1)));
     }
 
@@ -722,5 +810,156 @@ mod tests {
         // Pruning an under-limit map is a no-op.
         prune_map_to_limit(&mut map, MAX_ATTACHMENT_THUMBS + 10);
         assert_eq!(map.len(), MAX_ATTACHMENT_THUMBS);
+    }
+
+    fn draft_test_approval(
+        id: &str,
+        kind: kumo_proto::ApprovalKind,
+        payload: serde_json::Value,
+    ) -> kumo_proto::ApprovalRequest {
+        kumo_proto::ApprovalRequest {
+            id: id.to_string(),
+            bot_id: Some("bot-1".to_string()),
+            kind,
+            summary: "test".to_string(),
+            payload,
+            status: kumo_proto::ApprovalStatus::Pending,
+            decided_by: None,
+            decided_at: None,
+            created_at: String::new(),
+        }
+    }
+
+    fn draft_test_state(a: kumo_proto::ApprovalRequest) -> AppState {
+        let mut s = AppState::new();
+        s.approvals.push(a);
+        s
+    }
+
+    #[test]
+    fn non_durable_always_stays_in_ask_mode_and_notes_honestly() {
+        let mut s = draft_test_state(draft_test_approval(
+            "apr-custom",
+            kumo_proto::ApprovalKind::Custom,
+            serde_json::Value::Null,
+        ));
+        s.decide_approval("apr-custom", ApprovalDecision::Approve, true);
+        assert!(
+            !s.approval_mode_auto,
+            "a custom approval cannot record a durable policy, so Auto must not flip"
+        );
+        assert!(
+            s.approval_details_open
+                .contains("always-not-durable:apr-custom"),
+            "the decided row must carry the honest one-line note"
+        );
+        assert!(s
+            .approval_details_open
+            .contains("pending-decision:apr-custom:approve:keep"));
+    }
+
+    #[test]
+    fn durable_always_flips_auto_optimistically() {
+        let mut s = draft_test_state(draft_test_approval(
+            "apr-shell",
+            kumo_proto::ApprovalKind::ShellExec,
+            serde_json::json!({ "command": "cargo test" }),
+        ));
+        s.decide_approval("apr-shell", ApprovalDecision::Approve, true);
+        assert!(s.approval_mode_auto);
+        assert!(s
+            .approval_details_open
+            .contains("pending-decision:apr-shell:approve:auto0"));
+        assert!(!s
+            .approval_details_open
+            .contains("always-not-durable:apr-shell"));
+    }
+
+    #[test]
+    fn server_declined_always_rolls_the_auto_segment_back() {
+        let mut s = draft_test_state(draft_test_approval(
+            "apr-shell",
+            kumo_proto::ApprovalKind::ShellExec,
+            serde_json::json!({ "command": "cargo test" }),
+        ));
+        s.decide_approval("apr-shell", ApprovalDecision::Approve, true);
+        assert!(s.approval_mode_auto, "precondition: optimistic flip");
+
+        // response.policy_recorded = false: the always click stood as
+        // allow-once, so the Auto segment returns to its pre-flip value.
+        s.reconcile_always_outcome("apr-shell", false);
+        assert!(!s.approval_mode_auto);
+        assert!(s
+            .approval_details_open
+            .contains("always-not-durable:apr-shell"));
+
+        // policy_recorded = true keeps the standing rule.
+        let mut confirmed = draft_test_state(draft_test_approval(
+            "apr-shell",
+            kumo_proto::ApprovalKind::ShellExec,
+            serde_json::json!({ "command": "cargo test" }),
+        ));
+        confirmed.decide_approval("apr-shell", ApprovalDecision::Approve, true);
+        confirmed.reconcile_always_outcome("apr-shell", true);
+        assert!(confirmed.approval_mode_auto);
+        assert!(!confirmed
+            .approval_details_open
+            .contains("always-not-durable:apr-shell"));
+    }
+
+    #[test]
+    fn decide_response_policy_flag_reaches_the_reconcile_hook() {
+        let approval = draft_test_approval(
+            "apr-shell",
+            kumo_proto::ApprovalKind::ShellExec,
+            serde_json::json!({ "command": "cargo test" }),
+        );
+        let mut s = draft_test_state(approval.clone());
+        s.decide_approval("apr-shell", ApprovalDecision::Approve, true);
+        assert!(s.approval_mode_auto, "precondition: optimistic flip");
+
+        // The exact event the worker sends when the decide response reports
+        // policy_recorded=false: the Auto segment returns to its pre-flip
+        // value and the decided row carries the honest note.
+        s.apply_client_event(crate::state::ClientEvent::ApprovalPolicyOutcome {
+            id: "apr-shell".to_string(),
+            policy_recorded: false,
+        });
+        assert!(
+            !s.approval_mode_auto,
+            "the server declined the standing rule"
+        );
+        assert!(s
+            .approval_details_open
+            .contains("always-not-durable:apr-shell"));
+
+        // policy_recorded=true keeps the standing rule and no note.
+        let mut confirmed = draft_test_state(approval);
+        confirmed.decide_approval("apr-shell", ApprovalDecision::Approve, true);
+        confirmed.apply_client_event(crate::state::ClientEvent::ApprovalPolicyOutcome {
+            id: "apr-shell".to_string(),
+            policy_recorded: true,
+        });
+        assert!(confirmed.approval_mode_auto, "a recorded policy keeps Auto");
+        assert!(!confirmed
+            .approval_details_open
+            .contains("always-not-durable:apr-shell"));
+    }
+
+    #[test]
+    fn failed_decide_restores_ask_mode_and_notes_honestly() {
+        let mut s = draft_test_state(draft_test_approval(
+            "apr-fs",
+            kumo_proto::ApprovalKind::FsWrite,
+            serde_json::json!({ "path": "src/main.rs", "content": "x" }),
+        ));
+        s.decide_approval("apr-fs", ApprovalDecision::Approve, true);
+        assert!(s.approval_mode_auto, "precondition: optimistic flip");
+        s.rollback_pending_approval_decisions();
+        assert_eq!(s.approvals[0].status, kumo_proto::ApprovalStatus::Pending);
+        assert!(!s.approval_mode_auto);
+        assert!(s
+            .approval_details_open
+            .contains("always-not-durable:apr-fs"));
     }
 }

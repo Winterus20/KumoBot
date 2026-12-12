@@ -1,7 +1,7 @@
 ---
 title: Computer Use Master Planı — Her Bota Kendi Bilgisayarı (Tarayıcı / Bilgisayar / Sanal Makine)
 date: 2026-12-12
-status: draft
+status: partially-implemented
 tags: [core, security, mcp, acp, bots, ui]
 ---
 
@@ -151,6 +151,52 @@ Kademeli politika:
 2. **Faz D'de yeni crate (`kumo-computer` benzeri supervisor): onaylandı.** İlke olarak onaylıdır; ilk fazlarda crate açılmaz, D fazında kurulur.
 3. **Varsayılan izin seviyesi Rahat: onaylandı.** Tanım yukarıdaki "Varsayılan izin seviyesi" maddesindedir. Kullanıcı sonradan bot başına Sor/Sıkı seviyesine sıkabilir.
 4. Kalan tek sözleşme adımı süreç gereğidir, ayrı onay kalemi değildir: `ComputerAction` proto değişikliği additive olsa da frozen contract + ts-rs regen + feature branch ister; uygulama fazında olağan süreçle yapılır.
+
+## Uygulama Durumu (Faz A kapandı, 2026-12-12)
+
+Faz 0'ın tanılama kalemleri ve Faz A'nın tamamı uygulandı; iki spike koşuldu. Dilim listesi, test sayıları ve kanıt yolları [günlükte](../log/2026-12-12-computer-use-uygulama.md); aşağıdaki tablo yalnız hükmü taşır.
+
+### Ne yapıldı (Faz 0 kapanışı + Faz A)
+
+| Dilim | Sonuç |
+|---|---|
+| Bot bilgisayarı ayarı | `ComputerConfig` (proto additive) + store şema v18; bot panelinde mod / izin / tarayıcı profili / CAPTCHA seçimi |
+| Prompt cache iki yolu | `<system-update type="computer">` native bağlama ve harici istem, iki yola da bağlı |
+| MCP kapsamı | Bot başına kapsam filtresi ACP + Copilot + native advertise/dispatch; imza + evict, `session/resume`, `env` `EnvVariable[]` |
+| Rune Bilgisayar bölümü | Dürüst kart (sahte "canlı" yok), tek TR sözlük |
+| Tarayıcı klonları | `browser-<8>` kimliği, restart sweep, ölü klon diriltme, silme temizliği, async yol |
+| Always-allow P0 | Onay kimliği gate'te üretilir + replay + v19/v20 migration; token sınırı + metakarakter yasağı; dosyada tam eşitlik; legacy yol silindi; izin listesi/iptal API+UI; dış ajan explicit-none |
+| Sözleşme | Frozen contract gereği `ts-rs` çıktısı yenilendi |
+
+### Spike hükümleri
+
+| Spike | Hüküm |
+|---|---|
+| **Playwright MCP 0.0.87** | **Çalışıyor:** 25 araç, iki profil eşzamanlı, close sonrası kırık yok, image response omit + dosya yolu, ağda example.com yok (probe google/localhost). **Engel:** RCE-eşdeğeri `browser_run_code_unsafe` çekirdekte kapatılamıyor → araç düzeyi kapı şart; kurulamazsa **Chrome DevTools MCP**'ye geçilir |
+| **cua-driver 0.73.7** | **PASS:** imza (Cua AI Inc), hash, izole kurulum, arka planda odak/imleç çalmıyor, bounded çalışma, DPI 0 px, overlay capture-dışı, dayanıklılık. **Uyarı:** tıklamada `effect=unverifiable` (yalnız UIA `type_text` confirmed) → başarı **post-state doğrulamasıyla** ölçülür. Resmî uninstall UAC'li görev yüzünden çalışmadı; eşdeğer izole temizlik yapıldı. Makinede önceden `cua-driver-serve` görevi vardı |
+
+### Bağlayıcı kararlar
+
+- **Playwright:** araç düzeyi kapı (allowlist + `browser_run_code_unsafe` yasak) şart; core'da kapatılamıyorsa Chrome DevTools MCP. `effect==confirmed` şartı koyulmaz (yalancı negatif üretir).
+- **UI/UX sözleşmesi:** imleç üç katman (mantıksal hedef / ekran overlay'i / panel işaretçisi); Devral düğmesi ekranın **alt ortasında** toggle; **Esc = Durdur**; iade metni **"Ajana geri ver"** ("Bırak" yasak); canlı = 3 sn taze / 10 sn koptu; güvenli form yalnız gerçek sır hattı varsa. **Toggle rakiplerin birincil kaynağında yok — bu bizim kararımız.** Devral görevi duraklatır, Durdur ayrı eylemdir.
+- cua-driver sidecar sınaması, Faz D `kumo-computer` crate'i ve Rahat varsayılan izin onayları aynen geçerli.
+
+### Kalan işler
+
+- **Faz B kalıntısı:** bilgisayar eylem türü + uygulama katmanları + `always` yasağı sınıfları kapıda; kalıcı tarayıcı oturumu/profil bağlaması; tıklama doğrulama görüntüsü.
+- **Faz C:** Windows sürücü köprüsü (cua-driver MCP sidecar), overlay imleç + panel işaretçisi, alt orta Devral toggle + devralma kilidi, sürücü yoksa modun sebebiyle fail-closed görünmesi, post-state doğrulamalı tıklama.
+- **Faz D:** bot başına konteyner + kalıcı disk, ağ alan adı filtresi, boşta uyku/uyanma, supervisor; görsel girdi (screenshot→model) yolu.
+
+### Açık riskler
+
+| Risk | Durum |
+|---|---|
+| `kumo-store` compaction `updated_at` bump'ı route'u geçersizleştiriyor | Bilinçli kabul; daraltma opsiyonu açık |
+| Karışık `67d821b` commit'i (96 dosya) | Commit hijyeni bekliyor |
+| ACP resume-only ajanlarda restart geçmişi sürdürülmüyor | Açık; oturum yeniden kurulumunda geçmiş kaybı |
+| Store app bounded grant | Test edilmedi |
+| Çok-monitör overlay | Test edilmedi |
+| cua-driver resmî uninstall | UAC'li görev yüzünden koşmuyor; temizlik el ile eşdeğer yapıldı |
 
 ## Doğrulanmamış Noktalar
 
