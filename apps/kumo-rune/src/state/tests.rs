@@ -164,9 +164,12 @@ fn header_model_groups_pin_current_and_filter() {
 #[test]
 fn header_model_toggle_loads_and_select_applies() {
     let mut s = header_menu_state();
+    // A landed list carries its fetch stamp (ProviderModelsLoaded writes one);
+    // a fresh cache is what the picker draws without asking the provider.
+    s.stamp_provider_models_fetched("openai-compat");
     s.toggle_header_model_menu();
     assert!(s.header_model_menu_open);
-    // Available + uncached entries start loading; cached ones skip.
+    // Entries with no fresh list start loading; fresh ones skip.
     assert!(s.provider_busy_label("copilot").is_some());
     assert!(s.provider_busy_label("openai-compat").is_none());
 
@@ -718,6 +721,72 @@ fn header_menu_search_uses_shared_alias_matcher() {
         .expect("openai group");
     assert_eq!(openai.models.len(), 1);
     assert_eq!(openai.models[0].id, "gpt-x");
+}
+
+#[test]
+fn provider_model_cache_roundtrip_restores_lists_and_stamps() {
+    let mut source = header_menu_state();
+    source.provider_models.insert(
+        "copilot".to_string(),
+        vec![
+            ProviderModelInfo {
+                id: "mai-code-2-flash".to_string(),
+                display_name: Some("MAI Code 2 Flash".to_string()),
+                is_free: true,
+                context_window: Some(128_000),
+                supports_vision: Some(true),
+                ..Default::default()
+            },
+            header_model_info("plain-model"),
+        ],
+    );
+    source.stamp_provider_models_fetched("copilot");
+    let doc = source.provider_model_cache_json();
+
+    let mut restored = AppState::new();
+    restored.apply_provider_model_cache(&doc.to_string());
+    let models = restored.provider_models.get("copilot").expect("cached list");
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0].display_name.as_deref(), Some("MAI Code 2 Flash"));
+    assert!(models[0].is_free);
+    assert_eq!(models[0].context_window, Some(128_000));
+    // Fresh from the file: the prefetch must not refetch it.
+    assert!(!restored.provider_models_stale("copilot"));
+
+    // A stamp older than the TTL marks the list for a background refresh;
+    // rows stay on screen meanwhile.
+    restored
+        .provider_models_fetched_ms
+        .insert("copilot".to_string(), 1);
+    assert!(restored.provider_models_stale("copilot"));
+    assert!(restored.provider_models_stale("never-fetched"));
+}
+
+#[test]
+fn providers_loaded_prefetches_models_without_the_menu_open() {
+    let mut s = AppState::new();
+    s.load_demo();
+    s.providers = Vec::new();
+    s.provider_models.clear();
+    s.provider_models_fetched_ms.clear();
+    s.providers_loaded = false;
+    s.header_model_menu_open = false;
+    s.apply_client_event(ClientEvent::ProvidersLoaded(vec![
+        catalog_entry("openai-compat", "OpenAI", ProviderKind::OpenAiCompat, true),
+        catalog_entry("copilot", "Copilot", ProviderKind::CopilotSdk, true),
+    ]));
+    // The catalog alone starts the prefetch: opening the picker later finds
+    // rows or a request already in flight.
+    assert!(s.provider_busy_label("openai-compat").is_some());
+    assert!(s.provider_busy_label("copilot").is_some());
+
+    // A fresh cached list is not fetched again.
+    let mut s = header_menu_state();
+    s.stamp_provider_models_fetched("openai-compat");
+    s.provider_busy.clear();
+    s.queue_header_model_loads();
+    assert!(s.provider_busy_label("openai-compat").is_none());
+    assert!(s.provider_busy_label("copilot").is_some());
 }
 
 #[test]

@@ -45,6 +45,7 @@ mod draft;
 mod events;
 mod header;
 mod helpers;
+mod models_cache;
 mod palette;
 mod screens;
 mod tick;
@@ -323,6 +324,13 @@ pub struct AppState {
     pub provider_login_poll_at: HashMap<String, f64>,
     pub provider_install_results: HashMap<String, ProviderInstallResponse>,
     pub provider_models: HashMap<String, Vec<ProviderModelInfo>>,
+    /// When each cached list was fetched (epoch ms): the prefetch refreshes
+    /// only the lists that are missing or older than the cache TTL.
+    pub provider_models_fetched_ms: HashMap<String, u64>,
+    /// On-disk model-list cache (native only); None on wasm and until the
+    /// first poll arms it.
+    model_cache_path: Option<PathBuf>,
+    model_cache_loaded: bool,
     pub provider_models_open: HashSet<String>,
     pub provider_code_edit: TextEdit,
     pub provider_code_target: Option<String>,

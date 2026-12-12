@@ -93,6 +93,9 @@ fn ensure_client(s: &mut AppState) {
 pub(super) fn poll_app(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     ensure_client(s);
     s.ensure_header_model_prefs_loaded();
+    // Model lists come from disk first: the picker has rows on its first open
+    // even while the daemon is still answering.
+    s.ensure_provider_model_cache_loaded();
     s.ensure_avatar_motion_pref_loaded();
     // Web: no worker thread exists, so the poll hook also drives the
     // current-thread runtime hosting the worker loop (see the wasm
@@ -138,9 +141,14 @@ pub(super) fn poll_app(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     if s.tab == RailTab::Plugins && s.ensure_plugins_loaded() {
         changed = true;
     }
+    // The catalog (and with it the background model prefetch) starts as soon
+    // as the daemon answers, instead of waiting for the Providers screen or
+    // the model menu to be opened.
+    if s.connection == ConnectionStatus::Live && s.ensure_providers_loaded() {
+        changed = true;
+    }
     // First entry to the Providers tab auto-loads the catalog once
     // (task-24); a refresh failure keeps the error visible for retry.
-    // The header model menu ensures the same load on first open.
     if s.tab == RailTab::Providers && s.ensure_providers_loaded() {
         changed = true;
     }

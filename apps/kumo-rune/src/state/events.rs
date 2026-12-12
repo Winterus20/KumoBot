@@ -168,11 +168,11 @@ impl AppState {
                 self.providers_loading = false;
                 self.providers_loaded = true;
                 self.providers_error = None;
-                // First header-menu open from the Chat tab: the catalog
-                // just landed, so fill the open menu's groups now.
-                if self.header_model_menu_open {
-                    self.queue_header_model_loads();
-                }
+                // Start the background model prefetch as soon as the catalog
+                // is known: by the time the picker opens, its providers have
+                // rows instead of a spinner. Fresh on-disk cache entries are
+                // skipped by the queue's staleness gate.
+                self.queue_header_model_loads();
             }
             ClientEvent::ProvidersFailed(message) => {
                 // Provider endpoint failure is screen-local: it must not
@@ -300,7 +300,9 @@ impl AppState {
                             .insert(rail_id.clone(), added.into_iter().collect());
                     }
                 }
+                self.stamp_provider_models_fetched(&rail_id);
                 self.provider_models.insert(rail_id, models);
+                self.persist_provider_model_cache();
             }
             ClientEvent::ProviderVaultDone {
                 rail_id, deleted, ..

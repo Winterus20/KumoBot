@@ -718,7 +718,7 @@ fn header_rail_row(theme: &UiTheme, entry: &HeaderRailEntry, selected: bool) -> 
 
 /// Head of the model pane: which provider (or shortcut) the right column is
 /// showing, how many rows it carries, and whether it is the bot's provider.
-fn header_pane_head(theme: &UiTheme, entry: &HeaderRailEntry) -> El {
+fn header_pane_head(theme: &UiTheme, entry: &HeaderRailEntry, refreshing: bool) -> El {
     let mut head = row()
         .key("header-pane-head")
         .w_full()
@@ -736,10 +736,32 @@ fn header_pane_head(theme: &UiTheme, entry: &HeaderRailEntry) -> El {
                 .color(theme.text_faint),
         )
         .child(el().grow(1.0));
+    if refreshing {
+        // Cached rows stay on screen while the refresh runs; this says why
+        // the numbers under the head may still move.
+        head = head.child(
+            text("yenileniyor…")
+                .key("header-pane-refreshing")
+                .font(ts::CAPTION)
+                .color(theme.text_secondary),
+        );
+    }
     if entry.is_current {
         head = head.child(text("geçerli").font(ts::CAPTION).color(theme.accent));
     }
     head
+}
+
+/// Height cap for the model-menu panes: the card (132 pt chrome + effort
+/// block + this body) never takes the full window — at most the absolute
+/// BODY_MAX of pane rows, and at most CARD_MAX_FRACTION of the window.
+/// Both panes scroll internally, so the cap only limits visible rows.
+fn model_menu_body_cap(win_h: f32, y: f32, effort_h: f32) -> f32 {
+    const BODY_MAX: f32 = 420.0;
+    const CARD_MAX_FRACTION: f32 = 0.66;
+    let win_cap = (win_h - y - 12.0 - 132.0 - effort_h).max(140.0);
+    let fraction_cap = (win_h * CARD_MAX_FRACTION - 132.0 - effort_h).max(140.0);
+    win_cap.min(BODY_MAX).min(fraction_cap).clamp(140.0, win_cap)
 }
 
 /// Header model menu: full-window scrim (tap closes) plus an absolute Popover
@@ -768,7 +790,9 @@ pub fn model_menu_overlay(
     // The panel's side slot is as wide as the user dragged it (main_width is
     // passed in for that reason), so the card keeps its 56 pt clear of it.
     let panel_w = if s.right_panel_open { panel_width(s, main_width) } else { 0.0 };
-    let x = (win_w - panel_w - 56.0 - CARD_W).max(8.0);
+    // Narrow windows shrink the card instead of pushing it off-screen.
+    let card_w = CARD_W.min((win_w - panel_w - 16.0).max(280.0));
+    let x = (win_w - panel_w - 56.0 - card_w).max(8.0);
     let y = safe_top + 56.0;
     let profile = s.selected_bot_profile();
     let current_model = profile.map(|p| p.model.clone());
@@ -788,13 +812,15 @@ pub fn model_menu_overlay(
     // Chrome around the panes: padding, title, search, count and footer, plus
     // the effort block when the present model reports levels.
     let effort_h = if effort.is_some() { 58.0 } else { 0.0 };
-    // The card sizes to its rows and only scrolls past the window edge: a
-    // two-model provider should not open a mostly empty half-screen panel.
+    // The card sizes to its rows, capped well below the window edge (see
+    // model_menu_body_cap): a two-model provider should not open a mostly
+    // empty panel, and a provider with hundreds of models should not cover
+    // the chat either — both panes scroll internally.
     // (Rune's grow children collapse in an auto-height column, so the height is
     // counted here and handed to the pane row instead.)
     let rail_content = rail.len() as f32 * 32.0 + 4.0;
     let pane_content = 34.0 + s.header_pane_rows().len() as f32 * 50.0;
-    let max_body = (win_h - y - 12.0 - 132.0 - effort_h).max(140.0);
+    let max_body = model_menu_body_cap(win_h, y, effort_h);
     let body_h = rail_content.max(pane_content).clamp(140.0, max_body);
     let h = 132.0 + effort_h + body_h;
 
@@ -803,7 +829,7 @@ pub fn model_menu_overlay(
         .role("dialog")
         .label("Model seç")
         .absolute(x, y)
-        .w(CARD_W)
+        .w(card_w)
         .h(h)
         .padding(10.0)
         .gap(8.0)
@@ -983,7 +1009,12 @@ pub fn model_menu_overlay(
             .shrink()
             .gap(8.0);
         if let Some(entry) = selection.clone() {
-            pane = pane.child(header_pane_head(theme, &entry));
+            // One projection for the head and the rows: they must agree on
+            // what is on screen, and the refresh flag comes from the same
+            // groups the rows are drawn from.
+            let pane_groups = s.header_pane_groups();
+            let refreshing = pane_groups.iter().any(|group| group.busy);
+            pane = pane.child(header_pane_head(theme, &entry, refreshing));
             let mut rows_col = col()
                 .key("header-model-pane-list")
                 .w_full()
@@ -1028,7 +1059,7 @@ pub fn model_menu_overlay(
                 }
             } else {
                 let grouped = entry.id.is_empty();
-                for group in s.header_pane_groups() {
+                for group in pane_groups {
                     let mut gcol = col()
                         .key(format!("header-model-pane-group-{}", group.entry_id))
                         .w_full()
@@ -1056,7 +1087,7 @@ pub fn model_menu_overlay(
                                 .child(el().grow(1.0)),
                         );
                     }
-                    if group.busy {
+                    if group.models.is_empty() && group.busy {
                         gcol = gcol.child(
                             text("Modeller yükleniyor…")
                                 .font(ts::LABEL)

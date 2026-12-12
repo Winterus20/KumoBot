@@ -282,6 +282,20 @@ pub fn model_capability_suffix(info: &ProviderModelInfo) -> String {
     }
 }
 
+/// Wall clock in epoch milliseconds: the model-cache staleness stamp. Same
+/// clock on both targets (native chrono, wasm Date.now) so a cache written on
+/// one build is read the same way by the other.
+pub(super) fn epoch_ms() -> u64 {
+    #[cfg(target_arch = "wasm32")]
+    {
+        js_sys::Date::now() as u64
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        chrono::Utc::now().timestamp_millis().max(0) as u64
+    }
+}
+
 pub(super) fn now_hhmm() -> String {
     #[cfg(target_arch = "wasm32")]
     {

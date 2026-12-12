@@ -811,6 +811,42 @@ fn model_menu_rail_switch_shows_that_providers_models() {
 }
 
 #[test]
+fn model_menu_shows_cached_rows_while_refreshing() {
+    let mut rt = model_menu_runtime();
+    rt.update(|s: &mut AppState, _tx| {
+        // Cached rows + an in-flight refresh: the list stays readable and the
+        // head says why it may still change.
+        s.header_rail_focus = Some("acp_opencode".to_string());
+        s.provider_busy
+            .insert("acp_opencode".to_string(), "Modeller yükleniyor…");
+    });
+    settle(&mut rt);
+    find(&rt, "header-model-acp_opencode-opencode/pro");
+    find(&rt, "header-pane-refreshing");
+    assert!(
+        rt.elements()
+            .iter()
+            .all(|e| e.text.as_deref() != Some("Modeller yükleniyor…")),
+        "cached rows replace the loading placeholder"
+    );
+
+    // A provider with no rows yet keeps the honest placeholder (the rail
+    // lists it only while it is loading, has an error, or is the bot's own).
+    rt.update(|s: &mut AppState, _tx| {
+        s.header_rail_focus = Some("token_harbor".to_string());
+        s.provider_busy
+            .insert("token_harbor".to_string(), "Modeller yükleniyor…");
+    });
+    settle(&mut rt);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Modeller yükleniyor…")),
+        "an empty cache still says it is loading"
+    );
+}
+
+#[test]
 fn model_menu_tab_steps_the_provider_rail() {
     let mut rt = model_menu_runtime();
     // The live menu hands the search field focus when it opens (the pill's
@@ -909,6 +945,28 @@ fn model_menu_empty_state_offers_the_clear_action() {
     settle(&mut rt);
     assert!(live(&rt, "header-model-panes"), "the cleared panes come back");
     assert!(!live(&rt, "header-model-empty"), "the empty state leaves");
+}
+
+#[test]
+fn model_menu_body_cap_keeps_the_card_off_the_full_window() {
+    // Tall window, tall catalog: the absolute cap wins (card 132+58+420).
+    assert_eq!(model_menu_body_cap(1080.0, 56.0, 58.0), 420.0);
+    // Standard 800 pt window: the 66% fraction cap wins.
+    let cap = model_menu_body_cap(800.0, 56.0, 58.0);
+    assert!((132.0 + 58.0 + cap - 528.0).abs() < 0.01, "card height {cap}");
+    let cap = model_menu_body_cap(800.0, 56.0, 0.0);
+    assert!((132.0 + cap - 528.0).abs() < 0.01, "card height {cap}");
+    // Tiny window: the 140 pt floor holds, never above the window cap.
+    assert_eq!(model_menu_body_cap(480.0, 56.0, 58.0), 140.0);
+    for win_h in [500.0, 720.0, 900.0, 1440.0] {
+        let cap = model_menu_body_cap(win_h, 56.0, 58.0);
+        let win_cap = (win_h - 56.0 - 12.0 - 132.0 - 58.0).max(140.0);
+        assert!(cap <= win_cap + 0.01, "win {win_h}: cap {cap} > win {win_cap}");
+        assert!(
+            132.0 + 58.0 + cap <= win_h * 0.66 + 0.01 || cap <= 140.01,
+            "win {win_h}: card over fraction"
+        );
+    }
 }
 
 #[test]

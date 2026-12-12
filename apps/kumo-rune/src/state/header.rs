@@ -782,8 +782,11 @@ impl AppState {
             .collect();
         ordered.sort_by_key(|e| !is_current(e));
         for entry in ordered {
-            if self.provider_models.contains_key(&entry.id)
-                || self.provider_busy_label(&entry.id).is_some()
+            // A fresh cached list is the answer: the picker draws it without
+            // waiting on the provider handshake. Only missing or stale lists
+            // are fetched, and a fetch never blocks the rows already shown.
+            if self.provider_busy_label(&entry.id).is_some()
+                || !self.provider_models_stale(&entry.id)
             {
                 continue;
             }
