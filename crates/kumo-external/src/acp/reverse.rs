@@ -445,7 +445,7 @@ fn exit_info_from_status(status: &std::process::ExitStatus) -> TerminalExit {
     #[cfg(unix)]
     let signal = {
         use std::os::unix::process::ExitStatusExt;
-        status.signal().map(|s| format!("SIG{s}"));
+        status.signal().map(|s| format!("SIG{s}"))
     };
     #[cfg(not(unix))]
     let signal: Option<String> = None;
