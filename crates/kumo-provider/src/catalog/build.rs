@@ -344,18 +344,13 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
                 entry.install_command = Some(update_command.clone());
                 entry.update_command = Some(update_command);
             }
-        } else if entry.id == "acp_antigravity" && latest_version.is_none() {
-            // Antigravity has no machine-readable latest version, so an
-            // update can never be detected by comparison; still advertise
-            // the (re)install command that performs the update in place,
-            // without claiming an update is known to be available. OpenCode
-            // keeps its existing behaviour (no command when unknown).
-            entry.update_command = Some(
-                spec.upgrade_command
-                    .clone()
-                    .unwrap_or_else(|| spec.command_display.clone()),
-            );
         }
+        // Latest version unknown (Antigravity has no machine-readable
+        // feed): advertise nothing. The CLI self-updates on its own
+        // (`agy update`/auto-update), and an always-visible update button
+        // at the newest version read as a false "outdated" signal.
+        // `update_command` therefore means exactly "a known-newer
+        // release exists".
     }
 
     entries

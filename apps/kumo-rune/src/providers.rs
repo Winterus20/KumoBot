@@ -499,13 +499,12 @@ fn setup_section(
     match entry.setup_step {
         ProviderSetupStep::Ready => {
             // Primary row: test (Submit), models (Ghost), and the CLI
-            // update (Outline) when the daemon offers one — either a
-            // known newer release, or an upgrade command on an
-            // installed CLI whose latest version is unknown (the
-            // Antigravity case: no version feed, reinstall updates).
-            let show_update = entry.update_available
-                || (entry.update_command.is_some()
-                    && entry.install_state == ProviderInstallState::Installed);
+            // update (Outline) only when the daemon reports a known
+            // newer release. Rails whose latest version is unknown
+            // (Antigravity) self-update on their own, so the button
+            // stays hidden at the newest version instead of crying
+            // "outdated" forever.
+            let show_update = entry.update_available;
             let mut primary = row()
                 .key(format!("provider-ready-row-{}", entry.id))
                 .gap(8.0)
