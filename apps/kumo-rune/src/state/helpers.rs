@@ -209,19 +209,39 @@ pub fn model_search_matches(model_id: &str, display_name: Option<&str>, query: &
     !q.is_empty() && norm(model_id).contains(&q)
 }
 
-pub fn model_price_suffix(info: &ProviderModelInfo) -> String {
+pub fn model_price_label(info: &ProviderModelInfo) -> String {
+    let cell = |value: Option<u64>| match value {
+        Some(v) => format_micro_price(v),
+        // An unreported side stays an ellipsis: prices are never estimated.
+        None => "…".to_string(),
+    };
     match (
         info.price_input_micro_per_mtok,
         info.price_output_micro_per_mtok,
     ) {
-        (Some(input), Some(output)) => format!(
-            " · {}/{}/MTok",
-            format_micro_price(input),
-            format_micro_price(output)
-        ),
-        (Some(input), None) => format!(" · {}/…/MTok", format_micro_price(input)),
-        (None, Some(output)) => format!(" · …/{}/MTok", format_micro_price(output)),
         (None, None) => String::new(),
+        (input, output) => format!("{}/{}/MTok", cell(input), cell(output)),
+    }
+}
+
+/// Price suffix for the single-line pickers, empty when the endpoint
+/// reported no pricing.
+pub fn model_price_suffix(info: &ProviderModelInfo) -> String {
+    let label = model_price_label(info);
+    if label.is_empty() {
+        String::new()
+    } else {
+        format!(" · {label}")
+    }
+}
+
+/// Context-window label for a picker's metadata line ("400k bağlam"),
+/// empty when the endpoint reported none.
+pub fn model_context_label(info: &ProviderModelInfo) -> String {
+    match info.context_window {
+        Some(w) if w >= 1000 => format!("{}k bağlam", w / 1000),
+        Some(w) if w > 0 => format!("{w} bağlam"),
+        _ => String::new(),
     }
 }
 
@@ -236,8 +256,9 @@ pub fn model_context_suffix(info: &ProviderModelInfo) -> String {
     }
 }
 
-/// Capability suffix for a model row, empty when nothing is reported.
-pub fn model_capability_suffix(info: &ProviderModelInfo) -> String {
+/// Capability label for a row ("görüntü · araç"), empty when the
+/// endpoint reported nothing.
+pub fn model_capability_label(info: &ProviderModelInfo) -> String {
     let mut parts: Vec<&str> = Vec::new();
     if info.supports_vision == Some(true) {
         parts.push("görüntü");
@@ -248,10 +269,16 @@ pub fn model_capability_suffix(info: &ProviderModelInfo) -> String {
     if info.supports_reasoning || !info.supported_efforts.is_empty() {
         parts.push("düşünme");
     }
-    if parts.is_empty() {
+    parts.join(" · ")
+}
+
+/// Capability suffix for a model row, empty when nothing is reported.
+pub fn model_capability_suffix(info: &ProviderModelInfo) -> String {
+    let label = model_capability_label(info);
+    if label.is_empty() {
         String::new()
     } else {
-        format!(" · {}", parts.join(" · "))
+        format!(" · {label}")
     }
 }
 

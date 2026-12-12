@@ -53,8 +53,9 @@ mod types;
 mod tests;
 
 pub use helpers::{
-    avatar_done_pulse, day_label, model_capability_suffix, model_context_suffix,
-    model_price_suffix, model_search_matches, panel_form_key, pose_changed, time_label,
+    avatar_done_pulse, day_label, model_capability_label, model_capability_suffix,
+    model_context_label, model_context_suffix, model_price_label, model_price_suffix,
+    model_search_matches, panel_form_key, pose_changed, time_label,
 };
 pub use types::{
     BotContextMenu, BotCreateState, BotEditState, ChatMsg, ClientEvent, ConnectionStatus,

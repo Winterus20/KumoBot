@@ -720,6 +720,33 @@ fn header_menu_search_uses_shared_alias_matcher() {
 }
 
 #[test]
+fn header_menu_provider_name_search_keeps_the_whole_group() {
+    let mut s = header_menu_state();
+    // A provider's own name is a legitimate query: it keeps that group's rows
+    // instead of dropping the group whose head matched.
+    s.header_model_query = "openai".to_string();
+    let groups = s.header_model_groups();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].entry_id, "openai-compat");
+    assert_eq!(groups[0].models.len(), 2);
+}
+
+#[test]
+fn header_menu_counts_match_the_rows_and_clear_restores_them() {
+    let mut s = header_menu_state();
+    // demo-model (the bot's, pinned at the top of its own group) + gpt-x.
+    assert_eq!(s.header_model_counts(), (2, 1));
+    s.header_model_query = "eşleşmeyen".to_string();
+    assert_eq!(s.header_model_counts(), (0, 0));
+    s.header_capability_filter = Some("vision".to_string());
+    s.clear_header_model_search();
+    assert!(s.header_model_query.is_empty());
+    assert!(s.header_capability_filter.is_none());
+    assert!(s.header_model_edit.text.is_empty());
+    assert_eq!(s.header_model_counts(), (2, 1));
+}
+
+#[test]
 fn header_effort_pick_saves_and_keeps_menu_open() {
     let mut s = header_menu_state();
     s.provider_models.insert(

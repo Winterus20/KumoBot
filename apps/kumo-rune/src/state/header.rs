@@ -750,6 +750,34 @@ impl AppState {
         self.header_model_menu_open = false;
     }
 
+    /// What the picker currently lists: (models, providers with rows). The
+    /// count line above the rows and the empty state read the same numbers,
+    /// so neither can claim rows the list does not draw.
+    pub fn header_model_counts(&self) -> (usize, usize) {
+        let mut models = 0usize;
+        for (_title, rows) in self.header_menu_sections() {
+            models += rows.len();
+        }
+        let mut providers = 0usize;
+        for group in self.header_model_groups() {
+            if group.models.is_empty() {
+                continue;
+            }
+            providers += 1;
+            models += group.models.len();
+        }
+        (models, providers)
+    }
+
+    /// Empty-state action: drop the query and the capability filter so every
+    /// model the allowlist shows comes back, cursor back on the first row.
+    pub fn clear_header_model_search(&mut self) {
+        clear_edit(&mut self.header_model_edit);
+        self.header_model_query.clear();
+        self.header_capability_filter = None;
+        self.header_model_selected = 0;
+    }
+
     /// Provider-grouped projection for the header model menu: catalog
     /// order, cached live model lists, the bot's current model pinned at
     /// the top of its group even when the live list misses it (free-text
@@ -840,7 +868,14 @@ impl AppState {
                 models.retain(|m| !self.is_header_pinned(&entry_id, &m.id));
             }
             if !query.is_empty() {
-                models.retain(|m| model_search_matches(&m.id, m.display_name.as_deref(), &query));
+                // Typing a provider's own name ("copilot", "openai") keeps
+                // that provider's whole list instead of dropping the group:
+                // the group head is what the query matched.
+                let provider_match = entry.label.to_lowercase().contains(&query);
+                models.retain(|m| {
+                    provider_match
+                        || model_search_matches(&m.id, m.display_name.as_deref(), &query)
+                });
                 if models.is_empty() {
                     continue;
                 }

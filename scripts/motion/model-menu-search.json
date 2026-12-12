@@ -1,0 +1,20 @@
+{
+ "events": [
+  {
+   "t": 0.3,
+   "type": "tap",
+   "key": "header-model-pill"
+  },
+  {
+   "t": 0.9,
+   "type": "type",
+   "text": "free",
+   "every": 0.08
+  },
+  {
+   "t": 2.0,
+   "type": "mark",
+   "name": "searching"
+  }
+ ]
+}

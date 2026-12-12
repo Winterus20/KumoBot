@@ -155,36 +155,50 @@ pub fn column(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme, narrow: bool, main_
 /// -> "OpenCode · Muse Ember 1.1 Free"): the pill speaks the way the rival
 /// apps do, while the raw id stays in the accessible name and the menu rows
 /// keep their catalog display names first. Pure string work, unit-tested.
-fn human_model_label(model: &str) -> String {
-    fn pretty(raw: &str) -> String {
-        raw.split(['-', '_', ' '])
-            .filter(|w| !w.is_empty())
-            .map(|w| {
-                let lower = w.to_lowercase();
-                match lower.as_str() {
-                    "opencode" => "OpenCode".to_string(),
-                    "openai" => "OpenAI".to_string(),
-                    "xai" => "xAI".to_string(),
-                    "gpt" => "GPT".to_string(),
-                    "api" => "API".to_string(),
-                    _ => {
-                        let mut chars = lower.chars();
-                        match chars.next() {
-                            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-                            None => String::new(),
-                        }
+fn pretty_model_words(raw: &str) -> String {
+    raw.split(['-', '_', ' '])
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let lower = w.to_lowercase();
+            match lower.as_str() {
+                "opencode" => "OpenCode".to_string(),
+                "openai" => "OpenAI".to_string(),
+                "xai" => "xAI".to_string(),
+                "gpt" => "GPT".to_string(),
+                "api" => "API".to_string(),
+                _ => {
+                    let mut chars = lower.chars();
+                    match chars.next() {
+                        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                        None => String::new(),
                     }
                 }
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
-    }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn human_model_label(model: &str) -> String {
     match model.split_once('/') {
         Some((provider, rest)) if !provider.is_empty() && !rest.is_empty() => {
-            format!("{} · {}", pretty(provider), pretty(rest))
+            format!("{} · {}", pretty_model_words(provider), pretty_model_words(rest))
         }
-        _ => pretty(model),
+        _ => pretty_model_words(model),
     }
+}
+
+/// Name fallback for a row the provider list has no record of (a pinned or
+/// recent id the endpoint no longer lists, or a hand-added model): the
+/// prettified model part alone, because the row's metadata line already
+/// carries the provider. A raw id in the row's primary ink reads as a bug.
+fn human_model_name(model: &str) -> String {
+    let rest = model
+        .rsplit_once('/')
+        .map(|(_, rest)| rest)
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(model);
+    pretty_model_words(rest)
 }
 
 fn header(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_top: f32) -> El {
@@ -365,52 +379,86 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_top: f32)
         .child(Divider::horizontal().build(kit))
 }
 
-/// Display line for one header-menu row: the model's display name
-/// (raw id when the catalog reports none), then the free/context/
-/// price/capability suffixes the providers screen already speaks.
-/// Cached info wins; the caller's row model is the fallback.
-fn header_model_display_line(
+/// Row heights of the picker: one line when the endpoint reported no
+/// metadata for a model, two when it did (name above, cost and reach below).
+const MODEL_ROW_H: f32 = 36.0;
+const MODEL_ROW_META_H: f32 = 52.0;
+
+/// Cached metadata for one menu row: the provider's live list first, then the
+/// caller's row model (manual ids and the bot's pinned current model may carry
+/// no record at all).
+fn header_model_info<'a>(
+    s: &'a AppState,
+    entry_id: &str,
+    model_id: &str,
+    fallback: Option<&'a kumo_proto::ProviderModelInfo>,
+) -> Option<&'a kumo_proto::ProviderModelInfo> {
+    s.provider_models
+        .get(entry_id)
+        .and_then(|models| models.iter().find(|m| m.id == model_id))
+        .or(fallback)
+}
+
+/// Name a row shows: the catalog's display name when it says more than the raw
+/// id, the id otherwise.
+fn header_model_name(
     s: &AppState,
     entry_id: &str,
     model_id: &str,
     fallback: Option<&kumo_proto::ProviderModelInfo>,
 ) -> String {
-    let cached = s
-        .provider_models
-        .get(entry_id)
-        .and_then(|models| models.iter().find(|m| m.id == model_id));
-    let info = cached.or(fallback);
-    let mut line = match info {
+    match header_model_info(s, entry_id, model_id, fallback) {
         Some(m) => m
             .display_name
             .clone()
-            .filter(|n| n != &m.id)
+            .filter(|name| name != &m.id)
             .unwrap_or_else(|| m.id.clone()),
-        None => model_id.to_string(),
-    };
-    if let Some(m) = info {
-        if m.is_free {
-            line.push_str(" · ücretsiz");
-        }
-        line.push_str(&crate::state::model_context_suffix(m));
-        line.push_str(&crate::state::model_price_suffix(m));
-        line.push_str(&crate::state::model_capability_suffix(m));
+        None => human_model_name(model_id),
     }
-    line
 }
 
-/// One header-menu model row, shared by the shortcut sections and the
-/// provider groups: CHECK at the left when the model is the bot's
-/// current one, LABEL display name primary with the provider as a
-/// CAPTION suffix, and the 32pt star toggle at the right (filled
-/// accent when pinned, outline ghost when not). The row settles on
-/// mot::settle() when state changes underneath it.
+/// The row's quiet second line: what the choice carries. The provider leads it
+/// only outside its own group (pinned/recents rows), where the group head does
+/// not already say it. Empty when nothing is known - the row is one line then.
+fn header_model_row_meta(
+    s: &AppState,
+    entry_id: &str,
+    model_id: &str,
+    fallback: Option<&kumo_proto::ProviderModelInfo>,
+    provider: Option<&str>,
+) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(label) = provider.map(str::trim).filter(|label| !label.is_empty()) {
+        parts.push(label.to_string());
+    }
+    if let Some(info) = header_model_info(s, entry_id, model_id, fallback) {
+        if info.is_free {
+            parts.push("ücretsiz".to_string());
+        }
+        for segment in [
+            crate::state::model_context_label(info),
+            crate::state::model_price_label(info),
+            crate::state::model_capability_label(info),
+        ] {
+            if !segment.is_empty() {
+                parts.push(segment);
+            }
+        }
+    }
+    parts.join(" · ")
+}
+
+/// One model row: CHECK in the left gutter when it is the bot's model, the
+/// name as primary ink with a "geçerli" badge, the metadata line under it, and
+/// the 28 pt pin toggle at the right (filled accent when pinned). The keyboard
+/// cursor rides in an accent hairline plus the hover fill while the current
+/// model rides in the selected fill, so the two states never look alike.
 struct HeaderModelRowSpec {
     key: String,
     entry_id: String,
     model_id: String,
     primary: String,
-    provider_label: String,
+    meta: String,
     selected: bool,
     keyboard_selected: bool,
     pinned: bool,
@@ -422,16 +470,21 @@ fn header_model_row(theme: &UiTheme, spec: HeaderModelRowSpec) -> El {
         entry_id,
         model_id,
         primary,
-        provider_label,
+        meta,
         selected,
         keyboard_selected,
         pinned,
     } = spec;
-    let a11y_label = if selected {
-        format!("{primary}, seçili")
-    } else {
-        primary.clone()
-    };
+    // The accessible name carries what the eye gets from both lines, the raw
+    // id stays out of it (the visible name is the row's identity).
+    let mut a11y_label = primary.clone();
+    if !meta.is_empty() {
+        a11y_label.push_str(", ");
+        a11y_label.push_str(&meta);
+    }
+    if selected {
+        a11y_label.push_str(", seçili");
+    }
     let star_label = if pinned {
         format!("Sabitlemeyi kaldır: {model_id}")
     } else {
@@ -442,17 +495,20 @@ fn header_model_row(theme: &UiTheme, spec: HeaderModelRowSpec) -> El {
     let pin_entry = entry_id.clone();
     let pin_model = model_id.clone();
     let ink = if selected { theme.accent } else { theme.text };
-    let mut lines = row().gap(6.0).center_y().child(
-        text(primary)
-            .font(ts::LABEL)
-            .color(ink)
-            .truncate(),
-    );
-    if !provider_label.is_empty() {
-        lines = lines.child(
-            text(provider_label)
+    let mut name_row = row()
+        .gap(6.0)
+        .center_y()
+        .child(text(primary).font(ts::LABEL).color(ink).truncate());
+    if selected {
+        name_row = name_row.child(text("geçerli").font(ts::CAPTION).color(theme.accent));
+    }
+    let row_h = if meta.is_empty() { MODEL_ROW_H } else { MODEL_ROW_META_H };
+    let mut body = col().grow(1.0).min_w(0.0).gap(2.0).child(name_row);
+    if !meta.is_empty() {
+        body = body.child(
+            text(meta)
                 .font(ts::CAPTION)
-                .color(theme.text_faint)
+                .color(theme.text_secondary)
                 .truncate(),
         );
     }
@@ -463,7 +519,7 @@ fn header_model_row(theme: &UiTheme, spec: HeaderModelRowSpec) -> El {
         .focusable(true)
         .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
         .w_full()
-        .h(hit::SM)
+        .h(row_h)
         .px(10.0)
         .gap(8.0)
         .radius(radius::ROW)
@@ -479,6 +535,8 @@ fn header_model_row(theme: &UiTheme, spec: HeaderModelRowSpec) -> El {
         )
         .fill(if selected {
             theme.selected_fill
+        } else if keyboard_selected {
+            theme.hover_fill
         } else {
             with_alpha(theme.text, 0.0)
         })
@@ -493,7 +551,7 @@ fn header_model_row(theme: &UiTheme, spec: HeaderModelRowSpec) -> El {
         row_el = row_el.child(el().size(14.0, 14.0));
     }
     row_el = row_el
-        .child(col().grow(1.0).min_w(0.0).child(lines))
+        .child(body)
         .child(
             el()
                 .key(format!("{key}-pin"))
@@ -519,14 +577,44 @@ fn header_model_row(theme: &UiTheme, spec: HeaderModelRowSpec) -> El {
     row_el
 }
 
-/// Header model menu: full-window scrim (tap closes) plus an absolute
-/// Popover card anchored under the model pill (right edge aligns with the
-/// pill's right edge: rail+list sit left of the main pane, the right panel
-/// when open, then toggle 32 + gap 8 + bar padding 16 = 56). Mounted from
-/// the lib root only on the Chat tab, wide layouts (the pill is hidden
-/// when narrow). Groups come from AppState::header_model_groups; picks go
-/// through AppState::select_header_model. The effort row under the search
-/// follows AppState::header_effort (current-model cached levels only).
+/// Keycap hint pair for the picker footer. The chips are read-outs, not
+/// targets, so they sit below the 24 pt minimum the clickable rows keep.
+fn model_menu_kbd_hint(theme: &UiTheme, key_label: &str, action: &str) -> El {
+    row()
+        .gap(4.0)
+        .center_y()
+        .child(
+            el()
+                .h(18.0)
+                .px(5.0)
+                .radius(radius::ROW)
+                .fill(theme.inset)
+                .border(1.0, theme.border)
+                .center()
+                .child(
+                    text(key_label.to_string())
+                        .font(ts::MICRO)
+                        .color(theme.text_secondary),
+                ),
+        )
+        .child(
+            text(action.to_string())
+                .font(ts::CAPTION)
+                .color(theme.text_secondary),
+        )
+}
+
+/// Header model menu: full-window scrim (tap closes) plus an absolute Popover
+/// card anchored under the model pill (its right edge clears the pill by the
+/// toggle + bar padding). Mounted from the lib root only on the Chat tab, wide
+/// layouts (the pill is hidden when narrow).
+///
+/// Reading order top to bottom: what the choice applies to (title + bot),
+/// search, the capability filter, how many rows are left, the rows themselves
+/// (pinned and recent shortcuts above the provider groups), the reasoning
+/// level of the bot's current model, and the keys that work. Every row carries
+/// its cost and reach under the name - free, context window, price per MTok,
+/// capabilities - so a model can be judged without opening its provider card.
 pub fn model_menu_overlay(
     s: &AppState,
     kit: &Kit,
@@ -536,26 +624,41 @@ pub fn model_menu_overlay(
     safe_top: f32,
     main_width: f32,
 ) -> El {
-    const CARD_W: f32 = 360.0;
+    // Wide enough for the two-line row: a model name beside what it carries.
+    const CARD_W: f32 = 400.0;
     // The panel's side slot is as wide as the user dragged it (main_width is
     // passed in for that reason), so the card keeps its 56 pt clear of it.
     let panel_w = if s.right_panel_open { panel_width(s, main_width) } else { 0.0 };
     let x = (win_w - panel_w - 56.0 - CARD_W).max(8.0);
     let y = safe_top + 56.0;
-    let h = (win_h - y - 12.0).clamp(220.0, 560.0);
+    // Fixed card height (Rune's grow children collapse in an auto-height
+    // column, so a content-sized card loses its list): the rows scroll inside
+    // it instead.
+    let h = (win_h - y - 12.0).clamp(300.0, 620.0);
     let groups = s.header_model_groups();
     let profile = s.selected_bot_profile();
     let current_model = profile.map(|p| p.model.clone());
     let bot_name = profile.map(|p| p.name.clone()).unwrap_or_default();
+    let (total_models, total_providers) = s.header_model_counts();
+    let filtering =
+        !s.header_model_query.trim().is_empty() || s.header_capability_filter.is_some();
 
+    // A catalog that never landed and a filter that matches nothing are two
+    // different stories: the first offers a retry, the second the way back to
+    // the rows. Only the first may speak of a failed provider list.
+    let has_providers = !s.providers.is_empty();
+    // shrink lets the list give height back to the footer: without it the rows
+    // keep their natural height, run past the card's edge and draw over the
+    // key hints (caught in the 2026-12-12 headless snapshot).
     let mut list = col()
         .key("header-model-list")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(10.0)
+        .shrink()
+        .gap(12.0)
         .scroll(ScrollSpec::default());
-    if groups.is_empty() {
+    if !has_providers {
         list = list
             .child(
                 text("Sağlayıcı listesi yüklenemedi.")
@@ -581,35 +684,29 @@ pub fn model_menu_overlay(
     });
     let mut flat_idx = 0usize;
     for (section_idx, (title, section_rows)) in s.header_menu_sections().iter().enumerate() {
-        // Pinned section header: filled accent star + MICRO eyebrow +
-        // count; the recents section keeps the plain LABEL head.
-        let head = if title == &"Sabitlenenler" {
-            row()
-                .key(format!("header-model-section-head-{section_idx}"))
-                .gap(6.0)
-                .center_y()
-                .child(icon(&icons::STAR, 11.0).color(theme.accent))
-                .child(
-                    text("SABİTLENENLER")
-                        .font(ts::MICRO)
-                        .color(theme.text_secondary),
-                )
-                .child(
-                    text(format!("({})", section_rows.len()))
-                        .font(ts::CAPTION)
-                        .color(theme.text_faint),
-                )
-        } else {
-            row()
-                .key(format!("header-model-section-head-{section_idx}"))
-                .gap(6.0)
-                .center_y()
-                .child(
-                    text(title.to_string())
-                        .font(ts::LABEL)
-                        .color(theme.text_secondary),
-                )
-        };
+        // Shortcut head: the star for pins, the clock for recents, the count
+        // the section carries. A section is a shortcut, not a provider, so it
+        // says how many rows it saved the user.
+        let pinned_section = title == &"Sabitlenenler";
+        let head = row()
+            .key(format!("header-model-section-head-{section_idx}"))
+            .w_full()
+            .gap(6.0)
+            .center_y()
+            .child(icon(
+                if pinned_section { &icons::STAR } else { &icons::REFRESH },
+                11.0,
+            ).color(if pinned_section { theme.accent } else { theme.text_secondary }))
+            .child(
+                text(title.to_string())
+                    .font(ts::TITLE)
+                    .color(theme.text_secondary),
+            )
+            .child(
+                text(section_rows.len().to_string())
+                    .font(ts::CAPTION)
+                    .color(theme.text_faint),
+            );
         let mut gcol = col()
             .key(format!("header-model-section-{section_idx}"))
             .w_full()
@@ -621,13 +718,17 @@ pub fn model_menu_overlay(
             flat_idx += 1;
             let selected = current_entry_id.as_deref() == Some(entry_id.as_str())
                 && current_model.as_deref() == Some(model_id.as_str());
+            // Outside its provider group a row has to name its provider: the
+            // group head that would have said it is somewhere else.
             let provider_label = s
                 .providers
                 .iter()
                 .find(|e| &e.id == entry_id)
                 .map(|e| e.label.clone())
                 .unwrap_or_default();
-            let primary = header_model_display_line(s, entry_id, model_id, None);
+            let primary = header_model_name(s, entry_id, model_id, None);
+            let meta =
+                header_model_row_meta(s, entry_id, model_id, None, Some(provider_label.as_str()));
             let pinned = s.is_header_pinned(entry_id, model_id);
             gcol = gcol.child(header_model_row(
                 theme,
@@ -636,7 +737,7 @@ pub fn model_menu_overlay(
                     entry_id: entry_id.clone(),
                     model_id: model_id.clone(),
                     primary,
-                    provider_label,
+                    meta,
                     selected,
                     keyboard_selected,
                     pinned,
@@ -651,6 +752,8 @@ pub fn model_menu_overlay(
             .w_full()
             .gap(4.0)
             .motion(mot::settle());
+        // Provider head: name, how many rows it lists, then its state at the
+        // right edge (current provider, unavailable, newly discovered).
         let mut head = row()
             .key(format!("header-model-group-head-{}", group.entry_id))
             .w_full()
@@ -662,6 +765,15 @@ pub fn model_menu_overlay(
                     .color(theme.text)
                     .truncate(),
             );
+        // A count is only worth printing when there is something counted.
+        if !group.models.is_empty() {
+            head = head.child(
+                text(group.models.len().to_string())
+                    .font(ts::CAPTION)
+                    .color(theme.text_faint),
+            );
+        }
+        head = head.child(el().grow(1.0));
         if group.is_current {
             head = head.child(
                 text("geçerli")
@@ -718,9 +830,9 @@ pub fn model_menu_overlay(
             let keyboard_selected = flat_idx == s.header_model_selected;
             flat_idx += 1;
             // Display name first (the human label); the raw id rides in the
-            // row's accessible name, not in the visible line.
-            let primary =
-                header_model_display_line(s, &group.entry_id, &model.id, Some(model));
+            // accessible name of the row, not in the visible line.
+            let primary = header_model_name(s, &group.entry_id, &model.id, Some(model));
+            let meta = header_model_row_meta(s, &group.entry_id, &model.id, Some(model), None);
             let pinned = s.is_header_pinned(&group.entry_id, &model.id);
             gcol = gcol.child(header_model_row(
                 theme,
@@ -729,7 +841,7 @@ pub fn model_menu_overlay(
                     entry_id: group.entry_id.clone(),
                     model_id: model.id.clone(),
                     primary,
-                    provider_label: group.label.clone(),
+                    meta,
                     selected,
                     keyboard_selected,
                     pinned,
@@ -738,6 +850,54 @@ pub fn model_menu_overlay(
         }
         list = list.child(gcol);
     }
+
+    // Honest empty state: a query or filter that matches nothing says so where
+    // the rows would be, and offers the one action that brings them back.
+    let list_el = if total_models > 0 || !has_providers {
+        list
+    } else {
+        col()
+            .key("header-model-empty")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .shrink()
+            .center()
+            .gap(8.0)
+            .child(icon(&icons::MAGNIFYING_GLASS, 20.0).color(theme.text_secondary))
+            .child(
+                text("Eşleşen model yok")
+                    .font(ts::TITLE)
+                    .color(theme.text),
+            )
+            .child(
+                // Name the cause: a search that matched nothing and a filter
+                // that matched nothing are fixed by different controls.
+                text(match s.header_model_query.trim() {
+                    "" => "Yetenek filtresiyle eşleşen model yok.".to_string(),
+                    query => format!("«{query}» aramasıyla eşleşen model yok."),
+                })
+                .font(ts::CAPTION)
+                .color(theme.text_secondary)
+                .wrap(),
+            )
+            .child(
+                Button::new("Filtreleri temizle")
+                    .variant(ButtonVariant::Outline)
+                    .on_press(|st: &mut AppState| st.clear_header_model_search())
+                    .build(kit),
+            )
+    };
+
+    // Count line: what the list holds right now. Under a filter it counts
+    // matches, which is the question the filter asks.
+    let count_line = if total_models == 0 {
+        String::new()
+    } else if filtering {
+        format!("{total_models} sonuç · {total_providers} sağlayıcı")
+    } else {
+        format!("{total_models} model · {total_providers} sağlayıcı")
+    };
 
     let mut card = col()
         .key("header-model-menu")
@@ -765,10 +925,10 @@ pub fn model_menu_overlay(
                 .w_full()
                 .gap(8.0)
                 .center_y()
-                .child(text("Model seç").font(ts::TITLE).color(theme.text))
+                .child(text("Model").font(ts::TITLE).color(theme.text))
                 .child(el().grow(1.0))
                 .child(
-                    text(bot_name)
+                    text(bot_name.clone())
                         .font(ts::CAPTION)
                         .color(theme.text_secondary)
                         .truncate(),
@@ -810,8 +970,7 @@ pub fn model_menu_overlay(
                 })
                 .build(kit)
                 .key("header-model-search-input"),
-        )
-        ;
+        );
 
     // Capability filter chips: narrow the groups (the pinned current
     // row always stays); unreported capabilities count as no match.
@@ -860,21 +1019,46 @@ pub fn model_menu_overlay(
         card = card.child(chip_row);
     }
 
+    if !count_line.is_empty() {
+        card = card.child(
+            text(count_line)
+                .key("header-model-count")
+                .font(ts::CAPTION)
+                .color(theme.text_secondary),
+        );
+    }
+
+    // Effort (reasoning level) belongs to the bot's current model, not to the
+    // row under the cursor: it sits under the list, titled with that model, so
+    // a pick never looks like it re-levels the model it is about to switch to.
     if let Some(effort) = s.header_effort() {
-        // Effort row for the bot's current model: dynamic levels from
-        // the cached model list (state.rs header_effort), bot_panel
-        // chip pattern; a pick saves immediately and the menu stays
-        // open. Chips are chunked into rows of three: the card is a
-        // fixed 360pt and Rune rows do not wrap, so the canonical six
-        // levels would overflow a single row.
+        let effort_model = current_model
+            .as_deref()
+            .filter(|m| !m.is_empty())
+            .map(human_model_label)
+            .unwrap_or_default();
         let mut seg = col()
             .key("header-model-effort")
             .w_full()
             .gap(6.0)
+            .pt(2.0)
             .child(
-                text("Efor")
-                    .font(ts::LABEL)
-                    .color(theme.text_secondary),
+                row()
+                    .w_full()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        text("Düşünme düzeyi")
+                            .font(ts::LABEL)
+                            .color(theme.text_secondary),
+                    )
+                    .child(el().grow(1.0))
+                    .child(
+                        text(effort_model)
+                            .font(ts::CAPTION)
+                            .color(theme.text_secondary)
+                            .truncate(),
+                    ),
             );
         // When no level is effectively selected (typically: nothing
         // stored and the model reports no default), a leading
@@ -958,12 +1142,29 @@ pub fn model_menu_overlay(
         }
         card = card.child(seg);
     }
+
     let card = card
-        .child(list)
+        .child(list_el)
         .child(
-            text("Esc kapatır · seçim bu bot için uygulanır")
-                .font(ts::CAPTION)
-                .color(theme.text_secondary),
+            row()
+                .key("header-model-foot")
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(model_menu_kbd_hint(theme, "↑↓", "gez"))
+                .child(model_menu_kbd_hint(theme, "↵", "seç"))
+                .child(model_menu_kbd_hint(theme, "esc", "kapat"))
+                .child(el().grow(1.0))
+                .child(
+                    text(if bot_name.is_empty() {
+                        "Seçim bu bot için".to_string()
+                    } else {
+                        format!("Seçim · {bot_name}")
+                    })
+                    .font(ts::CAPTION)
+                    .color(theme.text_secondary)
+                    .truncate(),
+                ),
         );
 
     col()
