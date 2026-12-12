@@ -195,6 +195,11 @@ impl AppState {
             self.live_avatars.insert(bot_id, live);
             any_changed = any_changed || changed;
         }
+        // Computer session/frame polls ride this same poll tick
+        // (state/computer.rs): the İş panel's visibility and the
+        // server cadences gate inside, so a hidden panel never
+        // captures and a stopped poll never spins.
+        self.tick_computer(now_secs);
         // While an avatar is hovered the frame loop stays awake
         // (MausBot wakes its mascot on hover): blink/breath need
         // frames even with the pointer still.

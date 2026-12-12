@@ -384,6 +384,18 @@ impl AppState {
             bot_delete_inflight: false,
             archived_delete_confirm: None,
             archived_error: None,
+            computer_sessions: HashMap::new(),
+            computer_loading: HashSet::new(),
+            computer_action_error: HashMap::new(),
+            computer_pending_takeover: HashMap::new(),
+            computer_frames: HashMap::new(),
+            computer_frame_meta: HashMap::new(),
+            computer_frame_errors: HashMap::new(),
+            computer_frame_poll_stopped: HashSet::new(),
+            computer_last_session_poll: HashMap::new(),
+            computer_last_frame_poll: HashMap::new(),
+            computer_frame_in_flight: HashSet::new(),
+            computer_image_cache: None,
         }
     }
 

@@ -745,6 +745,47 @@ impl AppState {
                 self.archived_requested = false;
                 self.archived_error = Some(message);
             }
+            ClientEvent::ComputerSessionLoaded(session) => {
+                self.apply_computer_session(session);
+            }
+            ClientEvent::ComputerSessionFailed {
+                bot_id,
+                message,
+                op,
+            } => {
+                self.computer_loading.remove(&bot_id);
+                // Only the takeover flight's own failure releases the
+                // pending marker: a GET poll queued before the toggle
+                // (or a start/stop failure) landing after it must not
+                // re-arm the toggle mid-flight — a second press would
+                // send a second Take.
+                if op == ComputerSessionOp::Takeover {
+                    self.computer_pending_takeover.remove(&bot_id);
+                }
+                self.computer_action_error.insert(bot_id, message);
+            }
+            ClientEvent::ComputerFrameLoaded {
+                bot_id,
+                seq,
+                age_ms,
+                width,
+                height,
+                bytes,
+                driver_reason,
+            } => {
+                self.apply_computer_frame_loaded(
+                    bot_id,
+                    seq,
+                    age_ms,
+                    width,
+                    height,
+                    bytes,
+                    driver_reason,
+                );
+            }
+            ClientEvent::ComputerFrameFailed { bot_id, .. } => {
+                self.note_computer_frame_failed(&bot_id);
+            }
             ClientEvent::ArchivedBotDeleted { bot_id } => {
                 self.archived_bots.retain(|b| b.id != bot_id);
                 if self.archived_delete_confirm.as_deref() == Some(bot_id.as_str()) {
@@ -896,13 +937,19 @@ impl AppState {
                     self.rebuild_timeline();
                 }
             }
-            EventKind::PluginReloaded { plugin } => self.apply_plugin(plugin),
+            EventKind::PluginReloaded { plugin } => self.apply_plugin(*plugin),
             EventKind::PluginLog { entry } => self.apply_plugin_log(entry),
             EventKind::UiPanelUpdated { panel } => {
                 self.upsert_panel(panel);
             }
             EventKind::BotCompacted { .. } => {
                 // No surface for this kind yet.
+            }
+            EventKind::ComputerSessionChanged { session } => {
+                // Faz C §2.3: low-frequency state transitions only
+                // (start/stop/devral/iade/NoDriver/Disconnected);
+                // frames never ride this envelope.
+                self.apply_computer_session(*session);
             }
         }
         self.last_sync_hhmm = Some(now_hhmm());

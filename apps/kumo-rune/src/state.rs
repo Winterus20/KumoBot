@@ -17,7 +17,8 @@ use rune::time::Instant;
 
 use kumo_proto::{
     AcpPreset, ApprovalDecision, ApprovalRequest, ApprovalStatus, ArchivedBotSummary,
-    AttachmentDto, BotAppearance, BotDeleteMode, BotProfile, BotRole, CreateBotRequest,
+    AttachmentDto, BotAppearance, BotDeleteMode, BotProfile, BotRole, ComputerSessionDto,
+    ComputerStopRequest, ComputerTakeoverAction, ComputerTakeoverRequest, CreateBotRequest,
     EventEnvelope, EventKind, HealthResponse, McpServerSummary, MessageDto, MessageRole, ModelRef,
     PluginLogEntry, PluginPermissions, PluginStatus, PluginSummary, ProviderAuthKind,
     ProviderCatalogEntry, ProviderConfig, ProviderInstallAction, ProviderInstallKind,
@@ -40,6 +41,7 @@ pub(crate) use bot_create::bot_create_key;
 mod bot_edit;
 mod catalog;
 mod chat;
+mod computer;
 mod core;
 mod demo;
 mod draft;
@@ -62,11 +64,11 @@ pub use helpers::{
     model_search_matches_folded, normalized_search_text, panel_form_key, pose_changed, time_label,
 };
 pub use types::{
-    BotContextMenu, BotCreateState, BotEditState, ChatMsg, ClientEvent, ConnectionStatus,
-    DraftAttachStatus, DraftAttachment, DraftSource, FailedSend, HeaderEffort, HeaderModelGroup,
-    HeaderRailEntry, LastTurnUsage, MsgSegment, PaletteAction, PaletteItem, PluginLogLevelFilter,
-    ProviderInstallJobView, ProviderViewFilter, ProvidersStatusFilter, QueuedDraft, RailTab,
-    ThemePref, TimelineItem, ToolLine, UiCommand,
+    BotContextMenu, BotCreateState, BotEditState, ChatMsg, ClientEvent, ComputerSessionOp,
+    ConnectionStatus, DraftAttachStatus, DraftAttachment, DraftSource, FailedSend, HeaderEffort,
+    HeaderModelGroup, HeaderRailEntry, LastTurnUsage, MsgSegment, PaletteAction, PaletteItem,
+    PluginLogLevelFilter, ProviderInstallJobView, ProviderViewFilter, ProvidersStatusFilter,
+    QueuedDraft, RailTab, ThemePref, TimelineItem, ToolLine, UiCommand,
 };
 // Private helpers shared by the impl submodules (via their `super::*` glob).
 use helpers::{
@@ -567,6 +569,29 @@ pub struct AppState {
     pub bot_delete_inflight: bool,
     pub archived_delete_confirm: Option<String>,
     pub archived_error: Option<String>,
+    // Computer session (Faz C, state/computer.rs): the latest proto
+    // snapshot per bot (GET poll + ComputerSessionChanged envelopes),
+    // the decoded live frame per bot (RAM only, never persisted), its
+    // (seq, age_ms, width, height) meta, and the poll bookkeeping the
+    // tick gates on. A frame older than the 10 s contract window or a
+    // session that stops showing frames drops the image here, so the
+    // card can never draw a picture the server no longer backs.
+    pub computer_sessions: HashMap<String, ComputerSessionDto>,
+    pub computer_loading: HashSet<String>,
+    pub computer_action_error: HashMap<String, String>,
+    pub computer_pending_takeover: HashMap<String, ComputerTakeoverAction>,
+    pub computer_frames: HashMap<String, rune::Image>,
+    pub computer_frame_meta: HashMap<String, (u64, u64, u32, u32)>,
+    pub computer_frame_errors: HashMap<String, u32>,
+    pub computer_frame_poll_stopped: HashSet<String>,
+    pub computer_last_session_poll: HashMap<String, f64>,
+    pub computer_last_frame_poll: HashMap<String, f64>,
+    /// Bots with a frame poll in flight (single-flight, the session
+    /// poll's `computer_loading` pattern): no new poll is produced
+    /// until the answer lands, so a slow server cannot build an
+    /// unbounded command tail at 2 polls a second.
+    pub computer_frame_in_flight: HashSet<String>,
+    computer_image_cache: Option<rune::ImageCache>,
 }
 
 fn clear_edit(e: &mut TextEdit) {

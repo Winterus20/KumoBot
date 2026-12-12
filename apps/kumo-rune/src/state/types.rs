@@ -4,7 +4,9 @@
 
 use super::*;
 
-use kumo_proto::ComputerConfig;
+use kumo_proto::{
+    ComputerConfig, ComputerSessionDto, ComputerStopRequest, ComputerTakeoverRequest,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionStatus {
@@ -585,6 +587,43 @@ pub enum UiCommand {
     DeleteArchivedBot {
         bot_id: String,
     },
+    // Computer session (Faz C §3 endpoints, state/computer.rs): session
+    // snapshot, start, the single Devral/Ajana-geri-ver toggle, stop
+    // (tur iptali + oturum kapatma sunucuda), and the 500 ms frame poll.
+    // The worker answers ComputerSessionLoaded/Failed and
+    // ComputerFrameLoaded/Failed; frame bytes ride the Loaded variant
+    // only (never a DTO field, never an event envelope).
+    LoadComputerSession {
+        bot_id: String,
+    },
+    StartComputerSession {
+        bot_id: String,
+    },
+    ComputerTakeover {
+        bot_id: String,
+        request: ComputerTakeoverRequest,
+    },
+    StopComputerSession {
+        bot_id: String,
+        request: ComputerStopRequest,
+    },
+    PollComputerFrame {
+        bot_id: String,
+    },
+}
+
+/// Which computer-session command a `ComputerSessionFailed` answers.
+/// The failure arm must tell a queued GET poll apart from the
+/// takeover flight itself: only the takeover's own failure may
+/// clear `computer_pending_takeover` (state/events.rs), or a GET
+/// failure landing after the toggle press would re-arm it mid-flight
+/// and a second press could send a second Take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComputerSessionOp {
+    Load,
+    Start,
+    Takeover,
+    Stop,
 }
 
 /// Events worker thread -> UI state (drained by poll_app in main.rs).
@@ -704,6 +743,31 @@ pub enum ClientEvent {
     },
     ProviderActionFailed {
         rail_id: Option<String>,
+        message: String,
+    },
+    /// A computer session snapshot landed (GET/start/takeover/stop
+    /// responses and the ComputerSessionChanged envelope all funnel
+    /// here through `apply_computer_session`).
+    ComputerSessionLoaded(ComputerSessionDto),
+    ComputerSessionFailed {
+        bot_id: String,
+        message: String,
+        op: ComputerSessionOp,
+    },
+    /// One frame poll answer: bytes on 200, empty bytes on 204 (no
+    /// frame yet / cache age only), `driver_reason` from the header
+    /// when the server sent one. `seq` dedupes re-decodes.
+    ComputerFrameLoaded {
+        bot_id: String,
+        seq: u64,
+        age_ms: u64,
+        width: u32,
+        height: u32,
+        bytes: Vec<u8>,
+        driver_reason: Option<String>,
+    },
+    ComputerFrameFailed {
+        bot_id: String,
         message: String,
     },
 }

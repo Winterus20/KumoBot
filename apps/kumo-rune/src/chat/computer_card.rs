@@ -1,33 +1,20 @@
-//! "Bilgisayar" card of the right panel's İş tab (U1 computer-use slice):
-//! the connection block, the selected bot's real computer settings, and
-//! — only when a session view exists — the session and frame rows. The
-//! frame/action area is absent, not empty, without a session: no preview
-//! placeholder, no live dot, no button.
-//!
-//! Temporary API: `SessionView` is a stand-in for the next slice's real
-//! `ComputerSessionView` (that type belongs to `state/types.rs`, owned by
-//! the session slice). It carries only what the card already knows how to
-//! read — state and frame freshness. The next slice swaps the struct for
-//! the real type and wires the dictionary's action labels; the card's
-//! contract (sections appear only when a session is present) stays.
-//!
-//! No actions are drawn yet: the session backend and its commands do not
-//! exist, and a button without a handler would be fake function (DESIGN
-//! section 6). Esc/Stop, the "auto-return" picker (5/10/30 min), the
-//! CAPTCHA first-encounter warning and the safe-form card all wait for
-//! their backends (orchestrator decisions 6, 7, 9, 11); none is stubbed.
-//!
-//! Preview note for the overlay slice (decision 2): the preview renders
-//! full only at 320 pt and wider; at 280–319 it is a small square plus
-//! "Paneli genişlet". DESIGN.md's 320–400 panel default vs the 280–560
-//! drag range stays an open documentation question — it is not resolved
-//! here, because this slice draws no preview at all.
+//! "Bilgisayar" card of the right panel's İş tab (Faz C §4/§5/§7): the
+//! connection block, the selected bot's real computer settings, and —
+//! only when a session snapshot exists — the session, driver, control
+//! and frame rows. The frame area is absent, not empty, without a live
+//! session: no preview placeholder, no live dot. Every visible word
+//! comes from `computer_labels` (the one dictionary); every button
+//! calls a real `state/computer.rs` action.
 
-use kumo_proto::{BotProfile, ComputerMode};
+use kumo_proto::{
+    BotProfile, ComputerControlHolder, ComputerDriverSource, ComputerMode, ComputerSessionDto,
+    ComputerSessionState, ComputerTakeoverAction,
+};
 use rune::{col, el, row, text, El};
 
-use crate::computer_labels::{self, ComputerFrameState, ComputerSessionState};
-use crate::theme::{radius, ts, UiTheme};
+use crate::computer_labels::{self, ComputerFrameState};
+use crate::state::AppState;
+use crate::theme::{hit, radius, ts, UiTheme, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH};
 
 /// Connection facts the card always shows, borrowed from the app state at
 /// render time: status text, last sync and the daemon health summary.
@@ -39,12 +26,62 @@ pub(crate) struct ConnectionFacts<'a> {
     pub daemon: &'a str,
 }
 
-/// Placeholder for the next slice's `ComputerSessionView`; see the module
-/// note. `state` drives the session row, `frame` the freshness row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SessionView {
-    pub state: ComputerSessionState,
-    pub frame: ComputerFrameState,
+/// Frame-area height for a panel of `panel_w` points showing a
+/// `src_w`×`src_h` capture: the width the picture actually gets is the
+/// panel minus its chrome (panel padding 14 pt ×2 + card padding
+/// 12 pt ×2), and the height follows the capture's own aspect so the
+/// area hugs the screen instead of a magic constant. Clamped so a
+/// portrait capture or a narrow drawer cannot grow a giant box.
+pub(crate) fn frame_height_for_panel(panel_w: f32, src_w: u32, src_h: u32) -> f32 {
+    let inner_w = (panel_w - 52.0).max(120.0);
+    let aspect = if src_w > 0 && src_h > 0 {
+        src_h as f32 / src_w as f32
+    } else {
+        9.0 / 16.0
+    };
+    (inner_w * aspect).clamp(96.0, 260.0)
+}
+
+/// One small action button in the card's dense-row language (assistant
+/// prompt rows in right_panel.rs): keyed, labelled for assistive tech,
+/// focus-ringed, at least the dense hit height. Visible text is the
+/// dictionary label; the handler is a plain state method.
+fn action_button(
+    key: &str,
+    label: &str,
+    theme: &UiTheme,
+    bot_id: &str,
+    f: fn(&mut AppState, &str),
+) -> El {
+    let bot_id = bot_id.to_string();
+    el().key(key.to_string())
+        .role("button")
+        .label(label.to_string())
+        .focusable(true)
+        .h(hit::SM)
+        .px(12.0)
+        .radius(radius::ROW)
+        .fill(theme.inset)
+        .hover(theme.hover_fill)
+        .center()
+        .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+        .on_press(move |st: &mut AppState| f(st, &bot_id))
+        .child(
+            text(label.to_string())
+                .font(ts::LABEL)
+                .color(theme.text)
+                .truncate(),
+        )
+}
+
+/// One secondary note line (driver reason, parked calls, UWP…): wraps
+/// inside the panel instead of truncating its reason away.
+fn note_line(key: &str, body: &str, color: rune::Color, _theme: &UiTheme) -> El {
+    text(body.to_string())
+        .key(key.to_string())
+        .font(ts::LABEL)
+        .color(color)
+        .wrap()
 }
 
 /// One label/value row: a fixed label column and a truncating value, the
@@ -74,14 +111,30 @@ fn kv(label: &str, value: String, theme: &UiTheme) -> El {
 }
 
 /// The Bilgisayar card. `profile` is the selected bot's stored profile
-/// (`None` when no bot is selected, which keeps the card at the connection
-/// rows); `session` is `None` until the session slice lands, and while it
-/// is `None` the card draws neither the session row nor a frame line.
+/// (`None` when no bot is selected, which keeps the card at the
+/// connection rows); `session` is the latest proto snapshot when one
+/// has landed — while it is `None` the card draws neither the session
+/// row nor a frame line. `frame_state`/`frame_image` come from the
+/// poll layer (server ages only); they are drawn only while the
+/// session state owns a frame area. `frame_age_ms` is the same
+/// server-reported age behind `frame_state`; past the stale window
+/// the decoded picture closes with the state (Faz C §5.2), ahead of
+/// the session side catching up. `frame_height` comes from
+/// [`frame_height_for_panel`] at the call site, which knows the
+/// panel width the card is being drawn into.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn computer_card(
     theme: &UiTheme,
     facts: &ConnectionFacts<'_>,
     profile: Option<&BotProfile>,
-    session: Option<&SessionView>,
+    session: Option<&ComputerSessionDto>,
+    frame_state: ComputerFrameState,
+    frame_age_ms: Option<u64>,
+    frame_image: Option<&rune::Image>,
+    frame_height: f32,
+    frame_stopped: bool,
+    pending_takeover: Option<ComputerTakeoverAction>,
+    action_error: Option<&str>,
 ) -> El {
     let mut card = col()
         .key("panel-computer")
@@ -116,24 +169,163 @@ pub(crate) fn computer_card(
             }
         }
     }
-    if let Some(view) = session {
+    if let Some(session) = session {
         card = card.child(kv_inner(
             Some("panel-computer-session"),
             "Oturum",
-            computer_labels::session_state_label(view.state).to_string(),
+            computer_labels::session_state_label(session.state).to_string(),
             theme,
         ));
-        if view.state.shows_frame() {
+        if !session.driver.available {
+            // Sürücü yok sebebi görünür (Faz C §7): the dictionary
+            // reason first, the server's one-line detail after it.
+            let reason = match session.driver.reason {
+                Some(r) => computer_labels::driver_reason_label(r).to_string(),
+                None => {
+                    computer_labels::session_state_label(ComputerSessionState::NoDriver).to_string()
+                }
+            };
+            let value = match session.driver.detail.as_deref() {
+                Some(detail) if !detail.trim().is_empty() => format!("{reason} — {detail}"),
+                _ => reason,
+            };
+            card = card.child(kv_inner(
+                Some("panel-computer-driver"),
+                "Sürücü",
+                value,
+                theme,
+            ));
+        } else if session.driver.source == Some(ComputerDriverSource::Path)
+            && !session.driver.identity_verified
+        {
+            card = card.child(kv_inner(
+                Some("panel-computer-driver-identity"),
+                "Sürücü",
+                computer_labels::DRIVER_UNVERIFIED_LINE.to_string(),
+                theme,
+            ));
+        }
+        if session.holder == ComputerControlHolder::User {
+            card = card.child(kv_inner(
+                Some("panel-computer-control"),
+                "Kontrol",
+                computer_labels::TAKEOVER_WAITING_LINE.to_string(),
+                theme,
+            ));
+        }
+        if let Some(action) = pending_takeover {
+            card = card.child(note_line(
+                "panel-computer-taking-over",
+                computer_labels::pending_takeover_line(action),
+                theme.text_secondary,
+                theme,
+            ));
+        }
+        if session.needs_fresh_read {
+            card = card.child(note_line(
+                "panel-computer-fresh-read",
+                computer_labels::NEEDS_FRESH_READ_LINE,
+                theme.text_secondary,
+                theme,
+            ));
+        }
+        if session.parked_calls > 0 {
+            card = card.child(note_line(
+                "panel-computer-parked",
+                &computer_labels::parked_label(session.parked_calls),
+                theme.text_secondary,
+                theme,
+            ));
+        }
+        if let Some(target) = &session.target {
+            if computer_labels::target_is_uwp(target.app_kind) {
+                card = card.child(note_line(
+                    "panel-computer-uwp",
+                    computer_labels::UWP_LINE,
+                    theme.danger,
+                    theme,
+                ));
+            }
+        }
+        if session
+            .last_action
+            .as_ref()
+            .and_then(|a| a.delivery.as_deref())
+            == Some("foreground")
+        {
+            card = card.child(note_line(
+                "panel-computer-foreground",
+                computer_labels::FOREGROUND_LINE,
+                theme.text_secondary,
+                theme,
+            ));
+        }
+        if computer_labels::session_shows_frame(session.state) {
+            // Past the 10 s stale window the area closes even while a
+            // decoded picture is still in RAM (Faz C §5.2): the server
+            // no longer backs it, however fresh the label beside it
+            // would look. `Fit` (contain) keeps the whole screen
+            // visible — `Fill` would crop the edges a takeover clicks.
+            if let Some(img) = frame_image
+                .filter(|_| !computer_labels::frame_image_closed(frame_state, frame_age_ms))
+            {
+                card = card.child(
+                    el().key("panel-computer-frame-image")
+                        .w_full()
+                        .h(frame_height)
+                        .radius(radius::ROW)
+                        .pixels_fit(img.pixels(), rune::SurfaceFit::Fit),
+                );
+            }
             card = card.child(kv_inner(
                 Some("panel-computer-frame"),
                 "Kare",
-                computer_labels::frame_label(view.frame),
+                computer_labels::frame_label(frame_state),
+                theme,
+            ));
+            if frame_stopped {
+                card = card.child(action_button(
+                    "panel-computer-frame-retry",
+                    computer_labels::button::RETRY,
+                    theme,
+                    &session.bot_id,
+                    AppState::retry_computer_frame,
+                ));
+            }
+            card = card.child(action_button(
+                "panel-computer-stop",
+                computer_labels::button::STOP,
+                theme,
+                &session.bot_id,
+                AppState::stop_computer_session,
+            ));
+            card = card.child(note_line(
+                "panel-computer-esc-hint",
+                computer_labels::button::STOP_ESC_HINT,
+                theme.text_faint,
+                theme,
+            ));
+        }
+        if matches!(
+            session.state,
+            ComputerSessionState::Disconnected | ComputerSessionState::Stopped
+        ) {
+            card = card.child(action_button(
+                "panel-computer-restart",
+                computer_labels::button::RESTART,
+                theme,
+                &session.bot_id,
+                AppState::start_computer_session,
+            ));
+        }
+        if let Some(err) = action_error {
+            card = card.child(note_line(
+                "panel-computer-action-error",
+                err,
+                theme.danger,
                 theme,
             ));
         }
     }
-    // The action row (Ekranı aç / Devral / Ajana geri ver / Durdur …) lands
-    // with the session commands. Drawing it now would promise handlers
-    // that do not exist.
     card
 }

@@ -1,5 +1,7 @@
 use super::*;
 
+use crate::state::ComputerSessionOp;
+
 pub(crate) fn base_url() -> String {
     // The browser has no process environment: the empty value resolves to
     // the same-origin base URL, exactly like an unset KUMO_BASE_URL natively.
@@ -1263,6 +1265,97 @@ pub(crate) async fn client_worker_loop(
                                 let _ = ev_tx.send(ClientEvent::ToolPolicyRevoked(Err(
                                     e.to_string(),
                                 )));
+                            }
+                        }
+                    }
+                    // Computer session (Faz C §3): snapshot/start/
+                    // takeover/stop answer with the session DTO (the
+                    // takeover/stop responses carry it nested); the
+                    // frame poll answers with bytes + headers, never
+                    // parsed as JSON. Assumed C2 client surface:
+                    // get_computer_session / start_computer_session /
+                    // takeover_computer / stop_computer_session /
+                    // get_computer_frame (contract §3 names the frame
+                    // method and its types exactly).
+                    Some(UiCommand::LoadComputerSession { bot_id }) => {
+                        match api.get_computer_session(&bot_id).await {
+                            Ok(session) => {
+                                let _ = ev_tx.send(ClientEvent::ComputerSessionLoaded(session));
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(ClientEvent::ComputerSessionFailed {
+                                    bot_id,
+                                    message: e.to_string(),
+                                    op: ComputerSessionOp::Load,
+                                });
+                            }
+                        }
+                    }
+                    Some(UiCommand::StartComputerSession { bot_id }) => {
+                        match api.start_computer_session(&bot_id).await {
+                            Ok(session) => {
+                                let _ = ev_tx.send(ClientEvent::ComputerSessionLoaded(session));
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(ClientEvent::ComputerSessionFailed {
+                                    bot_id,
+                                    message: e.to_string(),
+                                    op: ComputerSessionOp::Start,
+                                });
+                            }
+                        }
+                    }
+                    Some(UiCommand::ComputerTakeover { bot_id, request }) => {
+                        match api.takeover_computer(&bot_id, &request).await {
+                            Ok(response) => {
+                                let _ = ev_tx
+                                    .send(ClientEvent::ComputerSessionLoaded(response.session));
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(ClientEvent::ComputerSessionFailed {
+                                    bot_id,
+                                    message: e.to_string(),
+                                    op: ComputerSessionOp::Takeover,
+                                });
+                            }
+                        }
+                    }
+                    Some(UiCommand::StopComputerSession { bot_id, request }) => {
+                        match api.stop_computer_session(&bot_id, &request).await {
+                            Ok(response) => {
+                                let _ = ev_tx
+                                    .send(ClientEvent::ComputerSessionLoaded(response.session));
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(ClientEvent::ComputerSessionFailed {
+                                    bot_id,
+                                    message: e.to_string(),
+                                    op: ComputerSessionOp::Stop,
+                                });
+                            }
+                        }
+                    }
+                    Some(UiCommand::PollComputerFrame { bot_id }) => {
+                        let query = kumo_client::FrameQuery {
+                            target: kumo_client::FrameQueryTarget::Window,
+                        };
+                        match api.get_computer_frame(&bot_id, &query).await {
+                            Ok(frame) => {
+                                let _ = ev_tx.send(ClientEvent::ComputerFrameLoaded {
+                                    bot_id,
+                                    seq: frame.headers.seq,
+                                    age_ms: frame.headers.age_ms,
+                                    width: frame.headers.width,
+                                    height: frame.headers.height,
+                                    bytes: frame.bytes,
+                                    driver_reason: frame.headers.driver_reason,
+                                });
+                            }
+                            Err(e) => {
+                                let _ = ev_tx.send(ClientEvent::ComputerFrameFailed {
+                                    bot_id,
+                                    message: e.to_string(),
+                                });
                             }
                         }
                     }

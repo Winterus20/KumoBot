@@ -11,9 +11,10 @@ use super::timeline::{
     tool_display_name, tool_display_name_for, tool_status_word, worked_summary_label,
 };
 use super::*;
-use crate::computer_card::{self, ConnectionFacts, SessionView};
-use crate::computer_labels::{self, button, ComputerFrameState, ComputerSessionState};
+use crate::computer_card::{self, ConnectionFacts};
+use crate::computer_labels::{self, button, ComputerFrameState};
 use crate::state::{FailedSend, MsgSegment, ToolLine};
+use kumo_proto::{ComputerSessionDto, ComputerTakeoverAction};
 use rune::{Cx, ElementInfo, Env, Key, KeyEvent, Mods, Runtime, ScrollSpec};
 
 /// The real chat column laid out on its own. Deliberately not the app's
@@ -219,15 +220,26 @@ fn try_asking_prompt_fills_the_composer() {
     );
 }
 
-/// The card on its own, with a session view the session slice will feed
-/// from the app state. A plain fn (Rune's `Runtime` takes a fn pointer,
-/// not a closure), so the placeholder session is built inside it.
+/// The card on its own, with a contract-shaped session snapshot fed
+/// the way the poll layer feeds it (Faz C). A plain fn (Rune's
+/// `Runtime` takes a fn pointer, not a closure), so the snapshot is
+/// built inside it.
 fn session_card_view(_s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let theme = UiTheme::new(false);
-    let session = SessionView {
-        state: ComputerSessionState::BotDriving,
-        frame: ComputerFrameState::Live,
-    };
+    let session: ComputerSessionDto = serde_json::from_value(serde_json::json!({
+        "bot_id": "bot-1",
+        "server_id": "computer-aabbccdd",
+        "state": "bot_driving",
+        "mode": "computer",
+        "driver": { "available": true, "identity_verified": true },
+        "holder": "bot",
+        "frame": {
+            "source": "window", "width": 960, "height": 540,
+            "mime": "image/jpeg", "bytes": 12345, "fingerprint": 9,
+            "seq": 3, "captured_at": "2026-12-13T10:00:00Z", "age_ms": 120,
+        },
+    }))
+    .expect("contract-shaped session DTO parses");
     computer_card::computer_card(
         &theme,
         &ConnectionFacts {
@@ -237,11 +249,124 @@ fn session_card_view(_s: &AppState, _cx: &mut Cx<AppState>) -> El {
         },
         None,
         Some(&session),
+        ComputerFrameState::Live,
+        Some(120),
+        None,
+        computer_card::frame_height_for_panel(344.0, 960, 540),
+        false,
+        None,
+        None,
+    )
+}
+
+/// Same card, but with a hand-back flight pending: the note must name
+/// the hand-back direction, never the takeover one.
+fn handing_back_card_view(_s: &AppState, _cx: &mut Cx<AppState>) -> El {
+    let theme = UiTheme::new(false);
+    let session: ComputerSessionDto = serde_json::from_value(serde_json::json!({
+        "bot_id": "bot-1",
+        "server_id": "computer-aabbccdd",
+        "state": "user_driving",
+        "mode": "computer",
+        "driver": { "available": true, "identity_verified": true },
+        "holder": "user",
+        "frame": null,
+    }))
+    .expect("contract-shaped session DTO parses");
+    computer_card::computer_card(
+        &theme,
+        &ConnectionFacts {
+            status: "Bağlı",
+            last_sync: "12:40",
+            daemon: "ok · uptime 30 sn",
+        },
+        None,
+        Some(&session),
+        ComputerFrameState::Waiting,
+        None,
+        None,
+        computer_card::frame_height_for_panel(344.0, 960, 540),
+        false,
+        Some(ComputerTakeoverAction::HandBack),
+        None,
+    )
+}
+
+/// The card over poll-fed state instead of hardcoded args: the frame
+/// state, age and decoded picture all read live AppState, so a test
+/// can age the picture between frames the way a fresh poll would.
+fn poll_fed_card_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
+    let theme = UiTheme::new(false);
+    let session: ComputerSessionDto = serde_json::from_value(serde_json::json!({
+        "bot_id": "bot-1",
+        "server_id": "computer-aabbccdd",
+        "state": "bot_driving",
+        "mode": "computer",
+        "driver": { "available": true, "identity_verified": true },
+        "holder": "bot",
+        "frame": null,
+    }))
+    .expect("contract-shaped session DTO parses");
+    computer_card::computer_card(
+        &theme,
+        &ConnectionFacts {
+            status: "Bağlı",
+            last_sync: "12:40",
+            daemon: "ok · uptime 30 sn",
+        },
+        None,
+        Some(&session),
+        s.computer_frame_state("bot-1"),
+        s.computer_frame_age_ms("bot-1"),
+        s.computer_frames.get("bot-1"),
+        computer_card::frame_height_for_panel(344.0, 960, 540),
+        s.computer_frame_poll_stopped.contains("bot-1"),
+        None,
+        None,
     )
 }
 
 #[test]
-fn a_session_draws_the_state_and_frame_rows_but_no_actions_yet() {
+fn frame_height_follows_the_panel_width_and_the_capture_aspect() {
+    // Default 344 pt panel: 292 pt of picture width at 16:9.
+    let h = computer_card::frame_height_for_panel(344.0, 960, 540);
+    assert!((h - 164.25).abs() < 0.01, "16:9 at panel width: {h}");
+    // A portrait capture clamps instead of growing a giant box.
+    assert_eq!(
+        computer_card::frame_height_for_panel(344.0, 540, 960),
+        260.0,
+        "portrait clamps to the ceiling"
+    );
+    // A narrow drawer clamps at the floor.
+    assert_eq!(
+        computer_card::frame_height_for_panel(200.0, 960, 540),
+        96.0,
+        "narrow panels keep a usable strip"
+    );
+    // Unknown dims fall back to 16:9.
+    let h = computer_card::frame_height_for_panel(344.0, 0, 0);
+    assert!((h - 164.25).abs() < 0.01, "unknown dims read as 16:9: {h}");
+}
+
+#[test]
+fn handing_back_flight_says_so_on_the_card() {
+    let mut rt = Runtime::new(
+        AppState::new(),
+        handing_back_card_view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(1.0 / 60.0);
+    find(&rt, "panel-computer-taking-over");
+    assert!(
+        live_text(&rt, "Ajana geri veriliyor…"),
+        "a hand-back flight is named as a hand-back"
+    );
+    assert!(!live_text(&rt, "Devralınıyor…"), "and never as a takeover");
+}
+
+#[test]
+fn a_session_draws_the_state_frame_and_stop_rows() {
     let mut rt = Runtime::new(
         AppState::new(),
         session_card_view,
@@ -257,15 +382,64 @@ fn a_session_draws_the_state_and_frame_rows_but_no_actions_yet() {
         "the state row names the driver"
     );
     assert!(live_text(&rt, "canlı"), "a fresh frame says canlı");
-    // The session backend (and its commands) is the next slice: no action
-    // is drawn while no handler exists, even though the dictionary names
-    // every action already.
+    // Faz C wired the handlers: Durdur draws (with its Esc hint);
+    // the Devral toggle lives bottom-center in root_view, not here.
+    find(&rt, "panel-computer-stop");
+    find(&rt, "panel-computer-esc-hint");
     for action in button::ALL {
-        assert!(
-            !live_text(&rt, action),
-            "no action button before the handler: {action}"
-        );
+        if action == button::STOP {
+            continue;
+        }
+        assert!(!live_text(&rt, action), "no other card action: {action}");
     }
+}
+
+#[test]
+fn a_stale_decoded_picture_is_not_drawn_on_the_card() {
+    // Faz C §5.2 at the render seam: a real decoded picture whose
+    // server age is past the 10 sn window (state Waiting) must not
+    // mount `panel-computer-frame-image` — the predicate unit test
+    // alone cannot prove the card's filter runs.
+    let mut s = AppState::new();
+    s.apply_computer_frame_loaded(
+        "bot-1".to_string(),
+        7,
+        11_000,
+        960,
+        540,
+        tiny_png_bytes(),
+        None,
+    );
+    assert!(
+        s.computer_frames.contains_key("bot-1"),
+        "fixture decoded a real picture"
+    );
+    assert_eq!(s.computer_frame_state("bot-1"), ComputerFrameState::Waiting);
+    assert_eq!(s.computer_frame_age_ms("bot-1"), Some(11_000));
+    let mut rt = Runtime::new(s, poll_fed_card_view, (600.0, 400.0), Env::new(true, 1.0));
+    rt.frame(1.0 / 60.0);
+    find(&rt, "panel-computer-frame");
+    assert!(
+        live_text(&rt, "İlk kare bekleniyor…"),
+        "the Waiting row still draws"
+    );
+    assert!(
+        !live(&rt, "panel-computer-frame-image"),
+        "past the 10 sn window the decoded picture stays off the card"
+    );
+    // Positive control: the same decoded picture draws once a fresh
+    // poll refreshes its age — the fixture really carries a picture.
+    rt.update(|s: &mut AppState, _tx| {
+        if let Some(meta) = s.computer_frame_meta.get_mut("bot-1") {
+            meta.1 = 120;
+        }
+    });
+    tick(&mut rt);
+    find(&rt, "panel-computer-frame-image");
+    assert!(
+        live(&rt, "panel-computer-frame-image"),
+        "a fresh age reopens the same picture"
+    );
 }
 
 #[test]

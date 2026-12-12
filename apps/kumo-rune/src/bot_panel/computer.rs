@@ -14,7 +14,7 @@
 use super::*;
 use kumo_proto::{
     BrowserProfileKind, CaptchaPolicy, ComputerConfig, ComputerMode, ComputerPermissionLevel,
-    McpServerSummary,
+    ComputerSessionState, McpServerSummary,
 };
 
 use crate::computer_labels;
@@ -135,6 +135,41 @@ pub(super) fn computer_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         mode_seg = mode_seg.child(r);
     }
     out = out.child(mode_seg);
+    // Sürücü yok sebebi (Faz C §7.1): the mode stays selectable, but
+    // when the selected bot's latest session snapshot says the driver
+    // is unavailable, the reason line sits right under the picker —
+    // never a silent dead mode. The server's one-line detail rides
+    // after the dictionary reason when present.
+    if matches!(cfg.mode, ComputerMode::Computer | ComputerMode::Vm) {
+        if let Some(bot_id) = s.selected_bot.as_deref() {
+            if let Some(session) = s.computer_session(bot_id) {
+                if !session.driver.available {
+                    let reason = match session.driver.reason {
+                        Some(r) => computer_labels::driver_reason_label(r).to_string(),
+                        None => {
+                            computer_labels::session_state_label(ComputerSessionState::NoDriver)
+                                .to_string()
+                        }
+                    };
+                    let line = match session.driver.detail.as_deref() {
+                        Some(detail) if !detail.trim().is_empty() => {
+                            format!("{reason} — {detail}")
+                        }
+                        _ => reason,
+                    };
+                    out = out.child(note_line("bot-computer-driver-reason", &line, theme));
+                } else if session.driver.source == Some(kumo_proto::ComputerDriverSource::Path)
+                    && !session.driver.identity_verified
+                {
+                    out = out.child(note_line(
+                        "bot-computer-driver-identity",
+                        computer_labels::DRIVER_UNVERIFIED_LINE,
+                        theme,
+                    ));
+                }
+            }
+        }
+    }
     if cfg.mode == ComputerMode::Vm {
         // vm_placement is stored on the profile but has no picker yet;
         // one read-only line keeps the VM mode from being silently

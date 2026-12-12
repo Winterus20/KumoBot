@@ -1,0 +1,760 @@
+//! Computer-session state (Faz C §3/§4/§5): the proto snapshot per bot,
+//! the Devral/Ajana-geri-ver toggle and Durdur actions, and the live
+//! frame poll. State changes arrive two ways and land in the same place
+//! (`apply_computer_session`): the `ComputerSessionChanged` envelope
+//! (state/events.rs) and the GET/start/takeover/stop responses the
+//! worker forwards as `ComputerSessionLoaded`. Frames never ride an
+//! envelope: they poll at the 500 ms contract cadence only while the
+//! İş panel is visible, decode on this (poll) thread into RAM, and age
+//! by the server-reported `age_ms` — the card can never say "canlı"
+//! for a frame the server has not freshly backed.
+
+use super::*;
+use kumo_proto::{ComputerControlHolder, ComputerMode, ComputerSessionState};
+
+use crate::computer_labels::{frame_state_for_age, ComputerFrameState};
+
+/// Session snapshot poll cadence (poll seconds): state transitions also
+/// arrive as envelopes, so the GET poll only has to learn the initial
+/// snapshot, the NoDriver reason, and the server's on-GET
+/// Disconnected computation (Faz C §3).
+const COMPUTER_SESSION_POLL_SECS: f64 = 2.0;
+/// Frame poll cadence: the server cache TTL (Faz C §3.1, 500 ms), so a
+/// poll inside the window is a cache hit and the driver is not loaded
+/// twice for one picture.
+const COMPUTER_FRAME_POLL_SECS: f64 = 0.5;
+/// Consecutive frame failures that stop the poll (Faz C §5.2): past
+/// three, the card shows the failure with Yeniden dene instead of
+/// hammering a dead endpoint every half second.
+const COMPUTER_FRAME_MAX_ERRORS: u32 = 3;
+
+fn frame_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else {
+        "image/jpeg"
+    }
+}
+
+impl AppState {
+    /// The latest snapshot for `bot_id`, when one has landed.
+    pub fn computer_session(&self, bot_id: &str) -> Option<&ComputerSessionDto> {
+        self.computer_sessions.get(bot_id)
+    }
+
+    /// Whether the selected bot's session can be stopped right now
+    /// (Esc and the card's Durdur button share this gate): only a
+    /// session that exists and is not already ended.
+    pub fn computer_session_stoppable(&self, bot_id: &str) -> bool {
+        self.computer_sessions
+            .get(bot_id)
+            .is_some_and(|s| crate::computer_labels::session_shows_frame(s.state))
+    }
+
+    /// Whether the bottom-center Devral toggle shows for `bot_id`:
+    /// a live session the human could take over or hand back. Off,
+    /// stopped, disconnected and driverless sessions have no toggle —
+    /// there is nothing to hand over.
+    pub fn computer_takeover_toggle_visible(&self, bot_id: &str) -> bool {
+        self.computer_sessions.get(bot_id).is_some_and(|s| {
+            matches!(
+                s.state,
+                ComputerSessionState::Ready
+                    | ComputerSessionState::BotDriving
+                    | ComputerSessionState::UserDriving
+                    | ComputerSessionState::BotWaiting
+                    | ComputerSessionState::LoginPending
+                    | ComputerSessionState::ApprovalPending
+            )
+        })
+    }
+
+    /// Frame freshness for the card, from server-reported ages only:
+    /// the polled frame meta wins, then the DTO's own frame info, then
+    /// "no frame yet". A stopped poll (three failures) reads Failed.
+    pub fn computer_frame_state(&self, bot_id: &str) -> ComputerFrameState {
+        if self.computer_frame_poll_stopped.contains(bot_id) {
+            return ComputerFrameState::Failed;
+        }
+        if let Some((_, age_ms, _, _)) = self.computer_frame_meta.get(bot_id) {
+            return frame_state_for_age(Some(*age_ms));
+        }
+        match self
+            .computer_sessions
+            .get(bot_id)
+            .and_then(|s| s.frame.as_ref())
+        {
+            Some(frame) => frame_state_for_age(Some(frame.age_ms)),
+            None => ComputerFrameState::Waiting,
+        }
+    }
+
+    /// The server-reported age behind [`Self::computer_frame_state`]:
+    /// the polled frame meta wins, then the DTO's own frame info. The
+    /// card pairs it with the frame state to close the picture past
+    /// the stale window (`frame_image_closed`) without waiting for the
+    /// session side to report Disconnected.
+    pub fn computer_frame_age_ms(&self, bot_id: &str) -> Option<u64> {
+        if let Some((_, age_ms, _, _)) = self.computer_frame_meta.get(bot_id) {
+            return Some(*age_ms);
+        }
+        self.computer_sessions
+            .get(bot_id)
+            .and_then(|s| s.frame.as_ref())
+            .map(|f| f.age_ms)
+    }
+
+    /// Lands one session snapshot (envelope or HTTP response): clears
+    /// the in-flight markers for that bot and drops the decoded frame
+    /// when the new state owns no frame area, so a Disconnected or
+    /// Stopped transition can never leave a stale picture on screen.
+    ///
+    /// The pending-takeover marker and the last action error clear only
+    /// when the holder actually changed: a periodic GET snapshot that
+    /// still names the pre-takeover holder cannot prove the flight
+    /// landed, and clearing on it would flicker the toggle back on
+    /// mid-flight (a second press sending a second Take). A failed
+    /// takeover POST clears the marker through the failure arm instead.
+    pub fn apply_computer_session(&mut self, session: ComputerSessionDto) {
+        let bot_id = session.bot_id.clone();
+        self.computer_loading.remove(&bot_id);
+        let holder_changed = self
+            .computer_sessions
+            .get(&bot_id)
+            .is_some_and(|prev| prev.holder != session.holder);
+        if holder_changed {
+            self.computer_pending_takeover.remove(&bot_id);
+            self.computer_action_error.remove(&bot_id);
+        }
+        if !crate::computer_labels::session_shows_frame(session.state) {
+            self.computer_frames.remove(&bot_id);
+            self.computer_frame_meta.remove(&bot_id);
+            self.computer_frame_in_flight.remove(&bot_id);
+        }
+        self.computer_sessions.insert(bot_id, session);
+    }
+
+    /// Asks the worker for one GET snapshot (single-flight per bot).
+    pub fn load_computer_session(&mut self, bot_id: &str) {
+        if !self.computer_loading.insert(bot_id.to_string()) {
+            return;
+        }
+        self.computer_last_session_poll
+            .insert(bot_id.to_string(), self.last_poll_secs);
+        self.send_command(UiCommand::LoadComputerSession {
+            bot_id: bot_id.to_string(),
+        });
+    }
+
+    /// Starts (or restarts) the session: the only path that may spawn
+    /// the driver (Faz C §1.6/§3). Clearing a stopped/disconnected
+    /// frame's error bookkeeping here keeps the restart honest — the
+    /// fresh session re-earns its own frame failures.
+    pub fn start_computer_session(&mut self, bot_id: &str) {
+        self.computer_loading.insert(bot_id.to_string());
+        self.computer_action_error.remove(bot_id);
+        self.computer_frame_errors.remove(bot_id);
+        self.computer_frame_poll_stopped.remove(bot_id);
+        self.computer_frame_in_flight.remove(bot_id);
+        self.send_command(UiCommand::StartComputerSession {
+            bot_id: bot_id.to_string(),
+        });
+    }
+
+    /// The one Devral/Ajana-geri-ver toggle (Faz C §4.1): bot-held →
+    /// take, human-held → hand back, always with a fresh request id
+    /// (the server's replay key). No auto-return exists anywhere.
+    pub fn toggle_computer_takeover(&mut self, bot_id: &str) {
+        // Single-flight at the state seam: a press while a flight is
+        // pending never sends a second takeover (the toggle also
+        // disables itself, but the shortcut/double-click race lands
+        // here, not in the view).
+        if self.computer_pending_takeover.contains_key(bot_id) {
+            return;
+        }
+        let Some(session) = self.computer_sessions.get(bot_id) else {
+            return;
+        };
+        let action = match session.holder {
+            ComputerControlHolder::Bot => ComputerTakeoverAction::Take,
+            ComputerControlHolder::User => ComputerTakeoverAction::HandBack,
+        };
+        let request_id = format!("{}-{}", bot_id, self.next_id("takeover"));
+        self.computer_pending_takeover
+            .insert(bot_id.to_string(), action);
+        self.send_command(UiCommand::ComputerTakeover {
+            bot_id: bot_id.to_string(),
+            request: ComputerTakeoverRequest { action, request_id },
+        });
+    }
+
+    /// Durdur (Faz C §4.5): stops the session (which cancels the bot
+    /// turn server-side). Esc reaches this only while the Rune window
+    /// has focus (root_view's key path); the card button always works.
+    pub fn stop_computer_session(&mut self, bot_id: &str) {
+        if !self.computer_session_stoppable(bot_id) {
+            return;
+        }
+        self.computer_loading.insert(bot_id.to_string());
+        self.send_command(UiCommand::StopComputerSession {
+            bot_id: bot_id.to_string(),
+            request: ComputerStopRequest { reason: None },
+        });
+    }
+
+    /// Yeniden dene after the frame poll stopped (Faz C §5.2): clears
+    /// the failure bookkeeping and polls once now.
+    pub fn retry_computer_frame(&mut self, bot_id: &str) {
+        // Single-flight, like tick_computer's poll: a retry while a
+        // frame poll is already unanswered sends no second one.
+        if self.computer_frame_in_flight.contains(bot_id) {
+            return;
+        }
+        self.computer_frame_errors.remove(bot_id);
+        self.computer_frame_poll_stopped.remove(bot_id);
+        self.computer_frame_in_flight.insert(bot_id.to_string());
+        self.computer_last_frame_poll
+            .insert(bot_id.to_string(), self.last_poll_secs);
+        self.send_command(UiCommand::PollComputerFrame {
+            bot_id: bot_id.to_string(),
+        });
+    }
+
+    /// One successful frame answer (204, cache hit or fresh decode):
+    /// the consecutive-failure counter and the poll stop reset. The
+    /// contract counts *consecutive* failures (§5.2), so any success —
+    /// not only a newly decoded picture — re-earns the full budget.
+    fn note_computer_frame_success(&mut self, bot_id: &str) {
+        self.computer_frame_errors.remove(bot_id);
+        self.computer_frame_poll_stopped.remove(bot_id);
+    }
+
+    /// A landed frame poll: decodes new bytes (a repeated `seq` is a
+    /// server cache hit — decode once, refresh the age only), keeps
+    /// the last good picture on 204, and counts failures toward the
+    /// three-strike poll stop. Decode runs here (poll thread), like
+    /// the avatar photo cache, so the view only reads `rune::Image`s.
+    /// Any landing releases the single-flight slot, success or not.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_computer_frame_loaded(
+        &mut self,
+        bot_id: String,
+        seq: u64,
+        age_ms: u64,
+        width: u32,
+        height: u32,
+        bytes: Vec<u8>,
+        _driver_reason: Option<String>,
+    ) {
+        self.computer_frame_in_flight.remove(&bot_id);
+        if bytes.is_empty() {
+            // 204: no new picture, but a successful answer — the
+            // consecutive counter resets. The known picture's age
+            // refreshes regardless of seq (the label may cross
+            // canlı → stale honestly); with no known picture there is
+            // no meta to age and Waiting stays Waiting.
+            self.note_computer_frame_success(&bot_id);
+            if let Some(meta) = self.computer_frame_meta.get_mut(&bot_id) {
+                meta.1 = age_ms;
+            }
+            return;
+        }
+        let known = self
+            .computer_frame_meta
+            .get(&bot_id)
+            .is_some_and(|meta| meta.0 == seq && self.computer_frames.contains_key(&bot_id));
+        if known {
+            // Server cache hit: a success for the consecutive counter
+            // even though nothing was re-decoded.
+            self.note_computer_frame_success(&bot_id);
+            if let Some(meta) = self.computer_frame_meta.get_mut(&bot_id) {
+                meta.1 = age_ms;
+            }
+            return;
+        }
+        if self.computer_image_cache.is_none() {
+            self.computer_image_cache = Some(crate::avatar::photo::new_cache());
+        }
+        let decoded = {
+            let cache = self.computer_image_cache.as_ref().expect("just set");
+            let img = cache.load_mime(bytes.clone(), frame_mime(&bytes), width.max(1) as f32, 2.0);
+            let ok = img.wait().is_ok() && img.error().is_none() && img.size().is_some();
+            ok.then_some(img)
+        };
+        match decoded {
+            Some(img) => {
+                self.note_computer_frame_success(&bot_id);
+                self.computer_frames.insert(bot_id.clone(), img);
+                self.computer_frame_meta
+                    .insert(bot_id, (seq, age_ms, width, height));
+            }
+            None => self.note_computer_frame_failed(&bot_id),
+        }
+    }
+
+    /// One failed frame poll: counts toward the three-strike stop;
+    /// the last good picture (if any) stays, honestly aged. The
+    /// failure also releases the single-flight slot — the answer (or
+    /// its absence) landed either way.
+    pub fn note_computer_frame_failed(&mut self, bot_id: &str) {
+        self.computer_frame_in_flight.remove(bot_id);
+        let errors = self
+            .computer_frame_errors
+            .entry(bot_id.to_string())
+            .or_insert(0);
+        *errors += 1;
+        if *errors >= COMPUTER_FRAME_MAX_ERRORS {
+            self.computer_frame_poll_stopped.insert(bot_id.to_string());
+        }
+    }
+
+    /// Poll-tick driver (called from `tick_live_avatars`, which runs
+    /// every poll): keeps the selected bot's snapshot fresh while its
+    /// mode is on, and polls frames only while the İş panel is visible
+    /// (§5.1) — a hidden panel never captures the screen.
+    pub fn tick_computer(&mut self, now_secs: f64) {
+        let Some(bot_id) = self.selected_bot.clone() else {
+            return;
+        };
+        let mode_on = self
+            .selected_bot_profile()
+            .is_some_and(|b| b.computer.mode != ComputerMode::Off);
+        if !mode_on || self.connection != ConnectionStatus::Live {
+            return;
+        }
+        let due = self
+            .computer_last_session_poll
+            .get(&bot_id)
+            .is_none_or(|last| now_secs - *last >= COMPUTER_SESSION_POLL_SECS);
+        if due && !self.computer_loading.contains(&bot_id) {
+            self.load_computer_session(&bot_id);
+        }
+        let panel_visible = self.right_panel_open && self.right_panel_tab == 1;
+        if !panel_visible || self.computer_frame_poll_stopped.contains(&bot_id) {
+            return;
+        }
+        let Some(session) = self.computer_sessions.get(&bot_id) else {
+            return;
+        };
+        if !crate::computer_labels::session_shows_frame(session.state) {
+            return;
+        }
+        // Single-flight, the session poll's pattern: while one frame
+        // poll is unanswered no new one is produced, so a slow server
+        // cannot accumulate an unbounded command tail at cadence.
+        let frame_due = self
+            .computer_last_frame_poll
+            .get(&bot_id)
+            .is_none_or(|last| now_secs - *last >= COMPUTER_FRAME_POLL_SECS);
+        if frame_due && !self.computer_frame_in_flight.contains(&bot_id) {
+            self.computer_frame_in_flight.insert(bot_id.clone());
+            self.computer_last_frame_poll
+                .insert(bot_id.clone(), now_secs);
+            self.send_command(UiCommand::PollComputerFrame { bot_id });
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::computer_labels;
+    use kumo_proto::{ComputerAppKind, ComputerDriverUnavailableReason};
+
+    /// Minimal contract-shaped DTO (Faz C §2.2) through JSON so a new
+    /// defaulted field on the C2 side cannot break this fixture.
+    fn dto(bot_id: &str, state: &str, holder: &str) -> ComputerSessionDto {
+        serde_json::from_value(serde_json::json!({
+            "bot_id": bot_id,
+            "server_id": "computer-aabbccdd",
+            "state": state,
+            "state_since": "2026-12-13T10:00:00Z",
+            "mode": "computer",
+            "driver": { "available": true, "identity_verified": true },
+            "target": null,
+            "targets": [],
+            "holder": holder,
+            "holder_since": null,
+            "parked_calls": 0,
+            "needs_fresh_read": false,
+            "paused_turn_id": null,
+            "frame": null,
+            "liveness_age_ms": null,
+            "last_action": null,
+            "session_label": "kumo",
+        }))
+        .expect("contract-shaped session DTO parses")
+    }
+
+    fn app_with(session: ComputerSessionDto) -> AppState {
+        let mut s = AppState::new();
+        s.bots.push(kumo_proto::BotProfile {
+            id: session.bot_id.clone(),
+            name: "Alpha".to_string(),
+            role: kumo_proto::BotRole::Primary,
+            provider: kumo_proto::ProviderKind::OpenAiCompat,
+            model: "demo".to_string(),
+            base_url: None,
+            provider_config: None,
+            system_prompt: String::new(),
+            is_primary: true,
+            enabled_plugins: Vec::new(),
+            max_delegation_depth: 1,
+            appearance: kumo_proto::BotAppearance::default(),
+            computer: kumo_proto::ComputerConfig {
+                mode: ComputerMode::Computer,
+                ..Default::default()
+            },
+            created_at: "2026-12-13T09:00:00Z".to_string(),
+            updated_at: "2026-12-13T09:00:00Z".to_string(),
+        });
+        s.selected_bot = Some(session.bot_id.clone());
+        s.connection = ConnectionStatus::Live;
+        s.apply_computer_session(session);
+        s
+    }
+
+    #[test]
+    fn no_frame_means_no_live_label() {
+        // Faz C §10.4: frame:None renders Waiting, never "canlı".
+        let s = app_with(dto("bot-1", "bot_driving", "bot"));
+        assert_eq!(
+            s.computer_frame_state("bot-1"),
+            ComputerFrameState::Waiting,
+            "no frame yet is said, not drawn live"
+        );
+        assert_eq!(
+            computer_labels::frame_label(s.computer_frame_state("bot-1")),
+            "İlk kare bekleniyor…"
+        );
+    }
+
+    #[test]
+    fn stale_frame_renders_its_real_age() {
+        let mut s = app_with(dto("bot-1", "ready", "bot"));
+        s.computer_frame_meta
+            .insert("bot-1".to_string(), (7, 4_000, 960, 540));
+        assert_eq!(
+            computer_labels::frame_label(s.computer_frame_state("bot-1")),
+            "Son kare 4 sn önce"
+        );
+        assert_eq!(
+            s.computer_frame_state("bot-1"),
+            ComputerFrameState::Stale { seconds: 4 }
+        );
+    }
+
+    #[test]
+    fn over_ten_seconds_closes_the_frame_area() {
+        // Faz C §10.4/§5.2: past 10 s the session reads Disconnected
+        // (server-side) and the frame area closes — the picture drops.
+        let mut s = app_with(dto("bot-1", "bot_driving", "bot"));
+        s.computer_frame_meta
+            .insert("bot-1".to_string(), (7, 11_000, 960, 540));
+        assert_eq!(
+            s.computer_frame_state("bot-1"),
+            ComputerFrameState::Waiting,
+            "an 11 sn frame is no frame"
+        );
+        s.apply_computer_session(dto("bot-1", "disconnected", "bot"));
+        assert!(s.computer_frames.is_empty());
+        assert!(
+            s.computer_frame_meta.is_empty(),
+            "the stale picture is gone"
+        );
+        assert_eq!(
+            computer_labels::session_state_label(ComputerSessionState::Disconnected),
+            "Bağlantı koptu"
+        );
+    }
+
+    #[test]
+    fn takeover_toggles_action_and_marks_pending() {
+        let mut s = app_with(dto("bot-1", "bot_driving", "bot"));
+        // No cmd_tx in tests: send_command is a no-op sink, the pending
+        // marker is the observable half of the toggle.
+        s.toggle_computer_takeover("bot-1");
+        assert_eq!(
+            s.computer_pending_takeover.get("bot-1"),
+            Some(&ComputerTakeoverAction::Take),
+            "bot-held toggles to Devral"
+        );
+        s.apply_computer_session(dto("bot-1", "user_driving", "user"));
+        assert!(
+            s.computer_pending_takeover.is_empty(),
+            "the landed snapshot clears the pending marker"
+        );
+        assert_eq!(
+            computer_labels::button::takeover_label(ComputerControlHolder::User),
+            "Ajana geri ver"
+        );
+        s.toggle_computer_takeover("bot-1");
+        assert_eq!(
+            s.computer_pending_takeover.get("bot-1"),
+            Some(&ComputerTakeoverAction::HandBack),
+            "human-held toggles back to the agent"
+        );
+    }
+
+    #[test]
+    fn no_driver_session_carries_its_reason() {
+        let mut raw = serde_json::to_value(dto("bot-1", "no_driver", "bot")).unwrap();
+        raw["driver"] = serde_json::json!({
+            "available": false,
+            "reason": "missing_binary",
+            "detail": "cua-driver bulunamadı",
+        });
+        let session: ComputerSessionDto = serde_json::from_value(raw).unwrap();
+        let s = app_with(session);
+        let driver = &s.computer_sessions["bot-1"].driver;
+        assert_eq!(
+            driver.reason,
+            Some(ComputerDriverUnavailableReason::MissingBinary)
+        );
+        assert_eq!(
+            computer_labels::driver_reason_label(driver.reason.unwrap()),
+            "Sürücü yok: kurulu değil",
+            "the card's reason line reads from the dictionary"
+        );
+        assert_eq!(driver.detail.as_deref(), Some("cua-driver bulunamadı"));
+        assert!(
+            !s.computer_session_stoppable("bot-1"),
+            "a driverless session cannot be stopped into existence"
+        );
+        assert!(!s.computer_takeover_toggle_visible("bot-1"));
+    }
+
+    #[test]
+    fn uwp_target_is_flagged_for_the_card() {
+        let mut raw = serde_json::to_value(dto("bot-1", "ready", "bot")).unwrap();
+        raw["target"] = serde_json::json!({
+            "pid": 42, "window_id": 7, "app_kind": "uwp",
+            "bound_at": "2026-12-13T10:00:00Z",
+        });
+        let session: ComputerSessionDto = serde_json::from_value(raw).unwrap();
+        assert!(computer_labels::target_is_uwp(
+            session.target.expect("bound target").app_kind
+        ));
+        assert!(!computer_labels::target_is_uwp(ComputerAppKind::Desktop));
+        assert_eq!(computer_labels::UWP_LINE, "UWP desteklenmiyor (ölçülmedi)");
+    }
+
+    #[test]
+    fn three_frame_failures_stop_the_poll_until_retry() {
+        let mut s = app_with(dto("bot-1", "bot_driving", "bot"));
+        s.note_computer_frame_failed("bot-1");
+        s.note_computer_frame_failed("bot-1");
+        assert!(
+            !s.computer_frame_poll_stopped.contains("bot-1"),
+            "two failures do not stop the poll yet"
+        );
+        s.note_computer_frame_failed("bot-1");
+        assert!(s.computer_frame_poll_stopped.contains("bot-1"));
+        assert_eq!(
+            s.computer_frame_state("bot-1"),
+            ComputerFrameState::Failed,
+            "the stopped poll reads as a failed frame, with Yeniden dene"
+        );
+        assert_eq!(
+            computer_labels::frame_label(ComputerFrameState::Failed),
+            "Kare çözülemedi"
+        );
+        s.retry_computer_frame("bot-1");
+        assert!(!s.computer_frame_poll_stopped.contains("bot-1"));
+        assert!(
+            s.computer_frame_errors.is_empty(),
+            "retry re-earns its own failures"
+        );
+    }
+
+    /// Drains the test command channel counting one variant: the
+    /// poll/toggle tests observe what `send_command` really produced.
+    fn count_commands(rx: &mut tokio::sync::mpsc::UnboundedReceiver<UiCommand>) -> (usize, usize) {
+        let (mut frames, mut takeovers) = (0, 0);
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                UiCommand::PollComputerFrame { .. } => frames += 1,
+                UiCommand::ComputerTakeover { .. } => takeovers += 1,
+                _ => {}
+            }
+        }
+        (frames, takeovers)
+    }
+
+    #[test]
+    fn a_204_resets_the_consecutive_failure_counter() {
+        // Faz C §5.2 counts *consecutive* failures: fail, fail, 204,
+        // fail must not stop the poll — the 204 is a success.
+        let mut s = app_with(dto("bot-1", "bot_driving", "bot"));
+        s.computer_frame_meta
+            .insert("bot-1".to_string(), (7, 4_000, 960, 540));
+        s.note_computer_frame_failed("bot-1");
+        s.note_computer_frame_failed("bot-1");
+        assert_eq!(s.computer_frame_errors.get("bot-1"), Some(&2));
+        // A 204 whose seq does not match the known picture still
+        // refreshes its age and resets the counter.
+        s.apply_computer_frame_loaded("bot-1".to_string(), 99, 500, 960, 540, Vec::new(), None);
+        assert!(
+            s.computer_frame_errors.is_empty(),
+            "the 204 success re-earns the failure budget"
+        );
+        assert_eq!(
+            s.computer_frame_meta.get("bot-1").map(|m| m.1),
+            Some(500),
+            "the age refreshed without a seq match"
+        );
+        s.note_computer_frame_failed("bot-1");
+        assert_eq!(s.computer_frame_errors.get("bot-1"), Some(&1));
+        assert!(
+            !s.computer_frame_poll_stopped.contains("bot-1"),
+            "fail, fail, 204, fail keeps the poll alive"
+        );
+    }
+
+    #[test]
+    fn pending_takeover_survives_a_same_holder_snapshot() {
+        // A periodic GET that still names the old holder cannot prove
+        // the flight landed: the pending marker (and its disabled
+        // toggle) must survive it; only the holder change clears it.
+        let mut s = app_with(dto("bot-1", "bot_driving", "bot"));
+        s.toggle_computer_takeover("bot-1");
+        assert_eq!(
+            s.computer_pending_takeover.get("bot-1"),
+            Some(&ComputerTakeoverAction::Take)
+        );
+        s.apply_computer_session(dto("bot-1", "bot_driving", "bot"));
+        assert_eq!(
+            s.computer_pending_takeover.get("bot-1"),
+            Some(&ComputerTakeoverAction::Take),
+            "a same-holder snapshot does not clear the flight"
+        );
+        s.apply_computer_session(dto("bot-1", "user_driving", "user"));
+        assert!(
+            s.computer_pending_takeover.is_empty(),
+            "the holder change proves the landing"
+        );
+    }
+
+    #[test]
+    fn a_second_toggle_while_pending_sends_no_second_takeover() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut s = app_with(dto("bot-1", "bot_driving", "bot"));
+        s.cmd_tx = Some(tx);
+        s.toggle_computer_takeover("bot-1");
+        s.toggle_computer_takeover("bot-1");
+        let (_, takeovers) = count_commands(&mut rx);
+        assert_eq!(takeovers, 1, "double-click sends exactly one Take");
+    }
+
+    #[test]
+    fn queued_get_failure_keeps_pending_takeover_but_takeover_failure_clears_it() {
+        // Regression: a GET poll queued before the toggle press lands
+        // its failure after the press; that must not clear the pending
+        // marker (a second press would send a second Take). Only the
+        // takeover flight's own failure releases the toggle.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut s = app_with(dto("bot-1", "bot_driving", "bot"));
+        s.cmd_tx = Some(tx);
+        s.computer_loading.insert("bot-1".to_string());
+        s.toggle_computer_takeover("bot-1");
+        assert_eq!(
+            s.computer_pending_takeover.get("bot-1"),
+            Some(&ComputerTakeoverAction::Take)
+        );
+        s.apply_client_event(ClientEvent::ComputerSessionFailed {
+            bot_id: "bot-1".to_string(),
+            message: "get failed".to_string(),
+            op: ComputerSessionOp::Load,
+        });
+        assert!(
+            !s.computer_loading.contains("bot-1"),
+            "the GET flight itself still ends"
+        );
+        assert_eq!(
+            s.computer_pending_takeover.get("bot-1"),
+            Some(&ComputerTakeoverAction::Take),
+            "a queued GET failure does not clear the takeover flight"
+        );
+        s.toggle_computer_takeover("bot-1");
+        let (_, takeovers) = count_commands(&mut rx);
+        assert_eq!(takeovers, 1, "no second Take while the first is pending");
+        s.apply_client_event(ClientEvent::ComputerSessionFailed {
+            bot_id: "bot-1".to_string(),
+            message: "take failed".to_string(),
+            op: ComputerSessionOp::Takeover,
+        });
+        assert!(
+            s.computer_pending_takeover.is_empty(),
+            "the takeover's own failure releases the toggle"
+        );
+        s.toggle_computer_takeover("bot-1");
+        let (_, takeovers) = count_commands(&mut rx);
+        assert_eq!(takeovers, 1, "after the failure the toggle sends again");
+    }
+
+    #[test]
+    fn retry_while_a_frame_poll_is_in_flight_sends_no_second_poll() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut s = app_with(dto("bot-1", "bot_driving", "bot"));
+        s.cmd_tx = Some(tx);
+        s.computer_frame_poll_stopped.insert("bot-1".to_string());
+        s.computer_frame_errors.insert("bot-1".to_string(), 3);
+        s.computer_frame_in_flight.insert("bot-1".to_string());
+        s.retry_computer_frame("bot-1");
+        let (frames, _) = count_commands(&mut rx);
+        assert_eq!(frames, 0, "retry is single-flight like the poll tick");
+        assert!(
+            s.computer_frame_poll_stopped.contains("bot-1"),
+            "the in-flight guard leaves the failure bookkeeping untouched"
+        );
+        // Once the flight lands, retry goes through again.
+        s.note_computer_frame_failed("bot-1");
+        s.retry_computer_frame("bot-1");
+        let (frames, _) = count_commands(&mut rx);
+        assert_eq!(frames, 1);
+        assert!(!s.computer_frame_poll_stopped.contains("bot-1"));
+    }
+
+    #[test]
+    fn tick_computer_polls_frames_only_with_the_panel_open_single_flight() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut s = app_with(dto("bot-1", "bot_driving", "bot"));
+        s.cmd_tx = Some(tx);
+        // Panel closed: the session poll runs, no frame poll exists.
+        s.tick_computer(100.0);
+        let (frames, _) = count_commands(&mut rx);
+        assert_eq!(frames, 0, "a hidden panel never captures the screen");
+        // Panel open on the İş tab: one frame poll goes out…
+        s.right_panel_open = true;
+        s.right_panel_tab = 1;
+        s.tick_computer(101.0);
+        let (frames, _) = count_commands(&mut rx);
+        assert_eq!(frames, 1);
+        assert!(s.computer_frame_in_flight.contains("bot-1"));
+        // …and while it is unanswered, due ticks produce no second one.
+        s.tick_computer(102.0);
+        let (frames, _) = count_commands(&mut rx);
+        assert_eq!(frames, 0, "single-flight: no tail behind a slow server");
+        // The landing releases the slot; the next due tick polls again.
+        s.apply_computer_frame_loaded("bot-1".to_string(), 1, 100, 960, 540, Vec::new(), None);
+        assert!(!s.computer_frame_in_flight.contains("bot-1"));
+        s.tick_computer(103.0);
+        let (frames, _) = count_commands(&mut rx);
+        assert_eq!(frames, 1);
+    }
+
+    #[test]
+    fn session_envelope_lands_in_apply_computer_session() {
+        // The ComputerSessionChanged arm (events.rs) funnels here; the
+        // envelope round-trip itself is proto's contract test.
+        let mut s = AppState::new();
+        s.apply_computer_session(dto("bot-9", "bot_waiting", "user"));
+        let session = s.computer_session("bot-9").expect("snapshot stored");
+        assert_eq!(session.state, ComputerSessionState::BotWaiting);
+        assert_eq!(session.holder, ComputerControlHolder::User);
+        assert_eq!(
+            computer_labels::TAKEOVER_WAITING_LINE,
+            "Devralındı, bot bekliyor"
+        );
+    }
+}

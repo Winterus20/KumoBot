@@ -160,8 +160,9 @@ pub(super) fn right_panel(
             "—".to_string()
         };
         // The card owns the connection block (Durum/Son senkron/Daemon) plus
-        // the selected bot's real computer settings; its frame/action area
-        // stays absent until the session slice passes a session view.
+        // the selected bot's real computer settings and, once a session
+        // snapshot has landed, its live rows (Faz C): the frame polls
+        // only while this panel is visible (state/computer.rs gates it).
         let last_sync = s
             .last_sync_hhmm
             .clone()
@@ -171,8 +172,33 @@ pub(super) fn right_panel(
             last_sync: &last_sync,
             daemon: &daemon_value,
         };
+        let session = s.computer_session(&bot_id);
+        let frame_state = s.computer_frame_state(&bot_id);
+        let frame_age_ms = s.computer_frame_age_ms(&bot_id);
+        let frame_image = s.computer_frames.get(&bot_id);
+        let (src_w, src_h) = s
+            .computer_frame_meta
+            .get(&bot_id)
+            .map(|m| (m.2, m.3))
+            .unwrap_or((960, 540));
+        let frame_height = crate::computer_card::frame_height_for_panel(width, src_w, src_h);
+        let frame_stopped = s.computer_frame_poll_stopped.contains(&bot_id);
+        let pending_takeover = s.computer_pending_takeover.get(&bot_id).copied();
+        let action_error = s.computer_action_error.get(&bot_id).map(String::as_str);
         body = body.child(panel_section_header("Bilgisayar", theme)).child(
-            crate::computer_card::computer_card(theme, &facts, s.selected_bot_profile(), None),
+            crate::computer_card::computer_card(
+                theme,
+                &facts,
+                s.selected_bot_profile(),
+                session,
+                frame_state,
+                frame_age_ms,
+                frame_image,
+                frame_height,
+                frame_stopped,
+                pending_takeover,
+                action_error,
+            ),
         );
         let prompts = [
             "Son yaptığın işi özetle",

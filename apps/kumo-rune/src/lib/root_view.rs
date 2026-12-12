@@ -157,6 +157,13 @@ pub(super) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             s, &kit, &theme, win_w, win_h,
         ));
     }
+    // Computer takeover toggle (Faz C §4.1): the one bottom-center
+    // Devral/Ajana-geri-ver button, keyed, no modal. It floats over
+    // the chat pane only while the selected bot's session is live;
+    // the palette (below) still paints above it.
+    if let Some(toggle) = computer_takeover_toggle(s, &theme, win_w, win_h) {
+        root = root.child(toggle);
+    }
     if s.palette_open {
         // Slice 3+4: the card grows in on the OPEN spring from 96 % and leaves on its
         // 32 % shorter exit (`mot::pair`), instead of the default crossfade.
@@ -175,6 +182,69 @@ pub(super) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         );
     }
     root.on_key_preview(palette_shortcut)
+}
+
+/// Bottom-center takeover toggle geometry (Faz C §4.1): a 188×44 pill
+/// centered horizontally, floating above the composer. Pure so the
+/// placement is testable without a running view. On a window narrower
+/// than the pill the width shrinks to the window instead of spilling
+/// past the right edge: x centers the *shrunk* width, never negative.
+pub(super) fn takeover_toggle_pos(win_w: f32, win_h: f32) -> (f32, f32, f32) {
+    let w = 188.0_f32.min(win_w.max(0.0));
+    (((win_w - w) / 2.0).max(0.0), (win_h - 84.0).max(0.0), w)
+}
+
+/// The one Devral/Ajana-geri-ver toggle (Faz C §4.1): a single keyed
+/// button at the bottom center of the screen, present only while the
+/// selected bot's session is live. The text comes from the dictionary
+/// (`computer_labels::button::takeover_label`) so the card, the
+/// overlay pointer layer and this button can never disagree.
+fn computer_takeover_toggle(s: &AppState, theme: &UiTheme, win_w: f32, win_h: f32) -> Option<El> {
+    use crate::computer_labels::button::takeover_label;
+    use crate::theme::{hit, radius, ts, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH};
+    use rune::el;
+
+    let bot_id = s.selected_bot.as_ref()?;
+    let session = s.computer_session(bot_id)?;
+    if s.tab != RailTab::Chat || !s.computer_takeover_toggle_visible(bot_id) {
+        return None;
+    }
+    // While a takeover is in flight the pill shows the flight's own
+    // direction and takes no press: a second click can never send a
+    // second Take (the state seam refuses it too).
+    let pending = s.computer_pending_takeover.get(bot_id).copied();
+    let label = match pending {
+        Some(action) => crate::computer_labels::pending_takeover_line(action),
+        None => takeover_label(session.holder),
+    };
+    let (x, y, w) = takeover_toggle_pos(win_w, win_h);
+    let bot_id = bot_id.clone();
+    let mut toggle = el()
+        .key("computer-takeover-toggle")
+        .absolute(x, y)
+        .w(w)
+        .h(hit::MD)
+        .role("button")
+        .label(label.to_string())
+        .focusable(true)
+        .radius(radius::CARD)
+        .fill(theme.overlay)
+        .border(1.0, theme.separator)
+        .shadow(0.0, 8.0, theme.shadow_color())
+        .hover(theme.hover_fill)
+        .disabled(pending.is_some())
+        .center()
+        .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring);
+    if pending.is_none() {
+        toggle = toggle.on_press(move |st: &mut AppState| st.toggle_computer_takeover(&bot_id));
+    }
+    Some(
+        toggle.child(
+            rune::text(label.to_string())
+                .font(ts::LABEL)
+                .color(theme.text),
+        ),
+    )
 }
 
 /// Ctrl+K, Ctrl+/, Ctrl+1-9, Alt+Up/Down and Escape for the command
@@ -246,5 +316,191 @@ pub(super) fn palette_shortcut(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
         s.palette_open = false;
         return true;
     }
+    if matches!(ev.key, Key::Escape) && !tx.text_focused() {
+        // Durdur (Faz C §4.5): Esc stops the selected bot's computer
+        // session — only here, where keys already mean "this window
+        // has focus" (on_key_preview / AppSpec::on_key never fire for
+        // another app's window). Menus and the palette above keep
+        // their Esc priority; there is no global shortcut.
+        //
+        // The text-focus guard is load-bearing (Rune dispatch,
+        // crates/rune/src/runtime/input/focus/keys.rs `element_key_preview`
+        // + el/focus.rs `on_key_preview`): the root preview runs
+        // outermost-first for focused text fields too, *before* the
+        // field's own handlers and text editing. Without the guard,
+        // Esc inside the composer (or any search/settings field)
+        // would stop the session instead of doing the field's job —
+        // the preview consumes the key before the field ever sees it.
+        if let Some(bot_id) = s.selected_bot.clone() {
+            if s.computer_session_stoppable(&bot_id) {
+                s.stop_computer_session(&bot_id);
+                return true;
+            }
+        }
+    }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Cx, Env, Key, KeyEvent, Runtime, Tx};
+
+    #[test]
+    fn takeover_toggle_is_bottom_center_on_a_normal_window() {
+        let (x, y, w) = takeover_toggle_pos(1280.0, 800.0);
+        assert_eq!(x, (1280.0 - 188.0) / 2.0, "horizontally centered");
+        assert_eq!(y, 800.0 - 84.0, "bottom-anchored above the composer");
+        assert_eq!(w, 188.0, "the full pill width on a normal window");
+    }
+
+    #[test]
+    fn takeover_toggle_clamps_inside_tiny_windows() {
+        let (x, y, w) = takeover_toggle_pos(120.0, 60.0);
+        assert_eq!((x, y), (0.0, 0.0), "never negative off-window");
+        assert_eq!(w, 120.0, "the pill shrinks to the window width");
+        assert!(x + w <= 120.0, "no spill past the right edge");
+        for win_w in [0.0, 80.0, 187.0, 188.0, 189.0] {
+            let (x, _, w) = takeover_toggle_pos(win_w, 800.0);
+            assert!(x >= 0.0 && x + w <= win_w.max(0.0), "win {win_w}: {x}+{w}");
+        }
+    }
+
+    /// Contract-shaped session for the Esc tests (same JSON-through
+    /// fixture as state/computer.rs, so a C2 field addition cannot
+    /// break it). No bot profile is needed: the stop gate reads the
+    /// session map and the selection only.
+    fn dto(bot_id: &str, state: &str, holder: &str) -> kumo_proto::ComputerSessionDto {
+        serde_json::from_value(serde_json::json!({
+            "bot_id": bot_id,
+            "server_id": "computer-aabbccdd",
+            "state": state,
+            "state_since": "2026-12-13T10:00:00Z",
+            "mode": "computer",
+            "driver": { "available": true, "identity_verified": true },
+            "target": null,
+            "targets": [],
+            "holder": holder,
+            "holder_since": null,
+            "parked_calls": 0,
+            "needs_fresh_read": false,
+            "paused_turn_id": null,
+            "frame": null,
+            "liveness_age_ms": null,
+            "last_action": null,
+            "session_label": "kumo",
+        }))
+        .expect("contract-shaped session DTO parses")
+    }
+
+    fn stoppable_state() -> AppState {
+        let mut s = AppState::new();
+        s.selected_bot = Some("bot-1".to_string());
+        s.apply_computer_session(dto("bot-1", "bot_driving", "bot"));
+        assert!(s.computer_session_stoppable("bot-1"));
+        s
+    }
+
+    fn esc(s: &mut AppState) -> bool {
+        let mut tx = Tx::default();
+        palette_shortcut(s, &KeyEvent::from(Key::Escape), &mut tx)
+    }
+
+    #[test]
+    fn esc_stops_the_session_when_no_surface_is_open() {
+        let mut s = stoppable_state();
+        assert!(esc(&mut s), "the stop consumes the key");
+        assert!(
+            s.computer_loading.contains("bot-1"),
+            "stop_computer_session fired (loading marked)"
+        );
+    }
+
+    #[test]
+    fn esc_closes_open_surfaces_instead_of_stopping() {
+        // Context menu open: Esc closes it; the session keeps running.
+        let mut s = stoppable_state();
+        s.bot_context_menu = Some(crate::state::BotContextMenu {
+            bot_id: "bot-1".to_string(),
+            x: 10.0,
+            y: 10.0,
+        });
+        assert!(esc(&mut s));
+        assert!(s.bot_context_menu.is_none(), "the menu took the Esc");
+        assert!(!s.computer_loading.contains("bot-1"), "no stop fired");
+
+        // Header model menu open: same priority.
+        let mut s = stoppable_state();
+        s.header_model_menu_open = true;
+        assert!(esc(&mut s));
+        assert!(!s.header_model_menu_open, "the header menu took the Esc");
+        assert!(!s.computer_loading.contains("bot-1"), "no stop fired");
+
+        // Palette open: same priority.
+        let mut s = stoppable_state();
+        s.palette_open = true;
+        assert!(esc(&mut s));
+        assert!(!s.palette_open, "the palette took the Esc");
+        assert!(!s.computer_loading.contains("bot-1"), "no stop fired");
+    }
+
+    /// The toggle on its own: the view tree the Runtime lays out is
+    /// exactly the toggle fn, so the test counts what a user gets —
+    /// one keyed pill, whose press really toggles, once.
+    fn toggle_only_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+        let theme = UiTheme::new(s.theme_pref.is_dark(cx.system_dark()));
+        let (win_w, win_h) = cx.window_size();
+        computer_takeover_toggle(s, &theme, win_w, win_h).unwrap_or_else(rune::el)
+    }
+
+    #[test]
+    fn takeover_toggle_is_a_single_keyed_button_that_toggles_once() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = stoppable_state();
+        state.cmd_tx = Some(tx);
+        let mut rt = Runtime::new(
+            state,
+            toggle_only_view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(1.0 / 60.0);
+        let toggles: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.key.as_deref() == Some("computer-takeover-toggle"))
+            .collect();
+        assert_eq!(toggles.len(), 1, "exactly one toggle in the tree");
+        assert_eq!(toggles[0].label.as_deref(), Some("Devral"));
+        let rect = toggles[0].rect;
+        let centre = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        let click = |rt: &mut Runtime<AppState>| {
+            rt.pointer_move(centre.0, centre.1);
+            rt.pointer_down(centre.0, centre.1);
+            rt.pointer_up(centre.0, centre.1);
+            rt.frame(1.0 / 60.0);
+        };
+        click(&mut rt);
+        assert_eq!(
+            rt.state.computer_pending_takeover.get("bot-1"),
+            Some(&kumo_proto::ComputerTakeoverAction::Take),
+            "the press toggled"
+        );
+        // In flight the pill shows the flight and refuses the press.
+        let flying: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.key.as_deref() == Some("computer-takeover-toggle"))
+            .collect();
+        assert_eq!(flying.len(), 1, "still one toggle while pending");
+        assert_eq!(flying[0].label.as_deref(), Some("Devralınıyor…"));
+        click(&mut rt);
+        let mut takeovers = 0;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, crate::state::UiCommand::ComputerTakeover { .. }) {
+                takeovers += 1;
+            }
+        }
+        assert_eq!(takeovers, 1, "the pending press sent no second Take");
+    }
 }
