@@ -52,8 +52,10 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. **Oturum başında tam m
 
 <!-- BEGIN GENERATED:research -->
 - [research/README.md](research/README.md) — araştırma standardı ve kök docs/ köprüsü; tam harita ve docs listesi orada.
-Toplam 81 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+Toplam 83 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
 - [Computer Use Master Planı](research/2026-12-12-computer-use-master-plan.md)
+- [Faz D Spike Koşu Kitabı — S-D1..S-D4 (Admin Oturumu)](research/2026-12-13-faz-d-spike-runbook.md)
+- [Faz D Kontratı](research/2026-12-12-computer-use-faz-d-kontrat.md)
 - [Faz C Kontratı](research/2026-12-12-computer-use-faz-c-kontrat.md)
 - [R1 — Açık risk ölçümleri: cua-driver kaynaklı riskler](research/2026-12-12-computer-use-risk-kapanisi.md)
 - [R2 — İç Risklerin Kapanış Planı](research/2026-12-12-ic-riskler-kapanis-plani.md)
@@ -61,8 +63,6 @@ Toplam 81 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 - [Araştırma: Ayarlar overhaul (2026-12-12)](research/2026-12-12-ayarlar-overhaul-arastirmasi.md)
 - [Araştırma: "Bot çalışıyor" görünürlüğü + genel UI/UX (2026-12-12)](research/2026-12-12-calisma-gorunurlugu-rakip-arastirmasi.md)
 - [Provider catalog boot smoke — 2026-12-12](research/2026-12-12-provider-boot-smoke.md)
-- [Saglayici Ekleme Plani — 6 Saglayici Sentezi (2026-12-12)](research/2026-12-12-provider-ekleme-plani.md)
-- [Grok Build CLI abonelik yolu — legal/ToS araştırması (2026-12-12)](research/2026-12-12-provider-grok-legal.md)
 <!-- END GENERATED:research -->
 
 ---
@@ -70,7 +70,8 @@ Toplam 81 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 190 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 191 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-13** — [2026-12-13 — Computer Use Wave 3 (Faz C artıkları + Faz D hazırlığı)](log/2026-12-13-computer-use-faz-d-hazirlik.md)
 - **2026-12-12** — [2026-12-12 — Computer Use Wave 2 (Faz C, standard tier)](log/2026-12-12-computer-use-faz-c.md)
 - **2026-12-12** — [2026-12-12 — Computer Use Wave 1 (Faz B kalıntıları + risk düzeltmeleri)](log/2026-12-12-computer-use-wave1.md)
 - **2026-12-12** — [2026-12-12 — Computer Use uygulaması (Faz 0 kapanışı + Faz A)](log/2026-12-12-computer-use-uygulama.md)
@@ -85,7 +86,6 @@ Toplam 190 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-12** — [Avatar tasarımı yenileme (2026-12-12)](log/2026-12-12-avatar-tasarim-yenileme.md)
 - **2026-12-12** — [2026-12-12 — OpenCode model seçiminde düşünme seviyesi yoklaması (probe)](log/2026-12-12-opencode-seviye-yoklamasi.md)
 - **2026-12-12** — [2026-12-12 — Model seçimi sonrası menüyü açık tut (düşünme seviyesi akışı)](log/2026-12-12-model-seviyesi-acik-menu.md)
-- **2026-12-12** — [2026-12-12 — Copilot SDK model listesi: HTTP katalog önce, SDK yedek + TTL önbelleği](log/2026-12-12-copilot-model-listesi-hizi.md)
 <!-- END GENERATED:log -->
 
 ---

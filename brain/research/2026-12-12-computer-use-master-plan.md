@@ -264,3 +264,35 @@ Kontrat [v3.1](2026-12-12-computer-use-faz-c-kontrat.md) standard tier olarak uy
 - Wave 3 = Faz D (bot başına konteyner + görsel girdi yolu) ve canlı smoke; Faz C kapısı yeşil olmadan başlanmaz.
 - Kapı sonrası işleri tamamlandı: bu bölümdeki yer-tutucu satırlar patch'lendi, kod commit'leri atıldı (`1df0ce3`/`fcbcfac`/`61eb299`/`396d937`), `state.md` Wave 2 satırı kapandı işaretlendi.
 - Faz D tasarımında devralınacak dersler: yorum vaadi testle kilitlenir (C4 taze-okuma), fast-path denetimi atlayamaz (C1 kayıt denetimi), aynı generation ile claim çalınmaz (C2-fix2) — bkz. [lessons.md](../lessons.md) 2026-12-12 maddeleri.
+
+---
+
+## Wave 3 durumu (2026-12-13) — Faz C artıkları + Faz D hazırlığı
+
+Wave 3, Faz C artıklarını kapattı ve Faz D'nin D3/D4 dilimlerini teslim etti; D1/D2 spike kapısında duruyor. **Kapı kanıtı:** 1533 test / 0 kırık / 4 ignored; clippy temiz, fmt temiz; drift yalnız Wave 3 tipleri. Dal `feat/computer-use` (Wave 3 zincirine commit hash'i yazılmaz; docs commit'i ayrı, sonra). Ayrıntı [Wave 3 günlüğünde](../log/2026-12-13-computer-use-faz-d-hazirlik.md).
+
+### Dilim tablosu
+
+| Dilim | Hüküm |
+|---|---|
+| **FIELD** | Gerçek sürücüyle köprü uçtan uca çalışıyor: daemon spawn → probe → clone → 63 araç → Calculator "7" → post-state. Paralel field test pipe çakışması farklı bot kimlikleriyle düzeltildi. |
+| **SMOKE** | opencode 2.5.1'de süreçler-arası resume kabulü kanıtlı (`load` da çalışıyor, tarihçe replay). LLM-seviyesi geçmiş kontrolü auth/limit nedeniyle ölçülmedi — kanıt sınırı olarak kalır. |
+| **PROBE** | `stop --socket` güvenli (`--expected-pid` korumalı; adres pipe'dır, home korumaz); boot temizliği açılabilir ama direct modda anlamsız; `--direct` serve ile birebir arka plan davranışı (daha hızlı); `version_check` belirleyici env `HOME` (`CUA_DRIVER_RS_HOME` etkisiz; TTL 60 dk, yardım metni yanlış). |
+| **DIRECT-SWITCH** | C1 topolojisi `mcp --direct` oldu; sweep no-op imzası korundu; C2 adaptasyonu yapıldı (daemon alanı kalktı). Tek süreç, daemon kavramı kalktı. |
+| **HOLDER** | `holder: Option<...>` + geriye uyumluluk testi; unwired → `None` + toggle gizli. |
+| **D3 — görsel girdi** | **Kapandı.** gate → turn_loop → provider borusu; ephemeral (store'a yazılmaz); yetenek kapısı fail-closed (model-id çıkarımı çapalı önek + sınır); varsayılan kapalı (bot opt-in `visual_input`); kritik pencere-Unverified karesi düzeltildi; hook payload'ından piksel sökülüyor. |
+| **D4 — VM iskeleti** | **Kapandı (iskelet).** `kumo-computer` crate iskeleti + supervisor trait stub (fail-closed) + `VmSessionInfo`/`VmPower` proto modeli. VM provision YOK. |
+| **SEC-FINAL / F1–F4** | Manager marker katmanı (FQN + ham ad), onay satırında sır maskeleme, granted-sonrası holder kontrolü; F4 DTO nötrlüğü korundu (holder iç modeli `Option<...>` olarak kapandı, proto'ya alan eklenmedi). |
+| **SPIKE-D** | Hyper-V rolü kurulu değil (vmms/cmdlet yok), admin oturumu gerekir; C:'de 22 GB boş (≥50 GB kapısı). D1/D2 spike yeşili olmadan başlamaz. Runbook: [2026-12-13-faz-d-spike-runbook.md](2026-12-13-faz-d-spike-runbook.md). |
+
+### Faz D / E durumu
+
+- **D3 kapandı, D4 iskelet olarak kapandı** (yukarıdaki tablo). D1/D2, admin Hyper-V spike yeşili + ≥50 GB boş alan kapısında ([runbook](2026-12-13-faz-d-spike-runbook.md)); spike koşulmadan D1/D2'ye başlanmaz.
+- **Faz E:** yerleşim soyutlaması supervisor stub'da duruyor; cloud/VPS provision yok. Provision ancak Faz E kapısında, ayrı kararla gelir.
+- **Kapı düzeltmesi:** Türkçe `İ` → parola sınıflandırma bug'ı (security) kapıda yakalandı+düzeltildi; ders [lessons.md](../lessons.md) 2026-12-13 maddesinde.
+
+### Kalan riskler
+
+- Admin spike (Hyper-V rolü + ≥50 GB) bekliyor; D1/D2 bu kapıya bağlı.
+- Spawn smoke LLM seviyesi auth/limit nedeniyle ölçülmedi (süreçler-arası resume kanıtlı).
+- Çok monitör / AppContainer test edilmedi; O-12 pid kanalı açık.
