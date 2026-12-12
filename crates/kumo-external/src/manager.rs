@@ -570,6 +570,12 @@ impl ExternalAgentManager {
         self.copilot.list_models().await
     }
 
+    /// Drops the cached Copilot catalogue (auth failure or sign-out): the next
+    /// list asks the network instead of serving the old account's models.
+    pub fn invalidate_copilot_models(&self) {
+        self.copilot.invalidate_models_cache();
+    }
+
     pub async fn test_acp(
         &self,
         preset: AcpPreset,

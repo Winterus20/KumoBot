@@ -1,4 +1,4 @@
-use super::manager::{is_model_unavailable, requested_model};
+use super::manager::{is_model_unavailable, requested_model, ModelListCache};
 use super::models::{parse_copilot_capi_models, with_auto_model};
 use super::permission::{
     map_copilot_permission_kind, summarize_copilot_permission, KumoCopilotPermissionHandler,
@@ -15,11 +15,35 @@ use kumo_proto::{ApprovalKind, BotProfile, ProviderModelInfo};
 use kumo_security::ApprovalGate;
 use serde_json::json;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 use tokio::sync::Notify;
 
 use kumo_store::Db;
+
+#[test]
+fn model_list_cache_serves_fresh_entries_and_expires_at_its_ttl() {
+    let mut cache = ModelListCache::new(Duration::from_secs(300));
+    let t0 = Instant::now();
+    assert!(cache.get(t0).is_none(), "empty cache asks the network");
+    cache.put(
+        t0,
+        vec![ProviderModelInfo {
+            id: "gpt-x".to_string(),
+            ..Default::default()
+        }],
+    );
+    assert_eq!(
+        cache.get(t0 + Duration::from_secs(299)).expect("fresh entry")[0].id,
+        "gpt-x"
+    );
+    assert!(
+        cache.get(t0 + Duration::from_secs(300)).is_none(),
+        "the entry expires at its ttl"
+    );
+    cache.clear();
+    assert!(cache.get(t0).is_none(), "sign-out drops the cached list");
+}
 
 #[test]
 fn maps_copilot_permission_kinds_and_summarizes() {

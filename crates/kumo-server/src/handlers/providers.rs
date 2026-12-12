@@ -382,6 +382,9 @@ pub async fn list_provider_models(
                     let message = e.to_string();
                     if is_auth_failure(&message) {
                         kumo_provider::auth_probe::clear_probe_cache();
+                        // A rejected token must not leave the old account's
+                        // catalogue cached behind it.
+                        state.external_agents.invalidate_copilot_models();
                     }
                     provider_setup_error(message)
                 })?;

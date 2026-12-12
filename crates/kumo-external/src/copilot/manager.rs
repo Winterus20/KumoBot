@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use copilot_sdk::session::Session;
 use copilot_sdk::{Client, ClientMode, ClientOptions};
@@ -43,6 +43,37 @@ pub(super) fn is_model_unavailable(err: &ExternalError) -> bool {
     text.contains("is not available") || text.contains("model_not_supported")
 }
 
+/// How long a listed model catalogue is reused before the next refresh. The
+/// HTTP catalogue is cheap but not free, and a picker open must not cost a
+/// round trip (let alone an SDK start) every time.
+const MODEL_LIST_TTL: Duration = Duration::from_secs(5 * 60);
+
+/// TTL cache for the Copilot model list. The clock is passed in, so the
+/// expiry rule is testable without sleeping.
+pub(super) struct ModelListCache {
+    ttl: Duration,
+    entry: Option<(Instant, Vec<ProviderModelInfo>)>,
+}
+
+impl ModelListCache {
+    pub(super) fn new(ttl: Duration) -> Self {
+        Self { ttl, entry: None }
+    }
+
+    pub(super) fn get(&self, now: Instant) -> Option<Vec<ProviderModelInfo>> {
+        let (at, models) = self.entry.as_ref()?;
+        (now.saturating_duration_since(*at) < self.ttl).then(|| models.clone())
+    }
+
+    pub(super) fn put(&mut self, now: Instant, models: Vec<ProviderModelInfo>) {
+        self.entry = Some((now, models));
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entry = None;
+    }
+}
+
 /// Lazy-initialized manager for the official Rust `copilot-sdk` runtime.
 #[derive(Clone)]
 pub struct CopilotSdkManager {
@@ -50,6 +81,7 @@ pub struct CopilotSdkManager {
     pub(super) approval_gate: ApprovalGate,
     pub(super) client: Arc<Mutex<Option<Arc<Client>>>>,
     pub(super) active_turns: ActiveCopilotTurns,
+    models_cache: Arc<StdMutex<ModelListCache>>,
 }
 
 impl std::fmt::Debug for CopilotSdkManager {
@@ -78,6 +110,7 @@ impl CopilotSdkManager {
             approval_gate,
             client: Arc::new(Mutex::new(None)),
             active_turns: Arc::new(StdMutex::new(HashMap::new())),
+            models_cache: Arc::new(StdMutex::new(ModelListCache::new(MODEL_LIST_TTL))),
         }
     }
 
@@ -148,7 +181,49 @@ impl CopilotSdkManager {
         }
     }
 
+    fn cached_models(&self) -> Option<Vec<ProviderModelInfo>> {
+        self.models_cache.lock().ok()?.get(Instant::now())
+    }
+
+    fn store_models(&self, models: &[ProviderModelInfo]) {
+        if let Ok(mut cache) = self.models_cache.lock() {
+            cache.put(Instant::now(), models.to_vec());
+        }
+    }
+
+    /// Drops the cached catalogue (sign-out and auth failures): the next call
+    /// asks the network again instead of serving a list from the old account.
+    pub fn invalidate_models_cache(&self) {
+        if let Ok(mut cache) = self.models_cache.lock() {
+            cache.clear();
+        }
+    }
+
     pub async fn list_models(&self) -> ExternalResult<Vec<ProviderModelInfo>> {
+        if let Some(models) = self.cached_models() {
+            return Ok(models);
+        }
+
+        // The token catalogue (api.githubcopilot.com/models) answers in a few
+        // hundred milliseconds; starting the SDK runtime only to ask the same
+        // question costs seconds. So the HTTP path goes first and the SDK list
+        // stays the fallback when the endpoint is missing or empty.
+        let mut capi_error = None;
+        if let Some(token) = self.resolve_copilot_token().await {
+            match fetch_copilot_capi_models(&token).await {
+                Ok(models) if !models.is_empty() => {
+                    let models = with_auto_model(models);
+                    self.store_models(&models);
+                    return Ok(models);
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    debug!(error = %err, "Copilot CAPI /models unavailable; asking the SDK runtime");
+                    capi_error = Some(err);
+                }
+            }
+        }
+
         let sdk_result = match self.ensure_client().await {
             Ok(client) => client
                 .list_models()
@@ -162,7 +237,7 @@ impl CopilotSdkManager {
 
         if let Ok(models) = &sdk_result {
             if !models.is_empty() {
-                return Ok(with_auto_model(
+                let models = with_auto_model(
                     models
                         .iter()
                         .map(|m| {
@@ -208,25 +283,17 @@ impl CopilotSdkManager {
                             }
                         })
                         .collect(),
-                ));
+                );
+                self.store_models(&models);
+                return Ok(models);
             }
         }
 
-        if let Some(tok) = self.resolve_copilot_token().await {
-            match fetch_copilot_capi_models(&tok).await {
-                Ok(capi_models) if !capi_models.is_empty() => {
-                    return Ok(with_auto_model(capi_models));
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    warn!(error = %err, "Copilot CAPI /models fallback failed");
-                    if sdk_result.is_err() {
-                        return Err(err);
-                    }
-                }
-            }
+        // Both paths failed: report the SDK error (the runtime is what a turn
+        // needs), keeping the catalogue error in the log for diagnosis.
+        if let Some(err) = &capi_error {
+            debug!(error = %err, "Copilot CAPI /models also failed");
         }
-
         match sdk_result {
             Ok(_) => Ok(Vec::new()),
             Err(err) => Err(err),
@@ -315,6 +382,7 @@ impl CopilotSdkManager {
     }
 
     pub async fn shutdown(&self) {
+        self.invalidate_models_cache();
         let existing = {
             let mut guard = self.client.lock().await;
             guard.take()
