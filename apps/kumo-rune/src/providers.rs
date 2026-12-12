@@ -252,9 +252,33 @@ fn pending_login(
     let mut out = col().key(format!("provider-login-{}", entry.id)).w_full().gap(10.0);
     if let Some(session) = s.provider_login_sessions.get(&entry.id) {
         if let Some(url) = &session.authorization_url {
+            // The address is an action, not reading material: one press
+            // opens the provider page in the default browser (Tx
+            // validates http/https); the URL stays as a faint caption
+            // so the destination remains auditable at a glance.
+            let open_url = url.clone();
             out = out
                 .child(eyebrow(theme, "1 · Adres"))
-                .child(mono_block(theme, url));
+                .child(
+                    row()
+                        .key(format!("provider-login-open-{}", entry.id))
+                        .gap(8.0)
+                        .child(
+                            Button::new("Sayfayı aç")
+                                .variant(ButtonVariant::Outline)
+                                .icon(&icons::EXTERNAL_LINK)
+                                .on_press(move |_st: &mut AppState, tx: &mut rune::Tx| {
+                                    let _ = tx.open_url(&open_url);
+                                })
+                                .build(kit),
+                        ),
+                )
+                .child(
+                    text(url.clone())
+                        .font(ts::CAPTION)
+                        .color(theme.text_faint)
+                        .wrap(),
+                );
         }
         let code_target_open =
             s.provider_code_target.as_deref() == Some(entry.id.as_str());
@@ -263,10 +287,12 @@ fn pending_login(
                 .child(eyebrow(theme, "2 · Kod"))
                 .child(provider_code_input_block(s, kit, entry, disabled));
         } else if let Some(code) = &session.user_code {
+            let copied = s.copied_login_code.as_deref() == Some(code.as_str());
+            let copy_code = code.clone();
             out = out
                 .child(eyebrow(theme, "2 · Kod"))
                 .child(
-                    row().w_full().center().child(
+                    row().w_full().gap(8.0).center().center_y().child(
                         el()
                             .key(format!("provider-login-code-{}", entry.id))
                             .role("img")
@@ -281,6 +307,37 @@ fn pending_login(
                                 text(code.clone())
                                     .font(ts::MONO)
                                     .color(theme.accent),
+                            ),
+                    )
+                    .child(
+                        el()
+                            .key(format!("provider-login-copy-{}", entry.id))
+                            .role("button")
+                            .label(if copied {
+                                "Kod kopyalandı"
+                            } else {
+                                "Kodu kopyala"
+                            })
+                            .help(if copied { "Kod kopyalandı" } else { "Kodu kopyala" })
+                            .focusable(true)
+                            .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                            .size(hit::SM, hit::SM)
+                            .radius(radius::ROW)
+                            .fill(with_alpha(theme.text, 0.0))
+                            .hover(theme.hover_fill)
+                            .token_hover_motion(mot::hover(), mot::hover())
+                            .center()
+                            .on_press(move |st: &mut AppState, tx: &mut rune::Tx| {
+                                tx.copy(copy_code.clone());
+                                st.copied_login_code = Some(copy_code.clone());
+                            })
+                            .child(
+                                icon(if copied { &icons::CHECK } else { &icons::COPY }, 16.0)
+                                    .color(if copied {
+                                        theme.accent
+                                    } else {
+                                        theme.text_secondary
+                                    }),
                             ),
                     ),
                 );
@@ -300,7 +357,16 @@ fn pending_login(
                             .color(theme.text),
                     ),
             );
-        if let Some(detail) = &session.detail {
+        if session.authorization_url.is_some() {
+            out = out.child(
+                text(
+                    "Sayfayı açın, kodu yapıştırıp onaylayın; giriş tamamlanınca burası otomatik güncellenir.",
+                )
+                .font(ts::LABEL)
+                .color(theme.text_secondary)
+                .wrap(),
+            );
+        } else if let Some(detail) = &session.detail {
             out = out.child(
                 text(detail.clone())
                     .font(ts::CAPTION)

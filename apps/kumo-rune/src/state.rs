@@ -305,6 +305,9 @@ pub struct AppState {
     pub provider_errors: HashMap<String, String>,
     pub provider_test_results: HashMap<String, ProviderTestResponse>,
     pub provider_login_sessions: HashMap<String, ProviderLoginResponse>,
+    /// Last login user-code copied to the clipboard (its copy button
+    /// shows the check state while the same code is on screen).
+    pub copied_login_code: Option<String>,
     /// In-flight background CLI installs per rail: created at request
     /// time (session still empty), filled by progress events from the
     /// worker's install-status poll, cleared on the terminal result.

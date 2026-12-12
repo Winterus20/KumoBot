@@ -117,6 +117,9 @@ impl AppState {
     /// Cancel carry the stored session id when one is pending;
     /// SubmitCode reads the pasted code from provider_code_edit.
     pub fn request_provider_login(&mut self, rail_id: &str, action: ProviderLoginAction) {
+        if action == ProviderLoginAction::Start {
+            self.copied_login_code = None;
+        }
         let session_id = self
             .provider_login_sessions
             .get(rail_id)

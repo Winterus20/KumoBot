@@ -82,5 +82,9 @@ pub static STAR: Icon = Icon { name: "star", view: 16.0, body: r#"<path d="M8 1.
 /// `star-outline` — unpinned twin of STAR (same geometry, stroke only):
 /// the pin toggle's off state, filled accent STAR is the on state.
 pub static STAR_OUTLINE: Icon = Icon { name: "star-outline", view: 16.0, body: r#"<path d="M8 1.6l1.9 4 4.4.6-3.2 3.1.7 4.4L8 11.8l-3.8 2-.7-4.4-3.2-3.1 4.4-.6z" fill="none" stroke="currentColor" stroke-linejoin="round"/>"# };
+/// `copy` — two overlapping squares (clipboard copy affordance).
+pub static COPY: Icon = Icon { name: "copy", view: 16.0, body: r#"<rect x="5.5" y="5.5" width="8" height="8" rx="1.5" fill="none" stroke="currentColor"/><path d="M10.5 5.5V3.8C10.5 3.05 9.9 2.5 9.15 2.5H3.85C3.1 2.5 2.5 3.05 2.5 3.8V9.15C2.5 9.9 3.1 10.5 3.85 10.5H5.5" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"# };
+/// `external-link` — arrow leaving a box (open-in-browser affordance).
+pub static EXTERNAL_LINK: Icon = Icon { name: "external-link", view: 16.0, body: r#"<path d="M6.5 3.5H3.5V12.5H12.5V9.5M9 2.5H13.5V7M13.5 2.5L8 8" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"# };
 pub static ZAP: Icon = Icon { name: "zap", view: 24.0, body: r#"<path d="M13 2 4.5 13.5H11L9.5 22 19 10h-6.5L13 2Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"# };
 
