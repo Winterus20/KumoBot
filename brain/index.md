@@ -51,17 +51,17 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. **Oturum başında tam m
 
 <!-- BEGIN GENERATED:research -->
 - [research/README.md](research/README.md) — araştırma standardı ve kök docs/ köprüsü; tam harita ve docs listesi orada.
-Toplam 54 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+Toplam 62 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+- [Saglayici Ekleme Plani — 6 Saglayici Sentezi (2026-12-12)](research/2026-12-12-provider-ekleme-plani.md)
+- [Claude Code abonelik yolu — legal/ToS araştırması (2026-12-12)](research/2026-12-12-provider-claude-legal.md)
+- [Claude saglayici arastirmasi (2026-12-12)](research/2026-12-12-provider-claude.md)
+- [Kilo Code (Kilo) sağlayıcı araştırması](research/2026-12-12-provider-kilocode.md)
+- [OpenRouter Sağlayıcı Araştırması (KumoBot)](research/2026-12-12-provider-openrouter.md)
+- [CommandCode — Sağlayıcı Araştırması](research/2026-12-12-provider-commandcode.md)
+- [ChatGPT Sağlayıcı Araştırması (2026-12-12)](research/2026-12-12-provider-chatgpt.md)
+- [Cline sağlayıcı araştırması (2026-12-12)](research/2026-12-12-provider-cline.md)
 - [Kumo Rune yerel frontend denetimi — 2026-12-11](research/2026-12-11-yerel-frontend-audit.md)
 - [OpenCode bağlantısı: ACP stdio mu, server/SDK mı? (2026-12-11)](research/2026-12-11-opencode-acp-vs-server.md)
-- [Frontend İlham Siteleri — Kumo Rune Sentezi (2026-12-11)](research/2026-12-11-frontend-ilham-sentez.md)
-- [Görsel Rakip Karşılaştırması — Neden Rakipler Güzel, Bizimki Vasat Görünüyor (2…](research/2026-12-11-gorsel-rakip-karsilastirma.md)
-- [Component Adayları — B Grubu (2026-12-11)](research/2026-12-11-component-adaylari-b-grubu.md)
-- [Component Adayları — A Grubu (2026-12-11)](research/2026-12-11-component-adaylari-a-grubu.md)
-- [Frontend İlham — B Grubu (2026-12-11)](research/2026-12-11-frontend-ilham-b-grubu.md)
-- [Frontend İlhamı — A Grubu (2026-12-11)](research/2026-12-11-frontend-ilham-a-grubu.md)
-- [Component Adayları — Kısa Liste (2026-12-11)](research/2026-12-11-component-adaylari.md)
-- [Provider Model Kartı — Toplu Seçim ve Arama Planı](research/2026-12-11-provider-model-toplu-secim-arama-plani.md)
 <!-- END GENERATED:research -->
 
 ---
@@ -69,22 +69,22 @@ Toplam 54 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 171 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 180 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-12** — [2026-12-12 — Çoklu sağlayıcı genişletmesi (araştırma + Faz 1/2 uygulama)](log/2026-12-12-provider-genisletme.md)
+- **2026-12-12** — [Avatar tasarımı yenileme (2026-12-12)](log/2026-12-12-avatar-tasarim-yenileme.md)
+- **2026-12-12** — [2026-12-12 — OpenCode model seçiminde düşünme seviyesi yoklaması (probe)](log/2026-12-12-opencode-seviye-yoklamasi.md)
+- **2026-12-12** — [2026-12-12 — Model seçimi sonrası menüyü açık tut (düşünme seviyesi akışı)](log/2026-12-12-model-seviyesi-acik-menu.md)
+- **2026-12-12** — [2026-12-12 — Copilot SDK model listesi: HTTP katalog önce, SDK yedek + TTL önbelleği](log/2026-12-12-copilot-model-listesi-hizi.md)
+- **2026-12-12** — [2026-12-12 — Model listeleri: disk önbelleği + açılışta arka plan ön-yüklemesi](log/2026-12-12-model-listesi-onbellegi.md)
+- **2026-12-12** — [2026-12-12 — Model seçici: iki panelli düzen (sağlayıcı rayı solda, modeller sağda)](log/2026-12-12-model-secici-iki-panel.md)
+- **2026-12-12** — [2026-12-12 — Model seçici (header model menüsü) overhaul](log/2026-12-12-model-secici-overhaul.md)
+- **2026-12-12** — [2026-12-12 — Antigravity (agy) girişi: gerçek paste-code akışı](log/2026-12-12-agy-giris-duzeltmesi.md)
 - **2026-12-12** — [2026-12-12 — Sağlayıcı yaşam döngüsü: kurulum/güncelleme/giriş/model favorileri](log/2026-12-12-provider-lifecycle.md)
 - **2026-12-12** — [2026-12-12 — Branch durumu yeniden doğrulandı (düzeltme mevcut)](log/2026-12-12-branch-durumu-yeniden-dogrulama.md)
 - **2026-12-12** — [2026-12-12 — Branch birleşme durumu netleştirildi (PR #24 kapatıldı)](log/2026-12-12-branch-birlesme.md)
 - **2026-12-12** — [2026-12-12 — GitHub kapanışı (PR #25 merge + v0.1.0-pre-alpha.8)](log/2026-12-12-github-kapanis.md)
 - **2026-12-12** — [2026-12-12 — UI akıcılık hissi araştırması (panel + sohbet kaydırma)](log/2026-12-12-ui-akicilik-arastirmasi.md)
 - **2026-12-12** — [2026-12-12 — Kaydırma akıcılığı: önizleme önbelleği](log/2026-12-12-kaydirma-akisligi-onbellek.md)
-- **2026-12-12** — [2026-12-12 — UI akıcılık düzeltmesi (panel yayı, tekerlek eğrisi, poll işi)](log/2026-12-12-akicilik-duzeltmesi.md)
-- **2026-12-11** — [İkon butonlar + bot satırı sağ-tık temizleme menüsü (2026-12-11)](log/2026-12-11-ui-icons-context-menu.md)
-- **2026-12-11** — [2026-12-11 — Tool Card v3: sentetik çıktı kutuları gizlendi](log/2026-12-11-tool-card-v3.md)
-- **2026-12-11** — [2026-12-11 — Timeline görüntü düzeltmesi: sıralı segmentler](log/2026-12-11-tool-card-duzeltme.md)
-- **2026-12-11** — [2026-12-11 — Tool Call Card timeline'a uyarlandı](log/2026-12-11-tool-call-card.md)
-- **2026-12-11** — [Subagent entegrasyonları: kontur 3D + yeni bot görünümü (2026-12-11)](log/2026-12-11-subagent-integrations.md)
-- **2026-12-11** — [2026-12-11 — Sol panel tek ray (Grok/MausBot deseni)](log/2026-12-11-sol-panel-rail.md)
-- **2026-12-11** — [2026-12-11 — Sol panel kenardan sürüklenebilir genişletme](log/2026-12-11-sol-panel-genisletme.md)
-- **2026-12-11** — [2026-12-11 — Sohbet sekmesi kalktı; her bot kendi sohbeti](log/2026-12-11-sohbet-sekmesi-kalkti.md)
 <!-- END GENERATED:log -->
 
 ---
