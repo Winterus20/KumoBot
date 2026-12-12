@@ -10,7 +10,7 @@ use super::timeline::{
     tool_display_name, tool_display_name_for, tool_status_word, worked_summary_label,
 };
 use crate::state::{MsgSegment, ToolLine};
-use rune::{Cx, ElementInfo, Env, Runtime};
+use rune::{Cx, ElementInfo, Env, Key, KeyEvent, Mods, Runtime};
 
 /// The real chat column laid out on its own. Deliberately not the app's
 /// `view`: that one writes the process-global reduced-motion note
@@ -759,8 +759,7 @@ fn model_menu_runtime() -> Runtime<AppState> {
     rt
 }
 
-/// Present in the tree AND not on its way out: a row list that leaves for the
-/// empty state is still listed while its exit plays.
+/// Present in the tree AND not on its way out.
 fn live(rt: &Runtime<AppState>, key: &str) -> bool {
     rt.elements()
         .iter()
@@ -775,45 +774,81 @@ fn labelled(rt: &Runtime<AppState>, label: &str) -> ElementInfo {
         .unwrap_or_else(|| panic!("no element labelled {label}"))
 }
 
-/// First laid-out model row whose key contains the raw model id: row keys
-/// embed provider entry ids and ids, and the fixture decides both.
-fn row_containing(rt: &Runtime<AppState>, needle: &str) -> ElementInfo {
-    rt.elements()
-        .into_iter()
-        .find(|e| {
-            e.key
-                .as_deref()
-                .is_some_and(|k| k.starts_with("header-model-") && k.contains(needle))
-        })
-        .unwrap_or_else(|| panic!("no model row containing {needle}"))
+fn settle(rt: &mut Runtime<AppState>) {
+    for _ in 0..8 {
+        tick(rt);
+    }
 }
 
 #[test]
-fn model_menu_rows_speak_what_a_model_costs_and_carries() {
+fn model_menu_opens_on_bot_provider_with_current_model_selected() {
     let rt = model_menu_runtime();
     find(&rt, "header-model-menu");
-    find(&rt, "header-model-foot");
-    let count = find(&rt, "header-model-count");
-    assert!(
-        count
-            .text
-            .as_deref()
-            .unwrap_or_default()
-            .contains("sağlayıcı"),
-        "count line names the listed providers: {:?}",
-        count.text
-    );
-    // The demo pins opencode/free, so its row sits in the shortcut section
-    // and carries the provider the section head does not say.
-    let row = row_containing(&rt, "opencode/free");
+    // The rail is the left column and the bot's provider is the row it opens
+    // on, so the model the bot runs is on screen without scrolling.
+    find(&rt, "header-rail-open_ai_compat");
+    find(&rt, "header-rail-acp_opencode");
+    let row = find(&rt, "header-model-open_ai_compat-demo-model");
     let label = row.label.clone().unwrap_or_default();
     assert!(
-        label.starts_with("OpenCode Free"),
-        "row leads with the display name: {label}"
+        label.starts_with("Demo Model"),
+        "the pane leads with the display name: {label}"
     );
+    assert!(label.contains("seçili"), "the bot's model reads as selected: {label}");
+}
+
+#[test]
+fn model_menu_rail_switch_shows_that_providers_models() {
+    let mut rt = model_menu_runtime();
+    let rail = find(&rt, "header-rail-acp_opencode");
+    click(&mut rt, centre(&rail));
+    settle(&mut rt);
+    find(&rt, "header-model-acp_opencode-opencode/pro");
+    assert!(
+        !live(&rt, "header-model-open_ai_compat-demo-model"),
+        "the other provider's rows leave the pane"
+    );
+}
+
+#[test]
+fn model_menu_tab_steps_the_provider_rail() {
+    let mut rt = model_menu_runtime();
+    // The live menu hands the search field focus when it opens (the pill's
+    // focus_when_shown); the harness mounts the card directly, so do it here.
+    rt.update(|_s: &mut AppState, tx: &mut rune::Tx| {
+        tx.focus("header-model-search-input", false);
+    });
+    tick(&mut rt);
+    let before = rt
+        .state
+        .header_rail_selected()
+        .map(|entry| entry.id)
+        .unwrap_or_default();
+    rt.key(KeyEvent {
+        key: Key::Tab,
+        mods: Mods::default(),
+    });
+    settle(&mut rt);
+    let after = rt
+        .state
+        .header_rail_selected()
+        .map(|entry| entry.id)
+        .unwrap_or_default();
+    assert_ne!(before, after, "Tab steps the rail to the next provider");
+}
+
+#[test]
+fn model_menu_pinned_pane_names_provider_and_price_tier() {
+    let mut rt = model_menu_runtime();
+    let rail = find(&rt, "header-rail-#pinned");
+    click(&mut rt, centre(&rail));
+    settle(&mut rt);
+    let row = find(&rt, "header-model-pinned-opencode/free");
+    let label = row.label.clone().unwrap_or_default();
+    assert!(label.contains("OpenCode Free"), "row leads with the display name: {label}");
     assert!(
         label.contains("OpenCode"),
-        "shortcut row names its provider: {label}"
+        "a shortcut row names its provider: {label}"
     );
     assert!(label.contains("ücretsiz"), "row names the price tier: {label}");
 }
@@ -840,7 +875,7 @@ fn model_meta_line_speaks_tier_context_price_and_capabilities() {
         header_model_row_meta(&s, "entry", "m-1", None, None),
         "ücretsiz · 200k bağlam · $1.50/$6.00/MTok · görüntü · araç · düşünme"
     );
-    // Outside its provider group the provider leads the line.
+    // Outside its provider pane the provider leads the line.
     assert_eq!(
         header_model_row_meta(&s, "entry", "m-1", None, Some("OpenCode CLI")),
         "OpenCode CLI · ücretsiz · 200k bağlam · $1.50/$6.00/MTok · görüntü · araç · düşünme"
@@ -858,32 +893,33 @@ fn model_menu_empty_state_offers_the_clear_action() {
     tick(&mut rt);
     find(&rt, "header-model-empty");
     assert!(
-        !live(&rt, "header-model-list"),
-        "the row list leaves instead of shrinking"
+        !live(&rt, "header-model-panes"),
+        "the panes leave instead of showing an empty one"
     );
     assert!(
         !live(&rt, "header-model-count"),
         "no count line may sit over zero rows"
     );
-    let clear = labelled(&rt, "Filtreleri temizle");
+    let clear = labelled(&rt, "Aramayı temizle");
     click(&mut rt, centre(&clear));
     assert!(
         rt.state.header_model_query.is_empty(),
         "the clear action drops the query"
     );
-    for _ in 0..10 {
-        tick(&mut rt);
-    }
-    assert!(live(&rt, "header-model-list"), "the cleared list comes back");
+    settle(&mut rt);
+    assert!(live(&rt, "header-model-panes"), "the cleared panes come back");
     assert!(!live(&rt, "header-model-empty"), "the empty state leaves");
 }
 
 #[test]
 fn model_menu_row_pick_switches_the_bot_model() {
     let mut rt = model_menu_runtime();
-    let row = row_containing(&rt, "opencode/free");
+    let rail = find(&rt, "header-rail-acp_opencode");
+    click(&mut rt, centre(&rail));
+    settle(&mut rt);
+    let row = find(&rt, "header-model-acp_opencode-opencode/pro");
     click(&mut rt, centre(&row));
-    assert_eq!(rt.state.bot_edit.model, "opencode/free");
+    assert_eq!(rt.state.bot_edit.model, "opencode/pro");
     assert!(
         !rt.state.header_model_menu_open,
         "picking closes the menu"

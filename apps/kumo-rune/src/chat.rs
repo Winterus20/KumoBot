@@ -17,7 +17,7 @@ use crate::bot_panel;
 use crate::composer;
 use crate::icons;
 use crate::mot;
-use crate::state::{AppState, ChatMsg, ConnectionStatus, TimelineItem};
+use crate::state::{AppState, ChatMsg, ConnectionStatus, HeaderRailEntry, RailTab, TimelineItem};
 use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, UiTheme};
 
 mod right_panel;
@@ -412,7 +412,7 @@ fn header_model_name(
             .display_name
             .clone()
             .filter(|name| name != &m.id)
-            .unwrap_or_else(|| m.id.clone()),
+            .unwrap_or_else(|| human_model_name(&m.id)),
         None => human_model_name(model_id),
     }
 }
@@ -604,17 +604,155 @@ fn model_menu_kbd_hint(theme: &UiTheme, key_label: &str, action: &str) -> El {
         )
 }
 
+/// Rail row badge: the provider's first letters. The app ships no provider
+/// logos, so a letter tile is the honest identity - the same fallback rule the
+/// bot avatars use when no body art resolves.
+fn rail_initials(label: &str) -> String {
+    let words: Vec<&str> = label
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let mut letters = String::new();
+    if words.len() >= 2 {
+        for word in words.iter().take(2) {
+            if let Some(c) = word.chars().next() {
+                letters.extend(c.to_uppercase());
+            }
+        }
+    } else if let Some(word) = words.first() {
+        // One word ("OpenCode", "Copilot"): its first letter, then any inner
+        // capital, so two brands starting alike do not share a badge.
+        for (idx, c) in word.chars().enumerate() {
+            if idx == 0 || c.is_uppercase() {
+                letters.extend(c.to_uppercase());
+                if letters.chars().count() == 2 {
+                    break;
+                }
+            }
+        }
+    }
+    letters
+}
+
+/// One row of the provider rail: badge, name, count. The bot's own provider
+/// carries an accent dot; the selected row carries the accent hairline and the
+/// selected fill. "Where I am" and "what this bot runs" stay two signals.
+fn header_rail_row(theme: &UiTheme, entry: &HeaderRailEntry, selected: bool) -> El {
+    let entry_id = entry.id.clone();
+    let badge: El = if entry.is_pinned {
+        icon(&icons::STAR, 12.0).color(if selected { theme.accent } else { theme.text_secondary })
+    } else if entry.id.is_empty() {
+        icon(&icons::MAGNIFYING_GLASS, 12.0)
+            .color(if selected { theme.accent } else { theme.text_secondary })
+    } else {
+        text(rail_initials(&entry.label))
+            .font(ts::MICRO)
+            .color(if selected { theme.accent } else { theme.text_secondary })
+    };
+    let mut row_el = row()
+        .key(format!(
+            "header-rail-{}",
+            if entry.id.is_empty() {
+                "all".to_string()
+            } else {
+                entry.id.clone()
+            }
+        ))
+        .role("button")
+        .label(if entry.is_current {
+            format!("{}, botun sağlayıcısı", entry.label)
+        } else {
+            entry.label.clone()
+        })
+        .focusable(true)
+        .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+        .w_full()
+        .h(30.0)
+        .px(8.0)
+        .gap(6.0)
+        .radius(radius::ROW)
+        .hover(theme.hover_fill)
+        .token_hover_motion(mot::hover(), mot::hover())
+        .border(
+            1.0,
+            if selected {
+                theme.accent
+            } else {
+                with_alpha(theme.text, 0.0)
+            },
+        )
+        .fill(if selected {
+            theme.selected_fill
+        } else {
+            with_alpha(theme.text, 0.0)
+        })
+        .center_y()
+        .on_press(move |st: &mut AppState| {
+            st.header_rail_focus = Some(entry_id.clone());
+            st.header_model_selected = 0;
+        })
+        .child(
+            el()
+                .size(18.0, 18.0)
+                .radius(radius::ROW)
+                .fill(theme.inset)
+                .center()
+                .child(badge),
+        )
+        .child(
+            text(entry.label.clone())
+                .font(ts::LABEL)
+                .color(if selected { theme.accent } else { theme.text })
+                .truncate(),
+        )
+        .child(el().grow(1.0));
+    if entry.is_current {
+        row_el = row_el.child(el().size(6.0, 6.0).radius(radius::ROW).fill(theme.accent));
+    }
+    row_el.child(
+        text(entry.count.to_string())
+            .font(ts::CAPTION)
+            .color(theme.text_faint),
+    )
+}
+
+/// Head of the model pane: which provider (or shortcut) the right column is
+/// showing, how many rows it carries, and whether it is the bot's provider.
+fn header_pane_head(theme: &UiTheme, entry: &HeaderRailEntry) -> El {
+    let mut head = row()
+        .key("header-pane-head")
+        .w_full()
+        .gap(6.0)
+        .center_y()
+        .child(
+            text(entry.label.clone())
+                .font(ts::TITLE)
+                .color(theme.text)
+                .truncate(),
+        )
+        .child(
+            text(entry.count.to_string())
+                .font(ts::CAPTION)
+                .color(theme.text_faint),
+        )
+        .child(el().grow(1.0));
+    if entry.is_current {
+        head = head.child(text("geçerli").font(ts::CAPTION).color(theme.accent));
+    }
+    head
+}
+
 /// Header model menu: full-window scrim (tap closes) plus an absolute Popover
-/// card anchored under the model pill (its right edge clears the pill by the
-/// toggle + bar padding). Mounted from the lib root only on the Chat tab, wide
-/// layouts (the pill is hidden when narrow).
+/// card anchored under the model pill. Two panes, as the rival desktop apps do
+/// it: the provider rail on the left (pinned shortcut, cross-provider results
+/// while searching, then one row per provider the menu can offer), the models
+/// of the chosen rail row on the right. Every model row carries its cost and
+/// reach under the name - free, context window, price per MTok, capabilities -
+/// so a model is judged without opening its provider card.
 ///
-/// Reading order top to bottom: what the choice applies to (title + bot),
-/// search, the capability filter, how many rows are left, the rows themselves
-/// (pinned and recent shortcuts above the provider groups), the reasoning
-/// level of the bot's current model, and the keys that work. Every row carries
-/// its cost and reach under the name - free, context window, price per MTok,
-/// capabilities - so a model can be judged without opening its provider card.
+/// Reading order: what the choice applies to (title + bot), search, the row
+/// count, the two panes, the reasoning level of the bot's present model, and
+/// the keys that work.
 pub fn model_menu_overlay(
     s: &AppState,
     kit: &Kit,
@@ -624,57 +762,22 @@ pub fn model_menu_overlay(
     safe_top: f32,
     main_width: f32,
 ) -> El {
-    // Wide enough for the two-line row: a model name beside what it carries.
-    const CARD_W: f32 = 400.0;
+    // Two panes need the room for a rail beside a two-line row.
+    const CARD_W: f32 = 560.0;
+    const RAIL_W: f32 = 168.0;
     // The panel's side slot is as wide as the user dragged it (main_width is
     // passed in for that reason), so the card keeps its 56 pt clear of it.
     let panel_w = if s.right_panel_open { panel_width(s, main_width) } else { 0.0 };
     let x = (win_w - panel_w - 56.0 - CARD_W).max(8.0);
     let y = safe_top + 56.0;
-    // Fixed card height (Rune's grow children collapse in an auto-height
-    // column, so a content-sized card loses its list): the rows scroll inside
-    // it instead.
-    let h = (win_h - y - 12.0).clamp(300.0, 620.0);
-    let groups = s.header_model_groups();
     let profile = s.selected_bot_profile();
     let current_model = profile.map(|p| p.model.clone());
     let bot_name = profile.map(|p| p.name.clone()).unwrap_or_default();
     let (total_models, total_providers) = s.header_model_counts();
-    let filtering =
-        !s.header_model_query.trim().is_empty() || s.header_capability_filter.is_some();
-
-    // A catalog that never landed and a filter that matches nothing are two
-    // different stories: the first offers a retry, the second the way back to
-    // the rows. Only the first may speak of a failed provider list.
     let has_providers = !s.providers.is_empty();
-    // shrink lets the list give height back to the footer: without it the rows
-    // keep their natural height, run past the card's edge and draw over the
-    // key hints (caught in the 2026-12-12 headless snapshot).
-    let mut list = col()
-        .key("header-model-list")
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .shrink()
-        .gap(12.0)
-        .scroll(ScrollSpec::default());
-    if !has_providers {
-        list = list
-            .child(
-                text("Sağlayıcı listesi yüklenemedi.")
-                    .font(ts::LABEL)
-                    .color(theme.text_secondary)
-                    .wrap(),
-            )
-            .child(
-                Button::new("Tekrar dene")
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(|st: &mut AppState| st.refresh_providers())
-                    .build(kit),
-            );
-    }
-    // Shortcut sections (pinned, then recents) above the provider
-    // groups; flat keyboard rows start here (header_menu_sections).
+    let effort = s.header_effort();
+    let rail = s.header_rail();
+    let selection = s.header_rail_selected();
     let current_entry_id = profile.and_then(|prof| {
         let preset = prof.provider_config.clone().unwrap_or_default().acp_preset;
         s.providers
@@ -682,222 +785,18 @@ pub fn model_menu_overlay(
             .find(|e| e.provider == prof.provider && e.acp_preset == preset)
             .map(|e| e.id.clone())
     });
-    let mut flat_idx = 0usize;
-    for (section_idx, (title, section_rows)) in s.header_menu_sections().iter().enumerate() {
-        // Shortcut head: the star for pins, the clock for recents, the count
-        // the section carries. A section is a shortcut, not a provider, so it
-        // says how many rows it saved the user.
-        let pinned_section = title == &"Sabitlenenler";
-        let head = row()
-            .key(format!("header-model-section-head-{section_idx}"))
-            .w_full()
-            .gap(6.0)
-            .center_y()
-            .child(icon(
-                if pinned_section { &icons::STAR } else { &icons::REFRESH },
-                11.0,
-            ).color(if pinned_section { theme.accent } else { theme.text_secondary }))
-            .child(
-                text(title.to_string())
-                    .font(ts::TITLE)
-                    .color(theme.text_secondary),
-            )
-            .child(
-                text(section_rows.len().to_string())
-                    .font(ts::CAPTION)
-                    .color(theme.text_faint),
-            );
-        let mut gcol = col()
-            .key(format!("header-model-section-{section_idx}"))
-            .w_full()
-            .gap(4.0)
-            .motion(mot::settle())
-            .child(head);
-        for (entry_id, model_id) in section_rows {
-            let keyboard_selected = flat_idx == s.header_model_selected;
-            flat_idx += 1;
-            let selected = current_entry_id.as_deref() == Some(entry_id.as_str())
-                && current_model.as_deref() == Some(model_id.as_str());
-            // Outside its provider group a row has to name its provider: the
-            // group head that would have said it is somewhere else.
-            let provider_label = s
-                .providers
-                .iter()
-                .find(|e| &e.id == entry_id)
-                .map(|e| e.label.clone())
-                .unwrap_or_default();
-            let primary = header_model_name(s, entry_id, model_id, None);
-            let meta =
-                header_model_row_meta(s, entry_id, model_id, None, Some(provider_label.as_str()));
-            let pinned = s.is_header_pinned(entry_id, model_id);
-            gcol = gcol.child(header_model_row(
-                theme,
-                HeaderModelRowSpec {
-                    key: format!("header-model-section-row-{section_idx}-{model_id}"),
-                    entry_id: entry_id.clone(),
-                    model_id: model_id.clone(),
-                    primary,
-                    meta,
-                    selected,
-                    keyboard_selected,
-                    pinned,
-                },
-            ));
-        }
-        list = list.child(gcol);
-    }
-    for group in &groups {
-        let mut gcol = col()
-            .key(format!("header-model-group-{}", group.entry_id))
-            .w_full()
-            .gap(4.0)
-            .motion(mot::settle());
-        // Provider head: name, how many rows it lists, then its state at the
-        // right edge (current provider, unavailable, newly discovered).
-        let mut head = row()
-            .key(format!("header-model-group-head-{}", group.entry_id))
-            .w_full()
-            .gap(6.0)
-            .center_y()
-            .child(
-                text(group.label.clone())
-                    .font(ts::LABEL)
-                    .color(theme.text)
-                    .truncate(),
-            );
-        // A count is only worth printing when there is something counted.
-        if !group.models.is_empty() {
-            head = head.child(
-                text(group.models.len().to_string())
-                    .font(ts::CAPTION)
-                    .color(theme.text_faint),
-            );
-        }
-        head = head.child(el().grow(1.0));
-        if group.is_current {
-            head = head.child(
-                text("geçerli")
-                    .font(ts::CAPTION)
-                    .color(theme.accent),
-            );
-        } else if !group.available {
-            head = head.child(
-                text("kullanılamıyor")
-                    .font(ts::CAPTION)
-                    .color(theme.text_secondary),
-            );
-        }
-        if let Some(added) = s.provider_new_model_counts.get(&group.entry_id) {
-            head = head.child(
-                text(format!("+{added} yeni"))
-                    .font(ts::CAPTION)
-                    .color(theme.success),
-            );
-        }
-        gcol = gcol.child(head);
-        if group.busy {
-            gcol = gcol.child(
-                text("Modeller yükleniyor…")
-                    .font(ts::LABEL)
-                    .color(theme.text_secondary),
-            );
-        } else if let Some(err) = &group.error {
-            gcol = gcol.child(
-                text(err.clone())
-                    .font(ts::LABEL)
-                    .color(theme.danger)
-                    .wrap(),
-            );
-        } else if group.models.is_empty() {
-            if group.available {
-                gcol = gcol.child(
-                    text("Model bulunamadı")
-                        .font(ts::LABEL)
-                        .color(theme.text_secondary),
-                );
-            } else if let Some(detail) = &group.status_detail {
-                gcol = gcol.child(
-                    text(detail.clone())
-                        .font(ts::CAPTION)
-                        .color(theme.text_secondary)
-                        .wrap(),
-                );
-            }
-        }
-        for model in &group.models {
-            let selected =
-                group.is_current && current_model.as_deref() == Some(model.id.as_str());
-            let keyboard_selected = flat_idx == s.header_model_selected;
-            flat_idx += 1;
-            // Display name first (the human label); the raw id rides in the
-            // accessible name of the row, not in the visible line.
-            let primary = header_model_name(s, &group.entry_id, &model.id, Some(model));
-            let meta = header_model_row_meta(s, &group.entry_id, &model.id, Some(model), None);
-            let pinned = s.is_header_pinned(&group.entry_id, &model.id);
-            gcol = gcol.child(header_model_row(
-                theme,
-                HeaderModelRowSpec {
-                    key: format!("header-model-{}-{}", group.entry_id, model.id),
-                    entry_id: group.entry_id.clone(),
-                    model_id: model.id.clone(),
-                    primary,
-                    meta,
-                    selected,
-                    keyboard_selected,
-                    pinned,
-                },
-            ));
-        }
-        list = list.child(gcol);
-    }
-
-    // Honest empty state: a query or filter that matches nothing says so where
-    // the rows would be, and offers the one action that brings them back.
-    let list_el = if total_models > 0 || !has_providers {
-        list
-    } else {
-        col()
-            .key("header-model-empty")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .shrink()
-            .center()
-            .gap(8.0)
-            .child(icon(&icons::MAGNIFYING_GLASS, 20.0).color(theme.text_secondary))
-            .child(
-                text("Eşleşen model yok")
-                    .font(ts::TITLE)
-                    .color(theme.text),
-            )
-            .child(
-                // Name the cause: a search that matched nothing and a filter
-                // that matched nothing are fixed by different controls.
-                text(match s.header_model_query.trim() {
-                    "" => "Yetenek filtresiyle eşleşen model yok.".to_string(),
-                    query => format!("«{query}» aramasıyla eşleşen model yok."),
-                })
-                .font(ts::CAPTION)
-                .color(theme.text_secondary)
-                .wrap(),
-            )
-            .child(
-                Button::new("Filtreleri temizle")
-                    .variant(ButtonVariant::Outline)
-                    .on_press(|st: &mut AppState| st.clear_header_model_search())
-                    .build(kit),
-            )
-    };
-
-    // Count line: what the list holds right now. Under a filter it counts
-    // matches, which is the question the filter asks.
-    let count_line = if total_models == 0 {
-        String::new()
-    } else if filtering {
-        format!("{total_models} sonuç · {total_providers} sağlayıcı")
-    } else {
-        format!("{total_models} model · {total_providers} sağlayıcı")
-    };
+    // Chrome around the panes: padding, title, search, count and footer, plus
+    // the effort block when the present model reports levels.
+    let effort_h = if effort.is_some() { 58.0 } else { 0.0 };
+    // The card sizes to its rows and only scrolls past the window edge: a
+    // two-model provider should not open a mostly empty half-screen panel.
+    // (Rune's grow children collapse in an auto-height column, so the height is
+    // counted here and handed to the pane row instead.)
+    let rail_content = rail.len() as f32 * 32.0 + 4.0;
+    let pane_content = 34.0 + s.header_pane_rows().len() as f32 * 50.0;
+    let max_body = (win_h - y - 12.0 - 132.0 - effort_h).max(140.0);
+    let body_h = rail_content.max(pane_content).clamp(140.0, max_body);
+    let h = 132.0 + effort_h + body_h;
 
     let mut card = col()
         .key("header-model-menu")
@@ -943,10 +842,14 @@ pub fn model_menu_overlay(
                 .on_edit(|st: &mut AppState| &mut st.header_model_edit)
                 .on_change(|st: &mut AppState, _tx: &mut rune::Tx| {
                     st.header_model_query = st.header_model_edit.text.clone();
+                    // A typed query re-opens the cross-provider result pane:
+                    // the rail may sit on the bot's provider, but the answer to
+                    // "where is this model?" is not one provider deep.
+                    st.header_rail_focus = None;
                     st.header_model_selected = 0;
                 })
-                // Palette pattern: arrows move the flat-row cursor,
-                // Enter activates it, Escape closes.
+                // Palette pattern: arrows move the model cursor, Tab (or
+                // Alt+arrows) steps the rail, Enter activates, Escape closes.
                 .on_key(|st: &mut AppState, ev: &rune::KeyEvent, _tx: &mut rune::Tx| -> bool {
                     match &ev.key {
                         Key::Down => {
@@ -965,73 +868,278 @@ pub fn model_menu_overlay(
                             st.close_header_model_menu();
                             true
                         }
+                        Key::Left if ev.mods.alt => {
+                            st.header_rail_move(false);
+                            true
+                        }
+                        Key::Right if ev.mods.alt => {
+                            st.header_rail_move(true);
+                            true
+                        }
                         _ => false,
                     }
                 })
                 .build(kit)
+                // Tab is focus navigation, so it never reaches the field's
+                // on_key: the preview phase is where the rail step lives.
+                .on_key_preview(
+                    |st: &mut AppState, ev: &rune::KeyEvent, _tx: &mut rune::Tx| -> bool {
+                        if ev.key == Key::Tab {
+                            st.header_rail_move(!ev.mods.shift);
+                            return true;
+                        }
+                        false
+                    },
+                )
                 .key("header-model-search-input"),
         );
 
-    // Capability filter chips: narrow the groups (the pinned current
-    // row always stays); unreported capabilities count as no match.
-    {
-        let options: [(Option<&str>, &str); 4] = [
-            (None, "Tümü"),
-            (Some("vision"), "Görüntü"),
-            (Some("tools"), "Araç"),
-            (Some("reasoning"), "Düşünme"),
-        ];
-        let mut chip_row = row().key("header-model-capability").w_full().gap(6.0);
-        for (value, label) in options {
-            let selected = s.header_capability_filter.as_deref() == value;
-            let pick = value.map(str::to_string);
-            chip_row = chip_row.child(
-                el()
-                    .key(format!("header-capability-{}", value.unwrap_or("all")))
-                    .role("button")
-                    .label(if selected {
-                        format!("{label}, seçili")
-                    } else {
-                        label.to_string()
-                    })
-                    .focusable(true)
-                    .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
-                    .h(30.0)
-                    .px(10.0)
-                    .radius(radius::ROW)
-                    .fill(if selected { theme.selected_fill } else { theme.inset })
-                    .border(1.0, if selected { theme.accent } else { theme.border })
-                    .hover(theme.hover_fill)
-                    .token_hover_motion(mot::hover(), mot::hover())
-                    .center()
-                    .on_press(move |st: &mut AppState| {
-                        st.header_capability_filter = pick.clone();
-                        st.header_model_selected = 0;
-                    })
-                    .child(
-                        text(label)
-                            .font(ts::LABEL)
-                            .color(if selected { theme.accent } else { theme.text_secondary })
-                            .truncate(),
-                    ),
-            );
-        }
-        card = card.child(chip_row);
-    }
-
-    if !count_line.is_empty() {
+    if total_models > 0 || !has_providers {
         card = card.child(
-            text(count_line)
-                .key("header-model-count")
-                .font(ts::CAPTION)
-                .color(theme.text_secondary),
+            text(if !has_providers {
+                "Sağlayıcı kataloğu bekleniyor".to_string()
+            } else {
+                format!("{total_models} model · {total_providers} sağlayıcı")
+            })
+            .key("header-model-count")
+            .font(ts::CAPTION)
+            .color(theme.text_secondary),
         );
     }
 
+    // Body: two panes when there is something to list, otherwise the honest
+    // state that explains why not (catalog missing, nothing set up, no match).
+    let body: El = if !has_providers {
+        list_state(
+            theme,
+            kit,
+            "Sağlayıcı listesi yüklenemedi.",
+            "Tekrar dene",
+            |st: &mut AppState| st.refresh_providers(),
+        )
+    } else if !s.header_model_query.trim().is_empty() && total_models == 0 {
+        // A query that matches nothing is a filter story, not a setup one: it
+        // says what was searched and offers the way back to the rows.
+        col()
+            .key("header-model-empty")
+            .w_full()
+            .h(body_h)
+            .shrink()
+            .center()
+            .gap(8.0)
+            .child(icon(&icons::MAGNIFYING_GLASS, 20.0).color(theme.text_secondary))
+            .child(
+                text("Eşleşen model yok")
+                    .font(ts::TITLE)
+                    .color(theme.text),
+            )
+            .child(
+                text(format!(
+                    "«{}» aramasıyla eşleşen model yok.",
+                    s.header_model_query.trim()
+                ))
+                .font(ts::CAPTION)
+                .color(theme.text_secondary)
+                .wrap(),
+            )
+            .child(
+                Button::new("Aramayı temizle")
+                    .variant(ButtonVariant::Outline)
+                    .on_press(|st: &mut AppState| st.clear_header_model_search())
+                    .build(kit),
+            )
+    } else if rail.is_empty() {
+        list_state(
+            theme,
+            kit,
+            "Kullanılabilir sağlayıcı yok.",
+            "Sağlayıcıları aç",
+            |st: &mut AppState| {
+                st.close_header_model_menu();
+                st.tab = RailTab::Providers;
+            },
+        )
+    } else {
+        let mut rail_col = col()
+            .key("header-model-rail")
+            .w(RAIL_W)
+            .h_full()
+            .min_h(0.0)
+            .gap(2.0)
+            .scroll(ScrollSpec::default());
+        for entry in rail.iter() {
+            let is_selected = selection.as_ref().is_some_and(|sel| sel.id == entry.id);
+            rail_col = rail_col.child(header_rail_row(theme, entry, is_selected));
+        }
+
+        // Right pane: the rows the selected rail entry owns. The cursor index
+        // walks the same order as header_pane_rows.
+        let mut flat_idx = 0usize;
+        let mut pane = col()
+            .key("header-model-pane")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .shrink()
+            .gap(8.0);
+        if let Some(entry) = selection.clone() {
+            pane = pane.child(header_pane_head(theme, &entry));
+            let mut rows_col = col()
+                .key("header-model-pane-list")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .shrink()
+                .gap(4.0)
+                .scroll(ScrollSpec::default());
+            // The pinned pane is a shortcut across providers, so its rows name
+            // their provider; a provider pane says it once, in the head.
+            if entry.is_pinned {
+                for (entry_id, model_id) in s.header_pane_pinned() {
+                    let keyboard_selected = flat_idx == s.header_model_selected;
+                    flat_idx += 1;
+                    let provider_label = s
+                        .providers
+                        .iter()
+                        .find(|e| e.id == entry_id)
+                        .map(|e| e.label.clone())
+                        .unwrap_or_default();
+                    let selected = current_entry_id.as_deref() == Some(entry_id.as_str())
+                        && current_model.as_deref() == Some(model_id.as_str());
+                    rows_col = rows_col.child(header_model_row(
+                        theme,
+                        HeaderModelRowSpec {
+                            key: format!("header-model-pinned-{model_id}"),
+                            entry_id: entry_id.clone(),
+                            model_id: model_id.clone(),
+                            primary: header_model_name(s, &entry_id, &model_id, None),
+                            meta: header_model_row_meta(
+                                s,
+                                &entry_id,
+                                &model_id,
+                                None,
+                                Some(provider_label.as_str()),
+                            ),
+                            selected,
+                            keyboard_selected,
+                            pinned: s.is_header_pinned(&entry_id, &model_id),
+                        },
+                    ));
+                }
+            } else {
+                let grouped = entry.id.is_empty();
+                for group in s.header_pane_groups() {
+                    let mut gcol = col()
+                        .key(format!("header-model-pane-group-{}", group.entry_id))
+                        .w_full()
+                        .gap(4.0);
+                    if grouped {
+                        // Cross-provider pane: each block says whose models
+                        // these are, or the model name alone would be context
+                        // free.
+                        gcol = gcol.child(
+                            row()
+                                .w_full()
+                                .gap(6.0)
+                                .center_y()
+                                .child(
+                                    text(group.label.clone())
+                                        .font(ts::LABEL)
+                                        .color(theme.text_secondary)
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(group.models.len().to_string())
+                                        .font(ts::CAPTION)
+                                        .color(theme.text_faint),
+                                )
+                                .child(el().grow(1.0)),
+                        );
+                    }
+                    if group.busy {
+                        gcol = gcol.child(
+                            text("Modeller yükleniyor…")
+                                .font(ts::LABEL)
+                                .color(theme.text_secondary),
+                        );
+                    } else if let Some(err) = &group.error {
+                        gcol = gcol.child(
+                            text(err.clone())
+                                .font(ts::LABEL)
+                                .color(theme.danger)
+                                .wrap(),
+                        );
+                    } else if group.models.is_empty() {
+                        if group.available {
+                            gcol = gcol.child(
+                                text("Model bulunamadı")
+                                    .font(ts::LABEL)
+                                    .color(theme.text_secondary),
+                            );
+                        } else if let Some(detail) = &group.status_detail {
+                            gcol = gcol.child(
+                                text(detail.clone())
+                                    .font(ts::CAPTION)
+                                    .color(theme.text_secondary)
+                                    .wrap(),
+                            );
+                        }
+                    }
+                    for model in &group.models {
+                        let selected = group.is_current
+                            && current_model.as_deref() == Some(model.id.as_str());
+                        let keyboard_selected = flat_idx == s.header_model_selected;
+                        flat_idx += 1;
+                        gcol = gcol.child(header_model_row(
+                            theme,
+                            HeaderModelRowSpec {
+                                key: format!("header-model-{}-{}", group.entry_id, model.id),
+                                entry_id: group.entry_id.clone(),
+                                model_id: model.id.clone(),
+                                primary: header_model_name(s, &group.entry_id, &model.id, Some(model)),
+                                meta: header_model_row_meta(
+                                    s,
+                                    &group.entry_id,
+                                    &model.id,
+                                    Some(model),
+                                    None,
+                                ),
+                                selected,
+                                keyboard_selected,
+                                pinned: s.is_header_pinned(&group.entry_id, &model.id),
+                            },
+                        ));
+                    }
+                    rows_col = rows_col.child(gcol);
+                }
+            }
+            pane = pane.child(rows_col);
+        }
+        row()
+            .key("header-model-panes")
+            .w_full()
+            .h(body_h)
+            .min_h(0.0)
+            .gap(10.0)
+            .child(
+                col()
+                    .key("header-model-rail-slot")
+                    .w(RAIL_W)
+                    .h_full()
+                    .min_h(0.0)
+                    .py(2.0)
+                    .pr(8.0)
+                    .border_sides([0.0, 1.0, 0.0, 0.0], theme.border)
+                    .child(rail_col),
+            )
+            .child(pane)
+    };
+    card = card.child(body);
+
     // Effort (reasoning level) belongs to the bot's current model, not to the
-    // row under the cursor: it sits under the list, titled with that model, so
+    // row under the cursor: it sits under the panes, titled with that model, so
     // a pick never looks like it re-levels the model it is about to switch to.
-    if let Some(effort) = s.header_effort() {
+    if let Some(effort) = effort {
         let effort_model = current_model
             .as_deref()
             .filter(|m| !m.is_empty())
@@ -1060,10 +1168,9 @@ pub fn model_menu_overlay(
                             .truncate(),
                     ),
             );
-        // When no level is effectively selected (typically: nothing
-        // stored and the model reports no default), a leading
-        // "Varsayılan" chip shows the provider default applies and
-        // clears any stale stored effort on pick.
+        // When no level is effectively selected (typically: nothing stored and
+        // the model reports no default), a leading "Varsayılan" chip says the
+        // provider default applies and clears any stale stored effort on pick.
         let mut items: Vec<(String, bool)> = Vec::new();
         if effort.selected.is_none() {
             items.push(("Varsayılan".to_string(), true));
@@ -1071,7 +1178,7 @@ pub fn model_menu_overlay(
         for level in &effort.supported {
             items.push((level.clone(), false));
         }
-        for (row_idx, chunk) in items.chunks(3).enumerate() {
+        for (row_idx, chunk) in items.chunks(4).enumerate() {
             let mut chip_row = row()
                 .key(format!("header-model-effort-row-{row_idx}"))
                 .w_full()
@@ -1110,11 +1217,7 @@ pub fn model_menu_overlay(
                         .h(30.0)
                         .px(10.0)
                         .radius(radius::ROW)
-                        .fill(if selected {
-                            theme.selected_fill
-                        } else {
-                            theme.inset
-                        })
+                        .fill(if selected { theme.selected_fill } else { theme.inset })
                         .border(1.0, if selected { theme.accent } else { theme.border })
                         .hover(theme.hover_fill)
                         .token_hover_motion(mot::hover(), mot::hover())
@@ -1143,44 +1246,59 @@ pub fn model_menu_overlay(
         card = card.child(seg);
     }
 
-    let card = card
-        .child(list_el)
-        .child(
-            row()
-                .key("header-model-foot")
-                .w_full()
-                .gap(10.0)
-                .center_y()
-                .child(model_menu_kbd_hint(theme, "↑↓", "gez"))
-                .child(model_menu_kbd_hint(theme, "↵", "seç"))
-                .child(model_menu_kbd_hint(theme, "esc", "kapat"))
-                .child(el().grow(1.0))
-                .child(
-                    text(if bot_name.is_empty() {
-                        "Seçim bu bot için".to_string()
-                    } else {
-                        format!("Seçim · {bot_name}")
-                    })
-                    .font(ts::CAPTION)
-                    .color(theme.text_secondary)
-                    .truncate(),
-                ),
-        );
+    card.child(
+        row()
+            .key("header-model-foot")
+            .w_full()
+            .gap(10.0)
+            .center_y()
+            .child(model_menu_kbd_hint(theme, "↑↓", "model"))
+            .child(model_menu_kbd_hint(theme, "Tab", "sağlayıcı"))
+            .child(model_menu_kbd_hint(theme, "↵", "seç"))
+            .child(model_menu_kbd_hint(theme, "esc", "kapat"))
+            .child(el().grow(1.0))
+            .child(
+                text(if bot_name.is_empty() {
+                    "Seçim bu bot için".to_string()
+                } else {
+                    format!("Seçim · {bot_name}")
+                })
+                .font(ts::CAPTION)
+                .color(theme.text_secondary)
+                .truncate(),
+            ),
+    )
+}
 
+/// One-action state inside the picker body: a sentence plus the button that
+/// fixes it, centered where the panes would be.
+fn list_state(
+    theme: &UiTheme,
+    kit: &Kit,
+    message: &str,
+    action: &str,
+    on_press: impl Fn(&mut AppState) + 'static,
+) -> El {
     col()
-        .key("header-model-menu-overlay")
-        .absolute(0.0, 0.0)
-        .w(win_w)
-        .h(win_h)
+        .key("header-model-state")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .shrink()
+        .center()
+        .gap(8.0)
         .child(
-            el()
-                .key("header-model-menu-scrim")
-                .absolute(0.0, 0.0)
-                .size(win_w, win_h)
-                .fill(rune::Color { r: 0.0, g: 0.0, b: 0.0, a: 0.12 })
-                .on_press(|st: &mut AppState| st.close_header_model_menu()),
+            text(message.to_string())
+                .font(ts::LABEL)
+                .color(theme.text_secondary)
+                .wrap(),
         )
-        .child(card)
+        .child(
+            Button::new(action)
+                .variant(ButtonVariant::Outline)
+                .on_press(move |st: &mut AppState| on_press(st))
+                .build(kit),
+        )
 }
 
 fn status_strip(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {

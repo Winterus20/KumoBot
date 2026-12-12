@@ -60,7 +60,8 @@ pub use helpers::{
 pub use types::{
     BotContextMenu, BotCreateState, BotEditState, ChatMsg, ClientEvent, ConnectionStatus,
     DraftAttachStatus, DraftAttachment, DraftSource, FailedSend, HeaderEffort,
-    HeaderModelGroup, MsgSegment, PaletteAction, PaletteItem, PluginLogLevelFilter,
+    HeaderModelGroup, HeaderRailEntry, MsgSegment, PaletteAction, PaletteItem,
+    PluginLogLevelFilter,
     ProviderInstallJobView, ProviderViewFilter, QueuedDraft, RailTab, ThemePref, TimelineItem,
     ToolLine, UiCommand,
 };
@@ -120,9 +121,10 @@ pub struct AppState {
     /// Keyboard cursor (flat row index) in the header model menu;
     /// mirrors palette_selected. Reset on open/search change.
     pub header_model_selected: usize,
-    /// Active capability filter in the header model menu
-    /// ("vision" / "tools" / "reasoning"); None shows all.
-    pub header_capability_filter: Option<String>,
+    /// Which rail row the header model menu shows: None resolves to the bot's
+    /// own provider (or the first row), a value is the provider entry id,
+    /// "#pinned" or "" (all search results).
+    pub header_rail_focus: Option<String>,
     /// Most-recent header/panel model picks, (entry_id, model_id),
     /// newest first (max 5): shortcut section in the header menu.
     pub header_recents: Vec<(String, String)>,

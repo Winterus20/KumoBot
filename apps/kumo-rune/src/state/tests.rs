@@ -399,29 +399,30 @@ fn panel_effort_chips_select_draft_effort() {
 }
 
 #[test]
-fn header_filter_custom_and_sections() {
+fn header_custom_model_and_pinned_rail_pane() {
     let mut s = header_menu_state();
-    s.provider_models.get_mut("openai-compat").unwrap()[0].supports_vision = Some(true);
     assert!(s.add_header_custom_model("openai-compat", "my-model"));
     assert!(!s.add_header_custom_model("openai-compat", "my-model"));
-    s.header_capability_filter = Some("vision".to_string());
-    let groups = s.header_model_groups();
-    let ids: Vec<&str> = groups[0].models.iter().map(|m| m.id.as_str()).collect();
-    // Pinned current row stays; the vision model stays; the custom
-    // model (capability unreported) drops out under the filter.
-    assert_eq!(ids, vec!["demo-model", "gpt-x"]);
-    s.header_capability_filter = None;
-    s.toggle_header_pinned_model("openai-compat", "gpt-x");
-    s.record_header_recent("copilot", "mai-code-2-flash");
-    let sections = s.header_menu_sections();
-    assert_eq!(sections.len(), 2);
-    assert_eq!(sections[0].0, "Sabitlenenler");
-    assert_eq!(sections[1].0, "Son kullanılanlar");
-    let flat = s.header_model_flat_rows();
-    assert_eq!(flat[0], ("openai-compat".to_string(), "gpt-x".to_string()));
-    assert_eq!(flat[1].1, "mai-code-2-flash");
     let groups = s.header_model_groups();
     assert!(groups[0].models.iter().any(|m| m.id == "my-model"));
+
+    // Pinning moves the model out of its provider pane into the pinned pane,
+    // which becomes the rail's first row.
+    s.toggle_header_pinned_model("openai-compat", "gpt-x");
+    let rail = s.header_rail();
+    assert_eq!(rail[0].label, "Sabitlenenler");
+    assert_eq!(rail[0].count, 1);
+    assert!(rail.iter().any(|e| e.id == "openai-compat"));
+    s.header_rail_focus = Some("#pinned".to_string());
+    assert_eq!(
+        s.header_pane_rows(),
+        vec![("openai-compat".to_string(), "gpt-x".to_string())]
+    );
+    // The provider pane no longer carries the pinned row.
+    s.header_rail_focus = Some("openai-compat".to_string());
+    let ids: Vec<String> = s.header_pane_rows().into_iter().map(|r| r.1).collect();
+    assert!(!ids.contains(&"gpt-x".to_string()));
+    assert!(ids.contains(&"my-model".to_string()));
 }
 
 #[test]
@@ -738,10 +739,9 @@ fn header_menu_counts_match_the_rows_and_clear_restores_them() {
     assert_eq!(s.header_model_counts(), (2, 1));
     s.header_model_query = "eşleşmeyen".to_string();
     assert_eq!(s.header_model_counts(), (0, 0));
-    s.header_capability_filter = Some("vision".to_string());
     s.clear_header_model_search();
     assert!(s.header_model_query.is_empty());
-    assert!(s.header_capability_filter.is_none());
+    assert!(s.header_rail_focus.is_none());
     assert!(s.header_model_edit.text.is_empty());
     assert_eq!(s.header_model_counts(), (2, 1));
 }
@@ -1388,9 +1388,7 @@ fn pinned_section_hides_allowlist_hidden_model_but_keeps_pin_record() {
     let mut s = provider_card_state();
     s.toggle_header_pinned_model("openai-compat", "plain-chat");
     let shown = |s: &AppState| {
-        s.header_menu_sections()
-            .iter()
-            .any(|(_, rows)| rows.iter().any(|r| r.1 == "plain-chat"))
+        s.header_pinned_rows().iter().any(|r| r.1 == "plain-chat")
     };
     assert!(shown(&s));
     s.toggle_header_visible_model("openai-compat", "plain-chat");

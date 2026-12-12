@@ -628,6 +628,21 @@ pub struct HeaderModelGroup {
     pub models: Vec<ProviderModelInfo>,
 }
 
+/// One row of the model picker's provider rail: the pinned pane, the
+/// cross-provider result pane, or one provider. The rail is the picker's left
+/// column and the thing Tab/Alt+arrows step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderRailEntry {
+    /// `#pinned`, `""` (all results) or the provider's catalog entry id.
+    pub id: String,
+    pub label: String,
+    /// Rows this entry currently lists (search and allowlist applied).
+    pub count: usize,
+    /// The bot's own provider: the rail marks it.
+    pub is_current: bool,
+    pub is_pinned: bool,
+}
+
 /// Dynamic effort choices for the header menu's effort row: the cached
 /// supported_efforts of the selected bot's current model plus the
 /// effective selection. The row renders only when this is Some.

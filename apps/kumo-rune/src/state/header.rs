@@ -3,6 +3,12 @@
 
 use super::*;
 
+/// Rail id of the pinned pane (never a provider entry id).
+pub const PINNED_RAIL_ID: &str = "#pinned";
+/// Rail id of the cross-provider result pane, shown only while a query
+/// matches more than one provider.
+pub const ALL_RAIL_ID: &str = "";
+
 impl AppState {
     /// Whether a model shows in the header model menu for a provider
     /// entry. No recorded selection means every live model shows (the
@@ -363,37 +369,170 @@ impl AppState {
         self.persist_header_extra_prefs();
     }
 
-    /// Shortcut sections above the provider groups (pinned first, then
-    /// recents not already pinned). Hidden while a search query is
-    /// active so the flat keyboard rows match the render exactly.
-    pub fn header_menu_sections(&self) -> Vec<(&'static str, Vec<(String, String)>)> {
+    /// Pinned rows the picker may list right now: the visibility allowlist
+    /// and the search query both narrow them; the pin records themselves stay,
+    /// so unhiding or clearing the query brings the rows back.
+    pub fn header_pinned_rows(&self) -> Vec<(String, String)> {
+        let query = self.header_model_query.trim().to_lowercase();
+        self.header_pinned_models
+            .iter()
+            .filter(|(entry_id, model_id)| {
+                self.header_model_visible(entry_id, model_id)
+                    && (query.is_empty()
+                        || model_search_matches(
+                            model_id,
+                            self.cached_model_display_name(entry_id, model_id).as_deref(),
+                            &query,
+                        ))
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn cached_model_display_name(&self, entry_id: &str, model_id: &str) -> Option<String> {
+        self.provider_models
+            .get(entry_id)
+            .and_then(|models| models.iter().find(|m| m.id == model_id))
+            .and_then(|m| m.display_name.clone())
+    }
+
+    /// The picker's provider rail, top to bottom: the pinned pane (when
+    /// anything is pinned), the cross-provider result pane while a query
+    /// matches more than one provider, then one row per provider the menu can
+    /// offer. The left column draws this; the keyboard steps it.
+    pub fn header_rail(&self) -> Vec<HeaderRailEntry> {
+        let groups = self.header_model_groups();
+        let searching = !self.header_model_query.trim().is_empty();
+        let mut rail = Vec::new();
+        let pinned = self.header_pinned_rows();
+        if !pinned.is_empty() {
+            rail.push(HeaderRailEntry {
+                id: PINNED_RAIL_ID.to_string(),
+                label: "Sabitlenenler".to_string(),
+                count: pinned.len(),
+                is_current: false,
+                is_pinned: true,
+            });
+        }
+        if searching {
+            let providers_with_rows = groups.iter().filter(|g| !g.models.is_empty()).count();
+            if providers_with_rows > 1 {
+                rail.push(HeaderRailEntry {
+                    id: ALL_RAIL_ID.to_string(),
+                    label: "Tüm sonuçlar".to_string(),
+                    count: groups.iter().map(|g| g.models.len()).sum(),
+                    is_current: false,
+                    is_pinned: false,
+                });
+            }
+        }
+        for group in &groups {
+            // An empty provider is a dead end unless it is still loading, has
+            // an error to show, or is the bot's own: the rail lists places
+            // with something to pick, not the whole catalog.
+            let speaking = group.busy || group.error.is_some() || group.is_current;
+            if group.models.is_empty() && (!speaking || searching) {
+                continue;
+            }
+            rail.push(HeaderRailEntry {
+                id: group.entry_id.clone(),
+                label: group.label.clone(),
+                count: group.models.len(),
+                is_current: group.is_current,
+                is_pinned: false,
+            });
+        }
+        rail
+    }
+
+    /// Index the rail opens on: the stored choice while it still exists, else
+    /// the cross-provider result pane while searching (a match can live in any
+    /// provider), else the bot's own provider, else the first row that has
+    /// rows at all.
+    fn header_rail_resolution(&self, rail: &[HeaderRailEntry]) -> Option<usize> {
+        if let Some(focus) = self.header_rail_focus.as_deref() {
+            if let Some(i) = rail.iter().position(|e| e.id == focus) {
+                return Some(i);
+            }
+        }
+        if rail.is_empty() {
+            return None;
+        }
         if !self.header_model_query.trim().is_empty() {
+            if let Some(i) = rail.iter().position(|e| e.id == ALL_RAIL_ID) {
+                return Some(i);
+            }
+        }
+        rail.iter()
+            .position(|e| e.is_current && e.count > 0)
+            .or_else(|| rail.iter().position(|e| e.count > 0))
+            .or(Some(0))
+    }
+
+    /// The rail row the panes currently show (resolved from the stored focus).
+    pub fn header_rail_selected(&self) -> Option<HeaderRailEntry> {
+        let rail = self.header_rail();
+        let idx = self.header_rail_resolution(&rail)?;
+        rail.get(idx).cloned()
+    }
+
+    /// Pinned rows when the pinned pane is selected; empty otherwise.
+    pub fn header_pane_pinned(&self) -> Vec<(String, String)> {
+        match self.header_rail_selected() {
+            Some(entry) if entry.is_pinned => self.header_pinned_rows(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Provider groups the right pane lists: the selected provider, every
+    /// provider with rows for the cross-provider result pane, and nothing at
+    /// all for the pinned pane.
+    pub fn header_pane_groups(&self) -> Vec<HeaderModelGroup> {
+        let Some(entry) = self.header_rail_selected() else {
+            return Vec::new();
+        };
+        if entry.is_pinned {
             return Vec::new();
         }
-        // Shortcut rows obey the same allowlist as the groups: a
-        // hidden model leaves the sections too. The pin/recent records
-        // themselves are kept, so unhiding brings the shortcut back.
-        let shown = |key: &(String, String)| self.header_model_visible(&key.0, &key.1);
-        let mut sections = Vec::new();
-        let pinned: Vec<(String, String)> = self
-            .header_pinned_models
-            .iter()
-            .filter(|key| shown(key))
-            .cloned()
-            .collect();
-        if !pinned.is_empty() {
-            sections.push(("Sabitlenenler", pinned));
+        let groups = self.header_model_groups();
+        if entry.id == ALL_RAIL_ID {
+            return groups.into_iter().filter(|g| !g.models.is_empty()).collect();
         }
-        let recents: Vec<(String, String)> = self
-            .header_recents
-            .iter()
-            .filter(|key| !self.header_pinned_models.contains(key) && shown(key))
-            .cloned()
-            .collect();
-        if !recents.is_empty() {
-            sections.push(("Son kullanılanlar", recents));
+        groups.into_iter().filter(|g| g.entry_id == entry.id).collect()
+    }
+
+    /// Model rows of the active pane in render order: the pinned pane's rows,
+    /// or every model of the selected pane's groups.
+    pub fn header_pane_rows(&self) -> Vec<(String, String)> {
+        let pinned = self.header_pane_pinned();
+        if self.header_rail_selected().is_some_and(|e| e.is_pinned) {
+            return pinned;
         }
-        sections
+        let mut rows = Vec::new();
+        for group in self.header_pane_groups() {
+            let entry_id = group.entry_id.clone();
+            for model in group.models {
+                rows.push((entry_id.clone(), model.id));
+            }
+        }
+        rows
+    }
+
+    /// Step the provider rail (Tab / Alt+arrows): wraps around, and leaves the
+    /// model cursor on the pane's first row.
+    pub fn header_rail_move(&mut self, forward: bool) {
+        let rail = self.header_rail();
+        if rail.is_empty() {
+            return;
+        }
+        let idx = self.header_rail_resolution(&rail).unwrap_or(0);
+        let next = if forward {
+            (idx + 1) % rail.len()
+        } else {
+            (idx + rail.len() - 1) % rail.len()
+        };
+        self.header_rail_focus = Some(rail[next].id.clone());
+        self.header_model_selected = 0;
     }
 
     /// The full id universe visibility toggles reason over: cached
@@ -603,6 +742,15 @@ impl AppState {
         self.header_model_menu_open = true;
         clear_edit(&mut self.header_model_edit);
         self.header_model_query.clear();
+        // The rail opens on the bot's own provider, so the model the bot runs
+        // is in view instead of wherever the catalog order happens to start.
+        self.header_rail_focus = self.selected_bot_profile().and_then(|p| {
+            let preset = p.provider_config.clone().unwrap_or_default().acp_preset;
+            self.providers
+                .iter()
+                .find(|e| e.provider == p.provider && e.acp_preset == preset)
+                .map(|e| e.id.clone())
+        });
         self.ensure_providers_loaded();
         self.queue_header_model_loads();
         // Keyboard cursor starts on the bot's current model when its row
@@ -680,21 +828,11 @@ impl AppState {
         }
     }
 
-    /// Flattened (entry_id, model_id) rows in header-menu render order
-    /// (search filtering already applied by header_model_groups). The
-    /// keyboard cursor indexes this list; the render walk must match.
+    /// Flattened (entry_id, model_id) rows of the ACTIVE pane in render order
+    /// (search and allowlist filtering already applied). The keyboard cursor
+    /// indexes this list, so the render walk and this walk must agree.
     pub fn header_model_flat_rows(&self) -> Vec<(String, String)> {
-        let mut rows = Vec::new();
-        for (_title, section_rows) in self.header_menu_sections() {
-            rows.extend(section_rows);
-        }
-        for group in self.header_model_groups() {
-            let entry_id = group.entry_id.clone();
-            for model in group.models {
-                rows.push((entry_id.clone(), model.id));
-            }
-        }
-        rows
+        self.header_pane_rows()
     }
 
     fn header_model_current_index(&self) -> usize {
@@ -754,10 +892,14 @@ impl AppState {
     /// count line above the rows and the empty state read the same numbers,
     /// so neither can claim rows the list does not draw.
     pub fn header_model_counts(&self) -> (usize, usize) {
-        let mut models = 0usize;
-        for (_title, rows) in self.header_menu_sections() {
-            models += rows.len();
-        }
+        // Pinned rows leave their provider group, so they count once - but
+        // only when the dedupe is on (no query), or the same row counts twice.
+        let pinned = if self.header_model_query.trim().is_empty() {
+            self.header_pinned_rows().len()
+        } else {
+            0
+        };
+        let mut models = pinned;
         let mut providers = 0usize;
         for group in self.header_model_groups() {
             if group.models.is_empty() {
@@ -769,12 +911,13 @@ impl AppState {
         (models, providers)
     }
 
-    /// Empty-state action: drop the query and the capability filter so every
-    /// model the allowlist shows comes back, cursor back on the first row.
+    /// Empty-state action: drop the query so every model the allowlist shows
+    /// comes back, the rail back on its resolved row and the cursor on the
+    /// first row of its pane.
     pub fn clear_header_model_search(&mut self) {
         clear_edit(&mut self.header_model_edit);
         self.header_model_query.clear();
-        self.header_capability_filter = None;
+        self.header_rail_focus = None;
         self.header_model_selected = 0;
     }
 
@@ -795,6 +938,13 @@ impl AppState {
             let is_current = profile
                 .map(|p| p.provider == entry.provider && current_preset == entry.acp_preset)
                 .unwrap_or(false);
+            // A provider that cannot serve a model has nothing to pick here:
+            // it is set up on the providers screen, not in this menu. The
+            // bot's own provider stays whatever its state, so the model the
+            // bot actually runs never disappears from its picker.
+            if !entry.available && !is_current {
+                continue;
+            }
             let mut models = self
                 .provider_models
                 .get(&entry.id)
@@ -868,37 +1018,24 @@ impl AppState {
                 models.retain(|m| !self.is_header_pinned(&entry_id, &m.id));
             }
             if !query.is_empty() {
+                // A query that names an attribute selects by that attribute.
+                // Without this split, "free" answers from the provider whose
+                // label happens to say "Free Tier" and returns its paid list.
+                let free_query = matches!(query.as_str(), "free" | "ücretsiz" | "ucretsiz");
                 // Typing a provider's own name ("copilot", "openai") keeps
                 // that provider's whole list instead of dropping the group:
                 // the group head is what the query matched.
-                let provider_match = entry.label.to_lowercase().contains(&query);
+                let provider_match = !free_query && entry.label.to_lowercase().contains(&query);
                 models.retain(|m| {
                     provider_match
+                        || (free_query && m.is_free)
                         || model_search_matches(&m.id, m.display_name.as_deref(), &query)
                 });
                 if models.is_empty() {
                     continue;
                 }
             }
-            if let Some(filter) = &self.header_capability_filter {
-                let profile_model = profile.map(|p| p.model.clone());
-                models.retain(|m| {
-                    let pinned_current = is_current
-                        && profile_model.as_deref() == Some(m.id.as_str());
-                    pinned_current
-                        || match filter.as_str() {
-                            "vision" => m.supports_vision == Some(true),
-                            "tools" => m.supports_tools == Some(true),
-                            "reasoning" => {
-                                m.supports_reasoning || !m.supported_efforts.is_empty()
-                            }
-                            _ => true,
-                        }
-                });
-                if models.is_empty() {
-                    continue;
-                }
-            }
+
             // A group left empty only because every model is pinned
             // drops out entirely; the pinned section carries the rows.
             if dedup_pinned && had_models && models.is_empty() {
