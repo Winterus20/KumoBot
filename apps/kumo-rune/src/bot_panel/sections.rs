@@ -171,7 +171,13 @@ pub(super) fn danger_section(s: &AppState, kit: &Kit, theme: &UiTheme, profile: 
         .key("bot-danger")
         .w_full()
         .gap(10.0)
-        .child(text("Tehlikeli bölge").font(ts::TITLE).color(theme.danger));
+        .child(text("Tehlikeli bölge").font(ts::TITLE).color(theme.danger))
+        .child(
+            text("Bu bölüm geri alınamaz işlemler içerir; onay adımları sizi durdurur.")
+                .font(ts::LABEL)
+                .color(theme.text_secondary)
+                .wrap(),
+        );
     if let Some(err) = error_line(s, "delete", theme) {
         out = out.child(err);
     }

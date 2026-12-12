@@ -1,0 +1,19 @@
+{
+ "events": [
+  {
+   "t": 0.3,
+   "type": "tap",
+   "key": "panel-toggle"
+  },
+  {
+   "t": 0.9,
+   "type": "tap",
+   "key": "rptab-1"
+  },
+  {
+   "t": 1.8,
+   "type": "mark",
+   "name": "work"
+  }
+ ]
+}

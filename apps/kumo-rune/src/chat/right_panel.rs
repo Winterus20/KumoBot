@@ -24,37 +24,50 @@ pub(super) fn right_panel(s: &AppState, kit: &Kit, theme: &UiTheme, width: f32, 
     // bot_panel) and İş (the activity feed that used to be tab 0). The
     // Dosyalar/Tarayıcı placeholders are gone. Tab 0 is the default.
     let tabs = ["Bot", "İş"];
-    let (ident_fill, ident_ink) = s.selected_bot_profile().map(crate::bot_list::bot_identity_pair)
-        .unwrap_or((theme.accent, theme.accent_fg));
-    let mut tab_row = row().key("right-panel-tabs").w_full().gap(4.0);
+    // Segmented control on an inset track: the selected segment lifts one
+    // surface step and takes the primary ink (the calm picker rule: accent
+    // is spent on marks, not on whole controls).
+    let mut segment = row()
+        .key("right-panel-tabs")
+        .grow(1.0)
+        .gap(2.0)
+        .padding(3.0)
+        .radius(radius::CARD)
+        .fill(theme.inset);
     for (i, name) in tabs.iter().enumerate() {
         let selected = s.right_panel_tab == i;
-        let fill = if selected { ident_fill } else { with_alpha(theme.text, 0.0) };
-        let ink = if selected { ident_ink } else { theme.text_secondary };
-        tab_row = tab_row.child(
+        segment = segment.child(
             el()
                 .key(format!("rptab-{i}"))
                 .role("button")
                 .label(name.to_string())
                 .focusable(true)
-                .h(30.0)
-                .px(10.0)
-                .radius(radius::CARD)
-                .fill(fill)
+                .grow(1.0)
+                .h(hit::SM)
+                .radius(radius::ROW)
+                .fill(if selected {
+                    theme.selected_fill
+                } else {
+                    with_alpha(theme.text, 0.0)
+                })
                 .hover(theme.hover_fill)
                 .token_hover_motion(mot::hover(), mot::hover())
                 .center()
                 .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
                 .on_press(move |st: &mut AppState| st.right_panel_tab = i)
-                .child(text(*name).font(ts::LABEL).color(ink)),
+                .child(
+                    text(*name)
+                        .font(ts::LABEL)
+                        .color(if selected { theme.text } else { theme.text_secondary }),
+                ),
         );
     }
+    let mut tab_row = row().key("right-panel-tabbar").w_full().gap(4.0).child(segment);
     if drawer {
         // The narrow drawer has no header toggle behind it, so it carries
         // its own close control at the end of the tab row (scrim tap
         // closes it too, like the bot-list drawer).
         tab_row = tab_row
-            .child(el().grow(1.0))
             .child(
                 el()
                     .key("right-panel-drawer-close")
@@ -107,10 +120,26 @@ pub(super) fn right_panel(s: &AppState, kit: &Kit, theme: &UiTheme, width: f32, 
                         .center_y()
                         .child(
                             el().grow(1.0).min_w(0.0).child(
-                                text(preview_text)
-                                    .font(ts::LABEL)
-                                    .color(if busy_now { theme.accent } else { theme.text })
-                                    .truncate(),
+                                row()
+                                    .w_full()
+                                    .gap(6.0)
+                                    .center_y()
+                                    .child(
+                                        el()
+                                            .size(6.0, 6.0)
+                                            .radius(radius::ROW)
+                                            .fill(if busy_now {
+                                                theme.accent
+                                            } else {
+                                                with_alpha(theme.text, 0.0)
+                                            }),
+                                    )
+                                    .child(
+                                        text(preview_text)
+                                            .font(ts::LABEL)
+                                            .color(theme.text)
+                                            .truncate(),
+                                    ),
                             ),
                         )
                         .child(text(time_text).font(ts::CAPTION).color(theme.text_faint)),
@@ -291,7 +320,15 @@ pub(super) fn right_panel(s: &AppState, kit: &Kit, theme: &UiTheme, width: f32, 
                     .child(icon(&icons::STAR, 11.0).color(ink)),
             );
         }
-        col()
+        let busy_now = s.is_bot_busy(&bot.id);
+        let status_caption = if busy_now {
+            "Çalışıyor…".to_string()
+        } else if bot.is_primary {
+            "Birincil bot".to_string()
+        } else {
+            "Çalışan bot".to_string()
+        };
+        let mut ident_col = col()
             .key("right-panel-identity")
             .w_full()
             .gap(4.0)
@@ -312,7 +349,30 @@ pub(super) fn right_panel(s: &AppState, kit: &Kit, theme: &UiTheme, width: f32, 
                         .color(theme.text_secondary)
                         .truncate(),
                 ),
-            )
+            );
+        ident_col = ident_col.child(
+            el().w_full().center().child(
+                row()
+                    .gap(6.0)
+                    .center_y()
+                    .child(
+                        el()
+                            .size(6.0, 6.0)
+                            .radius(radius::ROW)
+                            .fill(if busy_now {
+                                theme.accent
+                            } else {
+                                with_alpha(theme.text, 0.0)
+                            }),
+                    )
+                    .child(
+                        text(status_caption)
+                            .font(ts::CAPTION)
+                            .color(theme.text_secondary),
+                    ),
+            ),
+        );
+        ident_col
     });
 
     let mut panel = col()
