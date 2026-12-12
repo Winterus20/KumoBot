@@ -680,6 +680,9 @@ fn preset_store_str(preset: AcpPreset) -> &'static str {
     match preset {
         AcpPreset::OpenCode => "opencode",
         AcpPreset::Antigravity => "antigravity",
+        AcpPreset::CommandCode => "commandcode",
+        AcpPreset::Cline => "cline",
+        AcpPreset::ClaudeCode => "claude_code",
         AcpPreset::Custom => "custom",
     }
 }
@@ -777,6 +780,9 @@ mod tests {
     fn preset_store_str_matches_proto_serde_names() {
         assert_eq!(preset_store_str(AcpPreset::OpenCode), "opencode");
         assert_eq!(preset_store_str(AcpPreset::Antigravity), "antigravity");
+        assert_eq!(preset_store_str(AcpPreset::CommandCode), "commandcode");
+        assert_eq!(preset_store_str(AcpPreset::Cline), "cline");
+        assert_eq!(preset_store_str(AcpPreset::ClaudeCode), "claude_code");
         assert_eq!(preset_store_str(AcpPreset::Custom), "custom");
     }
 }

@@ -11,7 +11,7 @@ use crate::install::{latest_cli_version, version_is_newer};
 
 use super::{
     find_first_secret, resolve_cli_binary, DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_OPENAI_BASE_URL,
-    TOKENHARBOR_OPENAI_BASE_URL,
+    KILOCODE_BASE_URL, OPENROUTER_BASE_URL, TOKENHARBOR_OPENAI_BASE_URL,
 };
 
 /// Build the live provider catalog summarizing Vault keys and locally installed CLIs.
@@ -61,6 +61,8 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
         "deepseek_api_key",
         "openai",
     ]);
+    let openrouter_has_key = has_key(&["openrouter_api_key"]);
+    let kilocode_has_key = has_key(&["kilocode_api_key"]);
     let anthropic_has_key = has_key(&["anthropic_api_key", "anthropic"]);
     let copilot_has_key = has_key(&["github_copilot_token", "github_token"]);
 
@@ -84,6 +86,10 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
     };
     let _ = tokio::join!(probes, warm_versions);
 
+    let commandcode_bin =
+        resolve_cli_binary("command-code").or_else(|| resolve_cli_binary("cmdc"));
+    let cline_bin = resolve_cli_binary("cline");
+    let claude_acp_bin = resolve_cli_binary("claude-agent-acp");
     let opencode_bin = resolve_cli_binary("opencode");
     let agy_bin = resolve_cli_binary("agy");
     let gh_bin = resolve_cli_binary("gh");
@@ -250,7 +256,7 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             setup_step: ProviderSetupStep::default(),
             device_sign_in_available: false,
             id: "open_ai_compat".to_string(),
-            label: "OpenAI-Compatible API".to_string(),
+            label: "OpenAI (API Key)".to_string(),
             provider: ProviderKind::OpenAiCompat,
             acp_preset: None,
             auth_kind: ProviderAuthKind::ApiKey,
@@ -267,7 +273,8 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             status_detail: Some(if openai_has_key {
                 "Vault key configured".to_string()
             } else {
-                "Set openai_api_key in Vault (or use localhost URL)".to_string()
+                "Set openai_api_key in Vault (ChatGPT subscription / Codex are separate rails; or use localhost URL)"
+                    .to_string()
             }),
             default_model: Some("gpt-4o".to_string()),
             install_kind: None,
@@ -297,6 +304,143 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
                 "Set anthropic_api_key in Vault".to_string()
             }),
             default_model: Some("claude-sonnet-4-20250514".to_string()),
+            install_kind: None,
+            install_command: None,
+            cli_version: None,
+            latest_cli_version: None,
+            update_available: false,
+            update_command: None,
+            install_state: ProviderInstallState::default(),
+        },
+        ProviderCatalogEntry {
+            setup_step: ProviderSetupStep::default(),
+            device_sign_in_available: false,
+            id: "openrouter".to_string(),
+            label: "OpenRouter (API Key)".to_string(),
+            provider: ProviderKind::OpenAiCompat,
+            acp_preset: None,
+            auth_kind: ProviderAuthKind::ApiKey,
+            default_base_url: Some(OPENROUTER_BASE_URL.to_string()),
+            vault_key_name: Some("openrouter_api_key".to_string()),
+            has_vault_key: openrouter_has_key,
+            vault_key_masked_preview: masked_preview_for(&["openrouter_api_key"]),
+            available: openrouter_has_key,
+            status_detail: Some(if openrouter_has_key {
+                "Vault key openrouter_api_key configured (per-key spending limit recommended)".to_string()
+            } else {
+                "Add openrouter_api_key in Vault (per-key spending limit recommended)".to_string()
+            }),
+            default_model: Some("openrouter/free".to_string()),
+            install_kind: None,
+            install_command: None,
+            cli_version: None,
+            latest_cli_version: None,
+            update_available: false,
+            update_command: None,
+            install_state: ProviderInstallState::default(),
+        },
+        ProviderCatalogEntry {
+            setup_step: ProviderSetupStep::default(),
+            device_sign_in_available: false,
+            id: "kilocode".to_string(),
+            label: "Kilo Code Gateway (API Key)".to_string(),
+            provider: ProviderKind::OpenAiCompat,
+            acp_preset: None,
+            auth_kind: ProviderAuthKind::ApiKey,
+            default_base_url: Some(KILOCODE_BASE_URL.to_string()),
+            vault_key_name: Some("kilocode_api_key".to_string()),
+            has_vault_key: kilocode_has_key,
+            vault_key_masked_preview: masked_preview_for(&["kilocode_api_key"]),
+            // /models answers without auth, so availability follows the key only.
+            available: kilocode_has_key,
+            status_detail: Some(if kilocode_has_key {
+                "Vault key kilocode_api_key configured".to_string()
+            } else {
+                "Add kilocode_api_key in Vault".to_string()
+            }),
+            default_model: None,
+            install_kind: None,
+            install_command: None,
+            cli_version: None,
+            latest_cli_version: None,
+            update_available: false,
+            update_command: None,
+            install_state: ProviderInstallState::default(),
+        },
+        ProviderCatalogEntry {
+            setup_step: ProviderSetupStep::default(),
+            device_sign_in_available: false,
+            id: "acp_commandcode".to_string(),
+            label: "Command Code CLI (ACP)".to_string(),
+            provider: ProviderKind::AcpExternal,
+            acp_preset: Some(AcpPreset::CommandCode),
+            auth_kind: ProviderAuthKind::AcpCli,
+            default_base_url: None,
+            vault_key_name: None,
+            has_vault_key: false,
+            vault_key_masked_preview: None,
+            available: commandcode_bin.is_some(),
+            status_detail: Some(match &commandcode_bin {
+                Some(p) => format!("Detected: {} (login probe: command-code status)", p.display()),
+                None => "command-code CLI not found on PATH (login probe: command-code status)".to_string(),
+            }),
+            default_model: Some("auto".to_string()),
+            install_kind: None,
+            install_command: None,
+            cli_version: None,
+            latest_cli_version: None,
+            update_available: false,
+            update_command: None,
+            install_state: ProviderInstallState::default(),
+        },
+        ProviderCatalogEntry {
+            setup_step: ProviderSetupStep::default(),
+            device_sign_in_available: false,
+            id: "cline".to_string(),
+            label: "Cline CLI (ACP)".to_string(),
+            provider: ProviderKind::AcpExternal,
+            acp_preset: Some(AcpPreset::Cline),
+            auth_kind: ProviderAuthKind::AcpCli,
+            default_base_url: None,
+            vault_key_name: None,
+            has_vault_key: false,
+            vault_key_masked_preview: None,
+            available: cline_bin.is_some(),
+            // Spawned as cline --acp only. Never add --auto-approve: ACP
+            // permission prompts go through the approval gate.
+            status_detail: Some(match &cline_bin {
+                Some(p) => format!("Detected: {} (spawn: cline --acp; sign in with cline itself)", p.display()),
+                None => "cline CLI not found on PATH (spawn: cline --acp; sign in with cline itself)".to_string(),
+            }),
+            default_model: Some("auto".to_string()),
+            install_kind: None,
+            install_command: None,
+            cli_version: None,
+            latest_cli_version: None,
+            update_available: false,
+            update_command: None,
+            install_state: ProviderInstallState::default(),
+        },
+        ProviderCatalogEntry {
+            setup_step: ProviderSetupStep::default(),
+            device_sign_in_available: false,
+            id: "acp_claude_code".to_string(),
+            label: "Claude Code CLI (ACP adapter)".to_string(),
+            provider: ProviderKind::AcpExternal,
+            acp_preset: Some(AcpPreset::ClaudeCode),
+            auth_kind: ProviderAuthKind::AcpCli,
+            default_base_url: None,
+            vault_key_name: None,
+            has_vault_key: false,
+            vault_key_masked_preview: None,
+            available: claude_acp_bin.is_some(),
+            // Adapter archive extraction has no install recipe yet (manual-only);
+            // see install_spec("acp_claude_code").
+            status_detail: Some(match &claude_acp_bin {
+                Some(p) => format!("Detected: {} (adapter archive install is manual; Claude itself via winget Anthropic.ClaudeCode)", p.display()),
+                None => "claude-agent-acp not found on PATH (install Claude via winget Anthropic.ClaudeCode, then the adapter archive manually)".to_string(),
+            }),
+            default_model: Some("auto".to_string()),
             install_kind: None,
             install_command: None,
             cli_version: None,
@@ -399,6 +543,18 @@ fn apply_setup_state(mut entry: ProviderCatalogEntry) -> ProviderCatalogEntry {
                         path.display()
                     ));
                 }
+            }
+        }
+        "acp_commandcode" | "cline" | "acp_claude_code" => {
+            // ACP presets: binary presence is the gate (sign-in happens
+            // inside each CLI itself, never via Vault). Missing binary
+            // surfaces InstallCli so the UI shows the install spec.
+            entry.device_sign_in_available = false;
+            let has_bin = entry.available;
+            if !has_bin {
+                entry.setup_step = ProviderSetupStep::InstallCli;
+            } else {
+                entry.setup_step = ProviderSetupStep::Ready;
             }
         }
         "copilot_sdk" => {

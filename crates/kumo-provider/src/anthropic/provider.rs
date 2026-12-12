@@ -15,6 +15,13 @@ use crate::types::{
 use super::sse::AnthropicSseParser;
 
 const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com/v1";
+/// Pinned Anthropic wire-protocol version (`anthropic-version` header).
+///
+/// Retained at `2023-06-01` pending a live-key smoke (GET /v1/models +
+/// one POST /v1/messages) run by the lead. Do NOT bump this on docs
+/// alone: change it only after that live smoke passes (or a breaking
+/// response proves the pin stale), and record the smoke result in the
+/// commit that changes it.
 const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 /// Fetch the live model list from `GET {base_url}/models` (Anthropic API).
 /// Sends `x-api-key` + `anthropic-version`; mirrors `fetch_openai_models`.

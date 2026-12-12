@@ -39,6 +39,10 @@ pub enum AcpPreset {
     #[serde(rename = "opencode")]
     OpenCode,
     Antigravity,
+    #[serde(rename = "commandcode")]
+    CommandCode,
+    Cline,
+    ClaudeCode,
     Custom,
 }
 

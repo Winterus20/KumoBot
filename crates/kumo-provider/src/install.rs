@@ -128,6 +128,41 @@ pub fn install_spec(rail_id: &str) -> Option<InstallSpec> {
                 windows_ps_url: Some("https://antigravity.google/cli/install.ps1"),
             }),
         }),
+        // Command Code npm CLI; the ACP spawn tries `command-code` then the
+        // Windows alias `cmdc` (see kumo-external command resolution). The
+        // install recipe installs the npm package; @latest is shown verbatim
+        // while the daemon recipe resolves the current release at run time.
+        "acp_commandcode" => Some(InstallSpec {
+            rail_id: "acp_commandcode",
+            kind: ProviderInstallKind::Automatic,
+            binary: "command-code",
+            command_display: "npm i -g command-code@latest".to_string(),
+            upgrade_command: Some("command-code update".to_string()),
+            recipe: Some(InstallRecipe::Npm {
+                package: "command-code",
+            }),
+        }),
+        "cline" => Some(InstallSpec {
+            rail_id: "cline",
+            kind: ProviderInstallKind::Automatic,
+            binary: "cline",
+            command_display: "npm install -g cline".to_string(),
+            upgrade_command: Some("cline update".to_string()),
+            recipe: Some(InstallRecipe::Npm { package: "cline" }),
+        }),
+        // Claude Code itself installs via winget; the claude-agent-acp
+        // adapter ships as a release archive. No existing InstallRecipe
+        // extracts archives, so this rail is ManualOnly: the catalog shows
+        // the winget command and the status note, and the daemon never
+        // invents an archive-extraction step.
+        "acp_claude_code" => Some(InstallSpec {
+            rail_id: "acp_claude_code",
+            kind: ProviderInstallKind::ManualOnly,
+            binary: "claude-agent-acp",
+            command_display: "winget install Anthropic.ClaudeCode".to_string(),
+            upgrade_command: None,
+            recipe: None,
+        }),
         _ => None,
     }
 }

@@ -20,6 +20,8 @@ pub use context_window::{context_window_for, resolve_context_window};
 pub const TOKENHARBOR_OPENAI_BASE_URL: &str = "https://tokenharbor.ai/v1";
 pub const TOKENHARBOR_ANTHROPIC_BASE_URL: &str = "https://tokenharbor.ai/anthropic";
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
+pub const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
+pub const KILOCODE_BASE_URL: &str = "https://ai-gateway.kilo.ai/api/v1";
 pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com/v1";
 
 /// Well-known per-user binary directories that installers target.
@@ -186,6 +188,7 @@ pub fn vault_candidates_for_provider(provider: ProviderKind, bot_id: Option<&str
         ProviderKind::OpenAiCompat => {
             keys.push("openai_api_key".into());
             keys.push("openrouter_api_key".into());
+            keys.push("kilocode_api_key".into());
             keys.push("deepseek_api_key".into());
             keys.push("openai".into());
         }

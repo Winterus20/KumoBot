@@ -48,6 +48,40 @@ pub fn build_acp_command(
             }
             Ok((bin, args))
         }
+        AcpPreset::CommandCode => {
+            // Priority: "command-code" first, then the short Windows alias
+            // "cmdc". Never try bare "cmd": on Windows that resolves to the
+            // built-in cmd.exe shell, which would be spawned instead of the
+            // Command Code CLI (see provider-commandcode brief, section 4A).
+            let bin = resolve_cli_binary("command-code")
+                .or_else(|| resolve_cli_binary("cmdc"))
+                .ok_or_else(|| ExternalError::ProcessFailed {
+                    code: None,
+                    message: "command-code CLI (CommandCode) not found on PATH".to_string(),
+                })?;
+            Ok((bin, vec!["acp".to_string()]))
+        }
+        AcpPreset::Cline => {
+            let bin = resolve_cli_binary("cline").ok_or_else(|| ExternalError::ProcessFailed {
+                code: None,
+                message: "cline CLI not found on PATH".to_string(),
+            })?;
+            // NOTE: never add --auto-approve here; ACP permission prompts
+            // stay on the default (off) and go through the approval gate.
+            Ok((bin, vec!["--acp".to_string()]))
+        }
+        AcpPreset::ClaudeCode => {
+            let bin = resolve_cli_binary("claude-agent-acp").ok_or_else(|| {
+                ExternalError::ProcessFailed {
+                    code: None,
+                    message: "claude-agent-acp CLI (Claude Code adapter) not found on PATH"
+                        .to_string(),
+                }
+            })?;
+            // The adapter speaks ACP on stdio with no arguments. There is
+            // no --acp flag on the claude binary itself; do not use it.
+            Ok((bin, Vec::new()))
+        }
         AcpPreset::Custom => {
             let cmd_name = cfg
                 .and_then(|c| c.acp_command.as_deref())

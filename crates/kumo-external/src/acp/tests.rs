@@ -38,6 +38,46 @@ fn antigravity_command_never_passes_model_effort_or_mode_cli_flags() {
         .any(|a| a == "--model" || a == "--effort" || a == "--mode"));
 }
 
+#[test]
+fn commandcode_command_uses_acp_arg() {
+    if resolve_cli_binary("command-code").is_none() && resolve_cli_binary("cmdc").is_none() {
+        return;
+    }
+    let (bin, args) = build_acp_command(AcpPreset::CommandCode, None).unwrap();
+    assert_eq!(args, vec!["acp".to_string()]);
+    let name = bin.file_name().unwrap().to_string_lossy().to_lowercase();
+    assert!(
+        !name.starts_with("cmd."),
+        "bare cmd must never resolve: {name}"
+    );
+    assert!(
+        !name.eq_ignore_ascii_case("cmd.exe"),
+        "cmd.exe must never resolve"
+    );
+}
+
+#[test]
+fn cline_command_uses_acp_flag_without_auto_approve() {
+    if resolve_cli_binary("cline").is_none() {
+        return;
+    }
+    let (_bin, args) = build_acp_command(AcpPreset::Cline, None).unwrap();
+    assert_eq!(args, vec!["--acp".to_string()]);
+    assert!(!args.iter().any(|a| a.contains("auto-approve")));
+}
+
+#[test]
+fn claude_code_command_uses_adapter_binary_without_args() {
+    if resolve_cli_binary("claude-agent-acp").is_none() {
+        return;
+    }
+    let (_bin, args) = build_acp_command(AcpPreset::ClaudeCode, None).unwrap();
+    assert!(
+        args.is_empty(),
+        "adapter defaults, no claude --acp flag: {args:?}"
+    );
+}
+
 #[tokio::test]
 async fn acp_client_handles_handshake_model_fallback_streaming_permissions_and_cancel() {
     let Some(node_bin) = resolve_cli_binary("node") else {
