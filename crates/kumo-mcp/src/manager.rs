@@ -292,6 +292,20 @@ impl McpManager {
         configs
     }
 
+    /// Return the tracked configuration for `server_id`, if any.
+    ///
+    /// This is the single-server counterpart of [`Self::enabled_configs`]:
+    /// a disabled server counts as not found, so callers switching from
+    /// scanning `enabled_configs()` keep the same enabled-only view.
+    /// Lookup is by exact server id (the registry key).
+    pub async fn config_for_server(&self, server_id: &str) -> Option<McpServerConfig> {
+        let reg = self.inner.read().await;
+        reg.servers
+            .get(server_id)
+            .filter(|server| server.config.enabled)
+            .map(|server| server.config.clone())
+    }
+
     /// Return the enabled configurations a bot may receive under its
     /// computer config, sorted by id. This is the per-bot view of
     /// [`Self::enabled_configs`] and the registry half of the single
@@ -485,6 +499,21 @@ mod tests {
         let ids: Vec<&str> = configs.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(ids, vec!["alpha", "beta"]);
         assert!(configs.iter().all(|c| c.enabled));
+    }
+
+    #[tokio::test]
+    async fn config_for_server_returns_enabled_config_and_none_for_others() {
+        let manager = McpManager::new();
+        manager.add_or_update_server(config("alpha", true)).await;
+        manager.add_or_update_server(config("beta", false)).await;
+
+        assert_eq!(
+            manager.config_for_server("alpha").await,
+            Some(config("alpha", true))
+        );
+        // Disabled counts as not found, mirroring `enabled_configs()`.
+        assert_eq!(manager.config_for_server("beta").await, None);
+        assert_eq!(manager.config_for_server("unknown").await, None);
     }
 
     fn computer(mode: ComputerMode, mcp_servers: &[&str]) -> ComputerConfig {

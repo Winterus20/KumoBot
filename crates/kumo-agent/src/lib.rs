@@ -245,10 +245,12 @@ pub(crate) struct AgentLoopInner {
     pub(crate) custom_providers: RwLock<HashMap<String, Arc<dyn ModelProvider>>>,
     pub(crate) system_updates: Mutex<HashMap<String, VecDeque<String>>>,
     /// Per-bot model-route overrides written by `switch_model` (and by
-    /// the host exhaustion reroute in `prepare_turn`). A stored copy of the
-    /// bot profile with provider/model/base_url replaced; the system prompt
-    /// prefix is never touched, exactly like `system_updates`.
-    pub(crate) bot_routes: Mutex<HashMap<String, BotProfile>>,
+    /// the host exhaustion reroute in `prepare_turn`). Each entry is the
+    /// mutated profile with provider/model/base_url replaced plus the
+    /// pre-switch provenance snapshot staleness is judged against; the
+    /// system prompt prefix is never touched, exactly like
+    /// `system_updates`.
+    pub(crate) bot_routes: Mutex<HashMap<String, control::BotRoute>>,
     pub(crate) active_cancels: Arc<Mutex<HashMap<String, (String, CancelToken)>>>,
     pub(crate) bot_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }

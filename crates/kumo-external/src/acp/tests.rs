@@ -917,6 +917,18 @@ if (capsFile) {
   }
 }
 
+// Each process mints its own session id on `session/new`
+// (`sess_new_<pid>_<counter>`): the pid distinguishes mints from
+// different processes, and the counter distinguishes successive mints
+// within one process (the counter resets per process, so every
+// process's first mint ends in `_1`). A test can therefore tell a
+// preserved identity apart from a recreated one.
+let sessionCounter = 0;
+function mintSessionId() {
+  sessionCounter += 1;
+  return `sess_new_${process.pid}_${sessionCounter}`;
+}
+
 const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 
 function send(obj) {
@@ -939,18 +951,30 @@ rl.on("line", (line) => {
     }
     send({ jsonrpc: "2.0", id: msg.id, result: { protocolVersion: 1, agentCapabilities } });
   } else if (msg.method === "session/new") {
-    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "sess_evict" } });
+    send({ jsonrpc: "2.0", id: msg.id, result: { sessionId: mintSessionId() } });
   } else if (msg.method === "session/load") {
     send({
       jsonrpc: "2.0",
       id: msg.id,
-      result: { sessionId: msg.params?.sessionId ?? "sess_evict" }
+      result: { sessionId: msg.params?.sessionId ?? mintSessionId() }
     });
   } else if (msg.method === "session/resume") {
+    // Test knob: `sessionCapabilities.resume.resumeFails` makes the mock
+    // refuse resume, proving the fresh-spawn fallback to session/new. A
+    // presence-only capability check still sees `resume` as advertised.
+    const resumeCap = agentCapabilities?.sessionCapabilities?.resume;
+    if (resumeCap && resumeCap.resumeFails === true) {
+      send({
+        jsonrpc: "2.0",
+        id: msg.id,
+        error: { code: -32002, message: "mock: unknown session after restart" }
+      });
+      return;
+    }
     send({
       jsonrpc: "2.0",
       id: msg.id,
-      result: { sessionId: msg.params?.sessionId ?? "sess_evict" }
+      result: { sessionId: msg.params?.sessionId ?? mintSessionId() }
     });
   } else if (msg.method === "session/close") {
     send({ jsonrpc: "2.0", id: msg.id, result: {} });
@@ -959,7 +983,7 @@ rl.on("line", (line) => {
       jsonrpc: "2.0",
       method: "session/update",
       params: {
-        sessionId: "sess_evict",
+        sessionId: msg.params?.sessionId ?? mintSessionId(),
         update: {
           sessionUpdate: "agent_message_chunk",
           content: { type: "text", text: "pong" }
@@ -1343,7 +1367,7 @@ async fn acp_signature_change_evicts_and_kills_the_old_process() {
     // The evicted process is gone: the cached client refuses requests and
     // the OS no longer reports the child pid.
     let prompt_err = old_client
-        .prompt("sess_evict", "again")
+        .prompt(&format!("sess_new_{old_pid}_1"), "again")
         .await
         .expect_err("the evicted client must be dead");
     assert!(
@@ -1429,7 +1453,7 @@ async fn acp_failed_fresh_spawn_after_eviction_leaves_no_cached_process() {
     );
 
     let prompt_err = old_client
-        .prompt("sess_evict", "again")
+        .prompt(&format!("sess_new_{old_pid}_1"), "again")
         .await
         .expect_err("the evicted client must be dead");
     assert!(prompt_err.to_string().contains("not running"));
@@ -1599,6 +1623,281 @@ async fn acp_eviction_closes_and_loads_when_capabilities_are_advertised() {
         .expect("the reloaded process is cached again");
     assert!(!same_acp_client(&old_client, &new_client));
     new_client.terminate().await;
+    manager.shutdown().await;
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+/// Drives the same fresh-spawn bootstrap three ways: a resume-only agent, a
+/// resume-only agent whose resume is refused, and an agent advertising both
+/// `loadSession` and `sessionCapabilities.resume`. All three begin by
+/// evicting the live process the way a daemon restart would (cache dropped,
+/// `external_sessions` row kept), so the stored session id is the only
+/// handle the new process has.
+#[tokio::test]
+async fn acp_fresh_spawn_resumes_the_stored_session_when_only_resume_is_advertised() {
+    // R2 risk 1: a resume-only agent (no `loadSession`) used to throw the
+    // stored session id away on every fresh spawn. The stash rebuilds
+    // context from the last 8 messages only; `session/resume` is the
+    // protocol-level re-attach and must be tried first.
+    let Some(node_bin) =
+        require_node("acp_fresh_spawn_resumes_the_stored_session_when_only_resume_is_advertised")
+    else {
+        return;
+    };
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "kumo_acp_restart_resume_{}",
+        Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let fixture = MockAcpFixture::write(&temp_dir);
+    // Resume advertised, loadSession absent, close absent: the fresh spawn
+    // has exactly one re-attach option.
+    fixture.advertise(json!({ "sessionCapabilities": { "resume": {} } }));
+
+    let mcp = Arc::new(McpManager::new());
+    mcp.add_or_update_server(mcp_server("alpha", true, "v1"))
+        .await;
+    let mut bot = mock_acp_bot(&node_bin, &fixture, ComputerMode::Off, &[]);
+    let manager = mock_acp_manager_for_bot(&temp_dir, mcp.clone(), &mut bot).await;
+
+    let first = run_turn_collecting(&manager, &bot, "one").await;
+    assert!(first.is_ok(), "turn 1: {first:?}");
+    assert_eq!(fixture.method_calls("session/new"), 1);
+    let stored = manager
+        .db_for_test()
+        .get_external_session(&bot.id)
+        .await
+        .unwrap()
+        .expect("turn 1 persists the session binding");
+    assert!(
+        stored.session_id.starts_with("sess_new_"),
+        "turn 1 mints a per-process session id, got: {}",
+        stored.session_id
+    );
+    assert_ne!(stored.session_id, "sess_evict");
+
+    manager.evict_acp_for_restart_for_test(&bot.id).await;
+    assert!(
+        manager.cached_acp_client_for_test(&bot.id).is_none(),
+        "the restart stand-in must leave no live process"
+    );
+
+    let second = run_turn_collecting(&manager, &bot, "two").await;
+    assert!(second.is_ok(), "turn 2: {second:?}");
+    assert!(
+        second.unwrap().join("").contains("pong"),
+        "the resumed session must serve the second prompt"
+    );
+    assert_eq!(
+        spawn_pids(&fixture.spawn_log).len(),
+        2,
+        "the second turn bootstraps a genuinely fresh process"
+    );
+    assert_eq!(
+        fixture.method_calls("session/resume"),
+        1,
+        "resume-only agent: session/resume is the re-attach path"
+    );
+    assert_eq!(
+        fixture.method_calls("session/new"),
+        1,
+        "a successful resume must not create a second session"
+    );
+    assert_eq!(
+        fixture.method_calls("session/load"),
+        0,
+        "loadSession is not advertised, so it must never be called"
+    );
+    let after = manager
+        .db_for_test()
+        .get_external_session(&bot.id)
+        .await
+        .unwrap()
+        .expect("a successful resume must not delete the binding row");
+    assert_eq!(
+        after.session_id, stored.session_id,
+        "the stored session identity survives the resume"
+    );
+
+    if let Some(client) = manager.cached_acp_client_for_test(&bot.id) {
+        client.terminate().await;
+    }
+    manager.shutdown().await;
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn acp_fresh_spawn_falls_back_to_session_new_when_resume_is_refused() {
+    // The unverified assumption from R2: `session/resume` may only be valid
+    // inside the process that created the session. An agent that advertises
+    // it and then refuses it must degrade to *today's* behaviour
+    // (`session/new`), never to a failed turn and never to a silent claim
+    // that history was restored.
+    let Some(node_bin) =
+        require_node("acp_fresh_spawn_falls_back_to_session_new_when_resume_is_refused")
+    else {
+        return;
+    };
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "kumo_acp_restart_refused_{}",
+        Uuid::new_v4().simple()
+    ));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let fixture = MockAcpFixture::write(&temp_dir);
+    // `resumeFails` is a mock-only knob on the resume capability object:
+    // presence still advertises the method, the handler answers -32002
+    // ("unknown session after restart"), the real refusal shape.
+    fixture.advertise(json!({ "sessionCapabilities": { "resume": { "resumeFails": true } } }));
+
+    let mcp = Arc::new(McpManager::new());
+    mcp.add_or_update_server(mcp_server("alpha", true, "v1"))
+        .await;
+    let mut bot = mock_acp_bot(&node_bin, &fixture, ComputerMode::Off, &[]);
+    let manager = mock_acp_manager_for_bot(&temp_dir, mcp.clone(), &mut bot).await;
+
+    let first = run_turn_collecting(&manager, &bot, "one").await;
+    assert!(first.is_ok(), "turn 1: {first:?}");
+    assert_eq!(fixture.method_calls("session/new"), 1);
+    let stored = manager
+        .db_for_test()
+        .get_external_session(&bot.id)
+        .await
+        .unwrap()
+        .expect("turn 1 persists the session binding");
+    assert!(
+        stored.session_id.starts_with("sess_new_"),
+        "turn 1 mints a per-process session id, got: {}",
+        stored.session_id
+    );
+
+    manager.evict_acp_for_restart_for_test(&bot.id).await;
+
+    let second = run_turn_collecting(&manager, &bot, "two").await;
+    assert!(second.is_ok(), "turn 2: {second:?}");
+    assert_eq!(
+        spawn_pids(&fixture.spawn_log).len(),
+        2,
+        "a refused resume must not respawn a third process"
+    );
+    let pids = spawn_pids(&fixture.spawn_log);
+    assert_ne!(
+        pids[0], pids[1],
+        "the fallback runs in a genuinely fresh process (different pid)"
+    );
+    assert_eq!(
+        fixture.method_calls("session/resume"),
+        1,
+        "the probe is attempted exactly once"
+    );
+    assert_eq!(
+        fixture.method_calls("session/new"),
+        2,
+        "the refused probe falls back to a new session"
+    );
+    assert_eq!(fixture.method_calls("session/load"), 0);
+    assert_eq!(
+        fixture.method_calls("session/prompt"),
+        2,
+        "the fallback still serves the turn"
+    );
+    let after = manager
+        .db_for_test()
+        .get_external_session(&bot.id)
+        .await
+        .unwrap()
+        .expect("the fallback re-persists the binding");
+    assert_ne!(
+        after.session_id, stored.session_id,
+        "the fallback session/new must mint a fresh identity (the old handle is gone)"
+    );
+    assert!(
+        after.session_id.starts_with("sess_new_"),
+        "the fallback points at the new process's minted id, got: {}",
+        after.session_id
+    );
+    assert_ne!(after.session_id, "sess_evict");
+
+    if let Some(client) = manager.cached_acp_client_for_test(&bot.id) {
+        client.terminate().await;
+    }
+    manager.shutdown().await;
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[tokio::test]
+async fn acp_fresh_spawn_prefers_session_load_when_both_lifecycle_calls_are_advertised() {
+    // Ordering lock: `session/load` (which replays history as updates) stays
+    // the first choice whenever it is advertised. The resume probe added for
+    // risk 1 must never pre-empt it, and the existing eviction+load path
+    // (no resume advertised) keeps working unchanged.
+    let Some(node_bin) = require_node(
+        "acp_fresh_spawn_prefers_session_load_when_both_lifecycle_calls_are_advertised",
+    ) else {
+        return;
+    };
+
+    let temp_dir =
+        std::env::temp_dir().join(format!("kumo_acp_restart_load_{}", Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&temp_dir).unwrap();
+    let fixture = MockAcpFixture::write(&temp_dir);
+    fixture.advertise(json!({
+        "loadSession": true,
+        "sessionCapabilities": { "resume": {} }
+    }));
+
+    let mcp = Arc::new(McpManager::new());
+    mcp.add_or_update_server(mcp_server("alpha", true, "v1"))
+        .await;
+    let mut bot = mock_acp_bot(&node_bin, &fixture, ComputerMode::Off, &[]);
+    let manager = mock_acp_manager_for_bot(&temp_dir, mcp.clone(), &mut bot).await;
+
+    let first = run_turn_collecting(&manager, &bot, "one").await;
+    assert!(first.is_ok(), "turn 1: {first:?}");
+    assert_eq!(fixture.method_calls("session/new"), 1);
+    let stored = manager
+        .db_for_test()
+        .get_external_session(&bot.id)
+        .await
+        .unwrap()
+        .expect("turn 1 persists the session binding");
+    assert!(
+        stored.session_id.starts_with("sess_new_"),
+        "turn 1 mints a per-process session id, got: {}",
+        stored.session_id
+    );
+
+    manager.evict_acp_for_restart_for_test(&bot.id).await;
+
+    let second = run_turn_collecting(&manager, &bot, "two").await;
+    assert!(second.is_ok(), "turn 2: {second:?}");
+    assert_eq!(spawn_pids(&fixture.spawn_log).len(), 2);
+    assert_eq!(
+        fixture.method_calls("session/load"),
+        1,
+        "loadSession wins whenever it is advertised"
+    );
+    assert_eq!(
+        fixture.method_calls("session/resume"),
+        0,
+        "resume must not pre-empt or trail a successful load"
+    );
+    assert_eq!(fixture.method_calls("session/new"), 1);
+    let after = manager
+        .db_for_test()
+        .get_external_session(&bot.id)
+        .await
+        .unwrap()
+        .expect("the loaded session stays bound");
+    assert_eq!(
+        after.session_id, stored.session_id,
+        "the loaded session identity is preserved across the fresh spawn"
+    );
+
+    if let Some(client) = manager.cached_acp_client_for_test(&bot.id) {
+        client.terminate().await;
+    }
     manager.shutdown().await;
     let _ = std::fs::remove_dir_all(&temp_dir);
 }

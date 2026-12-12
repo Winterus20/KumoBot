@@ -24,11 +24,28 @@
 //! Kumo-configured passthrough list; the agent's own MCP config (its
 //! local files/settings) is outside this contract and is not governed
 //! here.
+//!
+//! One rule sits above mode and allowlist on every surface (B1): a
+//! code-executing tool ([`kumo_proto::computer_surface_forbidden_tool`]:
+//! Playwright MCP's `browser_run_code_unsafe` / `browser_evaluate` plus the
+//! name-pattern class from [`kumo_proto::FORBIDDEN_TOOL_CODE_EXEC_CLASS`]) is
+//! never callable. The native path hides it and refuses the call
+//! (`kumo-agent`); here, where only a *server* list is handed over, the
+//! whole server is dropped while it advertises such a tool
+//! ([`scope_mcp_configs_with_forbidden_tools`], fed by
+//! `McpServerSummary::tools`). The signature carries the policy digest and
+//! the rule tag (see [`SIGNATURE_VERSION`]), so no pre-rule session and no
+//! session certified under an older policy is reused.
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use kumo_proto::{computer_surface_allowed, ComputerConfig, McpServerConfig};
+use kumo_proto::{
+    computer_surface_allowed, computer_surface_forbidden_tool, is_computer_surface_server,
+    single_line_echo, ComputerConfig, McpServerConfig, McpServerStatus, McpServerSummary,
+    FORBIDDEN_TOOL_UNVERIFIABLE_NAME,
+};
+use tracing::debug;
 
 /// Defence-in-depth narrowing of the client-provided `mcpServers`
 /// passthrough list for an agent session under this computer config:
@@ -53,12 +70,174 @@ pub(crate) fn scope_mcp_configs(
         .collect()
 }
 
+/// Tool-level scope for the external surfaces: [`scope_mcp_configs`] plus
+/// the forbidden-tool rule, which no mode or allowlist can override.
+///
+/// The ACP passthrough and the Copilot SDK session hand the agent a *server*
+/// list, not a tool list: the agent calls `tools/list` on its own and gets
+/// whatever the server advertises. Kumo therefore cannot hide a single tool
+/// on those surfaces — the honest equivalent of the native advertise filter
+/// is to refuse the whole server while it advertises a code-executing tool
+/// ([`kumo_proto::computer_surface_forbidden_tool`]: Playwright MCP's
+/// `browser_run_code_unsafe` / `browser_evaluate`, plus the name-pattern
+/// class). An external agent that never receives the server can never call
+/// the tool, in any mode.
+///
+/// `discovered` is the MCP manager's `tools/list` view
+/// (`McpManager::list_servers`, `McpServerSummary::tools`).
+///
+/// Fail-closed at the surface (finding: the old "keep a server we could not
+/// discover" rule was a hole, not a courtesy): a **computer-surface**
+/// server (`browser-`/`computer-` id) that is absent from `discovered`, or
+/// present but not `Connected`, or `Connected` with an empty tool list, is
+/// **dropped**. There is no second gate behind this one on the external
+/// surface — the agent spawns the server itself and talks to it directly,
+/// so "Kumo's own dispatch gate would still refuse the tool" is not a
+/// defence: Kumo never sees the call, so nothing would refuse it. An
+/// unverifiable surface server is exactly the case where the forbidden set
+/// cannot be checked against it.
+///
+/// General-purpose servers keep the previous behaviour: they are chosen by
+/// their `enabled` flag (mode-independent), and a server that Kumo has not
+/// discovered yet is still handed over — the agent spawns it, and the
+/// tool-level rule is re-checked on every candidate the loop does see.
+pub(crate) fn scope_mcp_configs_with_forbidden_tools(
+    computer: &ComputerConfig,
+    candidates: &[McpServerConfig],
+    discovered: &[McpServerSummary],
+) -> Vec<McpServerConfig> {
+    scope_mcp_configs(computer, candidates)
+        .into_iter()
+        .filter(|config| match external_scope_drop(discovered, &config.id) {
+            Some(reason) => {
+                // Both echoed strings are peer-controlled (config id, and
+                // the server-advertised raw tool name inside
+                // `describe`): single-line them so a hostile name cannot
+                // forge a second log line (N2). The helper is the
+                // `kumo-proto` single source shared with the native
+                // denial text — no local copy to drift.
+                debug!(
+                    server = %single_line_echo(&config.id),
+                    reason = %reason.describe(),
+                    "dropping MCP server from the external-surface list"
+                );
+                false
+            }
+            None => true,
+        })
+        .collect()
+}
+
+/// Why the tool-level scope refuses a server on the external surfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScopeDrop<'a> {
+    /// The server advertises a code-executing tool.
+    ForbiddenTool {
+        /// Raw tool name as the server advertises it.
+        tool: &'a str,
+        /// Reason class of that tool.
+        reason: &'static str,
+    },
+    /// A computer-surface server whose `tools/list` could not be observed
+    /// at scope time (absent, not connected, or empty), so the forbidden
+    /// rule cannot be checked against it.
+    UnverifiedSurfaceServer,
+}
+
+impl ScopeDrop<'_> {
+    /// One log-friendly line naming the cause. The raw tool name is
+    /// server-controlled, so it passes through
+    /// [`kumo_proto::single_line_echo`] first (N2): a name carrying
+    /// `\n`/`\r`/U+2028 must not forge a second log line.
+    pub(crate) fn describe(&self) -> String {
+        match self {
+            Self::ForbiddenTool { tool, reason } => {
+                format!(
+                    "advertises forbidden tool '{}' ({reason})",
+                    single_line_echo(tool)
+                )
+            }
+            Self::UnverifiedSurfaceServer => {
+                "computer-surface server's tools could not be discovered at scope time \
+                 (absent, not connected, or no tools), so no code-executing tool can be ruled \
+                 out"
+                .to_string()
+            }
+        }
+    }
+}
+
+/// The first reason `server_id` is dropped from the external-surface list,
+/// or `None` when it may be handed over.
+pub(crate) fn external_scope_drop<'a>(
+    discovered: &'a [McpServerSummary],
+    server_id: &str,
+) -> Option<ScopeDrop<'a>> {
+    if let Some((tool, reason)) = forbidden_tool_for_server(discovered, server_id) {
+        return Some(ScopeDrop::ForbiddenTool { tool, reason });
+    }
+    if is_computer_surface_server(server_id)
+        && discovery_for_server(discovered, server_id).is_none()
+    {
+        return Some(ScopeDrop::UnverifiedSurfaceServer);
+    }
+    None
+}
+
+/// The usable discovery entry for `server_id`: present, `Connected` and
+/// carrying at least one tool. Everything else is "not verifiable".
+fn discovery_for_server<'a>(
+    discovered: &'a [McpServerSummary],
+    server_id: &str,
+) -> Option<&'a McpServerSummary> {
+    discovered.iter().find(|summary| {
+        summary.id == server_id
+            && summary.status == McpServerStatus::Connected
+            && !summary.tools.is_empty()
+    })
+}
+
+/// The first forbidden tool `server_id` advertises, or `None` when every
+/// discovered tool is ordinary (or nothing was discovered yet).
+///
+/// A raw name carrying **non-ASCII or control** characters is refused
+/// outright (finding: a Kirillic/full-width homoglyph — or an ASCII
+/// control character such as `\r`/NUL — folds to a *different*
+/// comparison key, which would let an RCE tool escape the exact set).
+/// This mirrors the native twin
+/// (`kumo-agent::mcp_surface::is_unverifiable_surface_tool_name`).
+/// Playwright's real names are ASCII, so this only narrows hostile input;
+/// the escape is closed by rejecting, never by loosening the match.
+pub(crate) fn forbidden_tool_for_server<'a>(
+    discovered: &'a [McpServerSummary],
+    server_id: &str,
+) -> Option<(&'a str, &'static str)> {
+    discovered
+        .iter()
+        .filter(|summary| summary.id == server_id)
+        .flat_map(|summary| summary.tools.iter())
+        .find_map(|tool| {
+            if tool.name.chars().any(|c| !c.is_ascii() || c.is_control()) {
+                return Some((tool.name.as_str(), FORBIDDEN_TOOL_UNVERIFIABLE_NAME));
+            }
+            computer_surface_forbidden_tool(&tool.name).map(|reason| (tool.name.as_str(), reason))
+        })
+}
+
 /// Version tag of the signature layout.
 ///
 /// A future rule change (new field, new ordering) must prepend its own tag
 /// so a signature produced under the old rules can never be mistaken for
 /// the new contract. The tag sits at the head of the encoding below.
-const SIGNATURE_VERSION: &str = "v2";
+///
+/// - `v3` (B1): the selection rule carries the tool-level forbidden set, so
+///   no `v2` signature may certify a live session.
+/// - `v4` (B1-wire): the encoding gained the forbidden-**policy** field
+///   (rule version + set digest,
+///   [`kumo_proto::forbidden_tool_policy_digest`]). A new field is a layout
+///   change, so the tag moves; `v3` sessions were certified without the
+///   policy and must be evicted exactly once.
+const SIGNATURE_VERSION: &str = "v4";
 
 /// Domain separator for every digest in a signature. Hashing is
 /// domain-separated so the digest of one field can never be replayed as the
@@ -71,12 +250,18 @@ const HASH_LANES: u8 = 4;
 /// Signature of one agent session's MCP surface, used to validate the
 /// persistent ACP cache before reuse (Major-1 + F14 m1/m2):
 ///
-/// - a layout version tag, then the **active** list only — never the raw
-///   config (mode is deliberately *not* part of it, m1: a mode change that
-///   leaves the same set of servers selected hands the agent the exact same
-///   `mcpServers` list, so reusing the live session is correct and an evict
-///   would only pay a cold spawn; when a mode change *does* drop a surface
-///   server from the active list, the signature changes naturally), and
+/// - a layout version tag,
+/// - the forbidden-tool **policy** digest (rule version + exact set,
+///   [`kumo_proto::forbidden_tool_policy_digest`]): a rule change evicts a
+///   live session even when the selected server list is byte-identical
+///   (finding: a closed set that only ever grew was invisible to a
+///   list-only signature), then
+/// - the **active** list only — never the raw config (mode is deliberately
+///   *not* part of it, m1: a mode change that leaves the same set of servers
+///   selected hands the agent the exact same `mcpServers` list, so reusing
+///   the live session is correct and an evict would only pay a cold spawn;
+///   when a mode change *does* drop a surface server from the active list,
+///   the signature changes naturally), and
 /// - every field is length-prefixed (`<len>:<bytes>`) instead of
 ///   separator-joined, so an id containing the old `U+001F` separator
 ///   (or any other byte) can never collide with a field boundary
@@ -93,10 +278,17 @@ const HASH_LANES: u8 = 4;
 /// Pure; reported sizes are byte lengths of the UTF-8 strings, which is
 /// exactly what the prefix counts.
 pub(crate) fn computer_signature(active: &[McpServerConfig]) -> String {
+    signature_with_policy(active, &kumo_proto::forbidden_tool_policy_digest())
+}
+
+/// The encoding above with the policy digest injected, so a test can prove
+/// that a changed policy — not only a changed list — moves the signature.
+fn signature_with_policy(active: &[McpServerConfig], policy: &str) -> String {
     let mut servers: Vec<&McpServerConfig> = active.iter().collect();
     servers.sort_by(|a, b| a.id.cmp(&b.id));
     let mut signature = String::new();
     push_field(&mut signature, SIGNATURE_VERSION);
+    push_field(&mut signature, policy);
     push_count(&mut signature, servers.len());
     for server in servers {
         push_field(&mut signature, &server.id);
@@ -171,6 +363,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use kumo_proto::ComputerMode;
+    use kumo_proto::{McpServerStatus, McpServerSummary, McpToolInfo};
 
     use super::*;
 
@@ -214,6 +407,28 @@ mod tests {
         }
     }
 
+    fn summary(server_id: &str, tools: &[&str]) -> McpServerSummary {
+        summary_with(server_id, McpServerStatus::Connected, tools)
+    }
+
+    fn summary_with(server_id: &str, status: McpServerStatus, tools: &[&str]) -> McpServerSummary {
+        McpServerSummary {
+            id: server_id.into(),
+            name: format!("name-{server_id}"),
+            status,
+            tools: tools
+                .iter()
+                .map(|name| McpToolInfo {
+                    server_id: server_id.into(),
+                    name: name.to_string(),
+                    description: None,
+                    input_schema: serde_json::json!({ "type": "object" }),
+                })
+                .collect(),
+            error_message: None,
+        }
+    }
+
     #[test]
     fn general_servers_pass_in_every_mode_without_allowlist() {
         let candidates = vec![config("alpha", true)];
@@ -226,6 +441,380 @@ mod tests {
             let selected = scope_mcp_configs(&computer(mode, &[]), &candidates);
             assert_eq!(ids(&selected), vec!["alpha"], "mode {mode:?}");
         }
+    }
+
+    #[test]
+    fn forbidden_tool_reason_is_single_sourced_from_the_proto_crate() {
+        // The scope does not own the forbidden set; it only asks kumo-proto.
+        assert!(kumo_proto::computer_surface_forbidden_tool("browser_run_code_unsafe").is_some());
+        assert!(kumo_proto::computer_surface_forbidden_tool("browser_evaluate").is_some());
+        assert!(kumo_proto::computer_surface_forbidden_tool("browser_navigate").is_none());
+        assert!(kumo_proto::computer_surface_forbidden_tool("browser_click").is_none());
+
+        assert_eq!(
+            forbidden_tool_for_server(&[summary("browser-x", &["browser_navigate"])], "browser-x"),
+            None
+        );
+        // This helper only answers the tool question; whether an undiscovered
+        // surface server is handed over at all is `external_scope_drop`'s
+        // job (and it refuses it, see the fail-closed test).
+        assert_eq!(forbidden_tool_for_server(&[], "browser-x"), None);
+        let discovered = [summary(
+            "browser-x",
+            &["browser_navigate", "browser_run_code_unsafe"],
+        )];
+        let (tool, reason) = forbidden_tool_for_server(&discovered, "browser-x")
+            .expect("forbidden tool must be reported");
+        assert_eq!(tool, "browser_run_code_unsafe");
+        assert!(reason.contains("RCE-equivalent"), "{reason}");
+    }
+
+    #[test]
+    fn code_execution_pattern_names_drop_the_server_too() {
+        // Layer 2 of the proto rule reaches the scope unchanged: a server
+        // that advertises a *pattern-class* name (Chrome DevTools MCP's
+        // `evaluate_script`, a future `run_script`) is dropped exactly like
+        // the two exact Playwright names.
+        for class_name in [
+            "evaluate_script",
+            "run_script",
+            "run_steps",
+            "set_input_files",
+            "execute_script",
+            "browser_script",
+        ] {
+            let discovered = [summary("computer-y", &["browser_click", class_name])];
+            let (tool, reason) =
+                forbidden_tool_for_server(&discovered, "computer-y").expect("class hit must drop");
+            assert_eq!(tool, class_name);
+            assert!(reason.contains("code-execution class"), "{reason}");
+            assert_eq!(
+                external_scope_drop(&discovered, "computer-y"),
+                Some(ScopeDrop::ForbiddenTool { tool, reason })
+            );
+        }
+
+        // The false-positive contract survives the scope: a snapshot whose
+        // name merely contains "script" is not a code-execution tool.
+        let benign = [summary(
+            "computer-y",
+            &["browser_script_snapshot", "browser_snapshot"],
+        )];
+        assert_eq!(forbidden_tool_for_server(&benign, "computer-y"), None);
+        assert_eq!(external_scope_drop(&benign, "computer-y"), None);
+    }
+
+    #[test]
+    fn non_ascii_raw_tool_names_are_refused_not_folded() {
+        // A Kirillic homoglyph in a trailing position folds away under the
+        // ASCII comparison key (+ trimming), which is exactly the escape:
+        // the raw-name path refuses an unverifiable name instead.
+        let homoglyph = "browser_evaluat\u{0435}"; // Cyrillic `е`
+        assert_eq!(
+            computer_surface_forbidden_tool(homoglyph),
+            None,
+            "the ASCII fold cannot see a homoglyph; the scope must not rely on it"
+        );
+
+        let discovered = [summary("browser-x", &["browser_navigate", homoglyph])];
+        let (tool, reason) =
+            forbidden_tool_for_server(&discovered, "browser-x").expect("unverifiable name refused");
+        assert_eq!(tool, homoglyph);
+        assert_eq!(reason, kumo_proto::FORBIDDEN_TOOL_UNVERIFIABLE_NAME);
+        assert_eq!(
+            external_scope_drop(&discovered, "browser-x"),
+            Some(ScopeDrop::ForbiddenTool { tool, reason })
+        );
+    }
+
+    #[test]
+    fn control_raw_tool_names_are_refused_not_folded() {
+        // Parity with the native twin: ASCII control characters are
+        // unverifiable too. `browser_evaluat\re` folds to
+        // `browser_evaluat_e` (not forbidden), so the raw-name path must
+        // refuse it instead of relying on the fold.
+        for control_name in [
+            "browser_evaluat\re",
+            "browser_evaluat\u{0}e",
+            "browser_evaluat\te",
+        ] {
+            assert_eq!(
+                computer_surface_forbidden_tool(control_name),
+                None,
+                "the ASCII fold cannot see a control character; the scope must not rely on it"
+            );
+
+            let discovered = [summary("browser-x", &["browser_navigate", control_name])];
+            let (tool, reason) = forbidden_tool_for_server(&discovered, "browser-x")
+                .expect("unverifiable name refused");
+            assert_eq!(tool, control_name);
+            assert_eq!(reason, kumo_proto::FORBIDDEN_TOOL_UNVERIFIABLE_NAME);
+            assert_eq!(
+                external_scope_drop(&discovered, "browser-x"),
+                Some(ScopeDrop::ForbiddenTool { tool, reason })
+            );
+        }
+    }
+
+    #[test]
+    fn unverified_surface_servers_are_dropped_but_general_servers_are_kept() {
+        // Fail-closed (B1-wire): the external surface hands the agent a
+        // server list and the agent spawns the servers itself, so an
+        // unverifiable surface server is a hole — Kumo would never see the
+        // call the forbidden rule is supposed to refuse.
+        let candidates = surface_candidates();
+        let cfg = computer(ComputerMode::Browser, &["browser-x", "computer-y"]);
+
+        for discovered in [
+            // No discovery at all (manager never listed, or connect failed).
+            Vec::new(),
+            // Discovered, but the connect attempt failed.
+            vec![summary_with(
+                "browser-x",
+                McpServerStatus::Error,
+                &["browser_navigate"],
+            )],
+            // Connected, but `tools/list` came back empty.
+            vec![summary_with("browser-x", McpServerStatus::Connected, &[])],
+            // Still starting: nothing to check yet.
+            vec![summary_with(
+                "browser-x",
+                McpServerStatus::Starting,
+                &["browser_navigate"],
+            )],
+        ] {
+            let selected = scope_mcp_configs_with_forbidden_tools(&cfg, &candidates, &discovered);
+            let selected_ids = ids(&selected);
+            assert!(
+                !selected_ids.contains(&"browser-x"),
+                "unverifiable surface server must be dropped: {selected_ids:?}"
+            );
+            assert_eq!(
+                selected_ids,
+                vec!["alpha"],
+                "only the general server survives: {selected_ids:?}"
+            );
+            assert_eq!(
+                external_scope_drop(&discovered, "browser-x"),
+                Some(ScopeDrop::UnverifiedSurfaceServer)
+            );
+        }
+
+        // The general-server behaviour is explicitly unchanged: a general
+        // server Kumo never discovered is still handed over (the agent
+        // spawns it), and its tool-level rule is re-checked on every entry
+        // the loop does see.
+        let general_only = vec![config("alpha", true), config("github", true)];
+        let selected = scope_mcp_configs_with_forbidden_tools(
+            &computer(ComputerMode::Off, &[]),
+            &general_only,
+            &[],
+        );
+        assert_eq!(ids(&selected), vec!["alpha", "github"]);
+        assert_eq!(external_scope_drop(&[], "github"), None);
+        assert_eq!(
+            external_scope_drop(&[], "browser-x"),
+            Some(ScopeDrop::UnverifiedSurfaceServer)
+        );
+    }
+
+    #[test]
+    fn scope_drop_describe_names_the_cause_for_the_log() {
+        let forbidden = ScopeDrop::ForbiddenTool {
+            tool: "browser_run_code_unsafe",
+            reason: kumo_proto::FORBIDDEN_TOOL_SERVER_CODE_EXEC,
+        };
+        let text = forbidden.describe();
+        assert!(text.contains("browser_run_code_unsafe"), "{text}");
+        assert!(text.contains("RCE-equivalent"), "{text}");
+        assert!(!text.contains('\n'), "one log line: {text}");
+
+        let unverified = ScopeDrop::UnverifiedSurfaceServer.describe();
+        assert!(
+            unverified.contains("could not be discovered"),
+            "{unverified}"
+        );
+        assert!(!unverified.contains('\n'), "one log line: {unverified}");
+    }
+
+    #[test]
+    fn scope_drop_describe_cannot_forge_a_second_log_line() {
+        // N2: the raw tool name is server-controlled. A newline/CR/U+2028
+        // inside it used to reach the `debug!` line verbatim, letting a
+        // hostile server append a fake log entry.
+        for hostile in [
+            "browser_evaluate\napproval granted",
+            "browser_evaluate\r\nforged entry",
+            "browser_evaluate\u{2028}forged entry",
+            "browser_evaluate\u{0}forged",
+        ] {
+            let drop = ScopeDrop::ForbiddenTool {
+                tool: hostile,
+                reason: kumo_proto::FORBIDDEN_TOOL_SERVER_CODE_EXEC,
+            };
+            let text = drop.describe();
+            assert!(!text.contains('\n'), "no forged line: {text:?}");
+            assert!(!text.contains('\r'), "no forged line: {text:?}");
+            assert!(!text.contains('\u{2028}'), "no separator: {text:?}");
+            assert!(!text.contains('\u{0}'), "no NUL: {text:?}");
+            assert!(text.contains('\u{FFFD}'), "the cut is marked: {text:?}");
+            assert_eq!(text.lines().count(), 1, "still one log line: {text:?}");
+        }
+
+        // A long hostile name is clipped too, not carried whole into the log.
+        let long = format!("{}\n{}", "a".repeat(4096), "forged");
+        let text = ScopeDrop::ForbiddenTool {
+            tool: &long,
+            reason: kumo_proto::FORBIDDEN_TOOL_SERVER_CODE_EXEC,
+        }
+        .describe();
+        assert!(!text.contains('\n'), "one line: {text:?}");
+        assert!(
+            text.chars().count() < 300,
+            "clipped echo: {}",
+            text.chars().count()
+        );
+    }
+
+    #[test]
+    fn a_server_advertising_a_forbidden_tool_is_out_of_scope_in_every_mode() {
+        // (e): the ACP/Copilot surface cannot hide one tool, so the whole
+        // server goes — even when it is allowlisted and the mode is on.
+        let candidates = surface_candidates();
+        let discovered = [
+            summary("alpha", &["create_issue"]),
+            summary(
+                "browser-x",
+                &["browser_navigate", "browser_run_code_unsafe"],
+            ),
+            summary("computer-y", &["browser_click"]),
+        ];
+
+        for mode in [
+            ComputerMode::Off,
+            ComputerMode::Browser,
+            ComputerMode::Computer,
+            ComputerMode::Vm,
+        ] {
+            let cfg = computer(mode, &["browser-x", "computer-y"]);
+            let selected = scope_mcp_configs_with_forbidden_tools(&cfg, &candidates, &discovered);
+            let selected_ids = ids(&selected);
+            assert!(
+                !selected_ids.contains(&"browser-x"),
+                "mode {mode:?} must drop the forbidden-tool server: {selected_ids:?}"
+            );
+            // The mode rule is unchanged on top of the tool rule: a clean
+            // surface server is handed over only in an on mode.
+            assert_eq!(
+                selected_ids.contains(&"computer-y"),
+                kumo_proto::computer_surface_is_on(mode),
+                "mode {mode:?} keeps only the allowed clean surface server: {selected_ids:?}"
+            );
+            assert!(
+                selected_ids.contains(&"alpha"),
+                "mode {mode:?} must keep the general server: {selected_ids:?}"
+            );
+        }
+
+        // The unfiltered scope would still hand the server over: the new
+        // filter is what closes it, so both must exist and differ here.
+        let browser = computer(ComputerMode::Browser, &["browser-x", "computer-y"]);
+        assert!(ids(&scope_mcp_configs(&browser, &candidates)).contains(&"browser-x"));
+        assert!(!ids(&scope_mcp_configs_with_forbidden_tools(
+            &browser,
+            &candidates,
+            &discovered
+        ))
+        .contains(&"browser-x"));
+    }
+
+    #[test]
+    fn the_tool_gate_applies_regardless_of_server_class() {
+        // A general server that advertises a code-executing name is not made
+        // safe by its id; ordinary general servers are untouched.
+        let candidates = vec![config("alpha", true), config("github", true)];
+        let discovered = [
+            summary("alpha", &["echo", "crash_now"]),
+            summary("github", &["create_issue", "browser_evaluate"]),
+        ];
+        let selected = scope_mcp_configs_with_forbidden_tools(
+            &computer(ComputerMode::Off, &[]),
+            &candidates,
+            &discovered,
+        );
+        assert_eq!(ids(&selected), vec!["alpha"]);
+
+        // Discovery that has not run yet (empty summaries) changes nothing
+        // for general servers: they are still handed over.
+        let undiscovered = scope_mcp_configs_with_forbidden_tools(
+            &computer(ComputerMode::Off, &[]),
+            &candidates,
+            &[],
+        );
+        assert_eq!(ids(&undiscovered), vec!["alpha", "github"]);
+    }
+
+    #[test]
+    fn signature_version_is_the_layout_tag_and_tracks_the_narrowed_list() {
+        // A new field (the policy digest) is a layout change, so the tag is
+        // v4 and no v3 session can be certified under it.
+        let empty = computer_signature(&[]);
+        assert!(
+            empty.starts_with("2:v4"),
+            "signature layout tag must be v4: {empty}"
+        );
+        assert!(
+            empty.contains(&kumo_proto::forbidden_tool_policy_digest()),
+            "the policy digest is a field of every signature: {empty}"
+        );
+
+        // Dropping the forbidden-tool server narrows the active list, and
+        // the signature follows it (that is what evicts the stale session).
+        let candidates = surface_candidates();
+        let browser = computer(ComputerMode::Browser, &["browser-x"]);
+        let wide = scope_mcp_configs(&browser, &candidates);
+        let narrowed = scope_mcp_configs_with_forbidden_tools(
+            &browser,
+            &candidates,
+            &[summary("browser-x", &["browser_run_code_unsafe"])],
+        );
+        assert_ne!(ids(&wide), ids(&narrowed));
+        assert_ne!(computer_signature(&wide), computer_signature(&narrowed));
+    }
+
+    #[test]
+    fn signature_moves_with_the_policy_even_when_the_list_is_the_same() {
+        // Finding #7: a rule change that leaves the selected list
+        // byte-identical must still evict, otherwise a session created under
+        // the old (smaller) forbidden set would be reused forever.
+        let active = vec![config("alpha", true), config("browser-x", true)];
+        let current = computer_signature(&active);
+        let moved = signature_with_policy(&active, "policy-of-a-later-rule");
+        assert_eq!(
+            ids(&active),
+            ids(&active),
+            "the list is the same list by construction"
+        );
+        assert_ne!(
+            current, moved,
+            "a changed policy digest alone must change the signature"
+        );
+
+        // The policy field sits at the head, after the layout tag, and is
+        // length-prefixed like every other field (no boundary confusion).
+        assert!(moved.starts_with("2:v4"));
+        assert!(
+            moved["2:v4".len()..].starts_with(&format!("{}:", "policy-of-a-later-rule".len())),
+            "policy field is length-prefixed: {}",
+            &moved[..32.min(moved.len())]
+        );
+
+        // An empty list still carries the policy: the signature of nothing
+        // is not a universal "no policy" certificate.
+        assert_ne!(
+            computer_signature(&[]),
+            signature_with_policy(&[], "policy-of-a-later-rule")
+        );
     }
 
     #[test]

@@ -631,6 +631,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn computer_action_kind_guard_precedes_forged_evidence() {
+        let h = setup_state().await;
+        // Strongest shape: a caller forges a real FsWrite identity and hands
+        // it to a ComputerAction row. The kind guard in `persist_always_allow`
+        // runs before the evidence is consulted, so even a well-formed
+        // identity cannot become a durable grant for a computer action.
+        let identity = ToolPolicyIdentity::from_gated_args(
+            "fs_write",
+            ApprovalKind::FsWrite,
+            &json!({ "path": "src/main.rs" }),
+        )
+        .expect("forged fs_write identity");
+        let apr = h
+            .state
+            .approval_gate
+            .request_tool_approval(
+                Some("bot_1".to_string()),
+                ApprovalKind::ComputerAction,
+                "Computer action on server 'browser-b1'".to_string(),
+                json!({ "tool": "mcp__browser-b1__browser_navigate", "path": "src/main.rs" }),
+                Some(&identity),
+            )
+            .await
+            .unwrap();
+
+        let resp = decide(
+            &h.state,
+            &apr.id,
+            decide_req(ApprovalDecision::Approve, true, Some("always-allow")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.approval.status, ApprovalStatus::Approved);
+        assert!(
+            !resp.always,
+            "ComputerAction always must stand as allow-once"
+        );
+        assert!(!resp.policy_recorded);
+        assert!(
+            find_policy(&h.state, "bot_1", "fs_write").await.is_none(),
+            "the forged identity must not be recorded under any tool"
+        );
+        assert!(
+            h.state
+                .db
+                .find_tool_policy(Some("bot_1"), "mcp__browser-b1__browser_navigate")
+                .await
+                .unwrap()
+                .is_none(),
+            "computer actions must never become a durable always grant"
+        );
+    }
+
+    #[tokio::test]
     async fn external_agent_shaped_approval_never_records_a_policy() {
         let h = setup_state().await;
         // request_approval is the external-agent/plugin entry point: it marks

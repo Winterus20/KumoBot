@@ -11,6 +11,9 @@ apps/kumo-ui/.vite/
 
 # Local runtime / secrets / DB
 .kumo-data/
+# Default daemon data root (`kumod --data-dir ./data`): DB, vault, installed
+# sidecar tools (Playwright MCP). Runtime artefacts, never tracked.
+/data/
 *.db
 *.db-wal
 *.db-shm

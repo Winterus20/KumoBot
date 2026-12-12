@@ -338,33 +338,47 @@ impl AgentLoop {
                     // external provider is ever consulted.
                     (denial, true)
                 } else {
-                    let ext = self
-                        .inner
-                        .external_tools
-                        .read()
-                        .ok()
-                        .and_then(|g| g.clone());
-                    if let Some(provider) = ext {
-                        let name = other.to_string();
-                        let args = effective_args.clone();
-                        let out = tools::with_tool_timeout(
-                            other,
-                            self.inner.config.tool_timeout,
-                            async move {
-                                let text = provider
-                                    .call_tool(&name, args)
-                                    .await
-                                    .map_err(|e| format!("external tool '{name}' error: {e}"))?;
-                                Ok(tools::cap_tool_output(
-                                    text,
-                                    tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES,
-                                ))
-                            },
-                        )
-                        .await;
-                        split_result(out)
-                    } else {
-                        (format!("unknown tool '{other}'"), true)
+                    // Computer-action approval, after the forbidden/allowlist
+                    // gate above and before the provider is ever consulted:
+                    // a forbidden tool never reaches an approval prompt, a
+                    // denied computer action never reaches the provider, and
+                    // general-purpose servers pass through untouched (the
+                    // gate helper decides by server surface and level).
+                    match self
+                        .require_computer_action_approval(ctx, other, effective_args.clone())
+                        .await?
+                    {
+                        Ok(()) => {
+                            let ext = self
+                                .inner
+                                .external_tools
+                                .read()
+                                .ok()
+                                .and_then(|g| g.clone());
+                            if let Some(provider) = ext {
+                                let name = other.to_string();
+                                let args = effective_args.clone();
+                                let out = tools::with_tool_timeout(
+                                    other,
+                                    self.inner.config.tool_timeout,
+                                    async move {
+                                        let text =
+                                            provider.call_tool(&name, args).await.map_err(|e| {
+                                                format!("external tool '{name}' error: {e}")
+                                            })?;
+                                        Ok(tools::cap_tool_output(
+                                            text,
+                                            tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES,
+                                        ))
+                                    },
+                                )
+                                .await;
+                                split_result(out)
+                            } else {
+                                (format!("unknown tool '{other}'"), true)
+                            }
+                        }
+                        Err(denial) => (denial, true),
                     }
                 }
             }

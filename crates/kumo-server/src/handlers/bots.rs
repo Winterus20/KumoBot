@@ -7,13 +7,14 @@ use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::Json;
 use kumo_mcp::browser_registration::{
-    browser_mcp_cli_path, browser_profile_dir, browser_server_id, clone_config_for_bot,
-    ensure_browser_clone, BrowserCloneOutcome,
+    browser_profile_dir, browser_server_id, clone_config_for, ensure_browser_clone_for,
+    ensure_dirs_for_profile, playwright_mcp_missing_reason, resolve_browser_channel,
+    resolve_browser_profile, resolve_playwright_mcp, BrowserCloneOutcome, PlaywrightMcpLookup,
 };
 use kumo_proto::{
-    ArchivedBotSummary, BotDeleteMode, BotProfile, ClearChatResponse, ComputerMode,
-    CreateBotRequest, DeleteArchivedResponse, DeleteBotRequest, DeleteBotResponse, McpServerStatus,
-    MemoryItemDto, UpdateBotRequest, UpdateMemoryPinRequest,
+    ArchivedBotSummary, BotDeleteMode, BotProfile, BrowserProfileKind, ClearChatResponse,
+    ComputerMode, CreateBotRequest, DeleteArchivedResponse, DeleteBotRequest, DeleteBotResponse,
+    McpServerStatus, MemoryItemDto, UpdateBotRequest, UpdateMemoryPinRequest,
 };
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
@@ -87,13 +88,15 @@ fn spawn_browser_clone_ensure(state: &AppState, bot: &BotProfile) {
 /// mode variant).
 ///
 /// Idempotent and safe on every create/update plus once at daemon start (see
-/// [`sweep_browser_clones`]): a live `Connected` clone is never touched, a
-/// tracked-but-dead clone (`Error` / `Disconnected`, e.g. the node process
-/// died with the previous daemon) is re-registered, and a missing clone is
-/// registered fresh.
+/// [`sweep_browser_clones`]): a live `Connected` clone whose
+/// `--user-data-dir` still matches the bot's current profile kind is never
+/// touched, a tracked clone whose profile kind changed (in either
+/// direction) is replaced even while `Connected`, a tracked-but-dead clone
+/// (`Error` / `Disconnected`, e.g. the node process died with the previous
+/// daemon) is re-registered, and a missing clone is registered fresh.
 ///
 /// Per-bot serialization closes the get-before-add TOCTOU window in
-/// `ensure_browser_clone`: concurrent updates for one bot cannot spawn two
+/// `ensure_browser_clone_for`: concurrent updates for one bot cannot spawn two
 /// clones, while unrelated bots stay fully parallel. The profile is re-read
 /// under the lock so the allowlist write builds on the latest persisted config
 /// instead of overwriting a concurrent sibling change.
@@ -143,26 +146,75 @@ async fn ensure_browser_clone_at(
         return Some(bot);
     }
 
-    let outcome = ensure_browser_clone(&state.mcp_manager, bot_id, home).await;
+    let outcome = ensure_browser_clone_for(
+        &state.mcp_manager,
+        bot_id,
+        home,
+        bot.computer.browser_profile,
+    )
+    .await;
     let server_id = match outcome {
         BrowserCloneOutcome::Registered { server_id } => server_id,
         BrowserCloneOutcome::AlreadyRegistered { server_id } => {
-            // `ensure_browser_clone` trusts any tracked id, including one whose
-            // process is gone. Revive that case explicitly so a dead clone
-            // never leaves the bot with a stale allowlist and zero tools.
+            // `ensure_browser_clone_for` trusts any tracked id, including one
+            // whose process is gone or whose template still drives the
+            // previous profile kind. Revive a dead clone explicitly so it
+            // never leaves the bot with a stale allowlist and zero tools,
+            // and replace a clone whose `--user-data-dir` no longer matches
+            // the bot's current profile — Isolated -> Real must not keep
+            // driving the per-bot dir, and Real -> Isolated must never keep
+            // driving the user's real dir — even while it is `Connected`.
             let status = state
                 .mcp_manager
                 .get_server(&server_id)
                 .await
                 .map(|s| s.status);
-            if clone_needs_revival(status) {
-                revive_browser_clone(state, bot_id, home, &server_id).await;
+            let dead = clone_needs_revival(status);
+            let mismatch = tracked_clone_profile_mismatch(
+                state,
+                bot_id,
+                home,
+                &server_id,
+                bot.computer.browser_profile,
+            )
+            .await;
+            if dead || mismatch {
+                if mismatch {
+                    // Replace outright: stop the old-profile process first,
+                    // then register the new template under the same id.
+                    state.mcp_manager.remove_server(&server_id).await;
+                }
+                if !revive_browser_clone(
+                    state,
+                    bot_id,
+                    home,
+                    &server_id,
+                    bot.computer.browser_profile,
+                )
+                .await
+                {
+                    // Revival refused before any (re)registration: do not
+                    // add this id to the allowlist. Tracking state after a
+                    // refusal depends on the path (see `revive_browser_clone`):
+                    // a dead-only refusal leaves the old dead config tracked,
+                    // a mismatch refusal already removed the old config.
+                    return None;
+                }
             }
             server_id
         }
-        // Missing CLI and directory failures are already WARNed in kumo-mcp;
-        // the bot stays valid without a clone and without an allowlist entry.
-        BrowserCloneOutcome::MissingCli { .. } | BrowserCloneOutcome::DirError { .. } => {
+        // Fail-closed: for a `Real` bot the reason names the missing/locked
+        // profile, and this pass registers and allowlists nothing — never a
+        // silent isolated substitute. A clone tracked by an earlier pass is
+        // left tracked (and any existing allowlist entry stays) until a
+        // later pass can resolve again. Exactly one WARN names the reason:
+        // the kumo-mcp ensure already emitted it for every `MissingCli`
+        // cause (profile, entry point, channel), so the handler deliberately
+        // does not repeat it here.
+        BrowserCloneOutcome::MissingCli { .. } => {
+            return None;
+        }
+        BrowserCloneOutcome::DirError { .. } => {
             return None;
         }
     };
@@ -213,15 +265,122 @@ fn clone_needs_revival(status: Option<McpServerStatus>) -> bool {
     )
 }
 
-/// Re-registers a dead clone with the live clone template.
+/// The `--user-data-dir=<dir>` value in a tracked clone config's args.
+fn registered_user_data_dir(args: &[String]) -> Option<&str> {
+    args.iter()
+        .find_map(|arg| arg.strip_prefix("--user-data-dir="))
+}
+
+/// Whether a tracked clone's `--user-data-dir` differs from `expected`.
+///
+/// A missing argument (dead/hand-written config) never matches.
+fn clone_profile_mismatch(registered: Option<&str>, expected: &FsPath) -> bool {
+    let expected = expected.display().to_string();
+    registered != Some(expected.as_str())
+}
+
+/// Compares the tracked clone's `--user-data-dir` with the directory the
+/// bot's current profile kind resolves to today.
+///
+/// An unresolvable expected profile (missing/locked `Real`) counts as a
+/// mismatch: it cannot be what the tracked clone drives, and the revival
+/// that follows fails closed with its own WARN. No WARN is emitted here.
+async fn tracked_clone_profile_mismatch(
+    state: &AppState,
+    bot_id: &str,
+    home: &FsPath,
+    server_id: &str,
+    profile_kind: BrowserProfileKind,
+) -> bool {
+    let expected = match resolve_browser_profile(home, bot_id, profile_kind) {
+        Ok(plan) => plan.dir().to_path_buf(),
+        Err(_) => return true,
+    };
+    let registered = state
+        .mcp_manager
+        .config_for_server(server_id)
+        .await
+        .and_then(|config| registered_user_data_dir(&config.args).map(str::to_owned));
+    clone_profile_mismatch(registered.as_deref(), &expected)
+}
+
+/// Re-registers a dead or profile-mismatched clone with the live template.
 ///
 /// Keeps the same id (the allowlist entry is unchanged), drops the old scope
-/// (if any) and respawns the node process; a failed revival is a WARN and
-/// leaves the bot unchanged for the next ensure pass to retry.
-async fn revive_browser_clone(state: &AppState, bot_id: &str, home: &FsPath, server_id: &str) {
-    // The CLI was already verified by `ensure_browser_clone`, so re-adding
-    // the enabled template is safe; a failed handshake is reported below.
-    let config = clone_config_for_bot(bot_id, home, &browser_mcp_cli_path(home), true);
+/// (if any) and respawns the node process. Returns `true` iff a new config
+/// is now tracked in the manager — the handshake outcome does not change
+/// that verdict (same rule as fresh registration: an `Error` summary still
+/// leaves an enabled, allowlistable config tracked, WARNed once). Returns
+/// `false` when a resolution or directory gate refuses before any
+/// (re)registration: the caller must not add the id to the allowlist then.
+///
+/// Tracking state after a `false` return honest to the paths: on the
+/// dead-only path the old dead config stays tracked, untouched, for the
+/// next ensure pass to retry; on the profile-mismatch path the caller has
+/// already removed the old config, so nothing stays tracked.
+///
+/// The profile kind is carried through: a `Real` bot is revived against the
+/// user's own Chrome dir and fails closed (no registration, no silent
+/// isolated fallback) when that dir is missing or locked, exactly like the
+/// ensure pass that reached this revive.
+async fn revive_browser_clone(
+    state: &AppState,
+    bot_id: &str,
+    home: &FsPath,
+    server_id: &str,
+    profile_kind: BrowserProfileKind,
+) -> bool {
+    let profile = match resolve_browser_profile(home, bot_id, profile_kind) {
+        Ok(profile) => profile,
+        Err(err) => {
+            warn!(
+                bot_id = %bot_id,
+                server_id = %server_id,
+                profile_kind = ?profile_kind,
+                reason = %err.reason(),
+                "browser clone revival refused; browser tools stay unavailable until the profile is usable"
+            );
+            return false;
+        }
+    };
+    let playwright = match resolve_playwright_mcp(home) {
+        PlaywrightMcpLookup::Found(playwright) => playwright,
+        PlaywrightMcpLookup::Missing { checked } => {
+            warn!(
+                bot_id = %bot_id,
+                server_id = %server_id,
+                reason = %playwright_mcp_missing_reason(&checked),
+                "browser clone revival refused; browser tools stay unavailable"
+            );
+            return false;
+        }
+    };
+    let channel = match resolve_browser_channel() {
+        Ok(channel) => channel,
+        Err(err) => {
+            warn!(
+                bot_id = %bot_id,
+                server_id = %server_id,
+                reason = %err.reason(),
+                "browser clone revival refused; browser tools stay unavailable"
+            );
+            return false;
+        }
+    };
+    // Same directory rule (and `Real`-profile WARN) as registration, via the
+    // shared helper: the isolated profile dir is ours to create; a real
+    // profile already exists, so only its output dir is new.
+    if let Err((path, err)) = ensure_dirs_for_profile(home, bot_id, &profile) {
+        warn!(
+            bot_id = %bot_id,
+            server_id = %server_id,
+            path = %path.display(),
+            error = %err,
+            "browser clone revival refused: failed to create browser profile/output dirs"
+        );
+        return false;
+    }
+    let config = clone_config_for(bot_id, home, &playwright, &profile, channel, true);
     let summary = state.mcp_manager.add_or_update_server(config).await;
     if summary.status == McpServerStatus::Error {
         warn!(
@@ -238,6 +397,9 @@ async fn revive_browser_clone(state: &AppState, bot_id: &str, home: &FsPath, ser
             "revived dead browser clone"
         );
     }
+    // The new config is tracked either way (see doc comment): an `Error`
+    // handshake keeps the enabled config, exactly like fresh registration.
+    true
 }
 
 /// Per-bot lock map for [`ensure_browser_clone_for_bot`].
@@ -298,8 +460,9 @@ pub struct BrowserCloneSweep {
     pub failed: usize,
     /// The data home was unknown, so no clone could be checked.
     pub skipped_no_home: bool,
-    /// The Playwright MCP CLI is absent; every target was skipped and counted
-    /// here.
+    /// The Playwright MCP entry point is missing — the CLI itself or the
+    /// `node` runtime it needs to run (`cli.js` is only usable with `node`
+    /// on `PATH`); every target was skipped and counted here.
     pub skipped_missing_cli: usize,
 }
 
@@ -341,11 +504,17 @@ pub async fn sweep_browser_clones(state: AppState) -> BrowserCloneSweep {
         return report;
     };
 
-    if !browser_mcp_cli_path(&home).is_file() {
+    // Profile kinds are resolved per bot inside the ensure pass (each bot is
+    // re-read under its lock and its `browser_profile` passed on), so this
+    // precheck stays profile-independent: a missing Playwright MCP entry
+    // point (or the `node` runtime it needs) could not register any clone,
+    // `Real` or `Isolated` alike — every target lands in
+    // `skipped_missing_cli`.
+    if let PlaywrightMcpLookup::Missing { checked } = resolve_playwright_mcp(&home) {
         warn!(
-            cli_path = %browser_mcp_cli_path(&home).display(),
+            reason = %playwright_mcp_missing_reason(&checked),
             targeted = report.targeted,
-            "browser clone startup sweep skipped: Playwright MCP cli.js is missing"
+            "browser clone startup sweep skipped: Playwright MCP is missing"
         );
         report.skipped_missing_cli = report.targeted;
         return report;
@@ -477,7 +646,9 @@ async fn teardown_browser_clone(state: &AppState, bot_id: &str, remove_profile: 
 /// `<home>/computer/<bot_id>`, the parent of the profile/output dirs that
 /// `kumo-mcp` helpers return. kumo-mcp exposes no helper for the parent yet
 /// (candidate for one); deriving it from the profile path keeps the layout in
-/// one place.
+/// one place. This is deliberately the only tree a complete delete removes:
+/// a `Real` profile lives in the user's own Chrome dir, outside `<home>`,
+/// and is never resolved (let alone deleted) here.
 fn bot_computer_dir(home: &FsPath, bot_id: &str) -> PathBuf {
     browser_profile_dir(home, bot_id)
         .parent()
@@ -605,7 +776,7 @@ mod browser_registration_tests {
     use kumo_hooks::PluginManager;
     use kumo_mcp::browser_registration::{
         browser_output_dir, browser_profile_dir, browser_server_id, pinned_browser_cli_path,
-        BROWSER_MCP_CLI_ENV,
+        BROWSER_MCP_CLI_ENV, CHROME_USER_DATA_DIR_ENV, LEGACY_BROWSER_MCP_ENV,
     };
     use kumo_mcp::McpManager;
     use kumo_memory::{MemoryConfig, MemoryEngine};
@@ -639,10 +810,14 @@ mod browser_registration_tests {
         let plugins_dir = root.join("plugins");
         std::fs::create_dir_all(&plugins_dir).unwrap();
 
-        // These tests own the CLI path: a developer's real
-        // `KUMO_BROWSER_MCP_CLI` override must not spawn a real Playwright
-        // server behind the fake pinned path used here.
+        // These tests own the CLI path: a developer's real override must
+        // not spawn a real Playwright server behind the fake pinned path
+        // used here. Both variable names are cleared — the current
+        // `KUMO_PLAYWRIGHT_MCP` (via the `BROWSER_MCP_CLI_ENV` alias) and
+        // the deprecated `KUMO_BROWSER_MCP_CLI` (`LEGACY_BROWSER_MCP_ENV`),
+        // which the resolver still honours when the new name is unset.
         std::env::remove_var(BROWSER_MCP_CLI_ENV);
+        std::env::remove_var(LEGACY_BROWSER_MCP_ENV);
 
         let db = Db::open(root.join("kumo.db")).unwrap();
         let vault = Vault::open(root.join("vault.json"), Some("test-master-key")).unwrap();
@@ -725,6 +900,109 @@ mod browser_registration_tests {
             mode,
             ..Default::default()
         }
+    }
+
+    fn computer_config_with_profile(
+        mode: ComputerMode,
+        browser_profile: BrowserProfileKind,
+    ) -> ComputerConfig {
+        ComputerConfig {
+            mode,
+            browser_profile,
+            ..Default::default()
+        }
+    }
+
+    /// Serializes the `Real`-profile tests: they point
+    /// `KUMO_CHROME_USER_DATA_DIR` at simulated dirs and the variable is
+    /// process-wide. `Isolated` tests are unaffected (the resolver ignores
+    /// the variable for isolated profiles), so only these tests take the lock.
+    fn real_profile_env_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    /// RAII guard for `KUMO_CHROME_USER_DATA_DIR`: captures the prior value
+    /// before setting, and restores it (or removes the variable) on drop —
+    /// including on panic/unwind, so a failed assert in a `Real` test can
+    /// never leak the simulated dir into parallel tests process-wide.
+    ///
+    /// Usage: take [`real_profile_env_lock`] first, then
+    /// `ChromeUserDataDirGuard::set_to(&dir)`; the guard stays alive until
+    /// the end of the test, after every assertion that must observe the
+    /// variable still set.
+    struct ChromeUserDataDirGuard {
+        prior: Option<std::ffi::OsString>,
+    }
+
+    impl ChromeUserDataDirGuard {
+        fn set_to(dir: &FsPath) -> Self {
+            let prior = std::env::var_os(CHROME_USER_DATA_DIR_ENV);
+            std::env::set_var(CHROME_USER_DATA_DIR_ENV, dir);
+            Self { prior }
+        }
+    }
+
+    impl Drop for ChromeUserDataDirGuard {
+        fn drop(&mut self) {
+            match &self.prior {
+                Some(value) => std::env::set_var(CHROME_USER_DATA_DIR_ENV, value),
+                None => std::env::remove_var(CHROME_USER_DATA_DIR_ENV),
+            }
+        }
+    }
+
+    /// Minimal MCP-speaking fake CLI: answers `initialize` and `tools/list`
+    /// so a registration reaches `Connected` — needed to prove a profile
+    /// switch replaces a *live* clone, not only a dead one.
+    const LIVE_FAKE_CLI_JS: &str = r#"
+const readline = require("readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (msg.method === "initialize") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0", id: msg.id,
+      result: {
+        protocolVersion: "2024-11-05",
+        capabilities: { tools: {} },
+        serverInfo: { name: "fake-playwright", version: "0" }
+      }
+    }) + "\n");
+  } else if (msg.method === "tools/list") {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: "2.0", id: msg.id,
+      result: { tools: [{
+        name: "browser_navigate",
+        description: "fake navigate",
+        inputSchema: { type: "object" }
+      }] }
+    }) + "\n");
+  }
+});
+"#;
+
+    fn write_live_fake_cli(root: &FsPath) {
+        let cli = pinned_browser_cli_path(root);
+        std::fs::create_dir_all(cli.parent().unwrap()).unwrap();
+        std::fs::write(cli, LIVE_FAKE_CLI_JS).unwrap();
+    }
+
+    fn config_user_data_dir(config: &McpServerConfig) -> Option<String> {
+        registered_user_data_dir(&config.args).map(str::to_owned)
+    }
+
+    async fn clone_config(state: &AppState, bot_id: &str) -> McpServerConfig {
+        let server_id = browser_server_id(bot_id);
+        state
+            .mcp_manager
+            .enabled_configs()
+            .await
+            .into_iter()
+            .find(|config| config.id == server_id)
+            .expect("the clone stays tracked")
     }
 
     fn profile_with_mode(id: &str, mode: ComputerMode) -> BotProfile {
@@ -1243,5 +1521,557 @@ mod browser_registration_tests {
         assert_eq!(resp.mode, BotDeleteMode::Complete);
         assert!(!bot_computer_dir(&h.root, &bot.id).exists());
         assert!(!browser_profile_dir(&h.root, &bot.id).exists());
+    }
+
+    #[tokio::test]
+    async fn real_profile_live_dir_registers_clone_on_the_real_path() {
+        let _lock_guard = real_profile_env_lock().lock().await;
+        let h = harness().await;
+        write_fake_cli(&h.root);
+        let real_dir = h.root.join("simulated-chrome-user-data");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let _chrome_env = ChromeUserDataDirGuard::set_to(&real_dir);
+
+        // Through the handler: the background ensure pass must wire the
+        // bot's `Real` profile kind into the registration.
+        let (_, Json(bot)) = create_bot(
+            State(h.state.clone()),
+            Json(create_request(
+                "Real Profile Bot",
+                Some(computer_config_with_profile(
+                    ComputerMode::Browser,
+                    BrowserProfileKind::Real,
+                )),
+            )),
+        )
+        .await
+        .unwrap();
+        let stored = wait_for_clone_allowlist(&h.state, &bot.id).await;
+        let config = clone_config(&h.state, &bot.id).await;
+        // `_chrome_env` restores the variable on drop, at the end of this
+        // test — after every assertion below.
+
+        let server_id = browser_server_id(&bot.id);
+        assert_eq!(stored.computer.mcp_servers, vec![server_id]);
+        assert!(
+            config
+                .args
+                .iter()
+                .any(|arg| arg == &format!("--user-data-dir={}", real_dir.display())),
+            "a Real clone must drive the user's dir, args: {:?}",
+            config.args
+        );
+        assert!(
+            !browser_profile_dir(&h.root, &bot.id).exists(),
+            "no isolated profile dir for a Real bot"
+        );
+        assert!(browser_output_dir(&h.root, &bot.id).is_dir());
+    }
+
+    #[tokio::test]
+    async fn real_profile_missing_fails_closed_without_a_clone() {
+        let _lock_guard = real_profile_env_lock().lock().await;
+        let h = harness().await;
+        write_fake_cli(&h.root);
+        let missing_dir = h.root.join("no-chrome-here");
+        let _chrome_env = ChromeUserDataDirGuard::set_to(&missing_dir);
+
+        let bot = h
+            .state
+            .bot_manager
+            .create_bot(create_request(
+                "Real Missing Bot",
+                Some(computer_config_with_profile(
+                    ComputerMode::Browser,
+                    BrowserProfileKind::Real,
+                )),
+            ))
+            .await
+            .unwrap();
+
+        let ensured = ensure_browser_clone_for_bot(&h.state, &bot.id).await;
+        // The honest one-line reason behind the refusal (the handler WARNs it).
+        let outcome = ensure_browser_clone_for(
+            &h.state.mcp_manager,
+            &bot.id,
+            &h.root,
+            BrowserProfileKind::Real,
+        )
+        .await;
+        // `_chrome_env` restores the variable on drop, at the end of this
+        // test — after every assertion below.
+
+        assert!(
+            ensured.is_none(),
+            "a missing real profile must not ensure a clone"
+        );
+        let BrowserCloneOutcome::MissingCli { reason } = &outcome else {
+            panic!("a missing real profile must fail closed, got {outcome:?}");
+        };
+        assert!(reason.contains("not found"), "{reason}");
+        assert!(outcome.server_id().is_none(), "no id may be allowlisted");
+        let server_id = browser_server_id(&bot.id);
+        assert!(
+            h.state.mcp_manager.get_server(&server_id).await.is_none(),
+            "fail-closed: nothing registered"
+        );
+        let stored = h.state.bot_manager.get_bot(&bot.id).await.unwrap().unwrap();
+        assert!(
+            stored.computer.mcp_servers.is_empty(),
+            "fail-closed: no allowlist entry without a clone"
+        );
+        assert!(
+            !browser_profile_dir(&h.root, &bot.id).exists(),
+            "never degrade to an isolated dir"
+        );
+        assert!(
+            !missing_dir.exists(),
+            "the daemon must not create the user's profile dir"
+        );
+    }
+
+    #[tokio::test]
+    async fn isolated_profile_keeps_the_per_bot_user_data_dir() {
+        let h = harness().await;
+        write_fake_cli(&h.root);
+        let bot = h
+            .state
+            .bot_manager
+            .create_bot(create_request(
+                "Isolated Bot",
+                Some(computer_config(ComputerMode::Browser)),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(bot.computer.browser_profile, BrowserProfileKind::Isolated);
+
+        let ensured = ensure_browser_clone_for_bot(&h.state, &bot.id)
+            .await
+            .expect("isolated clone registered");
+        let server_id = browser_server_id(&bot.id);
+        assert_eq!(ensured.computer.mcp_servers, vec![server_id]);
+
+        let config = clone_config(&h.state, &bot.id).await;
+        assert_eq!(config.command, "node");
+        assert_eq!(
+            config.args.len(),
+            5,
+            "the isolated template is unchanged: {:?}",
+            config.args
+        );
+        assert!(config.args.iter().any(|arg| arg == "--browser=chrome"));
+        assert!(config.args.iter().any(|arg| arg
+            == &format!(
+                "--user-data-dir={}",
+                browser_profile_dir(&h.root, &bot.id).display()
+            )));
+        assert!(browser_profile_dir(&h.root, &bot.id).is_dir());
+    }
+
+    #[tokio::test]
+    async fn revive_carries_the_real_profile_kind() {
+        let _lock_guard = real_profile_env_lock().lock().await;
+        let h = harness().await;
+        write_fake_cli(&h.root);
+        let real_dir = h.root.join("simulated-chrome-user-data");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let _chrome_env = ChromeUserDataDirGuard::set_to(&real_dir);
+
+        let bot = h
+            .state
+            .bot_manager
+            .create_bot(create_request(
+                "Real Revive Bot",
+                Some(computer_config_with_profile(
+                    ComputerMode::Browser,
+                    BrowserProfileKind::Real,
+                )),
+            ))
+            .await
+            .unwrap();
+        let server_id = browser_server_id(&bot.id);
+        // A clone left dead by a crashed process (same setup as the isolated
+        // revive test), but this bot's profile kind is `Real`.
+        let dead = McpServerConfig {
+            id: server_id.clone(),
+            name: "dead clone".into(),
+            command: "kumo-mcp-test-no-such-binary".into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            enabled: true,
+        };
+        let summary = h.state.mcp_manager.add_or_update_server(dead).await;
+        assert_eq!(summary.status, McpServerStatus::Error);
+
+        let ensured = ensure_browser_clone_for_bot(&h.state, &bot.id)
+            .await
+            .expect("dead real clone revived");
+        let config = clone_config(&h.state, &bot.id).await;
+        // `_chrome_env` restores the variable on drop, at the end of this
+        // test — after every assertion below.
+
+        assert_eq!(ensured.computer.mcp_servers, vec![server_id.clone()]);
+        assert_eq!(config.command, "node");
+        assert!(
+            config
+                .args
+                .iter()
+                .any(|arg| arg == &format!("--user-data-dir={}", real_dir.display())),
+            "revival must keep the real dir, args: {:?}",
+            config.args
+        );
+        assert!(
+            !browser_profile_dir(&h.root, &bot.id).exists(),
+            "revival must not fall back to an isolated dir"
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_delete_of_a_real_bot_never_touches_the_users_chrome_dir() {
+        let _lock_guard = real_profile_env_lock().lock().await;
+        let h = harness().await;
+        write_fake_cli(&h.root);
+        let real_dir = h.root.join("simulated-chrome-user-data");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let sentinel = real_dir.join("Local State");
+        std::fs::write(&sentinel, "user-profile-marker").unwrap();
+        // The env stays set through the delete and its assertions below
+        // (the guard only restores it on drop at the end of this test), so
+        // a delete path that resolved and removed the env-provided dir
+        // would actually destroy the sentinel this test guards.
+        let _chrome_env = ChromeUserDataDirGuard::set_to(&real_dir);
+
+        let bot = h
+            .state
+            .bot_manager
+            .create_bot(create_request(
+                "Real Delete Bot",
+                Some(computer_config_with_profile(
+                    ComputerMode::Browser,
+                    BrowserProfileKind::Real,
+                )),
+            ))
+            .await
+            .unwrap();
+        ensure_browser_clone_for_bot(&h.state, &bot.id)
+            .await
+            .expect("real clone registered");
+        // NOTE: no env removal here — `_chrome_env` is still set for the
+        // delete below, by design (see guard comment above).
+        let server_id = browser_server_id(&bot.id);
+        assert!(h.state.mcp_manager.get_server(&server_id).await.is_some());
+        assert!(
+            browser_output_dir(&h.root, &bot.id).is_dir(),
+            "the per-bot output dir lives under <home>/computer/<bot_id>"
+        );
+
+        let Json(resp) = delete_bot(
+            State(h.state.clone()),
+            Path(bot.id.clone()),
+            Json(DeleteBotRequest {
+                mode: BotDeleteMode::Complete,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.mode, BotDeleteMode::Complete);
+
+        assert!(h.state.mcp_manager.get_server(&server_id).await.is_none());
+        assert!(
+            !bot_computer_dir(&h.root, &bot.id).exists(),
+            "only <home>/computer/<bot_id> is removed"
+        );
+        assert!(
+            real_dir.is_dir(),
+            "the user's Chrome dir survives a complete delete"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&sentinel).unwrap(),
+            "user-profile-marker",
+            "the user's profile files are untouched"
+        );
+    }
+
+    #[test]
+    fn clone_profile_mismatch_detects_both_directions_and_a_missing_arg() {
+        let isolated = FsPath::new("home")
+            .join("computer")
+            .join("bot_x")
+            .join("browser-profile");
+        let real = FsPath::new("home").join("chrome-user-data");
+        let isolated_str = isolated.display().to_string();
+        let real_str = real.display().to_string();
+
+        assert_eq!(
+            registered_user_data_dir(&[
+                "cli.js".to_string(),
+                format!("--user-data-dir={isolated_str}"),
+            ]),
+            Some(isolated_str.as_str())
+        );
+        assert!(!clone_profile_mismatch(Some(&isolated_str), &isolated));
+        assert!(
+            clone_profile_mismatch(Some(&real_str), &isolated),
+            "Real -> Isolated switch must be detected"
+        );
+        assert!(
+            clone_profile_mismatch(Some(&isolated_str), &real),
+            "Isolated -> Real switch must be detected"
+        );
+        assert!(
+            clone_profile_mismatch(None, &isolated),
+            "a tracked config without the arg never matches"
+        );
+    }
+
+    #[tokio::test]
+    async fn profile_switch_isolated_to_real_reregisters_a_live_clone_on_the_real_dir() {
+        let _lock_guard = real_profile_env_lock().lock().await;
+        let h = harness().await;
+        write_live_fake_cli(&h.root);
+        let real_dir = h.root.join("simulated-chrome-user-data");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let _chrome_env = ChromeUserDataDirGuard::set_to(&real_dir);
+
+        let bot = h
+            .state
+            .bot_manager
+            .create_bot(create_request(
+                "Switch To Real Bot",
+                Some(computer_config(ComputerMode::Browser)),
+            ))
+            .await
+            .unwrap();
+        let server_id = browser_server_id(&bot.id);
+        let ensured = ensure_browser_clone_for_bot(&h.state, &bot.id)
+            .await
+            .expect("isolated clone registered");
+        assert_eq!(ensured.computer.mcp_servers, vec![server_id.clone()]);
+        let summary = h
+            .state
+            .mcp_manager
+            .get_server(&server_id)
+            .await
+            .expect("clone tracked");
+        assert_eq!(
+            summary.status,
+            McpServerStatus::Connected,
+            "the live-clone fake handshake must connect: {:?}",
+            summary.error_message
+        );
+        let config = clone_config(&h.state, &bot.id).await;
+        assert_eq!(
+            config_user_data_dir(&config).as_deref(),
+            Some(
+                browser_profile_dir(&h.root, &bot.id)
+                    .display()
+                    .to_string()
+                    .as_str()
+            )
+        );
+
+        // Switch the persisted profile kind, as a UI update would (the
+        // rendered config carries the existing allowlist entry).
+        let stored = h.state.bot_manager.get_bot(&bot.id).await.unwrap().unwrap();
+        let mut computer = stored.computer.clone();
+        computer.browser_profile = BrowserProfileKind::Real;
+        h.state
+            .bot_manager
+            .update_bot(
+                &bot.id,
+                UpdateBotRequest {
+                    computer: Some(computer),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .expect("bot updated");
+
+        let ensured = ensure_browser_clone_for_bot(&h.state, &bot.id)
+            .await
+            .expect("switched clone re-registered");
+        assert_eq!(ensured.computer.mcp_servers, vec![server_id.clone()]);
+        let config = clone_config(&h.state, &bot.id).await;
+        assert_eq!(
+            config_user_data_dir(&config).as_deref(),
+            Some(real_dir.display().to_string().as_str()),
+            "the live clone must be replaced onto the real dir, args: {:?}",
+            config.args
+        );
+        assert_eq!(
+            h.state.mcp_manager.list_servers().await.len(),
+            1,
+            "replacement keeps exactly one tracked clone"
+        );
+        let summary = h
+            .state
+            .mcp_manager
+            .get_server(&server_id)
+            .await
+            .expect("clone stays tracked");
+        assert_eq!(summary.status, McpServerStatus::Connected);
+
+        h.state.mcp_manager.remove_server(&server_id).await;
+    }
+
+    #[tokio::test]
+    async fn profile_switch_real_to_isolated_reregisters_a_live_clone_on_the_isolated_dir() {
+        let _lock_guard = real_profile_env_lock().lock().await;
+        let h = harness().await;
+        write_live_fake_cli(&h.root);
+        let real_dir = h.root.join("simulated-chrome-user-data");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let _chrome_env = ChromeUserDataDirGuard::set_to(&real_dir);
+
+        let bot = h
+            .state
+            .bot_manager
+            .create_bot(create_request(
+                "Switch To Isolated Bot",
+                Some(computer_config_with_profile(
+                    ComputerMode::Browser,
+                    BrowserProfileKind::Real,
+                )),
+            ))
+            .await
+            .unwrap();
+        let server_id = browser_server_id(&bot.id);
+        let ensured = ensure_browser_clone_for_bot(&h.state, &bot.id)
+            .await
+            .expect("real clone registered");
+        assert_eq!(ensured.computer.mcp_servers, vec![server_id.clone()]);
+        let summary = h
+            .state
+            .mcp_manager
+            .get_server(&server_id)
+            .await
+            .expect("clone tracked");
+        assert_eq!(
+            summary.status,
+            McpServerStatus::Connected,
+            "the live-clone fake handshake must connect: {:?}",
+            summary.error_message
+        );
+        let config = clone_config(&h.state, &bot.id).await;
+        assert_eq!(
+            config_user_data_dir(&config).as_deref(),
+            Some(real_dir.display().to_string().as_str())
+        );
+
+        // Switch back to the isolated profile (allowlist carried along).
+        let stored = h.state.bot_manager.get_bot(&bot.id).await.unwrap().unwrap();
+        let mut computer = stored.computer.clone();
+        computer.browser_profile = BrowserProfileKind::Isolated;
+        h.state
+            .bot_manager
+            .update_bot(
+                &bot.id,
+                UpdateBotRequest {
+                    computer: Some(computer),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()
+            .expect("bot updated");
+
+        let ensured = ensure_browser_clone_for_bot(&h.state, &bot.id)
+            .await
+            .expect("switched clone re-registered");
+        assert_eq!(ensured.computer.mcp_servers, vec![server_id.clone()]);
+        let config = clone_config(&h.state, &bot.id).await;
+        assert_eq!(
+            config_user_data_dir(&config).as_deref(),
+            Some(
+                browser_profile_dir(&h.root, &bot.id)
+                    .display()
+                    .to_string()
+                    .as_str()
+            ),
+            "the live clone must be replaced onto the isolated dir, args: {:?}",
+            config.args
+        );
+        assert!(browser_profile_dir(&h.root, &bot.id).is_dir());
+        assert_eq!(
+            h.state.mcp_manager.list_servers().await.len(),
+            1,
+            "replacement keeps exactly one tracked clone"
+        );
+        let summary = h
+            .state
+            .mcp_manager
+            .get_server(&server_id)
+            .await
+            .expect("clone stays tracked");
+        assert_eq!(summary.status, McpServerStatus::Connected);
+
+        h.state.mcp_manager.remove_server(&server_id).await;
+    }
+
+    #[tokio::test]
+    async fn revive_with_a_missing_real_profile_is_refused_and_never_allowlisted() {
+        let _lock_guard = real_profile_env_lock().lock().await;
+        let h = harness().await;
+        write_fake_cli(&h.root);
+        let missing_dir = h.root.join("no-chrome-here");
+        let _chrome_env = ChromeUserDataDirGuard::set_to(&missing_dir);
+
+        let bot = h
+            .state
+            .bot_manager
+            .create_bot(create_request(
+                "Real Revive Refused Bot",
+                Some(computer_config_with_profile(
+                    ComputerMode::Browser,
+                    BrowserProfileKind::Real,
+                )),
+            ))
+            .await
+            .unwrap();
+        let server_id = browser_server_id(&bot.id);
+        // A dead clone left tracked by a crashed process, never allowlisted.
+        let dead = McpServerConfig {
+            id: server_id.clone(),
+            name: "dead clone".into(),
+            command: "kumo-mcp-test-no-such-binary".into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            enabled: true,
+        };
+        let summary = h.state.mcp_manager.add_or_update_server(dead).await;
+        assert_eq!(summary.status, McpServerStatus::Error);
+
+        // Direct revive against the missing real dir: refused (`false`).
+        let revived = revive_browser_clone(
+            &h.state,
+            &bot.id,
+            &h.root,
+            &server_id,
+            BrowserProfileKind::Real,
+        )
+        .await;
+        assert!(!revived, "a missing real profile must refuse revival");
+
+        // The ensure pass likewise stops at the profile-resolution gate
+        // (`MissingCli` in `ensure_browser_clone_for`, which resolves the
+        // profile before checking for a tracked clone), so it never
+        // reaches the revive path here; it ensures nothing and adds no
+        // allowlist entry either.
+        let ensured = ensure_browser_clone_for_bot(&h.state, &bot.id).await;
+        assert!(ensured.is_none(), "refused revival must not ensure");
+        let stored = h.state.bot_manager.get_bot(&bot.id).await.unwrap().unwrap();
+        assert!(
+            stored.computer.mcp_servers.is_empty(),
+            "no allowlist entry without a successful (re)registration"
+        );
+        // The early refusals wrote nothing, so the old dead config is
+        // still the tracked one.
+        let config = clone_config(&h.state, &bot.id).await;
+        assert_eq!(config.command, "kumo-mcp-test-no-such-binary");
+        assert!(
+            !browser_profile_dir(&h.root, &bot.id).exists(),
+            "never degrade to an isolated dir"
+        );
     }
 }

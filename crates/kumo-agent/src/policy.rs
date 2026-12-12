@@ -2,9 +2,55 @@
 //! approval-status mapping.
 
 use super::{AgentError, AgentLoop, AgentResult, TurnContext};
-use kumo_proto::{ApprovalKind, ApprovalStatus, EventKind};
+use kumo_proto::{
+    is_computer_surface_server, mcp_server_id_from_tool_name, ApprovalKind, ApprovalStatus,
+    BrowserProfileKind, ComputerPermissionLevel, EventKind,
+};
 use kumo_security::{pattern_matches, policy_candidate, ToolPolicyIdentity};
 use tokio::sync::broadcast;
+
+/// Gate verdict for one MCP tool call under a bot's computer permission level.
+///
+/// `ComputerPermissionLevel` is documented in `kumo-proto` as how readily a
+/// bot must ask before a computer action, and `Rahat` is the default level:
+/// it means the bot works without asking, so a computer-surface call is
+/// auto-allowed (and audited by the caller). Every other level (`Sor`,
+/// `Siki`) asks first. There is deliberately no read-only exemption: no
+/// tool-risk classification exists in the proto contracts, and inventing
+/// one here would let a misclassified mutating tool through ungated, so
+/// reads such as `browser_snapshot` prompt at `Sor`/`Siki` too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ComputerActionGate {
+    /// Not an attributable computer-surface call (general MCP server or a
+    /// name the strict parser cannot attribute). The forbidden/allowlist
+    /// gate owns unattributable surface-claiming names before this runs;
+    /// general servers are never gated here.
+    NotComputerSurface,
+    /// `Rahat`: run without prompting; the caller records an audit line.
+    AutoAllowAudited,
+    /// `Sor`/`Siki`: a `ComputerAction` approval must be granted first.
+    RequireApproval,
+}
+
+/// The [`ComputerActionGate`] verdict for `tool_name` (an exposed MCP name,
+/// `mcp__<server_id>__<tool>`) at `level`.
+pub(crate) fn computer_action_gate(
+    level: ComputerPermissionLevel,
+    tool_name: &str,
+) -> ComputerActionGate {
+    let Some(server_id) = mcp_server_id_from_tool_name(tool_name) else {
+        return ComputerActionGate::NotComputerSurface;
+    };
+    if !is_computer_surface_server(server_id) {
+        return ComputerActionGate::NotComputerSurface;
+    }
+    match level {
+        ComputerPermissionLevel::Rahat => ComputerActionGate::AutoAllowAudited,
+        ComputerPermissionLevel::Sor | ComputerPermissionLevel::Siki => {
+            ComputerActionGate::RequireApproval
+        }
+    }
+}
 
 impl AgentLoop {
     /// Records a durable "allow always" policy so the same action stops prompting.
@@ -95,6 +141,72 @@ impl AgentLoop {
             .await
     }
 
+    /// The computer-action gate for one exposed MCP tool call.
+    ///
+    /// General-purpose servers pass through untouched. At `Rahat` the call
+    /// is auto-allowed and one structured audit line is recorded (the
+    /// `tracing` decision record: bot, server, tool, level, decision,
+    /// profile kind). At
+    /// `Sor`/`Siki` a `ComputerAction` approval is requested first; a denial
+    /// or expiry comes back as the single-line rejection text from
+    /// [`map_approval_status`] and the caller must not dispatch the call.
+    ///
+    /// `ComputerAction` is a hard no-grant class: the identity derived in
+    /// [`Self::require_tool_approval`] is always `None` for this kind and
+    /// stored policies are never consulted, so an "always" decision can
+    /// never skip a later prompt (the server handler enforces the same
+    /// rule a second time).
+    pub(crate) async fn require_computer_action_approval(
+        &self,
+        ctx: &TurnContext,
+        tool_name: &str,
+        args: serde_json::Value,
+    ) -> AgentResult<Result<(), String>> {
+        let level = ctx.bot.computer.permission_level;
+        let server_id = mcp_server_id_from_tool_name(tool_name);
+        match computer_action_gate(level, tool_name) {
+            ComputerActionGate::NotComputerSurface => Ok(Ok(())),
+            ComputerActionGate::AutoAllowAudited => {
+                // Tracing-only audit record (no DB row; durable decision
+                // log is a later-phase decision). `profile_kind` rides
+                // along so a Real-profile auto-allow stays distinguishable
+                // from an Isolated one in the log alone.
+                tracing::info!(
+                    bot_id = %ctx.bot.id,
+                    server_id = server_id.unwrap_or_default(),
+                    tool_name,
+                    permission_level = "rahat",
+                    decision = "auto_allow",
+                    profile_kind = match ctx.bot.computer.browser_profile {
+                        BrowserProfileKind::Real => "real",
+                        BrowserProfileKind::Isolated => "isolated",
+                    },
+                    "computer action auto-allowed at Rahat permission level (audit)"
+                );
+                Ok(Ok(()))
+            }
+            ComputerActionGate::RequireApproval => {
+                // `server_id` is `Some` here by construction of the verdict.
+                let server_id = server_id.unwrap_or_default();
+                let payload = serde_json::json!({
+                    "tool": tool_name,
+                    "server": server_id,
+                    "arguments": args,
+                });
+                self.require_tool_approval(
+                    ctx,
+                    tool_name,
+                    ApprovalKind::ComputerAction,
+                    format!(
+                        "Computer action '{tool_name}' on computer-surface server '{server_id}'"
+                    ),
+                    payload,
+                )
+                .await
+            }
+        }
+    }
+
     async fn await_tool_approval(
         &self,
         ctx: &TurnContext,
@@ -169,7 +281,16 @@ fn map_approval_status(status: ApprovalStatus, approval_id: &str) -> Result<(), 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::AgentConfig;
+    use kumo_proto::{
+        BotRole, ComputerConfig, ComputerMode, CreateBotRequest, DecideApprovalRequest,
+        ProviderKind, ToolCallDto,
+    };
     use serde_json::json;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     fn shell_candidate(command: &str) -> String {
         format!("\u{0}{command}")
@@ -347,5 +468,476 @@ mod tests {
             Some(identity.candidate()),
             &shell_candidate("cargo build")
         ));
+    }
+
+    #[test]
+    fn computer_action_gate_decides_by_surface_and_level() {
+        let navigate = "mcp__browser-b1__browser_navigate";
+        // Rahat (the default level) auto-allows, for writes and reads alike.
+        for name in [navigate, "mcp__browser-b1__browser_snapshot"] {
+            assert_eq!(
+                computer_action_gate(ComputerPermissionLevel::Rahat, name),
+                ComputerActionGate::AutoAllowAudited,
+                "{name} at Rahat"
+            );
+        }
+        // Sor and Siki ask first — including read tools such as
+        // `browser_snapshot`: no read-only classification exists in the
+        // proto contract, so none is invented here.
+        for level in [ComputerPermissionLevel::Sor, ComputerPermissionLevel::Siki] {
+            for name in [
+                navigate,
+                "mcp__browser-b1__browser_snapshot",
+                "mcp__computer-y__computer_click",
+            ] {
+                assert_eq!(
+                    computer_action_gate(level, name),
+                    ComputerActionGate::RequireApproval,
+                    "{name} at {level:?}"
+                );
+            }
+        }
+        // General-purpose servers are never gated at any level, and a name
+        // the strict parser cannot attribute is left to the
+        // forbidden/allowlist gate that runs before this one.
+        for level in [
+            ComputerPermissionLevel::Rahat,
+            ComputerPermissionLevel::Sor,
+            ComputerPermissionLevel::Siki,
+        ] {
+            assert_eq!(
+                computer_action_gate(level, "mcp__github__create_issue"),
+                ComputerActionGate::NotComputerSurface,
+                "github at {level:?}"
+            );
+            assert_eq!(
+                computer_action_gate(level, "mcp__browser-a__evil__navigate"),
+                ComputerActionGate::NotComputerSurface,
+                "unattributable names belong to the earlier gate"
+            );
+            assert_eq!(
+                computer_action_gate(level, "fs_read"),
+                ComputerActionGate::NotComputerSurface
+            );
+        }
+    }
+
+    struct RecordingTools {
+        calls: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl kumo_provider::ExternalToolProvider for RecordingTools {
+        async fn list_tools(&self) -> Vec<kumo_provider::ChatToolDef> {
+            Vec::new()
+        }
+
+        async fn call_tool(&self, name: &str, _args: serde_json::Value) -> anyhow::Result<String> {
+            self.calls.lock().unwrap().push(name.to_string());
+            Ok(format!("surface:{name}"))
+        }
+    }
+
+    struct ComputerGateEnv {
+        dir: PathBuf,
+        gate: kumo_security::ApprovalGate,
+        agent: AgentLoop,
+        bot: kumo_proto::BotProfile,
+        prompted: Arc<AtomicUsize>,
+        approver: tokio::task::JoinHandle<()>,
+    }
+
+    impl ComputerGateEnv {
+        async fn new(label: &str, approve: Arc<AtomicBool>) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "kumo_agent_computer_gate_{label}_{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let workspace = dir.join("workspace");
+            std::fs::create_dir_all(&workspace).unwrap();
+            std::fs::create_dir_all(dir.join("plugins")).unwrap();
+
+            let db = kumo_store::Db::open_in_memory().unwrap();
+            let vault =
+                kumo_security::Vault::open(dir.join("vault.json"), Some("test-key")).unwrap();
+            let (event_tx, _) = broadcast::channel::<kumo_proto::EventEnvelope>(128);
+            let gate = kumo_security::ApprovalGate::with_broadcaster(db.clone(), event_tx.clone());
+            let plugins = kumo_hooks::PluginManager::new(
+                dir.join("plugins"),
+                db.clone(),
+                vault.clone(),
+                gate.clone(),
+                event_tx.clone(),
+            );
+            let memory = kumo_memory::MemoryEngine::new(
+                db.clone(),
+                plugins.clone(),
+                event_tx.clone(),
+                kumo_memory::MemoryConfig::default(),
+            );
+            let bots = kumo_bots::BotManager::new(db.clone(), event_tx.clone());
+            let bot = bots
+                .create_bot(CreateBotRequest {
+                    name: "Gate Bot".into(),
+                    role: Some(BotRole::Primary),
+                    provider: ProviderKind::OpenAiCompat,
+                    model: "test-model".into(),
+                    base_url: Some("http://localhost:11434/v1".into()),
+                    provider_config: None,
+                    system_prompt: "test".into(),
+                    is_primary: Some(true),
+                    enabled_plugins: Some(Vec::new()),
+                    max_delegation_depth: Some(3),
+                    appearance: None,
+                    computer: None,
+                })
+                .await
+                .unwrap();
+
+            let agent = AgentLoop::new(
+                db,
+                vault,
+                gate.clone(),
+                plugins,
+                memory,
+                bots,
+                event_tx.clone(),
+                workspace,
+                AgentConfig {
+                    approval_wait_timeout: Duration::from_secs(10),
+                    ..Default::default()
+                },
+            );
+
+            let prompted = Arc::new(AtomicUsize::new(0));
+            let mut rx = event_tx.subscribe();
+            let approver_gate = gate.clone();
+            let approver_prompted = prompted.clone();
+            let approver = tokio::spawn(async move {
+                while let Ok(env) = rx.recv().await {
+                    if let EventKind::ApprovalRequested { approval } = env.kind {
+                        if approval.kind == ApprovalKind::ComputerAction {
+                            approver_prompted.fetch_add(1, Ordering::SeqCst);
+                            let _ = approver_gate
+                                .decide(
+                                    &approval.id,
+                                    DecideApprovalRequest {
+                                        decision: if approve.load(Ordering::SeqCst) {
+                                            kumo_proto::ApprovalDecision::Approve
+                                        } else {
+                                            kumo_proto::ApprovalDecision::Deny
+                                        },
+                                        decided_by: "tester".into(),
+                                        reason: None,
+                                        always: false,
+                                    },
+                                )
+                                .await;
+                        }
+                    }
+                }
+            });
+
+            Self {
+                dir,
+                gate,
+                agent,
+                bot,
+                prompted,
+                approver,
+            }
+        }
+
+        fn ctx(&self, level: ComputerPermissionLevel) -> TurnContext {
+            let mut bot = self.bot.clone();
+            bot.computer = ComputerConfig {
+                mode: ComputerMode::Browser,
+                permission_level: level,
+                mcp_servers: vec!["browser-b1".to_string()],
+                ..Default::default()
+            };
+            TurnContext {
+                bot_id: bot.id.clone(),
+                bot,
+                turn_id: "turn_computer_gate".into(),
+                delegation_depth: 0,
+                cancel: crate::CancelToken::default(),
+                route_switches: Arc::new(Mutex::new(0)),
+            }
+        }
+
+        async fn call(&self, ctx: &TurnContext, name: &str) -> (String, bool) {
+            self.agent
+                .execute_single_tool(
+                    ctx,
+                    &ToolCallDto {
+                        id: "c1".into(),
+                        name: name.into(),
+                        arguments: json!({}),
+                    },
+                )
+                .await
+                .expect("dispatch must not fail as an agent error")
+        }
+    }
+
+    impl Drop for ComputerGateEnv {
+        fn drop(&mut self) {
+            self.approver.abort();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn computer_action_gate_prompts_at_sor_and_siki_but_not_at_rahat() {
+        let approve = Arc::new(AtomicBool::new(false));
+        let env = ComputerGateEnv::new("main", approve.clone()).await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        env.agent.set_external_tools(Arc::new(RecordingTools {
+            calls: calls.clone(),
+        }));
+
+        let navigate = "mcp__browser-b1__browser_navigate";
+        let snapshot = "mcp__browser-b1__browser_snapshot";
+
+        // (a) Sor + deny: prompted as ComputerAction, provider never called.
+        let ctx = env.ctx(ComputerPermissionLevel::Sor);
+        let (out, is_error) = env.call(&ctx, navigate).await;
+        assert!(is_error, "denied call is a tool error: {out}");
+        assert!(out.contains("denied"), "one-line denial: {out}");
+        assert!(!out.contains('\n'), "one line: {out}");
+        assert!(calls.lock().unwrap().is_empty(), "provider must not run");
+        assert_eq!(env.prompted.load(Ordering::SeqCst), 1);
+        let stored = env.gate.list(None).await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].kind, ApprovalKind::ComputerAction);
+
+        // (b) Sor + approve: the call reaches the provider.
+        approve.store(true, Ordering::SeqCst);
+        let (out, is_error) = env.call(&ctx, navigate).await;
+        assert!(!is_error, "approved call runs: {out}");
+        assert_eq!(calls.lock().unwrap().as_slice(), [navigate]);
+        assert_eq!(env.prompted.load(Ordering::SeqCst), 2);
+
+        // (f) Read tools ask too at Sor: snapshot is denied before dispatch.
+        approve.store(false, Ordering::SeqCst);
+        let (out, is_error) = env.call(&ctx, snapshot).await;
+        assert!(is_error && out.contains("denied"), "snapshot denied: {out}");
+        assert_eq!(calls.lock().unwrap().len(), 1, "snapshot must not run");
+        assert_eq!(env.prompted.load(Ordering::SeqCst), 3);
+
+        // Siki asks exactly like Sor (no invented read/write split).
+        let ctx_siki = env.ctx(ComputerPermissionLevel::Siki);
+        let (out, is_error) = env.call(&ctx_siki, navigate).await;
+        assert!(is_error && out.contains("denied"), "siki denied: {out}");
+        assert_eq!(env.prompted.load(Ordering::SeqCst), 4);
+
+        // (d) Forbidden tools are rejected before any approval is asked,
+        // even with the approver set to approve.
+        approve.store(true, Ordering::SeqCst);
+        let (out, is_error) = env
+            .call(&ctx, "mcp__browser-b1__browser_run_code_unsafe")
+            .await;
+        assert!(
+            is_error && out.contains("forbidden"),
+            "forbidden first: {out}"
+        );
+        assert_eq!(calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            env.prompted.load(Ordering::SeqCst),
+            4,
+            "a forbidden tool must never prompt"
+        );
+
+        // (e) Rahat: auto-allowed with no prompt row (the audit line's
+        // fields, including `profile_kind`, are pinned by
+        // `rahat_auto_allow_audit_line_carries_profile_kind` below).
+        approve.store(false, Ordering::SeqCst);
+        let ctx_rahat = env.ctx(ComputerPermissionLevel::Rahat);
+        let (out, is_error) = env.call(&ctx_rahat, navigate).await;
+        assert!(!is_error, "rahat auto-allows: {out}");
+        assert_eq!(calls.lock().unwrap().len(), 2);
+        assert_eq!(
+            env.prompted.load(Ordering::SeqCst),
+            4,
+            "Rahat must not create an approval"
+        );
+
+        // (f) General MCP is untouched at Sor: no prompt, provider runs.
+        let (out, is_error) = env.call(&ctx, "mcp__github__create_issue").await;
+        assert!(!is_error, "github runs ungated: {out}");
+        assert_eq!(calls.lock().unwrap().len(), 3);
+        assert_eq!(
+            env.prompted.load(Ordering::SeqCst),
+            4,
+            "general servers must not prompt"
+        );
+
+        // (g) Unattributable surface-claiming name end to end: the
+        // surface gate rejects it before dispatch — the provider never
+        // runs and no approval is asked (the pure verdict is pinned by
+        // `computer_action_gate_decides_by_surface_and_level` above and
+        // the rejection text by the `mcp_surface` unit tests).
+        let calls_before = calls.lock().unwrap().len();
+        let prompted_before = env.prompted.load(Ordering::SeqCst);
+        let (out, is_error) = env.call(&ctx, "mcp__browser-a__evil__navigate").await;
+        assert!(is_error, "unattributable name is rejected: {out}");
+        assert!(
+            out.contains("malformed"),
+            "honest malformed-name rejection: {out}"
+        );
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            calls_before,
+            "provider must not run for an unattributable name"
+        );
+        assert_eq!(
+            env.prompted.load(Ordering::SeqCst),
+            prompted_before,
+            "an unattributable name must never prompt"
+        );
+    }
+
+    /// `Visit` sink collecting every recorded field as `name=value` —
+    /// the same capture shape as `kumo-mcp`'s `resolution` tests.
+    struct CaptureVisitor(Vec<String>);
+
+    impl tracing::field::Visit for CaptureVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push(format!("{}={value:?}", field.name()));
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.push(format!("{}={value}", field.name()));
+        }
+    }
+
+    /// Minimal subscriber capturing every event, for audit-line assertions
+    /// without a `tracing-subscriber` dependency or process-env mutation.
+    struct CaptureSubscriber(Arc<Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for CaptureSubscriber {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = CaptureVisitor(Vec::new());
+            event.record(&mut visitor);
+            if let Ok(mut events) = self.0.lock() {
+                events.extend(visitor.0);
+            }
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[tokio::test]
+    async fn rahat_auto_allow_audit_line_carries_profile_kind() {
+        let approve = Arc::new(AtomicBool::new(false));
+        let env = ComputerGateEnv::new("audit", approve).await;
+        let navigate = "mcp__browser-b1__browser_navigate";
+        let mut ctx = env.ctx(ComputerPermissionLevel::Rahat);
+        ctx.bot.computer.browser_profile = BrowserProfileKind::Real;
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let guard = tracing::subscriber::set_default(CaptureSubscriber(events.clone()));
+        let result = env
+            .agent
+            .require_computer_action_approval(&ctx, navigate, json!({}))
+            .await;
+        drop(guard);
+
+        assert!(
+            matches!(result, Ok(Ok(()))),
+            "Rahat auto-allows: {result:?}"
+        );
+        let captured = events.lock().unwrap().clone();
+        let joined = captured.join(" ");
+        for expected in [
+            ctx.bot.id.as_str(),
+            "server_id=browser-b1",
+            "tool_name=mcp__browser-b1__browser_navigate",
+            "permission_level=rahat",
+            "decision=auto_allow",
+            "profile_kind=real",
+        ] {
+            assert!(
+                joined.contains(expected),
+                "audit capture must contain {expected:?}: {captured:?}"
+            );
+        }
+        assert_eq!(
+            env.prompted.load(Ordering::SeqCst),
+            0,
+            "the audited auto-allow must not create an approval"
+        );
+    }
+
+    #[tokio::test]
+    async fn seeded_stored_policy_never_skips_the_computer_action_prompt() {
+        let approve = Arc::new(AtomicBool::new(true));
+        let env = ComputerGateEnv::new("seeded_policy", approve.clone()).await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        env.agent.set_external_tools(Arc::new(RecordingTools {
+            calls: calls.clone(),
+        }));
+
+        let navigate = "mcp__browser-b1__browser_navigate";
+        let ctx = env.ctx(ComputerPermissionLevel::Sor);
+
+        // Seed a patternless (permits-everything) durable policy for the
+        // exact tool. First prove the seed is live — the same candidate
+        // the manual-policy consult would use (`policy_candidate` of the
+        // computer payload is empty) — so a skip would be visible if the
+        // ComputerAction exclusion at the gate regressed.
+        env.agent
+            .set_tool_policy(Some(&ctx.bot.id), navigate, "always", None)
+            .await
+            .unwrap();
+        assert!(
+            env.agent.tool_policy_allows(&ctx, navigate, "").await,
+            "seeded patternless policy must be live for this bot/tool"
+        );
+
+        // Approved at the gate: the call still prompts (prompted=1) and
+        // only then reaches the provider.
+        let (out, is_error) = env.call(&ctx, navigate).await;
+        assert!(!is_error, "approved call runs: {out}");
+        assert_eq!(calls.lock().unwrap().as_slice(), [navigate]);
+        assert_eq!(
+            env.prompted.load(Ordering::SeqCst),
+            1,
+            "a stored policy must not skip the first prompt"
+        );
+
+        // Second identical call asks again — an "always" outcome on the
+        // first can never skip a later ComputerAction prompt.
+        approve.store(false, Ordering::SeqCst);
+        let (out, is_error) = env.call(&ctx, navigate).await;
+        assert!(
+            is_error && out.contains("denied"),
+            "second call denied: {out}"
+        );
+        assert_eq!(
+            env.prompted.load(Ordering::SeqCst),
+            2,
+            "every ComputerAction call re-asks despite the seeded policy"
+        );
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "the denied second call must not reach the provider"
+        );
     }
 }

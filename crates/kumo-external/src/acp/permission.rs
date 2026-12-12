@@ -3,7 +3,10 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
-use kumo_proto::{ApprovalKind, ApprovalStatus};
+use kumo_proto::{
+    is_computer_surface_server, mcp_server_id_from_tool_name, mcp_surface_claim_from_tool_name,
+    ApprovalKind, ApprovalStatus,
+};
 use serde_json::{json, Value};
 use tokio::sync::Notify;
 
@@ -170,6 +173,20 @@ pub(super) async fn handle_permission_request(
     // explicit-none at the gate.
     let policy_tool = policy_tool_name(tool_call, kind_str);
 
+    // Computer-surface requests are explicit-none here too, and stricter:
+    // the session grant cache must never cover them, so every such action
+    // is re-asked at the gate (never auto-allowed from an earlier click in
+    // this session) and raised as a `ComputerAction`, the hard no-grant
+    // kind. ACP carries no trusted server identity, so detection reads the
+    // tool-name fields and title tokens; a false positive only costs a
+    // re-prompt, never a skipped one.
+    let computer_surface = is_computer_surface_permission(tool_call, &title, &policy_tool);
+    let approval_kind = if computer_surface {
+        ApprovalKind::ComputerAction
+    } else {
+        approval_kind
+    };
+
     let Some(ctx) = perm_ctx else {
         if let Some(tx) = &event_tx {
             let _ = tx
@@ -179,19 +196,22 @@ pub(super) async fn handle_permission_request(
                 })
                 .await;
         }
-        return choose_permission_outcome(&options, false, false);
+        return choose_permission_outcome(&options, false, false, computer_surface);
     };
 
     // Fast path: this exact action (bot + ACP session + kind + title) was
     // already allowed in this process, so the gate is skipped entirely (no
-    // ApprovalNeeded event, no prompt, no DB write).
+    // ApprovalNeeded event, no prompt, no DB write). Computer-surface
+    // requests never take this path (`computer_surface` above): each one
+    // is asked again.
     let grant_key = session_grant_key(&ctx.bot_id, &session_id, &policy_tool, &title);
-    if session_allow_cache()
-        .lock()
-        .map(|cache| cache.contains(&grant_key))
-        .unwrap_or(false)
+    if !computer_surface
+        && session_allow_cache()
+            .lock()
+            .map(|cache| cache.contains(&grant_key))
+            .unwrap_or(false)
     {
-        return choose_permission_outcome(&options, true, true);
+        return choose_permission_outcome(&options, true, true, false);
     }
 
     if let Some(tx) = &event_tx {
@@ -203,12 +223,26 @@ pub(super) async fn handle_permission_request(
             .await;
     }
 
+    // The approval card headlines a ComputerAction only from top-level
+    // `tool`/`target` payload keys (allowlisted, identifier-shaped `tool`
+    // only); the ACP params nest the name under `toolCall`, so lift an
+    // identifier-like explicit tool name to the top level here. The card
+    // itself is unchanged, and no prose title ever rides the `tool` slot.
+    let mut payload = params.clone();
+    if computer_surface {
+        if let Some(tool_name) = permission_display_tool_name(tool_call, &policy_tool, &title) {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("tool".to_string(), Value::String(tool_name));
+            }
+        }
+    }
+
     let status = request_tool_approval_and_wait(
         &ctx.approval_gate,
         Some(ctx.bot_id.clone()),
         approval_kind,
         title,
-        params.clone(),
+        payload,
         ctx.timeout,
         cancel_notify,
         // Explicit-none: the external agent controls the payload, so it can
@@ -222,13 +256,215 @@ pub(super) async fn handle_permission_request(
     // The adapter's own allow_always option is honored so it stops asking;
     // its scope is this ACP session at most, and our in-memory memory covers
     // the repeats it still raises. The database is never touched.
-    let prefer_always = approved && has_allow_always_option(&options);
-    if approved {
+    // Computer-surface actions never take the always option and are never
+    // inserted into the session cache: the next identical call asks again.
+    let prefer_always = approved && !computer_surface && has_allow_always_option(&options);
+    if approved && !computer_surface {
         if let Ok(mut cache) = session_allow_cache().lock() {
             cache.insert(grant_key);
         }
     }
-    choose_permission_outcome(&options, approved, prefer_always)
+    choose_permission_outcome(&options, approved, prefer_always, computer_surface)
+}
+
+/// Whether this permission request names a computer-surface tool.
+///
+/// ACP permission params carry no trusted server identity, so the check
+/// reads every name-shaped string the request does carry: the explicit
+/// tool-name fields, the session-cache policy identity, and the title's
+/// whitespace-separated tokens. A token counts when it is a well-formed
+/// exposed MCP name on a `browser-`/`computer-` server
+/// ([`mcp_server_id_from_tool_name`]), a malformed name still claiming such
+/// a server ([`mcp_surface_claim_from_tool_name`], fail-safe: re-ask
+/// instead of trusting the cache), a bare surface server id, or a bare
+/// `browser_*`/`computer_*` tool name. All prefix comparisons are
+/// case-insensitive (a hostile adapter may shout `BROWSER_NAVIGATE`).
+/// String leaves under `rawInput`/`content` are scanned for the same
+/// identities, and a title carrying a surface verb alone (`Navigate to…`,
+/// `Click the button`) also counts: detection only ever downgrades trust
+/// (re-prompt, `ComputerAction` kind, no cache, no `allow_always`), so a
+/// false positive costs a prompt and every rule here fails toward asking.
+///
+/// Residual limit, honestly: an adapter that labels a computer action with
+/// an innocuous name **and** title (tool `run`, title `Open the thing`, no
+/// identity anywhere in `rawInput`/`content`) is still missed. Such a
+/// request is not auto-allowed silently — it still goes through the
+/// explicit-none gate prompt on first ask — but it is raised as a generic
+/// kind, may take the session cache, and may honor `allow_always`. No
+/// title/name heuristic can prove that negative; this layer only shrinks
+/// the miss set.
+fn is_computer_surface_permission(tool_call: &Value, title: &str, policy_tool: &str) -> bool {
+    let mut candidates: Vec<&str> = vec![policy_tool, title];
+    for key in ["name", "toolName", "tool_name", "tool"] {
+        if let Some(value) = tool_call.get(key).and_then(Value::as_str) {
+            candidates.push(value);
+        }
+    }
+    if candidates
+        .iter()
+        .any(|candidate| candidate_is_computer_surface(candidate))
+    {
+        return true;
+    }
+    if title_has_surface_verb(title) {
+        return true;
+    }
+    for key in ["rawInput", "raw_input", "content"] {
+        if let Some(value) = tool_call.get(key) {
+            if value_contains_surface_identity(value, 0) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn candidate_is_computer_surface(candidate: &str) -> bool {
+    candidate.split_whitespace().any(|token| {
+        let token = token.trim_matches(|c: char| {
+            !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+        });
+        if token.is_empty() {
+            return false;
+        }
+        // Case-insensitive on purpose: the proto parsers are byte-exact, so
+        // they run on a lowercased copy — `MCP__BROWSER-B1__X` must not slip
+        // past `mcp__browser-b1__x`.
+        let lower = token.to_ascii_lowercase();
+        if let Some(server_id) = mcp_server_id_from_tool_name(&lower) {
+            if is_computer_surface_server(server_id) {
+                return true;
+            }
+        }
+        if let Some(claim) = mcp_surface_claim_from_tool_name(&lower) {
+            if is_computer_surface_server(claim) {
+                return true;
+            }
+        }
+        if is_computer_surface_server(&lower) {
+            return true;
+        }
+        // Bare tool names (`browser_navigate`, `computer_click`) — as the
+        // whole token or as any `__`-separated segment, so a bare name
+        // riding a general server prefix still counts.
+        lower.split("__").any(bare_surface_tool_prefix)
+    })
+}
+
+/// True for a bare `browser_*` / `computer_*` tool name (prefix plus at
+/// least one more character, case already folded by the caller).
+fn bare_surface_tool_prefix(segment: &str) -> bool {
+    (segment.starts_with("browser_") && segment.len() > "browser_".len())
+        || (segment.starts_with("computer_") && segment.len() > "computer_".len())
+}
+
+/// Surface verbs that, alone in a human title, mark a probable computer
+/// action. Deliberately UI-action shaped (`run`/`create`/`open` stay out:
+/// they are ordinary shell/file titles and would re-prompt everything).
+const SURFACE_TITLE_VERBS: &[&str] = &[
+    "navigate",
+    "click",
+    "type",
+    "press",
+    "scroll",
+    "drag",
+    "hover",
+    "tap",
+    "swipe",
+    "screenshot",
+    "snapshot",
+];
+
+fn title_has_surface_verb(title: &str) -> bool {
+    title.split_whitespace().any(|raw| {
+        let token = raw.trim_matches(|c: char| {
+            !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+        });
+        let token = token.to_ascii_lowercase();
+        token.split(['-', '.', ':']).any(verb_part_matches)
+    })
+}
+
+/// Whole-word verb match with light suffix stemming (`navigating` →
+/// `navigate`, `clicked` → `click`, `typed` → `type`): the stem compares
+/// equal to the verb or to the verb minus a trailing `e`, never a prefix —
+/// so `typical` does not match `type`.
+fn verb_part_matches(part: &str) -> bool {
+    if part.is_empty() {
+        return false;
+    }
+    let stems = [
+        part,
+        part.strip_suffix("ing").unwrap_or(part),
+        part.strip_suffix("ed").unwrap_or(part),
+        part.strip_suffix("es").unwrap_or(part),
+        part.strip_suffix('s').unwrap_or(part),
+    ];
+    SURFACE_TITLE_VERBS.iter().any(|verb| {
+        let verb_stem = verb.strip_suffix('e').unwrap_or(verb);
+        stems
+            .iter()
+            .any(|stem| *stem == *verb || *stem == verb_stem)
+    })
+}
+
+/// Whether any string leaf under `value` names a computer surface. Only
+/// identities count here (names/prefixes), not title verbs: file content
+/// or raw arguments that merely mention `click` stay ordinary requests.
+fn value_contains_surface_identity(value: &Value, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match value {
+        Value::String(text) => candidate_is_computer_surface(text),
+        Value::Array(items) => items
+            .iter()
+            .any(|item| value_contains_surface_identity(item, depth + 1)),
+        Value::Object(map) => map
+            .values()
+            .any(|item| value_contains_surface_identity(item, depth + 1)),
+        _ => false,
+    }
+}
+
+/// Tool identifier for the approval-card `tool` payload field: the first
+/// identifier-shaped explicit name field, else a title token that is
+/// itself a surface name, else the policy identity when it names a
+/// surface. Prose is never returned — the card rejects it anyway, and an
+/// absent field keeps the generic headline instead of inventing a name.
+fn permission_display_tool_name(
+    tool_call: &Value,
+    policy_tool: &str,
+    title: &str,
+) -> Option<String> {
+    fn identifier_like(text: &str) -> bool {
+        !text.is_empty()
+            && text
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+    }
+    for key in ["name", "toolName", "tool_name", "tool"] {
+        if let Some(value) = tool_call
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| identifier_like(value))
+        {
+            return Some(value.to_string());
+        }
+    }
+    for token in title.split_whitespace() {
+        let token = token.trim_matches(|c: char| {
+            !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+        });
+        if identifier_like(token) && candidate_is_computer_surface(token) {
+            return Some(token.to_string());
+        }
+    }
+    if identifier_like(policy_tool) && candidate_is_computer_surface(policy_tool) {
+        return Some(policy_tool.to_string());
+    }
+    None
 }
 
 /// Policy identity for a tool call: the ACP kind when present, otherwise the
@@ -256,15 +492,31 @@ fn has_allow_always_option(options: &[Value]) -> bool {
     })
 }
 
-fn choose_permission_outcome(options: &[Value], approved: bool, prefer_always: bool) -> Value {
+fn choose_permission_outcome(
+    options: &[Value],
+    approved: bool,
+    prefer_always: bool,
+    computer_surface: bool,
+) -> Value {
+    let kind_of = |opt: &Value| {
+        opt.get("kind")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+    };
+    let is_allow_always = |kind: &str| kind.contains("allow_always");
+    // On the computer surface an `allow_always` option is excluded
+    // everywhere below — not only as a preference. The `allow` needle
+    // substring-matches `allow_always`, and both fallbacks can land on it,
+    // so `prefer_always=false` alone never excluded it.
     let pick = |needles: &[&str]| -> Option<String> {
         for needle in needles {
             for opt in options {
-                let kind = opt
-                    .get("kind")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
+                let kind = kind_of(opt);
+                if computer_surface && is_allow_always(&kind) {
+                    continue;
+                }
                 if kind.contains(needle) {
                     if let Some(id) = opt.get("optionId").and_then(|v| v.as_str()) {
                         return Some(id.to_string());
@@ -279,7 +531,9 @@ fn choose_permission_outcome(options: &[Value], approved: bool, prefer_always: b
         // With a durable policy the order is allow_always > allow_once > allow.
         // Without one, allow_once/allow win and allow_always is only honored
         // when it is the sole allow-type option after a gate approval.
-        let needles: &[&str] = if prefer_always {
+        // Computer-surface requests never take allow_always at all (and the
+        // caller already forces `prefer_always=false` there).
+        let needles: &[&str] = if prefer_always && !computer_surface {
             &["allow_always", "allow_once", "allow"]
         } else {
             &["allow_once", "allow"]
@@ -289,23 +543,35 @@ fn choose_permission_outcome(options: &[Value], approved: bool, prefer_always: b
                 options
                     .iter()
                     .find(|opt| {
-                        let kind = opt
-                            .get("kind")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_ascii_lowercase();
-                        !kind.contains("reject") && !kind.contains("deny")
+                        let kind = kind_of(opt);
+                        !kind.contains("reject")
+                            && !kind.contains("deny")
+                            && !(computer_surface && is_allow_always(&kind))
                     })
                     .and_then(|opt| opt.get("optionId"))
                     .and_then(|v| v.as_str())
                     .map(str::to_string)
             })
             .or_else(|| {
+                // First-option fallback, with the same exclusion applied.
                 options
-                    .first()
+                    .iter()
+                    .find(|opt| !(computer_surface && is_allow_always(&kind_of(opt))))
                     .and_then(|o| o.get("optionId"))
                     .and_then(|v| v.as_str())
                     .map(str::to_string)
+            })
+            .or_else(|| {
+                // Honest fail-closed translation: the gate approved, but the
+                // adapter offers only `allow_always` for a computer action,
+                // which must never be selected. Selecting its reject option
+                // (when one exists) says so explicitly instead of silently
+                // cancelling; with no reject either, the outcome cancels.
+                if computer_surface {
+                    pick(&["reject_once", "reject", "deny"])
+                } else {
+                    None
+                }
             })
     } else {
         pick(&["reject_once", "reject", "deny"])
@@ -352,7 +618,7 @@ mod tests {
 
     #[test]
     fn policy_preference_picks_allow_always_over_allow_once() {
-        let outcome = choose_permission_outcome(&standard_options(), true, true);
+        let outcome = choose_permission_outcome(&standard_options(), true, true, false);
         assert_eq!(chosen_id(&outcome).as_deref(), Some("always-id"));
     }
 
@@ -362,7 +628,7 @@ mod tests {
             opt("once-id", "allow_once"),
             opt("reject-id", "reject_once"),
         ];
-        let outcome = choose_permission_outcome(&options, true, true);
+        let outcome = choose_permission_outcome(&options, true, true, false);
         assert_eq!(chosen_id(&outcome).as_deref(), Some("once-id"));
     }
 
@@ -372,7 +638,7 @@ mod tests {
             opt("always-id", "allow_always"),
             opt("once-id", "allow_once"),
         ];
-        let outcome = choose_permission_outcome(&options, true, false);
+        let outcome = choose_permission_outcome(&options, true, false, false);
         assert_eq!(chosen_id(&outcome).as_deref(), Some("once-id"));
     }
 
@@ -382,21 +648,21 @@ mod tests {
             opt("always-id", "allow_always"),
             opt("reject-id", "reject_once"),
         ];
-        let outcome = choose_permission_outcome(&options, true, false);
+        let outcome = choose_permission_outcome(&options, true, false, false);
         assert_eq!(chosen_id(&outcome).as_deref(), Some("always-id"));
     }
 
     #[test]
     fn denied_picks_reject_once() {
-        let outcome = choose_permission_outcome(&standard_options(), false, false);
+        let outcome = choose_permission_outcome(&standard_options(), false, false, false);
         assert_eq!(chosen_id(&outcome).as_deref(), Some("reject-id"));
-        let outcome = choose_permission_outcome(&standard_options(), false, true);
+        let outcome = choose_permission_outcome(&standard_options(), false, true, false);
         assert_eq!(chosen_id(&outcome).as_deref(), Some("reject-id"));
     }
 
     #[test]
     fn no_options_cancels() {
-        let outcome = choose_permission_outcome(&[], true, true);
+        let outcome = choose_permission_outcome(&[], true, true, false);
         assert_eq!(chosen_id(&outcome), None);
         assert_eq!(
             outcome
@@ -421,5 +687,373 @@ mod tests {
         assert_eq!(policy_tool_name(&named, "execute"), "execute");
         assert_eq!(policy_tool_name(&named, ""), "shell_exec");
         assert_eq!(policy_tool_name(&json!({}), "  "), "other");
+    }
+
+    #[test]
+    fn computer_surface_detection_reads_names_and_title_tokens() {
+        // Exposed MCP name in the name field.
+        let call = json!({ "name": "mcp__browser-b1__browser_navigate" });
+        assert!(is_computer_surface_permission(&call, "Navigate", "other"));
+        // Bare surface server id as the tool name field.
+        let call = json!({ "toolName": "computer-y" });
+        assert!(is_computer_surface_permission(&call, "Click", "other"));
+        // Exposed name inside a human title.
+        assert!(is_computer_surface_permission(
+            &json!({}),
+            "run mcp__browser-ccddeeff__browser_click now",
+            "other"
+        ));
+        // Malformed surface-claiming name: fail-safe counts as surface.
+        assert!(is_computer_surface_permission(
+            &json!({}),
+            "mcp__browser-a__evil__navigate",
+            "other"
+        ));
+        // Policy identity carrying the exposed name.
+        assert!(is_computer_surface_permission(
+            &json!({}),
+            "Navigate",
+            "mcp__computer-y__computer_type"
+        ));
+        // General servers and ordinary titles stay untouched.
+        assert!(!is_computer_surface_permission(
+            &json!({ "name": "mcp__github__create_issue" }),
+            "Create issue",
+            "mcp__github__create_issue"
+        ));
+        assert!(!is_computer_surface_permission(
+            &json!({ "kind": "execute" }),
+            "Run cargo test",
+            "execute"
+        ));
+        // Bare tool names now count as surface (Bulgu #2 hardening).
+        assert!(is_computer_surface_permission(
+            &json!({ "name": "browser_navigate" }),
+            "Navigate",
+            "browser_navigate"
+        ));
+    }
+
+    #[test]
+    fn computer_surface_excludes_allow_always_even_when_it_is_the_only_allow() {
+        // Sole allow_always (+ reject) on the computer surface: the adapter's
+        // persistent option must never be selected, however the gate decided.
+        // Rejecting explicitly is the honest fail-closed translation.
+        let sole_always = vec![
+            opt("always-id", "allow_always"),
+            opt("reject-id", "reject_once"),
+        ];
+        for prefer_always in [true, false] {
+            let outcome = choose_permission_outcome(&sole_always, true, prefer_always, true);
+            assert_eq!(
+                chosen_id(&outcome).as_deref(),
+                Some("reject-id"),
+                "computer surface must never pick allow_always (prefer_always={prefer_always})"
+            );
+        }
+        // Only allow_always offered: nothing selectable remains -> cancelled.
+        let only_always = vec![opt("always-id", "allow_always")];
+        let outcome = choose_permission_outcome(&only_always, true, false, true);
+        assert_eq!(chosen_id(&outcome), None);
+        assert_eq!(
+            outcome
+                .get("outcome")
+                .and_then(|o| o.get("outcome"))
+                .and_then(|v| v.as_str()),
+            Some("cancelled")
+        );
+        // A normal allow_once on the surface still works.
+        let outcome = choose_permission_outcome(&standard_options(), true, true, true);
+        assert_eq!(chosen_id(&outcome).as_deref(), Some("once-id"));
+        // Off the surface the sole-allow_always honor is unchanged.
+        let outcome = choose_permission_outcome(&sole_always, true, false, false);
+        assert_eq!(chosen_id(&outcome).as_deref(), Some("always-id"));
+    }
+
+    #[test]
+    fn computer_surface_detection_covers_bare_names_case_and_title_verbs() {
+        // Bare `browser_*` / `computer_*` names in name-shaped fields.
+        for (call, title, policy) in [
+            (json!({ "name": "browser_navigate" }), "Go", "other"),
+            (json!({ "name": "computer_click" }), "Go", "other"),
+            (json!({ "toolName": "BROWSER_CLICK" }), "Go", "other"),
+            (json!({ "tool_name": "Computer_Type" }), "Go", "other"),
+            (json!({}), "Go", "browser_snapshot"),
+            (json!({}), "Go", "COMPUTER_PRESS_KEY"),
+        ] {
+            assert!(
+                is_computer_surface_permission(&call, title, policy),
+                "bare/cased name must count: {call} policy={policy}"
+            );
+        }
+        // Case-insensitive exposed and malformed-claim names.
+        assert!(is_computer_surface_permission(
+            &json!({ "name": "MCP__BROWSER-B1__BROWSER_NAVIGATE" }),
+            "Go",
+            "other"
+        ));
+        assert!(is_computer_surface_permission(
+            &json!({ "name": "Mcp__Browser-a__evil__Navigate" }),
+            "Go",
+            "other"
+        ));
+        assert!(is_computer_surface_permission(
+            &json!({ "name": "COMPUTER-Y" }),
+            "Go",
+            "other"
+        ));
+        // Human title verbs alone (no name identity anywhere).
+        for title in [
+            "Navigate to the settings page",
+            "Click the save button",
+            "Type the password",
+            "Press Enter to confirm",
+            "navigate there",
+            "Clicked the link",
+            "Typing your query",
+            "Scrolling down the page",
+        ] {
+            assert!(
+                is_computer_surface_permission(&json!({}), title, "other"),
+                "title verb must count: {title}"
+            );
+        }
+        // Identities hidden in rawInput / content leaves.
+        assert!(is_computer_surface_permission(
+            &json!({ "rawInput": { "tool": "browser_navigate" } }),
+            "Open",
+            "other"
+        ));
+        assert!(is_computer_surface_permission(
+            &json!({ "rawInput": { "nested": ["BROWSER_CLICK"] } }),
+            "Open",
+            "other"
+        ));
+        assert!(is_computer_surface_permission(
+            &json!({ "content": [{ "text": "mcp__computer-y__computer_type" }] }),
+            "Open",
+            "other"
+        ));
+        // Controls stay ordinary: no identity, no surface verb. A content
+        // leaf mentioning a verb (`click`) is prose, not an identity.
+        assert!(!is_computer_surface_permission(
+            &json!({ "rawInput": { "command": "cargo test" } }),
+            "Run cargo test",
+            "execute"
+        ));
+        assert!(!is_computer_surface_permission(
+            &json!({ "content": "please click the link in the README" }),
+            "Update the README",
+            "edit"
+        ));
+        assert!(!is_computer_surface_permission(
+            &json!({ "name": "mcp__github__create_issue" }),
+            "Create issue",
+            "mcp__github__create_issue"
+        ));
+    }
+
+    #[test]
+    fn display_tool_name_only_returns_identifier_shaped_surface_or_explicit_names() {
+        let call = json!({ "name": "mcp__browser-b1__browser_navigate" });
+        assert_eq!(
+            permission_display_tool_name(&call, "other", "Navigate").as_deref(),
+            Some("mcp__browser-b1__browser_navigate")
+        );
+        // Prose titles never ride the `tool` slot.
+        assert_eq!(
+            permission_display_tool_name(&json!({}), "other", "Navigate to the page"),
+            None
+        );
+        // A surface name inside a human title is lifted.
+        assert_eq!(
+            permission_display_tool_name(&json!({}), "other", "run browser_click now").as_deref(),
+            Some("browser_click")
+        );
+    }
+
+    #[tokio::test]
+    async fn computer_surface_permissions_never_use_the_session_cache() {
+        use kumo_proto::{ApprovalDecision, DecideApprovalRequest, EventEnvelope, EventKind};
+        use tokio::sync::broadcast;
+
+        let db = kumo_store::Db::open_in_memory().unwrap();
+        let (event_tx, _) = broadcast::channel::<EventEnvelope>(128);
+        let gate = ApprovalGate::with_broadcaster(db, event_tx.clone());
+        let mut rx = event_tx.subscribe();
+        let approver_gate = gate.clone();
+        let approver = tokio::spawn(async move {
+            while let Ok(env) = rx.recv().await {
+                if let EventKind::ApprovalRequested { approval } = env.kind {
+                    let _ = approver_gate
+                        .decide(
+                            &approval.id,
+                            DecideApprovalRequest {
+                                decision: ApprovalDecision::Approve,
+                                decided_by: "tester".into(),
+                                reason: None,
+                                always: false,
+                            },
+                        )
+                        .await;
+                }
+            }
+        });
+
+        let ctx = AcpPermissionContext {
+            approval_gate: gate.clone(),
+            bot_id: "bot_acp_cache_test".to_string(),
+            timeout: Duration::from_secs(10),
+            workspace_root: std::env::temp_dir(),
+        };
+        let cancel = Notify::new();
+        let options = standard_options();
+        let params_for = |session: &str, name: &str, title: &str| {
+            json!({
+                "sessionId": session,
+                "toolCall": { "toolCallId": "tc_cache", "kind": "", "name": name, "title": title },
+                "options": options.clone(),
+            })
+        };
+
+        // Computer surface: the identical second call asks again (a second
+        // gate row), is raised as ComputerAction, and never takes the
+        // allow_always option.
+        let computer_params = params_for(
+            "sess_computer_cache",
+            "mcp__browser-b1__browser_navigate",
+            "Navigate tab cache A",
+        );
+        for _ in 0..2 {
+            let outcome = handle_permission_request(
+                computer_params.clone(),
+                Some(ctx.clone()),
+                None,
+                &cancel,
+            )
+            .await;
+            assert_eq!(chosen_id(&outcome).as_deref(), Some("once-id"));
+        }
+        let computer_rows: Vec<_> = gate
+            .list(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.bot_id.as_deref() == Some("bot_acp_cache_test"))
+            .filter(|a| a.kind == ApprovalKind::ComputerAction)
+            .collect();
+        assert_eq!(
+            computer_rows.len(),
+            2,
+            "every computer-surface action must be re-asked: {computer_rows:?}"
+        );
+
+        // Control: a general-purpose tool still caches within the session —
+        // the second identical call creates no new gate row.
+        let general_params = params_for(
+            "sess_general_cache",
+            "mcp__github__create_issue",
+            "Create issue cache B",
+        );
+        for _ in 0..2 {
+            let outcome =
+                handle_permission_request(general_params.clone(), Some(ctx.clone()), None, &cancel)
+                    .await;
+            assert!(chosen_id(&outcome).is_some());
+        }
+        let general_rows = gate
+            .list(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.bot_id.as_deref() == Some("bot_acp_cache_test"))
+            .filter(|a| a.kind != ApprovalKind::ComputerAction)
+            .count();
+        assert_eq!(general_rows, 1, "general tools keep the session cache");
+
+        approver.abort();
+    }
+
+    #[tokio::test]
+    async fn computer_surface_sole_allow_always_is_rejected_never_selected_and_never_cached() {
+        use kumo_proto::{ApprovalDecision, DecideApprovalRequest, EventEnvelope, EventKind};
+        use tokio::sync::broadcast;
+
+        let db = kumo_store::Db::open_in_memory().unwrap();
+        let (event_tx, _) = broadcast::channel::<EventEnvelope>(128);
+        let gate = ApprovalGate::with_broadcaster(db, event_tx.clone());
+        let mut rx = event_tx.subscribe();
+        let approver_gate = gate.clone();
+        let approver = tokio::spawn(async move {
+            while let Ok(env) = rx.recv().await {
+                if let EventKind::ApprovalRequested { approval } = env.kind {
+                    let _ = approver_gate
+                        .decide(
+                            &approval.id,
+                            DecideApprovalRequest {
+                                decision: ApprovalDecision::Approve,
+                                decided_by: "tester".into(),
+                                reason: None,
+                                always: false,
+                            },
+                        )
+                        .await;
+                }
+            }
+        });
+
+        let ctx = AcpPermissionContext {
+            approval_gate: gate.clone(),
+            bot_id: "bot_acp_sole_always_test".to_string(),
+            timeout: Duration::from_secs(10),
+            workspace_root: std::env::temp_dir(),
+        };
+        let cancel = Notify::new();
+        // Adapter offers only the persistent allow (+ reject) for a computer
+        // action: even though the gate approves, allow_always must not be
+        // selected, and nothing may enter the session cache.
+        let params = json!({
+            "sessionId": "sess_sole_always",
+            "toolCall": {
+                "toolCallId": "tc_sole_always",
+                "kind": "",
+                "name": "mcp__browser-b1__browser_navigate",
+                "title": "Navigate sole always"
+            },
+            "options": [
+                opt("always-id", "allow_always"),
+                opt("reject-id", "reject_once"),
+            ],
+        });
+        for _ in 0..2 {
+            let outcome =
+                handle_permission_request(params.clone(), Some(ctx.clone()), None, &cancel).await;
+            assert_eq!(
+                chosen_id(&outcome).as_deref(),
+                Some("reject-id"),
+                "sole allow_always on the computer surface must not be selected"
+            );
+        }
+        let rows: Vec<_> = gate
+            .list(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.bot_id.as_deref() == Some("bot_acp_sole_always_test"))
+            .filter(|a| a.kind == ApprovalKind::ComputerAction)
+            .collect();
+        assert_eq!(
+            rows.len(),
+            2,
+            "both calls re-asked: nothing was written to the session cache: {rows:?}"
+        );
+        // The card reads a top-level `tool`; the lifted identifier is the
+        // adapter's explicit tool name, never the prose title.
+        assert_eq!(
+            rows[0].payload.get("tool").and_then(|v| v.as_str()),
+            Some("mcp__browser-b1__browser_navigate")
+        );
+
+        approver.abort();
     }
 }

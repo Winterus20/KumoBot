@@ -1,5 +1,6 @@
 //! `switch_model` execution/verification and `bot_delegate` sub-turns.
 
+use super::control::BotRoute;
 use super::reroute::{
     codex_rail_available, parse_rail_target, provider_config_for_target, rail_target_for_bot,
     route_switch_block, vault_candidates_for_target, RailTarget, ALL_RAIL_TARGETS,
@@ -145,7 +146,40 @@ impl AgentLoop {
             *guard += 1;
             *guard
         };
-        self.set_bot_route(&ctx.bot_id, routed.clone());
+        // Provenance is the DB profile at switch time, not `ctx.bot` (which
+        // may already carry a turn-start route overlay) and never the
+        // mutated `routed` copy. A load failure falls back to the turn
+        // snapshot rather than refusing the switch. The fallback snapshot
+        // may already carry that overlay, so the recorded provenance may
+        // equal the overlay's routing instead of the DB routing; the next
+        // DB write then reads as a routing divergence and drops this route
+        // early (conservative, but logged below instead of silent).
+        let provenance_source = match self.inner.db.get_bot(&ctx.bot_id).await {
+            Ok(Some(bot)) => bot,
+            Ok(None) => {
+                tracing::warn!(
+                    bot_id = %ctx.bot_id,
+                    "get_bot returned no profile at switch time; falling back to the \
+                     turn snapshot for route provenance (it may carry a route overlay, \
+                     so this route may drop early at the next DB write)"
+                );
+                ctx.bot.clone()
+            }
+            Err(err) => {
+                tracing::warn!(
+                    bot_id = %ctx.bot_id,
+                    error = ?err,
+                    "get_bot failed at switch time; falling back to the turn snapshot \
+                     for route provenance (it may carry a route overlay, so this route \
+                     may drop early at the next DB write)"
+                );
+                ctx.bot.clone()
+            }
+        };
+        self.set_bot_route(
+            &ctx.bot_id,
+            BotRoute::with_provenance(routed.clone(), &provenance_source),
+        );
         let from_rail = current.map(|c| c.rail_id).unwrap_or("unknown");
         self.push_system_update(
             &ctx.bot_id,

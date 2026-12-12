@@ -22,7 +22,7 @@ use super::acp::{
 };
 use super::codex_appserver::CodexAppServerManager;
 use super::copilot::CopilotSdkManager;
-use super::mcp_scope::{computer_signature, scope_mcp_configs};
+use super::mcp_scope::{computer_signature, scope_mcp_configs_with_forbidden_tools};
 use super::quota_probe::{
     probe_antigravity, probe_opencode_go, probe_tokenharbor, QuotaProbeResult,
 };
@@ -184,6 +184,25 @@ impl ExternalAgentManager {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .remove(kumo_bot_id);
+    }
+
+    /// Test-only daemon-restart stand-in: drop the live process exactly the way
+    /// an eviction does (sink detached, capability-gated close, terminate) while
+    /// leaving the persisted `external_sessions` row untouched. The next turn
+    /// then has to bootstrap a **fresh** process from the stored session id,
+    /// which is the path the resume/load fallback governs.
+    #[cfg(test)]
+    pub(crate) async fn evict_acp_for_restart_for_test(&self, kumo_bot_id: &str) {
+        if let Some(cached) = self.cached_acp(kumo_bot_id) {
+            self.evict_persistent_acp(kumo_bot_id, &cached).await;
+        }
+    }
+
+    /// Test-only reader for the store the manager was built with, so lifecycle
+    /// tests can assert what `persist_acp_session` actually wrote.
+    #[cfg(test)]
+    pub(crate) fn db_for_test(&self) -> Db {
+        self.db.clone()
     }
 
     /// Drop a cached process: detach the turn sink, close the agent-side
@@ -514,14 +533,16 @@ impl ExternalAgentManager {
                 // the full enabled set (`enabled_configs`), and
                 // `run_turn_with_mcp_configs` applies the shared rule
                 // inside the Copilot manager (`scoped_copilot_mcp_servers`
-                // -> `mcp_scope::scope_mcp_configs`): general servers
-                // follow `enabled` in every mode, surface servers need
-                // the mode on and their id allowlisted. No MCP manager =>
-                // no candidates => no Kumo-configured servers in the
-                // session.
-                let mcp_candidates = match &self.mcp {
-                    Some(mcp) => mcp.enabled_configs().await,
-                    None => Vec::new(),
+                // -> `mcp_scope::scope_mcp_configs_with_forbidden_tools`):
+                // general servers follow `enabled` in every mode, surface
+                // servers need the mode on, their id allowlisted *and* a
+                // sourceable `tools/list` view (a surface server Kumo could
+                // not observe is dropped, fail-closed). No MCP manager =>
+                // no candidates and no discovery => no Kumo-configured
+                // servers in the session.
+                let (mcp_candidates, mcp_discovered) = match &self.mcp {
+                    Some(mcp) => (mcp.enabled_configs().await, mcp.list_servers().await),
+                    None => (Vec::new(), Vec::new()),
                 };
                 self.copilot
                     .run_turn_with_mcp_configs(
@@ -530,6 +551,7 @@ impl ExternalAgentManager {
                         prompt,
                         Some(&working_dir),
                         &mcp_candidates,
+                        &mcp_discovered,
                         tx,
                     )
                     .await
@@ -589,21 +611,38 @@ impl ExternalAgentManager {
                 // `computer.mcp_servers`. `enabled_configs_for_bot`
                 // (kumo-mcp) applies that rule to the registry;
                 // `scope_mcp_configs` re-applies it to the list handed to
-                // the agent as defence in depth. The same scoped list
-                // feeds the fast-path signature, so disabling a server,
-                // editing its command/env or re-enabling it later all
-                // evict the stale session below (Major-1). The mode itself
-                // is not in the signature (F14 m1): it only matters through
-                // the list it selects, so a mode toggle that keeps the same
-                // active servers reuses the session instead of forcing a
-                // cold spawn.
+                // the agent as defence in depth.
+                //
+                // Above mode and allowlist sits the tool-level rule (B1):
+                // a code-executing tool is never reachable, and since this
+                // surface hands over *servers* (the agent runs its own
+                // `tools/list`), the scope drops the whole server while it
+                // advertises one — and drops a computer-surface server it
+                // could not observe at all (fail-closed: the agent spawns
+                // that server itself, so Kumo's own dispatch gate would
+                // never see the call). `list_servers()` is the discovery
+                // view for exactly that check.
+                //
+                // The same scoped list feeds the fast-path signature, so
+                // disabling a server, editing its command/env, re-enabling
+                // it later or the forbidden-tool policy moving all evict
+                // the stale session below (Major-1, finding #7). The mode
+                // itself is not in the signature (F14 m1): it only matters
+                // through the list it selects, so a mode toggle that keeps
+                // the same active servers reuses the session instead of
+                // forcing a cold spawn.
                 // `additional_directories` stays empty: the API is ready,
                 // but no turn source populates it yet.
                 let active_mcp = match &self.mcp {
-                    Some(mcp) => scope_mcp_configs(
-                        &bot.computer,
-                        &mcp.enabled_configs_for_bot(&bot.computer).await,
-                    ),
+                    Some(mcp) => {
+                        let candidates = mcp.enabled_configs_for_bot(&bot.computer).await;
+                        let discovered = mcp.list_servers().await;
+                        scope_mcp_configs_with_forbidden_tools(
+                            &bot.computer,
+                            &candidates,
+                            &discovered,
+                        )
+                    }
                     None => Vec::new(),
                 };
                 let computer_sig = computer_signature(&active_mcp);
@@ -712,14 +751,9 @@ impl ExternalAgentManager {
                     let stored_sid = self
                         .stored_session_id(kumo_bot_id, preset, &working_dir, isolated_profile)
                         .await;
-                    let load_advertised = initialize.supports_load_session();
-                    match load_or_new_session(
-                        &client,
-                        &params,
-                        stored_sid.as_deref(),
-                        load_advertised,
-                    )
-                    .await
+                    let bootstrap = SessionBootstrap::from_initialize(&initialize);
+                    match load_or_new_session(&client, &params, stored_sid.as_deref(), bootstrap)
+                        .await
                     {
                         Ok(info) => resolved = Some((client, info, initialize)),
                         Err(err) => {
@@ -802,12 +836,12 @@ impl ExternalAgentManager {
                         let stored_sid = self
                             .stored_session_id(kumo_bot_id, preset, &working_dir, isolated_profile)
                             .await;
-                        let load_advertised = retry_initialize.supports_load_session();
+                        let bootstrap = SessionBootstrap::from_initialize(&retry_initialize);
                         let retry_info = match load_or_new_session(
                             &retry_client,
                             &params,
                             stored_sid.as_deref(),
-                            load_advertised,
+                            bootstrap,
                         )
                         .await
                         {
@@ -1317,34 +1351,92 @@ fn mcp_configs_to_acp_json(configs: &[McpServerConfig]) -> Vec<serde_json::Value
         .collect()
 }
 
-/// Load `stored_session_id` into a fresh client when given and the agent
-/// advertises `loadSession`. Without that capability the protocol forbids
-/// the call, so a brand-new session is created directly. A failed load on a
-/// capable agent (unknown id, process restarted) also falls back to a new
-/// session. `load_advertised` comes from the same process's `initialize`
-/// response; the manager keeps that response on the cache entry.
+/// Session-lifecycle capabilities that gate how a **freshly spawned** ACP
+/// process re-attaches to a stored session.
+///
+/// Two independent advertisement flags exist and neither implies the other:
+/// `agentCapabilities.loadSession` (top-level boolean, gates `session/load`)
+/// and `sessionCapabilities.resume` (object, gates `session/resume`).
+#[derive(Debug, Clone, Copy, Default)]
+struct SessionBootstrap {
+    load_advertised: bool,
+    resume_advertised: bool,
+}
+
+impl SessionBootstrap {
+    fn from_initialize(initialize: &InitializeInfo) -> Self {
+        Self {
+            load_advertised: initialize.supports_load_session(),
+            resume_advertised: initialize.supports_session_resume(),
+        }
+    }
+}
+
+/// Re-attach `stored_session_id` to a fresh client when the agent advertises a
+/// lifecycle call that can do so, falling back to a brand-new session.
+///
+/// Order: `session/load` (when `loadSession` is advertised) → `session/resume`
+/// (when `sessionCapabilities.resume` is advertised) → `session/new`. Both
+/// re-attach calls are advert-gated: ACP v1 forbids calling an unadvertised
+/// lifecycle method, so an agent that advertises neither gets a direct
+/// `session/new` with no rejected probe traffic.
+///
+/// Why resume is a **probe with a fallback and never the only path**: the
+/// protocol says `session/resume` re-attaches "without replay" of history, but
+/// whether an agent accepts it for a session created by a *previous* process
+/// is not verified in the field. A refusal (unknown session, agent keeps
+/// sessions in memory only) must therefore end in `session/new`, which is
+/// exactly today's behaviour. A success normally keeps the stored identity: the
+/// returned session id is the id that was passed in (the parser falls back to
+/// it when the result omits `sessionId`), so `persist_acp_session` re-upserts
+/// the same `external_sessions` row instead of overwriting it. An agent that
+/// answers the resume with a *different* id re-points the row to that id — the
+/// row is never deleted by this path.
+///
+/// Every outcome is logged honestly: an attempted-and-refused resume is visible
+/// at `debug`, never reported as a successful continuation.
 async fn load_or_new_session(
     client: &AcpClient,
     params: &SessionNewParams,
     stored_session_id: Option<&str>,
-    load_advertised: bool,
+    bootstrap: SessionBootstrap,
 ) -> ExternalResult<AcpSessionInfo> {
     if let Some(session_id) = stored_session_id {
-        if load_advertised {
+        if bootstrap.load_advertised {
             match client.session_load(session_id, params).await {
                 Ok(info) => return Ok(info),
                 Err(err) => {
                     debug!(
                         error = %err,
                         session_id,
-                        "ACP session_load failed; creating a new session"
+                        "ACP session_load failed; trying the next lifecycle call"
                     );
                 }
             }
-        } else {
+        }
+        if bootstrap.resume_advertised {
+            match client.session_resume(session_id, params).await {
+                Ok(info) => {
+                    debug!(
+                        session_id = %info.session_id,
+                        "ACP session resumed on a fresh process; stored session identity kept"
+                    );
+                    return Ok(info);
+                }
+                Err(err) => {
+                    debug!(
+                        error = %err,
+                        session_id,
+                        "ACP session_resume was refused on a fresh process (the agent may \
+                         only retain sessions in-process); falling back to session/new"
+                    );
+                }
+            }
+        } else if !bootstrap.load_advertised {
             debug!(
                 session_id,
-                "ACP agent does not advertise loadSession; creating a new session instead of session/load"
+                "ACP agent advertises neither loadSession nor sessionCapabilities.resume; \
+                 creating a new session instead of re-attaching the stored one"
             );
         }
     }

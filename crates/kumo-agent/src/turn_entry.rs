@@ -211,22 +211,26 @@ impl AgentLoop {
 
         // A stored bot route (written by `switch_model` in an earlier turn
         // of this bot's chat, or by the host exhaustion reroute below) wins
-        // over the persisted profile only while the persisted profile has not
-        // changed since the route was recorded.
+        // over the persisted profile only while the persisted routing fields
+        // still match the pre-switch provenance snapshot the route was
+        // recorded against (`route_is_stale` compares DB vs provenance,
+        // never DB vs the route's mutated model).
         //
         // A route is a routing-field replacement, not a whole-profile
         // snapshot: it is applied through `apply_route_overlay`, so every
         // other field (notably `computer`, which the writers copy verbatim
         // from an older turn) always comes from the freshly loaded DB profile.
-        // Its `updated_at` is the provenance stamp of the profile it was
-        // derived from; a strictly newer DB stamp means the user rewrote the
-        // bot from the UI after the route was recorded, so the DB wins and the
-        // route is cleared instead of shadowing the user's change.
-        if let Some(route) = self.bot_route(bot_id) {
+        // Staleness is a routing fingerprint against provenance, not a
+        // timestamp alone: a newer DB stamp whose routing fields still equal
+        // the provenance is a non-routing write (settings-only `update_bot`,
+        // computer mode, appearance, name — compaction no longer bumps the
+        // stamp at all) and must keep the user's model choice alive, with
+        // settings merged from the DB.
+        if let Some(route) = self.bot_route_entry(bot_id) {
             if route_is_stale(&bot, &route) {
                 self.clear_bot_route(bot_id);
             } else {
-                apply_route_overlay(&mut bot, &route);
+                apply_route_overlay(&mut bot, &route.profile);
             }
         }
         bot = self.host_reroute_if_exhausted(bot_id, bot).await;

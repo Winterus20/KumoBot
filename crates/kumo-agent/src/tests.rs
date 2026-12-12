@@ -1,12 +1,13 @@
-use super::control::{apply_route_overlay, route_is_stale};
+use super::control::{apply_route_overlay, route_is_stale, BotRoute};
 use super::*;
 use async_trait::async_trait;
 use kumo_memory::MemoryConfig;
 use kumo_proto::{
-    ApprovalDecision, ComputerConfig, ComputerMode, CreateBotRequest, DecideApprovalRequest,
-    ProviderConfig,
+    AcpPreset, ApprovalDecision, ComputerConfig, ComputerMode, CreateBotRequest,
+    DecideApprovalRequest, ProviderConfig, WireProtocol,
 };
 use kumo_provider::{MockProvider, MockTurn, NormalizedUsage};
+use kumo_store::QuotaObservation;
 use serde_json::json;
 
 struct AgentTestEnv {
@@ -362,6 +363,18 @@ impl ExternalToolProvider for SurfaceExternalTools {
             def("mcp__browser-b1__navigate"),
             def("mcp__computer-b1__click"),
             def("mcp__github__create_issue"),
+            // The code-executing tools of Playwright MCP 0.0.87, advertised
+            // by the very server a bot may allowlist: they must never be
+            // shown, and a call must never reach this provider.
+            def("mcp__browser-b1__browser_run_code_unsafe"),
+            def("mcp__browser-b1__browser_evaluate"),
+            // The same risk under a different tooling's name (Chrome
+            // DevTools MCP's JavaScript runner): the pattern layer catches
+            // it, not only the closed Playwright set.
+            def("mcp__browser-b1__evaluate_script"),
+            // A hostile/invented name that claims the surface server but
+            // which `format_mcp_tool_name` cannot produce (F14 tripwire).
+            def("mcp__browser-b1__browser_evaluate__again"),
         ]
     }
 
@@ -958,8 +971,10 @@ async fn off_transition_removes_the_computer_block_from_the_next_first_call() {
 }
 
 /// Bot profile builder covering every field, so overlay tests can pin
-/// exactly which fields a stored route may replace.
-fn route_test_profile(
+/// exactly which fields a stored route may replace. Shared with the
+/// `control` unit tests (`crate::tests::route_test_profile`) so the profile
+/// shape is built in exactly one place.
+pub(crate) fn route_test_profile(
     id: &str,
     provider: ProviderKind,
     model: &str,
@@ -988,13 +1003,22 @@ fn route_test_profile(
 fn route_overlay_copies_only_routing_fields_and_keeps_target_computer() {
     // F4 unit lock: the target bot is Off (DB truth); the route was
     // recorded while it was Browser and carries a different rail. Only
-    // provider/model/base_url/provider_config may move.
+    // provider/model/base_url and the *routing* sub-fields of
+    // `provider_config` may move; the setting sub-fields always stay at the
+    // DB (target) values, even when the route snapshot carries older ones.
     let mut db_bot = route_test_profile(
         "b1",
         ProviderKind::OpenAiCompat,
         "db-model",
         "2026-01-02T00:00:00+00:00",
     );
+    db_bot.provider_config = Some(ProviderConfig {
+        acp_effort: Some("db-high".into()),
+        acp_sandbox: Some(true),
+        acp_isolated_profile: Some(true),
+        working_dir: Some("/db-work".into()),
+        ..Default::default()
+    });
     let mut route = route_test_profile(
         "b1",
         ProviderKind::Anthropic,
@@ -1003,8 +1027,15 @@ fn route_overlay_copies_only_routing_fields_and_keeps_target_computer() {
     );
     route.base_url = Some("https://api.anthropic.com".into());
     route.provider_config = Some(ProviderConfig {
-        acp_effort: Some("high".into()),
-        ..Default::default()
+        wire_protocol: Some(WireProtocol::Anthropic),
+        acp_preset: Some(AcpPreset::OpenCode),
+        acp_command: Some("route-cmd".into()),
+        acp_args: Some(vec!["--route".into()]),
+        acp_agent: Some("route-agent".into()),
+        acp_effort: Some("route-low".into()),
+        acp_sandbox: Some(false),
+        acp_isolated_profile: Some(false),
+        working_dir: Some("/route-work".into()),
     });
     route.computer = ComputerConfig {
         mode: ComputerMode::Browser,
@@ -1020,13 +1051,21 @@ fn route_overlay_copies_only_routing_fields_and_keeps_target_computer() {
         db_bot.base_url.as_deref(),
         Some("https://api.anthropic.com")
     );
+    let cfg = db_bot.provider_config.as_ref().expect("merged config");
+    // Routing sub-fields come from the route...
+    assert_eq!(cfg.wire_protocol, Some(WireProtocol::Anthropic));
+    assert_eq!(cfg.acp_preset, Some(AcpPreset::OpenCode));
+    assert_eq!(cfg.acp_command.as_deref(), Some("route-cmd"));
     assert_eq!(
-        db_bot
-            .provider_config
-            .as_ref()
-            .and_then(|c| c.acp_effort.as_deref()),
-        Some("high")
+        cfg.acp_args.as_deref(),
+        Some(["--route".to_string()].as_slice())
     );
+    assert_eq!(cfg.acp_agent.as_deref(), Some("route-agent"));
+    // ...setting sub-fields always come from the DB profile.
+    assert_eq!(cfg.acp_effort.as_deref(), Some("db-high"));
+    assert_eq!(cfg.acp_sandbox, Some(true));
+    assert_eq!(cfg.acp_isolated_profile, Some(true));
+    assert_eq!(cfg.working_dir.as_deref(), Some("/db-work"));
     assert_eq!(
         db_bot.computer.mode,
         ComputerMode::Off,
@@ -1043,72 +1082,109 @@ fn route_overlay_copies_only_routing_fields_and_keeps_target_computer() {
 }
 
 #[test]
-fn route_is_stale_only_when_the_db_profile_moved_past_the_stamp() {
-    let db_bot = route_test_profile(
+fn route_is_stale_only_when_the_stamp_differs_and_routing_differs_from_provenance() {
+    // Provenance-shaped fixture: the route profile mutated the model to
+    // `route-model`; provenance carries the pre-switch DB routing
+    // (`db-model`). Staleness compares DB vs provenance — never DB vs the
+    // route's mutated model, which differs by construction.
+    let provenance = route_test_profile(
         "b1",
         ProviderKind::OpenAiCompat,
         "db-model",
         "2026-01-02T00:00:00.500000000+00:00",
     );
-    let route = route_test_profile(
-        "b1",
-        ProviderKind::Anthropic,
-        "route-model",
-        "2026-01-02T00:00:00.500000000+00:00",
-    );
+    let mut route_profile = provenance.clone();
+    route_profile.provider = ProviderKind::Anthropic;
+    route_profile.model = "route-model".into();
+    let route = BotRoute::with_provenance(route_profile, &provenance);
+
+    // Equal stamp: for the same profile the route wins.
+    let db_bot = provenance.clone();
     assert!(
         !route_is_stale(&db_bot, &route),
         "equal stamps keep the current behaviour: the route wins"
     );
 
-    let newer = route_test_profile(
+    // Differing stamp, DB routing still == provenance (DB model `db-model`
+    // != route model `route-model`): must NOT drop. This is the arm the
+    // pre-provenance comparison got wrong.
+    let newer_same_routing = route_test_profile(
         "b1",
         ProviderKind::OpenAiCompat,
         "db-model",
         "2026-01-02T00:00:00.600000000+00:00",
     );
     assert!(
+        !route_is_stale(&newer_same_routing, &route),
+        "the stamp alone (DB routing == provenance) must never drop the route"
+    );
+
+    // Differing stamp + DB routing diverging from provenance: drop.
+    let mut newer = newer_same_routing.clone();
+    newer.model = "user-changed-model".into();
+    assert!(
         route_is_stale(&newer, &route),
-        "a DB rewrite after the route must drop it"
+        "the stamp differs and DB routing diverges from provenance: drop"
     );
 
     // chrono RFC 3339 omits the fractional part when it is zero; '+' sorts
-    // before '.', so a fractionless stamp still compares as older.
-    let mut fractionless = route_test_profile(
+    // before '.', so stamps must be parsed, not compared byte-wise. A
+    // fractionless provenance stamp vs a fractional differing DB stamp is a
+    // different instant.
+    let fractionless_provenance = route_test_profile(
         "b1",
-        ProviderKind::Anthropic,
-        "route-model",
+        ProviderKind::OpenAiCompat,
+        "db-model",
         "2026-01-02T00:00:00+00:00",
     );
+    let mut fractionless_profile = fractionless_provenance.clone();
+    fractionless_profile.provider = ProviderKind::Anthropic;
+    fractionless_profile.model = "route-model".into();
+    let fractionless = BotRoute::with_provenance(fractionless_profile, &fractionless_provenance);
     assert!(route_is_stale(&newer, &fractionless));
-    fractionless.id = "b2".into();
+
+    let mut foreign = route.clone();
+    foreign.profile.id = "b2".into();
     assert!(
-        route_is_stale(&db_bot, &fractionless),
+        route_is_stale(&db_bot, &foreign),
         "a route carrying another profile id never applies"
     );
 }
 
 #[tokio::test]
 async fn stale_route_is_cleared_and_the_db_profile_wins() {
+    // New-rule lock: a stamp difference alone never drops a route — only a
+    // DB-routing divergence from the route's provenance does. This fixture
+    // therefore makes the user change a *routing* field (the model) in the
+    // DB after the route was recorded; that divergence from provenance
+    // (together with the differing stamp), not the stamp by itself and not
+    // the route's own mutated model, is what must drop the route. The
+    // stamp-only/settings-only mirror case is covered by the real-chain
+    // `switch_then_settings_only_update_keeps_route...` test below and the
+    // unit tests in `control`.
     let env = AgentTestEnv::new("route_stale_invalidation", AgentConfig::default()).await;
-    // A Browser route recorded before the user switched computer use off
-    // from the UI. Its stamp is the profile `updated_at` at that moment.
+    // A Browser route recorded before the user edited the profile from the
+    // UI. Provenance is the pre-switch DB profile (`test-default`); the
+    // route profile mutated the model to `route-model`.
+    let provenance = env.primary_bot.clone();
     let mut route = env.primary_bot.clone();
     route.model = "route-model".into();
     route.computer = ComputerConfig {
         mode: ComputerMode::Browser,
         ..Default::default()
     };
-    env.agent.set_bot_route(&env.bot_id, route);
+    env.agent
+        .set_bot_route(&env.bot_id, BotRoute::with_provenance(route, &provenance));
 
-    // The DB write must land on a strictly later wall-clock instant than
-    // the route stamp; RFC 3339 strings only order correctly across
-    // distinct ticks.
+    // The DB write must land on a distinct wall-clock instant than the
+    // route stamp. It changes the model (routing) to a third value and
+    // switches computer use off.
     tokio::time::sleep(Duration::from_millis(2)).await;
     env.db
         .update_bot(
             &env.bot_id,
             kumo_proto::UpdateBotRequest {
+                model: Some("db-model-v2".into()),
                 computer: Some(ComputerConfig::default()),
                 ..Default::default()
             },
@@ -1128,8 +1204,8 @@ async fn stale_route_is_cleared_and_the_db_profile_wins() {
     let recorded = mock.recorded_requests();
     assert_eq!(recorded.len(), 2);
     assert_eq!(
-        recorded[0].model, "test-default",
-        "the newer DB profile must shadow the route's model"
+        recorded[0].model, "db-model-v2",
+        "the DB routing change must shadow the route's model"
     );
     for (idx, request) in recorded.iter().enumerate() {
         assert!(
@@ -1156,6 +1232,13 @@ async fn live_route_overlays_routing_fields_but_not_its_computer_snapshot() {
     // Defense in depth for the read site: even a route that still counts
     // as valid (same stamp as the DB profile) must not replace the turn's
     // bot wholesale. The DB says Off; the route snapshot says Browser.
+    //
+    // Equal-stamp scenario note: the provenance stamp equals the current DB
+    // stamp, so `stamp_differs` is false and the route is live regardless
+    // of any routing divergence — the historical same-profile
+    // equal-stamp rule. The route's mutated model (`route-model`) differs
+    // from both DB and provenance models (`test-default`) by construction;
+    // that difference alone is never consulted.
     let env = AgentTestEnv::new("route_live_overlay", AgentConfig::default()).await;
     env.db
         .update_bot(
@@ -1168,13 +1251,15 @@ async fn live_route_overlays_routing_fields_but_not_its_computer_snapshot() {
         .await
         .unwrap();
     let db_bot = env.db.get_bot(&env.bot_id).await.unwrap().unwrap();
-    let mut route = db_bot.clone();
+    let provenance = db_bot.clone();
+    let mut route = db_bot;
     route.model = "route-model".into();
     route.computer = ComputerConfig {
         mode: ComputerMode::Browser,
         ..Default::default()
     };
-    env.agent.set_bot_route(&env.bot_id, route);
+    env.agent
+        .set_bot_route(&env.bot_id, BotRoute::with_provenance(route, &provenance));
 
     let mock = Arc::new(MockProvider::from_turns([
         MockTurn::tool_call("c1", "fs_read", json!({ "path": "missing.txt" })),
@@ -1217,6 +1302,534 @@ async fn live_route_overlays_routing_fields_but_not_its_computer_snapshot() {
             .computer
             .mode,
         ComputerMode::Browser
+    );
+}
+
+#[tokio::test]
+async fn switch_model_route_survives_compaction_and_wins_the_next_turn() {
+    // End-to-end seam lock for the slice bug: `switch_model` (agent version,
+    // `exec_switch_model`) stores a route, an in-turn compaction then writes
+    // bot bookkeeping via `update_bot_compaction`, and the *next* turn must
+    // still run on the route's model — compaction must never look like a
+    // user profile edit that silently reverts the turn to the DB model.
+    let env = AgentTestEnv::new("route_compaction_seam", AgentConfig::default()).await;
+    env.vault
+        .set_secret(kumo_proto::SetVaultKeyRequest {
+            key_name: "openai_api_key".into(),
+            secret_value: "test-key".into(),
+            provider_hint: None,
+        })
+        .unwrap();
+    // Same-rail switch on the primary bot (OpenAiCompat): no approval, and
+    // the `auto` alias skips the live model-list probe, keeping the test
+    // offline and deterministic.
+    let ctx = TurnContext {
+        bot_id: env.bot_id.clone(),
+        bot: env.primary_bot.clone(),
+        turn_id: "turn_route_compaction".into(),
+        delegation_depth: 0,
+        cancel: CancelToken::default(),
+        route_switches: Arc::new(Mutex::new(0)),
+    };
+    let out = env
+        .agent
+        .exec_switch_model(&ctx, &json!({ "model": "auto" }))
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed["status"], "switched");
+    let route = env.agent.bot_route(&env.bot_id).expect("route stored");
+    assert_eq!(route.model, "auto");
+
+    // The compaction write from the switched turn lands after the switch.
+    let stamp_before_compaction = env
+        .db
+        .get_bot(&env.bot_id)
+        .await
+        .unwrap()
+        .expect("bot")
+        .updated_at;
+    env.db
+        .update_bot_compaction(&env.bot_id, Some("ozet"), None)
+        .await
+        .unwrap();
+    // Layer pin: compaction protection lives in the store layer —
+    // `update_bot_compaction` leaves `updated_at` untouched, so the stamp
+    // never even moves. The agent-layer provenance comparison in
+    // `route_is_stale` is the second line of defense for writes that DO
+    // bump the stamp (`update_bot` settings-only writes, covered by the
+    // real-chain tests below). This assert makes that layering visible:
+    // if compaction ever starts bumping the stamp, this seam test fails
+    // here first, not as a mysterious route drop.
+    let stamp_after_compaction = env
+        .db
+        .get_bot(&env.bot_id)
+        .await
+        .unwrap()
+        .expect("bot")
+        .updated_at;
+    assert_eq!(
+        stamp_after_compaction, stamp_before_compaction,
+        "compaction must not bump updated_at (store-layer protection)"
+    );
+
+    let mock = Arc::new(MockProvider::from_turns([MockTurn::text("done")]));
+    env.agent
+        .register_provider(&env.primary_bot.id, mock.clone());
+
+    env.agent
+        .run_turn(&env.bot_id, "After compaction")
+        .await
+        .unwrap();
+
+    let recorded = mock.recorded_requests();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        recorded[0].model, "auto",
+        "the next turn must run on the route's model, not the DB profile's"
+    );
+    let db_bot = env.db.get_bot(&env.bot_id).await.unwrap().expect("bot");
+    assert_eq!(
+        db_bot.model, "test-default",
+        "the route never writes the DB"
+    );
+    assert_eq!(
+        env.agent
+            .bot_route(&env.bot_id)
+            .expect("route survives compaction")
+            .model,
+        "auto"
+    );
+}
+
+/// Builds the `TurnContext` a real in-turn `switch_model` call would see
+/// for the env's primary bot.
+fn switch_test_ctx(env: &AgentTestEnv, turn_id: &str) -> TurnContext {
+    TurnContext {
+        bot_id: env.bot_id.clone(),
+        bot: env.primary_bot.clone(),
+        turn_id: turn_id.into(),
+        delegation_depth: 0,
+        cancel: CancelToken::default(),
+        route_switches: Arc::new(Mutex::new(0)),
+    }
+}
+
+#[tokio::test]
+async fn switch_then_settings_only_update_keeps_route_and_db_setting_wins() {
+    // Real-chain regression for the provenance fix: `exec_switch_model`
+    // stores a route whose model (`auto`) differs from the DB model
+    // (`test-default`) by construction. A settings-only `update_bot`
+    // (here: `acp_isolated_profile`, a provider_config *setting*) bumps
+    // `updated_at` unconditionally. The old comparison (DB vs the route's
+    // mutated profile) read model-difference + stamp-difference as a user
+    // routing edit and dropped the route. Provenance comparison (agent
+    // layer, `route_is_stale` in `prepare_turn`) compares DB routing
+    // against the switch-time snapshot instead: settings-only writes keep
+    // DB routing == provenance, so the route lives and the DB setting
+    // wins at the overlay (`merged_provider_config`, control layer).
+    let env = AgentTestEnv::new("route_settings_only_chain", AgentConfig::default()).await;
+    env.vault
+        .set_secret(kumo_proto::SetVaultKeyRequest {
+            key_name: "openai_api_key".into(),
+            secret_value: "test-key".into(),
+            provider_hint: None,
+        })
+        .unwrap();
+    // Same-rail switch on the primary bot (OpenAiCompat): no approval, and
+    // the `auto` alias skips the live model-list probe.
+    let ctx = switch_test_ctx(&env, "turn_route_settings_only");
+    let out = env
+        .agent
+        .exec_switch_model(&ctx, &json!({ "model": "auto" }))
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed["status"], "switched");
+    let entry = env
+        .agent
+        .bot_route_entry(&env.bot_id)
+        .expect("route stored");
+    assert_eq!(entry.profile.model, "auto");
+    let provenance = &entry.provenance;
+    assert_eq!(
+        provenance.model, env.primary_bot.model,
+        "provenance is the pre-switch DB model, not the route model"
+    );
+
+    // Settings-only write: only a provider_config setting changes. The DB
+    // model/provider/base_url stay at the provenance values; `update_bot`
+    // still bumps `updated_at`.
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    env.db
+        .update_bot(
+            &env.bot_id,
+            kumo_proto::UpdateBotRequest {
+                provider_config: Some(ProviderConfig {
+                    acp_isolated_profile: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let db_bot = env.db.get_bot(&env.bot_id).await.unwrap().expect("bot");
+    assert_eq!(db_bot.model, env.primary_bot.model, "DB model untouched");
+    assert_eq!(
+        db_bot
+            .provider_config
+            .as_ref()
+            .and_then(|c| c.acp_isolated_profile),
+        Some(true),
+        "the settings-only write landed on the DB row"
+    );
+    assert!(
+        db_bot.updated_at != provenance.updated_at,
+        "update_bot bumped the stamp ({} -> {})",
+        provenance.updated_at,
+        db_bot.updated_at
+    );
+
+    let mock = Arc::new(MockProvider::from_turns([MockTurn::text("done")]));
+    env.agent
+        .register_provider(&env.primary_bot.id, mock.clone());
+    env.agent
+        .run_turn(&env.bot_id, "After settings-only write")
+        .await
+        .unwrap();
+
+    let recorded = mock.recorded_requests();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        recorded[0].model, "auto",
+        "the route model survives a settings-only DB write"
+    );
+    let surviving = env
+        .agent
+        .bot_route_entry(&env.bot_id)
+        .expect("route must survive a settings-only write");
+    assert_eq!(surviving.profile.model, "auto");
+
+    // The DB setting wins at the overlay read site: applying the surviving
+    // route to the current DB profile keeps `acp_isolated_profile` from
+    // the DB while the model comes from the route.
+    let mut target = env.db.get_bot(&env.bot_id).await.unwrap().expect("bot");
+    apply_route_overlay(&mut target, &surviving.profile);
+    assert_eq!(target.model, "auto");
+    assert_eq!(
+        target
+            .provider_config
+            .expect("merged config")
+            .acp_isolated_profile,
+        Some(true),
+        "settings always come from the DB profile"
+    );
+}
+
+#[tokio::test]
+async fn switch_then_routing_update_drops_route_and_db_wins() {
+    // Real-chain mirror: after `exec_switch_model`, a genuine routing edit
+    // in the DB (model) diverges from the provenance snapshot, so the route
+    // is stale at the agent layer (`route_is_stale` in `prepare_turn`),
+    // gets cleared, and the DB profile wins the next turn.
+    let env = AgentTestEnv::new("route_routing_edit_chain", AgentConfig::default()).await;
+    env.vault
+        .set_secret(kumo_proto::SetVaultKeyRequest {
+            key_name: "openai_api_key".into(),
+            secret_value: "test-key".into(),
+            provider_hint: None,
+        })
+        .unwrap();
+    let ctx = switch_test_ctx(&env, "turn_route_routing_edit");
+    let out = env
+        .agent
+        .exec_switch_model(&ctx, &json!({ "model": "auto" }))
+        .await
+        .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(parsed["status"], "switched");
+    let entry = env
+        .agent
+        .bot_route_entry(&env.bot_id)
+        .expect("route stored");
+    assert_eq!(entry.profile.model, "auto");
+    let provenance = &entry.provenance;
+
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    env.db
+        .update_bot(
+            &env.bot_id,
+            kumo_proto::UpdateBotRequest {
+                model: Some("db-model-v2".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let db_bot = env.db.get_bot(&env.bot_id).await.unwrap().expect("bot");
+    assert!(
+        db_bot.updated_at != provenance.updated_at,
+        "update_bot bumped the stamp ({} -> {})",
+        provenance.updated_at,
+        db_bot.updated_at
+    );
+
+    let mock = Arc::new(MockProvider::from_turns([MockTurn::text("done")]));
+    env.agent
+        .register_provider(&env.primary_bot.id, mock.clone());
+    env.agent
+        .run_turn(&env.bot_id, "After routing edit")
+        .await
+        .unwrap();
+
+    let recorded = mock.recorded_requests();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        recorded[0].model, "db-model-v2",
+        "a DB routing edit diverging from provenance drops the route"
+    );
+    assert!(
+        env.agent.bot_route_entry(&env.bot_id).is_none(),
+        "a stale route is cleared, not merely ignored"
+    );
+}
+
+/// Seeds the DB so the host exhaustion reroute fires on the next turn for
+/// the env's bot: the bot itself sits on the Copilot rail with an exhausted
+/// quota window, while the TokenHarbor rail (first row of the reroute
+/// catalog scan) has a window with room and a Vault key, so it is the
+/// reroute target. Returns the DB profile after the provider switch — the
+/// snapshot the reroute must record as provenance. Note `env.primary_bot`
+/// is stale after this helper (it still says OpenAiCompat); go through the
+/// DB profile instead.
+async fn seed_exhausted_copilot_bot(env: &AgentTestEnv) -> BotProfile {
+    env.db
+        .update_bot(
+            &env.bot_id,
+            kumo_proto::UpdateBotRequest {
+                provider: Some(ProviderKind::CopilotSdk),
+                model: Some("copilot-model".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    // TokenHarbor is a key-based rail: without a stored secret it is not
+    // "connected" and the reroute scan skips it despite the roomy window.
+    env.vault
+        .set_secret(kumo_proto::SetVaultKeyRequest {
+            key_name: "tokenharbor_api_key".into(),
+            secret_value: "test-th-key".into(),
+            provider_hint: None,
+        })
+        .unwrap();
+    // Exhausted Copilot window (remaining 0%): `quota_is_exhausted` fires.
+    env.db
+        .record_quota_observation(QuotaObservation {
+            bot_id: env.bot_id.clone(),
+            provider: "CopilotSdk".into(),
+            source: "copilot".into(),
+            window_label: "quota".into(),
+            remaining_percentage: Some(0.0),
+            used: Some(100),
+            size: Some(100),
+            reset_at: None,
+            is_unlimited: false,
+            wallet_usd: None,
+            raw_json: "{}".into(),
+            observed_at: "2099-01-01T00:00:00Z".into(),
+        })
+        .await
+        .unwrap();
+    // Roomy TokenHarbor window: `quota_has_room` fires for the target rail.
+    env.db
+        .record_quota_observation(QuotaObservation {
+            bot_id: env.bot_id.clone(),
+            provider: "TokenHarbor".into(),
+            source: "probe".into(),
+            window_label: "quota".into(),
+            remaining_percentage: Some(80.0),
+            used: Some(20),
+            size: Some(100),
+            reset_at: None,
+            is_unlimited: false,
+            wallet_usd: None,
+            raw_json: "{}".into(),
+            observed_at: "2099-01-01T00:00:00Z".into(),
+        })
+        .await
+        .unwrap();
+    env.db.get_bot(&env.bot_id).await.unwrap().expect("bot")
+}
+
+#[tokio::test]
+async fn reroute_then_settings_only_update_keeps_route_and_db_setting_wins() {
+    // Real-chain mirror of the switch tests above for the host exhaustion
+    // reroute: no test called `host_reroute_if_exhausted` before, so a
+    // regression in its `set_bot_route` provenance wiring would pass
+    // unnoticed. `prepare_turn` must store a route whose profile is the
+    // TokenHarbor reroute target while provenance still carries the
+    // pre-reroute DB profile (CopilotSdk / `copilot-model`) — never the
+    // mutated routed copy. A settings-only `update_bot` afterwards bumps
+    // the stamp but keeps DB routing == provenance, so the route lives
+    // and the DB setting wins at the overlay, exactly like `switch_model`.
+    let env = AgentTestEnv::new("route_reroute_settings_chain", AgentConfig::default()).await;
+    let db_bot = seed_exhausted_copilot_bot(&env).await;
+    assert_eq!(db_bot.provider, ProviderKind::CopilotSdk);
+    let target = crate::reroute::parse_rail_target("token_harbor", &db_bot)
+        .expect("token_harbor parses to a rail target");
+
+    let mock = Arc::new(MockProvider::from_turns([MockTurn::text("done")]));
+    env.agent.register_provider(&env.bot_id, mock.clone());
+    env.agent
+        .run_turn(&env.bot_id, "Reroute turn")
+        .await
+        .unwrap();
+
+    let recorded = mock.recorded_requests();
+    assert_eq!(recorded.len(), 1);
+    assert_eq!(
+        recorded[0].model, target.default_model,
+        "the host reroute sends the turn to the target rail's catalog default model"
+    );
+    let entry = env
+        .agent
+        .bot_route_entry(&env.bot_id)
+        .expect("host reroute stored a route");
+    assert_eq!(entry.profile.provider, target.kind);
+    assert_eq!(entry.profile.model, target.default_model);
+    assert_eq!(
+        entry.provenance.provider,
+        ProviderKind::CopilotSdk,
+        "provenance is the pre-reroute DB provider, not the rerouted one"
+    );
+    assert_eq!(
+        entry.provenance.model, db_bot.model,
+        "provenance is the pre-reroute DB model, not the rerouted default"
+    );
+    assert_eq!(entry.provenance.updated_at, db_bot.updated_at);
+
+    // Settings-only write: only a provider_config setting changes.
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    env.db
+        .update_bot(
+            &env.bot_id,
+            kumo_proto::UpdateBotRequest {
+                provider_config: Some(ProviderConfig {
+                    acp_isolated_profile: Some(true),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let db_bot = env.db.get_bot(&env.bot_id).await.unwrap().expect("bot");
+    assert_eq!(db_bot.model, "copilot-model", "DB model untouched");
+    assert!(
+        db_bot.updated_at != entry.provenance.updated_at,
+        "update_bot bumped the stamp ({} -> {})",
+        entry.provenance.updated_at,
+        db_bot.updated_at
+    );
+
+    mock.push_turn(MockTurn::text("done2"));
+    env.agent
+        .run_turn(&env.bot_id, "After settings-only write")
+        .await
+        .unwrap();
+
+    let recorded = mock.recorded_requests();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(
+        recorded[1].model, target.default_model,
+        "the rerouted model survives a settings-only DB write"
+    );
+    let surviving = env
+        .agent
+        .bot_route_entry(&env.bot_id)
+        .expect("reroute route must survive a settings-only write");
+    assert_eq!(surviving.profile.model, target.default_model);
+
+    // The DB setting wins at the overlay read site, as in the switch chain.
+    let mut target_bot = env.db.get_bot(&env.bot_id).await.unwrap().expect("bot");
+    apply_route_overlay(&mut target_bot, &surviving.profile);
+    assert_eq!(target_bot.model, target.default_model);
+    assert_eq!(
+        target_bot
+            .provider_config
+            .expect("merged config")
+            .acp_isolated_profile,
+        Some(true),
+        "settings always come from the DB profile"
+    );
+}
+
+#[tokio::test]
+async fn reroute_then_routing_update_drops_route_and_db_wins() {
+    // Real-chain mirror for the host exhaustion reroute: after the reroute
+    // stored its route, a genuine routing edit in the DB (provider + model
+    // + base_url, moving the bot off the exhausted Copilot rail) diverges
+    // from the provenance snapshot, so `prepare_turn` drops and clears the
+    // route and the DB profile wins the next turn. (A model-only edit that
+    // stayed on the exhausted Copilot rail would legitimately re-trigger a
+    // fresh reroute in the same `prepare_turn`, masking the drop.)
+    let env = AgentTestEnv::new("route_reroute_routing_chain", AgentConfig::default()).await;
+    let _db_bot = seed_exhausted_copilot_bot(&env).await;
+
+    let mock = Arc::new(MockProvider::from_turns([MockTurn::text("done")]));
+    env.agent.register_provider(&env.bot_id, mock.clone());
+    env.agent
+        .run_turn(&env.bot_id, "Reroute turn")
+        .await
+        .unwrap();
+    let entry = env
+        .agent
+        .bot_route_entry(&env.bot_id)
+        .expect("host reroute stored a route");
+    assert_eq!(entry.profile.provider, ProviderKind::TokenHarbor);
+    assert_eq!(
+        entry.provenance.model, "copilot-model",
+        "provenance is the pre-reroute DB model, not the rerouted default"
+    );
+
+    tokio::time::sleep(Duration::from_millis(2)).await;
+    env.db
+        .update_bot(
+            &env.bot_id,
+            kumo_proto::UpdateBotRequest {
+                provider: Some(ProviderKind::OpenAiCompat),
+                model: Some("db-model-v2".into()),
+                base_url: Some("http://localhost:11434/v1".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let db_bot = env.db.get_bot(&env.bot_id).await.unwrap().expect("bot");
+    assert!(
+        db_bot.updated_at != entry.provenance.updated_at,
+        "update_bot bumped the stamp ({} -> {})",
+        entry.provenance.updated_at,
+        db_bot.updated_at
+    );
+
+    mock.push_turn(MockTurn::text("done2"));
+    env.agent
+        .run_turn(&env.bot_id, "After routing edit")
+        .await
+        .unwrap();
+
+    let recorded = mock.recorded_requests();
+    assert_eq!(recorded.len(), 2);
+    assert_eq!(
+        recorded[1].model, "db-model-v2",
+        "a DB routing edit diverging from provenance drops the reroute"
+    );
+    assert!(
+        env.agent.bot_route_entry(&env.bot_id).is_none(),
+        "a stale reroute is cleared, not merely ignored"
     );
 }
 
@@ -1319,6 +1932,125 @@ async fn dispatch_rejects_a_disallowed_computer_surface_tool_before_the_provider
     assert!(
         provider_calls.is_empty(),
         "provider must never be consulted, got calls: {provider_calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn forbidden_code_executing_mcp_tool_is_never_advertised_nor_dispatched() {
+    // End-to-end B1: the real `collect_tools_for_bot` + `execute_single_tool`
+    // over the provider naming scheme, on the one bot config that would
+    // otherwise reach the browser server (mode on, id allowlisted).
+    let env = AgentTestEnv::new("mcp_forbidden_e2e", AgentConfig::default()).await;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    env.agent.set_external_tools(Arc::new(SurfaceExternalTools {
+        calls: calls.clone(),
+    }));
+
+    let mut bot = env.primary_bot.clone();
+    bot.computer = ComputerConfig {
+        mode: ComputerMode::Browser,
+        mcp_servers: vec!["browser-b1".to_string()],
+        ..Default::default()
+    };
+
+    let hidden = [
+        // Closed set (Playwright 0.0.87).
+        "mcp__browser-b1__browser_run_code_unsafe",
+        "mcp__browser-b1__browser_evaluate",
+        // Pattern class (a different tooling's JavaScript runner).
+        "mcp__browser-b1__evaluate_script",
+        // Tripwire: malformed claim of the surface server.
+        "mcp__browser-b1__browser_evaluate__again",
+    ];
+
+    // (a) Advertise: the allowlisted server's ordinary tool is shown, every
+    // code-executing name and the malformed claim are not.
+    let names: Vec<String> = env
+        .agent
+        .collect_tools_for_bot(&bot)
+        .await
+        .iter()
+        .map(|tool| tool.name.clone())
+        .collect();
+    assert!(
+        names.iter().any(|n| n == "mcp__browser-b1__navigate"),
+        "the surface server's ordinary tool must stay advertised: {names:?}"
+    );
+    for name in hidden {
+        assert!(
+            !names.iter().any(|n| n == name),
+            "{name} must never be advertised: {names:?}"
+        );
+    }
+
+    // (b) Dispatch: each call is refused before the provider, which records
+    // no call at all. The reason is honest (`forbidden` / `malformed`), not a
+    // pretend "unknown tool".
+    let ctx = TurnContext {
+        bot_id: env.bot_id.clone(),
+        bot: bot.clone(),
+        turn_id: "turn_forbidden_e2e".into(),
+        delegation_depth: 0,
+        cancel: CancelToken::default(),
+        route_switches: Arc::new(Mutex::new(0)),
+    };
+    for name in hidden {
+        let (output, is_error) = env
+            .agent
+            .execute_single_tool(
+                &ctx,
+                &kumo_proto::ToolCallDto {
+                    id: format!("c-{name}"),
+                    name: name.into(),
+                    arguments: json!({}),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(is_error, "{name} must be a tool error");
+        if name.ends_with("__again") {
+            assert!(
+                output.contains("malformed or ambiguous"),
+                "the tripwire branch must answer for {name}: {output}"
+            );
+        } else {
+            assert!(
+                output.contains("forbidden"),
+                "the forbidden branch must answer for {name}: {output}"
+            );
+            assert!(
+                output.contains("cannot call it in any mode"),
+                "no allowlist hint for {name}: {output}"
+            );
+        }
+        assert!(!output.contains('\n'), "one line: {output}");
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "the provider must never see {name}, got {:?}",
+            calls.lock().unwrap()
+        );
+    }
+
+    // (c) The provider path is live in this fixture: the same bot and gate
+    // let the ordinary tool through, so (b) proves the gate and not a dead
+    // fixture.
+    let (output, is_error) = env
+        .agent
+        .execute_single_tool(
+            &ctx,
+            &kumo_proto::ToolCallDto {
+                id: "c-ok".into(),
+                name: "mcp__browser-b1__navigate".into(),
+                arguments: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!is_error, "ordinary tool must be callable: {output}");
+    assert_eq!(
+        calls.lock().unwrap().clone(),
+        vec!["mcp__browser-b1__navigate".to_string()],
+        "exactly the allowed call reached the provider"
     );
 }
 

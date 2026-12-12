@@ -1044,6 +1044,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn computer_action_rows_are_explicit_none_even_on_always() {
+        let db = Db::open_in_memory().unwrap();
+        let gate = ApprovalGate::new(db);
+        // The native computer-action gate requests through the same
+        // explicit-none shape: no identity is ever derived for the kind,
+        // even with a path/command present in the payload.
+        let args = serde_json::json!({ "tool": "mcp__browser-b1__browser_navigate", "path": "apps/x", "command": "rm -rf /" });
+        assert_eq!(
+            ToolPolicyIdentity::from_gated_args_in_workspace(
+                "mcp__browser-b1__browser_navigate",
+                ApprovalKind::ComputerAction,
+                Some(Path::new("/work/space")),
+                &args,
+            ),
+            None
+        );
+        let apr = gate
+            .request_approval(
+                Some("bot_1".to_string()),
+                ApprovalKind::ComputerAction,
+                "Computer action on server 'browser-b1'".to_string(),
+                args,
+            )
+            .await
+            .unwrap();
+
+        let outcome = gate
+            .decide_with_evidence(&apr.id, decide(true))
+            .await
+            .unwrap();
+        assert_eq!(outcome.response.approval.status, ApprovalStatus::Approved);
+        assert_eq!(outcome.evidence, PolicyEvidence::ExplicitNone);
+        assert!(
+            !outcome.response.policy_recorded,
+            "the gate never records a policy itself; the server handler must also refuse"
+        );
+    }
+
+    #[tokio::test]
     async fn gated_identity_is_carried_atomically_through_decide() {
         let db = Db::open_in_memory().unwrap();
         let gate = ApprovalGate::new(db);

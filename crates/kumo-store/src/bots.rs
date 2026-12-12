@@ -132,6 +132,14 @@ impl Db {
     /// compaction (the clear flow calls this after archiving messages);
     /// passing Some values records a fresh compaction. Returns the new state,
     /// or None when no such bot exists.
+    ///
+    /// `updated_at` is deliberately left untouched: compaction rewrites chat
+    /// bookkeeping, not the bot profile. Bumping the stamp here made an
+    /// in-turn compaction look like a user profile edit to the agent's
+    /// in-memory model-route overlay, which then dropped the user's
+    /// `switch_model` choice on the next turn (silent revert to the DB
+    /// profile's rail). Nothing lists bots by `updated_at`, so the stamp
+    /// gains no meaning by moving.
     pub async fn update_bot_compaction(
         &self,
         bot_id: &str,
@@ -142,10 +150,9 @@ impl Db {
         let summary_markdown = summary_markdown.map(str::to_string);
         let compacted_up_to_message_id = compacted_up_to_message_id.map(str::to_string);
         self.call(move |conn| {
-            let now = Utc::now().to_rfc3339();
             let changed = conn.execute(
-                "UPDATE bots SET compaction_summary = ?1, compacted_up_to_message_id = ?2, updated_at = ?3 WHERE id = ?4",
-                params![summary_markdown, compacted_up_to_message_id, now, bot_id],
+                "UPDATE bots SET compaction_summary = ?1, compacted_up_to_message_id = ?2 WHERE id = ?3",
+                params![summary_markdown, compacted_up_to_message_id, bot_id],
             )?;
             if changed == 0 {
                 return Ok(None);
@@ -815,5 +822,56 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(untouched.computer, ComputerConfig::default());
+    }
+
+    #[tokio::test]
+    async fn compaction_state_writes_leave_the_profile_stamp_alone() {
+        // Compaction is chat bookkeeping, not a bot profile edit: it must
+        // never move `updated_at`, because the agent treats a newer stamp
+        // as "the user rewrote the bot" and drops the in-memory model route.
+        let db = Db::open_in_memory().unwrap();
+        let bot = db.create_bot(create_req(None)).await.unwrap();
+        let stamp = || {
+            let db = db.clone();
+            let id = bot.id.clone();
+            async move { db.get_bot(&id).await.unwrap().unwrap().updated_at }
+        };
+
+        let before = stamp().await;
+        db.update_bot_compaction(&bot.id, Some("ozet"), None)
+            .await
+            .unwrap()
+            .expect("bot exists");
+        assert_eq!(
+            stamp().await,
+            before,
+            "compaction must not bump the profile stamp"
+        );
+
+        // A reset (clear flow) is the same write path: still no bump.
+        db.update_bot_compaction(&bot.id, None, None)
+            .await
+            .unwrap()
+            .expect("bot exists");
+        assert_eq!(stamp().await, before, "a compaction reset must not bump it");
+
+        // A real profile edit still moves the stamp; the fix narrowed the
+        // write, it did not freeze the column.
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        db.update_bot(
+            &bot.id,
+            UpdateBotRequest {
+                name: Some("Renamed".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap()
+        .expect("bot exists");
+        assert_ne!(
+            stamp().await,
+            before,
+            "a profile edit must still move the stamp"
+        );
     }
 }

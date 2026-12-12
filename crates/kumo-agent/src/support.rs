@@ -8,10 +8,7 @@ use super::usage_meter::TurnUsage;
 use super::{AgentError, AgentLoop, AgentResult};
 use chrono::Utc;
 use kumo_bots::primary_management_tool_defs;
-use kumo_proto::{
-    mcp_surface_claim_from_tool_name, BotProfile, BotRole, EventEnvelope, EventKind, ProviderKind,
-    ToolCallDto,
-};
+use kumo_proto::{BotProfile, BotRole, EventEnvelope, EventKind, ProviderKind, ToolCallDto};
 use kumo_provider::{
     build_tokenharbor_provider, vault_candidates_for_openai_base, vault_candidates_for_provider,
     vault_key_for_openai_base, AnthropicProvider, ChatToolDef, ModelProvider, OpenAiCompatProvider,
@@ -74,36 +71,38 @@ impl AgentLoop {
             .and_then(|g| g.clone());
         if let Some(provider) = ext {
             for def in provider.list_tools().await {
-                // Computer-surface MCP servers (`browser-`/`computer-` ids) are
-                // advertised only when the bot's computer mode is on and the
-                // server id is in its `computer.mcp_servers` allowlist. General
-                // servers and tool names that are not MCP-shaped are untouched.
-                // The server id is parsed from the provider's exposed name
-                // (`mcp__<server_id>__<tool_name>`, see `kumo-mcp`
-                // `format_mcp_tool_name`), so the same rule as the dispatch
-                // gate in `tool_exec` decides visibility here.
-                if let Some(server_id) = mcp_surface::mcp_server_id_from_tool_name(&def.name) {
-                    if !mcp_surface::computer_surface_allowed(&bot.computer, server_id) {
+                // One decision for both sides of the gate: a tool the
+                // dispatch gate would refuse is never advertised (the model
+                // is never shown an uncallable tool, and is never denied a
+                // tool it was shown). `mcp_tool_advertised` is that gate,
+                // single-sourced, so advertise and dispatch cannot drift
+                // apart — it covers the forbidden code-executing tools
+                // (`browser_run_code_unsafe`, `browser_evaluate` and the
+                // name-pattern class), the computer-surface mode/allowlist
+                // rule, the F14 malformed-claim tripwire and (N1) an
+                // unverifiable surface name: a raw name carrying
+                // non-ASCII/control characters, or the format stage's
+                // marker for one, is hidden here exactly as the dispatch
+                // gate refuses it with `FORBIDDEN_TOOL_UNVERIFIABLE_NAME`.
+                if !mcp_surface::mcp_tool_advertised(&bot.computer, &def.name) {
+                    // Only hostile input (a name the formatter cannot
+                    // produce, or an unverifiable surface name) is worth a
+                    // WARN; a forbidden tool, `Off` mode or a missing
+                    // allowlist entry is a persistent configuration state,
+                    // so it logs at DEBUG instead of re-warning every turn.
+                    if mcp_surface::is_surface_claim_tripwire(&def.name) {
+                        tracing::warn!(
+                            bot_id = %bot.id,
+                            tool = %mcp_surface::single_line_echo(&def.name),
+                            "hiding malformed or unverifiable computer-surface MCP tool name"
+                        );
+                    } else {
                         tracing::debug!(
                             bot_id = %bot.id,
-                            server = %server_id,
-                            tool = %def.name,
-                            "hiding computer-surface MCP tool not allowed for this bot"
+                            tool = %mcp_surface::single_line_echo(&def.name),
+                            "hiding MCP tool the dispatch gate would refuse"
                         );
-                        continue;
                     }
-                } else if let Some(claim) = mcp_surface_claim_from_tool_name(&def.name) {
-                    // Tripwire (F14): the strict parser refuses this name but
-                    // its leading segment still claims a computer-surface
-                    // server. `format_mcp_tool_name` cannot produce such a
-                    // name, so hide it instead of advertising a tool the
-                    // dispatch gate would reject as unattributable.
-                    tracing::warn!(
-                        bot_id = %bot.id,
-                        server = %claim,
-                        tool = %def.name,
-                        "hiding malformed computer-surface MCP tool name"
-                    );
                     continue;
                 }
                 if let Err(reason) = registry.insert(def, ToolSource::Mcp("mcp".to_string())) {

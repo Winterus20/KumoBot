@@ -10,7 +10,7 @@ use copilot_sdk::types::{
     MessageOptions, SystemMessageConfig,
 };
 use copilot_sdk::{Client, IndexMap};
-use kumo_proto::{BotProfile, ComputerConfig, McpServerConfig};
+use kumo_proto::{BotProfile, ComputerConfig, McpServerConfig, McpServerSummary};
 use tokio::sync::{mpsc, Notify};
 use tracing::{debug, warn};
 
@@ -125,11 +125,19 @@ pub(super) fn unsent_final_suffix<'a>(final_content: &'a str, streamed: &str) ->
 }
 
 /// The Copilot session MCP servers a bot's computer config may receive:
-/// the shared scope rule (`crate::mcp_scope::scope_mcp_configs`, Major-3)
+/// the shared scope rule
+/// (`crate::mcp_scope::scope_mcp_configs_with_forbidden_tools`, Major-3 + B1)
 /// — enabled general-purpose servers in every mode, plus enabled
-/// `browser-`/`computer-` surface servers only while `mode` is not Off
-/// and their id is named in `computer.mcp_servers` — converted to the
-/// SDK's stdio shape.
+/// `browser-`/`computer-` surface servers only while `mode` is not Off,
+/// their id is named in `computer.mcp_servers`, and their tools are actually
+/// observable — converted to the SDK's stdio shape.
+///
+/// The tool-level rule (B1) is part of the same call: a server that
+/// advertises a code-executing tool is dropped, and a computer-surface server
+/// whose `tools/list` Kumo could not observe is dropped as well (fail-closed
+/// — the SDK spawns the server itself, so nothing of Kumo's would ever refuse
+/// the tool). `discovered` is the MCP manager's `list_servers()` view;
+/// general-purpose servers keep the previous not-yet-discovered behaviour.
 ///
 /// Keying (F19): the SDK consumes `Map<String, McpServerConfig>` and its
 /// stdio config carries no display-name field, so the map key is the only
@@ -148,8 +156,10 @@ pub(super) fn unsent_final_suffix<'a>(final_content: &'a str, streamed: &str) ->
 pub(super) fn scoped_copilot_mcp_servers(
     computer: &ComputerConfig,
     candidates: &[McpServerConfig],
+    discovered: &[McpServerSummary],
 ) -> IndexMap<String, CopilotMcpServerConfig> {
-    let scoped = crate::mcp_scope::scope_mcp_configs(computer, candidates);
+    let scoped =
+        crate::mcp_scope::scope_mcp_configs_with_forbidden_tools(computer, candidates, discovered);
     let mut servers = IndexMap::new();
     for config in scoped {
         let key = config.id.trim();
@@ -197,9 +207,12 @@ impl CopilotSdkManager {
     /// this bot's computer config allows (see `scoped_copilot_mcp_servers`):
     /// enabled general-purpose servers in every mode, plus only the enabled
     /// `browser-`/`computer-` surface servers named in
-    /// `computer.mcp_servers` while the mode is on. `mcp_candidates` is the
-    /// daemon's configured server set; enabled/mode/allowlist filtering
-    /// happens here, so the full set may be passed.
+    /// `computer.mcp_servers` while the mode is on and whose tools the
+    /// manager could actually observe. `mcp_candidates` is the daemon's
+    /// configured server set and `mcp_discovered` its `list_servers()` view;
+    /// enabled/mode/allowlist/tool filtering happens here, so the full set
+    /// may be passed.
+    #[allow(clippy::too_many_arguments)]
     pub async fn run_turn_with_mcp_configs(
         &self,
         bot: &BotProfile,
@@ -207,9 +220,10 @@ impl CopilotSdkManager {
         prompt: &str,
         working_dir: Option<&Path>,
         mcp_candidates: &[McpServerConfig],
+        mcp_discovered: &[McpServerSummary],
         tx: mpsc::Sender<ExternalAgentEvent>,
     ) -> ExternalResult<()> {
-        let mcp_servers = scoped_copilot_mcp_servers(&bot.computer, mcp_candidates);
+        let mcp_servers = scoped_copilot_mcp_servers(&bot.computer, mcp_candidates, mcp_discovered);
         self.run_turn_inner(bot, kumo_bot_id, prompt, working_dir, mcp_servers, tx)
             .await
     }

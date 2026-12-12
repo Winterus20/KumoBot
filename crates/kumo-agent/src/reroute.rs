@@ -1,6 +1,7 @@
 //! Host quota-exhaustion rerouting for external rails, plus the static rail
 //! catalog (`RailTarget` rows) and quota/rail resolution helpers.
 
+use super::control::BotRoute;
 use super::AgentLoop;
 use kumo_proto::{AcpPreset, BotProfile, ProviderConfig, ProviderKind};
 use kumo_provider::catalog::{
@@ -108,7 +109,41 @@ impl AgentLoop {
                     "quota reroute target model not in live list"
                 );
             }
-            self.set_bot_route(bot_id, routed.clone());
+            // Provenance is the DB profile at reroute time, not `bot`
+            // (which may already carry a live route overlay applied in
+            // `prepare_turn`) and never the mutated `routed` copy. A load
+            // failure falls back to the incoming bot snapshot. The fallback
+            // snapshot may already carry that overlay, so the recorded
+            // provenance may equal the overlay's routing instead of the DB
+            // routing; the next DB write then reads as a routing divergence
+            // and drops this route early (conservative, but logged below
+            // instead of silent).
+            let provenance_source = match self.inner.db.get_bot(bot_id).await {
+                Ok(Some(db_bot)) => db_bot,
+                Ok(None) => {
+                    tracing::warn!(
+                        bot_id = %bot_id,
+                        "get_bot returned no profile at reroute time; falling back to the \
+                         incoming bot snapshot for route provenance (it may carry a route \
+                         overlay, so this route may drop early at the next DB write)"
+                    );
+                    bot.clone()
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        bot_id = %bot_id,
+                        error = ?err,
+                        "get_bot failed at reroute time; falling back to the incoming bot \
+                         snapshot for route provenance (it may carry a route overlay, so \
+                         this route may drop early at the next DB write)"
+                    );
+                    bot.clone()
+                }
+            };
+            self.set_bot_route(
+                bot_id,
+                BotRoute::with_provenance(routed.clone(), &provenance_source),
+            );
             self.push_system_update(
                 bot_id,
                 route_switch_block(&routed, current.rail_id, "host quota reroute"),
