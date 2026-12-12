@@ -373,9 +373,46 @@ fn header_keyboard_cursor_moves_and_activates() {
     assert_eq!(s.header_model_selected, 0);
     s.header_model_move(true);
     s.header_model_activate_selected();
-    assert!(!s.header_model_menu_open);
+    // gpt-x reports effort levels, so the menu stays open for the level pick
+    // (the default was applied to the draft either way).
+    assert!(s.header_model_menu_open);
     assert_eq!(s.bot_edit.model, "gpt-x");
     assert_eq!(s.bot_edit.acp_effort, "low");
+}
+
+#[test]
+fn header_pick_with_levels_stays_open_and_levels_land_on_the_new_model() {
+    let mut s = header_menu_state();
+    s.toggle_header_model_menu();
+    s.select_header_model("openai-compat", "gpt-x");
+    assert!(s.header_model_menu_open, "a model with levels keeps the menu open");
+    assert_eq!(s.bot_edit.model, "gpt-x");
+    // The effort row follows the draft, not the still-saved profile model.
+    let effort = s.header_effort().expect("levels of the picked model");
+    assert_eq!(effort.supported, vec!["low".to_string(), "high".to_string()]);
+    assert_eq!(effort.selected.as_deref(), Some("low"));
+    s.select_header_effort("high");
+    assert_eq!(s.bot_edit.acp_effort, "high");
+    assert_eq!(
+        s.header_effort_memory
+            .get("openai-compat:gpt-x")
+            .map(|v| v.as_str()),
+        Some("high"),
+        "memory keys on the picked model, not the previous one"
+    );
+}
+
+#[test]
+fn header_pick_without_levels_closes_the_menu() {
+    let mut s = header_menu_state();
+    s.provider_models.insert(
+        "copilot".to_string(),
+        vec![header_model_info("plain-model")],
+    );
+    s.toggle_header_model_menu();
+    s.select_header_model("copilot", "plain-model");
+    assert!(!s.header_model_menu_open);
+    assert_eq!(s.bot_edit.model, "plain-model");
 }
 
 #[test]

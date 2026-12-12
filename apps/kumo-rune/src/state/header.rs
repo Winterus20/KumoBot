@@ -1101,7 +1101,28 @@ impl AppState {
     /// model's default effort. That fallback matches what backends
     /// apply for an unset effort (the session/provider default), so
     /// the shown chip never contradicts the applied value.
+    /// Whether the bot-panel draft (provider/preset/model) has moved away
+    /// from the saved profile: after a header pick the draft is the model
+    /// being configured and the effort row must follow it, not the profile
+    /// the server has not echoed back yet.
+    fn header_draft_differs(&self) -> bool {
+        let Some(profile) = self.selected_bot_profile() else {
+            return false;
+        };
+        let preset = profile
+            .provider_config
+            .clone()
+            .unwrap_or_default()
+            .acp_preset;
+        self.bot_edit.provider != profile.provider
+            || self.bot_edit.acp_preset != preset
+            || self.bot_edit.model != profile.model
+    }
+
     pub fn header_effort(&self) -> Option<HeaderEffort> {
+        if self.header_draft_differs() {
+            return self.draft_effort_choices();
+        }
         let profile = self.selected_bot_profile()?;
         let current_preset = profile
             .provider_config
@@ -1153,6 +1174,10 @@ impl AppState {
     /// default again (the "Varsayılan" chip). Draft, panel field edit
     /// and effort memory follow, then an immediate config commit.
     pub fn select_header_effort_default(&mut self) {
+        if self.header_draft_differs() {
+            self.select_draft_effort_default();
+            return;
+        }
         if let Some(p) = self.selected_bot_profile().cloned() {
             let preset = p.provider_config.clone().unwrap_or_default().acp_preset;
             if let Some(entry_id) = self
@@ -1184,6 +1209,10 @@ impl AppState {
     /// edit kept in step) and an immediate provider-config commit.
     /// The menu stays open; unsupported levels are ignored.
     pub fn select_header_effort(&mut self, effort: &str) {
+        if self.header_draft_differs() {
+            self.select_draft_effort(effort);
+            return;
+        }
         let Some(current) = self.header_effort() else {
             return;
         };
@@ -1380,8 +1409,10 @@ impl AppState {
     /// provider-config commit first when the provider/preset changes (the
     /// bot panel's select_provider order), then one UpdateBot with
     /// provider+model. Picking the already-active model only closes.
+    /// Picking a model that carries reasoning levels keeps the menu open:
+    /// the level pick is the second half of the same choice, and the effort
+    /// row below the panes now targets the drafted model.
     pub fn select_header_model(&mut self, entry_id: &str, model_id: &str) {
-        self.header_model_menu_open = false;
         let Some(entry) = self.providers.iter().find(|p| p.id == entry_id).cloned() else {
             return;
         };
@@ -1396,6 +1427,7 @@ impl AppState {
         let provider_changed =
             profile.provider != entry.provider || current_preset != entry.acp_preset;
         if !provider_changed && profile.model == model_id {
+            self.header_model_menu_open = false;
             return;
         }
         self.record_header_recent(entry_id, model_id);
@@ -1443,5 +1475,18 @@ impl AppState {
                 ..Default::default()
             },
         );
+        if self.draft_effort_choices().is_some() {
+            // Stay open on the picked provider with the cursor on the picked
+            // row, so the level chips under the panes are the next click.
+            self.header_model_menu_open = true;
+            self.header_rail_focus = Some(entry.id.clone());
+            self.header_model_selected = self
+                .header_pane_rows()
+                .iter()
+                .position(|(eid, mid)| eid == entry_id && mid == model_id)
+                .unwrap_or(0);
+        } else {
+            self.header_model_menu_open = false;
+        }
     }
 }

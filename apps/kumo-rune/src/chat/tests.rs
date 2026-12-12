@@ -985,6 +985,52 @@ fn model_menu_row_pick_switches_the_bot_model() {
 }
 
 #[test]
+fn model_menu_pick_with_levels_stays_open_for_the_level_pick() {
+    let mut s = AppState::new();
+    s.load_demo();
+    // One plain model and one with reasoning levels on the bot's provider:
+    // the levelled pick must keep the menu open with its chips below.
+    s.provider_models.insert(
+        "open_ai_compat".to_string(),
+        vec![
+            kumo_proto::ProviderModelInfo {
+                id: "gpt-demo".to_string(),
+                ..Default::default()
+            },
+            kumo_proto::ProviderModelInfo {
+                id: "gpt-effort".to_string(),
+                supported_efforts: vec!["low".to_string(), "high".to_string()],
+                default_effort: Some("low".to_string()),
+                supports_reasoning: true,
+                ..Default::default()
+            },
+        ],
+    );
+    s.header_model_menu_open = true;
+    let mut rt = Runtime::new(s, model_menu_view, (1280.0, 800.0), Env::new(true, 1.0));
+    for _ in 0..24 {
+        rt.frame(1.0 / 60.0);
+    }
+    let row = find(&rt, "header-model-open_ai_compat-gpt-effort");
+    click(&mut rt, centre(&row));
+    settle(&mut rt);
+    assert_eq!(rt.state.bot_edit.model, "gpt-effort");
+    assert!(
+        rt.state.header_model_menu_open,
+        "a model with levels keeps the menu open"
+    );
+    find(&rt, "header-model-effort");
+    let high = find(&rt, "header-effort-high");
+    click(&mut rt, centre(&high));
+    settle(&mut rt);
+    assert_eq!(rt.state.bot_edit.acp_effort, "high");
+    assert!(
+        rt.state.header_model_menu_open,
+        "the level pick itself keeps the menu open"
+    );
+}
+
+#[test]
 fn human_model_label_speaks_human() {
     assert_eq!(
         human_model_label("opencode/muse-ember-1.1-free"),

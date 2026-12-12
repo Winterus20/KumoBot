@@ -809,6 +809,23 @@ pub fn model_menu_overlay(
             .find(|e| e.provider == prof.provider && e.acp_preset == preset)
             .map(|e| e.id.clone())
     });
+    // Effective selection rides on the draft: it mirrors the saved profile
+    // until a pick lands, then it IS the pick (the profile follows on the
+    // server echo). Row checks and the effort label read the same pair, so a
+    // menu kept open after a pick shows the new model everywhere at once.
+    let effective_model = if s.bot_edit.model.trim().is_empty() {
+        current_model.clone()
+    } else {
+        Some(s.bot_edit.model.clone())
+    };
+    let effective_entry_id = s
+        .providers
+        .iter()
+        .find(|e| {
+            e.provider == s.bot_edit.provider && e.acp_preset == s.bot_edit.acp_preset
+        })
+        .map(|e| e.id.clone())
+        .or_else(|| current_entry_id.clone());
     // Chrome around the panes: padding, title, search, count and footer, plus
     // the effort block when the present model reports levels.
     let effort_h = if effort.is_some() { 58.0 } else { 0.0 };
@@ -1035,8 +1052,8 @@ pub fn model_menu_overlay(
                         .find(|e| e.id == entry_id)
                         .map(|e| e.label.clone())
                         .unwrap_or_default();
-                    let selected = current_entry_id.as_deref() == Some(entry_id.as_str())
-                        && current_model.as_deref() == Some(model_id.as_str());
+                    let selected = effective_entry_id.as_deref() == Some(entry_id.as_str())
+                        && effective_model.as_deref() == Some(model_id.as_str());
                     rows_col = rows_col.child(header_model_row(
                         theme,
                         HeaderModelRowSpec {
@@ -1117,8 +1134,9 @@ pub fn model_menu_overlay(
                         }
                     }
                     for model in &group.models {
-                        let selected = group.is_current
-                            && current_model.as_deref() == Some(model.id.as_str());
+                        let selected = effective_entry_id.as_deref()
+                            == Some(group.entry_id.as_str())
+                            && effective_model.as_deref() == Some(model.id.as_str());
                         let keyboard_selected = flat_idx == s.header_model_selected;
                         flat_idx += 1;
                         gcol = gcol.child(header_model_row(
@@ -1167,11 +1185,12 @@ pub fn model_menu_overlay(
     };
     card = card.child(body);
 
-    // Effort (reasoning level) belongs to the bot's current model, not to the
-    // row under the cursor: it sits under the panes, titled with that model, so
-    // a pick never looks like it re-levels the model it is about to switch to.
+    // Effort (reasoning level) belongs to the effective model (the draft:
+    // the saved one until a pick lands, the pick after), not to the row under
+    // the cursor: it sits under the panes, titled with that model, so a pick
+    // never looks like it re-levels the model it is about to switch to.
     if let Some(effort) = effort {
-        let effort_model = current_model
+        let effort_model = effective_model
             .as_deref()
             .filter(|m| !m.is_empty())
             .map(human_model_label)
