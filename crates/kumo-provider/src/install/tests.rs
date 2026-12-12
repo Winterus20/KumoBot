@@ -23,10 +23,8 @@
         let opencode = install_spec("acp_opencode").unwrap();
         assert_eq!(opencode.kind, ProviderInstallKind::Automatic);
         assert!(matches!(
-            opencode.recipe,
-            Some(InstallRecipe::Npm {
-                package: "@opencode/cli"
-            })
+            opencode.recipes.as_slice(),
+            [InstallRecipe::Npm { package }] if package == "@opencode/cli"
         ));
         assert_eq!(opencode.command_display, "npm install -g @opencode/cli");
         assert_eq!(
@@ -38,12 +36,181 @@
         let agy = install_spec("acp_antigravity").unwrap();
         assert_eq!(agy.kind, ProviderInstallKind::Automatic);
         assert!(matches!(
-            agy.recipe,
-            Some(InstallRecipe::OfficialScript { .. })
+            agy.recipes.as_slice(),
+            [InstallRecipe::OfficialScript { .. }]
         ));
         assert_eq!(agy.binary, "agy");
         // Antigravity updates through its own `agy update` self-update.
         assert_eq!(agy.upgrade_command.as_deref(), Some("agy update"));
+    }
+
+    #[test]
+    fn grok_and_cursor_rails_use_official_script_installers() {
+        // Both URLs verified 2026-12-12 via direct fetch (HTTP 200, real
+        // installer scripts); neither vendor script takes a --dir flag.
+        let grok = install_spec("acp_grok").unwrap();
+        assert_eq!(grok.kind, ProviderInstallKind::Automatic);
+        assert_eq!(grok.binary, "grok");
+        assert_eq!(grok.upgrade_command.as_deref(), Some("grok update"));
+        match grok.recipes.as_slice() {
+            [InstallRecipe::OfficialScript { url, dir_flag, windows_ps_url }] => {
+                assert_eq!(url, "https://x.ai/cli/unified/install.sh");
+                assert!(dir_flag.is_empty(), "grok takes no --dir flag from the daemon");
+                assert_eq!(
+                    windows_ps_url.as_deref(),
+                    Some("https://x.ai/cli/unified/install.ps1")
+                );
+            }
+            other => panic!("grok must be one official-script step, got {other:?}"),
+        }
+
+        let cursor = install_spec("cursor_acp").unwrap();
+        assert_eq!(cursor.kind, ProviderInstallKind::Automatic);
+        assert_eq!(cursor.binary, "cursor-agent");
+        assert_eq!(cursor.upgrade_command, None);
+        match cursor.recipes.as_slice() {
+            [InstallRecipe::OfficialScript { url, dir_flag, windows_ps_url }] => {
+                assert_eq!(url, "https://cursor.com/install");
+                assert!(dir_flag.is_empty(), "cursor takes no --dir flag from the daemon");
+                assert_eq!(
+                    windows_ps_url.as_deref(),
+                    Some("https://cursor.com/install?win32=true")
+                );
+            }
+            other => panic!("cursor must be one official-script step, got {other:?}"),
+        }
+
+        // The empty dir_flag changes the dry-run display: no invented target.
+        #[cfg(windows)]
+        assert_eq!(
+            install_plan(&grok),
+            vec!["powershell -File <https://x.ai/cli/unified/install.ps1>".to_string()]
+        );
+        #[cfg(not(windows))]
+        assert_eq!(
+            install_plan(&grok),
+            vec!["bash <https://x.ai/cli/unified/install.sh>".to_string()]
+        );
+    }
+
+
+    #[test]
+    fn claude_code_rail_is_automatic_two_step_install() {
+        let spec = install_spec("acp_claude_code").unwrap();
+        assert_eq!(spec.kind, ProviderInstallKind::Automatic);
+        assert_eq!(spec.binary, "claude-agent-acp");
+        assert_eq!(spec.upgrade_command, None);
+        assert!(!spec.recipes.is_empty());
+        match spec.recipes.last().unwrap() {
+            InstallRecipe::GithubArchive { url, asset } => {
+                assert!(
+                    url.contains(
+                        "agentclientprotocol/claude-agent-acp/releases/latest/download/"
+                    ),
+                    "{url}"
+                );
+                assert!(url.ends_with(asset.as_str()), "{url}");
+            }
+            other => panic!("last claude step must be the archive, got {other:?}"),
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(spec.recipes.len(), 2);
+            assert!(matches!(
+                &spec.recipes[0],
+                InstallRecipe::PackageManager { program, args, display }
+                    if program == "winget"
+                        && args.iter().any(|a| a == "Anthropic.ClaudeCode")
+                        && args.iter().any(|a| a == "--accept-package-agreements")
+                        && display == "winget install Anthropic.ClaudeCode"
+            ));
+            let expected_asset = if cfg!(target_arch = "aarch64") {
+                "claude-agent-acp-windows-arm64.zip"
+            } else {
+                "claude-agent-acp-windows-x64.zip"
+            };
+            assert!(
+                spec.command_display.contains(expected_asset),
+                "{}",
+                spec.command_display
+            );
+            assert!(spec
+                .command_display
+                .contains("winget install Anthropic.ClaudeCode"));
+        }
+    }
+
+    #[test]
+    fn recipes_round_trip_through_serde() {
+        let recipes = vec![
+            InstallRecipe::Npm {
+                package: "@opencode/cli".to_string(),
+            },
+            InstallRecipe::OfficialScript {
+                url: "https://example.com/install.sh".to_string(),
+                dir_flag: "--dir".to_string(),
+                windows_ps_url: Some("https://example.com/install.ps1".to_string()),
+            },
+            InstallRecipe::OfficialScript {
+                url: "https://example.com/install.sh".to_string(),
+                dir_flag: "--dir".to_string(),
+                windows_ps_url: None,
+            },
+            InstallRecipe::OfficialScript {
+                url: "https://example.com/install.sh".to_string(),
+                // Empty dir_flag (vendor script self-targets) round-trips too.
+                dir_flag: String::new(),
+                windows_ps_url: None,
+            },
+            InstallRecipe::PackageManager {
+                program: "winget".to_string(),
+                args: vec![
+                    "install".to_string(),
+                    "--id".to_string(),
+                    "Anthropic.ClaudeCode".to_string(),
+                ],
+                display: "winget install Anthropic.ClaudeCode".to_string(),
+            },
+            InstallRecipe::GithubArchive {
+                url: "https://github.com/agentclientprotocol/claude-agent-acp/releases/latest/download/claude-agent-acp-windows-x64.zip".to_string(),
+                asset: "claude-agent-acp-windows-x64.zip".to_string(),
+            },
+        ];
+        for recipe in &recipes {
+            let json = serde_json::to_string(recipe).unwrap();
+            let back: InstallRecipe = serde_json::from_str(&json).unwrap();
+            assert_eq!(&back, recipe);
+        }
+        // The whole step list (the actual spec shape) round-trips too.
+        let claude = install_spec("acp_claude_code").unwrap();
+        let json = serde_json::to_string(&claude.recipes).unwrap();
+        let back: Vec<InstallRecipe> = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, claude.recipes);
+    }
+
+    #[test]
+    fn install_plan_is_dry_run_display_of_every_step() {
+        let opencode = install_spec("acp_opencode").unwrap();
+        assert_eq!(
+            install_plan(&opencode),
+            vec!["npm install -g @opencode/cli".to_string()]
+        );
+        let ori = install_spec("openrouter_ori").unwrap();
+        assert!(
+            install_plan(&ori).is_empty(),
+            "manual-only specs have no unattended plan"
+        );
+        let claude = install_spec("acp_claude_code").unwrap();
+        let plan = install_plan(&claude);
+        assert_eq!(plan.join(" && "), claude.command_display);
+        assert!(
+            plan.iter()
+                .any(|s| s.contains("claude-agent-acp-")
+                    && (s.contains(".zip") || s.contains(".tar.gz"))),
+            "{plan:?}"
+        );
+        #[cfg(windows)]
+        assert_eq!(plan[0], "winget install Anthropic.ClaudeCode");
     }
 
     #[test]
@@ -100,6 +267,160 @@
     }
 
     #[test]
+    fn latest_version_sources_match_the_install_recipes() {
+        use crate::install::version::{latest_version_source, LatestVersionSource};
+
+        assert_eq!(
+            latest_version_source("acp_opencode"),
+            Some(LatestVersionSource::Github("anomalyco/opencode"))
+        );
+        assert_eq!(
+            latest_version_source("acp_claude_code"),
+            Some(LatestVersionSource::Github(
+                "agentclientprotocol/claude-agent-acp"
+            ))
+        );
+        assert_eq!(
+            latest_version_source("acp_grok"),
+            Some(LatestVersionSource::GrokPointer)
+        );
+
+        // The npm feed must name the exact package the install recipe
+        // installs, or the comparison would track a different product.
+        for (rail, package) in [
+            ("acp_commandcode", "command-code"),
+            ("acp_kilocode", "@kilocode/cli"),
+            ("cline", "cline"),
+            ("codex_appserver", "@openai/codex"),
+        ] {
+            assert_eq!(
+                latest_version_source(rail),
+                Some(LatestVersionSource::Npm(package)),
+                "{rail}"
+            );
+            let spec = install_spec(rail).unwrap();
+            assert!(
+                matches!(
+                    spec.recipes.as_slice(),
+                    [InstallRecipe::Npm { package: installed }] if installed == package
+                ),
+                "{rail} recipe must install {package}, got {:?}",
+                spec.recipes
+            );
+        }
+
+        // No verified machine-readable feed: latest stays unknown and no
+        // update is advertised. Antigravity has no version manifest;
+        // Cursor's installers snapshot-hardcode the release instead of
+        // publishing a latest pointer.
+        for rail in [
+            "acp_antigravity",
+            "cursor_acp",
+            "openrouter_ori",
+            "token_harbor",
+            "unknown_rail",
+        ] {
+            assert_eq!(latest_version_source(rail), None, "{rail}");
+        }
+        // Surrounding whitespace is trimmed like in latest_cli_version.
+        assert_eq!(
+            latest_version_source("  cline  "),
+            Some(LatestVersionSource::Npm("cline"))
+        );
+    }
+
+    #[test]
+    fn npm_latest_url_encodes_scoped_package_names() {
+        use crate::install::version::npm_latest_url;
+
+        assert_eq!(
+            npm_latest_url("command-code"),
+            "https://registry.npmjs.org/command-code/latest"
+        );
+        assert_eq!(
+            npm_latest_url("@kilocode/cli"),
+            "https://registry.npmjs.org/@kilocode%2Fcli/latest"
+        );
+        assert_eq!(
+            npm_latest_url("@openai/codex"),
+            "https://registry.npmjs.org/@openai%2Fcodex/latest"
+        );
+    }
+
+    #[test]
+    fn parse_npm_latest_version_reads_the_registry_version_field() {
+        use crate::install::version::parse_npm_latest_version;
+
+        // Shape of GET registry.npmjs.org/<pkg>/latest (verified 2026-12-12).
+        assert_eq!(
+            parse_npm_latest_version(
+                r#"{"name":"command-code","version":"1.96.1","dist":{"tarball":"https://registry.npmjs.org/command-code/-/command-code-1.96.1.tgz"}}"#
+            )
+            .as_deref(),
+            Some("1.96.1")
+        );
+        assert_eq!(
+            parse_npm_latest_version(r#"{"name":"@kilocode/cli","version":"7.8.40"}"#)
+                .as_deref(),
+            Some("7.8.40")
+        );
+        // A surprise shape must read as "unknown", never as a version.
+        assert_eq!(parse_npm_latest_version(r#"{"name":"cline"}"#), None);
+        assert_eq!(parse_npm_latest_version(r#"{"version":3}"#), None);
+        assert_eq!(
+            parse_npm_latest_version(r#"{"version":"1.0.0-beta.1"}"#),
+            None
+        );
+        assert_eq!(parse_npm_latest_version("not json"), None);
+        assert_eq!(parse_npm_latest_version(""), None);
+    }
+
+    #[test]
+    fn parse_github_latest_version_reads_the_tag_name() {
+        use crate::install::version::parse_github_latest_version;
+
+        // Shape of GET api.github.com/repos/<repo>/releases/latest.
+        let claude: serde_json::Value =
+            serde_json::from_str(r#"{"tag_name":"v0.117.1","name":"v0.117.1"}"#).unwrap();
+        assert_eq!(
+            parse_github_latest_version(&claude).as_deref(),
+            Some("0.117.1")
+        );
+        let opencode: serde_json::Value =
+            serde_json::from_str(r#"{"tag_name":"v2.4.6"}"#).unwrap();
+        assert_eq!(
+            parse_github_latest_version(&opencode).as_deref(),
+            Some("2.4.6")
+        );
+        let no_tag: serde_json::Value = serde_json::from_str(r#"{"name":"v1.2.3"}"#).unwrap();
+        assert_eq!(parse_github_latest_version(&no_tag), None);
+        let odd_tag: serde_json::Value =
+            serde_json::from_str(r#"{"tag_name":"latest"}"#).unwrap();
+        assert_eq!(parse_github_latest_version(&odd_tag), None);
+    }
+
+    #[test]
+    fn parse_grok_latest_pointer_reads_the_first_line() {
+        use crate::install::version::parse_grok_latest_pointer;
+
+        // The pointer file is plain text; the installers read line one.
+        assert_eq!(parse_grok_latest_pointer("2.0.15\n").as_deref(), Some("2.0.15"));
+        assert_eq!(
+            parse_grok_latest_pointer("2.0.15\r\nextra line\n").as_deref(),
+            Some("2.0.15")
+        );
+        assert_eq!(
+            parse_grok_latest_pointer("  2.0.15  \n").as_deref(),
+            Some("2.0.15")
+        );
+        // Only the first line counts, exactly like the vendor installer.
+        assert_eq!(parse_grok_latest_pointer("not-a-version\n2.0.15\n"), None);
+        assert_eq!(parse_grok_latest_pointer("latest\n"), None);
+        assert_eq!(parse_grok_latest_pointer(""), None);
+    }
+
+    #[test]
+    #[cfg(not(windows))] // Unix "<prefix>/bin/npm" layout; see the Windows tests below.
     fn install_prefix_is_the_parent_of_a_bin_directory() {
         let prefix =
             npm_install_prefix(Path::new("/home/user/.nvm/versions/node/v22.23.4/bin/npm"));
@@ -111,6 +432,42 @@
         // Anything that does not look like `<prefix>/bin/npm` is refused rather
         // than guessed, so a stray binary cannot redirect a global install.
         assert!(npm_install_prefix(Path::new("/usr/local/weird/npm")).is_none());
+    }
+
+    #[test]
+    #[cfg(windows)] // BLOCKER-1: every Windows npm layout must resolve a prefix.
+    fn install_prefix_resolves_every_windows_npm_layout() {
+        // Roaming shim: %APPDATA%\npm\npm.cmd — the prefix is the shim's own
+        // directory, where npm writes the global .cmd shims beside it.
+        assert_eq!(
+            npm_install_prefix(Path::new(r"C:\Users\u\AppData\Roaming\npm\npm.cmd")).as_deref(),
+            Some(Path::new(r"C:\Users\u\AppData\Roaming\npm"))
+        );
+        // Node.js-bundled npm (a fresh Node install resolves this copy): the
+        // prefix is %APPDATA%\npm, not the unwritable Program Files directory.
+        assert_eq!(
+            npm_install_prefix_in(
+                Path::new(r"C:\Program Files\nodejs\npm.cmd"),
+                Some(std::ffi::OsStr::new(r"C:\Users\u\AppData\Roaming")),
+            )
+            .as_deref(),
+            Some(Path::new(r"C:\Users\u\AppData\Roaming\npm"))
+        );
+        // No APPDATA at all: the shim's own directory is the last resort
+        // instead of the old deterministic None.
+        assert_eq!(
+            npm_install_prefix_in(Path::new(r"C:\Program Files\nodejs\npm.cmd"), None).as_deref(),
+            Some(Path::new(r"C:\Program Files\nodejs"))
+        );
+        // A blank APPDATA is treated like a missing one (service environments).
+        assert_eq!(
+            npm_install_prefix_in(
+                Path::new(r"C:\Program Files\nodejs\npm.cmd"),
+                Some(std::ffi::OsStr::new("  ")),
+            )
+            .as_deref(),
+            Some(Path::new(r"C:\Program Files\nodejs"))
+        );
     }
 
     #[test]

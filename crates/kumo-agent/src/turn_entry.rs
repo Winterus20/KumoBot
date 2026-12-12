@@ -137,7 +137,9 @@ impl AgentLoop {
                 )
                 .await
             {
-                if !matches!(err, AgentError::Cancelled(_) | AgentError::LoopBroken(_)) {
+                // Fallback only: errors the loop already reported must not be
+                // emitted a second time (see `turn_error_already_emitted`).
+                if !Self::turn_error_already_emitted(&err) {
                     agent
                         .emit_persisted_event(
                             Some(&bot_owned),

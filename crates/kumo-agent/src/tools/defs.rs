@@ -201,7 +201,7 @@ pub fn fs_grep_tool_def() -> ChatToolDef {
 pub fn switch_model_tool_def() -> ChatToolDef {
     ChatToolDef {
         name: "switch_model".to_string(),
-        description: "Switch the model (and optionally the provider rail) used for the rest of this turn. Takes effect on the next model call; the system prompt is unchanged. `provider` is a rail id or provider kind name: token_harbor, acp_opencode, acp_antigravity, copilot_sdk, open_ai_compat, anthropic (omit to stay on the current rail and only change `model`). `base_url` is ignored: the catalog default base URL for the target rail is always used. Changing the rail requires user approval; changing only the model on the same rail does not. At most 2 switches per turn.".to_string(),
+        description: "Switch the model (and optionally the provider rail) used for the rest of this turn. Takes effect on the next model call; the system prompt is unchanged. `provider` is a rail id or provider kind name: token_harbor, acp_opencode, acp_antigravity, copilot_sdk, codex_appserver, open_ai_compat, anthropic, openrouter, kilocode, xai_grok_api, cline_api, commandcode_api, acp_commandcode, cline, acp_claude_code, acp_kilocode, acp_grok, cursor_acp (omit to stay on the current rail and only change `model`). `base_url` is ignored: the catalog default base URL for the target rail is always used. Changing the rail requires user approval; changing only the model on the same rail does not. At most 2 switches per turn.".to_string(),
         input_schema: json!({
             "type": "object",
             "properties": {

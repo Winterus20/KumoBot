@@ -1,5 +1,9 @@
 use super::manager::{is_model_unavailable, requested_model, ModelListCache};
-use super::models::{parse_copilot_capi_models, with_auto_model};
+use super::models::{is_ghs_installation_token, parse_copilot_capi_models, with_auto_model};
+use super::turn::{
+    completion_error, is_policy_blocked_warning, parse_session_warning, session_warning_text,
+    unsent_final_suffix,
+};
 use super::permission::{
     map_copilot_permission_kind, summarize_copilot_permission, KumoCopilotPermissionHandler,
 };
@@ -297,6 +301,123 @@ fn parse_copilot_capi_models_accepts_effort_forms_and_thinking_flag() {
     assert_eq!(plain.supports_vision, Some(true));
     assert_eq!(plain.supports_tools, Some(true));
     assert!(!plain.supports_reasoning);
+}
+
+#[test]
+fn parse_copilot_capi_models_filters_model_picker_disabled_when_present() {
+    let payload = json!({
+        "data": [
+            {
+                "id": "picker-on",
+                "model_picker_enabled": true,
+                "capabilities": { "type": "chat" }
+            },
+            {
+                "id": "picker-off",
+                "model_picker_enabled": false,
+                "capabilities": { "type": "chat" }
+            },
+            {
+                "id": "picker-absent",
+                "capabilities": { "type": "chat" }
+            }
+        ]
+    });
+
+    let parsed = parse_copilot_capi_models(&payload);
+    let ids: Vec<&str> = parsed.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["picker-on", "picker-absent"],
+        "an explicit false drops the model; a missing field keeps it"
+    );
+}
+
+#[test]
+fn ghs_installation_tokens_are_rejected_by_the_copilot_catalog_chain() {
+    assert!(is_ghs_installation_token("ghs_abc123"));
+    assert!(is_ghs_installation_token("  ghs_abc123  "));
+    assert!(!is_ghs_installation_token("ghp_abc123"));
+    assert!(!is_ghs_installation_token("gho_abc123"));
+    assert!(!is_ghs_installation_token("github_pat_11ABCDEFG0aBcDeF"));
+    assert!(!is_ghs_installation_token(""));
+}
+
+#[test]
+fn parse_session_warning_reads_type_and_message() {
+    let blocked = parse_session_warning(&json!({
+        "warningType": "policy_blocked",
+        "message": "Blocked by policy",
+        "originatingMessageId": "msg_1"
+    }))
+    .expect("policy_blocked warning");
+    assert!(is_policy_blocked_warning(&blocked));
+    assert_eq!(blocked.message, "Blocked by policy");
+    let text = session_warning_text(&blocked);
+    assert!(text.contains("policy_blocked"));
+    assert!(text.contains("Blocked by policy"));
+
+    let generic = parse_session_warning(&json!({
+        "warningType": "subscription",
+        "message": "quota almost exhausted"
+    }))
+    .expect("generic warning");
+    assert!(!is_policy_blocked_warning(&generic));
+    assert_eq!(generic.warning_type, "subscription");
+
+    let type_only = parse_session_warning(&json!({ "warningType": "mcp" })).expect("type only");
+    assert_eq!(type_only.message, "Copilot session warning");
+
+    assert!(parse_session_warning(&json!({})).is_none());
+    assert!(parse_session_warning(&json!({ "warningType": "  ", "message": "" })).is_none());
+}
+
+#[test]
+fn completion_error_rejects_empty_turns_and_policy_blocks() {
+    // Text reached the caller: a normal completion stays a success.
+    assert!(completion_error(true, None, "detail").is_none());
+
+    // Nothing reached the caller: the empty completion must fail.
+    let empty = completion_error(
+        false,
+        None,
+        "the session went idle with no assistant message",
+    )
+    .expect("empty turn must fail");
+    assert!(empty.contains("no response"));
+    assert!(empty.contains("idle"));
+
+    // A policy-blocked prompt ran no turn, so it fails even defensively
+    // when text is somehow present, and carries the block reason.
+    let blocked = parse_session_warning(&json!({
+        "warningType": "policy_blocked",
+        "message": "prompt refused"
+    }))
+    .expect("blocked warning");
+    let err = completion_error(true, Some(&blocked), "detail").expect("policy block must fail");
+    assert!(err.contains("blocked by policy"));
+    assert!(err.contains("prompt refused"));
+
+    // A generic warning neither fails a turn that produced text nor
+    // hides inside an empty completion's error.
+    let generic = parse_session_warning(&json!({
+        "warningType": "subscription",
+        "message": "quota almost exhausted"
+    }))
+    .expect("generic warning");
+    assert!(completion_error(true, Some(&generic), "detail").is_none());
+    let err = completion_error(false, Some(&generic), "detail").expect("empty turn must fail");
+    assert!(err.contains("quota almost exhausted"));
+}
+
+#[test]
+fn unsent_final_suffix_only_returns_the_part_not_yet_streamed() {
+    assert_eq!(unsent_final_suffix("hello world", "hello "), Some("world"));
+    assert_eq!(unsent_final_suffix("hello", "hello"), Some(""));
+    assert_eq!(unsent_final_suffix("hello", ""), Some("hello"));
+    // A diverged stream (for example after a subscription lag) must not
+    // be resent on top of what the caller already received.
+    assert_eq!(unsent_final_suffix("hello world", "goodbye"), None);
 }
 
 #[test]

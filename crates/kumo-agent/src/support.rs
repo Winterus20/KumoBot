@@ -9,8 +9,12 @@ use kumo_proto::{BotProfile, BotRole, EventEnvelope, EventKind, ProviderKind, To
 use kumo_bots::primary_management_tool_defs;
 use kumo_provider::{
     build_tokenharbor_provider,
+    vault_candidates_for_openai_base,
+    vault_candidates_for_provider,
+    vault_key_for_openai_base,
     AnthropicProvider,
     ChatToolDef,
+    DEFAULT_OPENAI_BASE_URL,
     ModelProvider,
     OpenAiCompatProvider,
     ProviderError,
@@ -92,62 +96,73 @@ impl AgentLoop {
 
         match bot.provider {
             ProviderKind::OpenAiCompat => {
-                let api_key = self.find_first_secret(&[
-                    &format!("bot_{}", bot.id),
-                    "openai_api_key",
-                    "openrouter_api_key",
-                    "deepseek_api_key",
-                    "openai",
-                ])?;
-                let is_local = bot
+                // Single-source the candidate list from the catalog (B1/B2):
+                // the runtime must offer exactly the keys the server-side
+                // models/test path offers for the same base, so a rail's key
+                // never reaches a foreign API host. An unset bot base talks
+                // to the OpenAI default, exactly like the provider below.
+                let base_url = bot
                     .base_url
                     .as_deref()
-                    .map(|u| u.contains("localhost") || u.contains("127.0.0.1"))
-                    .unwrap_or(false);
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .unwrap_or(DEFAULT_OPENAI_BASE_URL);
+                let candidates = vault_candidates_for_openai_base(base_url, Some(&bot.id));
+                let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
+                let api_key = self.find_first_secret(&candidate_refs)?;
+                let is_local = base_url.contains("localhost") || base_url.contains("127.0.0.1");
                 let key = match api_key {
                     Some(k) => k,
                     None if is_local => String::new(),
                     None => {
-                        return Err(AgentError::MissingProviderKey("openai_api_key".to_string()));
+                        let expected =
+                            vault_key_for_openai_base(base_url).unwrap_or("openai_api_key");
+                        return Err(AgentError::MissingProviderKey(expected.to_string()));
                     }
                 };
                 Ok(Arc::new(OpenAiCompatProvider::new(
                     key,
-                    bot.base_url.clone(),
+                    Some(base_url.to_string()),
                 )))
             }
             ProviderKind::Anthropic => {
+                let candidates =
+                    vault_candidates_for_provider(bot.provider, Some(&bot.id));
+                let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
                 let api_key = self
-                    .find_first_secret(&[
-                        &format!("bot_{}", bot.id),
-                        "anthropic_api_key",
-                        "anthropic",
-                    ])?
+                    .find_first_secret(&candidate_refs)?
                     .ok_or_else(|| {
                         AgentError::MissingProviderKey("anthropic_api_key".to_string())
                     })?;
-                Ok(Arc::new(AnthropicProvider::new(
-                    api_key,
-                    bot.base_url.clone(),
-                )))
+                let base_url = bot
+                    .base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                    .map(str::to_string);
+                Ok(Arc::new(AnthropicProvider::new(api_key, base_url)))
             }
             ProviderKind::TokenHarbor => {
+                let candidates =
+                    vault_candidates_for_provider(bot.provider, Some(&bot.id));
+                let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
                 let api_key = self
-                    .find_first_secret(&[
-                        &format!("bot_{}", bot.id),
-                        "tokenharbor_api_key",
-                        "tokenharbor",
-                    ])?
+                    .find_first_secret(&candidate_refs)?
                     .ok_or_else(|| {
                         AgentError::MissingProviderKey("tokenharbor_api_key".to_string())
                     })?;
+                let base_url = bot
+                    .base_url
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty());
                 Ok(build_tokenharbor_provider(
                     api_key,
-                    bot.base_url.as_deref(),
+                    base_url,
                     bot.provider_config.as_ref(),
                 ))
             }
-            ProviderKind::AcpExternal | ProviderKind::CopilotSdk => {
+            ProviderKind::AcpExternal | ProviderKind::CopilotSdk | ProviderKind::CodexAppServer => {
                 Err(AgentError::Provider(ProviderError::External(format!(
                     "provider {:?} is executed by ExternalAgentManager, not ModelProvider",
                     bot.provider
@@ -157,12 +172,9 @@ impl AgentLoop {
     }
 
     pub(crate) fn find_first_secret(&self, candidates: &[&str]) -> AgentResult<Option<String>> {
-        for key in candidates {
-            if let Some(val) = self.inner.vault.get_secret(key)? {
-                return Ok(Some(val));
-            }
-        }
-        Ok(None)
+        // The provider-crate helper is the single read point (m3): it skips
+        // empty values and trims, which this loop previously did not.
+        Ok(kumo_provider::find_first_secret(&self.inner.vault, candidates)?)
     }
 
     pub(crate) fn drain_system_updates(&self, bot_id: &str) -> Vec<String> {
@@ -191,8 +203,22 @@ impl AgentLoop {
     }
 
     pub(crate) async fn emit_persisted_event(&self, bot_id: Option<&str>, kind: &EventKind) {
-        if let Ok(env) = self.inner.db.append_event(bot_id, kind).await {
-            let _ = self.inner.event_tx.send(env);
+        match self.inner.db.append_event(bot_id, kind).await {
+            Ok(env) => {
+                let _ = self.inner.event_tx.send(env);
+            }
+            Err(err) => {
+                // Persistence failed, but the live UI must still see the
+                // event: log loudly and broadcast an ephemeral copy
+                // (event_id 0) instead of dropping the turn on the floor.
+                tracing::error!(bot_id = ?bot_id, error = ?err, "failed to persist event; broadcasting ephemeral copy");
+                let _ = self.inner.event_tx.send(EventEnvelope {
+                    event_id: 0,
+                    bot_id: bot_id.map(str::to_string),
+                    kind: kind.clone(),
+                    created_at: Utc::now().to_rfc3339(),
+                });
+            }
         }
     }
 }

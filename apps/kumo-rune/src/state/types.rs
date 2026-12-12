@@ -23,8 +23,8 @@ impl ConnectionStatus {
 
 /// Appearance preference (SettingsView parity: system/dark/light). The
 /// resolved light/dark choice is applied in main.rs view over
-/// cx.system_dark(); the preference itself is session-local (no
-/// persistence seam exists in the Rune slice yet).
+/// cx.system_dark(); the preference itself persists natively to
+/// cursor_dir/rune-prefs.json (Wave-2A; wasm keeps it in-session).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemePref {
     System,
@@ -107,7 +107,10 @@ pub struct ChatMsg {
     pub created_at: String,
     /// Some(error) when an optimistic send failed at the worker (HTTP
     /// error, e.g. daemon unreachable): the row renders an error chip and
-    /// the retry payload lives in AppState::failed_sends.
+    /// the retry payload lives in AppState::failed_sends. Assistant rows
+    /// reuse this slot for a turn error (see `set_turn_error`): the row
+    /// renders it as a separate danger-semantics line, never pasted into
+    /// the message text, and there is no retry payload for it.
     pub send_error: Option<String>,
     /// Ordered segments (thinking / text / tool in arrival order); the
     /// timeline renders these so the turn reads thinking -> text -> thinking
@@ -265,6 +268,35 @@ impl ChatMsg {
         }
         self.segments = segments;
         self.text = final_text.to_string();
+    }
+
+    /// Records a turn error on this assistant row without touching
+    /// `text`/`tools` (the segments-are-the-source rule above): the
+    /// error rides in `send_error` and the timeline renders it as its
+    /// own danger-semantics line. The stored line always carries the
+    /// problem and the fix on one line (design/spec.md §6); an empty or
+    /// whitespace-only error falls back to a generic Turkish sentence.
+    /// Finalizes the row (streaming ends here).
+    pub fn set_turn_error(&mut self, error: &str) {
+        let trimmed = error.trim();
+        self.send_error = Some(if trimmed.is_empty() {
+            "Yanıt alınamadı — tekrar göndermeyi deneyin.".to_string()
+        } else {
+            format!("{trimmed} — tekrar göndermeyi deneyin.")
+        });
+        self.streaming = false;
+    }
+
+    /// Notes an empty completed turn in place: when neither streamed
+    /// nor final text exists, a "(boş yanıt)" text segment records
+    /// that the turn produced no visible answer. Goes through
+    /// `append_text_delta`, so `text` and `segments` stay in sync; a
+    /// tools-only turn gains the note after its tool segments, and a
+    /// turn with real streamed text is left untouched.
+    pub fn note_empty_response(&mut self) {
+        if self.text.trim().is_empty() {
+            self.append_text_delta("(boş yanıt)");
+        }
     }
 }
 
@@ -680,5 +712,15 @@ pub enum ProviderViewFilter {
     All,
     VisibleOnly,
     HiddenOnly,
+}
+
+/// Providers-screen rail filter chips (§3.1): every provider, ready
+/// ones only, or those still waiting on a step (install/login/key).
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProvidersStatusFilter {
+    #[default]
+    All,
+    Ready,
+    NeedsStep,
 }
 

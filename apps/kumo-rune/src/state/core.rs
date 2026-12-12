@@ -39,6 +39,155 @@ pub(super) fn parse_avatar_motion_pref(raw: &str) -> Option<bool> {
     }
 }
 
+/// Stable file string for a theme pref. `ThemePref` carries no serde
+/// derive (state/types.rs), so the rune-prefs file maps it by hand.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(super) fn theme_pref_key(pref: ThemePref) -> &'static str {
+    match pref {
+        ThemePref::System => "system",
+        ThemePref::Light => "light",
+        ThemePref::Dark => "dark",
+    }
+}
+
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(super) fn parse_theme_pref_key(raw: &str) -> Option<ThemePref> {
+    match raw {
+        "system" => Some(ThemePref::System),
+        "light" => Some(ThemePref::Light),
+        "dark" => Some(ThemePref::Dark),
+        _ => None,
+    }
+}
+
+/// Parsed rune-prefs.json body: every field optional so a missing or
+/// mistyped key keeps the live value instead of dropping the file.
+/// `prefs` fields fall back to `RunePrefs::default()` individually.
+#[cfg(any(not(target_arch = "wasm32"), test))]
+#[derive(Debug, PartialEq)]
+pub(super) struct ParsedRunePrefs {
+    pub prefs: RunePrefs,
+    pub theme_pref: Option<ThemePref>,
+    pub base_url: Option<String>,
+    pub right_panel_width: Option<f32>,
+    pub sidebar_width: Option<f32>,
+    pub approval_mode_auto: Option<bool>,
+}
+
+/// On-disk shape of rune-prefs.json (cursor_dir, next to the
+/// avatar-motion pref): the RunePrefs switches plus theme, base URL,
+/// panel widths and the approval-mode choice. One small object,
+/// written verbatim on every change (no debounce).
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(super) fn rune_prefs_value(
+    prefs: &RunePrefs,
+    theme_pref: ThemePref,
+    base_url: &str,
+    right_panel_width: f32,
+    sidebar_width: f32,
+    approval_mode_auto: bool,
+) -> serde_json::Value {
+    use serde_json::Value;
+    let mut map = serde_json::Map::new();
+    map.insert("version".to_string(), Value::from(1));
+    map.insert(
+        "default_open_thinking".to_string(),
+        Value::Bool(prefs.default_open_thinking),
+    );
+    map.insert(
+        "default_open_approval".to_string(),
+        Value::Bool(prefs.default_open_approval),
+    );
+    map.insert(
+        "avatar_gaze_enabled".to_string(),
+        Value::Bool(prefs.avatar_gaze_enabled),
+    );
+    map.insert(
+        "chat_stick_bottom".to_string(),
+        Value::Bool(prefs.chat_stick_bottom),
+    );
+    map.insert(
+        "send_shortcut_ctrl_enter".to_string(),
+        Value::Bool(prefs.send_shortcut_ctrl_enter),
+    );
+    map.insert(
+        "theme_pref".to_string(),
+        Value::String(theme_pref_key(theme_pref).to_string()),
+    );
+    map.insert("base_url".to_string(), Value::String(base_url.to_string()));
+    map.insert(
+        "right_panel_width".to_string(),
+        serde_json::Number::from_f64(f64::from(right_panel_width))
+            .map_or(Value::Null, Value::Number),
+    );
+    map.insert(
+        "sidebar_width".to_string(),
+        serde_json::Number::from_f64(f64::from(sidebar_width))
+            .map_or(Value::Null, Value::Number),
+    );
+    map.insert(
+        "approval_mode_auto".to_string(),
+        Value::Bool(approval_mode_auto),
+    );
+    Value::Object(map)
+}
+
+/// Parse a rune-prefs.json body; None when the body is not a JSON
+/// object (the caller then keeps every live value).
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(super) fn parse_rune_prefs(raw: &str) -> Option<ParsedRunePrefs> {
+    let serde_json::Value::Object(map) =
+        serde_json::from_slice::<serde_json::Value>(raw.as_bytes()).ok()?
+    else {
+        return None;
+    };
+    let bool_or = |key: &str, fallback: bool| {
+        map.get(key).and_then(|v| v.as_bool()).unwrap_or(fallback)
+    };
+    let defaults = RunePrefs::default();
+    let width_or = |key: &str| {
+        map.get(key)
+            .and_then(|v| v.as_f64())
+            .map(|w| w as f32)
+            .filter(|w| w.is_finite() && *w > 0.0)
+    };
+    Some(ParsedRunePrefs {
+        prefs: RunePrefs {
+            default_open_thinking: bool_or(
+                "default_open_thinking",
+                defaults.default_open_thinking,
+            ),
+            default_open_approval: bool_or(
+                "default_open_approval",
+                defaults.default_open_approval,
+            ),
+            avatar_gaze_enabled: bool_or(
+                "avatar_gaze_enabled",
+                defaults.avatar_gaze_enabled,
+            ),
+            chat_stick_bottom: bool_or("chat_stick_bottom", defaults.chat_stick_bottom),
+            send_shortcut_ctrl_enter: bool_or(
+                "send_shortcut_ctrl_enter",
+                defaults.send_shortcut_ctrl_enter,
+            ),
+        },
+        theme_pref: map
+            .get("theme_pref")
+            .and_then(|v| v.as_str())
+            .and_then(parse_theme_pref_key),
+        base_url: map
+            .get("base_url")
+            .and_then(|v| v.as_str())
+            .map(|u| u.trim().to_string())
+            .filter(|u| !u.is_empty()),
+        right_panel_width: width_or("right_panel_width"),
+        sidebar_width: width_or("sidebar_width"),
+        approval_mode_auto: map
+            .get("approval_mode_auto")
+            .and_then(|v| v.as_bool()),
+    })
+}
+
 impl AppState {
     pub fn new() -> Self {
         AppState {
@@ -63,8 +212,10 @@ impl AppState {
             preview_stamp: (0, String::new(), 0),
             busy_bot: None,
             busy_turn: None,
+            busy_since: None,
             approval_mode_auto: false,
             worked_open: HashSet::new(),
+            worked_closed: HashSet::new(),
             approval_details_open: HashSet::new(),
             clear_confirm_bot: None,
             bot_context_menu: None,
@@ -85,6 +236,10 @@ impl AppState {
             header_prefs_path: None,
             header_model_edit: TextEdit::default(),
             header_model_query: String::new(),
+            header_model_pending_query: None,
+            header_model_pending_since_poll: 0.0,
+            header_projection: std::cell::RefCell::new(None),
+            header_projection_version: 0,
             header_visible_models: HashMap::new(),
             header_models_path: None,
             header_models_prefs_loaded: false,
@@ -145,12 +300,19 @@ impl AppState {
             appearance_custom_edit: TextEdit::default(),
             photo_cache: None,
             photo_images: HashMap::new(),
+            attachment_thumbs: HashMap::new(),
             appearance_saving: false,
             appearance_error: None,
             appearance_saved_note: None,
             theme_pref: ThemePref::System,
-            mobile_preview: false,
-            show_compaction: true,
+            rune_prefs: RunePrefs::default(),
+            rune_prefs_loaded: false,
+            rune_prefs_path: None,
+            rune_prefs_saved: None,
+            settings_section: SettingsSection::Appearance,
+            settings_nav_open: false,
+            settings_search_edit: TextEdit::default(),
+            settings_search_query: String::new(),
             avatar_motion_enabled: true,
             avatar_motion_path: None,
             avatar_motion_loaded: false,
@@ -167,6 +329,8 @@ impl AppState {
             mcp_loading: false,
             mcp_expanded: HashSet::new(),
             vault_name_edit: TextEdit::default(),
+            vault_query_edit: TextEdit::default(),
+            vault_query: String::new(),
             vault_secret_edit: TextEdit::default(),
             vault_secret_visible: false,
             vault_keys: Vec::new(),
@@ -180,6 +344,12 @@ impl AppState {
             providers_loading: false,
             providers_loaded: false,
             providers_error: None,
+            providers_query_edit: TextEdit::default(),
+            providers_query: String::new(),
+            providers_status_filter: ProvidersStatusFilter::All,
+            providers_selected: None,
+            providers_install_output_open: HashSet::new(),
+            provider_logout_confirm: None,
             provider_busy: HashMap::new(),
             provider_errors: HashMap::new(),
             provider_test_results: HashMap::new(),
@@ -244,6 +414,175 @@ impl AppState {
 
     pub fn is_bot_busy(&self, bot_id: &str) -> bool {
         self.busy_bot.as_deref() == Some(bot_id)
+    }
+
+    /// Seconds since `bot_id`'s busy turn started, on the poll clock;
+    /// None when that bot has no turn being timed (no stamp, or the
+    /// stamp belongs to a different bot). Never negative.
+    pub fn busy_elapsed_secs(&self, bot_id: &str) -> Option<f64> {
+        match &self.busy_since {
+            Some((id, _, since)) if id == bot_id => {
+                Some((self.last_poll_secs - *since).max(0.0))
+            }
+            _ => None,
+        }
+    }
+
+    /// The whole elapsed second currently shown for the busy stamp, if
+    /// any. The poll tick compares this across a tick so a frozen
+    /// (reduced-motion) frame loop still commits when the displayed
+    /// counter rolls over to the next whole second.
+    pub fn busy_displayed_second(&self) -> Option<u64> {
+        self.busy_since.as_ref().map(|(_, _, since)| {
+            (self.last_poll_secs - *since).max(0.0) as u64
+        })
+    }
+
+    /// Stamp `bot_id`'s busy-turn clock at the current poll second with
+    /// no turn bound yet (send / retry / queue drain). An anonymous
+    /// stamp already running for the same bot keeps its start second
+    /// (send stamps first; the turn binds later). A stamp owned by a
+    /// different bot, or one already bound to a turn, is replaced: the
+    /// new send starts its own anonymous clock instead of inheriting
+    /// the other bot's (or the old turn's) start.
+    pub(super) fn stamp_busy_since(&mut self, bot_id: &str) {
+        let keep = matches!(&self.busy_since, Some((id, None, _)) if id == bot_id);
+        if !keep {
+            self.busy_since = Some((bot_id.to_string(), None, self.last_poll_secs));
+        }
+    }
+
+    /// Bind `turn_id` into `bot_id`'s busy stamp (`TurnStarted` and
+    /// the delta/tool fallback paths). Same bot + still-anonymous
+    /// stamp: the turn is adopted and the start second is kept (send
+    /// stamped first, the clock already runs). Same bot + same turn:
+    /// kept as-is. Anything else (no stamp, another bot's stamp, or a
+    /// stamp bound to a different turn) restamps at the current poll
+    /// second for this bot/turn.
+    pub(super) fn stamp_busy_since_for_turn(&mut self, bot_id: &str, turn_id: &str) {
+        let adopt_or_keep = matches!(
+            &self.busy_since,
+            Some((id, stamped, _))
+                if id == bot_id
+                    && (stamped.is_none() || stamped.as_deref() == Some(turn_id))
+        );
+        if adopt_or_keep {
+            if let Some((_, stamped, _)) = &mut self.busy_since {
+                if stamped.is_none() {
+                    *stamped = Some(turn_id.to_string());
+                }
+            }
+        } else {
+            self.busy_since = Some((
+                bot_id.to_string(),
+                Some(turn_id.to_string()),
+                self.last_poll_secs,
+            ));
+        }
+    }
+
+    /// Whether a delta/tool envelope for `turn_id` may bind the busy
+    /// triple: its turn is the bound `busy_turn`, or no turn is bound
+    /// yet and the stamp is still anonymous (or already names this
+    /// turn). A stale turn's delta therefore never overwrites the
+    /// current turn's stamp — and never rebinds `busy_turn` to itself.
+    pub(super) fn turn_is_current_for_delta(&self, turn_id: &str) -> bool {
+        match self.busy_turn.as_deref() {
+            Some(current) => current == turn_id,
+            None => match &self.busy_since {
+                Some((_, Some(stamped), _)) => stamped.as_str() == turn_id,
+                _ => true,
+            },
+        }
+    }
+
+    /// Clear the busy-turn clock, but only when the stamp belongs to
+    /// `bot_id` and (when both sides name a turn) the turns agree: an
+    /// anonymous stamp (turn not bound yet) counts as a match for any
+    /// `turn_id`, `None` clears regardless of turn. Returns whether
+    /// the stamp was actually cleared. One bot finishing never clears
+    /// another bot's running clock, and a stale turn never clears the
+    /// current turn's stamp.
+    pub(super) fn clear_busy_since(&mut self, bot_id: &str, turn_id: Option<&str>) -> bool {
+        let matches = match &self.busy_since {
+            Some((id, stamped, _)) => {
+                id == bot_id
+                    && (turn_id.is_none()
+                        || stamped.is_none()
+                        || stamped.as_deref() == turn_id)
+            }
+            None => false,
+        };
+        if matches {
+            self.busy_since = None;
+        }
+        matches
+    }
+
+    /// Terminal busy clear (complete/cancel/error): empties the whole
+    /// busy triple only when this terminal really is the busy turn —
+    /// `busy_bot` is this bot, the bound `busy_turn` (when bound)
+    /// names this turn, and the stamp (when present) belongs to this
+    /// bot and does not name a different turn. An unbound stamp
+    /// (`busy_turn` None + anonymous stamp) matches the pending turn;
+    /// a stamp already bound to a newer turn makes a stale cancel /
+    /// completion a no-op even while `busy_turn` is still None.
+    /// Returns true only when the busy triple was actually emptied —
+    /// callers drain the queue exclusively on that result, so a stale
+    /// terminal can neither kill nor prematurely promote past the
+    /// live turn.
+    pub(super) fn clear_busy_for_terminal(&mut self, bot_id: &str, turn_id: &str) -> bool {
+        if self.busy_bot.as_deref() != Some(bot_id) {
+            return false;
+        }
+        if let Some(current) = self.busy_turn.as_deref() {
+            if current != turn_id {
+                return false;
+            }
+        }
+        if let Some((id, stamped, _)) = &self.busy_since {
+            if id != bot_id {
+                return false;
+            }
+            if let Some(stamped_turn) = stamped.as_deref() {
+                if stamped_turn != turn_id {
+                    return false;
+                }
+            }
+        }
+        self.busy_bot = None;
+        self.busy_turn = None;
+        let _ = self.clear_busy_since(bot_id, Some(turn_id));
+        true
+    }
+
+    /// Effective open state of one thinking block: an explicit user
+    /// close (`worked_closed`) wins, then an explicit open
+    /// (`worked_open`), then the live-streaming default.
+    pub fn worked_block_open(&self, key: &str, live_open: bool) -> bool {
+        if self.worked_closed.contains(key) {
+            false
+        } else if self.worked_open.contains(key) {
+            true
+        } else {
+            live_open
+        }
+    }
+
+    /// Thinking-header press: flips the effective state and records the
+    /// user's choice in the matching set, so closing a still-streaming
+    /// block sticks across frames (`worked_closed`) and reopening a
+    /// finished one sticks too (`worked_open`).
+    pub fn toggle_thinking_block(&mut self, key: &str, live_open: bool) {
+        if self.worked_block_open(key, live_open) {
+            self.worked_open.remove(key);
+            if live_open {
+                self.worked_closed.insert(key.to_string());
+            }
+        } else {
+            self.worked_closed.remove(key);
+            self.worked_open.insert(key.to_string());
+        }
     }
 
     /// Record the OS reduced-motion preference seen by view
@@ -331,6 +670,135 @@ impl AppState {
                 avatar_motion_pref_value(self.avatar_motion_enabled).to_string(),
             );
         }
+    }
+
+    /// The persisted-set snapshot of the live values (see
+    /// `RunePrefsSnapshot`): compared against the last write so the
+    /// poll tick only rewrites rune-prefs.json on a real change.
+    fn rune_prefs_snapshot(&self) -> RunePrefsSnapshot {
+        (
+            self.rune_prefs,
+            self.theme_pref,
+            self.daemon_base_url.clone(),
+            self.right_panel_width,
+            self.sidebar_width,
+            self.approval_mode_auto,
+        )
+    }
+
+    /// Load rune-prefs.json once (native only:
+    /// cursor_dir/rune-prefs.json, next to the avatar-motion pref).
+    /// Runs from poll_app before the client worker spawns, so a
+    /// saved base URL is the one the worker starts with; on wasm the
+    /// prefs stay in-session at their defaults.
+    pub fn ensure_rune_prefs_loaded(&mut self) {
+        if self.rune_prefs_loaded {
+            return;
+        }
+        self.rune_prefs_loaded = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let path = crate::cursor_dir().join("rune-prefs.json");
+            self.rune_prefs_path = Some(path.clone());
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Some(parsed) = parse_rune_prefs(&raw) {
+                    self.rune_prefs = parsed.prefs;
+                    if let Some(pref) = parsed.theme_pref {
+                        self.theme_pref = pref;
+                    }
+                    if let Some(url) = parsed.base_url {
+                        self.daemon_base_url_edit = edit_with(&url);
+                        self.daemon_base_url = url;
+                    }
+                    if let Some(w) = parsed.right_panel_width {
+                        self.right_panel_width = w;
+                    }
+                    if let Some(w) = parsed.sidebar_width {
+                        self.sidebar_width = w;
+                    }
+                    if let Some(auto) = parsed.approval_mode_auto {
+                        self.approval_mode_auto = auto;
+                    }
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = &self.rune_prefs_path;
+        self.rune_prefs_saved = Some(self.rune_prefs_snapshot());
+    }
+
+    /// Write rune-prefs.json now (native only; wasm/no-path keeps it
+    /// in-session) and remember the written snapshot. Every change
+    /// point calls this directly — the file is tiny, no debounce.
+    pub fn persist_rune_prefs(&mut self) {
+        self.rune_prefs_saved = Some(self.rune_prefs_snapshot());
+        let _ = &self.rune_prefs_path;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(path) = self.rune_prefs_path.clone() {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(
+                &path,
+                rune_prefs_value(
+                    &self.rune_prefs,
+                    self.theme_pref,
+                    &self.daemon_base_url,
+                    self.right_panel_width,
+                    self.sidebar_width,
+                    self.approval_mode_auto,
+                )
+                .to_string(),
+            );
+        }
+    }
+
+    /// Poll-tick safety net for change points outside this lane's
+    /// files (panel/rail drag release and keyboard steps in
+    /// rail.rs / chat/right_panel.rs, the approval-mode segment in
+    /// composer.rs, base-url echoes in state/events.rs): once no
+    /// drag is in flight, a snapshot drift from the last write
+    /// persists exactly once. Returns true when it wrote.
+    pub fn persist_rune_prefs_if_changed(&mut self) -> bool {
+        if !self.rune_prefs_loaded || self.panel_resizing || self.sidebar_resizing {
+            return false;
+        }
+        if self.rune_prefs_saved.as_ref() == Some(&self.rune_prefs_snapshot()) {
+            return false;
+        }
+        self.persist_rune_prefs();
+        true
+    }
+
+    /// Set the persisted theme pref (Settings segment handler).
+    pub fn set_theme_pref(&mut self, pref: ThemePref) {
+        self.theme_pref = pref;
+        self.persist_rune_prefs();
+    }
+
+    pub fn set_default_open_thinking(&mut self, value: bool) {
+        self.rune_prefs.default_open_thinking = value;
+        self.persist_rune_prefs();
+    }
+
+    pub fn set_default_open_approval(&mut self, value: bool) {
+        self.rune_prefs.default_open_approval = value;
+        self.persist_rune_prefs();
+    }
+
+    pub fn set_avatar_gaze_enabled(&mut self, value: bool) {
+        self.rune_prefs.avatar_gaze_enabled = value;
+        self.persist_rune_prefs();
+    }
+
+    pub fn set_chat_stick_bottom(&mut self, value: bool) {
+        self.rune_prefs.chat_stick_bottom = value;
+        self.persist_rune_prefs();
+    }
+
+    pub fn set_send_shortcut_ctrl_enter(&mut self, value: bool) {
+        self.rune_prefs.send_shortcut_ctrl_enter = value;
+        self.persist_rune_prefs();
     }
 
     /// Rebuild the per-bot preview/time cache when the message tail
@@ -478,5 +946,114 @@ impl AppState {
         if let Some(tx) = &self.cmd_tx {
             let _ = tx.send(cmd);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_prefs() -> RunePrefs {
+        RunePrefs {
+            default_open_thinking: true,
+            default_open_approval: true,
+            avatar_gaze_enabled: false,
+            chat_stick_bottom: false,
+            send_shortcut_ctrl_enter: true,
+        }
+    }
+
+    #[test]
+    fn rune_prefs_json_roundtrip() {
+        let raw = rune_prefs_value(
+            &sample_prefs(),
+            ThemePref::Dark,
+            "http://127.0.0.1:9999",
+            400.0,
+            300.0,
+            true,
+        )
+        .to_string();
+        let parsed = parse_rune_prefs(&raw).expect("written body parses");
+        assert_eq!(parsed.prefs, sample_prefs());
+        assert_eq!(parsed.theme_pref, Some(ThemePref::Dark));
+        assert_eq!(parsed.base_url.as_deref(), Some("http://127.0.0.1:9999"));
+        assert_eq!(parsed.right_panel_width, Some(400.0));
+        assert_eq!(parsed.sidebar_width, Some(300.0));
+        assert_eq!(parsed.approval_mode_auto, Some(true));
+    }
+
+    #[test]
+    fn rune_prefs_file_roundtrip_via_temp_file() {
+        let path = std::env::temp_dir().join(format!(
+            "kumo-rune-prefs-test-{}.json",
+            std::process::id()
+        ));
+        let body = rune_prefs_value(
+            &RunePrefs::default(),
+            ThemePref::Light,
+            "http://localhost:8787",
+            344.0,
+            80.0,
+            false,
+        )
+        .to_string();
+        std::fs::write(&path, &body).expect("temp write");
+        let raw = std::fs::read_to_string(&path).expect("temp read");
+        let _ = std::fs::remove_file(&path);
+        let parsed = parse_rune_prefs(&raw).expect("temp body parses");
+        assert_eq!(parsed.prefs, RunePrefs::default());
+        assert_eq!(parsed.theme_pref, Some(ThemePref::Light));
+        assert_eq!(parsed.approval_mode_auto, Some(false));
+    }
+
+    #[test]
+    fn rune_prefs_parse_keeps_defaults_on_garbage() {
+        assert!(parse_rune_prefs("not json").is_none());
+        assert!(parse_rune_prefs("[1,2]").is_none());
+        // Empty object: switches take their defaults, options stay None.
+        let parsed = parse_rune_prefs("{}").expect("object parses");
+        assert_eq!(parsed.prefs, RunePrefs::default());
+        assert_eq!(parsed.theme_pref, None);
+        assert_eq!(parsed.base_url, None);
+        assert_eq!(parsed.right_panel_width, None);
+        // Mistyped values fall back per field, never panic.
+        let parsed = parse_rune_prefs(
+            "{\"default_open_thinking\":\"yes\",\"theme_pref\":\"neon\",\
+             \"right_panel_width\":-5,\"base_url\":\"  \"}",
+        )
+        .expect("mistyped object still parses");
+        assert!(!parsed.prefs.default_open_thinking);
+        assert_eq!(parsed.theme_pref, None);
+        assert_eq!(parsed.right_panel_width, None);
+        assert_eq!(parsed.base_url, None);
+    }
+
+    #[test]
+    fn rune_prefs_setters_update_snapshot() {
+        let mut s = AppState::new();
+        // Point persistence at a temp file first: ensure_* would
+        // otherwise read (and setters would write) the real
+        // cursor_dir/rune-prefs.json of the developer machine.
+        let dir = std::env::temp_dir().join(format!("kumo-rune-prefs-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        s.rune_prefs_path = Some(dir.join("rune-prefs.json"));
+        s.rune_prefs_loaded = true;
+        s.persist_rune_prefs();
+        assert!(s.rune_prefs_loaded);
+        assert!(!s.persist_rune_prefs_if_changed(), "clean after load");
+        s.set_chat_stick_bottom(false);
+        assert!(!s.rune_prefs.chat_stick_bottom);
+        assert!(!s.persist_rune_prefs_if_changed(), "setter already persisted");
+        // A drift that bypassed the setters (composer segment, panel
+        // keyboard step) is caught by the poll safety net — but not
+        // while a drag is in flight.
+        s.approval_mode_auto = true;
+        s.panel_resizing = true;
+        assert!(!s.persist_rune_prefs_if_changed(), "drag defers the write");
+        s.panel_resizing = false;
+        assert!(s.persist_rune_prefs_if_changed(), "release writes once");
+        assert!(!s.persist_rune_prefs_if_changed(), "snapshot now matches");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -4,6 +4,8 @@ use serde_json::Value;
 use crate::types::{parse_retry_after, truncate_err, ProviderError, ProviderResult};
 use crate::{shared_client, MODELS_TIMEOUT};
 
+use super::provider::{base_url_extra_headers, base_url_host_is};
+
 fn sort_api_efforts_canonical(efforts: &mut Vec<String>) {
     const ORDER: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
     efforts.sort_by_key(|e| {
@@ -336,6 +338,74 @@ pub(crate) fn extract_openai_capabilities(
     (supports_vision, supports_tools, supports_reasoning)
 }
 
+/// Host that identifies the CommandCode rail, matched the same way the
+/// vault resolves rail keys: by `reqwest::Url` host, so scheme, port, path
+/// suffix and case variants of the same rail all match.
+const COMMANDCODE_HOST: &str = "api.commandcode.ai";
+
+/// Whether `base_url` points at the CommandCode rail (host-based; see
+/// [`COMMANDCODE_HOST`]).
+pub(crate) fn is_commandcode_rail(base_url: &str) -> bool {
+    base_url_host_is(base_url, COMMANDCODE_HOST)
+}
+
+/// Whether one endpoint string names the chat endpoint: a whole path
+/// segment equal to `chat` (case-insensitive), so `/chat/completions` and
+/// bare `chat` count but `/chat-embeddings` and `/chatter` do not. A query
+/// or fragment suffix is ignored.
+fn endpoint_is_chat_endpoint(endpoint: &str) -> bool {
+    let lower = endpoint.trim().to_ascii_lowercase();
+    let path = lower.split(['?', '#']).next().unwrap_or("");
+    path.split('/').any(|segment| segment.trim() == "chat")
+}
+
+/// Whether a model item advertises a chat endpoint.
+///
+/// CommandCode's provider rail tags every model with `supported_endpoints`
+/// (e.g. /chat/completions, /responses, /messages); its Claude models answer
+/// only on /messages and return 400 on the /chat/completions wire this
+/// provider speaks. An item whose supported_endpoints is absent, null, an
+/// empty list, or an unreadable shape is kept as "unknown": the field is
+/// absent on every other rail, and hiding models on a schema drift would
+/// be worse than listing one the chat call then rejects. Matching is
+/// segment-based (see [`endpoint_is_chat_endpoint`]), so `/chat-embeddings`
+/// does not count as chat.
+pub(crate) fn item_supports_chat_endpoint(item: &Value) -> bool {
+    match item.get("supported_endpoints") {
+        None | Some(Value::Null) => true,
+        Some(Value::Array(endpoints)) if endpoints.is_empty() => true,
+        Some(Value::Array(endpoints)) => endpoints
+            .iter()
+            .any(|e| e.as_str().is_some_and(endpoint_is_chat_endpoint)),
+        Some(Value::String(endpoint)) => endpoint_is_chat_endpoint(endpoint),
+        Some(_) => true,
+    }
+}
+
+/// Extract the model rows from a `GET /models` response body.
+///
+/// The standard shape is a `data[]` envelope; a bare top-level array is
+/// also accepted (some compat endpoints return it). Anything else — a
+/// missing envelope, `data` that is not an array, an error-shaped body —
+/// is an error, never a silently empty list: a malformed 200 must not be
+/// indistinguishable from a legitimately empty catalog (`data: []` still
+/// parses to an empty list).
+pub(crate) fn extract_models_items(body: &Value) -> ProviderResult<Vec<Value>> {
+    if let Some(data) = body.get("data") {
+        return data.as_array().cloned().ok_or_else(|| ProviderError::ApiStatus {
+            status: 200,
+            message: "unexpected /models response: `data` field is not an array".to_string(),
+        });
+    }
+    if let Some(items) = body.as_array() {
+        return Ok(items.clone());
+    }
+    Err(ProviderError::ApiStatus {
+        status: 200,
+        message: "unexpected /models response: missing `data[]` envelope".to_string(),
+    })
+}
+
 /// Fetch model list from an OpenAI-compatible `GET {base_url}/models` endpoint.
 pub async fn fetch_openai_models(
     base_url: &str,
@@ -346,6 +416,9 @@ pub async fn fetch_openai_models(
     let mut builder = shared_client().get(&url).timeout(MODELS_TIMEOUT);
     if !api_key.trim().is_empty() {
         builder = builder.bearer_auth(api_key.trim());
+    }
+    for (key, value) in base_url_extra_headers(trimmed_base) {
+        builder = builder.header(key, value);
     }
     let resp = builder.send().await?;
     let status = resp.status();
@@ -359,13 +432,11 @@ pub async fn fetch_openai_models(
         ));
     }
     let body: Value = resp.json().await?;
-    let items = body
-        .get("data")
-        .and_then(|v| v.as_array())
-        .or_else(|| body.as_array())
-        .cloned()
-        .unwrap_or_default();
+    let items = extract_models_items(&body)?;
 
+    // CommandCode rail only: keep models that advertise a chat endpoint
+    // (see item_supports_chat_endpoint). Other rails are unaffected.
+    let commandcode_rail = is_commandcode_rail(trimmed_base);
     let mut models = Vec::with_capacity(items.len());
     for item in items {
         let Some(id) = item
@@ -376,6 +447,9 @@ pub async fn fetch_openai_models(
         else {
             continue;
         };
+        if commandcode_rail && !item_supports_chat_endpoint(&item) {
+            continue;
+        }
         let display_name = item
             .get("name")
             .or_else(|| item.get("display_name"))

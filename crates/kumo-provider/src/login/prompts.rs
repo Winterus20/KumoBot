@@ -37,7 +37,9 @@ pub(super) async fn read_opencode_prompts(
             () = tokio::time::sleep(Duration::from_millis(200)) => {
                 let mut guard = sessions.lock().await;
                 if let Some(s) = guard.get_mut(&session_id) {
-                    s.refresh_completion().await;
+                    // A poll tick stays free: only a user-visible status request
+                // pays for the provider's own status probe.
+                s.refresh_completion(false).await;
                     if s.authorization_url.is_some() && s.user_code.is_some() {
                         break;
                     }
@@ -87,82 +89,66 @@ pub(super) fn parse_opencode_device_line(line: &str) -> (Option<String>, Option<
     (None, None)
 }
 
+/// Drain an `agy login --no-browser` session for its whole life.
+///
+/// The consent URL arrives on stdout and the diagnostics (`Error: token
+/// exchange failed: ...` on a rejected code) on stderr, so both pipes are
+/// read here and neither may be dropped early: closing one turns the CLI's
+/// next write into a broken pipe and kills the sign-in it was reporting on.
 pub(super) async fn read_antigravity_prompts(
     sessions: Arc<SessionMap>,
     session_id: String,
+    stdout: tokio::process::ChildStdout,
     stderr: tokio::process::ChildStderr,
 ) {
+    let mut out_lines = BufReader::new(stdout).lines();
     let mut err_lines = BufReader::new(stderr).lines();
-    let deadline = Instant::now() + READ_IDLE_FAIL;
-    let mut saw_url = false;
+    let deadline = Instant::now() + SESSION_TTL;
+    let mut out_open = true;
+    let mut err_open = true;
 
-    // Keep the stderr pipe open for the whole login session. Dropping it early
-    // (once the URL is parsed) can SIGPIPE/`agy` into an immediate non-zero exit
-    // and the UI then loses the chance to paste an authorization code.
     loop {
-        if Instant::now() > deadline {
+        // A closed pipe must stop being polled: `next_line` would return
+        // `None` immediately forever and starve the tick below.
+        if Instant::now() > deadline || (!out_open && !err_open) {
             break;
         }
         tokio::select! {
-            err_line = err_lines.next_line() => {
-                match err_line {
-                    Ok(Some(raw)) => {
-                        ingest_antigravity_line(&sessions, &session_id, &raw).await;
-                        let guard = sessions.lock().await;
-                        if guard
-                            .get(&session_id)
-                            .and_then(|s| s.authorization_url.as_ref())
-                            .is_some()
-                        {
-                            saw_url = true;
-                        }
-                    }
-                    Ok(None) | Err(_) => break,
+            line = out_lines.next_line(), if out_open => {
+                match line {
+                    Ok(Some(raw)) => ingest_antigravity_line(&sessions, &session_id, &raw).await,
+                    Ok(None) | Err(_) => out_open = false,
                 }
             }
-            () = tokio::time::sleep(Duration::from_millis(300)) => {
+            line = err_lines.next_line(), if err_open => {
+                match line {
+                    Ok(Some(raw)) => ingest_antigravity_line(&sessions, &session_id, &raw).await,
+                    Ok(None) | Err(_) => err_open = false,
+                }
+            }
+            () = tokio::time::sleep(Duration::from_millis(400)) => {
                 let mut guard = sessions.lock().await;
-                let Some(s) = guard.get_mut(&session_id) else {
-                    break;
+                let Some(session) = guard.get_mut(&session_id) else {
+                    return;
                 };
-                s.refresh_completion().await;
+                session.refresh_completion(false).await;
                 if matches!(
-                    s.phase,
+                    session.phase,
                     ProviderLoginPhase::Completed
                         | ProviderLoginPhase::Failed
                         | ProviderLoginPhase::Cancelled
                 ) {
-                    break;
-                }
-                if s.authorization_url.is_some() {
-                    saw_url = true;
-                }
-                // Once we have the URL, stop actively parsing but keep this task
-                // (and thus the stderr pipe) alive until the session ends.
-                if saw_url {
-                    drop(guard);
-                    loop {
-                        tokio::time::sleep(Duration::from_millis(500)).await;
-                        let mut guard = sessions.lock().await;
-                        let Some(s) = guard.get_mut(&session_id) else {
-                            return;
-                        };
-                        s.refresh_completion().await;
-                        if matches!(
-                            s.phase,
-                            ProviderLoginPhase::Completed
-                                | ProviderLoginPhase::Failed
-                                | ProviderLoginPhase::Cancelled
-                        ) {
-                            return;
-                        }
-                        if s.started_at.elapsed() > SESSION_TTL {
-                            return;
-                        }
-                    }
+                    return;
                 }
             }
         }
+    }
+
+    // Both pipes closed means the CLI finished; fold its exit status into the
+    // session so a poll that lands after this task ends still sees the verdict.
+    let mut guard = sessions.lock().await;
+    if let Some(session) = guard.get_mut(&session_id) {
+        session.refresh_completion(false).await;
     }
 }
 
@@ -174,6 +160,34 @@ async fn ingest_antigravity_line(sessions: &Arc<SessionMap>, session_id: &str, r
             s.authorization_url = Some(url);
         }
     }
+    if let Some(text) = antigravity_error_line(&line) {
+        // `agy` prints a glog line first (`unified_oauth.go:269] ...
+        // token exchange failed`) and the user-facing `Error: ...` line
+        // after it, so an explicit error outranks the earlier noise and
+        // noise never overwrites an explicit error.
+        let explicit = text.starts_with("Error:");
+        let text = text.trim_start_matches("Error:").trim().to_string();
+        let mut guard = sessions.lock().await;
+        if let Some(s) = guard.get_mut(session_id) {
+            let kept_explicit = s.error.as_deref().is_some_and(|e| e.starts_with("Error:"));
+            if explicit || !kept_explicit {
+                s.error = Some(if explicit { format!("Error: {text}") } else { text });
+            }
+        }
+    }
+}
+
+/// A CLI diagnostic worth showing the user when the sign-in fails.
+pub(super) fn antigravity_error_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let interesting = trimmed.starts_with("Error:")
+        || lower.contains("token exchange failed")
+        || lower.contains("invalid_grant");
+    interesting.then(|| trimmed.to_string())
 }
 
 pub(super) fn extract_url(line: &str) -> Option<String> {

@@ -113,3 +113,189 @@
         assert!(login_rail_allowed("copilot_sdk"));
         assert!(!login_rail_allowed("token_harbor"));
     }
+
+    #[test]
+    fn antigravity_login_lines_yield_the_consent_url_and_no_user_code() {
+        // Captured from `agy login --no-browser` (1.5.30): the consent URL owns
+        // a line to itself on stdout, followed by the paste prompt.
+        let stdout = [
+            "Open this URL in a browser to sign in with Google:",
+            "",
+            "  https://accounts.google.com/o/oauth2/auth?access_type=offline&client_id=abc&redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&state=tWJAK7",
+            "",
+            "Paste the authorization code (or full callback URL) and press Enter:",
+        ];
+        let url = stdout.iter().find_map(|line| extract_url(line));
+        let url = url.expect("the consent URL must be found");
+        assert!(url.starts_with("https://accounts.google.com/o/oauth2/auth?"));
+        assert!(url.ends_with("state=tWJAK7"));
+        // The paste prompt is not a device code: nothing may fill user_code or
+        // the UI would render a copy tile for a code that does not exist.
+        assert!(stdout
+            .iter()
+            .all(|line| parse_opencode_device_line(line).1.is_none()));
+    }
+
+    #[test]
+    fn antigravity_diagnostics_pick_the_user_facing_error() {
+        // `agy` logs a glog line and then the sentence meant for humans.
+        let noise =
+            "E1212 14:30:52.638308 1 unified_oauth.go:269] unifiedOAuth: token exchange failed";
+        let explicit = "Error: token exchange failed: oauth2: \"invalid_grant\" \"Malformed auth code.\"";
+        assert_eq!(antigravity_error_line(noise).as_deref(), Some(noise));
+        assert_eq!(antigravity_error_line(explicit).as_deref(), Some(explicit));
+        // Ordinary progress lines are not errors.
+        assert_eq!(antigravity_error_line(""), None);
+        assert_eq!(
+            antigravity_error_line("Paste the authorization code (or full callback URL) and press Enter:"),
+            None
+        );
+    }
+
+    /// Manager-level proof of the flow the UI drives: Start hands back the
+    /// Google consent URL, SubmitCode pushes the pasted code into the CLI's
+    /// stdin, and a rejected code comes back as a loud failure with the CLI's
+    /// own words instead of a silent spinner.
+    ///
+    /// Skipped when the CLI is absent (CI hosts do not install it) and when
+    /// this machine is already signed in (the catalog then short-circuits to
+    /// Ready, which is the correct behaviour but not the paste path).
+    #[tokio::test]
+    async fn antigravity_login_manager_round_trips_a_rejected_code() {
+        if resolve_cli_binary("agy").is_none() || antigravity_signed_in_fresh() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("kumo-agy-login-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp vault dir");
+        let vault = Vault::open(dir.join("vault.json"), Some("kumo-test-master-key"))
+            .expect("temp vault");
+        let manager = ProviderLoginManager::new(vault);
+
+        let started = manager
+            .handle(ProviderLoginRequest {
+                rail_id: "acp_antigravity".to_string(),
+                action: ProviderLoginAction::Start,
+                session_id: None,
+                auth_code: None,
+            })
+            .await;
+        assert!(started.ok, "start failed: {:?}", started.error);
+        assert_eq!(started.phase, ProviderLoginPhase::Pending);
+        assert_eq!(started.setup_step, ProviderSetupStep::PasteOAuthCode);
+        let url = started.authorization_url.clone().expect("consent URL");
+        assert!(
+            url.contains("accounts.google.com"),
+            "unexpected consent URL: {url}"
+        );
+        let session_id = started.session_id.clone().expect("session id");
+
+        let rejected = manager
+            .handle(ProviderLoginRequest {
+                rail_id: "acp_antigravity".to_string(),
+                action: ProviderLoginAction::SubmitCode,
+                session_id: Some(session_id.clone()),
+                auth_code: Some("kumo-not-a-real-code".to_string()),
+            })
+            .await;
+        let error = rejected.error.clone().unwrap_or_default();
+        assert!(!rejected.ok, "a bogus code must not report success");
+        assert_eq!(rejected.phase, ProviderLoginPhase::Failed);
+        assert!(
+            error.to_lowercase().contains("token exchange")
+                || error.to_lowercase().contains("invalid_grant"),
+            "the CLI's own diagnostic must reach the UI, got: {error:?}"
+        );
+
+        // Cancel keeps the rail usable: the failed session is torn down and the
+        // next Start can produce a fresh URL.
+        let cancelled = manager
+            .handle(ProviderLoginRequest {
+                rail_id: "acp_antigravity".to_string(),
+                action: ProviderLoginAction::Cancel,
+                session_id: Some(session_id),
+                auth_code: None,
+            })
+            .await;
+        assert_eq!(cancelled.phase, ProviderLoginPhase::Cancelled);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The whole Antigravity fix rests on one CLI contract: `login --no-browser`
+    /// prints the consent URL and then reads the code from a *piped* stdin.
+    /// Skipped when the CLI is absent (CI hosts do not install it).
+    #[tokio::test]
+    async fn agy_login_reads_a_piped_code_and_reports_the_rejection() {
+        let Some(binary) = resolve_cli_binary("agy") else {
+            return;
+        };
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+
+        let mut child = tokio::process::Command::new(binary)
+            .args(["login", "--no-browser"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("agy login --no-browser must spawn");
+        let mut stdin = child.stdin.take().expect("stdin is piped");
+        let stderr = child.stderr.take().expect("stderr is piped");
+        let mut stdout = tokio::io::BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
+        let diagnostics = tokio::spawn(async move {
+            let mut lines = tokio::io::BufReader::new(stderr).lines();
+            let mut collected = String::new();
+            while let Ok(Some(line)) = lines.next_line().await {
+                collected.push_str(&line);
+                collected.push('\n');
+            }
+            collected
+        });
+
+        let (url, saw_prompt) = tokio::time::timeout(Duration::from_secs(20), async {
+            let mut url = None;
+            let mut saw_prompt = false;
+            while let Ok(Some(line)) = stdout.next_line().await {
+                if url.is_none() {
+                    url = extract_url(&line);
+                }
+                if line.contains("Paste the authorization code") {
+                    saw_prompt = true;
+                    break;
+                }
+            }
+            (url, saw_prompt)
+        })
+        .await
+        .expect("agy login must reach the paste prompt");
+        assert!(saw_prompt, "agy login did not ask for a code");
+        assert!(
+            url.as_deref().unwrap_or_default().contains("accounts.google.com"),
+            "consent URL missing: {url:?}"
+        );
+
+        // A bogus code must travel through the pipe and be answered, which is
+        // exactly what the daemon does with the user's pasted code.
+        stdin
+            .write_all(b"kumo-not-a-real-code\n")
+            .await
+            .expect("the code must go into the CLI's stdin");
+        let _ = stdin.flush().await;
+        drop(stdin);
+
+        let status = tokio::time::timeout(Duration::from_secs(30), child.wait())
+            .await
+            .expect("agy must answer the submitted code")
+            .expect("wait");
+        assert!(
+            !status.success(),
+            "a bogus code cannot be accepted ({status})"
+        );
+        let text = tokio::time::timeout(Duration::from_secs(10), diagnostics)
+            .await
+            .expect("stderr drain")
+            .expect("join");
+        assert!(
+            antigravity_error_line(&text).is_some(),
+            "no diagnostic reached the daemon: {text:?}"
+        );
+    }

@@ -25,6 +25,203 @@ fn payload_text(a: &ApprovalRequest) -> String {
     a.payload.to_string()
 }
 
+/// Max headline length in chars; longer text is cut with an ellipsis
+/// (the full payload stays in the detail block below the headline).
+const HEADLINE_MAX_CHARS: usize = 80;
+
+/// Renders `text` as a single headline-safe line: ANSI escape sequences
+/// and other control characters are dropped, line breaks / tabs fold to
+/// single spaces. No length limit here — see `clip_headline`.
+fn headline_text(text: &str) -> String {
+    let mut cleaned = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\u{1b}' => {
+                // ANSI escape: drop the whole sequence (CSI/OSC/other),
+                // not just the ESC, or "[31m" would survive as text.
+                match chars.next() {
+                    Some('[') => {
+                        for e in chars.by_ref() {
+                            if ('\u{40}'..='\u{7e}').contains(&e) {
+                                break;
+                            }
+                        }
+                    }
+                    Some(']') => {
+                        while let Some(e) = chars.next() {
+                            if e == '\u{7}' || e == '\n' {
+                                break;
+                            }
+                            if e == '\u{1b}' {
+                                let _ = chars.next();
+                                break;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            '\u{9b}' => {
+                for e in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&e) {
+                        break;
+                    }
+                }
+            }
+            '\n' | '\r' | '\t' => cleaned.push(' '),
+            c if c.is_control() => {}
+            c => cleaned.push(c),
+        }
+    }
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `headline_text` capped at [`HEADLINE_MAX_CHARS`] chars, cut with "…"
+/// when it overflows (the ellipsis counts toward the cap).
+fn clip_headline(text: &str) -> String {
+    let line = headline_text(text);
+    if line.chars().count() <= HEADLINE_MAX_CHARS {
+        return line;
+    }
+    let cut: String = line.chars().take(HEADLINE_MAX_CHARS - 1).collect();
+    format!("{}…", cut.trim_end())
+}
+
+/// Shell command with its args joined by single spaces. The ACP
+/// terminal producer (`acp/reverse.rs`, `terminal_create`) sends
+/// `command` plus an `args` array of strings and builds its own
+/// summary by appending each arg after a space; mirror that here so
+/// the part that actually runs is what the headline shows. A string
+/// `args` is appended as-is.
+fn shell_command_with_args(payload: &serde_json::Value) -> Option<String> {
+    let command = payload.get("command")?.as_str()?;
+    let mut out = command.to_string();
+    match payload.get("args") {
+        Some(serde_json::Value::String(args)) => {
+            if !args.is_empty() {
+                out.push(' ');
+                out.push_str(args);
+            }
+        }
+        Some(serde_json::Value::Array(items)) => {
+            for item in items {
+                if let Some(arg) = item.as_str() {
+                    out.push(' ');
+                    out.push_str(arg);
+                }
+            }
+        }
+        _ => {}
+    }
+    Some(out)
+}
+
+/// Action target carried by the payload, for the kinds whose producers
+/// put one there. Object payloads use the verified tool-arg keys
+/// ("path" / "command" — kumo-agent tool_exec reads exactly those for its
+/// summaries); a bare string payload is only trusted as a shell command.
+/// Anything else (plugin/custom payloads, null, unknown shapes) yields
+/// `None` rather than an invented target.
+fn payload_target(kind: ApprovalKind, payload: &serde_json::Value) -> Option<String> {
+    // Only the two kinds with verified producer keys get a payload target;
+    // for plugin/custom approvals a path-shaped payload is not evidence
+    // of a file write.
+    if !matches!(kind, ApprovalKind::ShellExec | ApprovalKind::FsWrite) {
+        return None;
+    }
+    let raw = match payload {
+        serde_json::Value::String(s) if kind == ApprovalKind::ShellExec => Some(s.clone()),
+        serde_json::Value::Object(_) => {
+            let shell = if kind == ApprovalKind::ShellExec {
+                shell_command_with_args(payload)
+            } else {
+                None
+            };
+            shell.or_else(|| {
+                payload
+                    .get("path")
+                    .or_else(|| payload.get("command"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            })
+        }
+        _ => None,
+    }?;
+    let clipped = clip_headline(&raw);
+    if clipped.is_empty() {
+        None
+    } else {
+        Some(clipped)
+    }
+}
+
+/// `fs_edit` payloads carry a non-empty `old_string` the producer
+/// requires (an empty one is rejected at execution), so its presence
+/// marks an edit of existing content rather than a fresh write.
+fn payload_is_fs_edit(payload: &serde_json::Value) -> bool {
+    payload
+        .get("old_string")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.is_empty())
+}
+
+/// Verb phrase for the card headline, built only from fields the card
+/// already carries: the payload target when the producer put one there,
+/// else the existing summary text, else the kind's plain infinitive.
+/// No target is ever invented.
+fn approval_action_phrase(
+    kind: ApprovalKind,
+    summary: &str,
+    payload: &serde_json::Value,
+) -> String {
+    if let Some(target) = payload_target(kind, payload) {
+        // `payload_target` only yields `Some` for ShellExec | FsWrite
+        // (its early gate), so the else branch is FsWrite — there is
+        // deliberately no PluginPermission/Custom arm here.
+        return if kind == ApprovalKind::ShellExec {
+            format!("{target} komutunu çalıştırmak")
+        } else if payload_is_fs_edit(payload) {
+            format!("{target} dosyasını düzenlemek")
+        } else {
+            format!("{target} dosyasına yazmak")
+        };
+    }
+    let summary = headline_text(summary);
+    if !summary.is_empty() {
+        return summary;
+    }
+    match kind {
+        ApprovalKind::ShellExec => "komut çalıştırmak".to_string(),
+        ApprovalKind::FsWrite => "dosyaya yazmak".to_string(),
+        ApprovalKind::PluginPermission => "eklenti izni almak".to_string(),
+        ApprovalKind::Custom => "bu eylemi gerçekleştirmek".to_string(),
+    }
+}
+
+/// Card headline: "{bot} {action} istiyor" when the requesting bot is
+/// known, otherwise the pre-existing kind title (no subject is invented
+/// for approvals without one); either way the result is single-line
+/// and capped by `clip_headline`.
+fn approval_headline(
+    bot_name: Option<&str>,
+    kind: ApprovalKind,
+    summary: &str,
+    payload: &serde_json::Value,
+) -> String {
+    // Bot name, headline and payload target all pass the same
+    // single-line clip: a multi-line or escape-carrying name/target
+    // must not break the one-line card title (full text is in the
+    // detail block).
+    let Some(bot) = bot_name.map(headline_text).filter(|b| !b.is_empty()) else {
+        return clip_headline(&kind_title(kind, summary));
+    };
+    clip_headline(&format!(
+        "{bot} {} istiyor",
+        approval_action_phrase(kind, summary, payload)
+    ))
+}
+
 pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, a: &ApprovalRequest, content_w: f32) -> El {
     // Slice 3+4: one identity for the whole life of an approval. Both states carry the
     // same `matched` id, so deciding flies the tall card into the one-line row along one
@@ -76,9 +273,24 @@ fn decision_row(theme: &UiTheme, a: &ApprovalRequest, label: &str, ink: rune::Co
         .child(text(when).font(ts::CAPTION).color(theme.text_faint))
 }
 
+/// Effective detail expansion for one pending approval: an explicit
+/// user open (`approval_details_open`, toggled by "Tam metni göster")
+/// always wins; otherwise the `default_open_approval` preference
+/// decides. The set itself keeps its exact toggle semantics — the
+/// preference only changes the default for ids never opened by hand.
+fn detail_expanded(s: &AppState, approval_id: &str) -> bool {
+    s.approval_details_open.contains(approval_id) || s.rune_prefs.default_open_approval
+}
+
 fn pending_card(s: &AppState, kit: &Kit, theme: &UiTheme, a: &ApprovalRequest, content_w: f32) -> El {
+    let bot_name = a
+        .bot_id
+        .as_deref()
+        .and_then(|id| s.bots.iter().find(|b| b.id == id))
+        .map(|b| b.name.as_str());
+    let headline = approval_headline(bot_name, a.kind, &a.summary, &a.payload);
     let full = payload_text(a);
-    let expanded = s.approval_details_open.contains(&a.id);
+    let expanded = detail_expanded(s, &a.id);
     let shown = if expanded {
         full.clone()
     } else {
@@ -157,7 +369,7 @@ fn pending_card(s: &AppState, kit: &Kit, theme: &UiTheme, a: &ApprovalRequest, c
     col()
         .key(format!("approval-{}", a.id))
         .role("group")
-        .label(kind_title(a.kind, &a.summary))
+        .label(headline.clone())
         .w_full()
         .gap(10.0)
         .padding(14.0)
@@ -167,7 +379,7 @@ fn pending_card(s: &AppState, kit: &Kit, theme: &UiTheme, a: &ApprovalRequest, c
         // Flat like every in-conversation card: only floating layers
         // (menu, palette) cast shadows; this card sits in the reading flow.
         .child(
-            text(kind_title(a.kind, &a.summary))
+            text(headline)
                 .font(ts::TITLE)
                 .color(theme.text)
                 .wrap()
@@ -185,4 +397,214 @@ fn pending_card(s: &AppState, kit: &Kit, theme: &UiTheme, a: &ApprovalRequest, c
             .color(theme.text_faint)
             .wrap(),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headline_shell_command_from_payload_args() {
+        let payload = serde_json::json!({ "command": "cargo test" });
+        assert_eq!(
+            approval_headline(
+                Some("Alpha"),
+                ApprovalKind::ShellExec,
+                "Run shell command: cargo test",
+                &payload,
+            ),
+            "Alpha cargo test komutunu çalıştırmak istiyor"
+        );
+    }
+
+    #[test]
+    fn headline_shell_command_combines_args_array() {
+        // ACP terminal_create: `command` plus string `args` items are
+        // the full command line; non-string items are dropped.
+        let payload = serde_json::json!({
+            "command": "cargo",
+            "args": ["test", "-p", "kumo-proto", 42, null],
+        });
+        assert_eq!(
+            approval_headline(Some("Alpha"), ApprovalKind::ShellExec, "Run command: cargo", &payload),
+            "Alpha cargo test -p kumo-proto komutunu çalıştırmak istiyor"
+        );
+    }
+
+    #[test]
+    fn headline_shell_command_combines_args_string() {
+        let payload = serde_json::json!({ "command": "cargo", "args": "test -p kumo-proto" });
+        assert_eq!(
+            approval_headline(Some("Alpha"), ApprovalKind::ShellExec, "", &payload),
+            "Alpha cargo test -p kumo-proto komutunu çalıştırmak istiyor"
+        );
+    }
+
+    #[test]
+    fn headline_fs_edit_with_old_string_says_edit_not_write() {
+        let payload = serde_json::json!({
+            "path": "src/main.rs",
+            "old_string": "beta",
+            "new_string": "BETA",
+        });
+        assert_eq!(
+            approval_headline(Some("Alpha"), ApprovalKind::FsWrite, "", &payload),
+            "Alpha src/main.rs dosyasını düzenlemek istiyor"
+        );
+    }
+
+    #[test]
+    fn headline_shell_command_from_string_payload() {
+        let payload = serde_json::Value::String("cargo test -p kumo-proto".to_string());
+        assert_eq!(
+            approval_headline(Some("Alpha"), ApprovalKind::ShellExec, "", &payload),
+            "Alpha cargo test -p kumo-proto komutunu çalıştırmak istiyor"
+        );
+    }
+
+    #[test]
+    fn headline_fs_write_from_payload_path() {
+        let payload = serde_json::json!({ "path": "src/main.rs", "content": "x" });
+        assert_eq!(
+            approval_headline(
+                Some("Alpha"),
+                ApprovalKind::FsWrite,
+                "Write file 'src/main.rs'",
+                &payload,
+            ),
+            "Alpha src/main.rs dosyasına yazmak istiyor"
+        );
+    }
+
+    #[test]
+    fn headline_without_target_falls_back_to_summary_then_kind() {
+        // No payload target: the producer's summary is the action text.
+        assert_eq!(
+            approval_headline(
+                Some("Alpha"),
+                ApprovalKind::Custom,
+                "test",
+                &serde_json::Value::Null,
+            ),
+            "Alpha test istiyor"
+        );
+        // Neither target nor summary: the kind infinitive, nothing invented.
+        assert_eq!(
+            approval_headline(
+                Some("Alpha"),
+                ApprovalKind::FsWrite,
+                "",
+                &serde_json::Value::Null,
+            ),
+            "Alpha dosyaya yazmak istiyor"
+        );
+    }
+
+    #[test]
+    fn headline_without_bot_keeps_existing_kind_title() {
+        assert_eq!(
+            approval_headline(
+                None,
+                ApprovalKind::ShellExec,
+                "",
+                &serde_json::Value::Null,
+            ),
+            "Şu komut çalıştırılsın mı?"
+        );
+        assert_eq!(
+            approval_headline(
+                Some("  "),
+                ApprovalKind::FsWrite,
+                "",
+                &serde_json::Value::Null,
+            ),
+            "Bu dosya yazılsın mı?"
+        );
+    }
+
+    #[test]
+    fn headline_ignores_targets_on_kinds_without_verified_keys() {
+        // A path-shaped payload on a Custom approval must not be dressed
+        // up as a write; the summary stays the action.
+        let payload = serde_json::json!({ "path": "src/main.rs" });
+        assert_eq!(
+            approval_headline(Some("Alpha"), ApprovalKind::Custom, "test", &payload),
+            "Alpha test istiyor"
+        );
+    }
+
+    #[test]
+    fn payload_target_gate_stays_closed_for_plugin_and_custom() {
+        // Locks the early gate behaviour after removing the dead
+        // PluginPermission | Custom arm from the action phrase: no
+        // payload shape yields a target for these kinds.
+        for kind in [ApprovalKind::PluginPermission, ApprovalKind::Custom] {
+            for payload in [
+                serde_json::json!({ "path": "src/main.rs" }),
+                serde_json::json!({ "command": "cargo", "args": ["test"] }),
+                serde_json::Value::String("cargo test".to_string()),
+            ] {
+                assert_eq!(payload_target(kind, &payload), None, "{kind:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn headline_folds_multiline_command_to_one_line() {
+        let payload = serde_json::Value::String("cargo\ntest\r\n-p\trune".to_string());
+        let headline = approval_headline(Some("Alpha"), ApprovalKind::ShellExec, "", &payload);
+        assert_eq!(headline, "Alpha cargo test -p rune komutunu çalıştırmak istiyor");
+        assert!(
+            !headline.contains('\n') && !headline.contains('\r') && !headline.contains('\t'),
+            "{headline:?}"
+        );
+    }
+
+    #[test]
+    fn headline_clips_long_bot_name() {
+        let long_bot = "b".repeat(100);
+        let headline = approval_headline(
+            Some(&long_bot),
+            ApprovalKind::ShellExec,
+            "cargo test",
+            &serde_json::Value::Null,
+        );
+        assert!(headline.chars().count() <= HEADLINE_MAX_CHARS, "{headline:?}");
+        assert!(headline.ends_with('…'), "{headline:?}");
+        assert!(!headline.contains('\n'), "{headline:?}");
+    }
+
+    #[test]
+    fn headline_strips_ansi_from_target() {
+        let payload = serde_json::Value::String("\u{1b}[31mcargo\u{1b}[0m test".to_string());
+        let headline = approval_headline(Some("Alpha"), ApprovalKind::ShellExec, "", &payload);
+        assert_eq!(headline, "Alpha cargo test komutunu çalıştırmak istiyor");
+        assert!(!headline.contains('\u{1b}'), "{headline:?}");
+        assert!(!headline.contains("[31m"), "{headline:?}");
+    }
+
+    #[test]
+    fn payload_target_clips_long_command() {
+        let long_command = "x".repeat(120);
+        let payload = serde_json::json!({ "command": long_command });
+        let target = payload_target(ApprovalKind::ShellExec, &payload).expect("command target");
+        assert!(target.chars().count() <= HEADLINE_MAX_CHARS, "{target:?}");
+        assert!(target.ends_with('…'), "{target:?}");
+    }
+
+    #[test]
+    fn detail_expanded_pref_default_and_explicit_open() {
+        let mut s = AppState::new();
+        // Preference off (default), id never opened by hand: collapsed.
+        s.rune_prefs.default_open_approval = false;
+        assert!(!detail_expanded(&s, "a1"));
+        // The user's explicit open wins over the off preference.
+        s.approval_details_open.insert("a1".to_string());
+        assert!(detail_expanded(&s, "a1"));
+        assert!(!detail_expanded(&s, "a2"), "other ids stay collapsed");
+        // Preference on: the default opens details never toggled by hand.
+        s.rune_prefs.default_open_approval = true;
+        assert!(detail_expanded(&s, "a2"));
+        assert!(detail_expanded(&s, "a1"), "explicit open still wins");
+    }
 }

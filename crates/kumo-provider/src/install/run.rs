@@ -134,8 +134,7 @@ pub(crate) async fn run_install_streaming(
         }
     }
 
-    let recipe = spec.recipe.clone();
-    if !use_upgrade && recipe.is_none() {
+    if !use_upgrade && spec.recipes.is_empty() {
         return ProviderInstallResponse {
             ok: false,
             session_id: None,
@@ -159,30 +158,97 @@ pub(crate) async fn run_install_streaming(
         };
     }
 
-    let prepared = match build_command(spec, recipe, is_update, use_upgrade, &existing, &ctx).await
-    {
-        Ok(prepared) => prepared,
-        Err(RunFailure { command, message }) => {
-            return failure_response(spec, is_update, command, message, &ctx);
+    // Run the self-upgrade command, or every recipe step in order. The
+    // command reported back joins the step displays; `exited_ok` is the
+    // AND of every child step (archive steps report their own success).
+    let (command_display, exited_ok) = if use_upgrade {
+        let prepared = match build_command(spec, None, is_update, true, &existing, &ctx).await {
+            Ok(prepared) => prepared,
+            Err(RunFailure { command, message }) => {
+                return failure_response(spec, is_update, command, message, &ctx);
+            }
+        };
+        let display = prepared.display.clone();
+        match spawn_and_stream(prepared, &ctx).await {
+            StreamOutcome::Exited { exited_ok } => (display, exited_ok),
+            StreamOutcome::Cancelled => {
+                return cancelled_response(spec, is_update, display, &ctx);
+            }
+            StreamOutcome::TimedOut(message) | StreamOutcome::SpawnFailed(message) => {
+                return failure_response(spec, is_update, Some(display), message, &ctx);
+            }
         }
+    } else {
+        let mut displays: Vec<String> = Vec::new();
+        let mut all_ok = true;
+        for recipe in &spec.recipes {
+            if ctx.is_cancelled() {
+                return cancelled_response(spec, is_update, displays.join(" && "), &ctx);
+            }
+            match recipe {
+                InstallRecipe::GithubArchive { url, asset } => {
+                    match execute_archive_step(spec.binary, url, asset, &ctx).await {
+                        Ok(display) => displays.push(display),
+                        Err(failure) => {
+                            if ctx.is_cancelled() {
+                                let command = failure
+                                    .command
+                                    .clone()
+                                    .unwrap_or_else(|| displays.join(" && "));
+                                return cancelled_response(spec, is_update, command, &ctx);
+                            }
+                            return failure_response(
+                                spec,
+                                is_update,
+                                failure.command,
+                                failure.message,
+                                &ctx,
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    let prepared =
+                        match build_command(spec, Some(recipe), is_update, false, &existing, &ctx)
+                            .await
+                        {
+                            Ok(prepared) => prepared,
+                            Err(RunFailure { command, message }) => {
+                                return failure_response(spec, is_update, command, message, &ctx);
+                            }
+                        };
+                    let display = prepared.display.clone();
+                    match spawn_and_stream(prepared, &ctx).await {
+                        StreamOutcome::Exited { exited_ok: step_ok } => {
+                            if !step_ok {
+                                all_ok = false;
+                                ctx.note(&format!(
+                                    "Step finished with a non-zero status: {display}"
+                                ));
+                            }
+                            displays.push(display);
+                        }
+                        StreamOutcome::Cancelled => {
+                            return cancelled_response(spec, is_update, display, &ctx);
+                        }
+                        StreamOutcome::TimedOut(message)
+                        | StreamOutcome::SpawnFailed(message) => {
+                            return failure_response(
+                                spec,
+                                is_update,
+                                Some(display),
+                                message,
+                                &ctx,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        (displays.join(" && "), all_ok)
     };
-    let command_display = prepared.display.clone();
 
-    let outcome = spawn_and_stream(prepared, &ctx).await;
-    let (exited_ok, tail) = match outcome {
-        StreamOutcome::Exited { exited_ok } => (exited_ok, ctx.tail_text()),
-        StreamOutcome::Cancelled => {
-            return cancelled_response(spec, is_update, command_display, &ctx);
-        }
-        StreamOutcome::TimedOut(message) => {
-            return failure_response(spec, is_update, Some(command_display), message, &ctx);
-        }
-        StreamOutcome::SpawnFailed(message) => {
-            return failure_response(spec, is_update, Some(command_display), message, &ctx);
-        }
-    };
-
-    let tail = tail_chars(tail.trim(), OUTPUT_TAIL_LIMIT);
+    let tail = tail_chars(ctx.tail_text().trim(), OUTPUT_TAIL_LIMIT);
 
     // The exit code is not authoritative for installs: installers exit
     // non-zero on benign warnings, and a stale shell hash can hide a
@@ -359,7 +425,7 @@ struct PreparedCommand {
 
 async fn build_command(
     spec: &InstallSpec,
-    recipe: Option<InstallRecipe>,
+    recipe: Option<&InstallRecipe>,
     is_update: bool,
     use_upgrade: bool,
     existing: &Option<PathBuf>,
@@ -401,7 +467,16 @@ async fn build_command(
             url,
             dir_flag,
             windows_ps_url,
-        }) => prepare_official_script_command(url, dir_flag, windows_ps_url, ctx).await,
+        }) => prepare_official_script_command(url, dir_flag, windows_ps_url.as_deref(), ctx).await,
+        Some(InstallRecipe::PackageManager {
+            program,
+            args,
+            display,
+        }) => prepare_package_manager_command(program, args, display),
+        Some(archive @ InstallRecipe::GithubArchive { .. }) => Err(RunFailure {
+            command: Some(archive.plan_display()),
+            message: "Archive steps run in-process, not as a child command.".to_string(),
+        }),
         None => Err(RunFailure {
             command: spec.upgrade_command.clone(),
             message: "This provider has no unattended update path.".to_string(),
@@ -487,7 +562,7 @@ async fn fetch_installer_text(url: &str, display: &str) -> Result<String, RunFai
 /// script cannot be used here — a `C:\...` path handed to Git Bash/WSL bash
 /// loses its backslashes and the script is never found.
 async fn prepare_powershell_script_command(
-    url: &'static str,
+    url: &str,
     ctx: &StreamingContext,
 ) -> Result<PreparedCommand, RunFailure> {
     let Some(powershell) =
@@ -533,9 +608,9 @@ async fn prepare_powershell_script_command(
 }
 
 async fn prepare_official_script_command(
-    url: &'static str,
-    dir_flag: &'static str,
-    windows_ps_url: Option<&'static str>,
+    url: &str,
+    dir_flag: &str,
+    windows_ps_url: Option<&str>,
     ctx: &StreamingContext,
 ) -> Result<PreparedCommand, RunFailure> {
     if cfg!(windows) {
@@ -550,7 +625,15 @@ async fn prepare_official_script_command(
         });
     };
     let target_dir = user_local_bin();
-    let display = format!("bash <{url}> {dir_flag} {}", target_dir.display());
+    // An empty dir_flag means the vendor script takes no target flag and
+    // self-targets its own install directory (grok links ~/.local/bin
+    // itself; cursor symlinks agent/cursor-agent there), so no directory
+    // argument is invented for it.
+    let display = if dir_flag.is_empty() {
+        format!("bash <{url}>")
+    } else {
+        format!("bash <{url}> {dir_flag} {}", target_dir.display())
+    };
 
     // Fetch the vendor script ourselves rather than piping it through a shell, so
     // the exact bytes that will run are written to a file we control and the
@@ -575,10 +658,11 @@ async fn prepare_official_script_command(
     }
 
     let mut cmd = Command::new(&bash);
-    cmd.arg(&script_path)
-        .arg(dir_flag)
-        .arg(&target_dir)
-        .stdin(Stdio::null())
+    cmd.arg(&script_path);
+    if !dir_flag.is_empty() {
+        cmd.arg(dir_flag).arg(&target_dir);
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
@@ -592,6 +676,272 @@ async fn prepare_official_script_command(
     })
 }
 
+/// Package-manager step (e.g. winget): resolve the manager binary already
+/// on the daemon's PATH and run the recipe's argv directly -- no shell, so
+/// the display string never becomes a command line to parse.
+fn prepare_package_manager_command(
+    program: &str,
+    args: &[String],
+    display: &str,
+) -> Result<PreparedCommand, RunFailure> {
+    let Some(exe) = resolve_cli_binary(program) else {
+        return Err(RunFailure {
+            command: Some(display.to_string()),
+            message: format!(
+                "{program} was not found on the daemon's PATH, so the install cannot run here."
+            ),
+        });
+    };
+    let mut cmd = Command::new(&exe);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    Ok(PreparedCommand {
+        command: cmd,
+        display: display.to_string(),
+        timeout_message: format!("Install timed out after {}s.", INSTALL_TIMEOUT.as_secs()),
+        spawn_error_prefix: "Failed to run the package manager",
+        cleanup_path: None,
+    })
+}
+
+/// Download one release archive body. The archive can be a few hundred MB,
+/// so the timeout is wider than the installer's script fetch.
+async fn fetch_archive_bytes(url: &str, display: &str) -> Result<Vec<u8>, RunFailure> {
+    match crate::shared_client()
+        .get(url)
+        .timeout(Duration::from_secs(180))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => match resp.bytes().await {
+            Ok(bytes) => Ok(bytes.to_vec()),
+            Err(err) => Err(RunFailure {
+                command: Some(display.to_string()),
+                message: format!("Failed reading the release archive: {err}"),
+            }),
+        },
+        Ok(resp) => Err(RunFailure {
+            command: Some(display.to_string()),
+            message: format!("Release archive download failed with HTTP {}", resp.status()),
+        }),
+        Err(err) => Err(RunFailure {
+            command: Some(display.to_string()),
+            message: format!("Release archive download failed: {err}"),
+        }),
+    }
+}
+
+/// GithubArchive step: download, extract into a staging dir with a system
+/// extractor, then copy every file that sits beside the binary into
+/// `~/.local/bin`. Staging and the downloaded archive are always removed.
+async fn execute_archive_step(
+    binary: &str,
+    url: &str,
+    asset: &str,
+    ctx: &StreamingContext,
+) -> Result<String, RunFailure> {
+    let dest = user_local_bin();
+    let display = format!("download {url} -> {}", dest.display());
+    let fail = |message: String| RunFailure {
+        command: Some(display.clone()),
+        message,
+    };
+    ctx.note("Downloading the release archive...");
+    let bytes = fetch_archive_bytes(url, &display).await?;
+    if ctx.is_cancelled() {
+        return Err(fail("Install cancelled.".to_string()));
+    }
+    let stage =
+        std::env::temp_dir().join(format!("kumo-archive-extract-{}", std::process::id()));
+    let archive_name = Path::new(asset)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "release.zip".to_string());
+    let archive_path = std::env::temp_dir()
+        .join(format!("kumo-archive-{}-{archive_name}", std::process::id()));
+    let cleanup = |stage: &Path, archive: &Path| {
+        let _ = std::fs::remove_dir_all(stage);
+        let _ = std::fs::remove_file(archive);
+    };
+    let _ = std::fs::remove_dir_all(&stage);
+    if let Err(err) = std::fs::create_dir_all(&stage) {
+        return Err(fail(format!("Could not create {}: {err}", stage.display())));
+    }
+    if let Err(err) = std::fs::create_dir_all(&dest) {
+        cleanup(&stage, &archive_path);
+        return Err(fail(format!("Could not create {}: {err}", dest.display())));
+    }
+    if let Err(err) = std::fs::write(&archive_path, &bytes) {
+        cleanup(&stage, &archive_path);
+        return Err(fail(format!("Could not stage the release archive: {err}")));
+    }
+    if let Err(failure) = extract_archive(&archive_path, &stage, ctx).await {
+        cleanup(&stage, &archive_path);
+        return Err(RunFailure {
+            command: Some(display.clone()),
+            message: failure.message,
+        });
+    }
+    let Some(found) = find_binary_in(&stage, binary) else {
+        cleanup(&stage, &archive_path);
+        return Err(fail(format!(
+            "The release archive did not contain a `{binary}` binary."
+        )));
+    };
+    let Some(src_dir) = found.parent().map(Path::to_path_buf) else {
+        cleanup(&stage, &archive_path);
+        return Err(fail("Could not locate the extracted binary.".to_string()));
+    };
+    let mut placed = false;
+    if let Ok(entries) = std::fs::read_dir(&src_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name() else {
+                continue;
+            };
+            let target = dest.join(name);
+            if let Err(err) = std::fs::copy(&path, &target) {
+                cleanup(&stage, &archive_path);
+                return Err(fail(format!("Could not place {}: {err}", target.display())));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(
+                    &target,
+                    std::fs::Permissions::from_mode(0o755),
+                );
+            }
+            placed = true;
+        }
+    }
+    cleanup(&stage, &archive_path);
+    if !placed {
+        return Err(fail(
+            "The release archive contained no files to place.".to_string(),
+        ));
+    }
+    ctx.note(&format!("Placed {binary} in {}", dest.display()));
+    Ok(display)
+}
+
+/// Extract with the first system tool that succeeds: `tar` (bsdtar reads
+/// zip and tar.gz; GNU tar only tar.gz, so a zip falls through), then
+/// `unzip`, then `7z`. No archive crate is depended on for this.
+async fn extract_archive(
+    archive: &Path,
+    dest: &Path,
+    ctx: &StreamingContext,
+) -> Result<(), RunFailure> {
+    let attempts: [(&str, Vec<String>); 3] = [
+        (
+            "tar",
+            vec![
+                "-xf".to_string(),
+                archive.display().to_string(),
+                "-C".to_string(),
+                dest.display().to_string(),
+            ],
+        ),
+        (
+            "unzip",
+            vec![
+                "-o".to_string(),
+                archive.display().to_string(),
+                "-d".to_string(),
+                dest.display().to_string(),
+            ],
+        ),
+        (
+            "7z",
+            vec![
+                "x".to_string(),
+                archive.display().to_string(),
+                format!("-o{}", dest.display()),
+                "-y".to_string(),
+            ],
+        ),
+    ];
+    for (program, args) in attempts {
+        let Some(exe) = resolve_cli_binary(program) else {
+            continue;
+        };
+        let mut cmd = Command::new(&exe);
+        cmd.args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        let prepared = PreparedCommand {
+            command: cmd,
+            display: format!("extract {program} {}", archive.display()),
+            timeout_message: format!(
+                "Extraction timed out after {}s.",
+                INSTALL_TIMEOUT.as_secs()
+            ),
+            spawn_error_prefix: "Failed to run the extractor",
+            cleanup_path: None,
+        };
+        match spawn_and_stream(prepared, ctx).await {
+            StreamOutcome::Exited { exited_ok: true } => return Ok(()),
+            StreamOutcome::Exited { exited_ok: false } => continue,
+            StreamOutcome::Cancelled => {
+                return Err(RunFailure {
+                    command: None,
+                    message: "Install cancelled.".to_string(),
+                });
+            }
+            StreamOutcome::TimedOut(message) => {
+                return Err(RunFailure {
+                    command: None,
+                    message,
+                });
+            }
+            StreamOutcome::SpawnFailed(_) => continue,
+        }
+    }
+    Err(RunFailure {
+        command: None,
+        message:
+            "No system extractor (tar, unzip, 7z) could unpack the release archive."
+                .to_string(),
+    })
+}
+
+/// Find `binary` (or `binary.exe` on Windows) inside the extracted tree,
+/// preferring the staging root and descending a few levels for archives
+/// that wrap everything in one top-level folder.
+fn find_binary_in(stage: &Path, binary: &str) -> Option<PathBuf> {
+    // The `.exe` spelling is searched on every platform; it can only match
+    // inside an extracted Windows archive anyway.
+    let names = [binary.to_string(), format!("{binary}.exe")];
+    let mut stack: Vec<(PathBuf, usize)> = vec![(stage.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file()
+                    && path
+                        .file_name()
+                        .map(|n| n.to_string_lossy())
+                        .is_some_and(|n| names.iter().any(|name| name == &n))
+                {
+                    return Some(path);
+                }
+                if path.is_dir() && depth < 3 {
+                    stack.push((path, depth + 1));
+                }
+            }
+        }
+    }
+    None
+}
 enum StreamOutcome {
     Exited { exited_ok: bool },
     Cancelled,
@@ -818,15 +1168,61 @@ fn user_local_bin() -> PathBuf {
 }
 
 /// Directory that receives globally installed binaries for the Node install that
-/// owns `npm` — i.e. the parent of the `npm` executable, which is already on the
-/// daemon's `PATH`.
+/// owns "npm".
+///
+/// Unix keeps the "<prefix>/bin/npm" convention: the prefix is the parent of the
+/// "bin" directory that holds the resolved "npm". Windows has no "bin" component
+/// at all — the roaming npm shim lives directly in %APPDATA%\npm and global
+/// .cmd shims are written beside it, so the prefix there is %APPDATA%\npm
+/// (npm's documented Windows global prefix) no matter which npm copy was found
+/// on PATH. That matters because a fresh Node install resolves
+/// C:\Program Files\nodejs\npm.cmd, whose own directory is not user-writable
+/// (audit 2026-12-12 BLOCKER-1: requiring a "bin" parent returned None for
+/// every Windows layout and every npm install failed before starting).
 pub(crate) fn npm_install_prefix(npm: &Path) -> Option<PathBuf> {
+    npm_install_prefix_in(npm, std::env::var_os("APPDATA").as_deref())
+}
+
+/// Testable core of npm_install_prefix: "app_data" stands in for %APPDATA%.
+pub(crate) fn npm_install_prefix_in(
+    npm: &Path,
+    app_data: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    if cfg!(windows) {
+        // The roaming layout: the shim's own directory is the npm prefix
+        // itself, and it works even when APPDATA is stripped from the
+        // daemon's environment.
+        if let Some(bin_dir) = npm.parent() {
+            if bin_dir
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("npm"))
+            {
+                return Some(bin_dir.to_path_buf());
+            }
+        }
+        // Anywhere else (the Node.js-bundled npm.cmd): npm's documented
+        // Windows prefix is %APPDATA%\npm, which resolve_cli_binary also
+        // searches as a fallback dir. Without APPDATA the shim's own
+        // directory is the last resort rather than a deterministic None.
+        return appdata_npm_dir(app_data).or_else(|| npm.parent().map(Path::to_path_buf));
+    }
     let bin_dir = npm.parent()?;
     let name = bin_dir.file_name()?.to_str()?;
     if !name.eq_ignore_ascii_case("bin") {
         return None;
     }
     bin_dir.parent().map(Path::to_path_buf)
+}
+
+/// %APPDATA%\npm from an env value, refusing blank values the same way the
+/// binary resolver's fallback dirs do.
+fn appdata_npm_dir(app_data: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+    let value = app_data?;
+    let blank = value.is_empty() || value.to_str().is_some_and(|s| s.trim().is_empty());
+    if blank {
+        return None;
+    }
+    Some(PathBuf::from(value).join("npm"))
 }
 
 /// Keep the last `limit` characters, staying on a UTF-8 boundary.

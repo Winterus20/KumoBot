@@ -230,6 +230,128 @@ pub fn model_search_matches(model_id: &str, display_name: Option<&str>, query: &
     !q.is_empty() && norm(model_id).contains(&q)
 }
 
+/// Alphanumeric-only folded text: the alias pass of the search matcher
+/// ("gpt5" finds "gpt-5"), computed once per model instead of per query.
+pub fn normalized_search_text(s: &str) -> String {
+    fold_tr(s)
+        .chars()
+        .filter(|c| c.is_alphanumeric())
+        .collect()
+}
+
+/// Allocation-free search over texts folded once at projection build:
+/// `folded_id`, `folded_display` and `folded_norm_id` are the model's
+/// folded id, folded display name and normalized (alias) id;
+/// `folded_query` / `folded_norm_query` are the query folded the same
+/// way. Mirrors `model_search_matches` exactly — the alias pass still
+/// only re-checks the id, never the display name.
+pub fn model_search_matches_folded(
+    folded_id: &str,
+    folded_display: Option<&str>,
+    folded_norm_id: &str,
+    folded_query: &str,
+    folded_norm_query: &str,
+) -> bool {
+    if folded_query.is_empty() {
+        return true;
+    }
+    if folded_id.contains(folded_query) {
+        return true;
+    }
+    if folded_display.is_some_and(|name| name.contains(folded_query)) {
+        return true;
+    }
+    !folded_norm_query.is_empty() && folded_norm_id.contains(folded_norm_query)
+}
+
+fn pretty_model_words(raw: &str) -> String {
+    raw.split(['-', '_', ' '])
+        .filter(|w| !w.is_empty())
+        .map(|w| {
+            let lower = w.to_lowercase();
+            match lower.as_str() {
+                "opencode" => "OpenCode".to_string(),
+                "openai" => "OpenAI".to_string(),
+                "xai" => "xAI".to_string(),
+                "gpt" => "GPT".to_string(),
+                "api" => "API".to_string(),
+                _ => {
+                    let mut chars = lower.chars();
+                    match chars.next() {
+                        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                        None => String::new(),
+                    }
+                }
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Human label for a raw provider/model id ("opencode/muse-ember-1.1-free"
+/// -> "OpenCode · Muse Ember 1.1 Free"), the way rival apps name the
+/// choice while the raw id stays the row identity.
+pub fn human_model_label(model: &str) -> String {
+    match model.split_once('/') {
+        Some((provider, rest)) if !provider.is_empty() && !rest.is_empty() => {
+            format!("{} · {}", pretty_model_words(provider), pretty_model_words(rest))
+        }
+        _ => pretty_model_words(model),
+    }
+}
+
+/// Name fallback for a row with no catalog record (a pinned or recent id
+/// the endpoint no longer lists, or a hand-added model): the prettified
+/// model part alone, because the metadata line carries the provider.
+pub fn human_model_name(model: &str) -> String {
+    let rest = model
+        .rsplit_once('/')
+        .map(|(_, rest)| rest)
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(model);
+    pretty_model_words(rest)
+}
+
+/// Primary line of a picker row: the catalog display name when it says
+/// more than the raw id, the humanized id otherwise. Pure over the
+/// already-resolved record (projection build), no state scans.
+pub fn model_row_primary(info: Option<&ProviderModelInfo>, model_id: &str) -> String {
+    match info {
+        Some(m) => m
+            .display_name
+            .clone()
+            .filter(|name| name != &m.id)
+            .unwrap_or_else(|| human_model_name(&m.id)),
+        None => human_model_name(model_id),
+    }
+}
+
+/// Quiet second line of a picker row: what the choice carries. The
+/// provider leads it only outside its own group (pinned/recents rows),
+/// where the group head does not already say it. Empty when nothing is
+/// known — the row is one line then.
+pub fn model_row_meta(info: Option<&ProviderModelInfo>, provider: Option<&str>) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(label) = provider.map(str::trim).filter(|label| !label.is_empty()) {
+        parts.push(label.to_string());
+    }
+    if let Some(info) = info {
+        if info.is_free {
+            parts.push("ücretsiz".to_string());
+        }
+        for segment in [
+            model_context_label(info),
+            model_price_label(info),
+            model_capability_label(info),
+        ] {
+            if !segment.is_empty() {
+                parts.push(segment);
+            }
+        }
+    }
+    parts.join(" · ")
+}
+
 pub fn model_price_label(info: &ProviderModelInfo) -> String {
     let cell = |value: Option<u64>| match value {
         Some(v) => format_micro_price(v),

@@ -14,7 +14,7 @@ use kumo_store::QuotaView;
 
 use crate::{ExternalError, ExternalResult};
 
-use super::models::{fetch_copilot_capi_models, with_auto_model};
+use super::models::{fetch_copilot_capi_models, is_ghs_installation_token, with_auto_model};
 use super::usage::parse_copilot_quota_snapshots;
 
 pub(super) type ActiveCopilotTurns = Arc<StdMutex<HashMap<String, (Arc<Session>, Arc<Notify>)>>>;
@@ -176,11 +176,16 @@ impl CopilotSdkManager {
     }
 
     async fn resolve_copilot_token(&self) -> Option<String> {
+        // `ghs_` installation tokens are refused by the Copilot API (the
+        // same rule the provider login path applies to `gh auth token`),
+        // so every source in this HTTP catalogue chain skips them and
+        // falls through to the next credential instead of earning a
+        // 401/403 that would mask the SDK fallback's own sign-in path.
         if let Ok(Some(tok)) =
             find_first_secret(&self.vault, &["github_copilot_token", "github_token"])
         {
             let trimmed = tok.trim().to_string();
-            if !trimmed.is_empty() {
+            if !trimmed.is_empty() && !is_ghs_installation_token(&trimmed) {
                 return Some(trimmed);
             }
         }
@@ -188,7 +193,7 @@ impl CopilotSdkManager {
         for env_key in ["COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"] {
             if let Ok(val) = std::env::var(env_key) {
                 let trimmed = val.trim().to_string();
-                if !trimmed.is_empty() {
+                if !trimmed.is_empty() && !is_ghs_installation_token(&trimmed) {
                     return Some(trimmed);
                 }
             }
@@ -212,7 +217,7 @@ impl CopilotSdkManager {
             return None;
         }
         let token = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        if token.is_empty() {
+        if token.is_empty() || is_ghs_installation_token(&token) {
             None
         } else {
             Some(token)

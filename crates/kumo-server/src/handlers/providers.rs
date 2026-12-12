@@ -1,4 +1,6 @@
-use std::time::Instant;
+use std::collections::HashMap;
+use std::sync::{Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use axum::extract::{Query, State};
 use axum::http::StatusCode;
@@ -12,7 +14,8 @@ use kumo_proto::{
 };
 use kumo_provider::{
     build_provider_catalog, fetch_anthropic_models, fetch_openai_models, find_first_secret,
-    resolve_models_base_url, vault_candidates_for_provider,
+    resolve_models_base_url, vault_candidates_for_openai_base, vault_candidates_for_provider,
+    vault_key_for_openai_base,
 };
 use serde::Deserialize;
 
@@ -37,6 +40,198 @@ pub struct ProviderModelsQuery {
 /// page, so the structured `{ "error": ... }` message never reaches the UI.
 fn provider_setup_error(message: impl Into<String>) -> ApiError {
     ApiError::new(StatusCode::UNPROCESSABLE_ENTITY, message)
+}
+
+/// Hard ceiling for the Codex model-list/test handlers (MAJOR-4 codex
+/// follow-up): covers the manager's own spawn + initialize and model/list
+/// request budgets (60 s each) with margin, so a wedged binary — or its
+/// still-unbounded terminate wait inside the manager — cannot park an
+/// `/api/providers` request forever.
+const CODEX_HANDLER_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// How long a probed ACP model list / effort entry is reused. An ACP
+/// probe spawns a CLI process and pays a handshake, so picker churn
+/// (open, pick a model, reopen, another bot on the same preset) must
+/// not re-spawn it every time; 60 s keeps the answer effectively live
+/// while absorbing those bursts.
+const ACP_MODELS_CACHE_TTL: Duration = Duration::from_secs(60);
+
+/// TTL cache for ACP probe results, modeled on the Copilot SDK
+/// catalogue cache (`ModelListCache` in kumo-external): entries carry
+/// their fetch start, and a generation bumped on every clear rejects
+/// stores from fetches that were in flight across an invalidation
+/// (sign-in change, auth failure). Keys are preset debug names (the
+/// preset enum is not `Hash`); efforts are keyed per model on top.
+#[derive(Debug)]
+struct AcpModelsCache {
+    generation: u64,
+    lists: HashMap<String, (Instant, Vec<ProviderModelInfo>)>,
+    efforts: HashMap<(String, String), (Instant, ProviderModelInfo)>,
+}
+
+impl AcpModelsCache {
+    fn new() -> Self {
+        Self {
+            generation: 0,
+            lists: HashMap::new(),
+            efforts: HashMap::new(),
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    fn get_list(&self, preset_key: &str, now: Instant) -> Option<Vec<ProviderModelInfo>> {
+        let (at, models) = self.lists.get(preset_key)?;
+        (now.saturating_duration_since(*at) < ACP_MODELS_CACHE_TTL).then(|| models.clone())
+    }
+
+    fn get_efforts(
+        &self,
+        key: &(String, String),
+        now: Instant,
+    ) -> Option<ProviderModelInfo> {
+        let (at, probe) = self.efforts.get(key)?;
+        (now.saturating_duration_since(*at) < ACP_MODELS_CACHE_TTL).then(|| probe.clone())
+    }
+
+    /// Store a fetched list stamped with the fetch start. A stale
+    /// generation (invalidated while the fetch was in flight) is rejected.
+    fn put_list(
+        &mut self,
+        generation: u64,
+        preset_key: &str,
+        at: Instant,
+        models: &[ProviderModelInfo],
+    ) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        self.lists
+            .insert(preset_key.to_string(), (at, models.to_vec()));
+        true
+    }
+
+    fn put_efforts(
+        &mut self,
+        generation: u64,
+        key: &(String, String),
+        at: Instant,
+        probe: &ProviderModelInfo,
+    ) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        self.efforts.insert(key.clone(), (at, probe.clone()));
+        true
+    }
+
+    /// Store a list and (optionally) one model's effort probe from the
+    /// same single-spawn probe under one generation check: a clear that
+    /// landed mid-flight rejects both, never leaving a fresh list whose
+    /// named model's efforts were dropped (or the reverse).
+    fn put_list_and_efforts(
+        &mut self,
+        generation: u64,
+        preset_key: &str,
+        at: Instant,
+        models: &[ProviderModelInfo],
+        effort_key: Option<&(String, String)>,
+        probe: Option<&ProviderModelInfo>,
+    ) -> bool {
+        if generation != self.generation {
+            return false;
+        }
+        self.lists
+            .insert(preset_key.to_string(), (at, models.to_vec()));
+        if let (Some(key), Some(probe)) = (effort_key, probe) {
+            self.efforts.insert(key.clone(), (at, probe.clone()));
+        }
+        true
+    }
+
+    fn clear(&mut self) {
+        self.lists.clear();
+        self.efforts.clear();
+        self.generation = self.generation.wrapping_add(1);
+    }
+}
+
+static ACP_MODELS_CACHE: OnceLock<StdMutex<AcpModelsCache>> = OnceLock::new();
+
+fn lock_acp_models_cache() -> std::sync::MutexGuard<'static, AcpModelsCache> {
+    let cache = ACP_MODELS_CACHE.get_or_init(|| StdMutex::new(AcpModelsCache::new()));
+    match cache.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    }
+}
+
+fn acp_preset_cache_key(preset: AcpPreset) -> String {
+    format!("{preset:?}")
+}
+
+fn cached_acp_models(preset: AcpPreset) -> Option<Vec<ProviderModelInfo>> {
+    lock_acp_models_cache().get_list(&acp_preset_cache_key(preset), Instant::now())
+}
+
+fn cached_acp_model_efforts(preset: AcpPreset, model_id: &str) -> Option<ProviderModelInfo> {
+    let key = (acp_preset_cache_key(preset), model_id.to_string());
+    lock_acp_models_cache().get_efforts(&key, Instant::now())
+}
+
+fn acp_models_cache_generation() -> u64 {
+    lock_acp_models_cache().generation()
+}
+
+fn store_acp_models(
+    generation: u64,
+    preset: AcpPreset,
+    at: Instant,
+    models: &[ProviderModelInfo],
+) {
+    let _ = lock_acp_models_cache()
+        .put_list(generation, &acp_preset_cache_key(preset), at, models);
+}
+
+fn store_acp_model_efforts(
+    generation: u64,
+    preset: AcpPreset,
+    model_id: &str,
+    at: Instant,
+    probe: &ProviderModelInfo,
+) {
+    let key = (acp_preset_cache_key(preset), model_id.to_string());
+    let _ = lock_acp_models_cache().put_efforts(generation, &key, at, probe);
+}
+
+/// Fill both caches from one single-spawn probe (see
+/// `AcpModelsCache::put_list_and_efforts`): the list under the preset key
+/// and, when a model was probed, its effort entry under (preset, model).
+fn store_acp_probe_combined(
+    generation: u64,
+    preset: AcpPreset,
+    at: Instant,
+    models: &[ProviderModelInfo],
+    effort_model: Option<&str>,
+    probe: Option<&ProviderModelInfo>,
+) {
+    let effort_key = effort_model.map(|m| (acp_preset_cache_key(preset), m.to_string()));
+    let _ = lock_acp_models_cache().put_list_and_efforts(
+        generation,
+        &acp_preset_cache_key(preset),
+        at,
+        models,
+        effort_key.as_ref(),
+        probe,
+    );
+}
+
+/// Drop every cached ACP probe answer (sign-in change, install,
+/// auth failure): the next request probes live again.
+fn clear_acp_models_cache() {
+    lock_acp_models_cache().clear();
 }
 
 pub async fn list_providers(
@@ -99,6 +294,7 @@ pub async fn install_provider(
         // A fresh install or update changes the probed CLI version and sign-in
         // state, so the cached catalog answers must not outlive it.
         kumo_provider::auth_probe::clear_probe_cache();
+        clear_acp_models_cache();
     }
     Ok(Json(response))
 }
@@ -124,6 +320,7 @@ pub async fn provider_install_status(
         // Mirror the synchronous install path: a finished install changes
         // the probed CLI version/sign-in answers, so drop the cache.
         kumo_provider::auth_probe::clear_probe_cache();
+        clear_acp_models_cache();
     }
     Ok(Json(ProviderInstallStatusResponse {
         ok: snapshot.phase == ProviderInstallPhase::Completed,
@@ -257,6 +454,7 @@ pub async fn provider_login(
         // The sign-in just changed what the CLI probes report; drop the cached
         // answers so the refreshed catalog shows the new setup step at once.
         kumo_provider::auth_probe::clear_probe_cache();
+        clear_acp_models_cache();
     }
     if rail_id == "copilot_sdk" && resp.phase == ProviderLoginPhase::Completed {
         state.external_agents.shutdown().await;
@@ -279,6 +477,7 @@ pub async fn provider_logout(
         // The sign-out just changed what the CLI probes report; drop the
         // cached answers so the refreshed catalog shows the login state.
         kumo_provider::auth_probe::clear_probe_cache();
+        clear_acp_models_cache();
         if rail_id == "copilot_sdk" {
             // Drop the SDK client so the next turn re-resolves auth
             // instead of reusing the ended session's credentials.
@@ -294,9 +493,19 @@ pub async fn list_provider_models(
 ) -> Result<Json<Vec<ProviderModelInfo>>, ApiError> {
     match query.provider {
         ProviderKind::TokenHarbor | ProviderKind::OpenAiCompat => {
-            let candidates = vault_candidates_for_provider(query.provider, query.bot_id.as_deref());
-            let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
             let base_url = resolve_models_base_url(query.provider, query.base_url.as_deref());
+            // Base-aware selection (B2): an OpenAI-compatible rail's key is
+            // only ever a bearer candidate for its own API host, so a stored
+            // Cline/OpenRouter key can no longer be sent to api.openai.com
+            // (or the reverse). TokenHarbor keeps its own rail's key for any
+            // base: a custom TokenHarbor endpoint still authenticates with
+            // the TokenHarbor credential.
+            let candidates = if query.provider == ProviderKind::OpenAiCompat {
+                vault_candidates_for_openai_base(&base_url, query.bot_id.as_deref())
+            } else {
+                vault_candidates_for_provider(query.provider, query.bot_id.as_deref())
+            };
+            let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
             let is_local = base_url.contains("localhost") || base_url.contains("127.0.0.1");
             let key = match find_first_secret(&state.vault, &candidate_refs)? {
                 Some(k) => k,
@@ -305,7 +514,7 @@ pub async fn list_provider_models(
                     let expected = if query.provider == ProviderKind::TokenHarbor {
                         "tokenharbor_api_key"
                     } else {
-                        "openai_api_key"
+                        vault_key_for_openai_base(&base_url).unwrap_or("openai_api_key")
                     };
                     return Err(ApiError::bad_request(format!(
                         "missing Vault key '{expected}' for {:?}",
@@ -335,30 +544,141 @@ pub async fn list_provider_models(
                         && !s.eq_ignore_ascii_case("default")
                 })
                 .map(str::to_string);
-            let mut models = state
-                .external_agents
-                .list_acp_models(preset, None)
-                .await
-                .map_err(|e| {
-                    let message = e.to_string();
-                    if is_auth_failure(&message) {
-                        kumo_provider::auth_probe::clear_probe_cache();
+            // TTL cache around the ACP probes (see AcpModelsCache): a
+            // hit skips the CLI spawn + handshake entirely. The list is
+            // cached unfiltered; the free-tier filter below still runs
+            // per request on the clone.
+            let generation = acp_models_cache_generation();
+            let mut models = match cached_acp_models(preset) {
+                Some(cached) => cached,
+                None => {
+                    let fetch_started = Instant::now();
+                    // Cold list: ONE spawn serves the list and, when a
+                    // model is named without a cached effort probe, that
+                    // model's levels too — `session/new` returns the full
+                    // list and `set_config_option` on the same client
+                    // returns the levels, so both caches fill from a
+                    // single CLI process instead of a list spawn plus an
+                    // effort spawn. A cached effort probe keeps the
+                    // list-only branch; the enrichment below merges it.
+                    // A failed spawn stores nothing in either cache and
+                    // keeps the list error mapping (auth clears included).
+                    let probe_model = requested
+                        .as_deref()
+                        .filter(|m| cached_acp_model_efforts(preset, m).is_none());
+                    let map_list_error = |e: kumo_external::ExternalError| {
+                        let message = e.to_string();
+                        if is_auth_failure(&message) {
+                            kumo_provider::auth_probe::clear_probe_cache();
+                            clear_acp_models_cache();
+                        }
+                        provider_setup_error(message)
+                    };
+                    let (mut fetched, probed) = match probe_model {
+                        Some(model_id) => state
+                            .external_agents
+                            .probe_acp_models_with_efforts(preset, None, Some(model_id))
+                            .await
+                            .map_err(&map_list_error)?,
+                        None => state
+                            .external_agents
+                            .probe_acp_models_with_efforts(preset, None, None)
+                            .await
+                            .map_err(&map_list_error)?,
+                    };
+                    // OpenCode edge: the CLI fallback (`opencode models`)
+                    // lives only in the list-only branch of the combined
+                    // probe, so an empty list from a combined effort probe
+                    // retries list-only once — the extra spawn the old
+                    // two-probe flow paid on every cold request, now only
+                    // on this empty-list edge. A retry failure keeps the
+                    // probed entry instead of failing the request.
+                    if fetched.is_empty() && probed.is_some() && preset == AcpPreset::OpenCode {
+                        match state.external_agents.list_acp_models(preset, None).await {
+                            Ok(cli_models) if !cli_models.is_empty() => fetched = cli_models,
+                            Ok(_) => {}
+                            Err(err) => {
+                                tracing::warn!(
+                                    error = %err,
+                                    preset = ?preset,
+                                    "ACP list fallback after an empty combined probe failed; keeping the probed model entry"
+                                );
+                            }
+                        }
                     }
-                    provider_setup_error(message)
-                })?;
+                    store_acp_probe_combined(
+                        generation,
+                        preset,
+                        fetch_started,
+                        &fetched,
+                        probe_model,
+                        probed.as_ref(),
+                    );
+                    fetched
+                }
+            };
             if let Some(model_id) = requested {
-                match state
-                    .external_agents
-                    .probe_acp_model_efforts(preset, None, &model_id)
-                    .await
-                {
-                    Ok(probe) => merge_acp_model_probe(&mut models, probe),
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            model = %model_id,
-                            "ACP effort probe failed; returning the unprobed model list"
-                        );
+                // Effort enrichment without a second spawn when a fresh
+                // answer is already at hand: the list entry itself (the
+                // session list carries efforts for its current model),
+                // or the efforts cache.
+                let list_has_efforts = models
+                    .iter()
+                    .any(|m| m.id == model_id && !m.supported_efforts.is_empty());
+                if !list_has_efforts {
+                    match cached_acp_model_efforts(preset, &model_id) {
+                        Some(probe) => merge_acp_model_probe(&mut models, probe),
+                        None => {
+                            // Warm list, cold levels: the combined probe
+                            // is still a single spawn and refreshes BOTH
+                            // caches. Its fresh list replaces the warm one
+                            // when it carries models; an empty combined
+                            // list (the OpenCode session-omits-models edge,
+                            // whose CLI fallback only runs list-only) must
+                            // not evict the good warm list. A failed spawn
+                            // stores nothing and keeps the warn-only,
+                            // return-the-list-unprobed semantics.
+                            match state
+                                .external_agents
+                                .probe_acp_models_with_efforts(preset, None, Some(&model_id))
+                                .await
+                            {
+                                Ok((fresh, Some(probe))) => {
+                                    if !fresh.is_empty() {
+                                        models = fresh;
+                                    }
+                                    store_acp_model_efforts(
+                                        generation,
+                                        preset,
+                                        &model_id,
+                                        Instant::now(),
+                                        &probe,
+                                    );
+                                    merge_acp_model_probe(&mut models, probe);
+                                    // Re-store the merged list so later
+                                    // hits carry the probed efforts too.
+                                    store_acp_models(
+                                        generation,
+                                        preset,
+                                        Instant::now(),
+                                        &models,
+                                    );
+                                }
+                                Ok((_, None)) => {
+                                    tracing::warn!(
+                                        model = %model_id,
+                                        "ACP combined probe returned no model entry; returning the list without probed levels"
+                                    );
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        error = %err,
+                                        model = %model_id,
+                                        "ACP effort probe failed; returning the unprobed model list"
+                                    );
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -390,6 +710,37 @@ pub async fn list_provider_models(
                 })?;
             Ok(Json(models))
         }
+        ProviderKind::CodexAppServer => {
+            // The user's own codex login drives the child process; there
+            // is no Vault key to resolve (ADR 0006). Missing binary or a
+            // failed handshake is a user-fixable setup gap, so keep it
+            // out of 5xx like the Copilot arm above.
+            let list = tokio::time::timeout(
+                CODEX_HANDLER_TIMEOUT,
+                state.external_agents.list_codex_models(),
+            )
+            .await;
+            let models = match list {
+                Ok(Ok(models)) => models,
+                Ok(Err(e)) => {
+                    // MINOR-7: a live auth failure contradicts a cached
+                    // "signed in" probe, so drop the probe answers like the
+                    // Copilot arm does instead of serving a stale Ready card.
+                    let message = e.to_string();
+                    if is_auth_failure(&message) {
+                        kumo_provider::auth_probe::clear_probe_cache();
+                    }
+                    return Err(provider_setup_error(message));
+                }
+                Err(_) => {
+                    return Err(provider_setup_error(format!(
+                        "codex app-server did not answer within {}s; the binary may be wedged (kill stale codex processes and retry)",
+                        CODEX_HANDLER_TIMEOUT.as_secs()
+                    )))
+                }
+            };
+            Ok(Json(models))
+        }
         ProviderKind::Anthropic => {
             let candidates = vault_candidates_for_provider(query.provider, query.bot_id.as_deref());
             let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
@@ -412,9 +763,15 @@ pub async fn test_provider(
     let started = Instant::now();
     match req.provider {
         ProviderKind::TokenHarbor | ProviderKind::OpenAiCompat => {
-            let candidates = vault_candidates_for_provider(req.provider, req.bot_id.as_deref());
-            let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
             let base_url = resolve_models_base_url(req.provider, req.base_url.as_deref());
+            // Base-aware selection (B2): same rule as the model list — a
+            // rail's key only travels to its own API host.
+            let candidates = if req.provider == ProviderKind::OpenAiCompat {
+                vault_candidates_for_openai_base(&base_url, req.bot_id.as_deref())
+            } else {
+                vault_candidates_for_provider(req.provider, req.bot_id.as_deref())
+            };
+            let candidate_refs: Vec<&str> = candidates.iter().map(String::as_str).collect();
             let is_local = base_url.contains("localhost") || base_url.contains("127.0.0.1");
             let key = match find_first_secret(&state.vault, &candidate_refs)? {
                 Some(k) => k,
@@ -423,7 +780,7 @@ pub async fn test_provider(
                     let expected = if req.provider == ProviderKind::TokenHarbor {
                         "tokenharbor_api_key"
                     } else {
-                        "openai_api_key"
+                        vault_key_for_openai_base(&base_url).unwrap_or("openai_api_key")
                     };
                     return Ok(Json(ProviderTestResponse {
                         ok: false,
@@ -495,6 +852,7 @@ pub async fn test_provider(
                 .await;
             if resp.error.as_deref().is_some_and(is_auth_failure) {
                 kumo_provider::auth_probe::clear_probe_cache();
+                clear_acp_models_cache();
             }
             Ok(Json(resp))
         }
@@ -510,6 +868,33 @@ pub async fn test_provider(
                 // the cached list so the picker cannot offer rows the
                 // account can no longer run.
                 state.external_agents.invalidate_copilot_models();
+            }
+            Ok(Json(resp))
+        }
+        ProviderKind::CodexAppServer => {
+            // Same handler ceiling as the model list (MAJOR-4 codex
+            // follow-up): a wedged handshake must fail the test, not hang
+            // the request.
+            let resp = match tokio::time::timeout(
+                CODEX_HANDLER_TIMEOUT,
+                state.external_agents.test_codex(),
+            )
+            .await
+            {
+                Ok(resp) => resp,
+                Err(_) => ProviderTestResponse {
+                    ok: false,
+                    latency_ms: started.elapsed().as_millis() as u64,
+                    models_count: None,
+                    detail: None,
+                    error: Some(format!(
+                        "codex app-server test timed out after {}s; the binary may be wedged",
+                        CODEX_HANDLER_TIMEOUT.as_secs()
+                    )),
+                },
+            };
+            if resp.error.as_deref().is_some_and(is_auth_failure) {
+                kumo_provider::auth_probe::clear_probe_cache();
             }
             Ok(Json(resp))
         }
@@ -678,5 +1063,78 @@ mod tests {
         let mut models = vec![model("a", &["medium"])];
         merge_acp_model_probe(&mut models, model("a", &[]));
         assert_eq!(models[0].supported_efforts, vec!["medium"]);
+    }
+
+    #[test]
+    fn acp_cache_serves_list_and_efforts_within_ttl_only() {
+        let at = Instant::now();
+        let mut cache = AcpModelsCache::new();
+        let generation = cache.generation();
+        let key = ("OpenCode".to_string(), "a".to_string());
+        assert!(cache.put_list(generation, "OpenCode", at, &[model("a", &[])]));
+        assert!(cache.put_efforts(generation, &key, at, &model("a", &["high"])));
+
+        let fresh = at + Duration::from_secs(30);
+        assert_eq!(cache.get_list("OpenCode", fresh).map(|v| v.len()), Some(1));
+        assert_eq!(
+            cache.get_efforts(&key, fresh).map(|p| p.supported_efforts),
+            Some(vec!["high".to_string()])
+        );
+        // Efforts are keyed per model: another model misses even fresh.
+        let other = ("OpenCode".to_string(), "b".to_string());
+        assert!(cache.get_efforts(&other, fresh).is_none());
+
+        let stale = at + ACP_MODELS_CACHE_TTL + Duration::from_secs(1);
+        assert!(cache.get_list("OpenCode", stale).is_none());
+        assert!(cache.get_efforts(&key, stale).is_none());
+    }
+
+    #[test]
+    fn acp_cache_combined_store_fills_both_caches_atomically() {
+        let at = Instant::now();
+        let mut cache = AcpModelsCache::new();
+        let generation = cache.generation();
+        let key = ("OpenCode".to_string(), "a".to_string());
+        // One single-spawn probe lands its list + effort entry together.
+        assert!(cache.put_list_and_efforts(
+            generation,
+            "OpenCode",
+            at,
+            &[model("a", &[])],
+            Some(&key),
+            Some(&model("a", &["high"]))
+        ));
+        assert_eq!(cache.get_list("OpenCode", at).map(|v| v.len()), Some(1));
+        assert_eq!(
+            cache.get_efforts(&key, at).map(|p| p.supported_efforts),
+            Some(vec!["high".to_string()])
+        );
+        // A clear mid-flight rejects the whole combined store, not half.
+        let stale = cache.generation();
+        cache.clear();
+        assert!(!cache.put_list_and_efforts(
+            stale,
+            "OpenCode",
+            at,
+            &[model("a", &[])],
+            Some(&key),
+            Some(&model("a", &["high"]))
+        ));
+        assert!(cache.get_list("OpenCode", at).is_none());
+        assert!(cache.get_efforts(&key, at).is_none());
+    }
+
+    #[test]
+    fn acp_cache_clear_rejects_in_flight_stores() {
+        let at = Instant::now();
+        let mut cache = AcpModelsCache::new();
+        let generation = cache.generation();
+        cache.clear();
+        // A fetch that started before the clear must not write back.
+        assert!(!cache.put_list(generation, "OpenCode", at, &[model("a", &[])]));
+        assert!(cache.get_list("OpenCode", at).is_none());
+        // A store under the new generation lands.
+        assert!(cache.put_list(cache.generation(), "OpenCode", at, &[model("a", &[])]));
+        assert!(cache.get_list("OpenCode", at).is_some());
     }
 }

@@ -19,6 +19,21 @@
         }
     }
 
+    #[test]
+    fn temperature_is_sent_when_set_on_the_2023_06_01_wire() {
+        // The 2023-06-01 pin accepts sampling parameters, so a caller-set
+        // temperature must reach the body (HEAD parity). The reverted
+        // 2026-10-21 bump rejected it with 400 — when the pin is bumped
+        // past that version (live smoke first), this test flips with it.
+        // See ANTHROPIC_API_VERSION.
+        let mut req = request_with_tools();
+        req.temperature = Some(0.5);
+        let body = build_anthropic_request_body(&req);
+        assert_eq!(body["temperature"], json!(0.5), "body: {body}");
+        assert!(body.get("top_p").is_none());
+        assert!(body.get("top_k").is_none());
+    }
+
     /// A breakpoint on the last tool result must reach the wire. This is the case that
     /// matters during a tool loop, where the stable prefix ends on a tool result rather
     /// than on user text.
@@ -363,4 +378,13 @@
             super::provider::parse_anthropic_models_page(&body);
         assert_eq!(next, None);
         assert_eq!(models.len(), 1);
+    }
+
+    #[test]
+    fn cursor_query_values_are_percent_encoded() {
+        // m9: a cursor containing `&`/`=` must not reshape the request;
+        // RFC 3986 unreserved characters stay literal.
+        assert_eq!(percent_encode_query_value("abc-X_Y.z~1"), "abc-X_Y.z~1");
+        assert_eq!(percent_encode_query_value("a&b=c d"), "a%26b%3Dc%20d");
+        assert_eq!(percent_encode_query_value("é"), "%C3%A9");
     }

@@ -74,40 +74,107 @@ impl AppState {
                     self.sync_bot_edit();
                 }
                 self.rebuild_timeline();
+                // A landed roster snapshot proves the transport: the
+                // connection returns to Live here instead of waiting
+                // for a WsStatus transition that may never come.
+                self.note_transport_success();
             }
             ClientEvent::MessagesLoaded { bot_id, messages } => {
                 self.messages.retain(|m| m.bot_id != bot_id);
                 for d in messages {
                     self.messages.push(dto_to_msg(d));
                 }
+                // Deliberately no busy/stamp reconciliation here: a
+                // reload cannot prove the turn ended. The DTOs carry
+                // no turn/streaming information, so a live turn whose
+                // history this reload raced looks exactly like a
+                // finished one ("nothing streaming anymore" after the
+                // replace) — clearing the stamp would lose the
+                // original start, and the next delta would re-stamp
+                // from the reload second instead. A missed terminal
+                // envelope is not lost either: it arrives via event
+                // replay and clears through the normal terminal path.
+                // So during a live turn the busy triple and stamp are
+                // preserved untouched, and a later delta continues the
+                // original clock.
+                // Worked-toggle keys name messages by `msg_id:seg`;
+                // keys whose message the reload replaced can never be
+                // pressed again, so prune both sets to live ids.
+                let live_ids: HashSet<String> =
+                    self.messages.iter().map(|m| m.id.clone()).collect();
+                let prune = |set: &mut HashSet<String>| {
+                    set.retain(|key| {
+                        let msg_id = key.rsplit_once(':').map(|(id, _)| id).unwrap_or(key);
+                        live_ids.contains(msg_id)
+                    });
+                };
+                prune(&mut self.worked_open);
+                prune(&mut self.worked_closed);
                 if self.selected_bot.as_deref() == Some(bot_id.as_str()) {
                     self.rebuild_timeline();
                 }
+                self.note_transport_success();
             }
             ClientEvent::UploadFinished { local_id, result } => {
                 self.apply_upload_finished(&local_id, result);
             }
             ClientEvent::TurnStarted { bot_id, turn_id } => {
+                self.stamp_busy_since_for_turn(&bot_id, &turn_id);
                 self.busy_bot = Some(bot_id);
                 self.busy_turn = Some(turn_id);
             }
             ClientEvent::SendFailed { bot_id, content, attachment_ids, error } => {
                 // Mark the optimistic row, unstick the busy flag the send
-                // set, and retain the payload for retry_failed_send.
-                let mut message_id = None;
-                if let Some(msg) = self.messages.iter_mut().rev().find(|m| {
+                // set, retain the payload for retry_failed_send, and
+                // drain the queue (TurnError parity): the failed send
+                // freed the bot, so the next queued draft starts now
+                // instead of stranding behind a turn that never began.
+                let message_id = if let Some(msg) = self.messages.iter_mut().rev().find(|m| {
                     m.bot_id == bot_id
                         && m.role == MessageRole::User
                         && m.text == content
                         && m.send_error.is_none()
                 }) {
                     msg.send_error = Some(error.clone());
-                    message_id = Some(msg.id.clone());
-                }
-                if self.busy_bot.as_deref() == Some(bot_id.as_str()) {
+                    Some(msg.id.clone())
+                } else {
+                    // No matching row (optimistic row replaced by a
+                    // reload, or the send raced history): mint the
+                    // local row from the retained payload so the
+                    // failure — and its retry — stay visible instead
+                    // of becoming an invisible orphan. Attachment
+                    // objects are unknown here; only their ids ride
+                    // the retry payload.
+                    let id = self.next_id("local");
+                    self.messages.push(ChatMsg {
+                        id: id.clone(),
+                        bot_id: bot_id.clone(),
+                        role: MessageRole::User,
+                        text: content.clone(),
+                        segments: if content.is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![MsgSegment::Text(content.clone())]
+                        },
+                        streaming: false,
+                        turn_id: None,
+                        tools: Vec::new(),
+                        worked_secs: None,
+                        summary: None,
+                        attachments: Vec::new(),
+                        created_at: now_stamp(),
+                        send_error: Some(error.clone()),
+                    });
+                    Some(id)
+                };
+                let cleared = if self.busy_bot.as_deref() == Some(bot_id.as_str()) {
                     self.busy_bot = None;
                     self.busy_turn = None;
-                }
+                    let _ = self.clear_busy_since(&bot_id, None);
+                    true
+                } else {
+                    false
+                };
                 self.failed_sends.push(FailedSend {
                     bot_id: bot_id.clone(),
                     content,
@@ -117,6 +184,9 @@ impl AppState {
                 });
                 if self.selected_bot.as_deref() == Some(bot_id.as_str()) {
                     self.rebuild_timeline();
+                }
+                if cleared {
+                    self.drain_queue(&bot_id);
                 }
             }
             ClientEvent::DaemonHealth(health) => {
@@ -335,18 +405,21 @@ impl AppState {
                     Some(rail_id) => {
                         self.provider_busy.remove(&rail_id);
                         self.provider_install_jobs.remove(&rail_id);
-                        // A failed targeted probe leaves nothing to pick:
-                        // drop it and close. A deferred probe (the targeted
-                        // load never went out because this prefetch held the
-                        // rail) re-queues now that the rail is free.
+                        // A failed targeted probe follows the timeout path:
+                        // mark the probe failed (clock back at its zero
+                        // sentinel, the state `header_effort_probe_failed`
+                        // reads) and keep the menu open on its failure line,
+                        // whose retry re-arms the probe. A deferred probe
+                        // (the targeted load never went out because this
+                        // prefetch held the rail) re-queues now that the
+                        // rail is free.
                         if self
                             .header_model_effort_probe
                             .as_ref()
                             .is_some_and(|(e, _)| e == &rail_id)
                         {
                             if self.header_model_effort_probe_sent {
-                                self.clear_header_effort_probe();
-                                self.header_model_menu_open = false;
+                                self.header_model_effort_probe_since_ms = 0;
                             } else if let Some((entry_id, model_id)) =
                                 self.header_model_effort_probe.clone()
                             {
@@ -374,11 +447,25 @@ impl AppState {
             }
             ClientEvent::TelemetryLoaded(summary) => self.apply_telemetry_loaded(summary),
             ClientEvent::TelemetryFailed(message) => self.apply_telemetry_failed(message),
-            ClientEvent::Failed(_) => {
+            ClientEvent::Failed(message) => {
                 self.connection = ConnectionStatus::Offline;
+                // The message itself stays visible (composer-zone note
+                // above the pill, problem + fix on one line) instead
+                // of being discarded behind the Offline flip. The
+                // next successful envelope/snapshot clears it and
+                // returns the connection to Live (note_transport_success).
+                self.bench_note = Some(format!(
+                    "Hata: {message} — Yeniden bağlanmayı deneyin."
+                ));
+                // A failed decide call surfaces only as this generic
+                // failure: roll its optimistic card back to Pending
+                // (and the approval mode it flipped) so the decision
+                // can be made again instead of looking recorded.
+                self.rollback_pending_approval_decisions();
                 if self.header_model_effort_probe.is_some() {
                     self.close_header_model_menu();
                 }
+                self.rebuild_timeline();
             }
             ClientEvent::DaemonStatusLoaded { health, cursor, base_url } => {
                 self.daemon_loading = false;
@@ -608,18 +695,41 @@ impl AppState {
             }
             EventKind::TurnCompleted { turn_id, message } => {
                 let b = message.bot_id.clone();
-                if self.find_streaming_idx(&turn_id).is_some() {
-                    self.apply_turn_completed(&b, &turn_id, &message.content_text, None, None);
+                if self.find_turn_idx(&turn_id).is_some() {
+                    // Live path: feed this bot's poll-clock turn
+                    // duration into the worked-for line (the stamp
+                    // apply_turn_completed clears right after). A stamp
+                    // owned by another bot feeds nothing.
+                    let worked_secs = self.busy_elapsed_secs(&b).map(|s| s as u32);
+                    self.apply_turn_completed(
+                        &b,
+                        &turn_id,
+                        &message.content_text,
+                        worked_secs,
+                        None,
+                    );
                 } else {
-                    self.messages.push(dto_to_msg(message));
-                    if self.busy_bot.as_deref() == Some(b.as_str()) {
-                        self.busy_bot = None;
-                        self.busy_turn = None;
-                    }
+                    let mut msg = dto_to_msg(message);
+                    // Same empty-turn honesty as the live path: a
+                    // stored completion with no text (or tools only)
+                    // gains the "(boş yanıt)" note instead of landing
+                    // as a silent blank row.
+                    msg.note_empty_response();
+                    self.messages.push(msg);
+                    // Same terminal gate as the live path: only a
+                    // completion that really empties the busy triple
+                    // (bot + turn match) drains. A replayed/stale
+                    // completion for an older turn leaves the live
+                    // turn — and the queue behind it — untouched. The
+                    // gate also requires `busy_turn` to be None or
+                    // this turn when it is bound.
+                    let cleared = self.clear_busy_for_terminal(&b, &turn_id);
                     if self.selected_bot.as_deref() == Some(b.as_str()) {
                         self.rebuild_timeline();
                     }
-                    self.drain_queue(&b);
+                    if cleared {
+                        self.drain_queue(&b);
+                    }
                 }
             }
             EventKind::TurnCancelled { turn_id, .. } => {
@@ -632,9 +742,19 @@ impl AppState {
                     self.apply_turn_error(&b, &turn_id, &error);
                 }
             }
-            EventKind::TurnModelResolved { .. } => {
-                // Resolved model is informational; the header pill keeps
-                // showing the requested model from the bot profile.
+            EventKind::TurnModelResolved {
+                turn_id,
+                requested_model,
+                resolved_model,
+            } => {
+                if let Some(b) = env_bot {
+                    self.apply_turn_model_resolved(
+                        &b,
+                        &turn_id,
+                        &requested_model,
+                        &resolved_model,
+                    );
+                }
             }
             EventKind::ApprovalRequested { approval }
             | EventKind::ApprovalResolved { approval } => {
@@ -677,23 +797,99 @@ impl AppState {
             }
         }
         self.last_sync_hhmm = Some(now_hhmm());
+        // A delivered envelope proves the transport: return to Live
+        // here instead of waiting for a WsStatus transition.
+        self.note_transport_success();
+    }
+
+    /// A successful envelope or snapshot landed: the connection is
+    /// Live again and any generic-failure note ("Hata: …") clears.
+    /// Bench/demo notes never carry that prefix and stay untouched.
+    fn note_transport_success(&mut self) {
+        self.connection = ConnectionStatus::Live;
+        if self
+            .bench_note
+            .as_deref()
+            .is_some_and(|n| n.starts_with("Hata:"))
+        {
+            self.bench_note = None;
+        }
+    }
+
+    /// EventKind::TurnModelResolved: the provider reports which model
+    /// actually served the turn. When that differs from what the user
+    /// selected (Copilot/Codex/ACP substitution, or an opaque `auto`
+    /// selection resolving to a concrete model), the turn row carries
+    /// a one-line note in its summary slot ("Seçilen X yerine Y
+    /// kullanıldı") so the substitution is visible in the transcript
+    /// instead of silently absorbed. The header pill keeps showing
+    /// the requested model from the bot profile (header strip is a
+    /// separate lane). A pinned model resolving to itself notes
+    /// nothing (the server already filters, this is defensive), and
+    /// the note survives completion: apply_turn_completed only
+    /// overwrites `summary` when a caller supplies one.
+    fn apply_turn_model_resolved(
+        &mut self,
+        bot_id: &str,
+        turn_id: &str,
+        requested_model: &str,
+        resolved_model: &str,
+    ) {
+        let requested = requested_model.trim();
+        let resolved = resolved_model.trim();
+        if resolved.is_empty() {
+            return;
+        }
+        let opaque = requested.is_empty()
+            || requested.eq_ignore_ascii_case("auto")
+            || requested.eq_ignore_ascii_case("default");
+        if !opaque && requested.eq_ignore_ascii_case(resolved) {
+            return;
+        }
+        let note = if opaque {
+            format!("Otomatik seçim {resolved} modeline çözümlendi")
+        } else {
+            format!("Seçilen {requested} yerine {resolved} kullanıldı")
+        };
+        let idx = match self
+            .find_streaming_idx(turn_id)
+            .or_else(|| self.find_turn_idx(turn_id))
+        {
+            Some(i) => i,
+            None => self.ensure_streaming_msg(bot_id, turn_id),
+        };
+        self.messages[idx].summary = Some(note);
+        if self.selected_bot.as_deref() == Some(bot_id) {
+            self.rebuild_timeline();
+        }
     }
 
     fn apply_turn_error(&mut self, bot_id: &str, turn_id: &str, error: &str) {
-        if let Some(i) = self.find_streaming_idx(turn_id) {
-            self.messages[i].streaming = false;
-            self.messages[i]
-                .text
-                .push_str(&format!(" _(hata: {error})_"));
-        }
-        let turn_matches = self.busy_turn.is_none()
-            || self.busy_turn.as_deref() == Some(turn_id);
-        if turn_matches && self.busy_bot.as_deref() == Some(bot_id) {
-            self.busy_turn = None;
-            self.busy_bot = None;
-        }
+        // The error always lands on a visible assistant row: the
+        // streaming row when one exists, else the finished row for
+        // this turn, else a fresh row minted for the turn — a
+        // pre-first-token error must never vanish just because no
+        // delta created a row yet. `set_turn_error` records it via
+        // the segment-safe helper instead of pasting into `text`.
+        let idx = match self
+            .find_streaming_idx(turn_id)
+            .or_else(|| self.find_turn_idx(turn_id))
+        {
+            Some(i) => i,
+            None => self.ensure_streaming_msg(bot_id, turn_id),
+        };
+        self.messages[idx].set_turn_error(error);
+        let cleared = self.clear_busy_for_terminal(bot_id, turn_id);
         if self.selected_bot.as_deref() == Some(bot_id) {
             self.rebuild_timeline();
+        }
+        // Completion parity: the failed turn is over, so the next
+        // queued draft for this bot starts now instead of stranding
+        // behind a turn that will never complete — but only when this
+        // error really emptied the busy triple (a stale error for an
+        // older turn must not drain past the live one).
+        if cleared {
+            self.drain_queue(bot_id);
         }
     }
 }

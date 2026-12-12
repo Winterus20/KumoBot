@@ -84,6 +84,10 @@ impl AgentLoop {
         let mut turn_usage = TurnUsage::default();
         let mut turn_cost_usd: Option<f64> = None;
         let mut turn_has_unpriced_call = false;
+        // Set once any iteration of this turn issues a tool call; the
+        // empty-completion guard below distinguishes a silent empty answer
+        // from a legitimate tool-only turn.
+        let mut turn_had_tool_call = false;
 
         // Report this bot's background jobs once, at the top of the turn. Doing it per
         // iteration would repeat the same line every step and waste context.
@@ -355,6 +359,10 @@ impl AgentLoop {
                 }
             }
 
+            if !tool_calls.is_empty() {
+                turn_had_tool_call = true;
+            }
+
             // ---- usage accounting + advisory meter -------------------------------
             // Normalize the provider's own convention (Anthropic excludes cache from
             // `input_tokens`, OpenAI includes it) once, then price only verified models.
@@ -448,6 +456,23 @@ impl AgentLoop {
             };
 
             if tool_calls.is_empty() {
+                // An empty completion with no tool calls anywhere in the turn is a
+                // provider failure, not an answer: persisting it would record a
+                // silent success (an empty assistant bubble) for a turn that
+                // produced nothing. Tool-only turns stay legitimate — their tool
+                // results are already persisted, only the final text is empty.
+                if assistant_text.trim().is_empty() && !turn_had_tool_call {
+                    let err_msg = "provider returned an empty completion: no text and no tool calls this turn".to_string();
+                    self.emit_persisted_event(
+                        Some(&ctx.bot_id),
+                        &EventKind::TurnError {
+                            turn_id: ctx.turn_id.clone(),
+                            error: err_msg.clone(),
+                        },
+                    )
+                    .await;
+                    return Err(AgentError::LoopBroken(err_msg));
+                }
                 let assistant_msg = self.inner.db.append_message(assistant_new).await?;
                 let quota = self
                     .inner
@@ -650,6 +675,17 @@ impl AgentLoop {
                     return self.handle_cancellation(&ctx).await;
                 }
                 Some(InterruptCause::Fatal(err)) => {
+                    // The loop owns the emit for `LoopBroken` (see
+                    // `turn_error_already_emitted`); returning it bare here left
+                    // `start_turn` assuming an event that was never sent.
+                    self.emit_persisted_event(
+                        Some(&ctx.bot_id),
+                        &EventKind::TurnError {
+                            turn_id: ctx.turn_id.clone(),
+                            error: err.clone(),
+                        },
+                    )
+                    .await;
                     return Err(AgentError::LoopBroken(err));
                 }
                 None => {}
@@ -671,6 +707,26 @@ impl AgentLoop {
         )
         .await;
         Err(AgentError::LoopBroken(err_msg))
+    }
+
+    /// Terminal errors the turn loop has already reported before returning:
+    /// `TurnCancelled` for `Cancelled`, a persisted `TurnError` for the rest.
+    ///
+    /// This is the loop's side of the emit-ownership contract with
+    /// `start_turn`: the loop emits for these variants on every return path
+    /// (including the blocking `run_turn` path, which has no other emitter),
+    /// so `start_turn` must not emit a second time. Errors the loop merely
+    /// propagates with `?` (provider/store/memory/hook infrastructure) are
+    /// not classified here — `start_turn` remains their only emitter.
+    pub(crate) fn turn_error_already_emitted(err: &AgentError) -> bool {
+        matches!(
+            err,
+            AgentError::Cancelled(_)
+                | AgentError::LoopBroken(_)
+                | AgentError::Truncated { .. }
+                | AgentError::TurnTimeout(_)
+                | AgentError::BlockedByHook { .. }
+        )
     }
 
     /// Emits `TurnCancelled` and returns the error, usable from any return type.

@@ -194,6 +194,131 @@ fn spawn_install_poll(
     }
 }
 
+/// In-flight provider-model loads, keyed by the full request identity
+/// (see `provider_model_load_key`): an identical twin load is dropped
+/// instead of paying a second daemon round trip.
+type ModelLoadInFlight = Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
+
+/// Per-rail serialization locks for model loads (see
+/// `load_provider_models_job`). The map stays bounded by the number of
+/// rails ever loaded.
+type ModelLoadRailLocks =
+    Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
+
+/// Identity of one model-load request. Two loads dedupe only when every
+/// field matches: the daemon enriches the named model's efforts and may
+/// resolve a bot-scoped vault key / base URL, so a different `model`,
+/// `bot_id` or `base_url` is a different question, and `open_models`
+/// changes what the landing does on screen.
+fn provider_model_load_key(
+    rail_id: &str,
+    query: &ProviderModelsQuery,
+    open_models: bool,
+) -> String {
+    format!(
+        "{rail_id}|{:?}|{:?}|{:?}|{:?}|{:?}|{open_models}",
+        query.provider, query.acp_preset, query.base_url, query.bot_id, query.model
+    )
+}
+
+/// Claim a load slot: false when an identical load is already running.
+fn begin_provider_model_load(in_flight: &ModelLoadInFlight, key: &str) -> bool {
+    match in_flight.lock() {
+        Ok(mut set) => set.insert(key.to_string()),
+        Err(poisoned) => poisoned.into_inner().insert(key.to_string()),
+    }
+}
+
+fn end_provider_model_load(in_flight: &ModelLoadInFlight, key: &str) {
+    match in_flight.lock() {
+        Ok(mut set) => {
+            set.remove(key);
+        }
+        Err(poisoned) => {
+            poisoned.into_inner().remove(key);
+        }
+    }
+}
+
+/// The lock one rail's loads serialize on (created on first use).
+fn provider_model_rail_lock(
+    locks: &ModelLoadRailLocks,
+    rail_id: &str,
+) -> Arc<tokio::sync::Mutex<()>> {
+    let mut map = match locks.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    map.entry(rail_id.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone()
+}
+
+/// Run one provider-model load off the worker loop (the install-poll
+/// spawn pattern): the loop stays free to serve other commands (and
+/// stream envelopes) while the daemon answers. Loads for the same rail
+/// serialize on a lock so their landings keep send order — the UI
+/// resolves an effort probe against the landing it expects, and a
+/// late-arriving older list must not overwrite a newer one. The
+/// in-flight slot is released before the event posts, so a reload the
+/// UI queues in reaction to the landing is never deduped away.
+struct ProviderModelLoadJob {
+    api: KumoApiClient,
+    ev_tx: Sender<ClientEvent>,
+    in_flight: ModelLoadInFlight,
+    key: String,
+    rail_lock: Arc<tokio::sync::Mutex<()>>,
+    query: ProviderModelsQuery,
+    rail_id: String,
+    open_models: bool,
+}
+
+async fn load_provider_models_job(job: ProviderModelLoadJob) {
+    let ProviderModelLoadJob {
+        api,
+        ev_tx,
+        in_flight,
+        key,
+        rail_lock,
+        query,
+        rail_id,
+        open_models,
+    } = job;
+    let result = {
+        let _rail_guard = rail_lock.lock().await;
+        api.list_provider_models(&query).await
+    };
+    end_provider_model_load(&in_flight, &key);
+    match result {
+        Ok(models) => {
+            let _ = ev_tx.send(ClientEvent::ProviderModelsLoaded {
+                rail_id,
+                models,
+                open_models,
+            });
+        }
+        Err(e) => {
+            let _ = ev_tx.send(ClientEvent::ProviderActionFailed {
+                rail_id: Some(rail_id),
+                message: e.to_string(),
+            });
+        }
+    }
+}
+
+/// Host one model-load job on the current runtime: a plain spawn on
+/// native, `spawn_local` on wasm (same split as `spawn_install_poll`).
+fn spawn_provider_models_load(job: ProviderModelLoadJob) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        tokio::spawn(load_provider_models_job(job));
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        tokio::task::spawn_local(load_provider_models_job(job));
+    }
+}
+
 /// Shared snapshot fetch (startup + every (re)connect): health, bot
 /// roster, the chosen bot's messages when the choice changed since the
 /// last snapshot, and SDUI panels. Returns the chosen bot id so the next
@@ -272,6 +397,11 @@ pub(crate) async fn client_worker_loop(
             // can name the daemon job it should terminate.
             let mut install_sessions: std::collections::HashMap<String, String> =
                 std::collections::HashMap::new();
+            // Spawned model loads: in-flight dedup set + per-rail locks.
+            let model_loads_in_flight: ModelLoadInFlight =
+                Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+            let model_load_rail_locks: ModelLoadRailLocks =
+                Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
             let mut last_status: Option<WsStatus> = None;
             #[cfg(target_arch = "wasm32")] web_sys::console::log_1(&wasm_bindgen::JsValue::from_str("WSDBG2 loop entry"));
             'outer: loop {
@@ -872,20 +1002,30 @@ pub(crate) async fn client_worker_loop(
                                     bot_id,
                                     model,
                                 };
-                                match api.list_provider_models(&query).await {
-                                    Ok(models) => {
-                                        let _ = ev_tx.send(ClientEvent::ProviderModelsLoaded {
-                                            rail_id,
-                                            models,
-                                            open_models,
-                                        });
-                                    }
-                                    Err(e) => {
-                                        let _ = ev_tx.send(ClientEvent::ProviderActionFailed {
-                                            rail_id: Some(rail_id),
-                                            message: e.to_string(),
-                                        });
-                                    }
+                                // Off-loop spawn (install-poll pattern):
+                                // a slow ACP handshake must not park the
+                                // command queue behind it. An identical
+                                // load already running dedupes the twin;
+                                // different-param loads still run, but
+                                // per-rail locks keep their landings in
+                                // send order.
+                                let key =
+                                    provider_model_load_key(&rail_id, &query, open_models);
+                                if begin_provider_model_load(&model_loads_in_flight, &key) {
+                                    let rail_lock = provider_model_rail_lock(
+                                        &model_load_rail_locks,
+                                        &rail_id,
+                                    );
+                                    spawn_provider_models_load(ProviderModelLoadJob {
+                                        api: api.clone(),
+                                        ev_tx: ev_tx.clone(),
+                                        in_flight: model_loads_in_flight.clone(),
+                                        key,
+                                        rail_lock,
+                                        query,
+                                        rail_id,
+                                        open_models,
+                                    });
                                 }
                             }
                             Some(UiCommand::SetProviderVaultKey {
@@ -1048,4 +1188,67 @@ pub(crate) async fn client_worker_loop(
                     }
                 }
             }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kumo_client::ProviderModelsQuery;
+    use kumo_proto::{AcpPreset, ProviderKind};
+    use std::sync::Arc;
+
+    fn model_query(model: Option<&str>) -> ProviderModelsQuery {
+        ProviderModelsQuery {
+            provider: ProviderKind::AcpExternal,
+            acp_preset: Some(AcpPreset::OpenCode),
+            base_url: None,
+            bot_id: None,
+            model: model.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn model_load_key_distinguishes_every_param() {
+        let base = model_query(Some("gpt-5"));
+        let key = provider_model_load_key("acp_opencode", &base, false);
+        // Identical twin: same key (the dedup case).
+        assert_eq!(key, provider_model_load_key("acp_opencode", &base, false));
+        // A different named model is a different question (effort probe).
+        assert_ne!(
+            key,
+            provider_model_load_key("acp_opencode", &model_query(Some("claude")), false)
+        );
+        // open_models changes the landing's screen effect.
+        assert_ne!(key, provider_model_load_key("acp_opencode", &base, true));
+        // A different rail never dedupes against this one.
+        assert_ne!(key, provider_model_load_key("acp_cline", &base, false));
+    }
+
+    #[test]
+    fn model_load_dedup_claims_once_until_released() {
+        let in_flight: ModelLoadInFlight =
+            Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let key = provider_model_load_key("acp_opencode", &model_query(None), true);
+        assert!(begin_provider_model_load(&in_flight, &key), "first claim wins");
+        assert!(
+            !begin_provider_model_load(&in_flight, &key),
+            "identical twin is deduped while running"
+        );
+        end_provider_model_load(&in_flight, &key);
+        assert!(
+            begin_provider_model_load(&in_flight, &key),
+            "slot frees for the next load after release"
+        );
+    }
+
+    #[test]
+    fn model_load_rail_lock_is_shared_per_rail_only() {
+        let locks: ModelLoadRailLocks =
+            Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let first = provider_model_rail_lock(&locks, "acp_opencode");
+        let again = provider_model_rail_lock(&locks, "acp_opencode");
+        let other = provider_model_rail_lock(&locks, "acp_cline");
+        assert!(Arc::ptr_eq(&first, &again), "same rail serializes on one lock");
+        assert!(!Arc::ptr_eq(&first, &other), "different rails stay independent");
+    }
 }

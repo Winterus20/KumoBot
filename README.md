@@ -52,7 +52,7 @@ KumoBot; arka planda sürekli çalışan, çoklu bot kadrosunu yöneten ve tamam
 ## Özellikler
 
 - **7/24 self-hosted çekirdek** — PC'de masaüstüyle veya VPS'te systemd servisi olarak sürekli çalışır.
-- **Çoklu sağlayıcı ve harici ajanlar** — TokenHarbor, Anthropic ve OpenAI-uyumlu API'ler (stateless `ModelProvider`) ile resmi GitHub Copilot SDK ve ACP CLI ajanları (OpenCode, Antigravity) aynı kadroda yan yana çalışır.
+- **Çoklu sağlayıcı ve harici ajanlar** — TokenHarbor, Anthropic ve OpenAI-uyumlu API'ler (OpenRouter, Kilo Code Gateway, xAI Grok, Cline API, Command Code dahil; stateless `ModelProvider`) ile resmi GitHub Copilot SDK, Codex CLI (`app-server`) ve ACP CLI ajanları (OpenCode, Antigravity, Cline, Command Code, Claude Code, Kilo Code, Grok) aynı kadroda yan yana çalışır.
 - **Luau eklenti sistemi** — Her eklenti izole sandbox VM'de koşar; yetki manifesti + onay kapısı, bellek/CPU limitleri ve anlık hot-reload ile gelir. Örnek: [`plugins/sample-status-panel`](./plugins/sample-status-panel/kumo.toml).
 - **Güvenlik önce** — Sırlar şifreli Vault'ta durur (argon2 + chacha20poly1305). Luau eklentileri düz metin sır okuyamaz; sır, yalnızca izin verilen alanlara giden `kumo.http` isteğinde ağ sınırında enjekte edilir.
 - **Kalıcı hafıza** — SQLite'ta ham geçmiş asla silinmez; FTS5 ile hatırlama, erken budama ve sıkıştırma motoru kutudan gelir. Her model çağrısının ardından danışmanlık niteliğinde bir kullanım ölçeri bloğu üretilir (kota, USD'ye çevrilmez).
@@ -219,6 +219,14 @@ graph LR
 | GitHub Copilot | Resmî Rust `copilot-sdk` | Cihaz girişi (device flow) veya Vault token |
 | OpenCode | ACP CLI ajanı | `opencode acp` (kurulum + cihaz akışı arayüzden) |
 | Antigravity | ACP CLI ajanı | `agy acp` (kurulum + tarayıcı OAuth akışı arayüzden) |
+| OpenRouter | API anahtarı | Vault'ta `openrouter_api_key`; OpenAI-uyumlu uç nokta (`openrouter.ai/api/v1`) |
+| Kilo Code | API anahtarı + ACP CLI | Gateway: Vault'ta `kilocode_api_key`; CLI: `kilo acp` (Windows'ta doğrulanmadı) |
+| xAI Grok | API anahtarı + ACP CLI | API: Vault'ta `xai_api_key`; CLI: `grok agent stdio` (giriş kendi `grok login`) |
+| Cline | API anahtarı + ACP CLI | API (ClinePass): Vault'ta `cline_api_key`; CLI: `cline --acp` |
+| Command Code | API anahtarı + ACP CLI | API: Vault'ta `commandcode_api_key`; CLI: `command-code acp` |
+| Claude Code | ACP CLI ajanı | `claude-agent-acp` adaptörü (GitHub release; `claude` CLI ile birlikte) |
+| ChatGPT (Codex CLI) | Abonelik CLI köprüsü | `codex app-server`; giriş kendi `codex login` ile (tek kullanıcı/lokal) |
+| OpenRouter Ori | Bilgi girişi | ACP sunmaz, KumoBot'tan koşmaz; kendi terminalinde `ori login` |
 
 Model listeleri canlı katalogdan discovery ile gelir; model başına desteklenen `effort` düzeyleri ve varsayılanı sağlayıcının bildirdiği değerlerle sunulur. Kullanım ve abonelik kotaları ayrı eksendir: kota USD'ye çevrilmez.
 
@@ -327,6 +335,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 - [13-provider-usage-plan.md](./docs/13-provider-usage-plan.md) — Provider Usage planı (uygulandı)
 - [14-motion-plan.md](./docs/14-motion-plan.md) — Hareket sistemi planı (uygulandı)
 - [15-icon-rail-tooltip-plan.md](./docs/15-icon-rail-tooltip-plan.md) — İkon rayı + tooltip planı (uygulandı)
+- [16-acp-rakip-desenleri-uygulama-plani.md](./docs/16-acp-rakip-desenleri-uygulama-plani.md) — ACP tam yüzeyi + rakip desenleri planı (Faz 1-5 uygulandı)
 
 </details>
 

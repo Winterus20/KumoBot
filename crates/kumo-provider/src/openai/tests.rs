@@ -1,4 +1,5 @@
     use super::*;
+    use super::models::{extract_models_items, is_commandcode_rail};
     use crate::{ProviderErrorClass, StreamAccumulator};
     use serde_json::json;
 
@@ -354,4 +355,207 @@
         );
 
         server_task.abort();
+    }
+
+    #[test]
+    fn cline_host_variants_carry_x_response_format_header() {
+        // The Cline rail needs X-Response-Format: openai or the response
+        // comes back in the legacy data envelope. Matching is by host, so
+        // scheme, port, path-suffix, trailing-slash, case and surrounding
+        // whitespace variants of the same rail all match.
+        for base in [
+            "https://api.cline.bot/api/v1",
+            "https://api.cline.bot/api/v1/",
+            "HTTPS://API.CLINE.BOT/API/V1",
+            "http://api.cline.bot/api/v1",
+            "https://api.cline.bot:443/api/v1",
+            "https://api.cline.bot/api/v1/extra/path",
+            "https://api.cline.bot",
+            "  https://api.cline.bot/api/v1  ",
+        ] {
+            assert_eq!(
+                base_url_extra_headers(base),
+                vec![("X-Response-Format".to_string(), "openai".to_string())],
+                "base {base} must carry the header"
+            );
+        }
+    }
+
+    #[test]
+    fn other_bases_get_no_extra_headers() {
+        for base in [
+            "https://api.openai.com/v1",
+            "https://openrouter.ai/api/v1",
+            "https://api.commandcode.ai/provider/v1",
+            "http://localhost:11434/v1",
+            "https://api.cline.bot.evil.example/api/v1",
+            "https://cline.bot/api/v1",
+            "https://api.openai.com/v1?next=https://api.cline.bot/api/v1",
+        ] {
+            assert!(
+                base_url_extra_headers(base).is_empty(),
+                "base {base} must not gain extra headers"
+            );
+        }
+    }
+
+    #[test]
+    fn commandcode_chat_endpoint_filter_reads_supported_endpoints() {
+        // A whole `chat` path segment counts (/chat/completions, bare chat,
+        // any case); /messages-only and /responses-only models are excluded
+        // on the CommandCode rail.
+        assert!(item_supports_chat_endpoint(
+            &json!({"supported_endpoints": ["/chat/completions", "/responses"]})
+        ));
+        assert!(item_supports_chat_endpoint(
+            &json!({"supported_endpoints": ["chat"]})
+        ));
+        assert!(item_supports_chat_endpoint(
+            &json!({"supported_endpoints": ["/Chat/Completions"]})
+        ));
+        assert!(item_supports_chat_endpoint(
+            &json!({"supported_endpoints": "/chat/completions"})
+        ));
+        assert!(!item_supports_chat_endpoint(
+            &json!({"supported_endpoints": ["/messages"]})
+        ));
+        assert!(!item_supports_chat_endpoint(
+            &json!({"supported_endpoints": ["/responses"]})
+        ));
+        // Segment match, not substring: lookalike segments must not count.
+        assert!(!item_supports_chat_endpoint(
+            &json!({"supported_endpoints": ["/chat-embeddings"]})
+        ));
+        assert!(!item_supports_chat_endpoint(
+            &json!({"supported_endpoints": ["/chatter"]})
+        ));
+        assert!(!item_supports_chat_endpoint(
+            &json!({"supported_endpoints": "/chat-embeddings"})
+        ));
+        // Empty list, null and absent field all mean "unknown": keep the
+        // model (schema drift must not hide every model).
+        assert!(item_supports_chat_endpoint(
+            &json!({"supported_endpoints": []})
+        ));
+        assert!(item_supports_chat_endpoint(
+            &json!({"supported_endpoints": null})
+        ));
+        assert!(item_supports_chat_endpoint(&json!({"id": "x"})));
+    }
+
+    #[test]
+    fn commandcode_rail_detection_is_host_based() {
+        for base in [
+            "https://api.commandcode.ai/provider/v1",
+            "http://api.commandcode.ai/provider/v1",
+            "https://api.commandcode.ai:443/provider/v1",
+            "https://api.commandcode.ai/other/path",
+            "HTTPS://API.COMMANDCODE.AI/PROVIDER/V1",
+            "  https://api.commandcode.ai/provider/v1/  ",
+        ] {
+            assert!(
+                is_commandcode_rail(base),
+                "base {base} must be the CommandCode rail"
+            );
+        }
+        for base in [
+            "https://api.openai.com/v1",
+            "https://api.commandcode.ai.evil.example/provider/v1",
+            "https://commandcode.ai/provider/v1",
+            "not a url",
+        ] {
+            assert!(
+                !is_commandcode_rail(base),
+                "base {base} must not be the CommandCode rail"
+            );
+        }
+    }
+
+    #[test]
+    fn models_body_without_data_envelope_errors_instead_of_empty_list() {
+        // A 200 body that is not a data[] envelope (or bare array) must
+        // surface as an error, not a silently empty catalog.
+        let err = extract_models_items(&json!({"unexpected": true}))
+            .expect_err("missing envelope must error");
+        assert!(matches!(err, ProviderError::ApiStatus { status: 200, .. }));
+        assert!(
+            err.to_string().contains("missing `data[]` envelope"),
+            "got: {err}"
+        );
+
+        let err = extract_models_items(&json!({"data": {"id": "x"}}))
+            .expect_err("non-array data must error");
+        assert!(matches!(err, ProviderError::ApiStatus { status: 200, .. }));
+        assert!(
+            err.to_string().contains("`data` field is not an array"),
+            "got: {err}"
+        );
+
+        assert!(extract_models_items(&json!({"data": null})).is_err());
+    }
+
+    #[test]
+    fn models_body_data_envelope_and_bare_array_still_parse() {
+        // A legitimately empty catalog stays an empty Ok list.
+        assert_eq!(extract_models_items(&json!({"data": []})).unwrap().len(), 0);
+        let items = extract_models_items(&json!({"data": [{"id": "a"}]})).unwrap();
+        assert_eq!(items[0]["id"], "a");
+        // Bare top-level array (some compat endpoints) is still accepted.
+        let bare = extract_models_items(&json!([{"id": "b"}])).unwrap();
+        assert_eq!(bare[0]["id"], "b");
+    }
+
+    #[tokio::test]
+    async fn models_fetch_without_data_envelope_errors_end_to_end() {
+        use axum::routing::get;
+        use axum::Router;
+
+        let app = Router::new().route(
+            "/v1/models",
+            get(|| async {
+                ([("content-type", "application/json")], r#"{"unexpected":true}"#)
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let err = fetch_openai_models(&format!("http://{addr}/v1"), "sk-test")
+            .await
+            .expect_err("missing data[] envelope must fail the fetch");
+        assert!(matches!(err, ProviderError::ApiStatus { status: 200, .. }));
+        assert!(
+            err.to_string().contains("missing `data[]` envelope"),
+            "got: {err}"
+        );
+
+        server_task.abort();
+    }
+
+    #[test]
+    fn constructor_trims_base_url_whitespace() {
+        // The stored base URL must be the trimmed value (Anthropic pattern):
+        // otherwise the chat URL built from it diverges from the /models
+        // fetch, which trims. Debug prints the stored field, so assert on it.
+        let provider = OpenAiCompatProvider::new(
+            "sk-test",
+            Some("  https://example.com/v1/  ".to_string()),
+        );
+        let dbg = format!("{provider:?}");
+        assert!(
+            dbg.contains("\"https://example.com/v1\""),
+            "stored base must be trimmed, got: {dbg}"
+        );
+
+        // Whitespace-only and absent bases fall back to the default.
+        for provider in [
+            OpenAiCompatProvider::new("sk-test", Some("   ".to_string())),
+            OpenAiCompatProvider::new("sk-test", None),
+        ] {
+            let dbg = format!("{provider:?}");
+            assert!(
+                dbg.contains("\"https://api.openai.com/v1\""),
+                "expected default base, got: {dbg}"
+            );
+        }
     }

@@ -96,7 +96,7 @@ impl AgentLoop {
         let sid_clone = ctx.bot_id.clone();
         let mgr_for_task = mgr.clone();
         let prompt_for_task = effective_prompt.clone();
-        let ext_task = tokio::spawn(async move {
+        let mut ext_task = tokio::spawn(async move {
             mgr_for_task
                 .run_bot_turn(&bot_clone, &sid_clone, &prompt_for_task, ext_tx)
                 .await
@@ -136,13 +136,41 @@ impl AgentLoop {
                 biased;
                 _ = ctx.cancel.cancelled() => {
                     mgr.cancel_turn(&ctx.bot_id);
-                    ext_task.abort();
+                    if ctx.bot.provider == ProviderKind::CodexAppServer {
+                        // BLOCKER-2: give the interrupt a chance to land
+                        // (turn/completed interrupted) before aborting.
+                        // If it does not, the abort drops the run_turn
+                        // future, whose TurnCleanup guard still removes
+                        // the active record and terminates the whole
+                        // process tree instead of orphaning them.
+                        let grace = tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            &mut ext_task,
+                        )
+                        .await;
+                        if grace.is_err() {
+                            ext_task.abort();
+                            let _ = ext_task.await;
+                        }
+                    } else {
+                        ext_task.abort();
+                    }
                     return self.handle_cancellation(&ctx).await;
                 }
                 maybe_ev = ext_rx.recv() => {
                     match maybe_ev {
-                        Some(ExternalAgentEvent::OutputChunk { text, .. }) => {
-                            if !text.is_empty() {
+                        Some(ExternalAgentEvent::OutputChunk { stream, text }) => {
+                            if matches!(stream, kumo_external::OutputStream::Stderr) {
+                                // Child/tool stderr is diagnostic output,
+                                // never assistant text (MAJOR-7 defence
+                                // in depth): keep it out of the persisted
+                                // transcript.
+                                tracing::debug!(
+                                    bot_id = %ctx.bot_id,
+                                    %text,
+                                    "external stderr chunk kept out of transcript"
+                                );
+                            } else if !text.is_empty() {
                                 self.flush_thought(&ctx, &mut thought_buf, &mut tool_seq).await;
                                 assistant_text.push_str(&text);
                                 self.emit_ephemeral_event(
@@ -223,7 +251,18 @@ impl AgentLoop {
                             }
                             if let Some(n) = normalized {
                                 turn_usage.normalized.accumulate(&n);
-                                turn_usage.calls = turn_usage.calls.saturating_add(1);
+                                // Codex output-only usage events (no input
+                                // side at all) are meter telemetry, not a
+                                // completed call (MINOR-3).
+                                let input_side_empty = n.uncached_input == 0
+                                    && n.cache_read == 0
+                                    && n.cache_write == 0;
+                                if !(source == "codex_appserver"
+                                    && input_side_empty
+                                    && n.output > 0)
+                                {
+                                    turn_usage.calls = turn_usage.calls.saturating_add(1);
+                                }
                                 received_usage = true;
                             }
                             if ctx_used.is_some() {
@@ -413,8 +452,22 @@ impl AgentLoop {
                             );
                         }
                         Some(ExternalAgentEvent::Started { .. })
-                        | Some(ExternalAgentEvent::ApprovalNeeded { .. })
                         | Some(ExternalAgentEvent::Completed { .. }) => {}
+                        Some(ExternalAgentEvent::ApprovalNeeded { summary, .. }) => {
+                            // The codex runner already declined inline
+                            // (fail-closed; approvalPolicy never). Surface
+                            // the attempt instead of swallowing it
+                            // (MAJOR-2); no gate round-trip exists yet.
+                            tracing::warn!(
+                                bot_id = %ctx.bot_id,
+                                %summary,
+                                "external approval request declined by runner"
+                            );
+                            self.push_system_update(
+                                &ctx.bot_id,
+                                format!("<system-update>Harici ajan onay istegi reddedildi: {summary}</system-update>"),
+                            );
+                        }
                         None => break,
                     }
                 }
@@ -444,10 +497,16 @@ impl AgentLoop {
             }
         }
 
-        if assistant_text.is_empty() {
-            if let Some(err_msg) = last_error {
-                return Err(AgentError::Provider(ProviderError::External(err_msg)));
-            }
+        // An externally-reported failure with no text is an error, and so
+        // is a turn that completed silently: no chunks, no tool activity,
+        // no error. Persisting an empty assistant message there would
+        // read as a successful blank answer (a hung prompt whose channel
+        // closes without a response ends exactly this way). Tool-only
+        // turns (tool_seq > 0) stay legitimate and are not touched.
+        if let Some(msg) =
+            empty_external_turn_error(assistant_text.is_empty(), tool_seq, last_error.as_deref())
+        {
+            return Err(AgentError::Provider(ProviderError::External(msg)));
         }
 
         // The Copilot runtime exposes a subscription quota snapshot over an
@@ -575,7 +634,12 @@ impl AgentLoop {
                 .db
                 .record_quota_observation(QuotaObservation {
                     bot_id: ctx.bot_id.clone(),
-                    provider: format!("{:?}", ctx.bot.provider),
+                    // Rail id, not the shared Debug kind name, so quota
+                    // reads (`provider_keys_for_rail`) match this row;
+                    // Debug fallback only for rail-less (Custom) bots.
+                    provider: rail_target_for_bot(&ctx.bot)
+                        .map(|t| t.rail_id.to_string())
+                        .unwrap_or_else(|| format!("{:?}", ctx.bot.provider)),
                     source: quota_source
                         .clone()
                         .unwrap_or_else(|| "agent_reported".to_string()),
@@ -769,5 +833,51 @@ impl AgentLoop {
         .await;
 
         Ok(assistant_text)
+    }
+}
+
+/// Decide whether a finished external turn must surface as an error
+/// instead of a silent empty completion. `tool_activity` counts tool,
+/// plan, compaction and thought flushes for the turn: a tool-only turn
+/// with no assistant text is legitimate and passes.
+fn empty_external_turn_error(
+    text_empty: bool,
+    tool_activity: usize,
+    last_error: Option<&str>,
+) -> Option<String> {
+    if !text_empty || tool_activity > 0 {
+        return None;
+    }
+    Some(
+        last_error.map(str::to_string).unwrap_or_else(|| {
+            "external agent finished the turn without producing any output".to_string()
+        }),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::empty_external_turn_error;
+
+    #[test]
+    fn silent_empty_turn_is_an_error_not_a_blank_completion() {
+        let err =
+            empty_external_turn_error(true, 0, None).expect("silent empty turn must error");
+        assert!(err.contains("without producing"), "{err}");
+    }
+
+    #[test]
+    fn reported_failure_and_legit_shapes_keep_their_outcome() {
+        // Runner-reported failure, still empty: that message wins.
+        assert_eq!(
+            empty_external_turn_error(true, 0, Some("ACP 'session/prompt' timed out after 600s")),
+            Some("ACP 'session/prompt' timed out after 600s".to_string())
+        );
+        // Tool-only turn (tools ran, no final text): legitimate.
+        assert_eq!(empty_external_turn_error(true, 2, None), None);
+        // A thought flush counts as activity too.
+        assert_eq!(empty_external_turn_error(true, 1, None), None);
+        // Any assistant text: partial output stands even with a late error.
+        assert_eq!(empty_external_turn_error(false, 0, Some("late error")), None);
     }
 }

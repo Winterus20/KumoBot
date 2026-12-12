@@ -20,6 +20,7 @@ pub enum ProviderKind {
     TokenHarbor,
     AcpExternal,
     CopilotSdk,
+    CodexAppServer,
 }
 
 /// Wire protocol used by dual-protocol gateways such as TokenHarbor.
@@ -43,6 +44,12 @@ pub enum AcpPreset {
     CommandCode,
     Cline,
     ClaudeCode,
+    #[serde(rename = "kilocode")]
+    KiloCode,
+    #[serde(rename = "grok")]
+    Grok,
+    #[serde(rename = "cursor")]
+    Cursor,
     Custom,
 }
 
@@ -76,6 +83,7 @@ pub enum ProviderAuthKind {
     ApiKey,
     AcpCli,
     CopilotSdk,
+    CodexAppServer,
     None,
 }
 

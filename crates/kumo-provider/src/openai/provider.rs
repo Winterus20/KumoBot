@@ -17,6 +17,42 @@ use super::sse::OpenAiSseParser;
 
 const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
 
+/// Host part of a base URL, lowercased, or `None` when the value does not
+/// parse as a URL with a host. This is the same `reqwest::Url` host
+/// extraction the vault rail resolution uses
+/// (`catalog::openai_rail_keys_for_base`), so scheme (`http://`), explicit
+/// port (`:443`), path suffixes and letter case never change which rail a
+/// base URL belongs to.
+pub(crate) fn base_url_host(base_url: &str) -> Option<String> {
+    reqwest::Url::parse(base_url.trim())
+        .ok()?
+        .host_str()
+        .map(|h| h.to_ascii_lowercase())
+}
+
+/// Whether `base_url` points at `expected_host` (case-insensitive).
+pub(crate) fn base_url_host_is(base_url: &str, expected_host: &str) -> bool {
+    base_url_host(base_url).is_some_and(|h| h.eq_ignore_ascii_case(expected_host))
+}
+
+/// Extra headers a specific base URL requires, applied by
+/// OpenAiCompatProvider::new and by the /models fetch so every call
+/// against that rail carries them.
+///
+/// Cline's rail (https://api.cline.bot/api/v1) needs
+/// `X-Response-Format: openai`: without it the non-streaming response comes
+/// back wrapped in a legacy data envelope instead of the standard OpenAI
+/// shape. Matching is by host (`api.cline.bot`), so a user-typed Cline
+/// base with a different scheme, port or path suffix still gets the header
+/// while every other OpenAI-compatible endpoint is untouched.
+pub(crate) fn base_url_extra_headers(base_url: &str) -> Vec<(String, String)> {
+    if base_url_host_is(base_url, "api.cline.bot") {
+        vec![("X-Response-Format".to_string(), "openai".to_string())]
+    } else {
+        Vec::new()
+    }
+}
+
 /// OpenAI-compatible Chat Completions SSE streaming provider (OpenAI, OpenRouter, TokenHarbor, Ollama, DeepSeek).
 #[derive(Clone)]
 pub struct OpenAiCompatProvider {
@@ -43,17 +79,24 @@ impl fmt::Debug for OpenAiCompatProvider {
 
 impl OpenAiCompatProvider {
     pub fn new(api_key: impl Into<String>, base_url: Option<String>) -> Self {
+        // Trim before anything else (same pattern as the Anthropic
+        // provider): a user-typed base with surrounding whitespace must
+        // store and dial the clean URL, or the /models fetch (which trims)
+        // and the chat call (which would not) diverge on the same rail.
         let base_url = base_url
-            .filter(|u| !u.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_OPENAI_BASE_URL.to_string())
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .unwrap_or(DEFAULT_OPENAI_BASE_URL)
             .trim_end_matches('/')
             .to_string();
+        let extra_headers = base_url_extra_headers(&base_url);
         Self {
             kind: ProviderKind::OpenAiCompat,
             name: "openai-compat".to_string(),
             base_url,
             api_key: api_key.into(),
-            extra_headers: Vec::new(),
+            extra_headers,
             send_stream_options: true,
             // Cloning a `reqwest::Client` shares the underlying connection pool.
             client: shared_client().clone(),

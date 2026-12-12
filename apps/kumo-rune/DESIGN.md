@@ -104,6 +104,17 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
   karar satırına daralır.
 - Kuyruk: meşgulken yazılan mesaj FIFO kuyruğa girer; composer üstünde tek
   satırlık şerit, yalnız kuyruk doluyken var.
+- Gönderim hatası: başarısız kullanıcı mesajı balon altında danger satırda
+  sorun + düzeltmeyi aynı satırda söyler; "Tekrar gönder" çipi retained
+  payload ile yeniden gönderir, kuyruk aynı turda ilerler. Satırı kalmayan
+  yetim gönderim timeline altında aynı dille görünür (görünmez hata yok).
+- Turn hatası: asistan cevabının altında ayrı danger hata satırı; ilk
+  token'dan önce de satır üretilir, hata cevap metnine yapıştırılmaz.
+- Boş yanıt: metinsiz tamamlanan tur "(boş yanıt)" notu taşır (araç-tek
+  turda da), sessiz boş satır kalmaz.
+- Model ikamesi: sağlayıcı seçilen model yerine başkasını çalıştırırsa
+  (veya `auto` somut modele çözümlenirse) tur satırı tek satır not taşır
+  ("Seçilen X yerine Y kullanıldı"); pill istenen modeli göstermeye devam eder.
 - Composer: şekli bozulmayan hap, taban 48 ve en çok 160 büyür. Ekler ve
   bağlam çipleri hapın üstünde aynı dilde. Gönder hazırken dolu accent,
   yazı yokken pasif; ajan çalışırken Stop'a döner.
@@ -114,17 +125,24 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
   dar ekranda (<600 pt) tutamaçsız tam ekran çekmece. Genişlik sürüklenerek
   ayarlanır: 344 pt varsayılan, 280–560 pt aralığı, sohbet kolonu 360 pt'nin
   altına sıkışmaz; çift tık varsayılana döner, tutamaç `separator` rolüyle
-  klavye ok/Page/Home-End ile de sürülür (genişlik oturum içi, kayıtlı değil).
-- Sol rail sürüklenebilir bir bölücüdür: sağ kenardaki tutamaç 80-480pt arası sürüklenir (separator rolü; klavye okları adım atar ve düzen sınırında modu değiştirir, Home/End uçlar, çift tık 80'e döner; sohbet 360pt altına sıkışmaz). Eşik 260pt'dir: sürükleme bu eşiği geçince geniş düzene geçer; altında bırakmak 80pt'ye tam daraltır, üstünde bırakılan genişlik aynen kalır (ara genişliğe sıçrama yok). Sürükleme boyu kök spring düşer. Genişlik oturum içidir (sağ panel gibi kayıtlı değil).
-- Provider kartı (Sağlayıcılar): kart içi model arama, görünüm-kapsamlı
-  "hepsini seç/gizle" (arama aktifken eşleşenler üstünde), geri al şeridi,
-  yetenek + görünüm çipleri, satırda "yeni" rozeti. Seçim kaydı
-  include-semantiğindedir ("hepsini seç" kaydı siler, yeni modeller görünür kalır).
-  Hazır kartta kayıtlı anahtarın maskeli önizlemesi ile değiştir/sil
-  eylemleri ve varsa "CLI güncelle" düğmesi de durur; satırda context
-  büyüklüğü ve fiyat birimi (/MTok) yazılır. Efor satırında seçili seviye
-  yoksa "Varsayılan" çipi sağlayıcı varsayılanının geçerli olduğunu söyler.
-  Kurulum bekleyen kart ilerleme, canlı çıktı ve iptal gösterir; hazır kartta güncelleme birincil satırdadır ve sabitlenen modeller sohbet seçicisinde en üstte toplanır.
+  klavye ok/Page/Home-End ile de sürülür (genişlik kalıcıdır —
+  `rune-prefs.json`'a sürükleme bırakılınca / adım değişiminde yazılır;
+  native'de geçerli, wasm'de oturum içidir).
+- Sol rail sürüklenebilir bir bölücüdür: sağ kenardaki tutamaç 80-480pt arası sürüklenir (separator rolü; klavye okları adım atar ve düzen sınırında modu değiştirir, Home/End uçlar, çift tık 80'e döner; sohbet 360pt altına sıkışmaz). Eşik 260pt'dir: sürükleme bu eşiği geçince geniş düzene geçer; altında bırakmak 80pt'ye tam daraltır, üstünde bırakılan genişlik aynen kalır (ara genişliğe sıçrama yok). Sürükleme boyu kök spring düşer. Genişlik kalıcıdır (sağ panel gibi `rune-prefs.json`'a bırakınca/adımda yazılır; wasm'de oturum içi).
+- Sağlayıcılar (liste + detay, 2026-12-12): 760 ölçüsünde kart duvarı yerine
+  durum gruplu ray (Sürüyor/Hazır/Kurulum gerekli/Giriş gerekli/Anahtar gerekli/
+  Kullanılamıyor) + seçili sağlayıcının tek detay paneli var. Durum tek
+  sözlükten (nokta + metin birlikte) üç yüzeye de yazılır; detayda en fazla
+  bir Submit, hata tek sonuç şeridinde, alan hataları alan altında durur.
+  Hazır detayda kayıtlı anahtarın maskeli önizlemesi ile değiştir/sil
+  eylemleri ve varsa "CLI güncelle" düğmesi durur; model satırları sohbet
+  menüsündeki gibi iki satırlıdır (ad + bağlam/fiyat/yetenek), iç tavan 360pt.
+  Seçim kaydı include-semantiğindedir ("hepsini seç" kaydı siler, yeni
+  modeller görünür kalır); sabitlenen modeller sohbet seçicisinde en üstte
+  toplanır. Efor satırında seçili seviye yoksa "Varsayılan" çipi sağlayıcı
+  varsayılanının geçerli olduğunu söyler. Kurulum sürerken çıktı varsayılan
+  kapalıdır (son satır görünür); bekleyen cihaz girişinde kod karosu ve
+  kopyala ikonu sola dayalıdır, yoklama otomatik akar.
 - Dürüst placeholder: olmayan ekran sahte işlevsel gösterilmez (spec 3.1).
 - Bağlantı durumu: nokta tek başına anlam taşımaz; aynı bilgi ince durum
   şeridinde metinle de söylenir.
@@ -161,7 +179,7 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
 - Hacim hissi basamaklı kubbe katmanlarıyla verilir (2026-12-12): sol üstte ışık basamakları, altta gölge basamakları; tekdüze kontur halkası yok, canlı shader yok. Ribbons yalnız
   Working/Done'da, gövde tonlarında çizilir.
 - Bakış izleme spring hızıyla çalışır: yarıda kesilen hareket momentumunu korur.
-  İmleç takibi sol panel satırında ve Görünüm önizlemesinde çalışır: bakış imlecin avatar içindeki konumuna tam döner (sol alt köşe → sol alta; menzil 1.25× boyut). İmleç avatarın dışındayken takip etmez, ayrılınca spring ile dine döner. Header hapı, mesaj oluğu ve boş durum hep durağandır; idle bot dinlenirken bakış/kırpma/nefes de durur. Meşgul/onay durum animasyonları sürer. Gövde bakışla döner: El rotate_y + perspektif (yaw), pitch dikey sıkışma, ~3° lean; gözler şekil içinde ayrıca hafif paralaks kayar (çift dönüşüm garip görünür; gözler gövde dönüşüne biner).
+  İmleç takibi sol panel satırında ve Görünüm önizlemesinde çalışır: bakış imlecin avatar içindeki konumuna tam döner (sol alt köşe → sol alta; menzil 1.25× boyut). İmleç avatarın dışındayken takip etmez, ayrılınca spring ile dine döner. Header hapı, presence satırı ve boş durum hero'su canlı tick pozuyla canlıdır ama imlece bakmaz; mesaj oluğunda yalnız en yeni streaming satır canlıdır, bitmiş satırlar durağandır (transkriptin tamamı göz ucunda nefes almaz). Idle bot dinlenirken bakış/kırpma/nefes de durur. Meşgul/onay durum animasyonları sürer. Gövde bakışla döner: El rotate_y + perspektif (yaw), pitch dikey sıkışma, ~3° lean; gözler şekil içinde ayrıca hafif paralaks kayar (çift dönüşüm garip görünür; gözler gövde dönüşüne biner).
 - Tıklama/seçim zıplaması (2026-12-12): seçim pop'u tam squash-stretch hop'tur — öngerilme çökmesi, fırlama esnemesi, iniş ezilmesi, sönümlü oturma salınımı + sparkle patlaması; gövde alt çapadan deforme olur, yüz birlikte biner. Azaltılmış hareket veya "Avatar hareketi" kapalıyken hiçbiri çalışmaz.
 - Fotoğraf (varsa) üretilen gövdenin yerine geçer; çözülemezse baş harf döşemesi.
   Özel renk (#rrggbb) ton/galeri rengini ezer.

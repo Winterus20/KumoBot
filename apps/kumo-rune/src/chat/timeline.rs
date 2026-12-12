@@ -1,6 +1,17 @@
 use super::*;
 use crate::state::{MsgSegment, ToolLine};
 
+/// Timeline scroll following: stick-to-bottom only while the
+/// `chat_stick_bottom` preference is on; off uses the plain default
+/// spec (the viewport opens at the top and keeps its position).
+pub(super) fn timeline_scroll_spec(s: &AppState) -> ScrollSpec {
+    if s.rune_prefs.chat_stick_bottom {
+        ScrollSpec::stick_bottom()
+    } else {
+        ScrollSpec::default()
+    }
+}
+
 pub(super) fn timeline(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme, main_width: f32, panel_w: f32) -> El {
     if s.timeline.is_empty() {
         return empty_state(s, theme);
@@ -52,7 +63,7 @@ pub(super) fn timeline(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme, main_width
                 // (2026-12-11): wheel over the wells beside the measure
                 // scrolls again, instead of landing on the inert wrap row.
                 .shrink()
-                .scroll(ScrollSpec::stick_bottom())
+                .scroll(timeline_scroll_spec(s))
                 // Short transcripts sit at the bottom (the newest message meets
                 // the composer, as in every chat): the spacer takes the leftover
                 // viewport height while the rows do not fill it and collapses to
@@ -89,7 +100,17 @@ pub(super) fn timeline(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme, main_width
                             },
                         )
                         .virtual_rows_version(s.timeline_version),
-                ),
+                )
+                // Phase-0 presence slot: always laid out (28 pt reserved)
+                // so the turn-start row appearing at the bottom never
+                // jumps the transcript; the row itself only renders
+                // while the selected bot is busy with no streaming row.
+                .child(presence_slot(s, theme, content_w))
+                // Orphan failed sends (no live message row owns the
+                // failure, e.g. after a history reload replaced it):
+                // the same danger line + retry, keyed by retained
+                // payload index, so no failure is ever invisible.
+                .child(orphan_send_errors(s, theme, content_w)),
         )
 }
 fn empty_state(s: &AppState, theme: &UiTheme) -> El {
@@ -115,8 +136,25 @@ fn empty_state(s: &AppState, theme: &UiTheme) -> El {
         .motion(mot::travel())
         .motion_intent(MotionIntent::CUT | MotionIntent::STEP);
     if let Some(p) = s.selected_bot_profile() {
-        inner = inner.child(avatar_slot(p, s, theme, 64.0));
-        inner = inner.child(sentence(format!("Merhaba, ben {} — bir görev verin…", p.name)));
+        inner = inner.child(avatar_slot(p, s, theme, 64.0, true));
+        // The WP1 hero (bound here, its only call site) carries the
+        // greeting the sentence used to; reduced motion gets the plain
+        // column with no reveal layer.
+        inner = inner.child(crate::empty_state::hero(
+            &format!("Merhaba, ben {}", p.name),
+            "Bir görev verin…",
+            theme,
+            s.avatar_motion_off(),
+        ));
+        if let Some(presence) = turn_presence(s, theme) {
+            inner = inner.child(presence);
+        } else {
+            // Same 28 pt strip the presence row occupies: reserving it
+            // while idle keeps the hero and the starter chips from
+            // shifting when a busy turn's presence row arrives.
+            inner = inner.child(el().key("turn-presence-reserve").w_full().h(28.0));
+        }
+        inner = inner.child(starter_chips(p, theme));
     } else if s.connection == ConnectionStatus::Connecting {
         inner = inner.child(sentence("Bağlanıyor…".to_string()));
     } else {
@@ -131,6 +169,258 @@ fn empty_state(s: &AppState, theme: &UiTheme) -> El {
         .child(inner)
 }
 
+/// Elapsed turn time stays hidden for the first seconds (anti-flicker:
+/// fast turns never flash a counter), then rides beside the phase word.
+pub(super) const BUSY_VISIBLE_AFTER_SECS: f64 = 5.0;
+
+/// Honest elapsed label for a running turn: whole seconds under a
+/// minute, "N dk S sn" past it, "N sa D dk" past the hour. No invented
+/// precision — the poll clock only ever earns whole seconds here.
+pub(super) fn format_elapsed_secs(secs: f64) -> String {
+    let total = secs.max(0.0) as u64;
+    if total < 60 {
+        format!("{total} sn")
+    } else if total < 3600 {
+        format!("{} dk {} sn", total / 60, total % 60)
+    } else {
+        format!("{} sa {} dk", total / 3600, (total % 3600) / 60)
+    }
+}
+
+/// Phase-0 presence row: the selected bot is busy and no assistant row
+/// is streaming yet (the cold-open gap before the first token/tool
+/// envelope). View-only — it never touches message lifetime: live
+/// avatar + phase word + elapsed time once the turn earns it.
+fn turn_presence(s: &AppState, theme: &UiTheme) -> Option<El> {
+    let bot_id = s.selected_bot.as_deref()?;
+    if !s.is_bot_busy(bot_id)
+        || s.messages
+            .iter()
+            .any(|m| m.bot_id == bot_id && m.streaming)
+    {
+        return None;
+    }
+    let p = s.selected_bot_profile()?;
+    let elapsed = s
+        .busy_elapsed_secs(bot_id)
+        .filter(|e| *e >= BUSY_VISIBLE_AFTER_SECS);
+    // Offline, the busy triple is stale display only: it is never
+    // silently cleared here, but the presence row says the turn
+    // state is unknown and points at Stop (the composer keeps it
+    // while busy) instead of claiming the bot is thinking.
+    let offline = s.connection == ConnectionStatus::Offline;
+    let phase = if offline {
+        "Durum bilinmiyor…"
+    } else {
+        "Düşünüyor…"
+    };
+    let mut label = format!("Çalışıyor: {phase}");
+    if offline {
+        label.push_str(" — durdurmak için Stop düğmesine basın");
+    }
+    if let Some(e) = elapsed {
+        label.push_str(&format!(" ({})", format_elapsed_secs(e)));
+    }
+    let mut row_el = row()
+        .key("turn-presence")
+        .role("status")
+        .label(label)
+        .w_full()
+        .min_h(28.0)
+        .gap(10.0)
+        .center_y()
+        .child(avatar_slot(p, s, theme, 28.0, true))
+        .child(
+            text(phase)
+                .key("turn-presence-label")
+                .font(ts::CAPTION)
+                .color(theme.text_secondary),
+        );
+    if offline {
+        row_el = row_el.child(
+            text("Stop ile durdurabilirsiniz")
+                .key("turn-presence-stop-hint")
+                .font(ts::CAPTION)
+                .color(theme.danger),
+        );
+    }
+    if let Some(e) = elapsed {
+        row_el = row_el.child(
+            text(format_elapsed_secs(e))
+                .key("turn-presence-elapsed")
+                .font(ts::CAPTION)
+                .color(theme.text_faint),
+        );
+    }
+    Some(row_el)
+}
+
+/// The presence slot at the foot of the scroll stack: same reading
+/// measure as the rows, 28 pt reserved even when no turn is running so
+/// the row's arrival never shifts the transcript (the reserved strip
+/// is empty space at the bottom of the stick-to-bottom stack).
+fn presence_slot(s: &AppState, theme: &UiTheme, content_w: f32) -> El {
+    let inner = turn_presence(s, theme)
+        .unwrap_or_else(|| el().key("turn-presence-reserve").w_full().h(28.0));
+    row()
+        .key("timeline-presence-wrap")
+        .w_full()
+        .px(20.0)
+        .pb(12.0)
+        .center()
+        .child(el().w(content_w).child(inner))
+}
+
+/// Orphan failed sends for the selected bot: retained payloads whose
+/// optimistic row no longer exists (a history reload replaced it, or
+/// the failure arrived without a matching row). Each renders the
+/// same problem-plus-fix line and retry chip as the in-row send
+/// error, keyed by its `failed_sends` index for
+/// `retry_failed_send_at`. Zero-height when there are none.
+fn orphan_send_errors(s: &AppState, theme: &UiTheme, content_w: f32) -> El {
+    let Some(bot_id) = s.selected_bot.as_deref() else {
+        return el().key("orphan-send-errors").h(0.0);
+    };
+    let mut out = col()
+        .key("orphan-send-errors")
+        .w(content_w)
+        .min_w(0.0)
+        .gap(6.0);
+    let mut any = false;
+    for (idx, failed) in s.failed_sends.iter().enumerate() {
+        if failed.bot_id != bot_id {
+            continue;
+        }
+        let has_row = failed
+            .message_id
+            .as_ref()
+            .is_some_and(|mid| s.messages.iter().any(|m| &m.id == mid));
+        if has_row {
+            continue;
+        }
+        any = true;
+        let err_text = if failed.error.trim().is_empty() {
+            "bağlantı kurulamadı".to_string()
+        } else {
+            failed.error.clone()
+        };
+        let preview: String = failed.content.chars().take(60).collect();
+        let line = if preview.trim().is_empty() {
+            format!("Gönderilemedi: {err_text} — tekrar göndermeyi deneyin.")
+        } else {
+            format!("“{preview}” gönderilemedi: {err_text} — tekrar göndermeyi deneyin.")
+        };
+        out = out.child(
+            row()
+                .key(format!("orphan-send-{idx}"))
+                .role("status")
+                .label(line.clone())
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(line)
+                        .key(format!("orphan-send-text-{idx}"))
+                        .font(ts::CAPTION)
+                        .color(theme.danger)
+                        .min_w(0.0)
+                        .wrap(),
+                )
+                .child(
+                    row()
+                        .key(format!("orphan-send-retry-{idx}"))
+                        .role("button")
+                        .label("Tekrar gönder")
+                        .focusable(true)
+                        .h(hit::SM)
+                        .px(10.0)
+                        .radius(radius::ROW)
+                        .fill(theme.inset)
+                        .border(1.0, theme.separator)
+                        .hover(theme.hover_fill)
+                        .token_hover_motion(mot::hover(), mot::hover())
+                        .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                        .center_y()
+                        .on_press(move |st: &mut AppState| st.retry_failed_send_at(idx))
+                        .child(
+                            text("Tekrar gönder")
+                                .font(ts::LABEL)
+                                .color(theme.danger),
+                        ),
+                ),
+        );
+    }
+    if any {
+        out
+    } else {
+        el().key("orphan-send-errors").h(0.0)
+    }
+}
+
+/// Empty-transcript starter chips: the right panel's "Dene" prompts
+/// copied verbatim (same press behaviour — fill the composer and focus
+/// it), headed by the selected bot's name. Only on the empty timeline
+/// with a bot selected; the panel keeps its own copy. Each prompt is a
+/// chip row on the composer attachment-chip surface (inset fill,
+/// hairline, ROW radius - composer.rs token/attachment chips); the
+/// label rides the palette-row grow/truncate wrapper so a narrow
+/// window truncates instead of overflowing.
+fn starter_chips(p: &kumo_proto::BotProfile, theme: &UiTheme) -> El {
+    let prompts = [
+        "Son yaptığın işi özetle",
+        "Bu projede ilgili dosyaları bul ve açıkla",
+        "Şu hatayı araştır: ",
+    ];
+    let mut col_el = col()
+        .key("empty-starters")
+        .w_full()
+        .gap(6.0)
+        .center()
+        .child(
+            text(format!("{} ile ilk işin:", p.name))
+                .key("empty-starters-heading")
+                .font(ts::CAPTION)
+                .color(theme.text_secondary),
+        );
+    for (i, prompt) in prompts.iter().enumerate() {
+        let prompt_text = prompt.to_string();
+        col_el = col_el.child(
+            row()
+                .key(format!("empty-prompt-{i}"))
+                .role("button")
+                .label(prompt_text.clone())
+                .focusable(true)
+                .w_full()
+                .min_w(0.0)
+                .max_w(360.0)
+                .h(44.0)
+                .px(10.0)
+                .radius(radius::ROW)
+                .fill(theme.inset)
+                .border(1.0, theme.separator)
+                .hover(theme.hover_fill)
+                .token_hover_motion(mot::hover(), mot::hover())
+                .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                .center_y()
+                .on_press(move |st: &mut AppState, tx: &mut Tx| {
+                    st.draft.text = prompt_text.clone();
+                    let n = st.draft.text.chars().count();
+                    st.draft.anchor = n;
+                    st.draft.focus = n;
+                    tx.focus_when_shown("composer-input", false);
+                })
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .child(text(prompt.to_string()).font(ts::LABEL).color(theme.text).truncate()),
+                ),
+        );
+    }
+    col_el
+}
+
 fn render_item(s: &AppState, kit: &Kit, theme: &UiTheme, item: &TimelineItem, content_w: f32) -> El {
     match item {
         TimelineItem::Day(day) => row()
@@ -141,7 +431,7 @@ fn render_item(s: &AppState, kit: &Kit, theme: &UiTheme, item: &TimelineItem, co
         TimelineItem::User(i) => {
             let (fill, ink) = s.selected_bot_profile().map(crate::bot_list::bot_identity_pair)
                 .unwrap_or((theme.accent, theme.accent_fg));
-            user_row(&s.messages[*i], content_w, fill, ink)
+            user_row(theme, &s.messages[*i], &s.attachment_thumbs, content_w, fill, ink)
         }
         TimelineItem::Assistant(i) => assistant_row(s, kit, theme, &s.messages[*i]),
         TimelineItem::Worked(i) => worked_row(s, theme, &s.messages[*i]),
@@ -149,7 +439,14 @@ fn render_item(s: &AppState, kit: &Kit, theme: &UiTheme, item: &TimelineItem, co
     }
 }
 
-fn user_row(m: &ChatMsg, content_w: f32, bubble_fill: rune::Color, bubble_ink: rune::Color) -> El {
+fn user_row(
+    theme: &UiTheme,
+    m: &ChatMsg,
+    thumbs: &std::collections::HashMap<String, rune::Image>,
+    content_w: f32,
+    bubble_fill: rune::Color,
+    bubble_ink: rune::Color,
+) -> El {
     // Bubble cap: 85% of the real content width. Without max_w/min_w(0) the
     // column took the text's unwrapped intrinsic width (450pt at 412pt
     // window, right edge 526) and `.wrap()` never engaged; the cap makes
@@ -166,6 +463,24 @@ fn user_row(m: &ChatMsg, content_w: f32, bubble_fill: rune::Color, bubble_ink: r
         );
     }
     for att in &m.attachments {
+        // Image attachments sent this session carry a decoded thumbnail
+        // (filled at send time); anything else (server history, failed
+        // decode) keeps the name+size label below as the fallback.
+        if att
+            .content_type
+            .as_deref()
+            .is_some_and(|mime| mime.starts_with("image/"))
+        {
+            if let Some(img) = thumbs.get(&att.id) {
+                bubble_body = bubble_body.child(
+                    el()
+                        .key(format!("att-thumb-{}", att.id))
+                        .size(56.0, 56.0)
+                        .radius(radius::ROW)
+                        .pixels_fit(img.pixels(), rune::SurfaceFit::Fill),
+                );
+            }
+        }
         let label = if att.size_bytes == 0 {
             att.filename.clone()
         } else {
@@ -187,7 +502,7 @@ fn user_row(m: &ChatMsg, content_w: f32, bubble_fill: rune::Color, bubble_ink: r
                 ),
         );
     }
-    row()
+    let bubble_row = row()
         .key(format!("row-{}", m.id))
         .w_full()
         .child(el().grow(1.0).min_w(0.0))
@@ -206,6 +521,66 @@ fn user_row(m: &ChatMsg, content_w: f32, bubble_fill: rune::Color, bubble_ink: r
                 .fill(bubble_fill)
                 .border(1.0, bubble_fill)
                 .child(bubble_body),
+        );
+    // Failed send (spec §6: problem and fix on one line, never a
+    // red-painted bubble): a danger-semantics line under the bubble
+    // plus the retry chip from the composer attachment pattern.
+    let Some(err) = &m.send_error else {
+        return bubble_row;
+    };
+    let err_text = if err.trim().is_empty() {
+        "bağlantı kurulamadı".to_string()
+    } else {
+        err.clone()
+    };
+    let line = format!("Gönderilmedi: {err_text} — tekrar göndermeyi deneyin.");
+    let retry_id = m.id.clone();
+    col()
+        .key(format!("send-failed-{id}", id = m.id))
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .child(bubble_row)
+        .child(
+            row()
+                .key(format!("send-error-{}", m.id))
+                .role("status")
+                .label(line.clone())
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .center_y()
+                .child(el().grow(1.0).min_w(0.0))
+                .child(
+                    text(line)
+                        .key(format!("send-error-text-{}", m.id))
+                        .font(ts::CAPTION)
+                        .color(theme.danger)
+                        .min_w(0.0)
+                        .wrap(),
+                )
+                .child(
+                    row()
+                        .key(format!("send-retry-{}", m.id))
+                        .role("button")
+                        .label("Tekrar gönder")
+                        .focusable(true)
+                        .h(hit::SM)
+                        .px(10.0)
+                        .radius(radius::ROW)
+                        .fill(theme.inset)
+                        .border(1.0, theme.separator)
+                        .hover(theme.hover_fill)
+                        .token_hover_motion(mot::hover(), mot::hover())
+                        .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                        .center_y()
+                        .on_press(move |st: &mut AppState| st.retry_failed_send(&retry_id))
+                        .child(
+                            text("Tekrar gönder")
+                                .font(ts::LABEL)
+                                .color(theme.danger),
+                        ),
+                ),
         )
 }
 
@@ -246,7 +621,28 @@ fn markdown_style(kit: &Kit, theme: &UiTheme) -> MarkdownStyle {
         .table_cell_padding(12.0, 7.0)
 }
 
+/// Whether `msg_id` is `bot_id`'s newest still-streaming row — the
+/// one row whose gutter avatar stays live. Scans from the tail for
+/// the first streaming message of the bot, so a finished row above
+/// it never takes the gutter (and an older streaming-flagged history
+/// row loses to the newer streaming row).
+pub(super) fn newest_streaming_is(s: &AppState, bot_id: &str, msg_id: &str) -> bool {
+    s.messages
+        .iter()
+        .rev()
+        .find(|x| x.bot_id == bot_id && x.streaming)
+        .is_some_and(|x| x.id == msg_id)
+}
+
 fn assistant_row(s: &AppState, kit: &Kit, theme: &UiTheme, m: &ChatMsg) -> El {
+    // Live-open thinking applies only to the bot's newest message: an
+    // older streaming-flagged row (history shapes) never self-opens.
+    let is_last_msg = s
+        .messages
+        .iter()
+        .rev()
+        .find(|x| x.bot_id == m.bot_id)
+        .is_some_and(|x| x.id == m.id);
     let mut body = col().key(format!("msg-body-{}", m.id)).grow(1.0).min_w(0.0).gap(6.0);
     // Segments render in arrival order: a thinking block (thinking text
     // with its following tool calls inside it), then text, then the next
@@ -297,6 +693,7 @@ fn assistant_row(s: &AppState, kit: &Kit, theme: &UiTheme, m: &ChatMsg) -> El {
                 tools: &tools,
                 tool_idx_of: &tool_idx_of,
                 is_last: i >= segs.len(),
+                is_last_msg,
             }));
         } else if let Some(tool) = regular_tool_of(&segs[i]) {
             let start = i;
@@ -313,14 +710,21 @@ fn assistant_row(s: &AppState, kit: &Kit, theme: &UiTheme, m: &ChatMsg) -> El {
                     None => break,
                 }
             }
+            let any_running = tools.iter().any(|(_, t)| !t.done);
+            let tools_title = if any_running {
+                format!("Çalışıyor · {} araç", tools.len())
+            } else {
+                format!("Araç çağrıları · {}", tools.len())
+            };
             let mut block = col()
                 .key(format!("tools-{}-{start}", m.id))
                 .w_full()
                 .min_w(0.0)
                 .gap(4.0)
                 .child(
-                    text(format!("Araç çağrıları · {}", tools.len()))
+                    text(tools_title.clone())
                         .key(format!("tools-label-{msg}-{start}", msg = m.id))
+                        .label(tools_title)
                         .font(ts::CAPTION)
                         .color(theme.text_secondary),
                 );
@@ -348,9 +752,10 @@ fn assistant_row(s: &AppState, kit: &Kit, theme: &UiTheme, m: &ChatMsg) -> El {
             i += 1;
         }
     }
-    // Reconcile a compat text that grew outside the segment helpers (the
-    // turn-error path still appends to the text field directly): render
-    // the extra suffix once at the end instead of losing it.
+    // Reconcile a compat text that grew outside the segment helpers:
+    // render the extra suffix once at the end instead of losing it.
+    // (Turn errors no longer grow `text` — they ride `send_error` and
+    // render as their own line below.)
     let seg_text_len: usize = segs
         .iter()
         .map(|seg| match seg {
@@ -386,19 +791,68 @@ fn assistant_row(s: &AppState, kit: &Kit, theme: &UiTheme, m: &ChatMsg) -> El {
     if m.streaming {
         let ident_fill = s.selected_bot_profile().map(|p| crate::bot_list::bot_identity_pair(p).0)
             .unwrap_or(theme.accent);
-        body = body.child(
-            row()
-                .gap(8.0)
-                .center_y()
-                .child(el().w(28.0).h(3.0).radius(radius::ROW).fill(ident_fill))
-                .child(text("yazıyor…").font(ts::CAPTION).color(theme.text_faint)),
-        );
+        // Sin-alpha pulse on the poll clock (working_dot pattern);
+        // avatar motion off pins the bar at a static alpha.
+        let alpha = if s.avatar_motion_off() {
+            0.8
+        } else {
+            (0.62 + 0.28 * (s.last_poll_secs * 2.856).sin()) as f32
+        };
+        let mut phase_row = row()
+            .key(format!("streaming-{}", m.id))
+            .gap(8.0)
+            .center_y()
+            .child(
+                el()
+                    .w(28.0)
+                    .h(3.0)
+                    .radius(radius::ROW)
+                    .fill(with_alpha(ident_fill, alpha.clamp(0.35, 0.95))),
+            )
+            .child(
+                text(streaming_phase_label(segs))
+                    .key(format!("streaming-label-{}", m.id))
+                    .font(ts::CAPTION)
+                    .color(theme.text_faint),
+            );
+        // The counter belongs to the stamp's bot only: a streaming row
+        // for another bot (or while this bot is not the busy one) never
+        // wears a foreign bot's elapsed time.
+        let elapsed = if s.is_bot_busy(&m.bot_id) {
+            s.busy_elapsed_secs(&m.bot_id)
+                .filter(|e| *e >= BUSY_VISIBLE_AFTER_SECS)
+        } else {
+            None
+        };
+        if let Some(elapsed) = elapsed {
+            phase_row = phase_row.child(
+                text(format_elapsed_secs(elapsed))
+                    .key(format!("streaming-elapsed-{}", m.id))
+                    .font(ts::CAPTION)
+                    .color(theme.text_faint),
+            );
+        }
+        body = body.child(phase_row);
     }
     if let Some(summary) = &m.summary {
         body = body.child(
             text(format!("✓ {summary}"))
+                .key(format!("msg-summary-{}", m.id))
                 .font(ts::LABEL)
                 .color(theme.success),
+        );
+    }
+    // Turn error (assistant rows only): its own danger-semantics line
+    // under the turn, problem and fix already on one line in the
+    // stored text (see ChatMsg::set_turn_error). Never merged into
+    // the answer text above.
+    if let Some(err) = &m.send_error {
+        body = body.child(
+            text(err.clone())
+                .key(format!("turn-error-{}", m.id))
+                .font(ts::CAPTION)
+                .color(theme.danger)
+                .wrap(),
         );
     }
     let mut r = row()
@@ -406,7 +860,13 @@ fn assistant_row(s: &AppState, kit: &Kit, theme: &UiTheme, m: &ChatMsg) -> El {
         .w_full()
         .gap(10.0);
     if let Some(p) = s.selected_bot_profile() {
-        r = r.child(avatar_slot(p, s, theme, 28.0));
+        // Gutter liveness is the newest *streaming* row of this bot:
+        // a finished row landing above it (history shape, replay)
+        // does not steal the live gutter, and finished rows render
+        // the still frame so history sits quiet while the live turn
+        // breathes in its own row.
+        let gutter_live = newest_streaming_is(s, &m.bot_id, &m.id);
+        r = r.child(avatar_slot(p, s, theme, 28.0, gutter_live));
     }
     r.child(body)
 }
@@ -476,6 +936,90 @@ pub(super) fn thinking_accessible(
     label
 }
 
+/// One-line hint naming the block's last running (else last) tool call:
+/// display name plus its cleaned target, truncated to one short tail so
+/// the collapsed header answers "ne yapıyor" without opening the block.
+fn last_tool_hint(t: &ToolLine) -> String {
+    let name = tool_display_name_for(t);
+    let target = clean_header_target(t);
+    let mut hint = name;
+    if !target.is_empty() {
+        let total = target.chars().count();
+        let shown: String = target.chars().take(32).collect();
+        hint.push(' ');
+        hint.push_str(&shown);
+        if total > 32 {
+            hint.push('…');
+        }
+    }
+    hint
+}
+
+/// thinking_label plus the last-tool hint (visible or accessible words).
+pub(super) fn thinking_label_with_last(
+    tool_count: usize,
+    any_running: bool,
+    error_count: usize,
+    open: bool,
+    last: Option<&ToolLine>,
+) -> String {
+    let mut label = thinking_label(tool_count, any_running, error_count, open);
+    if let Some(t) = last {
+        label.push_str(&format!(" · {}", last_tool_hint(t)));
+    }
+    label
+}
+
+/// thinking_accessible plus the same last-tool hint.
+pub(super) fn thinking_accessible_with_last(
+    tool_count: usize,
+    any_running: bool,
+    error_count: usize,
+    last: Option<&ToolLine>,
+) -> String {
+    let mut label = thinking_accessible(tool_count, any_running, error_count);
+    if let Some(t) = last {
+        label.push_str(&format!(", son iş: {}", last_tool_hint(t)));
+    }
+    label
+}
+
+/// Default-open tier of the thinking tri-state (the value
+/// `worked_block_open` falls back to): the trailing block of the
+/// streaming newest message opens live; with the
+/// `default_open_thinking` preference on, blocks of finished messages
+/// open by default too. A still-streaming message gains nothing from
+/// the preference — its trailing block already opens above and its
+/// earlier blocks keep the old closed default until the turn ends.
+/// Explicit user sets outrank this tier entirely (closed > open >
+/// default), so a hand-made close sticks with the preference on.
+pub(super) fn thinking_default_open(
+    streaming: bool,
+    is_last: bool,
+    is_last_msg: bool,
+    pref_open: bool,
+) -> bool {
+    (streaming && is_last && is_last_msg) || (!streaming && pref_open)
+}
+
+/// Phase word for the streaming row: an unfinished tool names itself,
+/// flowing text reads as writing, anything else is thinking. A running
+/// tool outranks trailing text (the tool is still the live activity).
+pub(super) fn streaming_phase_label(segs: &[MsgSegment]) -> String {
+    if let Some(t) = segs.iter().rev().find_map(|seg| match seg {
+        MsgSegment::Tool(t) if t.name != "thought" && !t.done => Some(t),
+        _ => None,
+    }) {
+        return format!("{} çalışıyor…", tool_display_name_for(t));
+    }
+    if let Some(MsgSegment::Text(t)) = segs.last() {
+        if !t.trim().is_empty() {
+            return "Yazıyor…".to_string();
+        }
+    }
+    "Düşünüyor…".to_string()
+}
+
 
 /// The worked-for line: duration only. The calls themselves render in
 /// place inside the assistant segments now, so this row no longer lists
@@ -485,7 +1029,9 @@ pub(super) fn worked_summary_label(secs: Option<u32>, any_running: bool) -> Stri
         "çalışıyor".to_string()
     } else {
         match secs {
-            Some(secs) => format!("{secs} sn çalıştı"),
+            // Same elapsed wording as the live counters: a finished
+            // hour-long turn reads "1 sa 2 dk çalıştı", not "3725 sn".
+            Some(secs) => format!("{} çalıştı", format_elapsed_secs(secs as f64)),
             None => "çalıştı".to_string(),
         }
     }
@@ -629,10 +1175,12 @@ fn legacy_segments(m: &ChatMsg) -> Vec<MsgSegment> {
 
 /// One thinking block: the Thinking segment plus the tool calls that
 /// follow it, indented inside. Collapsed it is the single summary header
-/// line; open it shows the reasoning text (secondary ink, wrapped) over
-/// the compact tool rows. Closing the block hides its tool calls too.
-/// The toggle reuses worked_open / toggle_worked with a "msg:seg" key,
-/// the same mechanism the old group header used.
+/// line (naming the last tool); open it shows the reasoning text
+/// (secondary ink, wrapped) over the compact tool rows. Closing the
+/// block hides its tool calls too. The toggle keys on "msg:seg" through
+/// the worked_open/worked_closed tri-state: a streaming newest message
+/// opens its trailing block live, a hand close sticks, and after the
+/// turn the user's explicit choice rules again.
 /// One thinking block's render inputs, bundled so the helper stays under
 /// clippy's argument limit without an allow (the segment data plus the two
 /// row-context values the body needs).
@@ -645,16 +1193,41 @@ struct ThinkingBlock<'a> {
     tools: &'a [(usize, &'a ToolLine)],
     tool_idx_of: &'a [usize],
     is_last: bool,
+    is_last_msg: bool,
 }
 
 fn thinking_block(b: ThinkingBlock<'_>) -> El {
-    let (s, theme, m, seg_idx, think_text, tools, tool_idx_of, is_last) = (
-        b.s, b.theme, b.m, b.seg_idx, b.think_text, b.tools, b.tool_idx_of, b.is_last,
+    let (s, theme, m, seg_idx, think_text, tools, tool_idx_of, is_last, is_last_msg) = (
+        b.s,
+        b.theme,
+        b.m,
+        b.seg_idx,
+        b.think_text,
+        b.tools,
+        b.tool_idx_of,
+        b.is_last,
+        b.is_last_msg,
     );
     let key = format!("{}:{}", m.id, seg_idx);
-    let open = s.worked_open.contains(&key);
+    // Default-open tier (see `thinking_default_open`): live trailing
+    // block, or any block of a finished message under the preference.
+    // The tri-state in AppState keeps a hand-made close (or open)
+    // sticky over this default either way.
+    let live_open = thinking_default_open(
+        m.streaming,
+        is_last,
+        is_last_msg,
+        s.rune_prefs.default_open_thinking,
+    );
+    let open = s.worked_block_open(&key, live_open);
     let any_running = tools.iter().any(|(_, t)| !t.done) || (m.streaming && is_last);
     let error_count = tools.iter().filter(|(_, t)| t.is_error).count();
+    let last_tool = tools
+        .iter()
+        .rev()
+        .find(|(_, t)| !t.done)
+        .map(|(_, t)| *t)
+        .or_else(|| tools.last().map(|(_, t)| *t));
     let mut out = col()
         .key(format!("thinking-block-{msg_id}-{seg_idx}", msg_id = m.id))
         .w_full()
@@ -664,7 +1237,12 @@ fn thinking_block(b: ThinkingBlock<'_>) -> El {
             row()
                 .key(format!("thinking-{msg_id}-{seg_idx}", msg_id = m.id))
                 .role("button")
-                .label(thinking_accessible(tools.len(), any_running, error_count))
+                .label(thinking_accessible_with_last(
+                    tools.len(),
+                    any_running,
+                    error_count,
+                    last_tool,
+                ))
                 .focusable(true)
                 .gap(8.0)
                 .h(hit::SM)
@@ -676,10 +1254,16 @@ fn thinking_block(b: ThinkingBlock<'_>) -> El {
                 .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
                 .on_press({
                     let key = key.clone();
-                    move |st: &mut AppState| st.toggle_worked(&key)
+                    move |st: &mut AppState| st.toggle_thinking_block(&key, live_open)
                 })
                 .child(
-                    text(thinking_label(tools.len(), any_running, error_count, open))
+                    text(thinking_label_with_last(
+                        tools.len(),
+                        any_running,
+                        error_count,
+                        open,
+                        last_tool,
+                    ))
                         .font(ts::CAPTION)
                         .color(theme.text_secondary),
                 ),

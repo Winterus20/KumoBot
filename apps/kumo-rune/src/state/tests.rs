@@ -720,7 +720,8 @@ fn header_probe_failure_rules() {
         s.stamp_provider_models_fetched("acp-opencode");
         s
     };
-    // Sent probe fails: menu closes with it.
+    // Sent probe fails: the probe is marked failed and the menu stays
+    // open on its failure line; retry re-arms it (the timeout pattern).
     let mut s = fixture();
     s.toggle_header_model_menu();
     s.select_header_model("acp-opencode", "oc-plain");
@@ -729,8 +730,25 @@ fn header_probe_failure_rules() {
         rail_id: Some("acp-opencode".to_string()),
         message: "boom".to_string(),
     });
-    assert!(!s.header_model_menu_open);
-    assert!(s.header_model_effort_probe.is_none());
+    assert!(s.header_model_menu_open, "a failed probe keeps the menu open");
+    assert_eq!(
+        s.header_model_effort_probe,
+        Some(("acp-opencode".to_string(), "oc-plain".to_string())),
+        "the failed probe is retained, not dropped"
+    );
+    assert!(
+        s.header_effort_probe_failed(),
+        "the probe is marked failed (clock at its sentinel)"
+    );
+    assert_eq!(
+        s.provider_errors.get("acp-opencode").map(String::as_str),
+        Some("boom"),
+        "the daemon error still lands on the rail"
+    );
+    assert!(s.retry_header_effort_probe(), "retry accepts a daemon-failed probe");
+    assert!(!s.header_effort_probe_failed(), "retry clears the failure state");
+    assert!(s.header_model_effort_probe_sent, "the retried load went out on the free rail");
+    assert!(s.header_model_menu_open, "retry keeps the menu open");
     // Deferred probe (prefetch held the rail): failure re-queues it.
     let mut s = fixture();
     s.provider_busy
@@ -1315,6 +1333,321 @@ fn send_failed_marks_message_and_retry_clears() {
     let msg = s.messages.iter().find(|m| m.id == "local-1").unwrap();
     assert_eq!(msg.send_error, None);
     assert_eq!(s.busy_bot.as_deref(), Some("bot-1"));
+}
+
+#[test]
+fn send_failed_without_matching_row_mints_row_and_drains_queue() {
+    let mut s = AppState::new();
+    s.load_demo();
+    s.messages.clear();
+    s.timeline.clear();
+    // One draft waits behind the busy bot-1 turn.
+    s.queue.push(QueuedDraft {
+        text: "sıradaki".to_string(),
+        attachments: Vec::new(),
+    });
+    s.busy_bot = Some("bot-1".to_string());
+    s.busy_turn = None;
+    s.busy_since = None;
+
+    // The failed content has no optimistic row to mark (history was
+    // replaced): a local row must be minted so the failure stays
+    // visible and retryable, and the freed bot drains the queue.
+    s.apply_client_event(ClientEvent::SendFailed {
+        bot_id: "bot-1".to_string(),
+        content: "kaybolan".to_string(),
+        attachment_ids: vec!["a1".to_string()],
+        error: "daemon kapalı".to_string(),
+    });
+    let failed_row = s
+        .messages
+        .iter()
+        .find(|m| m.text == "kaybolan")
+        .expect("minted visible row for the unmatched failure");
+    assert_eq!(failed_row.role, MessageRole::User);
+    assert_eq!(failed_row.send_error.as_deref(), Some("daemon kapalı"));
+    assert_eq!(s.failed_sends.len(), 1);
+    assert_eq!(s.failed_sends[0].message_id.as_deref(), Some(failed_row.id.as_str()));
+    assert_eq!(s.failed_sends[0].attachment_ids, vec!["a1".to_string()]);
+    // Drain parity: the queued draft was promoted and re-binds busy.
+    assert!(s.queue.is_empty(), "queue advanced after the failed send");
+    assert!(s.messages.iter().any(|m| m.text == "sıradaki"));
+    assert_eq!(s.busy_bot.as_deref(), Some("bot-1"));
+}
+
+#[test]
+fn orphan_failed_send_retries_by_index() {
+    let mut s = AppState::new();
+    s.load_demo();
+    s.failed_sends.push(FailedSend {
+        bot_id: "bot-1".to_string(),
+        content: "yetim".to_string(),
+        attachment_ids: Vec::new(),
+        error: "daemon kapalı".to_string(),
+        message_id: None,
+    });
+    s.retry_failed_send_at(0);
+    assert!(s.failed_sends.is_empty());
+    assert_eq!(s.busy_bot.as_deref(), Some("bot-1"));
+    // Out-of-range index is a no-op, never a panic.
+    s.retry_failed_send_at(9);
+    assert_eq!(s.busy_bot.as_deref(), Some("bot-1"));
+}
+
+#[test]
+fn pre_delta_turn_error_mints_assistant_error_row() {
+    let mut s = AppState::new();
+    s.load_demo();
+    s.messages.clear();
+    s.timeline.clear();
+    s.busy_bot = Some("bot-1".to_string());
+    s.busy_turn = Some("turn-err".to_string());
+    s.busy_since = None;
+
+    // No delta ever created a streaming row for turn-err: the error
+    // must still land on a visible assistant row.
+    s.apply_client_event(ClientEvent::Envelope(Box::new(EventEnvelope {
+        event_id: 7,
+        bot_id: Some("bot-1".to_string()),
+        kind: EventKind::TurnError {
+            turn_id: "turn-err".to_string(),
+            error: "sağlayıcı cevap vermedi".to_string(),
+        },
+        created_at: String::new(),
+    })));
+    let m = s
+        .messages
+        .iter()
+        .find(|m| m.turn_id.as_deref() == Some("turn-err"))
+        .expect("turn error row minted before the first token");
+    assert_eq!(m.role, MessageRole::Assistant);
+    assert!(!m.streaming);
+    assert!(m.text.is_empty(), "error is not pasted into the answer text");
+    let err = m.send_error.as_deref().expect("turn error recorded");
+    assert!(err.contains("sağlayıcı cevap vermedi"), "problem on the line: {err}");
+    assert!(err.contains("tekrar göndermeyi deneyin"), "fix on the same line: {err}");
+    assert_eq!(s.busy_bot, None, "terminal error cleared the busy triple");
+
+    // Whitespace-only error -> generic Turkish sentence.
+    let mut s = AppState::new();
+    s.load_demo();
+    s.messages.clear();
+    s.apply_client_event(ClientEvent::Envelope(Box::new(EventEnvelope {
+        event_id: 8,
+        bot_id: Some("bot-1".to_string()),
+        kind: EventKind::TurnError {
+            turn_id: "turn-blank".to_string(),
+            error: "   ".to_string(),
+        },
+        created_at: String::new(),
+    })));
+    let m = s
+        .messages
+        .iter()
+        .find(|m| m.turn_id.as_deref() == Some("turn-blank"))
+        .expect("blank-error row minted");
+    assert_eq!(
+        m.send_error.as_deref(),
+        Some("Yanıt alınamadı — tekrar göndermeyi deneyin.")
+    );
+}
+
+#[test]
+fn empty_turn_completed_notes_empty_response() {
+    // Live path, nothing streamed at all.
+    let mut s = AppState::new();
+    s.load_demo();
+    s.messages.clear();
+    s.timeline.clear();
+    s.apply_turn_completed("bot-1", "turn-empty", "", None, None);
+    let m = s
+        .messages
+        .iter()
+        .find(|m| m.turn_id.as_deref() == Some("turn-empty"))
+        .expect("empty completion row");
+    assert_eq!(m.text, "(boş yanıt)");
+    assert_eq!(m.segments, vec![MsgSegment::Text("(boş yanıt)".to_string())]);
+    assert!(!m.streaming);
+
+    // Tools-only turn: the note lands after the tool segments.
+    let mut s = AppState::new();
+    s.load_demo();
+    s.messages.clear();
+    s.apply_tool_start("bot-1", "turn-tools", "webfetch", "https://ornek.test");
+    s.apply_turn_completed("bot-1", "turn-tools", "", None, None);
+    let m = s
+        .messages
+        .iter()
+        .find(|m| m.turn_id.as_deref() == Some("turn-tools"))
+        .expect("tools-only completion row");
+    assert_eq!(m.text, "(boş yanıt)");
+    assert_eq!(m.tools.len(), 1);
+    assert_eq!(m.tools[0].name, "webfetch");
+
+    // Streamed text survives an empty final (no note appended).
+    let mut s = AppState::new();
+    s.load_demo();
+    s.messages.clear();
+    s.apply_text_delta("bot-1", "turn-live", "merhaba");
+    s.apply_turn_completed("bot-1", "turn-live", "", None, None);
+    let m = s
+        .messages
+        .iter()
+        .find(|m| m.turn_id.as_deref() == Some("turn-live"))
+        .expect("live completion row");
+    assert_eq!(m.text, "merhaba");
+
+    // DTO path (no live row): the stored empty completion gets the
+    // same note.
+    let mut s = AppState::new();
+    s.load_demo();
+    s.messages.clear();
+    s.timeline.clear();
+    s.apply_envelope(EventEnvelope {
+        event_id: 11,
+        bot_id: Some("bot-1".to_string()),
+        kind: EventKind::TurnCompleted {
+            turn_id: "turn-dto".to_string(),
+            message: MessageDto {
+                id: "m-dto".to_string(),
+                bot_id: "bot-1".to_string(),
+                role: MessageRole::Assistant,
+                content_text: String::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                token_count: 0,
+                is_pruned: false,
+                raw_artifact_path: None,
+                attachments: Vec::new(),
+                created_at: "2026-12-12T10:00:00".to_string(),
+            },
+        },
+        created_at: String::new(),
+    });
+    let m = s.messages.iter().find(|m| m.id == "m-dto").expect("dto row");
+    assert_eq!(m.text, "(boş yanıt)");
+}
+
+#[test]
+fn failed_decide_rolls_back_pending_and_snapshot_restores_live() {
+    let mut s = avatar_test_state();
+    s.last_poll_secs = 50.0;
+    push_test_approval(&mut s, "a1", "bot-1", ApprovalStatus::Pending);
+    s.decide_approval("a1", ApprovalDecision::Deny, true);
+    assert_eq!(s.approvals[0].status, ApprovalStatus::Denied);
+    assert!(s.approval_mode_auto, "always flipped the mode optimistically");
+    assert!(s.avatar_blocked_until.contains_key("bot-1"));
+
+    // The decide call fails (generic Failed at this layer): the card
+    // returns to Pending, the mode flip and Blocked stamp revert,
+    // and the failure message stays visible.
+    s.apply_client_event(ClientEvent::Failed("onay kaydedilemedi".to_string()));
+    assert_eq!(s.approvals[0].status, ApprovalStatus::Pending);
+    assert!(s.approvals[0].decided_at.is_none());
+    assert!(s.approvals[0].decided_by.is_none());
+    assert!(!s.approval_mode_auto, "pre-flip mode restored");
+    assert!(!s.avatar_blocked_until.contains_key("bot-1"));
+    assert_eq!(s.connection, ConnectionStatus::Offline);
+    assert!(
+        s.bench_note
+            .as_deref()
+            .is_some_and(|n| n.contains("onay kaydedilemedi")),
+        "failure message visible, not discarded: {:?}",
+        s.bench_note
+    );
+
+    // A successful snapshot proves the transport again: Live returns
+    // without a WsStatus transition and the Hata note clears.
+    s.apply_client_event(ClientEvent::BotsLoaded(vec![demo_bot(
+        "bot-1",
+        "Alpha",
+        true,
+    )]));
+    assert_eq!(s.connection, ConnectionStatus::Live);
+    assert!(s.bench_note.is_none());
+}
+
+#[test]
+fn confirmed_approval_survives_generic_failure() {
+    let mut s = avatar_test_state();
+    push_test_approval(&mut s, "a1", "bot-1", ApprovalStatus::Pending);
+    s.decide_approval("a1", ApprovalDecision::Approve, false);
+    // Server confirms: the pending marker is gone from here on.
+    let mut resolved = s.approvals[0].clone();
+    resolved.status = ApprovalStatus::Approved;
+    s.apply_approval(resolved);
+    s.apply_client_event(ClientEvent::Failed("ağ hatası".to_string()));
+    assert_eq!(s.approvals[0].status, ApprovalStatus::Approved);
+}
+
+#[test]
+fn turn_model_resolved_notes_substitution_and_survives_completion() {
+    let resolved_env = |turn_id: &str, requested: &str, resolved: &str| {
+        ClientEvent::Envelope(Box::new(EventEnvelope {
+            event_id: 21,
+            bot_id: Some("bot-1".to_string()),
+            kind: EventKind::TurnModelResolved {
+                turn_id: turn_id.to_string(),
+                requested_model: requested.to_string(),
+                resolved_model: resolved.to_string(),
+            },
+            created_at: String::new(),
+        }))
+    };
+
+    // Substitution on a live streaming row: note lands on the row…
+    let mut s = AppState::new();
+    s.load_demo();
+    s.messages.clear();
+    s.timeline.clear();
+    s.apply_text_delta("bot-1", "turn-m", "merhaba");
+    s.apply_client_event(resolved_env("turn-m", "gpt-secilmis", "gpt-gercek"));
+    let m = s
+        .messages
+        .iter()
+        .find(|m| m.turn_id.as_deref() == Some("turn-m"))
+        .expect("streaming row");
+    assert_eq!(
+        m.summary.as_deref(),
+        Some("Seçilen gpt-secilmis yerine gpt-gercek kullanıldı")
+    );
+    // …and its own TurnCompleted (summary: None) must not wipe it.
+    s.apply_turn_completed("bot-1", "turn-m", "merhaba", None, None);
+    let m = s
+        .messages
+        .iter()
+        .find(|m| m.turn_id.as_deref() == Some("turn-m"))
+        .expect("completed row");
+    assert_eq!(
+        m.summary.as_deref(),
+        Some("Seçilen gpt-secilmis yerine gpt-gercek kullanıldı")
+    );
+
+    // Opaque `auto` selection resolving before any delta: the row is
+    // minted for the note and the wording names the resolution.
+    let mut s = AppState::new();
+    s.load_demo();
+    s.messages.clear();
+    s.apply_client_event(resolved_env("turn-auto", "auto", "claude-x"));
+    let m = s
+        .messages
+        .iter()
+        .find(|m| m.turn_id.as_deref() == Some("turn-auto"))
+        .expect("row minted for the auto-resolution note");
+    assert_eq!(
+        m.summary.as_deref(),
+        Some("Otomatik seçim claude-x modeline çözümlendi")
+    );
+
+    // Pinned model resolving to itself: no note, no minted row.
+    let mut s = AppState::new();
+    s.load_demo();
+    s.messages.clear();
+    s.apply_client_event(resolved_env("turn-same", "gpt-x", "gpt-x"));
+    assert!(
+        s.messages.iter().all(|m| m.turn_id.as_deref() != Some("turn-same")),
+        "self-resolution must not mint a row"
+    );
 }
 
 #[test]

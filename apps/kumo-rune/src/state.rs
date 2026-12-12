@@ -54,16 +54,20 @@ mod types;
 mod tests;
 
 pub use helpers::{
-    avatar_done_pulse, day_label, fold_tr, model_capability_label, model_capability_suffix,
-    model_context_label, model_context_suffix, model_price_label, model_price_suffix,
-    model_search_matches, panel_form_key, pose_changed, time_label,
+    avatar_done_pulse, day_label, fold_tr, human_model_label, human_model_name,
+    model_capability_label, model_capability_suffix, model_context_label, model_context_suffix,
+    model_price_label, model_price_suffix, model_row_meta, model_row_primary,
+    model_search_matches, model_search_matches_folded, normalized_search_text, panel_form_key,
+    pose_changed, time_label,
 };
+pub use header::{PickerRow, PickerStateKind};
 pub use types::{
     BotContextMenu, BotCreateState, BotEditState, ChatMsg, ClientEvent, ConnectionStatus,
     DraftAttachStatus, DraftAttachment, DraftSource, FailedSend, HeaderEffort,
     HeaderModelGroup, HeaderRailEntry, MsgSegment, PaletteAction, PaletteItem,
     PluginLogLevelFilter,
-    ProviderInstallJobView, ProviderViewFilter, QueuedDraft, RailTab, ThemePref, TimelineItem,
+    ProviderInstallJobView, ProviderViewFilter, ProvidersStatusFilter, QueuedDraft, RailTab,
+    ThemePref, TimelineItem,
     ToolLine, UiCommand,
 };
 // Private helpers shared by the impl submodules (via their `super::*` glob).
@@ -71,6 +75,90 @@ use helpers::{
     collect_form_defaults, demo_bot, demo_panel, dto_to_msg, now_hhmm, now_stamp,
     thought_summary,
 };
+
+/// Locally persisted Rune behaviour/display prefs (native:
+/// cursor_dir/rune-prefs.json next to the avatar-motion pref; wasm
+/// keeps them in-session). Wave-2B binds the timeline/tick/composer
+/// readers to these fields; this wave owns the fields + persistence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunePrefs {
+    pub default_open_thinking: bool, // default false
+    pub default_open_approval: bool, // default false
+    pub avatar_gaze_enabled: bool, // default true
+    pub chat_stick_bottom: bool, // default true
+    pub send_shortcut_ctrl_enter: bool, // default false (Enter sends)
+}
+
+impl Default for RunePrefs {
+    fn default() -> Self {
+        Self {
+            default_open_thinking: false,
+            default_open_approval: false,
+            avatar_gaze_enabled: true,
+            chat_stick_bottom: true,
+            send_shortcut_ctrl_enter: false,
+        }
+    }
+}
+
+/// Settings screen left-nav section (default Appearance). The
+/// Providers section keeps its card behaviour: it pushes the
+/// full-screen providers screen instead of an inline pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsSection {
+    #[default]
+    Appearance,
+    Shortcuts,
+    Providers,
+    Connection,
+    Mcp,
+    Vault,
+    Archive,
+}
+
+impl SettingsSection {
+    pub const ALL: [SettingsSection; 7] = [
+        SettingsSection::Appearance,
+        SettingsSection::Shortcuts,
+        SettingsSection::Providers,
+        SettingsSection::Connection,
+        SettingsSection::Mcp,
+        SettingsSection::Vault,
+        SettingsSection::Archive,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Görünüm",
+            Self::Shortcuts => "Kısayollar",
+            Self::Providers => "Sağlayıcılar",
+            Self::Connection => "Bağlantı",
+            Self::Mcp => "MCP",
+            Self::Vault => "Vault",
+            Self::Archive => "Arşiv",
+        }
+    }
+
+    /// Stable ASCII key for element keys (`settings-nav-<key>`).
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Appearance => "gorunum",
+            Self::Shortcuts => "kisayollar",
+            Self::Providers => "saglayicilar",
+            Self::Connection => "baglanti",
+            Self::Mcp => "mcp",
+            Self::Vault => "vault",
+            Self::Archive => "arsiv",
+        }
+    }
+}
+
+/// Last-persisted rune-prefs snapshot, in file order:
+/// (prefs, theme_pref, base_url, right_panel_width, sidebar_width,
+/// approval_mode_auto). The poll tick rewrites the file only when
+/// the live snapshot differs (and no panel drag is in flight), so
+/// drag-end / keyboard-step / composer-toggle writes land once.
+type RunePrefsSnapshot = (RunePrefs, ThemePref, String, f32, f32, bool);
 
 pub struct AppState {
     pub bots: Vec<BotProfile>,
@@ -103,8 +191,26 @@ pub struct AppState {
     pub preview_stamp: (usize, String, usize),
     pub busy_bot: Option<String>,
     pub busy_turn: Option<String>,
+    /// Busy-turn stamp keyed by bot: `(bot_id, turn_id, poll-clock
+    /// seconds)` (`last_poll_secs` basis, wasm-safe — never `Instant`)
+    /// when that bot's current turn started. `turn_id` is None between
+    /// send/drain and the first envelope that names the turn; a later
+    /// `TurnStarted`/delta for the same bot adopts that turn into the
+    /// stamp without moving the start second. Stamped on send /
+    /// `TurnStarted` / queue drain, cleared on complete/cancel/error —
+    /// each path only ever touches the stamp its own bot (and, once
+    /// bound, its own turn) owns: a second bot, or a second turn on the
+    /// same bot, restamps for itself, and one bot's (or turn's)
+    /// completion never feeds or clears another's clock. Drives the
+    /// presence row's elapsed label and the `worked_secs` fed into
+    /// turn completion.
+    pub busy_since: Option<(String, Option<String>, f64)>,
     pub approval_mode_auto: bool,
     pub worked_open: HashSet<String>,
+    /// Thinking blocks the user closed by hand while their turn was
+    /// still streaming (live-open would otherwise reopen them every
+    /// frame). Tri-state with `worked_open`: closed > open > live.
+    pub worked_closed: HashSet<String>,
     pub approval_details_open: HashSet<String>,
     pub clear_confirm_bot: Option<String>,
     /// Bot-row context menu (right-click on a bot row): bot + window-space
@@ -149,6 +255,21 @@ pub struct AppState {
     header_prefs_path: Option<PathBuf>,
     pub header_model_edit: TextEdit,
     pub header_model_query: String,
+    /// Debounced search text: typed into the menu search field, it
+    /// becomes the applied query only after ~200 ms of poll time with no
+    /// further keystroke (header_effective_model_query in state/header.rs).
+    pub header_model_pending_query: Option<String>,
+    /// Poll-clock seconds (`last_poll_secs` basis) when the pending
+    /// query was last written by the search field's on_change.
+    pub header_model_pending_since_poll: f64,
+    /// Cached header-model projection (groups, rail, counts, flat rows,
+    /// pinned set) built once per content change instead of per call.
+    /// RefCell because the view path borrows `&AppState`: one projection
+    /// serves the whole frame. Keyed by a content stamp (HeaderProjectionKey).
+    pub header_projection: std::cell::RefCell<Option<(u64, std::sync::Arc<header::HeaderProjection>)>>,
+    /// Version of the cached projection (timeline_version pattern),
+    /// bumped on every rebuild and mirrored here by mutating header calls.
+    pub header_projection_version: u64,
     /// Per-provider-entry allowlist of model ids shown in the header
     /// model menu. No record for an entry means all its live models
     /// show. Persisted to header-menu-models.json (native only).
@@ -166,7 +287,8 @@ pub struct AppState {
     /// Side-slot width of the chat right panel (pt), as the user left it with
     /// the panel's left-edge grip (`chat::right_panel`). Kept unclamped here:
     /// `chat::panel_width` clamps it to the drag limits and to the room the
-    /// chat column can spare at the current window size.
+    /// chat column can spare at the current window size. Persisted to
+    /// rune-prefs.json when the drag ends (poll snapshot check).
     pub right_panel_width: f32,
     /// True while the panel grip is held: the chat row drops its layout spring
     /// for the duration, otherwise every frame of the drag would be sprung and
@@ -177,7 +299,8 @@ pub struct AppState {
     /// the 260pt threshold expanded at the exact dragged width
     /// (selected-bot card + bot rows + search field), 80..480 while
     /// dragging. Kept unclamped here; `rail::sidebar_width` clamps
-    /// and `rail::snap_sidebar_width` snaps on release. Session-only,
+    /// and `rail::snap_sidebar_width` snaps on release. Persisted to
+    /// rune-prefs.json when the drag ends (poll snapshot check),
     /// like the right panel width.
     pub sidebar_width: f32,
     /// True while the rail grip is held: the root row drops its layout
@@ -266,15 +389,34 @@ pub struct AppState {
     /// on the poll thread, read immutably by slot rendering.
     pub photo_cache: Option<rune::ImageCache>,
     pub photo_images: HashMap<String, (usize, rune::Image)>,
+    /// Decoded thumbnails for image attachments, keyed by attachment id
+    /// (the upload id that becomes `AttachmentDto::id`); filled at send
+    /// time from the draft source bytes. Misses (server-loaded history,
+    /// undecodable files) fall back to the name+size label in the row.
+    pub attachment_thumbs: HashMap<String, rune::Image>,
     pub appearance_saving: bool,
     pub appearance_error: Option<String>,
     pub appearance_saved_note: Option<String>,
-    // Settings screen (task-26, D16): theme/mobile/compaction prefs are
-    // session-local; avatar_motion_enabled below persists natively.
+    // Settings screen (task-26, D16): theme_pref and the rune_prefs
+    // behaviour switches persist natively to cursor_dir/rune-prefs.json
+    // (loaded once by ensure_rune_prefs_loaded in poll, the
+    // avatar-motion pattern; wasm keeps them in-session).
+    // avatar_motion_enabled below persists the same way.
     // Daemon/MCP/Vault data lands via the ClientEvent settings variants.
     pub theme_pref: ThemePref,
-    pub mobile_preview: bool,
-    pub show_compaction: bool,
+    pub rune_prefs: RunePrefs,
+    pub rune_prefs_loaded: bool,
+    rune_prefs_path: Option<PathBuf>,
+    rune_prefs_saved: Option<RunePrefsSnapshot>,
+    /// Left-nav section of the Settings screen (default Görünüm).
+    pub settings_section: SettingsSection,
+    /// Narrow (<600pt) nav drawer: the section list collapses behind
+    /// the header "Bölümler" toggle instead of the wide side column.
+    pub settings_nav_open: bool,
+    /// Settings search buffer + landed query (same edit/on_change
+    /// pattern as the bot search; Escape is not bound here).
+    pub settings_search_edit: TextEdit,
+    pub settings_search_query: String,
     /// Avatar motion on/off (Settings > Appearance). Default on; persisted
     /// natively to cursor_dir/avatar-motion-prefs.json (the header-prefs
     /// pattern; wasm keeps it in-session), so `false` survives restarts.
@@ -294,6 +436,10 @@ pub struct AppState {
     pub mcp_loading: bool,
     pub mcp_expanded: HashSet<String>,
     pub vault_name_edit: TextEdit,
+    /// Vault list name-search buffer + landed query (filters
+    /// vault_keys by key name / provider hint in settings/vault.rs).
+    pub vault_query_edit: TextEdit,
+    pub vault_query: String,
     pub vault_secret_edit: TextEdit,
     pub vault_secret_visible: bool,
     pub vault_keys: Vec<VaultKeyEntry>,
@@ -314,6 +460,20 @@ pub struct AppState {
     pub providers_loading: bool,
     pub providers_loaded: bool,
     pub providers_error: Option<String>,
+    /// Providers-screen search buffer + landed query (same edit/on_change
+    /// pattern as the per-card model search; Escape clears).
+    pub providers_query_edit: TextEdit,
+    pub providers_query: String,
+    /// Rail status chips (Tümü/Hazır/Adım bekliyor).
+    pub providers_status_filter: ProvidersStatusFilter,
+    /// Selected rail entry id; None until the user picks one, so the
+    /// render-time default rule (in-progress first, else first ready)
+    /// keeps applying across catalog refreshes.
+    pub providers_selected: Option<String>,
+    /// Install jobs whose live output tail is unfolded (default folded).
+    pub providers_install_output_open: HashSet<String>,
+    /// Rail whose sign-out awaits the two-step confirmation row.
+    pub provider_logout_confirm: Option<String>,
     pub provider_busy: HashMap<String, &'static str>,
     pub provider_errors: HashMap<String, String>,
     pub provider_test_results: HashMap<String, ProviderTestResponse>,

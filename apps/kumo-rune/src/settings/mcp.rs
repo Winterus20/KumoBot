@@ -112,33 +112,36 @@ fn mcp_row(server: &McpServerSummary, s: &AppState, theme: &UiTheme) -> El {
 }
 
 pub(super) fn mcp_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
-    let mut out = card("settings-mcp", theme).child(
-        row()
-            .key("mcp-header-row")
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(col().grow(1.0).child(section_header(
-                "MCP sunucuları",
-                "Stdio JSON-RPC 2.0 · tools/list ile keşfedilen araçlar.",
-                theme,
-            )))
-            .child(
-                Button::new("Yenile")
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(|st: &mut AppState| {
-                        st.mcp_loading = true;
-                        st.send_command(UiCommand::LoadMcpServers);
-                    })
-                    .build(kit),
-            ),
-    );
+    let mut out = card("settings-mcp", theme)
+        .child(
+            row()
+                .key("mcp-header-row")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(col().grow(1.0).child(section_header_with_icon(
+                    &icons::PLUGINS,
+                    "MCP sunucuları",
+                    "Stdio JSON-RPC 2.0 · tools/list ile keşfedilen araçlar.",
+                    theme,
+                )))
+                .child(
+                    Button::new("Yenile")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|st: &mut AppState| {
+                            st.mcp_loading = true;
+                            st.send_command(UiCommand::LoadMcpServers);
+                        })
+                        .build(kit),
+                ),
+        )
+        .child(card_divider("settings-mcp-divider", theme));
     if s.mcp_loading && s.mcp_servers.is_empty() {
-        out = out.child(
-            text("MCP sunucuları yükleniyor…")
-                .font(ts::LABEL)
-                .color(theme.text_secondary),
-        );
+        out = out.child(empty_note(
+            "mcp-loading-note",
+            "MCP sunucuları yükleniyor…",
+            theme,
+        ));
     }
     if let Some(e) = &s.mcp_error {
         out = out.child(
@@ -149,11 +152,11 @@ pub(super) fn mcp_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         );
     }
     if !s.mcp_loading && s.mcp_error.is_none() && s.mcp_servers.is_empty() {
-        out = out.child(
-            text("Kayıtlı MCP sunucusu yok.")
-                .font(ts::LABEL)
-                .color(theme.text_secondary),
-        );
+        out = out.child(empty_note(
+            "mcp-empty-note",
+            "Kayıtlı MCP sunucusu yok.",
+            theme,
+        ));
     }
     for server in &s.mcp_servers {
         out = out.child(mcp_row(server, s, theme));

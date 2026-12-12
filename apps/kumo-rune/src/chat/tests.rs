@@ -6,11 +6,14 @@
 
 use super::*;
 use super::timeline::{
-    mono_preview, synthetic_status_text, synthetic_summary, thinking_accessible, thinking_label,
-    tool_display_name, tool_display_name_for, tool_status_word, worked_summary_label,
+    format_elapsed_secs, mono_preview, newest_streaming_is, streaming_phase_label,
+    synthetic_status_text, synthetic_summary, thinking_accessible,
+    thinking_accessible_with_last, thinking_default_open, thinking_label,
+    thinking_label_with_last, timeline_scroll_spec, tool_display_name,
+    tool_display_name_for, tool_status_word, worked_summary_label,
 };
-use crate::state::{MsgSegment, ToolLine};
-use rune::{Cx, ElementInfo, Env, Key, KeyEvent, Mods, Runtime};
+use crate::state::{FailedSend, MsgSegment, ToolLine};
+use rune::{Cx, ElementInfo, Env, Key, KeyEvent, Mods, Runtime, ScrollSpec};
 
 /// The real chat column laid out on its own. Deliberately not the app's
 /// `view`: that one writes the process-global reduced-motion note
@@ -414,6 +417,62 @@ fn tool_status_thinking_and_worked_words() {
         }),
         "Araç çağrısı"
     );
+    // Collapsed-header last-tool hint: running call names itself + target.
+    let running_read = ToolLine {
+        name: "read".to_string(),
+        target: "rapor.txt".to_string(),
+        output: String::new(),
+        is_error: false,
+        done: false,
+    };
+    assert_eq!(
+        thinking_label_with_last(2, true, 0, false, Some(&running_read)),
+        "▸ Çalışıyor · 2 araç · read rapor.txt"
+    );
+    assert_eq!(
+        thinking_accessible_with_last(2, true, 0, Some(&running_read)),
+        "Çalışıyor, 2 araç çağrısı, son iş: read rapor.txt"
+    );
+    assert_eq!(
+        thinking_label_with_last(2, true, 0, false, None),
+        "▸ Çalışıyor · 2 araç"
+    );
+    // Elapsed wording for the presence/streaming counters, edges
+    // locked: sub-second truncates, minute/hour boundaries roll over,
+    // and a negative reading clamps to zero instead of wrapping.
+    assert_eq!(format_elapsed_secs(0.0), "0 sn");
+    assert_eq!(format_elapsed_secs(12.0), "12 sn");
+    assert_eq!(format_elapsed_secs(59.9), "59 sn");
+    assert_eq!(format_elapsed_secs(60.0), "1 dk 0 sn");
+    assert_eq!(format_elapsed_secs(64.0), "1 dk 4 sn");
+    assert_eq!(format_elapsed_secs(3599.0), "59 dk 59 sn");
+    assert_eq!(format_elapsed_secs(3600.0), "1 sa 0 dk");
+    assert_eq!(format_elapsed_secs(3725.0), "1 sa 2 dk");
+    assert_eq!(format_elapsed_secs(-5.0), "0 sn");
+    // The finished-turn label speaks the same elapsed wording.
+    assert_eq!(worked_summary_label(Some(3725), false), "1 sa 2 dk çalıştı");
+    assert_eq!(worked_summary_label(Some(12), false), "12 sn çalıştı");
+    // Streaming phase words: running tool > flowing text > thinking.
+    assert_eq!(
+        streaming_phase_label(&[MsgSegment::Text("merhaba".to_string())]),
+        "Yazıyor…"
+    );
+    assert_eq!(
+        streaming_phase_label(&[MsgSegment::Tool(running_read.clone())]),
+        "read çalışıyor…"
+    );
+    assert_eq!(
+        streaming_phase_label(&[
+            MsgSegment::Text("metin".to_string()),
+            MsgSegment::Tool(running_read),
+        ]),
+        "read çalışıyor…"
+    );
+    assert_eq!(
+        streaming_phase_label(&[MsgSegment::Thinking("hmm".to_string())]),
+        "Düşünüyor…"
+    );
+    assert_eq!(streaming_phase_label(&[]), "Düşünüyor…");
 }
 
 /// The demo turn m2 carries one finished shell call (target = the
@@ -1140,4 +1199,1569 @@ fn human_model_label_speaks_human() {
         "Anthropic · Claude Sonnet 4 5"
     );
     assert_eq!(human_model_label(""), "");
+}
+
+/// Send stamps the poll-clock busy start; `TurnStarted` keeps it;
+/// completion on the live envelope path feeds `worked_secs` from it
+/// and clears the stamp (cancel clears it too).
+#[test]
+fn busy_stamp_sets_on_send_and_feeds_worked_secs_on_completion() {
+    let mut s = AppState::new();
+    s.load_demo();
+    // Demo opens with bot-1 busy; clear it so the send goes out instead of queueing.
+    s.busy_bot = None;
+    s.last_poll_secs = 100.0;
+    s.draft.text = "selam".to_string();
+    s.send_or_queue_draft();
+    assert_eq!(
+        s.busy_since,
+        Some(("bot-1".to_string(), None, 100.0)),
+        "send stamps anonymously until a turn binds"
+    );
+    assert!(s.is_bot_busy("bot-1"));
+
+    s.last_poll_secs = 112.0;
+    assert_eq!(s.busy_elapsed_secs("bot-1"), Some(12.0));
+    assert_eq!(
+        s.busy_elapsed_secs("bot-2"),
+        None,
+        "another bot never reads bot-1's clock"
+    );
+    s.apply_client_event(crate::state::ClientEvent::TurnStarted {
+        bot_id: "bot-1".to_string(),
+        turn_id: "turn-9".to_string(),
+    });
+    assert_eq!(
+        s.busy_since,
+        Some(("bot-1".to_string(), Some("turn-9".to_string()), 100.0)),
+        "send stamp survives TurnStarted (turn adopted, start kept)"
+    );
+
+    s.apply_text_delta("bot-1", "turn-9", "merhaba");
+    s.apply_envelope(kumo_proto::EventEnvelope {
+        event_id: 9,
+        bot_id: Some("bot-1".to_string()),
+        kind: kumo_proto::EventKind::TurnCompleted {
+            turn_id: "turn-9".to_string(),
+            message: kumo_proto::MessageDto {
+                id: "m9".to_string(),
+                bot_id: "bot-1".to_string(),
+                role: kumo_proto::MessageRole::Assistant,
+                content_text: "merhaba".to_string(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                token_count: 0,
+                is_pruned: false,
+                raw_artifact_path: None,
+                attachments: Vec::new(),
+                created_at: "2026-12-12T10:00:00".to_string(),
+            },
+        },
+        created_at: String::new(),
+    });
+    let m = s
+        .messages
+        .iter()
+        .find(|m| m.turn_id.as_deref() == Some("turn-9"))
+        .expect("completed streaming message");
+    assert_eq!(m.worked_secs, Some(12), "live completion feeds worked_secs");
+    assert_eq!(s.busy_since, None, "completion clears the stamp");
+    assert!(!s.is_bot_busy("bot-1"));
+
+    // Cancel path clears the stamp as well.
+    s.last_poll_secs = 200.0;
+    s.apply_client_event(crate::state::ClientEvent::TurnStarted {
+        bot_id: "bot-1".to_string(),
+        turn_id: "turn-10".to_string(),
+    });
+    assert_eq!(
+        s.busy_since,
+        Some(("bot-1".to_string(), Some("turn-10".to_string()), 200.0))
+    );
+    s.apply_turn_cancelled("bot-1", "turn-10");
+    assert_eq!(s.busy_since, None, "cancel clears the stamp");
+}
+
+/// Phase-0 presence: busy with no streaming row shows the presence row
+/// (elapsed counter only past the 5 s threshold) and the header working
+/// word; once text streams the presence row gives way to the streaming
+/// phase row.
+#[test]
+fn presence_row_shows_while_busy_without_streaming_then_streaming_phase() {
+    let mut rt = Runtime::new(AppState::new(), chat_view, (1280.0, 1200.0), Env::new(true, 1.0));
+    rt.frame(1.0 / 60.0);
+    rt.update(|s: &mut AppState, _tx| {
+        s.load_demo();
+        // Demo carries a streaming row for bot-1; presence only shows
+        // in the phase-0 gap, so start from no messages at all.
+        s.messages.clear();
+        s.timeline.clear();
+        s.last_poll_secs = 100.0;
+        s.busy_bot = Some("bot-1".to_string());
+        s.busy_since = Some(("bot-1".to_string(), None, 98.0));
+    });
+    for _ in 0..30 {
+        tick(&mut rt);
+    }
+    find(&rt, "turn-presence");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Düşünüyor…")),
+        "presence phase word rendered"
+    );
+    assert!(
+        !exists(&rt, "turn-presence-elapsed"),
+        "elapsed counter hidden before the 5 s threshold"
+    );
+    find(&rt, "header-bot-working");
+
+    // Past the threshold the honest counter appears beside the phase.
+    rt.update(|s: &mut AppState, _tx| s.last_poll_secs = 112.0);
+    tick(&mut rt);
+    let elapsed = find(&rt, "turn-presence-elapsed");
+    assert_eq!(elapsed.text.as_deref(), Some("14 sn"));
+
+    // First delta: presence leaves, the streaming phase row answers.
+    rt.update(|s: &mut AppState, _tx| {
+        s.apply_text_delta("bot-1", "turn-live", "parça");
+    });
+    for _ in 0..30 {
+        tick(&mut rt);
+    }
+    assert!(
+        !exists(&rt, "turn-presence"),
+        "presence row must yield to the streaming row"
+    );
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Yazıyor…")),
+        "streaming phase word rendered"
+    );
+}
+
+/// Failed send: the user bubble carries a danger error line under it
+/// (problem + fix on one line) and a "Tekrar gönder" chip; clicking the
+/// chip centre clears the chip state and re-binds the busy turn.
+#[test]
+fn failed_send_shows_error_line_and_retry_chip() {
+    let mut rt = Runtime::new(AppState::new(), chat_view, (1280.0, 1200.0), Env::new(true, 1.0));
+    rt.frame(1.0 / 60.0);
+    rt.update(|s: &mut AppState, _tx| {
+        s.load_demo();
+        s.messages.clear();
+        s.timeline.clear();
+        s.messages.push(crate::state::ChatMsg {
+            id: "local-1".to_string(),
+            bot_id: "bot-1".to_string(),
+            role: kumo_proto::MessageRole::User,
+            text: "merhaba".to_string(),
+            segments: vec![MsgSegment::Text("merhaba".to_string())],
+            streaming: false,
+            turn_id: None,
+            tools: Vec::new(),
+            worked_secs: None,
+            summary: None,
+            attachments: Vec::new(),
+            created_at: "2026-12-12T10:00:00".to_string(),
+            send_error: Some("daemon kapalı".to_string()),
+        });
+        s.failed_sends.push(FailedSend {
+            bot_id: "bot-1".to_string(),
+            content: "merhaba".to_string(),
+            attachment_ids: Vec::new(),
+            error: "daemon kapalı".to_string(),
+            message_id: Some("local-1".to_string()),
+        });
+        s.rebuild_timeline();
+    });
+    for _ in 0..30 {
+        tick(&mut rt);
+    }
+    let err = find(&rt, "send-error-text-local-1");
+    let err_text = err.text.as_deref().unwrap_or_default();
+    assert!(err_text.contains("Gönderilmedi"), "problem word rendered: {err_text}");
+    assert!(err_text.contains("daemon kapalı"), "cause rendered: {err_text}");
+    assert!(err_text.contains("tekrar göndermeyi deneyin"), "fix on same line: {err_text}");
+
+    let retry = centre(&find(&rt, "send-retry-local-1"));
+    click(&mut rt, retry);
+    assert!(rt.state.failed_sends.is_empty(), "retry consumed the payload");
+    let msg = rt
+        .state
+        .messages
+        .iter()
+        .find(|m| m.id == "local-1")
+        .expect("user row");
+    assert_eq!(msg.send_error, None, "retry cleared the error chip state");
+    assert_eq!(rt.state.busy_bot.as_deref(), Some("bot-1"));
+    // The press dispatch lands after that frame's tree was built, so
+    // the element list still shows the chip until a later frame
+    // renders the cleared state (same settle pattern as the
+    // thinking-block close above).
+    for _ in 0..30 {
+        tick(&mut rt);
+    }
+    assert!(!exists(&rt, "send-retry-local-1"), "chip gone after retry");
+}
+
+/// Orphan failed send (no live row owns it): the timeline-foot strip
+/// shows the same line and its retry consumes the payload by index.
+#[test]
+fn orphan_failed_send_strip_shows_and_retries() {
+    let mut rt = Runtime::new(AppState::new(), chat_view, (1280.0, 1200.0), Env::new(true, 1.0));
+    rt.frame(1.0 / 60.0);
+    rt.update(|s: &mut AppState, _tx| {
+        s.load_demo();
+        s.messages.clear();
+        s.timeline.clear();
+        s.messages.push(crate::state::ChatMsg {
+            id: "local-0".to_string(),
+            bot_id: "bot-1".to_string(),
+            role: kumo_proto::MessageRole::User,
+            text: "önceki".to_string(),
+            segments: vec![MsgSegment::Text("önceki".to_string())],
+            streaming: false,
+            turn_id: None,
+            tools: Vec::new(),
+            worked_secs: None,
+            summary: None,
+            attachments: Vec::new(),
+            created_at: "2026-12-12T10:00:00".to_string(),
+            send_error: None,
+        });
+        s.rebuild_timeline();
+        s.failed_sends.push(FailedSend {
+            bot_id: "bot-1".to_string(),
+            content: "yetim mesaj".to_string(),
+            attachment_ids: Vec::new(),
+            error: "daemon kapalı".to_string(),
+            message_id: None,
+        });
+    });
+    for _ in 0..30 {
+        tick(&mut rt);
+    }
+    let strip = find(&rt, "orphan-send-text-0");
+    let strip_text = strip.text.as_deref().unwrap_or_default();
+    assert!(strip_text.contains("yetim mesaj"), "orphan content named: {strip_text}");
+    assert!(strip_text.contains("daemon kapalı"), "orphan cause named: {strip_text}");
+
+    let retry = centre(&find(&rt, "orphan-send-retry-0"));
+    click(&mut rt, retry);
+    assert!(rt.state.failed_sends.is_empty(), "orphan retry consumed the payload");
+    assert_eq!(rt.state.busy_bot.as_deref(), Some("bot-1"));
+}
+
+/// Pre-first-token turn error: an assistant row is produced and its
+/// danger line renders under the (empty) turn.
+#[test]
+fn pre_delta_turn_error_renders_assistant_error_line() {
+    let mut rt = Runtime::new(AppState::new(), chat_view, (1280.0, 1200.0), Env::new(true, 1.0));
+    rt.frame(1.0 / 60.0);
+    rt.update(|s: &mut AppState, _tx| {
+        s.load_demo();
+        s.messages.clear();
+        s.timeline.clear();
+        s.busy_since = None;
+        s.busy_bot = Some("bot-1".to_string());
+        s.busy_turn = Some("turn-err".to_string());
+        s.apply_client_event(crate::state::ClientEvent::Envelope(Box::new(
+            kumo_proto::EventEnvelope {
+                event_id: 31,
+                bot_id: Some("bot-1".to_string()),
+                kind: kumo_proto::EventKind::TurnError {
+                    turn_id: "turn-err".to_string(),
+                    error: "sağlayıcı cevap vermedi".to_string(),
+                },
+                created_at: String::new(),
+            },
+        )));
+    });
+    for _ in 0..30 {
+        tick(&mut rt);
+    }
+    let msg_id = rt
+        .state
+        .messages
+        .iter()
+        .find(|m| m.turn_id.as_deref() == Some("turn-err"))
+        .expect("error row minted")
+        .id
+        .clone();
+    let err = find(&rt, &format!("turn-error-{msg_id}"));
+    let err_text = err.text.as_deref().unwrap_or_default();
+    assert!(err_text.contains("sağlayıcı cevap vermedi"), "cause rendered: {err_text}");
+    assert!(err_text.contains("tekrar göndermeyi deneyin"), "fix rendered: {err_text}");
+}
+
+/// Empty completion renders the "(boş yanıt)" note as real text.
+#[test]
+fn empty_completion_renders_empty_response_note() {
+    let mut rt = Runtime::new(AppState::new(), chat_view, (1280.0, 1200.0), Env::new(true, 1.0));
+    rt.frame(1.0 / 60.0);
+    rt.update(|s: &mut AppState, _tx| {
+        s.load_demo();
+        s.messages.clear();
+        s.timeline.clear();
+        s.apply_turn_completed("bot-1", "turn-empty", "", None, None);
+    });
+    for _ in 0..30 {
+        tick(&mut rt);
+    }
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("(boş yanıt)")),
+        "empty-response note rendered"
+    );
+}
+
+/// Offline presence is display-only staleness: the row says the turn
+/// state is unknown and points at Stop; nothing is auto-cleared.
+#[test]
+fn offline_presence_says_unknown_with_stop_hint() {
+    let mut rt = Runtime::new(AppState::new(), chat_view, (1280.0, 1200.0), Env::new(true, 1.0));
+    rt.frame(1.0 / 60.0);
+    rt.update(|s: &mut AppState, _tx| {
+        s.load_demo();
+        s.messages.clear();
+        s.timeline.clear();
+        s.busy_bot = Some("bot-1".to_string());
+        s.busy_since = None;
+        s.connection = crate::state::ConnectionStatus::Offline;
+    });
+    for _ in 0..30 {
+        tick(&mut rt);
+    }
+    find(&rt, "turn-presence-stop-hint");
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Durum bilinmiyor…")),
+        "offline presence label rendered"
+    );
+    assert_eq!(
+        rt.state.busy_bot.as_deref(),
+        Some("bot-1"),
+        "busy triple is not silently cleared while offline"
+    );
+}
+
+/// Model substitution: the resolved-model note renders on the turn
+/// row (summary line) naming both the selected and the served model.
+#[test]
+fn model_substitution_note_renders_on_turn_row() {
+    let mut rt = Runtime::new(AppState::new(), chat_view, (1280.0, 1200.0), Env::new(true, 1.0));
+    rt.frame(1.0 / 60.0);
+    rt.update(|s: &mut AppState, _tx| {
+        s.load_demo();
+        s.messages.clear();
+        s.timeline.clear();
+        s.apply_text_delta("bot-1", "turn-m", "merhaba");
+        s.apply_client_event(crate::state::ClientEvent::Envelope(Box::new(
+            kumo_proto::EventEnvelope {
+                event_id: 41,
+                bot_id: Some("bot-1".to_string()),
+                kind: kumo_proto::EventKind::TurnModelResolved {
+                    turn_id: "turn-m".to_string(),
+                    requested_model: "gpt-secilmis".to_string(),
+                    resolved_model: "gpt-gercek".to_string(),
+                },
+                created_at: String::new(),
+            },
+        )));
+        s.apply_turn_completed("bot-1", "turn-m", "merhaba", None, None);
+    });
+    for _ in 0..30 {
+        tick(&mut rt);
+    }
+    let msg_id = rt
+        .state
+        .messages
+        .iter()
+        .find(|m| m.turn_id.as_deref() == Some("turn-m"))
+        .expect("turn row")
+        .id
+        .clone();
+    let note = find(&rt, &format!("msg-summary-{msg_id}"));
+    let note_text = note.text.as_deref().unwrap_or_default();
+    assert!(note_text.contains("gpt-secilmis"), "selected model named: {note_text}");
+    assert!(note_text.contains("gpt-gercek"), "served model named: {note_text}");
+}
+
+/// The trailing thinking block of the streaming newest message starts
+/// open; a hand close sticks in `worked_closed` even after the turn
+/// ends, and the next press reopens it for good.
+#[test]
+fn streaming_thinking_block_starts_open_and_user_close_sticks() {
+    let mut rt = Runtime::new(AppState::new(), chat_view, (1280.0, 1200.0), Env::new(true, 1.0));
+    rt.frame(1.0 / 60.0);
+    rt.update(|s: &mut AppState, _tx| {
+        s.load_demo();
+        s.messages.clear();
+        let running = ToolLine {
+            done: false,
+            ..read_tool_line()
+        };
+        let mut m = segment_msg(
+            "live1",
+            vec![
+                MsgSegment::Thinking("bakıyorum".to_string()),
+                MsgSegment::Tool(running.clone()),
+            ],
+            vec![running],
+            "",
+        );
+        m.streaming = true;
+        s.messages.push(m);
+        s.rebuild_timeline();
+    });
+    for _ in 0..60 {
+        tick(&mut rt);
+    }
+    find(&rt, "thinking-text-live1-0");
+    find(&rt, "tool-row-live1-0");
+
+    let head = find(&rt, "thinking-live1-0");
+    click(&mut rt, centre(&head));
+    for _ in 0..30 {
+        tick(&mut rt);
+    }
+    assert!(
+        !exists(&rt, "thinking-text-live1-0"),
+        "hand-closed streaming block must close"
+    );
+    let mut closed = false;
+    rt.update(|s: &mut AppState, _tx| closed = s.worked_closed.contains("live1:0"));
+    assert!(closed, "hand close recorded in worked_closed");
+
+    // Turn ends: the user's close still rules (no live reopen).
+    rt.update(|s: &mut AppState, _tx| {
+        if let Some(m) = s.messages.iter_mut().find(|m| m.id == "live1") {
+            m.streaming = false;
+        }
+    });
+    for _ in 0..30 {
+        tick(&mut rt);
+    }
+    assert!(
+        !exists(&rt, "thinking-text-live1-0"),
+        "finished block keeps the user's close"
+    );
+
+    // Explicit reopen on the finished block sticks via worked_open.
+    let head = find(&rt, "thinking-live1-0");
+    click(&mut rt, centre(&head));
+    for _ in 0..30 {
+        tick(&mut rt);
+    }
+    find(&rt, "thinking-text-live1-0");
+}
+
+/// Default-open tier matrix: live trailing block opens; the preference
+/// opens finished messages only (never a still-streaming message's
+/// earlier blocks or an older streaming-flagged row).
+#[test]
+fn thinking_default_open_matrix() {
+    assert!(thinking_default_open(true, true, true, false), "live trailing");
+    assert!(!thinking_default_open(true, false, true, false), "live earlier block");
+    assert!(!thinking_default_open(true, true, false, false), "older streaming row");
+    assert!(thinking_default_open(false, true, true, true), "finished + pref");
+    assert!(thinking_default_open(false, false, false, true), "finished + pref, any block");
+    assert!(!thinking_default_open(false, true, true, false), "finished, pref off");
+    assert!(
+        !thinking_default_open(true, false, true, true),
+        "pref must not open live mid-turn blocks"
+    );
+}
+
+/// With `default_open_thinking` on, a finished message's thinking block
+/// starts open (no click), and a hand close still wins via
+/// `worked_closed` (tri-state order unchanged).
+#[test]
+fn finished_thinking_block_starts_open_with_pref_and_user_close_wins() {
+    let mut rt = Runtime::new(AppState::new(), chat_view, (1280.0, 1200.0), Env::new(true, 1.0));
+    rt.frame(1.0 / 60.0);
+    rt.update(|s: &mut AppState, _tx| {
+        s.load_demo();
+        s.messages.clear();
+        s.rune_prefs.default_open_thinking = true;
+        s.messages.push(segment_msg(
+            "done1",
+            vec![
+                MsgSegment::Thinking("bitmiş düşünme".to_string()),
+                MsgSegment::Tool(read_tool_line()),
+                MsgSegment::Text("cevap".to_string()),
+            ],
+            vec![read_tool_line()],
+            "cevap",
+        ));
+        s.rebuild_timeline();
+    });
+    for _ in 0..60 {
+        tick(&mut rt);
+    }
+    // No click: the preference alone opens the finished block.
+    find(&rt, "thinking-text-done1-0");
+    find(&rt, "tool-row-done1-0");
+
+    // Hand close: recorded in worked_closed and sticks over the pref.
+    // Retry-aim like the segment-order test (a press landing mid-settle
+    // misses); break as soon as the close is recorded so a landed press
+    // is never toggled back open.
+    let mut closed = false;
+    for _ in 0..6 {
+        if closed {
+            break;
+        }
+        let head = find(&rt, "thinking-done1-0");
+        click(&mut rt, centre(&head));
+        for _ in 0..60 {
+            tick(&mut rt);
+        }
+        rt.update(|s: &mut AppState, _tx| closed = s.worked_closed.contains("done1:0"));
+    }
+    assert!(closed, "hand close recorded in worked_closed");
+    assert!(
+        !exists(&rt, "thinking-text-done1-0"),
+        "worked_closed must outrank the pref default"
+    );
+    assert!(!exists(&rt, "tool-row-done1-0"));
+}
+
+/// Timeline scroll spec follows the `chat_stick_bottom` preference:
+/// on = stick-to-bottom, off = the plain default spec.
+#[test]
+fn timeline_scroll_spec_follows_stick_bottom_pref() {
+    let mut s = AppState::new();
+    s.rune_prefs.chat_stick_bottom = true;
+    assert_eq!(timeline_scroll_spec(&s), ScrollSpec::stick_bottom());
+    assert!(timeline_scroll_spec(&s).stick_bottom);
+
+    s.rune_prefs.chat_stick_bottom = false;
+    assert_eq!(timeline_scroll_spec(&s), ScrollSpec::default());
+    assert!(!timeline_scroll_spec(&s).stick_bottom, "pref off must not stick");
+}
+
+/// Empty timeline with a bot selected: hero bound, starter chips copied
+/// from the right panel's "Dene" card and personalized by bot name;
+/// pressing a chip fills the composer like the panel does.
+#[test]
+fn empty_timeline_shows_starter_chips_and_hero() {
+    let mut rt = runtime();
+    rt.update(|s: &mut AppState, _tx| {
+        s.load_demo();
+        s.messages.clear();
+        s.timeline.clear();
+    });
+    for _ in 0..30 {
+        tick(&mut rt);
+    }
+    find(&rt, "empty-state-hero");
+    find(&rt, "empty-starters");
+    let heading = find(&rt, "empty-starters-heading");
+    assert_eq!(heading.text.as_deref(), Some("Araştırmacı ile ilk işin:"));
+    find(&rt, "empty-prompt-0");
+    find(&rt, "empty-prompt-1");
+    find(&rt, "empty-prompt-2");
+
+    let chip = find(&rt, "empty-prompt-0");
+    click(&mut rt, centre(&chip));
+    let mut draft = String::new();
+    rt.update(|s: &mut AppState, _tx| draft = s.draft.text.clone());
+    assert_eq!(draft, "Son yaptığın işi özetle");
+}
+
+/// Image attachment without a decoded thumbnail (server history shape)
+/// renders the name+size fallback and no thumbnail element.
+#[test]
+fn image_attachment_without_thumb_falls_back_to_label() {
+    let mut rt = runtime();
+    rt.update(|s: &mut AppState, _tx| {
+        s.load_demo();
+        s.messages.clear();
+        s.messages.push(ChatMsg {
+            id: "u-att".to_string(),
+            bot_id: "bot-1".to_string(),
+            role: kumo_proto::MessageRole::User,
+            text: String::new(),
+            segments: Vec::new(),
+            streaming: false,
+            turn_id: None,
+            tools: Vec::new(),
+            worked_secs: None,
+            summary: None,
+            attachments: vec![kumo_proto::AttachmentDto {
+                id: "att-1".to_string(),
+                bot_id: Some("bot-1".to_string()),
+                message_id: None,
+                filename: "pic.png".to_string(),
+                rel_path: "artifacts/uploads/att-1/pic.png".to_string(),
+                content_type: Some("image/png".to_string()),
+                size_bytes: 2048,
+                created_at: String::new(),
+            }],
+            created_at: "2026-12-12T10:00:00".to_string(),
+            send_error: None,
+        });
+        s.rebuild_timeline();
+    });
+    for _ in 0..30 {
+        tick(&mut rt);
+    }
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref().is_some_and(|t| t.contains("pic.png"))),
+        "name+size fallback rendered"
+    );
+    assert!(
+        !exists(&rt, "att-thumb-att-1"),
+        "no thumbnail element without decoded bytes"
+    );
+}
+
+/// Sending a pasted/picked image decodes its thumbnail at send time,
+/// keyed by the upload id the sent row carries.
+#[test]
+fn image_attachment_thumb_decodes_at_send() {
+    let img = image::DynamicImage::ImageRgb8(image::ImageBuffer::from_pixel(
+        4,
+        4,
+        image::Rgb([200u8, 30, 30]),
+    ));
+    let mut png = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new(&mut png);
+    img.write_with_encoder(encoder).expect("png encodes");
+
+    let mut s = AppState::new();
+    s.load_demo();
+    s.attach_bytes("pic.png", Some("image/png"), png);
+    let local_id = s.draft_attachments[0].local_id.clone();
+    s.apply_upload_finished(
+        &local_id,
+        Ok(kumo_proto::AttachmentDto {
+            id: "up-1".to_string(),
+            bot_id: Some("bot-1".to_string()),
+            message_id: None,
+            filename: "pic.png".to_string(),
+            rel_path: "artifacts/uploads/up-1/pic.png".to_string(),
+            content_type: Some("image/png".to_string()),
+            size_bytes: 123,
+            created_at: String::new(),
+        }),
+    );
+    // Demo opens with bot-1 busy; clear it so the send goes out instead of queueing.
+    s.busy_bot = None;
+    s.draft.text = "şuna bak".to_string();
+    s.send_or_queue_draft();
+    assert!(
+        s.attachment_thumbs.contains_key("up-1"),
+        "thumbnail decoded and keyed by upload id"
+    );
+}
+
+fn message_dto(id: &str, bot_id: &str, text: &str) -> kumo_proto::MessageDto {
+    kumo_proto::MessageDto {
+        id: id.to_string(),
+        bot_id: bot_id.to_string(),
+        role: kumo_proto::MessageRole::Assistant,
+        content_text: text.to_string(),
+        tool_calls: Vec::new(),
+        tool_call_id: None,
+        token_count: 0,
+        is_pruned: false,
+        raw_artifact_path: None,
+        attachments: Vec::new(),
+        created_at: "2026-12-12T10:00:00".to_string(),
+    }
+}
+
+fn completed_envelope(bot_id: &str, turn_id: &str, text: &str) -> kumo_proto::EventEnvelope {
+    kumo_proto::EventEnvelope {
+        event_id: 42,
+        bot_id: Some(bot_id.to_string()),
+        kind: kumo_proto::EventKind::TurnCompleted {
+            turn_id: turn_id.to_string(),
+            message: message_dto(&format!("m-{turn_id}"), bot_id, text),
+        },
+        created_at: String::new(),
+    }
+}
+
+fn tiny_png_bytes() -> Vec<u8> {
+    let img = image::DynamicImage::ImageRgb8(image::ImageBuffer::from_pixel(
+        4,
+        4,
+        image::Rgb([200u8, 30, 30]),
+    ));
+    let mut png = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new(&mut png);
+    img.write_with_encoder(encoder).expect("png encodes");
+    png
+}
+
+fn clear_demo_busy(s: &mut AppState) {
+    s.busy_bot = None;
+    s.busy_turn = None;
+    s.busy_since = None;
+}
+
+/// Cross-bot stamp: bot B starting while bot A is busy restamps for B,
+/// and A's completion never feeds worked_secs from B's clock nor
+/// clears B's stamp.
+#[test]
+fn cross_bot_stamp_restamps_and_never_feeds_other_bot() {
+    let mut s = AppState::new();
+    s.load_demo();
+    clear_demo_busy(&mut s);
+
+    s.last_poll_secs = 100.0;
+    s.apply_client_event(crate::state::ClientEvent::TurnStarted {
+        bot_id: "bot-1".to_string(),
+        turn_id: "turn-a".to_string(),
+    });
+    s.apply_text_delta("bot-1", "turn-a", "a");
+    assert_eq!(
+        s.busy_since,
+        Some(("bot-1".to_string(), Some("turn-a".to_string()), 100.0))
+    );
+
+    // Bot B starts its own turn while A is still busy: the stamp now
+    // belongs to B and starts at B's second.
+    s.last_poll_secs = 120.0;
+    s.apply_client_event(crate::state::ClientEvent::TurnStarted {
+        bot_id: "bot-2".to_string(),
+        turn_id: "turn-b".to_string(),
+    });
+    assert_eq!(
+        s.busy_since,
+        Some(("bot-2".to_string(), Some("turn-b".to_string()), 120.0)),
+        "B's stamp starts from B, not from A's send"
+    );
+    assert_eq!(s.busy_elapsed_secs("bot-1"), None);
+    assert_eq!(s.busy_elapsed_secs("bot-2"), Some(0.0));
+
+    // A completes against B's stamp: no worked_secs is fed, and B's
+    // stamp/busy survive A's completion untouched.
+    s.last_poll_secs = 150.0;
+    s.apply_envelope(completed_envelope("bot-1", "turn-a", "a"));
+    let a = s
+        .messages
+        .iter()
+        .find(|m| m.turn_id.as_deref() == Some("turn-a"))
+        .expect("A's streaming row");
+    assert_eq!(a.worked_secs, None, "A must not inherit B's elapsed time");
+    assert_eq!(
+        s.busy_since,
+        Some(("bot-2".to_string(), Some("turn-b".to_string()), 120.0))
+    );
+    assert!(s.is_bot_busy("bot-2"));
+
+    // B completes on its own clock: 160 - 120 = 40 worked seconds.
+    s.apply_text_delta("bot-2", "turn-b", "b");
+    s.last_poll_secs = 160.0;
+    s.apply_envelope(completed_envelope("bot-2", "turn-b", "b"));
+    let b = s
+        .messages
+        .iter()
+        .find(|m| m.turn_id.as_deref() == Some("turn-b"))
+        .expect("B's streaming row");
+    assert_eq!(b.worked_secs, Some(40));
+    assert_eq!(s.busy_since, None);
+}
+
+/// Queue drain: the promoted draft's turn starts its own clock at the
+/// drain second, so its worked_secs measures only its own turn.
+#[test]
+fn queue_drain_restamps_for_the_next_turn() {
+    let mut s = AppState::new();
+    s.load_demo();
+    clear_demo_busy(&mut s);
+
+    s.last_poll_secs = 100.0;
+    s.draft.text = "bir".to_string();
+    s.send_or_queue_draft();
+    s.draft.text = "iki".to_string();
+    s.send_or_queue_draft();
+    assert_eq!(s.queue.len(), 1, "second draft queued behind the busy bot");
+
+    s.last_poll_secs = 105.0;
+    s.apply_client_event(crate::state::ClientEvent::TurnStarted {
+        bot_id: "bot-1".to_string(),
+        turn_id: "turn-1".to_string(),
+    });
+    s.apply_text_delta("bot-1", "turn-1", "x");
+
+    s.last_poll_secs = 130.0;
+    s.apply_envelope(completed_envelope("bot-1", "turn-1", "x"));
+    assert!(s.queue.is_empty(), "drain promoted the queued draft");
+    assert!(s.is_bot_busy("bot-1"));
+    assert_eq!(
+        s.busy_since,
+        Some(("bot-1".to_string(), None, 130.0)),
+        "drained turn restamps anonymously at the drain second"
+    );
+
+    s.apply_text_delta("bot-1", "turn-2", "y");
+    s.last_poll_secs = 140.0;
+    s.apply_envelope(completed_envelope("bot-1", "turn-2", "y"));
+    let second = s
+        .messages
+        .iter()
+        .find(|m| m.turn_id.as_deref() == Some("turn-2"))
+        .expect("second turn row");
+    assert_eq!(
+        second.worked_secs,
+        Some(10),
+        "second turn measures from its own stamp, not the first send"
+    );
+}
+
+/// A turn whose first envelope is a tool call (or a thought fragment)
+/// binds busy + stamp exactly like the text-delta fallback, and the
+/// completion feeds worked_secs from that stamp.
+#[test]
+fn tool_first_envelope_binds_busy_and_stamp() {
+    let mut s = AppState::new();
+    s.load_demo();
+    clear_demo_busy(&mut s);
+
+    s.last_poll_secs = 50.0;
+    s.apply_tool_start("bot-1", "turn-t", "read", "dosya.txt");
+    assert!(s.is_bot_busy("bot-1"));
+    assert_eq!(s.busy_turn.as_deref(), Some("turn-t"));
+    assert_eq!(
+        s.busy_since,
+        Some(("bot-1".to_string(), Some("turn-t".to_string()), 50.0))
+    );
+
+    s.last_poll_secs = 58.0;
+    s.apply_tool_result("bot-1", "turn-t", "read", "içerik", false);
+    assert_eq!(
+        s.busy_since,
+        Some(("bot-1".to_string(), Some("turn-t".to_string()), 50.0)),
+        "tool result keeps the running stamp"
+    );
+
+    s.last_poll_secs = 62.0;
+    s.apply_envelope(completed_envelope("bot-1", "turn-t", "bitti"));
+    let m = s
+        .messages
+        .iter()
+        .find(|m| m.turn_id.as_deref() == Some("turn-t"))
+        .expect("tool-first streaming row");
+    assert_eq!(m.worked_secs, Some(12), "tool-first turn feeds worked_secs");
+
+    // Thought fragments take the same early path (the branch returns
+    // before the regular tool push) and must bind busy too.
+    s.last_poll_secs = 70.0;
+    s.apply_tool_start("bot-1", "turn-th", "thought", "{\"summary\":\"hmm\"}");
+    assert!(s.is_bot_busy("bot-1"));
+    assert_eq!(
+        s.busy_since,
+        Some(("bot-1".to_string(), Some("turn-th".to_string()), 70.0))
+    );
+}
+
+/// MessagesLoaded during a live turn: the DTO reload carries no
+/// turn/streaming information, so it cannot prove the turn ended —
+/// the busy triple and the stamp are preserved untouched, worked
+/// keys of replaced rows are still pruned, and a later delta
+/// continues the original clock (completion measures from the
+/// original start, not the reload second).
+#[test]
+fn messages_loaded_during_live_turn_preserves_busy_and_prunes_worked_keys() {
+    let mut s = AppState::new();
+    s.load_demo();
+    clear_demo_busy(&mut s);
+
+    s.last_poll_secs = 100.0;
+    s.apply_client_event(crate::state::ClientEvent::TurnStarted {
+        bot_id: "bot-1".to_string(),
+        turn_id: "turn-9".to_string(),
+    });
+    s.apply_text_delta("bot-1", "turn-9", "parça");
+    let local_id = s
+        .messages
+        .iter()
+        .find(|m| m.turn_id.as_deref() == Some("turn-9"))
+        .expect("streaming row")
+        .id
+        .clone();
+    s.worked_open.insert(format!("{local_id}:0"));
+
+    // Another bot's reload never touches bot-1's stamp.
+    s.apply_client_event(crate::state::ClientEvent::MessagesLoaded {
+        bot_id: "bot-2".to_string(),
+        messages: vec![message_dto("srv-b2", "bot-2", "merhaba")],
+    });
+    assert_eq!(
+        s.busy_since,
+        Some(("bot-1".to_string(), Some("turn-9".to_string()), 100.0))
+    );
+    assert!(s.is_bot_busy("bot-1"));
+
+    // The stamped bot's own reload replaces its streaming row with
+    // finished-looking history: busy + stamp survive the reload.
+    s.worked_open.insert("srv-1:0".to_string());
+    s.last_poll_secs = 120.0;
+    s.apply_client_event(crate::state::ClientEvent::MessagesLoaded {
+        bot_id: "bot-1".to_string(),
+        messages: vec![message_dto("srv-1", "bot-1", "tamam")],
+    });
+    assert_eq!(
+        s.busy_since,
+        Some(("bot-1".to_string(), Some("turn-9".to_string()), 100.0)),
+        "reload during a live turn keeps the original stamp"
+    );
+    assert!(s.is_bot_busy("bot-1"), "reload keeps the busy bot");
+    assert_eq!(s.busy_turn.as_deref(), Some("turn-9"), "reload keeps the busy turn");
+    assert!(
+        !s.worked_open.contains(&format!("{local_id}:0")),
+        "worked key of the replaced row pruned"
+    );
+    assert!(
+        s.worked_open.contains("srv-1:0"),
+        "worked key of the surviving row kept"
+    );
+
+    // A post-reload delta continues the original clock: completion
+    // measures from the original 100 s start, not the reload second.
+    s.last_poll_secs = 140.0;
+    s.apply_text_delta("bot-1", "turn-9", "devam");
+    assert_eq!(
+        s.busy_since,
+        Some(("bot-1".to_string(), Some("turn-9".to_string()), 100.0)),
+        "delta after reload keeps the original stamp"
+    );
+    s.last_poll_secs = 150.0;
+    s.apply_envelope(completed_envelope("bot-1", "turn-9", "devam"));
+    let m = s
+        .messages
+        .iter()
+        .find(|m| m.turn_id.as_deref() == Some("turn-9") && !m.streaming)
+        .expect("completed post-reload row");
+    assert_eq!(
+        m.worked_secs,
+        Some(50),
+        "worked_secs measures from the original start across the reload"
+    );
+    assert_eq!(s.busy_since, None, "the real completion still clears the stamp");
+}
+
+/// Cancel with no bound turn id (send stamped the bot, `TurnStarted`
+/// never arrived) still counts as a match and drains the queue.
+#[test]
+fn cancel_without_busy_turn_clears_and_drains() {
+    let mut s = AppState::new();
+    s.load_demo();
+    clear_demo_busy(&mut s);
+
+    s.last_poll_secs = 100.0;
+    s.draft.text = "bir".to_string();
+    s.send_or_queue_draft();
+    s.draft.text = "iki".to_string();
+    s.send_or_queue_draft();
+    assert_eq!(s.busy_turn, None, "send alone binds no turn id");
+
+    s.last_poll_secs = 115.0;
+    s.apply_turn_cancelled("bot-1", "turn-x");
+    assert!(s.queue.is_empty(), "cancel drains the queued draft");
+    assert_eq!(
+        s.busy_since,
+        Some(("bot-1".to_string(), None, 115.0)),
+        "drained draft restamps anonymously at the cancel second"
+    );
+    assert!(s.is_bot_busy("bot-1"));
+}
+
+/// SendFailed unsticks the busy triple the send set (and retains the
+/// payload for retry).
+#[test]
+fn send_failed_clears_busy_and_stamp() {
+    let mut s = AppState::new();
+    s.load_demo();
+    clear_demo_busy(&mut s);
+
+    s.last_poll_secs = 100.0;
+    s.draft.text = "selam".to_string();
+    s.send_or_queue_draft();
+    assert_eq!(s.busy_since, Some(("bot-1".to_string(), None, 100.0)));
+
+    s.apply_client_event(crate::state::ClientEvent::SendFailed {
+        bot_id: "bot-1".to_string(),
+        content: "selam".to_string(),
+        attachment_ids: Vec::new(),
+        error: "boom".to_string(),
+    });
+    assert_eq!(s.busy_since, None);
+    assert!(!s.is_bot_busy("bot-1"));
+    assert_eq!(s.failed_sends.len(), 1);
+}
+
+/// TurnError clears the busy triple and, like completion, drains the
+/// queue so the next draft is not stranded behind the failed turn.
+#[test]
+fn turn_error_clears_busy_and_drains_queue() {
+    let mut s = AppState::new();
+    s.load_demo();
+    clear_demo_busy(&mut s);
+
+    s.last_poll_secs = 100.0;
+    s.draft.text = "bir".to_string();
+    s.send_or_queue_draft();
+    s.draft.text = "iki".to_string();
+    s.send_or_queue_draft();
+    assert_eq!(s.queue.len(), 1);
+
+    s.apply_client_event(crate::state::ClientEvent::TurnStarted {
+        bot_id: "bot-1".to_string(),
+        turn_id: "turn-1".to_string(),
+    });
+    s.apply_text_delta("bot-1", "turn-1", "x");
+
+    s.last_poll_secs = 118.0;
+    s.apply_envelope(kumo_proto::EventEnvelope {
+        event_id: 7,
+        bot_id: Some("bot-1".to_string()),
+        kind: kumo_proto::EventKind::TurnError {
+            turn_id: "turn-1".to_string(),
+            error: "patladı".to_string(),
+        },
+        created_at: String::new(),
+    });
+    let m = s
+        .messages
+        .iter()
+        .find(|m| m.turn_id.as_deref() == Some("turn-1"))
+        .expect("error row");
+    // The error rides the `send_error` slot (rendered as the row's
+    // danger line), never pasted into the streamed answer text.
+    let err = m.send_error.as_deref().expect("turn error recorded on the row");
+    assert!(err.contains("patladı"), "problem on the error line: {err}");
+    assert!(err.contains("tekrar göndermeyi deneyin"), "fix on the error line: {err}");
+    assert_eq!(m.text, "x", "error not pasted into the answer text");
+    assert!(s.queue.is_empty(), "error drains the queued draft");
+    assert_eq!(s.busy_since, Some(("bot-1".to_string(), None, 118.0)));
+    assert!(s.is_bot_busy("bot-1"));
+}
+
+/// The poll helper behind the reduced-motion counter fix: the
+/// displayed whole second rolls exactly at integer boundaries.
+#[test]
+fn busy_displayed_second_rolls_at_whole_seconds() {
+    let mut s = AppState::new();
+    assert_eq!(s.busy_displayed_second(), None);
+    s.busy_since = Some(("bot-1".to_string(), None, 100.0));
+    s.last_poll_secs = 105.0;
+    assert_eq!(s.busy_displayed_second(), Some(5));
+    s.last_poll_secs = 105.9;
+    assert_eq!(s.busy_displayed_second(), Some(5));
+    s.last_poll_secs = 106.0;
+    assert_eq!(s.busy_displayed_second(), Some(6));
+}
+
+/// Empty timeline: the 28 pt presence strip is reserved while idle
+/// (hero/chips never shift when presence arrives) and replaced by the
+/// presence row itself while busy.
+#[test]
+fn empty_timeline_reserves_presence_strip() {
+    let mut rt = runtime();
+    rt.update(|s: &mut AppState, _tx| {
+        s.load_demo();
+        s.messages.clear();
+        s.timeline.clear();
+        s.busy_bot = None;
+        s.busy_turn = None;
+    });
+    for _ in 0..40 {
+        tick(&mut rt);
+    }
+    let reserve_rect = find(&rt, "turn-presence-reserve").rect;
+    assert!(!exists(&rt, "turn-presence"), "no presence row while idle");
+
+    rt.update(|s: &mut AppState, _tx| {
+        s.busy_bot = Some("bot-1".to_string());
+        s.busy_since = Some(("bot-1".to_string(), None, 0.0));
+        s.last_poll_secs = 20.0;
+    });
+    for _ in 0..40 {
+        tick(&mut rt);
+    }
+    let presence_rect = find(&rt, "turn-presence").rect;
+    // The retained reserve element may linger in the harness element
+    // list after the swap; the contract is geometric: the presence row
+    // lands exactly on the strip the reserve held, so nothing shifts.
+    assert_eq!(
+        presence_rect, reserve_rect,
+        "presence row takes the reserved strip exactly"
+    );
+}
+
+/// Clearing a chat drops that bot's decoded thumbnails and worked
+/// toggles, sparing the other bots' entries.
+#[test]
+fn clear_chat_prunes_thumbs_and_worked_keys() {
+    let mut s = AppState::new();
+    s.load_demo();
+    clear_demo_busy(&mut s);
+    s.attach_bytes("pic.png", Some("image/png"), tiny_png_bytes());
+    let local_id = s.draft_attachments[0].local_id.clone();
+    s.apply_upload_finished(
+        &local_id,
+        Ok(kumo_proto::AttachmentDto {
+            id: "up-1".to_string(),
+            bot_id: Some("bot-1".to_string()),
+            message_id: None,
+            filename: "pic.png".to_string(),
+            rel_path: "artifacts/uploads/up-1/pic.png".to_string(),
+            content_type: Some("image/png".to_string()),
+            size_bytes: 123,
+            created_at: String::new(),
+        }),
+    );
+    s.draft.text = "şuna bak".to_string();
+    s.send_or_queue_draft();
+    assert!(s.attachment_thumbs.contains_key("up-1"), "thumb decoded at send");
+
+    s.messages.push(segment_msg(
+        "wmsg",
+        vec![MsgSegment::Text("x".to_string())],
+        Vec::new(),
+        "x",
+    ));
+    let mut other = segment_msg(
+        "b2msg",
+        vec![MsgSegment::Text("y".to_string())],
+        Vec::new(),
+        "y",
+    );
+    other.bot_id = "bot-2".to_string();
+    s.messages.push(other);
+    s.worked_open.insert("wmsg:0".to_string());
+    s.worked_closed.insert("wmsg:0".to_string());
+    s.worked_open.insert("b2msg:0".to_string());
+
+    s.clear_chat("bot-1");
+    assert!(
+        !s.attachment_thumbs.contains_key("up-1"),
+        "cleared bot's thumbnail dropped"
+    );
+    assert!(!s.worked_open.contains("wmsg:0"), "cleared row's open key pruned");
+    assert!(!s.worked_closed.contains("wmsg:0"), "cleared row's closed key pruned");
+    assert!(s.worked_open.contains("b2msg:0"), "other bot's key untouched");
+}
+
+/// Drag-and-drop (`attach_paths`) derives the image MIME from the
+/// extension, so the dropped file's thumbnail decodes at send like a
+/// picker handle's.
+#[test]
+fn dropped_image_path_derives_mime_and_decodes_thumb() {
+    let path = std::env::temp_dir().join(format!(
+        "kumo-drop-thumb-{}-ok.png",
+        std::process::id()
+    ));
+    std::fs::write(&path, tiny_png_bytes()).expect("temp png written");
+
+    let mut s = AppState::new();
+    s.load_demo();
+    clear_demo_busy(&mut s);
+    s.attach_paths(std::slice::from_ref(&path));
+    assert_eq!(
+        s.draft_attachments[0].content_type.as_deref(),
+        Some("image/png"),
+        "extension-derived MIME rides the draft attachment"
+    );
+    let local_id = s.draft_attachments[0].local_id.clone();
+    s.apply_upload_finished(
+        &local_id,
+        Ok(kumo_proto::AttachmentDto {
+            id: "up-drop".to_string(),
+            bot_id: Some("bot-1".to_string()),
+            message_id: None,
+            filename: "ok.png".to_string(),
+            rel_path: "artifacts/uploads/up-drop/ok.png".to_string(),
+            content_type: Some("image/png".to_string()),
+            size_bytes: 123,
+            created_at: String::new(),
+        }),
+    );
+    s.draft.text = "şuna bak".to_string();
+    s.send_or_queue_draft();
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        s.attachment_thumbs.contains_key("up-drop"),
+        "dropped image decoded its thumbnail at send"
+    );
+}
+
+/// An oversize handle is rejected by its known size before any bytes
+/// are read: the valid PNG header inside a >32 MiB file never reaches
+/// the decoder and no thumbnail is cached.
+#[test]
+fn oversize_image_handle_never_decodes_a_thumb() {
+    let path = std::env::temp_dir().join(format!(
+        "kumo-drop-thumb-{}-big.png",
+        std::process::id()
+    ));
+    std::fs::write(&path, tiny_png_bytes()).expect("temp png written");
+    let file = std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .expect("temp png reopens");
+    file.set_len(crate::avatar::photo::MAX_PICK_BYTES as u64 + 1)
+        .expect("sparse extension succeeds");
+    drop(file);
+
+    let mut s = AppState::new();
+    s.load_demo();
+    clear_demo_busy(&mut s);
+    s.attach_paths(std::slice::from_ref(&path));
+    let local_id = s.draft_attachments[0].local_id.clone();
+    s.apply_upload_finished(
+        &local_id,
+        Ok(kumo_proto::AttachmentDto {
+            id: "up-big".to_string(),
+            bot_id: Some("bot-1".to_string()),
+            message_id: None,
+            filename: "big.png".to_string(),
+            rel_path: "artifacts/uploads/up-big/big.png".to_string(),
+            content_type: Some("image/png".to_string()),
+            size_bytes: 123,
+            created_at: String::new(),
+        }),
+    );
+    s.draft.text = "şuna bak".to_string();
+    s.send_or_queue_draft();
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        !s.attachment_thumbs.contains_key("up-big"),
+        "oversize source rejected by the pre-read size gate"
+    );
+}
+
+/// A second `TurnStarted` on the same bot (the previous turn's
+/// terminal was missed or raced) restamps the clock for the new
+/// turn instead of inheriting the old turn's start.
+#[test]
+fn second_turn_started_same_bot_restamps() {
+    let mut s = AppState::new();
+    s.load_demo();
+    clear_demo_busy(&mut s);
+
+    s.last_poll_secs = 100.0;
+    s.apply_client_event(crate::state::ClientEvent::TurnStarted {
+        bot_id: "bot-1".to_string(),
+        turn_id: "turn-1".to_string(),
+    });
+    s.apply_text_delta("bot-1", "turn-1", "x");
+
+    s.last_poll_secs = 150.0;
+    s.apply_client_event(crate::state::ClientEvent::TurnStarted {
+        bot_id: "bot-1".to_string(),
+        turn_id: "turn-2".to_string(),
+    });
+    assert_eq!(
+        s.busy_since,
+        Some(("bot-1".to_string(), Some("turn-2".to_string()), 150.0)),
+        "second TurnStarted on the same bot restamps"
+    );
+    assert_eq!(s.busy_turn.as_deref(), Some("turn-2"));
+
+    s.apply_text_delta("bot-1", "turn-2", "y");
+    s.last_poll_secs = 170.0;
+    s.apply_envelope(completed_envelope("bot-1", "turn-2", "y"));
+    let m = s
+        .messages
+        .iter()
+        .find(|m| m.turn_id.as_deref() == Some("turn-2"))
+        .expect("second turn row");
+    assert_eq!(m.worked_secs, Some(20), "second turn measures from its own stamp");
+}
+
+/// A stale turn's delta/tool envelope never overwrites the live
+/// turn's stamp or `busy_turn` (out-of-order replay after a newer
+/// turn started).
+#[test]
+fn stale_delta_never_overwrites_live_stamp() {
+    let mut s = AppState::new();
+    s.load_demo();
+    clear_demo_busy(&mut s);
+
+    s.last_poll_secs = 100.0;
+    s.apply_client_event(crate::state::ClientEvent::TurnStarted {
+        bot_id: "bot-1".to_string(),
+        turn_id: "turn-a".to_string(),
+    });
+    s.apply_text_delta("bot-1", "turn-a", "a");
+
+    s.last_poll_secs = 120.0;
+    s.apply_client_event(crate::state::ClientEvent::TurnStarted {
+        bot_id: "bot-1".to_string(),
+        turn_id: "turn-b".to_string(),
+    });
+
+    s.last_poll_secs = 130.0;
+    s.apply_text_delta("bot-1", "turn-a", "stale");
+    s.apply_tool_start("bot-1", "turn-a", "read", "eski.txt");
+    assert_eq!(
+        s.busy_since,
+        Some(("bot-1".to_string(), Some("turn-b".to_string()), 120.0)),
+        "stale delta/tool leaves the live stamp alone"
+    );
+    assert_eq!(s.busy_turn.as_deref(), Some("turn-b"), "stale delta must not rebind busy_turn");
+    assert!(s.is_bot_busy("bot-1"));
+}
+
+/// A replayed completion for an older turn while a newer turn is
+/// live: it neither clears the live busy triple, nor drains the
+/// queue past the live turn, nor overwrites the finished row's
+/// worked_secs.
+#[test]
+fn stale_completion_preserves_live_turn_and_queue() {
+    let mut s = AppState::new();
+    s.load_demo();
+    clear_demo_busy(&mut s);
+
+    s.last_poll_secs = 100.0;
+    s.draft.text = "bir".to_string();
+    s.send_or_queue_draft();
+    s.draft.text = "iki".to_string();
+    s.send_or_queue_draft();
+    assert_eq!(s.queue.len(), 1);
+
+    s.apply_client_event(crate::state::ClientEvent::TurnStarted {
+        bot_id: "bot-1".to_string(),
+        turn_id: "turn-1".to_string(),
+    });
+    s.apply_text_delta("bot-1", "turn-1", "x");
+    s.last_poll_secs = 130.0;
+    s.apply_envelope(completed_envelope("bot-1", "turn-1", "x"));
+    assert!(s.queue.is_empty(), "real completion drains to the second draft");
+    assert_eq!(s.busy_since, Some(("bot-1".to_string(), None, 130.0)));
+
+    // Third draft queues behind turn-2; turn-2 starts and streams.
+    s.draft.text = "üç".to_string();
+    s.send_or_queue_draft();
+    assert_eq!(s.queue.len(), 1);
+    s.apply_client_event(crate::state::ClientEvent::TurnStarted {
+        bot_id: "bot-1".to_string(),
+        turn_id: "turn-2".to_string(),
+    });
+    s.last_poll_secs = 140.0;
+    s.apply_text_delta("bot-1", "turn-2", "y");
+
+    // Replayed completion for turn-1 arrives during turn-2.
+    s.last_poll_secs = 160.0;
+    s.apply_envelope(completed_envelope("bot-1", "turn-1", "x"));
+    assert_eq!(
+        s.busy_since,
+        Some(("bot-1".to_string(), Some("turn-2".to_string()), 130.0)),
+        "stale completion leaves the live stamp alone"
+    );
+    assert_eq!(s.busy_turn.as_deref(), Some("turn-2"));
+    assert!(s.is_bot_busy("bot-1"));
+    assert_eq!(s.queue.len(), 1, "stale completion must not drain past the live turn");
+
+    let first = s
+        .messages
+        .iter()
+        .find(|m| m.turn_id.as_deref() == Some("turn-1"))
+        .expect("first turn row");
+    assert_eq!(
+        first.worked_secs,
+        Some(30),
+        "replayed completion must not overwrite the finished row's worked_secs"
+    );
+
+    // The live turn's own completion still clears and drains.
+    s.last_poll_secs = 170.0;
+    s.apply_envelope(completed_envelope("bot-1", "turn-2", "y"));
+    let second = s
+        .messages
+        .iter()
+        .find(|m| m.turn_id.as_deref() == Some("turn-2") && !m.streaming)
+        .expect("second turn row");
+    assert_eq!(second.worked_secs, Some(40));
+    assert!(s.queue.is_empty(), "live completion drains the queued draft");
+}
+
+/// Cancel in the pre-start window (`busy_turn` still None): a stale
+/// cancel for the previous turn must not clear a stamp already bound
+/// to the new turn — but a cancel naming the stamped turn still
+/// clears and drains.
+#[test]
+fn stale_cancel_in_new_turn_window_preserves_busy_and_stamp() {
+    let mut s = AppState::new();
+    s.load_demo();
+    clear_demo_busy(&mut s);
+
+    s.last_poll_secs = 100.0;
+    s.draft.text = "bir".to_string();
+    s.send_or_queue_draft();
+    s.draft.text = "iki".to_string();
+    s.send_or_queue_draft();
+    assert_eq!(s.queue.len(), 1);
+    assert_eq!(s.busy_turn, None, "send alone binds no turn id");
+
+    // The new turn is already bound into the stamp while busy_turn
+    // is still None (the window #5 guards); an old cancel lands here.
+    s.busy_since = Some(("bot-1".to_string(), Some("turn-new".to_string()), 110.0));
+    s.last_poll_secs = 120.0;
+    s.apply_turn_cancelled("bot-1", "turn-old");
+    assert_eq!(
+        s.busy_since,
+        Some(("bot-1".to_string(), Some("turn-new".to_string()), 110.0)),
+        "stale cancel preserves the new turn's stamp"
+    );
+    assert!(s.is_bot_busy("bot-1"), "stale cancel preserves the busy bot");
+    assert_eq!(s.queue.len(), 1, "stale cancel must not drain");
+
+    // A cancel naming the stamped turn clears and drains normally.
+    s.last_poll_secs = 130.0;
+    s.apply_turn_cancelled("bot-1", "turn-new");
+    assert!(s.queue.is_empty(), "matching cancel drains the queued draft");
+    assert_eq!(s.busy_since, Some(("bot-1".to_string(), None, 130.0)));
+}
+
+/// Result-first tool envelope (start missed/reordered): binds busy +
+/// stamp like the delta fallback and records a done tool line the
+/// completion then measures.
+#[test]
+fn result_first_tool_envelope_binds_busy_and_stamp() {
+    let mut s = AppState::new();
+    s.load_demo();
+    clear_demo_busy(&mut s);
+
+    s.last_poll_secs = 50.0;
+    s.apply_tool_result("bot-1", "turn-r", "read", "içerik", false);
+    assert!(s.is_bot_busy("bot-1"));
+    assert_eq!(s.busy_turn.as_deref(), Some("turn-r"));
+    assert_eq!(
+        s.busy_since,
+        Some(("bot-1".to_string(), Some("turn-r".to_string()), 50.0))
+    );
+    let m = s
+        .messages
+        .iter()
+        .find(|m| m.turn_id.as_deref() == Some("turn-r"))
+        .expect("result-first streaming row");
+    assert_eq!(m.tools.len(), 1, "result recorded as its own tool line");
+    assert!(m.tools[0].done, "result-first line is already done");
+    assert_eq!(m.tools[0].name, "read");
+    assert_eq!(m.tools[0].output, "içerik");
+
+    s.last_poll_secs = 62.0;
+    s.apply_envelope(completed_envelope("bot-1", "turn-r", "bitti"));
+    let m = s
+        .messages
+        .iter()
+        .find(|m| m.turn_id.as_deref() == Some("turn-r"))
+        .expect("completed result-first row");
+    assert_eq!(m.worked_secs, Some(12), "result-first turn feeds worked_secs");
+}
+
+/// Stop with no bound turn (local clear branch): the queue drains
+/// locally instead of stranding behind a turn no terminal envelope
+/// will ever close.
+#[test]
+fn stop_turn_without_bound_turn_drains_queue_locally() {
+    let mut s = AppState::new();
+    s.load_demo();
+    clear_demo_busy(&mut s);
+
+    s.last_poll_secs = 100.0;
+    s.draft.text = "bir".to_string();
+    s.send_or_queue_draft();
+    s.draft.text = "iki".to_string();
+    s.send_or_queue_draft();
+    assert_eq!(s.queue.len(), 1);
+    assert_eq!(s.busy_turn, None);
+
+    s.last_poll_secs = 115.0;
+    s.stop_turn();
+    assert!(s.queue.is_empty(), "local stop drains the queued draft");
+    assert!(s.is_bot_busy("bot-1"), "drained draft is the new busy turn");
+    assert_eq!(s.busy_since, Some(("bot-1".to_string(), None, 115.0)));
+}
+
+/// Gutter liveness follows the newest *streaming* row of the bot:
+/// a finished row above it does not steal the live gutter.
+#[test]
+fn gutter_live_is_newest_streaming_row() {
+    let mut s = AppState::new();
+    s.load_demo();
+    s.messages.clear();
+
+    let mut streaming = segment_msg("g-stream", vec![], vec![], "");
+    streaming.streaming = true;
+    s.messages.push(streaming);
+    // A finished row lands above (newer than) the streaming row.
+    s.messages.push(segment_msg("g-done", vec![], vec![], "bitti"));
+
+    assert!(
+        newest_streaming_is(&s, "bot-1", "g-stream"),
+        "streaming row keeps the live gutter under a finished row"
+    );
+    assert!(
+        !newest_streaming_is(&s, "bot-1", "g-done"),
+        "finished row never takes the live gutter"
+    );
+
+    // A newer streaming row takes over; the older one goes still.
+    let mut newer = segment_msg("g-stream2", vec![], vec![], "");
+    newer.streaming = true;
+    s.messages.push(newer);
+    assert!(newest_streaming_is(&s, "bot-1", "g-stream2"));
+    assert!(!newest_streaming_is(&s, "bot-1", "g-stream"));
+    assert!(!newest_streaming_is(&s, "bot-2", "g-stream2"), "other bot never matches");
+}
+
+/// Picker handles (`attach_file_handles`): a path-backed handle
+/// carries no MIME of its own, so the image type is derived from
+/// the name extension and the thumbnail decodes at send like the
+/// drag-and-drop path.
+#[test]
+fn attach_file_handles_derives_mime_and_decodes_thumb() {
+    let path = std::env::temp_dir().join(format!(
+        "kumo-handle-thumb-{}-ok.png",
+        std::process::id()
+    ));
+    std::fs::write(&path, tiny_png_bytes()).expect("temp png written");
+
+    let mut s = AppState::new();
+    s.load_demo();
+    clear_demo_busy(&mut s);
+    let handle = rune::FileHandle::from_path(path.clone());
+    s.attach_file_handles(std::slice::from_ref(&handle));
+    assert_eq!(s.draft_attachments.len(), 1);
+    assert_eq!(
+        s.draft_attachments[0].content_type.as_deref(),
+        Some("image/png"),
+        "handle MIME derived from the filename extension"
+    );
+    let local_id = s.draft_attachments[0].local_id.clone();
+    s.apply_upload_finished(
+        &local_id,
+        Ok(kumo_proto::AttachmentDto {
+            id: "up-handle".to_string(),
+            bot_id: Some("bot-1".to_string()),
+            message_id: None,
+            filename: "ok.png".to_string(),
+            rel_path: "artifacts/uploads/up-handle/ok.png".to_string(),
+            content_type: Some("image/png".to_string()),
+            size_bytes: 123,
+            created_at: String::new(),
+        }),
+    );
+    s.draft.text = "şuna bak".to_string();
+    s.send_or_queue_draft();
+    let _ = std::fs::remove_file(&path);
+    assert!(
+        s.attachment_thumbs.contains_key("up-handle"),
+        "handle-sourced image decoded its thumbnail at send"
+    );
 }

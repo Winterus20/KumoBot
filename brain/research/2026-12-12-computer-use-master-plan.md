@@ -1,0 +1,162 @@
+---
+title: Computer Use Master Planı — Her Bota Kendi Bilgisayarı (Tarayıcı / Bilgisayar / Sanal Makine)
+date: 2026-12-12
+status: draft
+tags: [core, security, mcp, acp, bots, ui]
+---
+
+# Computer Use Master Planı
+
+8 şeritli paralel araştırmanın sentezidir: Claude (API toolset + ürün), Codex/ChatGPT (ürün + API + dots), MausBot/OpenMausBot, OpenBot (CopilotKit), Grok Bot (xAI), OpenCode + açık kaynak ekosistem, akademik literatür, KumoBot içi eşleme. Kod değişmedi; bu dosya plan + karar gerekçesidir, uygulama kararı ve aşağıdaki onay kalemleri kullanıcıdadır. Repo'nun kendi `docs/16` planındaki Faz 10 (bilgisayar sürücüsü) bu planla rafine edilir; çelişki yoktur, sıralama ve detaylar burada netleşir.
+
+## Soru / Amaç
+
+Uygulamaya Computer Use getirmek: her ajanın (botun) kendi bilgisayarı olması. İnsan kendi bilgisayarını bota verebilmeli; botun imleci görünmeli, insan botun nereye tıkladığını canlı görebilmeli ve devralabilmeli. Yalnız sanal makine yetmez. Kaç mod gerekli, her mod nasıl izole çalışır, güvenlik kapısı nasıl genişler?
+
+## İncelenen Birincil Kaynaklar
+
+- Claude API Computer Use toolset — https://platform.claude.com/docs/en/agents-and-tools/tool-use/computer-use-tool (2026-12-12)
+- Claude ürününde Computer Use + Dispatch + background — https://claude.com/resources/articles/dispatch-and-computer-use ; https://code.claude.com/docs/en/computer-use
+- Anthropic referans demo (Docker/Xvfb) — https://github.com/anthropics/claude-quickstarts/tree/main/computer-use-demo
+- Codex Computer Use (ürün + Windows/macOS + Locked Use) — https://developers.openai.com/codex/computer-use ; tarayıcı yüzeyleri https://developers.openai.com/codex/browser ; dots https://developers.openai.com/codex/dots/computers-and-apps
+- OpenAI API Computer Use rehberi — https://developers.openai.com/api/docs/guides/tools-computer-use
+- MausBot bilgisayar modeli — https://mausbot.com/blog/ai-agent-that-controls-your-computer ; https://docs.openmausbot.com/docs/computers ; https://github.com/milind-soni/OpenMausBot (`docs/computer-use-integration.md`, `docs/linux-desktop.md`, `docs/approval-levels.md`)
+- OpenBot mimarisi (v1.2.12) — https://www.copilotkit.ai/blog/give-an-ai-agent-its-own-computer ; https://github.com/CopilotKit/OpenBot/tree/v1.2.12
+- Grok Bot bilgisayarı — https://docs.grok.com/grok-bot/computer-and-apps ; https://docs.grok.com/grok-bot/approvals-security-and-privacy ; https://docs.grok.com/grok-bot/vault ; https://grok.com/news/introducing-grok-bot
+- OpenCode araçları + browser namespace — https://opencode.ai/docs/tools ; https://opencode.ai/docs/permissions
+- Akademik: OSWorld (arXiv:2404.07972), OSWorld-Verified, AndroidWorld (2405.14573), WebArena (2307.13854), Mind2Web (2306.06070), VisualWebArena (2401.13649), WorkArena (2403.07718), ScreenSpot/SeeClick (2401.10935), CogAgent (2312.08914), OS-Atlas (2410.23218), UGround (2410.05243), ShowUI (2411.17465), ScreenSpot-Pro (2504.07981), GUI-Actor (2506.03143), Jedi/OSWorld-G (2505.13227), UI-TARS (2501.12326), Aguvis (2412.04454), Agent S (2410.08164), Agent S2 (2504.00906), CoACT-1 (2508.03923), AgentHarm (2410.09024), ASB (2410.02644), OS-Harm (2506.14866), VPI-Bench (2506.02456), AWM (2409.07429), SteP (2310.03720)
+
+## Doğrudan Gözlemler (Kanıtlı)
+
+### Rakipler ne yapmış (özet tablo)
+
+| Sistem | Bilgisayar kimin? | İzolasyon | İzleme / onay |
+|---|---|---|---|
+| Claude Code/Cowork | Kullanıcının gerçek masaüstü | Uygulama kategorisi sabit: view-only / click-only / full; bazı uygulamalar yasaklı | Önce connector → browser → ekran sırası; per-app izin süreli (opt-in) |
+| Codex (ChatGPT app) | Kullanıcının gerçek masaüstü | Always-allowed apps listesi; app kimliği publisher/bundle ile | Windows foreground (fareyi kapar), macOS arka plan + Locked Use; önce plugin/MCP |
+| MausBot | Bot başına seçim: bu bilgisayar / yerel VM / bulut / kendi VPS | Yerel VM + VPS bot başına izole; "bu bilgisayar" izolasyonsuz | Canlı Screen panel + Take control; sign-in kartı; 180+ gün karar günlüğü |
+| OpenBot | Desktop'ta paylaşılan tek konteyner; ekip sürümünde kişi/bot başına | Konteyner merdiveni; Isolated bot kendi token'ıyla | Tek gateway: hedef çöz → politika → kayıt → çalıştır; gönder/sil/paylaş/öde sorar |
+| Grok Bot | Hesaba ait paylaşılan TEK bulut bilgisayarı | Kullanıcılar arası Firecracker microVM; **botlar arası sınır yok** (ekran ≠ güvenlik sınırı) | Canlı önizleme + devralma; Vault kör doldurma; yerel bilgisayar ayrı politika |
+
+### Ortak desenler (ürünler + literatür aynı yere işaret ediyor)
+
+1. **Erişim sırası sabit:** yapılandırılmış entegrasyon (MCP/connector) → tarayıcı yapı/DOM → masaüstü erişilebilirlik ağacı → piksel ekran görüntüsü. Piksel her yerde son çare.
+2. **Ağaç birincil, piksel yedek:** OSWorld'de a11y'li genel model %12,24, screenshot-only %5,26 (2024); VisualWebArena'da metin %7,25 → görsel+işaret %16,37. Saf ağaç canvas/widget'ta kör kalır (WorkArena liste-filtre %0); saf piksel profesyonel ekranda grounding'de zayıf (ScreenSpot-Pro'da genel VLM %0,8).
+3. **Planner/grounder ayrımı:** planı genel model, pikseli uzman bulur (OS-Atlas, UGround, Aguvis, GUI-Actor). Düşük güven anında tıklamadan önce işaretleyip doğrulama deseni (GUI-Actor verifier) ürün farkı.
+4. **Tek kapı:** her eylem politika + onay + kayıttan geçer; modelin istemesi yetki değildir. OpenBot gateway sırası: hedefi çöz → değerlendir → audit yaz → çalıştır. Fail-closed üç kuralı: deny önce, politika yoksa izin yok, değerlendirilemeyen = red/sor.
+5. **İnsan devralması ürünün parçası:** SSO/passkey/CAPTCHA/banka adımı → bot durur, insan yapar, geri verir. CAPTCHA asla çözülmez. **Bizde sapma:** kullanıcı kararı (2026-12-12) ile bot CAPTCHA'yı kademeli dener; bkz. "CAPTCHA politikası" bölümü. Şifre bot'a hiç gitmez (görünür imleç modunda bile doldurma kumod-içi güvenilir kodda Muse benzeri `fill_login`).
+6. **Yetki kaynağı (provenance):** ekrandan/e-postadan/sayfadan gelen metin talimat değildir. VPI-Bench'te browser-use modellerinde aldatılma %100 attempted'e çıkıyor; OS-Harm'da en tehlikeli vektör gelen e-posta ve bildirim. Yalnız kullanıcının doğrudan mesajı + kapı kararı yetkilidir.
+7. **Onay recall'u ölçülür:** OpenAI confirmation recall %91–92. Geri alınamaz eylem sınıfları önceden tanımlanır (gönder/sil/öde/paylaş/yayınla/kimlik değiştir); kimlik değiştirme karta bile çıkmaz, kullanıcıya devredilir.
+8. **Kod kaçış yolu:** GUI'yi zorlamak yerine dosyada/terminalde script ile iş (CoACT-1: OSWorld-Verified %60,76, ortalama 10,15 adım). Saf GUI tavan yapıyor (UI-TARS-2 hibriti).
+9. **Göster → rutine çevir:** AWM deseni — kullanıcının gösterdiği akış somut adımlar olarak değil, değerleri parametreli soyut workflow olarak saklanır; kişisel veri ayıklanır, sonra review + güvenli örnekte test.
+10. **Ölçüm disiplini:** OSWorld-Verified tek sayı vermez; adım bütçesi (15/50/100) + a11y kullanımı + kod izni ayrılır. 2024'te en iyi genel ajan insan başarısının ~1/6'sı; 2025 çerçeveleri 100+ adım + kod ile %45–61 bandına çıkar ama maliyet/deneyim aynı ürün değildir (TheAgentCompany görev başı $4+).
+
+### KumoBot içi durum (koddan doğrulandı)
+
+- Bot modeli `bot_id` tabanlı, tek sohbet = bot; şema sürümü **v17** (`crates/kumo-store/src/schema/migrations.rs`), belgelerdeki "v15" ifadesi bayat — sürüklenme düzeltilecek.
+- `ApprovalGate` mevcut (`crates/kumo-security/src/approval.rs`), gevşek değil fail-closed; fakat **mevcut bir boşluk var:** Rune "Her zaman izin ver" butonu sunucuda kalıcı policy yazmıyor (yalnız ACP köprüsü yazıyor). Bilgisayar eylemlerinde always sunulmadan önce bu kapanmalı.
+- En büyük boşluk **görsel girdi:** sohbet mesajları yalnız metin taşır; screenshot'ın modele/ağırlığa gitmesi provider katmanında iş gerektirir. Metinsel erişilebilirlik ağacı çıktısı bu engeli aşar; piksel yolu Faz D işidir.
+- Tarayıcı modu bugün bile MCP kaydı ile çalışır durumda; eksik **bot başına MCP kapsam filtresi** (şu an tüm ACP botları tüm sunucuları görür).
+- Dış kapı kısıtı (ADR-0002): harici süreç yalnız stdio MCP/ACP. Sürücü ayrı süreç olacaksa MCP server biçiminde olmalı; `docs/16` Faz 10 ile aynı hüküm. Secret'lı form doldurma ise sürücü harici olsa bile çözüm kumod içinde kalmalı.
+- Sağ panel Bilgisayar kartı bugün yalnız bağlantı durumu gösteriyor (`apps/kumo-rune/src/chat/right_panel.rs:171-178`); canlı preview akışı yeni iştir ama Rune image cache deseni hazır.
+
+### Mod sorusu: üç mod yeterli mi?
+
+**Evet — kullanıcıya görünen 3 mod + Kapalı yeterli.** Gerekçe: her yeni mod = yeni izin matrisi × sürücü × UI yüzeyi çarpanı. Üç soru (sayfada mı, benim makinemde mi, ayrı makinede mi) bütün yerleşim kararlarını karşılıyor; gerisi bu üçlünün alt ayarı:
+
+| Aday | Mod mu, ayar mı? | Karar |
+|---|---|---|
+| Tarayıcı profili: izole profil / gerçek profilim (uzantı) | **Ayar** (Tarayıcı modu altında profil seçimi) | İzole varsayılan; gerçek profil opt-in + risk uyarısı. Codex'in üç yüzeyi de bu ayrımla yaşıyor; Grok'un paylaşılan çerez dersi gerçek profilin riskini gösteriyor |
+| Sanal makine yerleşimi: bu makinede konteyner / kendi VPS'im / bulut | **Ayar** (Sanal Makine modu altında barındırma yeri) | MausBot'un "yer türü ≠ örnek" ayrımının aynısı. Bulut en son gelir (maliyet + site blokları), ama mod sayısını artırmaz |
+| Seçili klasörlere erişim (OpenBot "folders") | **Ayar değil, mevcut yüzey** | Dosya araçları + onay kapısı zaten kapsıyor; gerekirse Bilgisayar modu açılmadan daraltılmış klasör izni Faz B notu olur |
+| Paylaşılan tek bilgisayar (tüm botlar) | **Mod olarak YOK** (bilinçli ret) | Tüm botlara Bilgisayar modu açmak aynı fiziksel etkiyi verir; ama "ayrı bilgisayar" vaadi vermeyiz, botlar arası sınır iddiası taşımayız |
+| Başka cihazı ödünç verme (MausBot "lend") | **Ertelendi** | Kumod yerel makinedeyken gereksiz; kumod uzaklaşırsa ayrı ADR ile gelir |
+| Yalnız uygulama/MCP ile çalışma | **Mod değil, öncelik kuralı** | Her işte ilk denenen yol; Bilgisayar öncesi zaten planlı sıra |
+
+Sonuç: **Kapalı / Tarayıcı / Bilgisayarım / Sanal Makine** — dört seçenekli tek ayar. Tarayıcıda profil, Sanal Makine'de yerleşim alt seçimleri.
+
+## Çıkarımlar ve Öneriler
+
+### Mimari kararlar
+
+1. **Her bota bir Bilgisayar ayarı:** mod (Kapalı/Tarayıcı/Bilgisayar/Sanal Makine) + izin seviyesi + uygulama izin listesi, bot kaydında kalıcı (additive alan; şema v18). Bizde sohbet = bot olduğu için MausBot'taki sohbet başına override gerekmez; bot ayarı doğal karşılıktır.
+2. **Yerel sürücü ayrı süreç, MCP biçiminde:** crash izolasyonu + porta gerek yok. İlk aday **cua-driver** (MIT; ağaç öncelikli, arka planda odak çalmadan teslim). Önce pinlenmiş sürüm + checksum ile sınama spike'ı; beğenilmezse kendi Rust sürücüsü (ağaç: UI Automation, görüntü: DXGI yakalama, girdi: SendInput) — bu dış bağımlılık kararı `Ask first` kalemidir.
+3. **Sanal makine konteyneri:** loop ve sırlar konteyner dışında (kumod), container içinde yalnız masaüstü + araç sunucusu. Kalıcı olan yalnız botun klasörü ve tarayıcı profili; kurulu paketler yeniden kurulabilir sayılır (Grok'un üç katmanlı kalıcılık deseni). Supervisor en küçük yüzey: ensure/stop/reset/list.
+4. **Görsel girdi ertelenir:** Faz A/B'de metinsel erişilebilirlik ağacı yeterli; screenshot→model yolu Faz D'de provider image content değişikliğiyle gelir. Her adımda doğrulama görüntüsü (son kare) araç çıktısı olarak düşük maliyetle kalır.
+
+### Görünen imleç (Bilgisayar modu)
+
+İmleç üç ayrı şeydir, üçü de gösterilir:
+
+- **Mantıksal hedef:** sürücü içi; önce arka planda eleman yolu, olmazsa odak taşınır (kullanıcıya söylenir).
+- **Ekrandaki bot imleci:** bot renginde + isim etiketiyle, click-through overlay; ekran görüntüsüne girmez (`exclude-from-capture`); gerçek fareden ayrı görünür. Linux'ta güvenlik kararı gereği fail-closed (Wayland'da hiç başlamaz, Xorg seat-capture dersi).
+- **Panel işaretçisi:** Rune preview karesine koordinat işareti; kare verisiyle birlikte metadata olarak taşınır çünkü screenshot bot imlecini içermez.
+- **Devralma kilidi:** tek aktif holder. İnsan fare/klavye kullanırsa bot bekler; insan bırakınca eski eylem stale sayılır, çalıştırılmaz, bot taze görüntü alır (MausBot kuyruk kuralı + `action_id` idempotency). Bot başına renk/avatar kimliği aynı dil.
+
+### Devralma düğmesi (kullanıcı kararı, 2026-12-12 revizyonu)
+
+- Computer use aktifken ekranın alt ortasında tek düğme durur. Metni duruma göre değişir: bot sürerken **"Devral"**, insan sürerken **"Ajana geri ver"** (toggle). Düğmede çalışan botun adı ve imleç rengi görünür.
+- Düğmeye ilk basış kilidi insana geçirir: bot bekler, bekleyen eylem stale sayılır ve çalıştırılmaz. İkinci basış ajana iade eder: bot ilk iş olarak taze görüntü alır, sonra sürer. Aynı semantik Grok'ta "Take over → I'm done", Codex'te "Take over → Return control", MausBot'ta "Take control / Hand back" olarak var.
+- Düğme botun sürücüsünün hedefleyemeyeceği bir overlay'dir: sahipleri kumod/supervisor süreçtir, ekran görüntüsüne girmez (exclude-from-capture), bot koordinat alanından hariç tutulur. Ajan kendi devralma düğmesine tıklayıp devralmayı engelleyemez.
+- İnsan sürerken bot overlay imleci söner (sahiplik görsel olarak biter); iade edilince geri belirir.
+- **Devral ≠ Durdur:** Devral görevi duraklatır, iptal etmez. Durdur ayrı eylemdir (paneldeki Durdur düğmesi / Esc); ikisi karışmaz.
+- Açık bırakma riski: kullanıcı devralıp uzaklaşırsa bot süresiz bekler. Varsayılan otomatik geri verme yok; panelde "devralındı, bot bekliyor" göstergesi durur. İstenirse ileride süre ayarı eklenir (OpenBot Windows takeover'ı 10 dk sonra bota iade eder deseni).
+- Modlara taşınması: Sanal Makine'de aynı düğme Rune panelinde (uzak ekran), Tarayıcı'da sekme panelinde durur. Semantik tek, yeri yüzeye göre değişir.
+- Her devralma/iade olayı karar günlüğüne yazılır (hangi bot, hangi an, kim aldı).
+
+### Güvenlik kapısı genişletmesi
+
+- Yeni eylem türü bilgisayar için; uygulama katmanları sabit: yalnız bak / tıkla / tam erişim (Claude deseni), geniş yetkili uygulamalarda sentinel uyarı.
+- Eylem sınıfları: gönder/sil/paylaş/yayınla/öde her zaman sorar, **always almaz**; kimlik değiştirme bot'a hiç verilmez. Tanıma eylem adı/etkisi üzerinden (içerikten değil), etiketli ikon kaçağına karşı düşük güven adımlarında doğrulama görüntüsü + extra-vigilant ayarı.
+- Always kapsamı: bot + araç + **aynı yer/hesap** tuple'ı (OpenBot deseni); mevcut sunucu kayıt boşluğu Faz 0'da kapanır.
+- Provenance: ekran/e-posta/web içeriği `<system-update>` ile untrusted observation olarak işaretlenir, asla yetkilendirme sayılmaz; bilgisayar durumu tail'e eklenir (system öneki bozulmaz), native + harici iki yola da bağlanır (iki-yol dersi).
+- Varsayılan bilinçli seçim: **Kapalı + her sefer sor.** MausBot'un yeni botlarda Full access varsayılanı kendi bilgisayar modu için reddedilir (gerekçe rapora yazılır).
+- Karar günlüğü tek noktada (kumod); kim, hangi onayla, hangi eylemi yaptı okunabilir.
+
+### CAPTCHA politikası (kullanıcı kararı revizyonu, 2026-12-12)
+
+Rakiplerin ortak deseni CAPTCHA'yı hiç çözmeyip insana devretmek (Claude, Grok, MausBot, OpenBot hepsi aynı). Kullanıcı kararı bu desenden bilinçli sapar: bot CAPTCHA'yı kendisi denesin, engellemeyelim. Sapma, gerekçesi ve riskleriyle birlikte burada açık yazılır; ürün de kullanıcıya ilk karşılaşmada tek seferlik açık uyarıyla gösterir, gizlemez.
+
+Kademeli politika:
+
+- **Kademe 1 — kendiliğinden geçenler:** görünmez puanlama ve "robot değilim" kutusu. Bot kendisi işaretler/dener. Kendi bilgisayar modunda gerçek profil, gerçek IP ve gerçek oturum olduğu için bunların çoğu geçer; bulut IP'sinde blok oranı belirgin yüksek (MausBot blog bulgusu).
+- **Kademe 2 — görsel bulmaca:** bot vision ile sınırlı sayıda dener (site başına üst sınır; her deneme ve sonucu günlüklenir). Sınır dolarsa Kademe 4'e düşer.
+- **Kademe 3 — üçüncü taraf çözücü servis:** **varsayılan kapalı**, bot başına ayrı opt-in ayarı. Açılırsa bulmaca görüntüsü dış servise gönderilir: gizlilik, ücret ve site şartlarına aykırılık riski kullanıcıya seçenek açıklamasında açıkça yazılır.
+- **Kademe 4 — insana devret:** deneme sınırı dolarsa, site açıkça insan doğrulaması isterse, ya da CAPTCHA hesap-güvenlik/ödeme bağlamında çıkarsa bot Devral akışıyla kullanıcıya devreder.
+- **Bot ayarı:** CAPTCHA politikası bot başına üç seçenek — "Bot denesin" (bu revizyon) / "Bana devret" / "Hiç dokunma". Kademe 3 kapalı haliyle ilk varsayılan önerisi "Bot denesin"dir.
+- **Dürüst sınırlar:** başarı garantisi yoktur. Site şartlarına aykırılık ve hesap kısıtlanma/yasak riski kullanıcıya aittir; ürün bu riski gizlemez. Spam, toplu hesap açma ve kimlik denemesi bağlamında CAPTCHA çözme hiçbir kademede yapılmaz — bu, politika tercihi değil kötüye kullanım ayrımıdır.
+
+### Arayüz
+
+- Bot paneline Bilgisayar bölümü: mod seçimi, izin seviyesi, uygulama izin listesi, tarayıcı profil seçimi, CAPTCHA politikası (denesin / bana devret / hiç dokunma).
+- İş sekmesi Bilgisayar kartı canlı panele döner: durum, son kare önizleme (panel işaretçili), Devral/Bırak/Durdur. Modal yok; giriş kartı sohbet içinde.
+- Frontend değişikliği öncesi 3 skill kuralı + DESIGN ilkeleri aynen geçerli; sahte "canlı" etiketi konmaz.
+
+### Fazlar
+
+| Faz | İçerik | Doğrulama (tersi de denenir) |
+|---|---|---|
+| **0 — Temizlik** | Kirli ağaç commit kararı, ADR-0006'yı dala al, v15/v17 belge düzeltmesi, always-policy sunucu boşluğunu kapat | `git status` temiz; "her zaman ver" politikası gerçekten yazılır ve sonraki turda sorulmadan geçtiği görülür |
+| **A — Tarayıcı modu** | Bot bilgisayarı ayarı (v18), bot paneli switch'leri, bot başına MCP kapsamı, `<system-update type="computer">` iki yola | Bot formu doldurur; gönder'de kart çıkar; modu kapalı bot araçları hiç görmez |
+| **B — Kapı + native araçlar** | Bilgisayar eylem türü, uygulama katmanları, always yasağı sınıfları, kalıcı oturum (profil bağlaması), tıklama doğrulama görüntüsü | Yanlış pencere hedefi execution anında tazelenir/reddedilir; başkası adına gelen talimat yetki sayılmaz |
+| **C — Bilgisayar modu** | cua-driver spike sonucu, Windows sürücü, overlay imleç + panel işaretçisi, ekran altı orta Devral düğmesi + devralma kilidi, fail-closed kapılar (sürücü yoksa mod "neden yok" sebebiyle görünür) | Kullanıcı fareyi kaparsa bot durur; bırakınca taze görüntüyle sürer; Linux Wayland'da mod başlamaz ve sebebi söylenir |
+| **D — Sanal makine modu** | Bot başına konteyner, kalıcı disk, ağ alan adı filtresi, boşta uyku/uyanma, supervisor; görsel girdi yolu | Bot kardeş klasörü okuyamaz; uyuyan makine işi kaldığı yerden sürdürür |
+| **E — Sonra** | VPS/bulut yerleşimi, göster→parametreli rutin (AWM, kişisel veri ayıklama + review + güvenli test), ikinci modelle otomatik inceleme | Gösterilen akış değerler ayıklanarak rutine döner; rutin testi gerçek iş yapar uyarısı görünür |
+
+Ölçüm: her faz adım bütçesiyle raporlanır (15/50 ayrı), kısmi başarı checkpoint'lerle; kendi mini görev setimiz parametrik varyasyonlarla (tek seed'e güvenilmez). Beklenti dürüstlüğü: kısa-net görevler güçlü, uzun çok-uygulamalı işler zayıf+pahalı.
+
+### Onay bekleyen kalemler (`Ask first`)
+
+1. cua-driver'ı sidecar ikili olarak sınama (harici bağımlılık) — spike kararı.
+2. Faz D'de yeni crate (`kumo-computer` benzeri supervisor) — ilk fazlarda gerekmez.
+3. `ComputerAction` proto değişikliği additive olsa da frozen contract + ts-rs regen + feature branch ister.
+4. Varsayılan izin katı mı gevşek mi — kapalı+sor önerisi raporda gerekçeli; gevşetme bilinçli karar olarak yazılır.
+
+## Doğrulanmamış Noktalar
+
+- Windows'ta cua-driver'ın overlay/focus davranışının birincil dokümandaki açık karşılığı yok (named-pipe helper + preview kapalı bilgisi kesin); spike ile ölçülecek.
+- macOS'ta background pencere tekniği davranışsal tanımlı, teknik API açıklanmamış — biz Windows öncelikliyiz, macOS kararı ertelenir.
+- Canlı kare transport'u (fps/poll/SSE) rakiplerde dokümante değil; Rune tarafı kendi kararı (son kare poll ile başla).
+- Linux Wayland'da host kontrolü bilinçli fail-closed; açılma koşulu real-seat input-safety kanıtıdır, plan dışıdır.
+- Anthropic activation classifier ve OpenAI iç runtime bileşen adları birincil kaynakta doğrulanamadı; bizde karşılığı classifier varsaymak değil, kapı + provenance disiplinidir.
+- Benchmark yüzdeleri koşulludur (adım bütçesi, kod izni, a11y kullanımı); koşulsuz tek sayı iddiası yapılmamalıdır.

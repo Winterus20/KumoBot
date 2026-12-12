@@ -21,8 +21,9 @@ pub use auth_probe::{antigravity_signed_in, opencode_lists_models};
 pub use catalog::{
     build_provider_catalog, build_tokenharbor_provider, find_first_secret, is_external_provider,
     resolve_cli_binary, resolve_context_window, resolve_models_base_url,
-    vault_candidates_for_provider, DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_OPENAI_BASE_URL,
-    TOKENHARBOR_ANTHROPIC_BASE_URL, TOKENHARBOR_OPENAI_BASE_URL,
+    vault_candidates_for_openai_base, vault_candidates_for_provider, vault_key_for_openai_base,
+    DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_OPENAI_BASE_URL, TOKENHARBOR_ANTHROPIC_BASE_URL,
+    TOKENHARBOR_OPENAI_BASE_URL,
 };
 pub use install::{InstallJobError, InstallJobSnapshot, ProviderInstallManager};
 pub use login::{login_rail_allowed, setup_step_after_install, ProviderLoginManager};

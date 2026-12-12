@@ -134,15 +134,14 @@ impl AppState {
         let Some(path) = self.model_cache_path.clone() else {
             return;
         };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, self.provider_model_cache_json().to_string()).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+        // Snapshot on this thread, disk work on the writer thread: the
+        // debounce bookkeeping settles with the snapshot, so a burst
+        // still coalesces exactly as before, and the UI thread never
+        // waits on fsync-class latency.
+        let snapshot = self.provider_model_cache_json().to_string();
         self.model_cache_last_write_ms = now;
         self.model_cache_dirty = false;
+        spawn_provider_model_cache_writer(path, snapshot);
     }
 
     /// Drop one entry everywhere (sign-out): memory, stamps, diff badges and
@@ -179,5 +178,81 @@ impl AppState {
     pub(super) fn stamp_provider_models_fetched(&mut self, entry_id: &str) {
         self.provider_models_fetched_ms
             .insert(entry_id.to_string(), super::helpers::epoch_ms());
+    }
+}
+
+/// Hand one cache snapshot to the background writer. Fire-and-forget:
+/// the cache is a hint, so a failed spawn (or write) only loses the
+/// refresh, never blocks the caller.
+#[cfg(not(target_arch = "wasm32"))]
+fn spawn_provider_model_cache_writer(path: std::path::PathBuf, snapshot: String) {
+    let _ = std::thread::Builder::new()
+        .name("kumo-model-cache".to_string())
+        .spawn(move || write_provider_model_cache_file(&path, &snapshot));
+}
+
+/// Serializes writers so concurrent snapshots cannot interleave on the
+/// shared temp file (the rename stays atomic; last writer wins).
+#[cfg(not(target_arch = "wasm32"))]
+static MODEL_CACHE_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_provider_model_cache_file(path: &std::path::Path, snapshot: &str) {
+    let _guard = match MODEL_CACHE_WRITE_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, snapshot).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    fn temp_cache_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "kumo-models-cache-test-{}-{tag}.json",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn cache_writer_writes_snapshot_atomically() {
+        let path = temp_cache_path("direct");
+        let _ = std::fs::remove_file(&path);
+        write_provider_model_cache_file(&path, "{\"version\":1}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{\"version\":1}");
+        assert!(!path.with_extension("json.tmp").exists());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn cache_writer_spawn_lands_off_thread() {
+        let path = temp_cache_path("spawned");
+        let _ = std::fs::remove_file(&path);
+        spawn_provider_model_cache_writer(path.clone(), "{\"version\":1}".to_string());
+        // The writer runs on its own thread: poll briefly for the
+        // landing instead of sleeping a fixed span.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                assert_eq!(raw, "{\"version\":1}");
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "cache writer never landed its snapshot"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = std::fs::remove_file(&path);
     }
 }

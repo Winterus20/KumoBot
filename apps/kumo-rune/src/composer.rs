@@ -1,6 +1,8 @@
 //! Composer pill (design/spec.md sections 3.6-3.7): FIFO queue strip,
 //! multi-line draft input, Ask/Auto approval-mode segment, send/stop.
 //! Enter submits (queueing while busy); Cmd/Ctrl+Enter also submits.
+//! With the Ctrl+Enter-send preference on, plain Enter inserts a newline
+//! instead (vendor `TextArea::return_inserts_newline`).
 
 use rune::{col, el, icon, row, text, Edge, El, MotionIntent, Side, Transition};
 use rune_kit::{Button, ButtonVariant, Kit, TextArea};
@@ -85,6 +87,119 @@ pub(crate) fn human_bytes(n: u64) -> String {
     } else {
         format!("{:.1} GB", n as f64 / (1024.0 * 1024.0 * 1024.0))
     }
+}
+
+/// Last-turn token usage for the compact chip above the pill.
+///
+/// `input` is the UNCACHED input bucket, not total prompt tokens:
+/// `kumo-provider`'s `normalize_usage` splits a payload into
+/// `uncached_input` / `cache_read` / `cache_write` / `output` exactly
+/// once (Anthropic's `input_tokens` excludes cache, so uncached is the
+/// raw count; OpenAI-compatible `prompt_tokens` includes cache reads,
+/// so uncached is `prompt_tokens - cached_tokens`), and the
+/// usage-meter turn line prints that same split (`in=<uncached>
+/// cache_read=… cache_write=… out=…`). Total input is therefore
+/// `input + cache_read + cache_write` when both cache axes are known —
+/// feeding a total into `input` alongside cache figures would
+/// double-count on the chip. (The meter's `agent_reported` line is the
+/// one exception: it prints `total_input()` as `in=` because external
+/// agents do not split the buckets; a future wiring on that source
+/// must convert to the uncached buckets, or leave the cache axes
+/// `None`, rather than copying the total into `input`.)
+///
+/// `cache_read` / `cache_write` are each `Option` because that axis can
+/// be genuinely unknown (e.g. OpenAI-compatible APIs report no separate
+/// cache writes): unknown renders as "—", never as a fabricated 0.
+/// `estimated` mirrors `TurnUsage.estimated` in the usage meter: true
+/// means the counts were derived locally rather than provider-reported.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct LastTurnUsage {
+    input: u64,
+    cache_read: Option<u64>,
+    cache_write: Option<u64>,
+    estimated: bool,
+    output: u64,
+}
+
+/// Per-turn usage source for the token chip.
+///
+/// Today this is always `None`: `AppState` carries only the aggregate
+/// `TelemetrySummary` (`state.rs`, `usage` field — cumulative dashboard
+/// totals, with cache as a plain `u64` that cannot express "unknown"),
+/// `ChatMsg` drops `MessageDto.token_count`, and no per-turn usage event
+/// reaches the rune state. Showing the cumulative totals as if they were
+/// the last turn would fabricate a number, so the chip stays hidden until
+/// a per-turn field lands in state; then only this function changes.
+fn last_turn_usage(_s: &AppState) -> Option<LastTurnUsage> {
+    None
+}
+
+/// Turkish thousands grouping for chip numbers (128400 -> "128.400"),
+/// mirroring the usage screen's `fmt_int`.
+fn fmt_tokens(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            out.push('.');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// (short chip text, hover detail) for a last-turn usage summary.
+/// Cache read and write are separate axes; an unknown axis is "—" in
+/// both texts, never "0", and locally-estimated counts are marked
+/// "(tahmini)" in the detail instead of reading as provider-reported.
+fn token_chip_texts(u: &LastTurnUsage) -> (String, String) {
+    let fmt_cache = |axis: Option<u64>| axis.map(fmt_tokens).unwrap_or_else(|| "—".to_string());
+    let fmt_cache_detail =
+        |axis: Option<u64>| axis.map(fmt_tokens).unwrap_or_else(|| "— (bilinmiyor)".to_string());
+    let short = format!(
+        "{} giriş · {} önbellek okuma · {} önbellek yazma · {} çıkış",
+        fmt_tokens(u.input),
+        fmt_cache(u.cache_read),
+        fmt_cache(u.cache_write),
+        fmt_tokens(u.output)
+    );
+    let estimated = if u.estimated { " (tahmini)" } else { "" };
+    let detail = format!(
+        "Son tur: {} giriş · {} önbellek okuma · {} önbellek yazma · {} çıkış tokenı{estimated}",
+        fmt_tokens(u.input),
+        fmt_cache_detail(u.cache_read),
+        fmt_cache_detail(u.cache_write),
+        fmt_tokens(u.output),
+    );
+    (short, detail)
+}
+
+/// Compact last-turn token chip, in the draft-attachment chip skin
+/// (inset fill, hairline, ROW radius). Hidden entirely while there is no
+/// per-turn data, so the composer layout is unchanged in that case.
+fn token_chip(s: &AppState, theme: &UiTheme) -> Option<El> {
+    let usage = last_turn_usage(s)?;
+    let (short, detail) = token_chip_texts(&usage);
+    Some(
+        row()
+            .key("composer-token-chip")
+            .label(short.clone())
+            .help(detail)
+            .h(hit::SM)
+            .px(12.0)
+            .gap(8.0)
+            .radius(radius::ROW)
+            .fill(theme.inset)
+            .border(1.0, theme.separator)
+            .center_y()
+            // Non-interactive display: tooltip only, no hover glow (hover would imply pressable).
+            .child(
+                text(short)
+                    .font(ts::LABEL)
+                    .color(theme.text_secondary)
+                    .truncate(),
+            ),
+    )
 }
 
 /// Draft attachment chips: one row per file with upload state, retry on
@@ -206,6 +321,11 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_botto
                 .color(theme.text_faint),
         );
     }
+    // Last-turn token chip: present only when per-turn usage exists in
+    // state (see `last_turn_usage`); absent data leaves layout untouched.
+    if let Some(chip) = token_chip(s, theme) {
+        out = out.child(chip);
+    }
 
     // One identity for both states: Send and Stop are the same icon-only
     // button (arrow-up / filled square), so a busy flip recolours the
@@ -315,6 +435,10 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_botto
                             .width(None)
                             .placeholder(composer_placeholder)
                             .label("Mesaj")
+                            // Ctrl+Enter-send preference: plain Return inserts a newline and
+                            // primary-modifier+Return submits (vendor TextArea semantics);
+                            // off (the default) keeps Enter-to-send exactly as before.
+                            .return_inserts_newline(s.rune_prefs.send_shortcut_ctrl_enter)
                             // Task-8: the model accessor makes the draft field focusable
                             // (Rune focuses a text field only when `input.access` exists)
                             // and is where the palette hands focus back to on close.
@@ -354,7 +478,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_botto
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rune::{ElementInfo, Env, Runtime};
+    use rune::{ElementInfo, Env, Key, KeyEvent, Mods, Runtime};
     use std::sync::Arc;
 
     fn composer_view(s: &AppState, cx: &mut rune::Cx<AppState>) -> El {
@@ -440,5 +564,142 @@ mod tests {
         assert_eq!(stop.label.as_deref(), Some("Durdur"), "busy flip swaps the label");
         assert_eq!(stop.help.as_deref(), Some("Durdur"), "busy flip swaps the tooltip");
         assert!((stop.opacity - 1.0).abs() < 0.01, "stop is never dimmed");
+    }
+
+    #[test]
+    fn token_chip_unknown_cache_reads_as_dash_not_zero() {
+        let usage = LastTurnUsage {
+            input: 12_400,
+            cache_read: None,
+            cache_write: None,
+            estimated: false,
+            output: 3_210,
+        };
+        let (short, detail) = token_chip_texts(&usage);
+        assert_eq!(short, "12.400 giriş · — önbellek okuma · — önbellek yazma · 3.210 çıkış");
+        assert!(detail.contains("— (bilinmiyor)"), "detail: {detail}");
+        assert!(!short.contains("0 önbellek"), "unknown cache is never 0: {short}");
+    }
+
+    #[test]
+    fn token_chip_known_cache_shows_its_number() {
+        let usage = LastTurnUsage {
+            input: 900,
+            cache_read: Some(128_400),
+            cache_write: Some(2_500),
+            estimated: false,
+            output: 0,
+        };
+        let (short, detail) = token_chip_texts(&usage);
+        assert_eq!(short, "900 giriş · 128.400 önbellek okuma · 2.500 önbellek yazma · 0 çıkış");
+        assert!(!detail.contains('—'), "known cache needs no dash: {detail}");
+        assert!(!detail.contains("tahmini"), "reported counts carry no estimate mark: {detail}");
+    }
+
+    #[test]
+    fn token_chip_zero_cache_is_a_number_and_axes_are_independent() {
+        // Some(0) is a reported zero, distinct from unknown (None).
+        let usage = LastTurnUsage {
+            input: 10,
+            cache_read: Some(0),
+            cache_write: None,
+            estimated: true,
+            output: 5,
+        };
+        let (short, detail) = token_chip_texts(&usage);
+        assert_eq!(short, "10 giriş · 0 önbellek okuma · — önbellek yazma · 5 çıkış");
+        assert!(detail.contains("0 önbellek okuma"), "detail: {detail}");
+        assert!(detail.contains("— (bilinmiyor)"), "detail: {detail}");
+        assert!(detail.ends_with("(tahmini)"), "estimated counts are marked: {detail}");
+    }
+
+    #[test]
+    fn fmt_tokens_grouping_edges() {
+        assert_eq!(fmt_tokens(0), "0");
+        assert_eq!(fmt_tokens(999), "999");
+        assert_eq!(fmt_tokens(1000), "1.000");
+        assert_eq!(fmt_tokens(999_999), "999.999");
+        assert_eq!(fmt_tokens(1_000_000), "1.000.000");
+        assert_eq!(fmt_tokens(u64::MAX), "18.446.744.073.709.551.615");
+    }
+
+    #[test]
+    fn token_chip_hidden_while_state_has_no_per_turn_usage() {
+        // `AppState` today carries only aggregate telemetry, so the chip
+        // must not render at all — and the pill layout stays intact.
+        let s = state_with_bot();
+        assert!(last_turn_usage(&s).is_none());
+        let mut rt = Runtime::new(s, composer_view, (900.0, 400.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        assert!(
+            rt.elements()
+                .iter()
+                .all(|e| e.key.as_deref() != Some("composer-token-chip")),
+            "no token chip element without per-turn data"
+        );
+        assert!(
+            rt.elements()
+                .iter()
+                .all(|e| e.text.as_deref().is_none_or(|t| !t.contains("önbellek"))),
+            "no fabricated token figures drawn"
+        );
+        let _ = send_info(&rt);
+    }
+
+    /// Focused composer runtime with a draft caret at the end, ready for
+    /// key events (the vendor TextArea tests drive the same way).
+    fn composer_key_rt(ctrl_enter_pref: bool) -> Runtime<AppState> {
+        let mut s = state_with_bot();
+        s.rune_prefs.send_shortcut_ctrl_enter = ctrl_enter_pref;
+        s.draft.text = "merhaba".to_string();
+        let end = s.draft.text.chars().count();
+        s.draft.anchor = end;
+        s.draft.focus = end;
+        s.draft.focused = true;
+        let mut rt = Runtime::new(s, composer_view, (900.0, 400.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        rt
+    }
+
+    fn sent_user_texts(rt: &Runtime<AppState>) -> Vec<String> {
+        rt.state
+            .messages
+            .iter()
+            .filter(|m| m.role == kumo_proto::MessageRole::User)
+            .map(|m| m.text.clone())
+            .collect()
+    }
+
+    #[test]
+    fn enter_sends_when_ctrl_enter_pref_off() {
+        // Default mode (pref off): plain Enter submits exactly as before.
+        let mut rt = composer_key_rt(false);
+        rt.key(KeyEvent::from(Key::Enter));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(sent_user_texts(&rt), ["merhaba"], "Enter submits the draft");
+        assert!(rt.state.draft.text.is_empty(), "draft clears on send");
+        assert_eq!(rt.state.busy_bot.as_deref(), Some("bot-1"));
+    }
+
+    #[test]
+    fn enter_newlines_and_primary_enter_sends_when_ctrl_enter_pref_on() {
+        let mut rt = composer_key_rt(true);
+        // Plain Enter now inserts a newline and submits nothing.
+        rt.key(KeyEvent::from(Key::Enter));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.draft.text, "merhaba\n", "plain Enter inserts a newline");
+        assert!(sent_user_texts(&rt).is_empty(), "plain Enter must not send");
+        assert!(rt.state.busy_bot.is_none());
+
+        // Primary modifier + Enter (Ctrl on Windows/Linux, per the vendor
+        // Mods contract) submits through the same on_submit path.
+        rt.key(KeyEvent {
+            key: Key::Enter,
+            mods: Mods { cmd: true, ctrl: true, ..Mods::default() },
+        });
+        rt.frame(1.0 / 60.0);
+        assert_eq!(sent_user_texts(&rt), ["merhaba"], "primary+Enter submits (trimmed)");
+        assert!(rt.state.draft.text.is_empty(), "draft clears on send");
+        assert_eq!(rt.state.busy_bot.as_deref(), Some("bot-1"));
     }
 }

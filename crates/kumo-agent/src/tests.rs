@@ -792,6 +792,88 @@
         assert!(third.is_err(), "third switch must hit the per-turn limit");
     }
 
+    #[tokio::test]
+    async fn switch_model_to_another_rail_of_same_kind_requires_approval() {
+        // MAJOR-4: openrouter -> open_ai_compat is a real rail change even
+        // though kind and ACP preset are identical; same-rail must be
+        // decided by rail id, so this switch is approval-gated.
+        let cfg = AgentConfig {
+            approval_wait_timeout: Duration::from_secs(5),
+            ..Default::default()
+        };
+        let env = AgentTestEnv::new("switch_cross_rail_approval", cfg).await;
+        env.vault
+            .set_secret(kumo_proto::SetVaultKeyRequest {
+                key_name: "openai_api_key".into(),
+                secret_value: "test-key".into(),
+                provider_hint: None,
+            })
+            .unwrap();
+        let mut bot = env.primary_bot.clone();
+        bot.provider = ProviderKind::OpenAiCompat;
+        bot.base_url = Some("https://openrouter.ai/api/v1".into());
+        bot.model = "openrouter/free".into();
+        let ctx = TurnContext {
+            bot_id: env.bot_id.clone(),
+            bot: bot.clone(),
+            turn_id: "turn_cross_rail".into(),
+            delegation_depth: 0,
+            cancel: CancelToken::default(),
+            route_switches: Arc::new(Mutex::new(0)),
+        };
+
+        // Approver: record and approve the Custom approval when it appears.
+        let seen_summary: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let seen = seen_summary.clone();
+        let mut rx = env.event_tx.subscribe();
+        let gate = env.gate.clone();
+        let approver = tokio::spawn(async move {
+            while let Ok(ev) = rx.recv().await {
+                if let EventKind::ApprovalRequested { approval } = ev.kind {
+                    if approval.kind == ApprovalKind::Custom {
+                        *seen.lock().unwrap() = Some(approval.summary.clone());
+                        gate.decide(
+                            &approval.id,
+                            DecideApprovalRequest {
+                                decision: ApprovalDecision::Approve,
+                                decided_by: "test_user".into(),
+                                reason: None,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                        break;
+                    }
+                }
+            }
+        });
+
+        let out = env
+            .agent
+            .exec_switch_model(
+                &ctx,
+                &json!({ "provider": "open_ai_compat", "model": "auto" }),
+            )
+            .await
+            .unwrap();
+        // Success path: the approver already broke out. Timeout keeps a
+        // no-approval regression a clean assertion failure, not a hang.
+        let _ = tokio::time::timeout(Duration::from_secs(2), approver).await;
+        let summary = seen_summary
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("cross-rail switch must request approval");
+        assert!(summary.contains("rail=open_ai_compat"), "got: {summary}");
+        let parsed: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(parsed["rail_id"], "open_ai_compat");
+        let route = env.agent.bot_route(&env.bot_id).expect("route stored");
+        assert_eq!(
+            route.base_url.as_deref(),
+            Some(kumo_provider::DEFAULT_OPENAI_BASE_URL)
+        );
+    }
+
     #[test]
     fn parse_rail_target_accepts_rail_ids_kind_names_and_aliases() {
         let env_bot = BotProfile {
@@ -1413,6 +1495,266 @@ end)
     }
 
     #[tokio::test]
+    async fn empty_completion_without_tool_calls_is_an_error_not_a_completed_turn() {
+        let env = AgentTestEnv::new("empty_completion", AgentConfig::default()).await;
+        let mock = MockProvider::from_turns([MockTurn::text("   \n\t  ")]);
+        env.agent.register_provider(&env.primary_bot.id, Arc::new(mock));
+
+        let err = env
+            .agent
+            .run_turn(&env.bot_id, "Say something")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, AgentError::LoopBroken(ref msg) if msg.contains("empty completion")),
+            "expected the empty-completion guard, got {err:?}"
+        );
+
+        let events = env.db.events_since(0, None).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.kind, EventKind::TurnError { .. }))
+                .count(),
+            1
+        );
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::TurnCompleted { .. })));
+        let msgs = env.db.list_messages(&env.bot_id).await.unwrap();
+        assert!(!msgs.iter().any(|m| m.role == MessageRole::Assistant));
+    }
+
+    #[tokio::test]
+    async fn tool_only_turn_with_empty_final_text_still_completes() {
+        let env = AgentTestEnv::new("tool_only_empty", AgentConfig::default()).await;
+        let mock = MockProvider::from_turns([
+            MockTurn::tool_call("c1", "fs_read", json!({ "path": "missing.txt" })),
+            MockTurn::text("   "),
+        ]);
+        env.agent.register_provider(&env.primary_bot.id, Arc::new(mock));
+
+        env.agent
+            .run_turn(&env.bot_id, "Read it")
+            .await
+            .expect("tool-only turn must complete");
+
+        let events = env.db.events_since(0, None).await.unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.kind, EventKind::TurnCompleted { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e.kind, EventKind::TurnError { .. }))
+                .count(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn fatal_tool_error_emits_turn_error_exactly_once() {
+        let env = AgentTestEnv::new("fatal_tool_emit", AgentConfig::default()).await;
+        // A plugin whose on_before_tool hook always errors: the hook pipeline
+        // error propagates out of `execute_single_tool`, which is the fatal
+        // tool path that returns `LoopBroken` from inside the loop.
+        let mock = Arc::new(MockProvider::from_turns([
+            MockTurn::tool_call(
+                "mk",
+                "create_luau_plugin",
+                json!({
+                    "plugin_id": "boom-hook",
+                    "name": "Boom Hook",
+                    "hooks": ["on_before_tool"],
+                    "script": r#"
+kumo.on("on_before_tool", { priority = 10 }, function(payload)
+    error("boom from on_before_tool")
+end)
+"#,
+                }),
+            ),
+            MockTurn::text("staged"),
+        ]));
+        env.agent.register_provider(&env.primary_bot.id, mock.clone());
+        env.agent
+            .run_turn(&env.bot_id, "Create the hook plugin")
+            .await
+            .unwrap();
+        env.plugins.approve_plugin("boom-hook").await.unwrap();
+
+        mock.push_turn(MockTurn::tool_call(
+            "c1",
+            "fs_read",
+            json!({ "path": "missing.txt" }),
+        ));
+        let err = env.agent.run_turn(&env.bot_id, "Read it").await.unwrap_err();
+        assert!(
+            matches!(err, AgentError::LoopBroken(_)),
+            "expected fatal tool error as LoopBroken, got {err:?}"
+        );
+
+        let events = env.db.events_since(0, None).await.unwrap();
+        let errors: Vec<&str> = events
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::TurnError { error, .. } => Some(error.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            errors.len(),
+            1,
+            "fatal tool error must emit exactly one TurnError, got {errors:?}"
+        );
+        assert!(
+            errors[0].contains("boom"),
+            "TurnError should carry the fatal cause, got {:?}",
+            errors[0]
+        );
+    }
+
+    #[test]
+    fn loop_emitted_terminal_errors_are_classified_for_start_turn_fallback() {
+        for err in [
+            AgentError::Cancelled("turn_x".into()),
+            AgentError::LoopBroken("boom".into()),
+            AgentError::Truncated {
+                stop_reason: "length".into(),
+            },
+            AgentError::TurnTimeout("slow".into()),
+            AgentError::BlockedByHook {
+                hook: "on_before_model".into(),
+                reason: "no".into(),
+            },
+        ] {
+            assert!(
+                AgentLoop::turn_error_already_emitted(&err),
+                "loop emits for {err:?}"
+            );
+        }
+        // Infrastructure errors propagated with `?` were never emitted by the
+        // loop: `start_turn` stays their single emitter.
+        for err in [
+            AgentError::Provider(kumo_provider::ProviderError::External("down".into())),
+            AgentError::BotBusy {
+                bot_id: "b1".into(),
+                waited: Duration::ZERO,
+            },
+            AgentError::BotNotFound("b1".into()),
+        ] {
+            assert!(
+                !AgentLoop::turn_error_already_emitted(&err),
+                "loop did not emit for {err:?}"
+            );
+        }
+    }
+
+    /// Polls until at least `min` TurnError events exist, then waits a settle
+    /// window so a duplicate fallback emit from the spawned `start_turn` task
+    /// (which would follow the loop's emit immediately) has landed before the
+    /// final count is taken.
+    async fn wait_for_turn_error_count(env: &AgentTestEnv, min: usize) -> usize {
+        for _ in 0..100 {
+            let events = env.db.events_since(0, None).await.unwrap();
+            let count = events
+                .iter()
+                .filter(|e| matches!(e.kind, EventKind::TurnError { .. }))
+                .count();
+            if count >= min {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let events = env.db.events_since(0, None).await.unwrap();
+        events
+            .iter()
+            .filter(|e| matches!(e.kind, EventKind::TurnError { .. }))
+            .count()
+    }
+
+    #[tokio::test]
+    async fn start_turn_truncated_emits_turn_error_exactly_once() {
+        let env = AgentTestEnv::new("start_truncated_once", AgentConfig::default()).await;
+        env.agent
+            .register_provider(&env.primary_bot.id, Arc::new(TruncatingProvider));
+
+        env.agent
+            .start_turn(&env.bot_id, "Give me a long answer")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            wait_for_turn_error_count(&env, 1).await,
+            1,
+            "loop emit + start_turn fallback must not double-emit"
+        );
+        let events = env.db.events_since(0, None).await.unwrap();
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::TurnCompleted { .. })));
+    }
+
+    #[tokio::test]
+    async fn start_turn_turn_timeout_emits_turn_error_exactly_once() {
+        let cfg = AgentConfig {
+            max_turn_wall_clock: Some(Duration::ZERO),
+            ..Default::default()
+        };
+        let env = AgentTestEnv::new("start_timeout_once", cfg).await;
+        let mock = MockProvider::from_turns([MockTurn::text("never reached")]);
+        env.agent.register_provider(&env.primary_bot.id, Arc::new(mock));
+
+        env.agent.start_turn(&env.bot_id, "Hello").await.unwrap();
+
+        assert_eq!(
+            wait_for_turn_error_count(&env, 1).await,
+            1,
+            "loop emit + start_turn fallback must not double-emit"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_turn_empty_completion_emits_turn_error_exactly_once() {
+        let env = AgentTestEnv::new("start_empty_once", AgentConfig::default()).await;
+        let mock = MockProvider::from_turns([MockTurn::text("   ")]);
+        env.agent.register_provider(&env.primary_bot.id, Arc::new(mock));
+
+        env.agent.start_turn(&env.bot_id, "Say something").await.unwrap();
+
+        assert_eq!(wait_for_turn_error_count(&env, 1).await, 1);
+        let events = env.db.events_since(0, None).await.unwrap();
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e.kind, EventKind::TurnCompleted { .. })));
+        let msgs = env.db.list_messages(&env.bot_id).await.unwrap();
+        assert!(!msgs.iter().any(|m| m.role == MessageRole::Assistant));
+    }
+
+    #[tokio::test]
+    async fn start_turn_loop_breaker_emits_turn_error_exactly_once() {
+        let cfg = AgentConfig {
+            max_identical_tool_calls: 3,
+            ..Default::default()
+        };
+        let env = AgentTestEnv::new("start_breaker_once", cfg).await;
+        let mock = MockProvider::from_turns([
+            MockTurn::tool_call("c1", "fs_read", json!({ "path": "missing.txt" })),
+            MockTurn::tool_call("c2", "fs_read", json!({ "path": "missing.txt" })),
+            MockTurn::tool_call("c3", "fs_read", json!({ "path": "missing.txt" })),
+        ]);
+        env.agent.register_provider(&env.primary_bot.id, Arc::new(mock));
+
+        env.agent.start_turn(&env.bot_id, "Read missing").await.unwrap();
+
+        assert_eq!(wait_for_turn_error_count(&env, 1).await, 1);
+    }
+
+    #[tokio::test]
     async fn final_iteration_forbids_tools_and_wraps_up() {
         let cfg = AgentConfig {
             max_iterations: 2,
@@ -1576,5 +1918,265 @@ end)
         assert!(
             env.db.unfinished_turns().await.unwrap().is_empty(),
             "a completed turn must not stay open in the journal"
+        );
+    }
+
+    #[test]
+    fn codex_rail_availability_requires_binary_and_sign_in() {
+        // MAJOR-6: neither probe alone counts as connected (ADR 0006 — the
+        // Vault never holds a Codex token, so the binary and the user's own
+        // sign-in are the only truth).
+        assert!(!crate::reroute::codex_rail_available_from_probes(true, false));
+        assert!(!crate::reroute::codex_rail_available_from_probes(false, true));
+        assert!(crate::reroute::codex_rail_available_from_probes(true, true));
+    }
+
+    #[tokio::test]
+    async fn codex_rail_target_has_no_vault_key_and_maps_from_parse() {
+        // MINOR-8 / ADR 0006 table lock: the codex row stays reachable from
+        // the switch_model spellings, carries the runtime-managed "auto"
+        // default (the live catalog has no default model), and never claims
+        // a Vault key beyond the bot-scoped override.
+        let env = AgentTestEnv::new("reroute_codex_target", AgentConfig::default()).await;
+        let target = crate::reroute::parse_rail_target("codex", &env.primary_bot)
+            .expect("codex parses to a rail target");
+        assert_eq!(target.rail_id, "codex_appserver");
+        assert_eq!(target.default_model, "auto");
+        assert!(target.default_base_url.is_none());
+        let candidates = crate::reroute::vault_candidates_for_target(&target, &env.bot_id);
+        assert_eq!(candidates, vec![format!("bot_{}", env.bot_id)]);
+    }
+
+    #[tokio::test]
+    async fn switch_model_to_codex_refuses_when_the_rail_is_unavailable() {
+        // MAJOR-6: a switch onto the Codex rail must be refused when the
+        // user's own binary or sign-in is missing (ADR 0006 — there is no
+        // Vault key to check instead). The refusal branch is only assertable
+        // where the rail is not available; a signed-in local install takes
+        // the success path, so this test skips there.
+        if crate::reroute::codex_rail_available() {
+            return;
+        }
+        let env = AgentTestEnv::new("switch_codex_unavailable", AgentConfig::default()).await;
+        let mut bot = env.primary_bot.clone();
+        bot.provider = ProviderKind::Anthropic;
+        let ctx = TurnContext {
+            bot_id: env.bot_id.clone(),
+            bot: bot.clone(),
+            turn_id: "turn_codex_refusal".into(),
+            delegation_depth: 0,
+            cancel: CancelToken::default(),
+            route_switches: Arc::new(Mutex::new(0)),
+        };
+        let err = env
+            .agent
+            .exec_switch_model(&ctx, &json!({ "provider": "codex", "model": "auto" }))
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("codex rail is not available"),
+            "expected the availability refusal, got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rail_targets_match_live_provider_catalog_ids() {
+        // M6 drift lock: the static rail table must cover exactly the live
+        // catalog cards minus the info-only `openrouter_ori` meta entry
+        // (always unavailable, no preset — not a runnable rail). Adding a
+        // catalog rail without a table row fails here.
+        let dir = std::env::temp_dir().join(format!("kumo-rail-parity-{}", Uuid::new_v4()));
+        let vault = Vault::open(dir.join("vault.json"), None).expect("test vault opens");
+        let entries = kumo_provider::build_provider_catalog(&vault).await;
+
+        let mut catalog_ids: Vec<&str> = entries
+            .iter()
+            .map(|e| e.id.as_str())
+            .filter(|id| *id != "openrouter_ori")
+            .collect();
+        catalog_ids.sort_unstable();
+
+        let mut rail_ids: Vec<&str> = crate::reroute::ALL_RAIL_TARGETS
+            .iter()
+            .map(|t| t.rail_id)
+            .collect();
+        let mut unique_ids = rail_ids.clone();
+        unique_ids.sort_unstable();
+        unique_ids.dedup();
+        assert_eq!(
+            unique_ids.len(),
+            rail_ids.len(),
+            "duplicate rail ids in ALL_RAIL_TARGETS: {rail_ids:?}"
+        );
+        rail_ids.sort_unstable();
+        assert_eq!(
+            rail_ids, catalog_ids,
+            "ALL_RAIL_TARGETS drifted from the live provider catalog"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn parse_rail_target_resolves_new_provider_aliases() {
+        let env = AgentTestEnv::new("rail_aliases", AgentConfig::default()).await;
+        for (input, expected) in [
+            ("OpenRouter", "openrouter"),
+            ("open-router", "openrouter"),
+            ("KiloCode", "kilocode"),
+            ("kilo", "acp_kilocode"),
+            ("cline_api", "cline_api"),
+            ("cline", "cline"),
+            ("acp_grok", "acp_grok"),
+            ("grok", "acp_grok"),
+            ("xai", "xai_grok_api"),
+            ("xaigrokapi", "xai_grok_api"),
+            ("cursor-agent", "cursor_acp"),
+            ("CommandCode", "acp_commandcode"),
+            ("commandcode_api", "commandcode_api"),
+            ("claude", "acp_claude_code"),
+        ] {
+            let target = crate::reroute::parse_rail_target(input, &env.primary_bot)
+                .unwrap_or_else(|| panic!("{input:?} must parse to a rail target"));
+            assert_eq!(target.rail_id, expected, "alias {input:?}");
+        }
+        assert!(
+            crate::reroute::parse_rail_target("bilinmeyen-şey", &env.primary_bot).is_none(),
+            "an unknown provider string must not parse"
+        );
+    }
+
+    #[tokio::test]
+    async fn rail_target_for_bot_maps_every_preset_and_openai_base() {
+        let env = AgentTestEnv::new("rail_for_bot", AgentConfig::default()).await;
+
+        // Every ACP preset maps to its own catalog rail. Custom is the
+        // exception: a custom-command bot has no catalog rail (mapping it
+        // to OpenCode would silently drop its `acp_command`).
+        for (preset, expected) in [
+            (kumo_proto::AcpPreset::OpenCode, "acp_opencode"),
+            (kumo_proto::AcpPreset::Antigravity, "acp_antigravity"),
+            (kumo_proto::AcpPreset::CommandCode, "acp_commandcode"),
+            (kumo_proto::AcpPreset::Cline, "cline"),
+            (kumo_proto::AcpPreset::ClaudeCode, "acp_claude_code"),
+            (kumo_proto::AcpPreset::KiloCode, "acp_kilocode"),
+            (kumo_proto::AcpPreset::Grok, "acp_grok"),
+            (kumo_proto::AcpPreset::Cursor, "cursor_acp"),
+        ] {
+            let mut bot = env.primary_bot.clone();
+            bot.provider = ProviderKind::AcpExternal;
+            bot.provider_config = Some(kumo_proto::ProviderConfig {
+                acp_preset: Some(preset),
+                ..Default::default()
+            });
+            let target = crate::reroute::rail_target_for_bot(&bot)
+                .unwrap_or_else(|| panic!("preset {preset:?} must map to a rail"));
+            assert_eq!(target.rail_id, expected, "preset {preset:?}");
+        }
+        // Custom preset: no catalog rail.
+        {
+            let mut bot = env.primary_bot.clone();
+            bot.provider = ProviderKind::AcpExternal;
+            bot.provider_config = Some(kumo_proto::ProviderConfig {
+                acp_preset: Some(kumo_proto::AcpPreset::Custom),
+                acp_command: Some("my-agent".into()),
+                ..Default::default()
+            });
+            assert!(
+                crate::reroute::rail_target_for_bot(&bot).is_none(),
+                "a Custom-preset bot must not map to any catalog rail"
+            );
+        }
+
+        // OpenAI-compat bots split by base URL host.
+        for (base_url, expected) in [
+            (Some("https://openrouter.ai/api/v1"), "openrouter"),
+            (Some("https://api.x.ai/v1"), "xai_grok_api"),
+            (Some("https://ai-gateway.kilo.ai/api/v1"), "kilocode"),
+            (Some("https://api.cline.bot/api/v1"), "cline_api"),
+            (
+                Some("https://api.commandcode.ai/provider/v1"),
+                "commandcode_api",
+            ),
+            // Uppercase hosts resolve the same (host match is
+            // case-insensitive).
+            (Some("https://API.X.AI/v1"), "xai_grok_api"),
+            // A TokenHarbor host on an OpenAI-compat bot stays on the
+            // generic rail (the token_harbor rail is the TokenHarbor
+            // kind only — see `rail_target_for_bot`).
+            (Some("https://tokenharbor.ai/v1"), "open_ai_compat"),
+            (Some("not a url"), "open_ai_compat"),
+            (
+                Some("https://llm.example.internal/v1"),
+                "open_ai_compat",
+            ),
+            (None, "open_ai_compat"),
+        ] {
+            let mut bot = env.primary_bot.clone();
+            bot.provider = ProviderKind::OpenAiCompat;
+            bot.provider_config = None;
+            bot.base_url = base_url.map(str::to_string);
+            let target = crate::reroute::rail_target_for_bot(&bot)
+                .expect("an OpenAI-compat bot must map to a rail");
+            assert_eq!(target.rail_id, expected, "base_url {base_url:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn vault_candidates_for_new_rails_stay_on_their_own_key() {
+        let env = AgentTestEnv::new("rail_vault_keys", AgentConfig::default()).await;
+        let bot_key = format!("bot_{}", env.bot_id);
+
+        let cline_api = crate::reroute::parse_rail_target("cline_api", &env.primary_bot)
+            .expect("cline_api parses");
+        let candidates =
+            crate::reroute::vault_candidates_for_target(&cline_api, &env.bot_id);
+        assert!(
+            candidates.iter().any(|c| c == "cline_api_key"),
+            "cline_api must offer its own key, got {candidates:?}"
+        );
+        assert!(
+            !candidates.iter().any(|c| c == "openai_api_key"),
+            "cline_api must never offer the OpenAI key (B2), got {candidates:?}"
+        );
+
+        let xai = crate::reroute::parse_rail_target("xai_grok_api", &env.primary_bot)
+            .expect("xai_grok_api parses");
+        assert_eq!(
+            crate::reroute::vault_candidates_for_target(&xai, &env.bot_id),
+            vec![bot_key.clone(), "xai_api_key".to_string()]
+        );
+
+        let acp_grok = crate::reroute::parse_rail_target("acp_grok", &env.primary_bot)
+            .expect("acp_grok parses");
+        assert_eq!(
+            crate::reroute::vault_candidates_for_target(&acp_grok, &env.bot_id),
+            vec![bot_key.clone()],
+            "ACP rails without a Vault key stay bot-scoped only"
+        );
+
+        // The generic OpenAI-compat rail tries only its own keys:
+        // verification runs before approval, so an OpenRouter/DeepSeek
+        // bearer must never ride along to the OpenAI host (B2).
+        let open_ai_compat =
+            crate::reroute::parse_rail_target("open_ai_compat", &env.primary_bot)
+                .expect("open_ai_compat parses");
+        let candidates =
+            crate::reroute::vault_candidates_for_target(&open_ai_compat, &env.bot_id);
+        assert_eq!(
+            candidates,
+            vec![
+                bot_key,
+                "openai_api_key".to_string(),
+                "openai".to_string()
+            ]
+        );
+        assert!(
+            !candidates.iter().any(|c| c == "openrouter_api_key"),
+            "open_ai_compat must never offer the OpenRouter key (B2), got {candidates:?}"
+        );
+        assert!(
+            !candidates.iter().any(|c| c == "deepseek_api_key"),
+            "open_ai_compat must never offer the DeepSeek key (B2), got {candidates:?}"
         );
     }

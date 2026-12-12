@@ -381,7 +381,60 @@ impl AppState {
         harbor.install_kind = Some(ProviderInstallKind::Automatic);
         harbor.cli_version = Some("2.0.0".to_string());
         harbor.update_command = Some("tokenharbor upgrade".to_string());
-        self.providers = vec![antigravity, installing, copilot, opencode, compat, harbor];
+        // 7 · Vault token required: the key form opens inline.
+        let mut vault_demo = demo_entry(
+            "demo_vault_token",
+            "Vault Anahtarlı",
+            ProviderKind::OpenAiCompat,
+            None,
+            ProviderAuthKind::ApiKey,
+            false,
+            ProviderSetupStep::VaultToken,
+        );
+        vault_demo.vault_key_name = Some("demo_anahtar_key".to_string());
+        vault_demo.default_model = Some("vault-chat".to_string());
+        vault_demo.status_detail = Some("Devam etmek için API anahtarı gerekir.".to_string());
+        // 8 · Manual-only install: the command is the instruction.
+        let mut manual_demo = demo_entry(
+            "demo_manual_cli",
+            "Elle Kurulum",
+            ProviderKind::AcpExternal,
+            Some(AcpPreset::ClaudeCode),
+            ProviderAuthKind::AcpCli,
+            false,
+            ProviderSetupStep::InstallCli,
+        );
+        manual_demo.install_kind = Some(ProviderInstallKind::ManualOnly);
+        manual_demo.install_command = Some("curl -fsSL https://example.com/install.sh | bash".to_string());
+        manual_demo.install_state = ProviderInstallState::Missing;
+        manual_demo.status_detail = Some("Bu CLI elle kurulur.".to_string());
+        manual_demo.default_model = Some("elle/model".to_string());
+        // 9 · Paste-code login pending: the code field rides along.
+        let mut paste_demo = demo_entry(
+            "demo_paste_login",
+            "Kodlu Giriş",
+            ProviderKind::AcpExternal,
+            Some(AcpPreset::Antigravity),
+            ProviderAuthKind::AcpCli,
+            false,
+            ProviderSetupStep::PasteOAuthCode,
+        );
+        paste_demo.status_detail = Some("Tarayıcı girişi bekleniyor.".to_string());
+        paste_demo.default_model = Some("paste/demo".to_string());
+        self.provider_login_sessions.insert(
+            "demo_paste_login".to_string(),
+            ProviderLoginResponse {
+                ok: false,
+                session_id: Some("demo-paste-session".to_string()),
+                phase: ProviderLoginPhase::Pending,
+                authorization_url: Some("https://example.com/oauth/authorize?demo=1".to_string()),
+                user_code: None,
+                setup_step: ProviderSetupStep::PasteOAuthCode,
+                detail: Some("Callback kodu bekleniyor.".to_string()),
+                error: None,
+            },
+        );
+        self.providers = vec![antigravity, installing, copilot, opencode, compat, harbor, vault_demo, manual_demo, paste_demo];
         self.providers_loaded = true;
         self.providers_loading = false;
         self.providers_error = None;
@@ -427,5 +480,78 @@ impl AppState {
         self.busy_bot = None;
         self.busy_turn = None;
         self.rebuild_timeline();
+    }
+
+    /// Model-picker bench: one provider with 1000 synthetic models and
+    /// the menu open on it. Times the cold projection build, a warm
+    /// (cache-hit) re-read and one full overlay construction, recorded
+    /// in bench_note like bench20k; per-frame mount cost belongs to the
+    /// Runtime scenes (chat tests) and the motion gate.
+    pub fn run_model_bench(&mut self) {
+        self.load_demo();
+        let template = self
+            .providers
+            .iter()
+            .find(|e| e.id == "open_ai_compat")
+            .expect("demo entry")
+            .clone();
+        self.providers = vec![template];
+        self.providers_loaded = true;
+        self.providers_loading = false;
+        self.providers_error = None;
+        self.provider_models.clear();
+        self.provider_busy.clear();
+        self.provider_errors.clear();
+        let models: Vec<ProviderModelInfo> = (0..1000u32)
+            .map(|i| ProviderModelInfo {
+                id: format!("bench/model-{i:04}"),
+                display_name: Some(format!("Bench Model {i}")),
+                is_free: i % 5 == 0,
+                context_window: Some(128_000),
+                supported_efforts: if i % 4 == 0 {
+                    vec!["low".to_string(), "high".to_string()]
+                } else {
+                    Vec::new()
+                },
+                default_effort: (i % 4 == 0).then_some("low".to_string()),
+                price_input_micro_per_mtok: Some(150_000 * u64::from(i % 3 + 1)),
+                price_output_micro_per_mtok: Some(600_000 * u64::from(i % 3 + 1)),
+                supports_vision: Some(i % 2 == 0),
+                supports_tools: Some(true),
+                supports_reasoning: i % 3 == 0,
+            })
+            .collect();
+        self.provider_models.insert("open_ai_compat".to_string(), models);
+        self.header_pinned_models.clear();
+        self.header_recents.clear();
+        self.header_model_query.clear();
+        self.header_model_pending_query = None;
+        self.header_rail_focus = Some("open_ai_compat".to_string());
+        self.header_model_menu_open = true;
+
+        let started = Instant::now();
+        let proj = self.header_projection();
+        let projected = started.elapsed();
+        let started = Instant::now();
+        let proj2 = self.header_projection();
+        let cached = started.elapsed();
+        let same_proj = std::sync::Arc::ptr_eq(&proj, &proj2);
+        let theme = crate::theme::UiTheme::new(false);
+        let kit = theme.kit();
+        let started = Instant::now();
+        let _overlay = crate::chat::model_menu_overlay(
+            self,
+            &kit,
+            &theme,
+            1280.0,
+            800.0,
+            0.0,
+            1280.0,
+        );
+        let overlay = started.elapsed();
+        self.bench_note = Some(format!(
+            "modelbench: 1000 models +synthetic current, projection {projected:?}, cached {cached:?} (same={same_proj}), overlay {overlay:?}, flat rows {}",
+            proj.flat_rows.len()
+        ));
     }
 }

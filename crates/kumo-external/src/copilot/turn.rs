@@ -1,7 +1,9 @@
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
+
+use serde_json::Value;
 
 use copilot_sdk::types::{CreateSessionOptions, MessageOptions, SystemMessageConfig};
 use copilot_sdk::Client;
@@ -18,6 +20,109 @@ use super::permission::KumoCopilotPermissionHandler;
 use super::usage::{parse_copilot_assistant_usage, session_usage_metrics};
 use super::COPILOT_APPROVAL_TIMEOUT;
 use super::COPILOT_TURN_TIMEOUT;
+
+/// How long the event forwarder may take to drain the retained broadcast
+/// events after the session is disconnected (see `run_sdk_turn`). The
+/// drain only replays already-buffered events, so this is a bound against
+/// a stalled downstream channel, not part of the normal path.
+const FORWARD_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// A `session.warning` payload reduced to the fields we surface. The
+/// runtime sends `warningType` plus a human-readable `message`; a
+/// `policy_blocked` warning means the prompt was refused (for example by
+/// a `userPromptSubmitted` hook) and no model turn ran at all, which the
+/// SDK's `send_and_wait` reports as an idle completion with no assistant
+/// message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct CopilotSessionWarning {
+    pub(super) warning_type: String,
+    pub(super) message: String,
+}
+
+pub(super) fn parse_session_warning(data: &Value) -> Option<CopilotSessionWarning> {
+    let warning_type = data
+        .get("warningType")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let message = data
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    if warning_type.is_empty() && message.is_empty() {
+        return None;
+    }
+    Some(CopilotSessionWarning {
+        warning_type: warning_type.to_string(),
+        message: if message.is_empty() {
+            "Copilot session warning".to_string()
+        } else {
+            message.to_string()
+        },
+    })
+}
+
+pub(super) fn is_policy_blocked_warning(warning: &CopilotSessionWarning) -> bool {
+    warning.warning_type.eq_ignore_ascii_case("policy_blocked")
+}
+
+pub(super) fn session_warning_text(warning: &CopilotSessionWarning) -> String {
+    if warning.warning_type.is_empty() {
+        warning.message.clone()
+    } else {
+        format!(
+            "Copilot session warning [{}]: {}",
+            warning.warning_type, warning.message
+        )
+    }
+}
+
+/// Decides whether a completed `send_and_wait` counts as a successful
+/// turn. A turn that reached the caller with no text is an empty
+/// completion and must fail loudly instead of being recorded as a
+/// success; a `policy_blocked` warning fails the turn outright because
+/// the prompt never ran. Other warnings have already been forwarded as
+/// `Warning` events, so they only shape the empty-turn error message.
+pub(super) fn completion_error(
+    has_text: bool,
+    warning: Option<&CopilotSessionWarning>,
+    empty_detail: &str,
+) -> Option<String> {
+    if let Some(warning) = warning {
+        if is_policy_blocked_warning(warning) {
+            return Some(format!(
+                "Copilot turn was blocked by policy: {}",
+                warning.message
+            ));
+        }
+        if !has_text {
+            return Some(format!(
+                "Copilot turn completed with no response ({empty_detail}); {}",
+                session_warning_text(warning)
+            ));
+        }
+        return None;
+    }
+    if has_text {
+        None
+    } else {
+        Some(format!(
+            "Copilot turn completed with no response: {empty_detail}"
+        ))
+    }
+}
+
+/// The part of the final assistant content that was not already streamed
+/// as deltas. `None` means the final content does not extend what was
+/// streamed (for example a delta was skipped after a subscription lag),
+/// so resending it would duplicate text the caller already has.
+pub(super) fn unsent_final_suffix<'a>(
+    final_content: &'a str,
+    streamed: &str,
+) -> Option<&'a str> {
+    final_content.strip_prefix(streamed)
+}
 
 impl CopilotSdkManager {
     pub async fn run_turn(
@@ -148,16 +253,43 @@ impl CopilotSdkManager {
         let emitted_delta = Arc::new(AtomicBool::new(false));
         let emitted_delta_task = Arc::clone(&emitted_delta);
         let produced_task = Arc::clone(&produced);
+        // Delta text actually handed to the caller, in order. The final
+        // fallback compares against this so a trailing delta lost to a
+        // forwarder abort is resent exactly once (see the drain below).
+        let streamed_text = Arc::new(StdMutex::new(String::new()));
+        let streamed_text_task = Arc::clone(&streamed_text);
+        // Latest `session.warning` (a `policy_blocked` one wins): the
+        // forwarder surfaces it immediately, and the completion check
+        // after `send_and_wait` puts it into the turn error.
+        let session_warning = Arc::new(StdMutex::new(None::<CopilotSessionWarning>));
+        let session_warning_task = Arc::clone(&session_warning);
         let mut events = session.subscribe();
         let ev_tx = tx.clone();
         let forward_task = tokio::spawn(async move {
-            while let Ok(event) = events.recv().await {
+            loop {
+                let event = match events.recv().await {
+                    Ok(event) => event,
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            copilot_sdk::subscription::RecvErrorKind::Lagged(_)
+                        ) =>
+                    {
+                        // The subscription lagged and skipped events;
+                        // keep forwarding from the next available one
+                        // instead of silently ending the stream here.
+                        warn!(error = %err, "Copilot session event subscription lagged; some events may have been skipped");
+                        continue;
+                    }
+                    // Closed: the producer is gone and every retained
+                    // event has been drained.
+                    Err(_) => break,
+                };
                 match event.event_type.as_str() {
                     "assistant.message_delta" => {
                         if let Some(delta) = event.data.get("deltaContent").and_then(|v| v.as_str())
                         {
                             if !delta.is_empty() {
-                                emitted_delta_task.store(true, Ordering::SeqCst);
                                 produced_task.store(true, Ordering::SeqCst);
                                 if ev_tx
                                     .send(ExternalAgentEvent::OutputChunk {
@@ -168,6 +300,13 @@ impl CopilotSdkManager {
                                     .is_err()
                                 {
                                     break;
+                                }
+                                // Record the delta only after it was
+                                // handed over, so the buffer always
+                                // reflects what the caller received.
+                                emitted_delta_task.store(true, Ordering::SeqCst);
+                                if let Ok(mut buffered) = streamed_text_task.lock() {
+                                    buffered.push_str(delta);
                                 }
                             }
                         }
@@ -236,6 +375,47 @@ impl CopilotSdkManager {
                         // failure also surfaces from `send_and_wait`, so a retry stays safe.
                         let _ = ev_tx.send(ExternalAgentEvent::Failed { error: msg }).await;
                     }
+                    "session.warning" => {
+                        match parse_session_warning(&event.data) {
+                            Some(warning) => {
+                                let blocked = is_policy_blocked_warning(&warning);
+                                {
+                                    let mut slot = session_warning_task
+                                        .lock()
+                                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                                    if slot.is_none() || blocked {
+                                        *slot = Some(warning.clone());
+                                    }
+                                }
+                                let text = session_warning_text(&warning);
+                                warn!(
+                                    warning_type = %warning.warning_type,
+                                    message = %warning.message,
+                                    "Copilot session warning"
+                                );
+                                // A policy-blocked prompt ran no model
+                                // turn, so it surfaces as a failure; any
+                                // other warning is non-fatal context. Like
+                                // `session.error` above, neither marks the
+                                // turn as produced: a model-availability
+                                // retry stays safe.
+                                if blocked {
+                                    let _ =
+                                        ev_tx.send(ExternalAgentEvent::Failed { error: text }).await;
+                                } else {
+                                    let _ = ev_tx
+                                        .send(ExternalAgentEvent::Warning { message: text })
+                                        .await;
+                                }
+                            }
+                            None => {
+                                debug!(
+                                    event_type = %event.event_type,
+                                    "Copilot session.warning without a readable warning type or message; ignoring"
+                                );
+                            }
+                        }
+                    }
                     "assistant.message" => {
                         // The runtime attributes each response to the concrete model
                         // it routed to, which is the only way to see through `auto`.
@@ -269,7 +449,9 @@ impl CopilotSdkManager {
                                 .await;
                         }
                     }
-                    _ => {}
+                    other => {
+                        debug!(event_type = %other, "ignoring unhandled Copilot session event");
+                    }
                 }
             }
         });
@@ -302,31 +484,96 @@ impl CopilotSdkManager {
                 .await;
         }
 
-        // Give the subscriber a brief beat to drain trailing deltas before aborting.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        forward_task.abort();
+        // Disconnect before stopping the forwarder: stopping the SDK
+        // event loop drops the broadcast producer, so the subscription
+        // first drains every retained event and only then reports
+        // Closed. Awaiting the forwarder (bounded) therefore keeps the
+        // trailing deltas that a fixed sleep followed by abort dropped.
         if let Err(err) = session.disconnect().await {
             debug!(error = %err, "Copilot session disconnect warning");
+        }
+        let abort_handle = forward_task.abort_handle();
+        match tokio::time::timeout(FORWARD_DRAIN_TIMEOUT, forward_task).await {
+            Ok(Ok(())) => {}
+            Ok(Err(join_err)) => {
+                warn!(error = %join_err, "Copilot session event forwarder ended with an error");
+            }
+            Err(_) => {
+                warn!("Copilot session event forwarder did not drain in time; aborting it");
+                abort_handle.abort();
+            }
         }
 
         match send_res {
             Ok(Some(final_ev)) => {
-                if !emitted_delta.load(Ordering::SeqCst) {
-                    if let Some(content) = final_ev.data.get("content").and_then(|v| v.as_str()) {
-                        if !content.is_empty() {
-                            produced.store(true, Ordering::SeqCst);
-                            let _ = tx
+                let final_content = final_ev.data.get("content").and_then(|v| v.as_str());
+                if let Some(content) = final_content {
+                    let streamed = streamed_text
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .clone();
+                    match unsent_final_suffix(content, &streamed) {
+                        Some(suffix) if !suffix.is_empty() => {
+                            if tx
                                 .send(ExternalAgentEvent::OutputChunk {
                                     stream: OutputStream::Stdout,
-                                    text: content.to_string(),
+                                    text: suffix.to_string(),
                                 })
-                                .await;
+                                .await
+                                .is_ok()
+                            {
+                                produced.store(true, Ordering::SeqCst);
+                                emitted_delta.store(true, Ordering::SeqCst);
+                            }
+                        }
+                        Some(_) => {}
+                        None => {
+                            debug!("Copilot final assistant content does not extend the streamed deltas; not resending it");
                         }
                     }
                 }
-                Ok(())
+                // An empty final message is not a successful turn: the
+                // caller still received nothing, so fail through the
+                // normal turn-error path instead of returning Ok.
+                let has_text = emitted_delta.load(Ordering::SeqCst)
+                    || final_content.map(|c| !c.trim().is_empty()).unwrap_or(false);
+                let warning = session_warning
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                match completion_error(
+                    has_text,
+                    warning.as_ref(),
+                    "the assistant message was empty",
+                ) {
+                    Some(message) => Err(ExternalError::ProcessFailed {
+                        code: None,
+                        message,
+                    }),
+                    None => Ok(()),
+                }
             }
-            Ok(None) => Ok(()),
+            Ok(None) => {
+                // Idle with no assistant message: an empty completion
+                // (for example a policy-blocked prompt). If deltas were
+                // already streamed the caller got its answer; otherwise
+                // this must fail instead of masquerading as success.
+                let warning = session_warning
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .clone();
+                match completion_error(
+                    emitted_delta.load(Ordering::SeqCst),
+                    warning.as_ref(),
+                    "the session went idle with no assistant message",
+                ) {
+                    Some(message) => Err(ExternalError::ProcessFailed {
+                        code: None,
+                        message,
+                    }),
+                    None => Ok(()),
+                }
+            }
             Err(err) => Err(ExternalError::ProcessFailed {
                 code: None,
                 message: format!("Copilot turn failed: {err}"),

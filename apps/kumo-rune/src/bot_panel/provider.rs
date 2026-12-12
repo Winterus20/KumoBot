@@ -66,22 +66,21 @@ pub(super) fn provider_section(s: &AppState, kit: &Kit, theme: &UiTheme, bot_id:
             let border = if selected { theme.accent } else { theme.border };
             // Unavailable providers stay visible with the reason but take
             // no press (header-menu parity: badge + detail, no action).
-            let visible_label = if available {
+            // The words come from the providers screen's single status
+            // vocabulary (brief 3.7): next step first, reason second.
+            let info = crate::providers::entry_status(s, entry);
+            let hint = crate::providers::provider_step_hint(info.group);
+            let visible_label = if info.group == crate::providers::ProviderGroup::Ready {
                 label.clone()
             } else {
-                match &entry.status_detail {
-                    Some(detail) if !detail.is_empty() => {
-                        format!("{label} · kullanılamıyor: {detail}")
-                    }
-                    _ => format!("{label} · kullanılamıyor"),
-                }
+                format!("{label} — {hint}")
             };
             let a11y_label = if selected {
                 format!("{label}, seçili")
             } else if available {
                 label.clone()
             } else {
-                format!("{label}, kullanılamıyor")
+                format!("{label}, {hint}")
             };
             let mut row_el = el()
                 .key(format!("bot-provider-{}", entry.id))
@@ -103,9 +102,23 @@ pub(super) fn provider_section(s: &AppState, kit: &Kit, theme: &UiTheme, bot_id:
                     select_provider(st, kind, preset)
                 });
             }
-            picker = picker.child(
-                row_el.child(text(visible_label).font(ts::LABEL).color(ink).truncate()),
-            );
+            let mut cell = col()
+                .key(format!("bot-provider-cell-{}", entry.id))
+                .w_full()
+                .gap(2.0)
+                .child(row_el.child(text(visible_label).font(ts::LABEL).color(ink).truncate()));
+            if !available {
+                if let Some(detail) = entry.status_detail.as_ref().filter(|d| !d.is_empty()) {
+                    cell = cell.child(
+                        text(detail.clone())
+                            .px(10.0)
+                            .font(ts::LABEL)
+                            .color(theme.text_secondary)
+                            .wrap(),
+                    );
+                }
+            }
+            picker = picker.child(cell);
         }
     }
     out = out.child(picker);

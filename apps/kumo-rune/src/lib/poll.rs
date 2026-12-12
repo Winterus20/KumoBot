@@ -1,6 +1,6 @@
 use super::*;
 use crate::bot_panel;
-use crate::worker::{base_url, client_worker_loop};
+use crate::worker::client_worker_loop;
 
 /// Native worker host (unchanged): a dedicated thread owns a multi-thread
 /// tokio runtime (KumoWsClient::new spawns a tokio task internally) and
@@ -87,10 +87,29 @@ fn ensure_client(s: &mut AppState) {
     let (ev_tx, ev_rx) = std::sync::mpsc::channel::<ClientEvent>();
     s.cmd_tx = Some(cmd_tx);
     s.inbox_rx = Some(ev_rx);
-    spawn_client_worker(cmd_rx, ev_tx, base_url());
+    // The persisted base URL when rune-prefs.json had one (loaded
+    // before ensure_client in poll_app), else the env/default seed
+    // AppState::new put in daemon_base_url.
+    spawn_client_worker(cmd_rx, ev_tx, s.daemon_base_url.clone());
+}
+
+/// Whether the reduced-motion busy-second rollover should force a
+/// commit this poll: the displayed whole second changed across the
+/// tick AND an avatar surface is on screen (the same surface gate as
+/// the avatar tick commit). Pure so the gate is testable without a
+/// running poll loop.
+pub(super) fn busy_second_should_commit(
+    before: Option<u64>,
+    after: Option<u64>,
+    on_avatar_surface: bool,
+) -> bool {
+    on_avatar_surface && before.is_some() && after != before
 }
 
 pub(super) fn poll_app(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
+    // Rune prefs load before the worker spawns so a saved base URL
+    // is the URL the worker starts with (avatar-motion pattern).
+    s.ensure_rune_prefs_loaded();
     ensure_client(s);
     s.ensure_header_model_prefs_loaded();
     s.flush_provider_model_cache();
@@ -98,6 +117,10 @@ pub(super) fn poll_app(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     // even while the daemon is still answering.
     s.ensure_provider_model_cache_loaded();
     s.ensure_avatar_motion_pref_loaded();
+    // Persist drift from change points outside the settings lane
+    // (panel/rail drag release, approval-mode segment) once, after
+    // the drag ends — never mid-drag, never per frame when clean.
+    s.persist_rune_prefs_if_changed();
     // Web: no worker thread exists, so the poll hook also drives the
     // current-thread runtime hosting the worker loop (see the wasm
     // spawn_client_worker). Native keeps its dedicated thread.
@@ -177,6 +200,57 @@ pub(super) fn poll_app(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     // Refresh the plain reduced-motion field from the last view note
     // before ticking (tick_live_avatars also syncs; kept explicit here).
     s.sync_reduced_motion_from_view();
+    // Reduced motion freezes the avatar tick, so a busy turn's elapsed
+    // counter would never repaint: capture the displayed whole second
+    // before the tick (the tick advances `last_poll_secs` to `now`)
+    // and commit below when the rollover happened under a stopped
+    // frame loop. One extra commit per displayed second, only while
+    // motion is off and a turn is being timed.
+    let busy_second_before = if s.avatar_motion_off() {
+        s.busy_displayed_second()
+    } else {
+        None
+    };
     let ticked = s.tick_live_avatars(now);
-    changed || ticked
+    // Providers scrolls inside the main pane while the rail still steps mascots.
+    // Do not commit every poll frame during that scroll (RUNE_PERF_WARN).
+    let avatar_surface = matches!(
+        s.tab,
+        RailTab::Chat | RailTab::Settings | RailTab::Panels | RailTab::Usage | RailTab::Plugins
+    ) || s.appearance_bot_id.is_some()
+        || s.avatar_hover_bot.is_some();
+    // The reduced-motion busy-second rollover commits only on an
+    // avatar surface, same as the tick itself: off-surface the Chat
+    // elapsed counter is not on screen, and a commit per displayed
+    // second would repaint the whole window for nothing.
+    let busy_second_commit_this_poll = busy_second_should_commit(
+        busy_second_before,
+        s.busy_displayed_second(),
+        avatar_surface,
+    );
+    changed || (ticked && avatar_surface) || busy_second_commit_this_poll
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn busy_second_commit_gated_by_surface_and_rollover() {
+        // Rollover on an avatar surface commits (the reduced-motion
+        // counter repaint).
+        assert!(busy_second_should_commit(Some(5), Some(6), true));
+        // Same rollover off-surface: no per-second commit.
+        assert!(!busy_second_should_commit(Some(5), Some(6), false));
+        // No rollover, surface or not: nothing to repaint.
+        assert!(!busy_second_should_commit(Some(5), Some(5), true));
+        assert!(!busy_second_should_commit(Some(5), Some(5), false));
+        // Nothing was being timed before the tick: never a commit.
+        assert!(!busy_second_should_commit(None, Some(6), true));
+        assert!(!busy_second_should_commit(None, None, true));
+        // The stamp clearing mid-tick is a change of the displayed
+        // value and still commits on-surface (the counter leaves).
+        assert!(busy_second_should_commit(Some(6), None, true));
+        assert!(!busy_second_should_commit(Some(6), None, false));
+    }
 }

@@ -17,8 +17,10 @@ use kumo_security::{ApprovalGate, Vault};
 
 use super::acp::{
     build_acp_command, normalize_absolute_cwd, probe_acp_model_efforts, probe_acp_models,
-    AcpClient, AcpPermissionContext, AcpSessionInfo, SessionNewParams,
+    probe_acp_models_with_efforts, AcpClient, AcpPermissionContext, AcpSessionInfo, PromptOutcome,
+    SessionNewParams,
 };
+use super::codex_appserver::CodexAppServerManager;
 use super::copilot::CopilotSdkManager;
 use super::quota_probe::{
     probe_antigravity, probe_opencode_go, probe_tokenharbor, QuotaProbeResult,
@@ -37,6 +39,7 @@ pub struct ExternalAgentManager {
     db: Db,
     mcp: Option<Arc<kumo_mcp::McpManager>>,
     copilot: CopilotSdkManager,
+    codex: CodexAppServerManager,
     /// Live ACP processes kept across turns, keyed by KumoBot bot id. Entries
     /// survive successful turns (no terminate at turn end) so the next turn
     /// can reload the same ACP session instead of cold-starting the agent.
@@ -73,6 +76,7 @@ impl ExternalAgentManager {
         db: Db,
     ) -> Self {
         let copilot = CopilotSdkManager::new(vault.clone(), approval_gate.clone());
+        let codex = CodexAppServerManager::new();
         Self {
             vault,
             approval_gate,
@@ -80,6 +84,7 @@ impl ExternalAgentManager {
             db,
             mcp: None,
             copilot,
+            codex,
             persistent_acp: Arc::new(StdMutex::new(HashMap::new())),
             bot_locks: Arc::new(StdMutex::new(HashMap::new())),
             concurrency_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_EXTERNAL_TURNS)),
@@ -95,6 +100,10 @@ impl ExternalAgentManager {
 
     pub fn copilot(&self) -> &CopilotSdkManager {
         &self.copilot
+    }
+
+    pub fn codex_app_server(&self) -> &CodexAppServerManager {
+        &self.codex
     }
 
     /// Returns (creating on first use) the FIFO lock serializing one bot's turns.
@@ -187,7 +196,7 @@ impl ExternalAgentManager {
         effective_prompt: &str,
         tx: &mpsc::Sender<ExternalAgentEvent>,
     ) -> ExternalResult<()> {
-        let warnings = client.configure_session(session, &bot.model, effort).await;
+        let warnings = client.configure_session(session, &bot.model, effort).await?;
         for message in warnings {
             let _ = tx.send(ExternalAgentEvent::Warning { message }).await;
         }
@@ -195,7 +204,22 @@ impl ExternalAgentManager {
             "type": "text",
             "text": effective_prompt,
         })];
-        client.prompt_blocks(&session.session_id, blocks).await?;
+        let outcome = client.prompt_blocks(&session.session_id, blocks).await?;
+        if let Some(message) = prompt_stop_failure(&outcome) {
+            // Not a successful completion (cancelled, refusal, max_tokens,
+            // ...). Streamed chunks already reached the consumer, so signal
+            // via events instead of Err: an Err here would make run_bot_turn
+            // retry the prompt on a fresh client (duplicating it) and the
+            // caller would drop the partial text. The caller turns
+            // Failed+no-text into a turn error and keeps partial text, with
+            // the Warning surfaced, otherwise.
+            let _ = tx
+                .send(ExternalAgentEvent::Warning {
+                    message: message.clone(),
+                })
+                .await;
+            let _ = tx.send(ExternalAgentEvent::Failed { error: message }).await;
+        }
         Ok(())
     }
 
@@ -293,6 +317,18 @@ impl ExternalAgentManager {
         match bot.provider {
             ProviderKind::CopilotSdk => {
                 self.copilot
+                    .run_turn(bot, kumo_bot_id, prompt, Some(&working_dir), tx)
+                    .await
+            }
+            ProviderKind::CodexAppServer => {
+                // Serialize turns per bot like the ACP arm below: the Codex
+                // manager keeps per-bot active-turn records and one shared
+                // child process, so two concurrent prompts on one bot must
+                // queue here instead of overwriting each other's registration
+                // (codex audit MAJOR-3).
+                let bot_lock = self.bot_lock(kumo_bot_id);
+                let _bot_guard = bot_lock.lock().await;
+                self.codex
                     .run_turn(bot, kumo_bot_id, prompt, Some(&working_dir), tx)
                     .await
             }
@@ -542,6 +578,9 @@ impl ExternalAgentManager {
             });
             return true;
         }
+        if self.codex.cancel_turn(kumo_bot_id) {
+            return true;
+        }
         self.copilot.cancel_turn(kumo_bot_id)
     }
 
@@ -566,8 +605,27 @@ impl ExternalAgentManager {
         probe_acp_model_efforts(preset, cfg, &cwd, &env, model_id).await
     }
 
+    /// Single-spawn probe returning the model list and, when a model is
+    /// named, that model's effort entry from the same ACP client/session
+    /// (`session/new` list + `set_config_option` levels), so the picker
+    /// never pays two CLI spawns for one cold answer.
+    pub async fn probe_acp_models_with_efforts(
+        &self,
+        preset: AcpPreset,
+        cfg: Option<&ProviderConfig>,
+        effort_model: Option<&str>,
+    ) -> ExternalResult<(Vec<ProviderModelInfo>, Option<ProviderModelInfo>)> {
+        let cwd = self.resolve_working_dir(cfg);
+        let env = self.acp_env(preset);
+        probe_acp_models_with_efforts(preset, cfg, &cwd, &env, effort_model).await
+    }
+
     pub async fn list_copilot_models(&self) -> ExternalResult<Vec<ProviderModelInfo>> {
         self.copilot.list_models().await
+    }
+
+    pub async fn list_codex_models(&self) -> ExternalResult<Vec<ProviderModelInfo>> {
+        self.codex.list_models().await
     }
 
     /// Drops the cached Copilot catalogue (auth failure or sign-out): the next
@@ -604,6 +662,10 @@ impl ExternalAgentManager {
 
     pub async fn test_copilot(&self) -> ProviderTestResponse {
         self.copilot.test_connection().await
+    }
+
+    pub async fn test_codex(&self) -> ProviderTestResponse {
+        self.codex.test_connection().await
     }
 
     /// Probes the quota windows of one external rail.
@@ -671,7 +733,26 @@ impl ExternalAgentManager {
 
     pub async fn shutdown(&self) {
         self.copilot.shutdown().await;
+        // The Codex app-server child must die with the manager too, or the
+        // detached process outlives the daemon (codex audit shutdown gap).
+        self.codex.shutdown().await;
     }
+}
+
+/// Failure message for a prompt turn that did not end normally, or `None`
+/// for `end_turn`. Any other stopReason (cancelled, refusal, max_tokens,
+/// ...) and a missing stopReason are abnormal endings, not successes.
+fn prompt_stop_failure(outcome: &PromptOutcome) -> Option<String> {
+    if outcome.is_end_turn() {
+        return None;
+    }
+    Some(match outcome.stop_reason.as_deref() {
+        Some(reason) if outcome.is_cancelled() => {
+            format!("ACP agent cancelled the turn (stopReason: {reason})")
+        }
+        Some(reason) => format!("ACP agent ended the turn abnormally (stopReason: {reason})"),
+        None => "ACP agent ended the turn without a stopReason".to_string(),
+    })
 }
 
 /// Store representation of a preset: the serde (snake_case) name used in
@@ -683,6 +764,9 @@ fn preset_store_str(preset: AcpPreset) -> &'static str {
         AcpPreset::CommandCode => "commandcode",
         AcpPreset::Cline => "cline",
         AcpPreset::ClaudeCode => "claude_code",
+        AcpPreset::KiloCode => "kilocode",
+        AcpPreset::Grok => "grok",
+        AcpPreset::Cursor => "cursor",
         AcpPreset::Custom => "custom",
     }
 }
@@ -783,6 +867,29 @@ mod tests {
         assert_eq!(preset_store_str(AcpPreset::CommandCode), "commandcode");
         assert_eq!(preset_store_str(AcpPreset::Cline), "cline");
         assert_eq!(preset_store_str(AcpPreset::ClaudeCode), "claude_code");
+        assert_eq!(preset_store_str(AcpPreset::KiloCode), "kilocode");
+        assert_eq!(preset_store_str(AcpPreset::Grok), "grok");
+        assert_eq!(preset_store_str(AcpPreset::Cursor), "cursor");
         assert_eq!(preset_store_str(AcpPreset::Custom), "custom");
+    }
+
+    #[test]
+    fn prompt_stop_failure_only_flags_non_end_turn_outcomes() {
+        let outcome = |stop_reason: Option<&str>| PromptOutcome {
+            stop_reason: stop_reason.map(str::to_string),
+            usage: None,
+        };
+
+        assert!(prompt_stop_failure(&outcome(Some("end_turn"))).is_none());
+
+        for reason in ["cancelled", "refusal", "max_tokens", "max_turn_requests"] {
+            let message = prompt_stop_failure(&outcome(Some(reason)))
+                .unwrap_or_else(|| panic!("stopReason {reason} must be flagged"));
+            assert!(message.contains(reason), "{message}");
+        }
+
+        let missing = prompt_stop_failure(&outcome(None))
+            .expect("a missing stopReason must be flagged");
+        assert!(missing.contains("stopReason"), "{missing}");
     }
 }

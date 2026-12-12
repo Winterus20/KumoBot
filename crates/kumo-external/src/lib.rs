@@ -2,13 +2,16 @@
 //! and official Rust `copilot-sdk` runner.
 
 pub mod acp;
+pub mod codex_appserver;
 pub mod copilot;
 pub mod manager;
 pub mod quota_probe;
 
 pub use acp::{
-    build_acp_command, probe_acp_models, AcpClient, AcpPermissionContext, AcpSessionInfo,
+    build_acp_command, probe_acp_models, probe_acp_models_with_efforts, AcpClient,
+    AcpPermissionContext, AcpSessionInfo,
 };
+pub use codex_appserver::CodexAppServerManager;
 pub use copilot::{
     map_copilot_permission_kind, summarize_copilot_permission, CopilotSdkManager,
     KumoCopilotPermissionHandler,

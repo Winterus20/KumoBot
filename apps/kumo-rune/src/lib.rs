@@ -80,6 +80,7 @@ const SCENES: SceneList = &[
     ("default", |_s: &mut AppState| {}),
     ("demo", |s: &mut AppState| s.load_demo()),
     ("bench20k", |s: &mut AppState| s.run_bench_20k()),
+    ("modelbench", |s: &mut AppState| s.run_model_bench()),
 ];
 #[cfg(not(debug_assertions))]
 const SCENES: SceneList = &[("default", |_s: &mut AppState| {})];

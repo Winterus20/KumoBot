@@ -102,7 +102,8 @@ fn vault_row(entry: &VaultKeyEntry, s: &AppState, kit: &Kit, theme: &UiTheme) ->
 pub(super) fn vault_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     let save_label = if s.vault_saving { "Kaydediliyor…" } else { "Kaydet" };
     let mut out = card("settings-vault", theme)
-        .child(section_header(
+        .child(section_header_with_icon(
+            &icons::APPROVALS,
             "Vault anahtarları",
             "Şifreli kasada saklanır; değer yalnızca ağ sınırında enjekte edilir.",
             theme,
@@ -153,7 +154,13 @@ pub(super) fn vault_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                                 // never read, logged or exposed here.
                                 .on_edit(|st: &mut AppState| &mut st.vault_secret_edit)
                                 .on_submit(|st: &mut AppState, _tx: &mut rune::Tx| {
-                                    st.save_vault_key()
+                                    // The reload queues behind SetVaultKey in
+                                    // the single worker loop, so the provider
+                                    // catalog reads the post-save state and a
+                                    // card needing this key flips to Hazır
+                                    // without a manual refresh.
+                                    st.save_vault_key();
+                                    st.refresh_providers();
                                 })
                                 .build(kit)
                                 .key("vault-secret-input"),
@@ -171,7 +178,13 @@ pub(super) fn vault_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .child(
             Button::new(save_label)
                 .variant(ButtonVariant::Submit)
-                .on_press(|st: &mut AppState| st.save_vault_key())
+                .on_press(|st: &mut AppState| {
+                    // Queued behind SetVaultKey in the worker loop: the
+                    // catalog reload lands after the save, so provider
+                    // cards pick up the new key immediately.
+                    st.save_vault_key();
+                    st.refresh_providers();
+                })
                 .build(kit),
         );
     if let Some(e) = &s.vault_error {
@@ -227,8 +240,50 @@ pub(super) fn vault_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .color(theme.text_secondary),
         );
     }
+    // Name search over the saved list (key name + provider hint, the
+    // only meta the server sends — there is no bot-usage field).
+    out = out.child(
+        col()
+            .key("vault-search-field")
+            .w_full()
+            .gap(6.0)
+            .child(field_label("Kayıtlı anahtarlarda ara", theme))
+            .child(field_shell(
+                "vault-search-shell",
+                theme,
+                TextInput::new(&s.vault_query_edit)
+                    .width(None)
+                    .plain()
+                    .placeholder("Anahtar ara…")
+                    .label("Anahtar ara")
+                    .on_edit(|st: &mut AppState| &mut st.vault_query_edit)
+                    .on_change(|st: &mut AppState, _tx: &mut rune::Tx| {
+                        st.vault_query = st.vault_query_edit.text.clone();
+                    })
+                    .build(kit)
+                    .key("vault-search-input"),
+            )),
+    );
+    let query = fold_tr(s.vault_query.trim());
+    let mut visible = 0usize;
     for entry in &s.vault_keys {
-        out = out.child(vault_row(entry, s, kit, theme));
+        let matches = query.is_empty()
+            || fold_tr(&entry.key_name).contains(&query)
+            || entry
+                .provider_hint
+                .as_deref()
+                .is_some_and(|hint| fold_tr(hint).contains(&query));
+        if matches {
+            visible += 1;
+            out = out.child(vault_row(entry, s, kit, theme));
+        }
+    }
+    if !query.is_empty() && !s.vault_keys.is_empty() && visible == 0 {
+        out = out.child(
+            text("Aramayla eşleşen anahtar yok.")
+                .font(ts::LABEL)
+                .color(theme.text_secondary),
+        );
     }
     out
 }

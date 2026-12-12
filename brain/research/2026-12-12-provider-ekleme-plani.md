@@ -49,7 +49,25 @@
 - Windows: npm shim spawn, cmd adi cakismasi (CommandCode), plaintext auth dosyalari (Ori) — her preset kendi probe'uyla dogrulanacak.
 - Prompt cache: harici CLI'lar kendi system prompt'unu kesfediyor (Cline ornegi); KumoBot <system-update> disiplini ACP yolunda korunacak.
 
+## Saglayici-basina yasak fiiller (genel liste YOK; her saglayicinin kendi ToS'u esastir)
+
+> Kullanici notu (2026-12-12): 'asla yapilmayacaklar' saglayicidan saglayiciya degisir; her saglayicinin hukmu kendi legal arastirmasindan gelir. Ortak tek prensip: kullanici kendi kimligiyle, kendi makinesinde, yerel kosar; sirlar vault'a taslinmaz.
+
+| Saglayici | YASAK fiiller (kendi hukumunden) | IZINli konum (kosullariyla) | Hukum kaynagi |
+|---|---|---|---|
+| Anthropic | Abonelik login'ini pazarlanan ozellik yapmak; UI'da Anthropic login akisi sunmak; token/credential toplamak-saklamak-iletmek; barindirilan/uzak daemon | Yerel + unmodified binary + kullanici kendi login'i + KumoBot credential'a dokunmaz (RISKLI gri alan olarak konumlanir) | [claude-legal](2026-12-12-provider-claude-legal.md) NET ONERI |
+| OpenAI (Codex) | auth.json'dan token cekip dogrudan backend-api'ye basmak; token'i paylasmak/re-serve etmek; auth.json'i commitlemek/ticket'a yapistirmak | Kullanici kendi codex login'i + resmi codex app-server child; tek kullanici/tek makine; limit circumvention yok (ADR 0006) | [codex-legal](2026-12-12-provider-codex-legal.md) |
+| xAI (Grok) | Barindirilan cok-kullanici sunumu (hesap kiralama/satis + odeme karsiligi cikti sitesi); XAI_API_KEY set edilirse abonelik havuzu yerine API bakiyesi yanar (kullanici aydinlatmasi sart) | Abonelik + kullanici kendi grok login'i ile CLI/ACP EDILEBILIR: resmi ACP modu IDE/SDK/harness/custom apps icin tanimli, AUP yasagi yalniz 'unauthorized' otomasyona; kosullar: unmodified binary, credential'a sifir dokunus, yerel-tek-kullanici, included first-party modeller, pazarlamama | [grok-legal](2026-12-12-provider-grok-legal.md) NET ONERI + [grok-limits](2026-12-12-provider-grok-limits.md) |
+| Cursor | AUP genis 'bots / metering circumvent' ifadeleri gri alan; token vault'a taslinmaz | Resmi ACP registry preset + kullanici login'i; probe binary'ye dayanir | [cursor](2026-12-12-provider-cursor.md) bolum 5 |
+| Cline | Cline ToS 1.2(d): baskasinin hesabi/parola paylasimi | Kullanici kendi 'cline auth' ile; KumoBot BYOK yonetmez | [cline](2026-12-12-provider-cline.md) bolum 5 |
+| CommandCode | Terms: kisi basina tek hesap (ayrinti brief bolum 5) | Kullanici kendi command-code login'i veya kendi vault key'i env ile | [commandcode](2026-12-12-provider-commandcode.md) bolum 4-5 |
+| Kilo Code | BYOK anahtarlari Kilo sunucusunda saklanir (kullanici farkindaligi sart); CLI auth dosyasi vault'a taslinmaz | Gateway API key (vault) veya kullanici kendi 'kilo auth login' | [kilocode](2026-12-12-provider-kilocode.md) bolum 4-5 |
+| OpenRouter | Limitsiz key sizmasi (per-key limit); Ori plaintext auth dosyasi riski | API key vault'ta + OAuth PKCE secenegi; Ori yalniz kullanici kendi terminalinde | [openrouter](2026-12-12-provider-openrouter.md) bolum 4-5 |
+
+Kural: her yeni saglayici icin once kendi legal hukmu yazilir (kaynakli), sonra katalog konumu belirlenir; hukum gelmeden katalogda 'baglanabilir' olarak sunulmaz.
+
 ## Kullanici kararlari (2026-12-12)
+4. Grok limit hukmu (2026-12-12, brain/research/2026-12-12-provider-grok-limits.md): abonelikle 'grok login' yapan kullanici CLI/ACP'yi API kredisi harcamadan koltugun haftalık havuzuyla kullanir (EVET, kosullu: cached_token oturumu, XAI_API_KEY unset, ucretli plan, dahil modeller). ACP preset abonelik havuzunu harcar; API key yolu ayri havuz.
 
 1. Siralama: Faz 1 ile basla (onay verildi).
 2. Codex istisnasi: EVET — codex app-server icin ADR'li istisna; CopilotSdk deseninde ozel stdio istemcisi, vault'a token tasinmaz.

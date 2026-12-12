@@ -8,6 +8,8 @@ use kumo_provider::{fetch_anthropic_models, fetch_openai_models};
 use super::{AgentError, AgentLoop, TurnContext};
 use super::reroute::{
     RailTarget,
+    ALL_RAIL_TARGETS,
+    codex_rail_available,
     rail_target_for_bot,
     parse_rail_target,
     vault_candidates_for_target,
@@ -47,10 +49,16 @@ impl AgentLoop {
             .filter(|s| !s.is_empty())
         {
             Some(raw) => parse_rail_target(raw, &ctx.bot).ok_or_else(|| {
-                format!(
-                    "switch_model: unknown provider '{raw}'; use one of token_harbor, acp_opencode, acp_antigravity, copilot_sdk, open_ai_compat, anthropic"
-                )
+                let rails = ALL_RAIL_TARGETS
+                    .iter()
+                    .map(|t| t.rail_id)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("switch_model: unknown provider '{raw}'; use one of {rails}")
             })?,
+            // No provider and no current rail (e.g. a Custom-preset bot):
+            // a model-only switch has no target to resolve, so it fails
+            // honestly instead of inventing a rail. Accepted behavior.
             None => current
                 .ok_or_else(|| "switch_model: cannot determine the current rail".to_string())?,
         };
@@ -81,11 +89,24 @@ impl AgentLoop {
                 target.rail_id
             ));
         }
+        // Rail availability gates acceptance (MAJOR-6): the Codex rail runs
+        // on the user's own binary + sign-in (ADR 0006 — no Vault key), so
+        // both are verified here the same way API-key rails verify a stored
+        // key; otherwise the switch succeeds and the next model call dies
+        // on spawn/login.
+        if target.kind == ProviderKind::CodexAppServer && !codex_rail_available() {
+            return Err(
+                "switch_model refused: codex rail is not available (codex binary missing or not signed in via 'codex login')"
+                    .to_string(),
+            );
+        }
         let warning = self
             .verify_switch_model_listed(&target, &model, secret.as_deref())
             .await;
-        let same_rail =
-            current.is_some_and(|c| c.kind == target.kind && c.acp_preset == target.acp_preset);
+        // Same rail means the same rail id: kind+preset would wrongly
+        // treat two OpenAI-compat rails (e.g. openrouter -> open_ai_compat)
+        // as one and skip approval for a real rail change.
+        let same_rail = current.is_some_and(|c| c.rail_id == target.rail_id);
         if !same_rail {
             match self
                 .require_tool_approval(
@@ -197,6 +218,22 @@ impl AgentLoop {
                     match mgr {
                         Some(mgr) => mgr
                             .list_copilot_models()
+                            .await
+                            .ok()
+                            .map(|models| models.into_iter().map(|m| m.id).collect::<Vec<_>>()),
+                        None => None,
+                    }
+                }
+                ProviderKind::CodexAppServer => {
+                    let mgr = self
+                        .inner
+                        .external_agents
+                        .read()
+                        .ok()
+                        .and_then(|g| g.clone());
+                    match mgr {
+                        Some(mgr) => mgr
+                            .list_codex_models()
                             .await
                             .ok()
                             .map(|models| models.into_iter().map(|m| m.id).collect::<Vec<_>>()),

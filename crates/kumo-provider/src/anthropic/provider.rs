@@ -18,10 +18,14 @@ const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com/v1";
 /// Pinned Anthropic wire-protocol version (`anthropic-version` header).
 ///
 /// Retained at `2023-06-01` pending a live-key smoke (GET /v1/models +
-/// one POST /v1/messages) run by the lead. Do NOT bump this on docs
-/// alone: change it only after that live smoke passes (or a breaking
-/// response proves the pin stale), and record the smoke result in the
-/// commit that changes it.
+/// one POST /v1/messages) run by the lead. A docs-only bump to 2026-10-21
+/// was reverted on 2026-12-12 before any live smoke ran (M1): the
+/// versioning page lists it as latest and its migration guide drops
+/// temperature/top_p/top_k, but an unverified pin would flip every
+/// Anthropic rail (direct, TokenHarbor wire, custom proxies) to 400 at
+/// once. Do NOT bump this on docs alone: change it only after that live
+/// smoke passes (or a breaking response proves the pin stale), and record
+/// the smoke result in the commit that changes it.
 const ANTHROPIC_API_VERSION: &str = "2023-06-01";
 /// Fetch the live model list from `GET {base_url}/models` (Anthropic API).
 /// Sends `x-api-key` + `anthropic-version`; mirrors `fetch_openai_models`.
@@ -41,7 +45,12 @@ pub async fn fetch_anthropic_models(
     for _ in 0..10 {
         let mut url = format!("{trimmed_base}/models?limit=1000");
         if let Some(cursor) = after.as_deref().filter(|s| !s.is_empty()) {
-            url.push_str(&format!("&after_id={cursor}"));
+            // The cursor is percent-encoded (m9): a value containing `&` or
+            // `=` must not reshape the request. reqwest's `query` builder is
+            // feature-gated in this workspace, so the tiny RFC 3986 encoder
+            // below does the job instead.
+            url.push_str("&after_id=");
+            url.push_str(&percent_encode_query_value(cursor));
         }
         let mut builder = shared_client()
             .get(&url)
@@ -74,6 +83,22 @@ pub async fn fetch_anthropic_models(
         }
     }
     Ok(models)
+}
+
+/// Percent-encode a query value, keeping only RFC 3986 unreserved
+/// characters literal (m9). reqwest's `query` builder is feature-gated in
+/// this workspace, so this tiny std-only encoder does the job instead.
+pub(super) fn percent_encode_query_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*byte as char);
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
 }
 
 /// Parse one `GET /models` page: the model rows plus the next cursor
@@ -208,8 +233,10 @@ impl fmt::Debug for AnthropicProvider {
 impl AnthropicProvider {
     pub fn new(api_key: impl Into<String>, base_url: Option<String>) -> Self {
         let base_url = base_url
-            .filter(|u| !u.trim().is_empty())
-            .unwrap_or_else(|| DEFAULT_ANTHROPIC_BASE_URL.to_string())
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .unwrap_or(DEFAULT_ANTHROPIC_BASE_URL)
             .trim_end_matches('/')
             .to_string();
         Self {
@@ -263,14 +290,17 @@ impl ModelProvider for AnthropicProvider {
         let url = format!("{}/messages", self.base_url);
         let body = build_anthropic_request_body(&req);
 
-        let resp = self
+        let mut builder = self
             .client
             .post(&url)
-            .header("x-api-key", &self.api_key)
-            .header("anthropic-version", ANTHROPIC_API_VERSION)
-            .json(&body)
-            .send()
-            .await?;
+            .header("anthropic-version", ANTHROPIC_API_VERSION);
+        // An empty key must not reach the wire as `x-api-key: ""` (m3):
+        // some proxies answer an empty header with an opaque 400 instead of
+        // the honest auth error.
+        if !self.api_key.trim().is_empty() {
+            builder = builder.header("x-api-key", self.api_key.trim());
+        }
+        let resp = builder.json(&body).send().await?;
 
         let status = resp.status();
         if !status.is_success() {
@@ -449,6 +479,11 @@ pub fn build_anthropic_request_body(req: &ProviderRequest) -> Value {
     }
 
     if let Some(temp) = req.temperature {
+        // The 2023-06-01 wire accepts sampling parameters, so a caller-set
+        // temperature reaches the body (HEAD parity). The reverted
+        // 2026-10-21 bump would have required dropping it — that version
+        // rejects temperature with 400 — so revisit this line together
+        // with any pin bump (see ANTHROPIC_API_VERSION).
         body["temperature"] = json!(temp);
     }
 

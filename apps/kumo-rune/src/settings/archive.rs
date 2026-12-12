@@ -84,24 +84,27 @@ fn archive_row(entry: &ArchivedBotSummary, s: &AppState, kit: &Kit, theme: &UiTh
 /// state.archived_bots (loaded once by ensure_settings_loaded), read-only
 /// rows with a two-step permanent delete per row.
 pub(super) fn archive_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
-    let mut out = card("settings-archive", theme).child(
-        row()
-            .key("archive-header-row")
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(col().grow(1.0).child(section_header(
-                "Arşiv",
-                "Silinen botlar burada saklanır; kalıcı silme botu ve arşivlenmiş geçmişini siler.",
-                theme,
-            )))
-            .child(
-                Button::new("Yenile")
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(|st: &mut AppState| st.refresh_archived_bots())
-                    .build(kit),
-            ),
-    );
+    let mut out = card("settings-archive", theme)
+        .child(
+            row()
+                .key("archive-header-row")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(col().grow(1.0).child(section_header_with_icon(
+                    &icons::CHAT,
+                    "Arşiv",
+                    "Silinen botlar burada saklanır; kalıcı silme botu ve arşivlenmiş geçmişini siler.",
+                    theme,
+                )))
+                .child(
+                    Button::new("Yenile")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|st: &mut AppState| st.refresh_archived_bots())
+                        .build(kit),
+                ),
+        )
+        .child(card_divider("settings-archive-divider", theme));
     if let Some(e) = &s.archived_error {
         out = out.child(
             text(e.clone())
@@ -111,11 +114,7 @@ pub(super) fn archive_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         );
     }
     if s.archived_bots.is_empty() && s.archived_error.is_none() {
-        out = out.child(
-            text("Arşivde bot yok.")
-                .font(ts::LABEL)
-                .color(theme.text_secondary),
-        );
+        out = out.child(empty_note("archive-empty-note", "Arşivde bot yok.", theme));
     }
     for entry in &s.archived_bots {
         out = out.child(archive_row(entry, s, kit, theme));

@@ -17,7 +17,10 @@ use crate::bot_panel;
 use crate::composer;
 use crate::icons;
 use crate::mot;
-use crate::state::{AppState, ChatMsg, ConnectionStatus, HeaderRailEntry, RailTab, TimelineItem};
+use crate::state::{
+    human_model_label, human_model_name, model_row_meta, AppState, ChatMsg, ConnectionStatus,
+    HeaderRailEntry, PickerRow, PickerStateKind, RailTab, TimelineItem,
+};
 use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, UiTheme};
 
 mod right_panel;
@@ -151,55 +154,9 @@ pub fn column(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme, narrow: bool, main_
     root
 }
 
-/// Human label for a raw provider/model id ("opencode/muse-ember-1.1-free"
-/// -> "OpenCode · Muse Ember 1.1 Free"): the pill speaks the way the rival
-/// apps do, while the raw id stays in the accessible name and the menu rows
-/// keep their catalog display names first. Pure string work, unit-tested.
-fn pretty_model_words(raw: &str) -> String {
-    raw.split(['-', '_', ' '])
-        .filter(|w| !w.is_empty())
-        .map(|w| {
-            let lower = w.to_lowercase();
-            match lower.as_str() {
-                "opencode" => "OpenCode".to_string(),
-                "openai" => "OpenAI".to_string(),
-                "xai" => "xAI".to_string(),
-                "gpt" => "GPT".to_string(),
-                "api" => "API".to_string(),
-                _ => {
-                    let mut chars = lower.chars();
-                    match chars.next() {
-                        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
-                        None => String::new(),
-                    }
-                }
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn human_model_label(model: &str) -> String {
-    match model.split_once('/') {
-        Some((provider, rest)) if !provider.is_empty() && !rest.is_empty() => {
-            format!("{} · {}", pretty_model_words(provider), pretty_model_words(rest))
-        }
-        _ => pretty_model_words(model),
-    }
-}
-
-/// Name fallback for a row the provider list has no record of (a pinned or
-/// recent id the endpoint no longer lists, or a hand-added model): the
-/// prettified model part alone, because the row's metadata line already
-/// carries the provider. A raw id in the row's primary ink reads as a bug.
-fn human_model_name(model: &str) -> String {
-    let rest = model
-        .rsplit_once('/')
-        .map(|(_, rest)| rest)
-        .filter(|rest| !rest.is_empty())
-        .unwrap_or(model);
-    pretty_model_words(rest)
-}
+// Human model naming (human_model_label / human_model_name) lives in
+// state::helpers now: the projection resolves row text at build time
+// there, and the pill reads the same words through the import above.
 
 fn header(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_top: f32) -> El {
     let profile = s.selected_bot_profile();
@@ -209,11 +166,18 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_top: f32)
     // bot's colour already rides in its avatar, and two coloured frames
     // (bot + model) made the header compete with itself.
     let pill_border = theme.border;
+    let bot_busy = profile.is_some_and(|p| s.is_bot_busy(&p.id));
 
     let mut pill = row()
         .key("header-bot-pill")
         .role("button")
-        .label(if bot_name.is_empty() { "Bot seç".to_string() } else { bot_name.clone() })
+        .label(if bot_name.is_empty() {
+            "Bot seç".to_string()
+        } else if bot_busy {
+            format!("{bot_name}, çalışıyor")
+        } else {
+            bot_name.clone()
+        })
         .focusable(true)
         // Narrow: 44pt touch target (drawer trigger) instead of 32pt.
         .h(if narrow { hit::MD } else { hit::SM })
@@ -237,7 +201,7 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_top: f32)
             }
         });
     if let Some(p) = profile {
-        pill = pill.child(avatar_slot(p, s, theme, 28.0));
+        pill = pill.child(avatar_slot(p, s, theme, 28.0, true));
     }
     pill = pill
         .child(
@@ -356,6 +320,16 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_top: f32)
         // frame around the content rather than as the content itself.
         .fill(theme.surface)
         .child(pill);
+    if bot_busy {
+        // Working word beside the bot pill (rail preview pattern): the
+        // header says the turn is running in words, not colour alone.
+        bar = bar.child(
+            text("Çalışıyor…")
+                .key("header-bot-working")
+                .font(ts::CAPTION)
+                .color(theme.text_secondary),
+        );
+    }
     if narrow {
         // <600pt: the model pill leaves the bar; the bot pill
         // (truncate), spacer and panel toggle keep the 48pt strip usable
@@ -385,6 +359,11 @@ const MODEL_ROW_H: f32 = 36.0;
 const MODEL_ROW_META_H: f32 = 52.0;
 /// Row height when the metadata line wraps to a second visual line.
 const MODEL_ROW_META2_H: f32 = 68.0;
+/// Estimated row height handed to `.virtual_rows`: Rune mounts rows by
+/// estimate, then measures. The dominant two-line meta height; actual
+/// rows keep their own 36/52/68 heights and the scrollbar follows the
+/// measured ones (the timeline's 88 pt estimate sets the precedent).
+const MODEL_ROW_EST_H: f32 = 52.0;
 /// Provider-rail badge tile and the current-provider dot (named sizes, not
 /// token steps: they are glyphs, drawn in ROW radius squares).
 const RAIL_BADGE_SIZE: f32 = 18.0;
@@ -426,6 +405,8 @@ fn header_model_name(
 /// The row's quiet second line: what the choice carries. The provider leads it
 /// only outside its own group (pinned/recents rows), where the group head does
 /// not already say it. Empty when nothing is known - the row is one line then.
+/// Kept as the scan-based lookup for its unit test; the render path reads
+/// the projection's pre-resolved meta instead (state::helpers::model_row_meta).
 fn header_model_row_meta(
     s: &AppState,
     entry_id: &str,
@@ -433,25 +414,10 @@ fn header_model_row_meta(
     fallback: Option<&kumo_proto::ProviderModelInfo>,
     provider: Option<&str>,
 ) -> String {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(label) = provider.map(str::trim).filter(|label| !label.is_empty()) {
-        parts.push(label.to_string());
-    }
-    if let Some(info) = header_model_info(s, entry_id, model_id, fallback) {
-        if info.is_free {
-            parts.push("ücretsiz".to_string());
-        }
-        for segment in [
-            crate::state::model_context_label(info),
-            crate::state::model_price_label(info),
-            crate::state::model_capability_label(info),
-        ] {
-            if !segment.is_empty() {
-                parts.push(segment);
-            }
-        }
-    }
-    parts.join(" · ")
+    model_row_meta(
+        header_model_info(s, entry_id, model_id, fallback),
+        provider,
+    )
 }
 
 /// One model row: CHECK in the left gutter when it is the bot's model, the
@@ -473,23 +439,14 @@ struct HeaderModelRowSpec {
     pinned: bool,
 }
 
-/// Element key of a model row in the active pane (render and reveal agree).
-fn model_row_key(s: &AppState, entry_id: &str, model_id: &str) -> String {
-    if s.header_rail_selected().is_some_and(|e| e.is_pinned) {
-        format!("header-model-pinned-{entry_id}-{model_id}")
-    } else {
-        format!("header-model-{entry_id}-{model_id}")
-    }
-}
-
 /// Scroll the pane so the keyboard cursor row is visible after a move.
+/// The projection's flat keys name the row whether or not the virtual
+/// list has it mounted yet; `scroll_into_view` resolves unmounted
+/// virtual_rows entries and mounts the row (the mounted-row guarantee
+/// the cursor needs).
 fn reveal_cursor_row(s: &AppState, tx: &mut rune::Tx) {
-    if let Some((entry_id, model_id)) = s
-        .header_model_flat_rows()
-        .get(s.header_model_selected)
-        .cloned()
-    {
-        tx.scroll_into_view(model_row_key(s, &entry_id, &model_id));
+    if let Some(key) = s.header_cursor_row_key() {
+        tx.scroll_into_view(key);
     }
 }
 
@@ -621,6 +578,117 @@ fn header_model_row(theme: &UiTheme, spec: HeaderModelRowSpec) -> El {
     row_el
 }
 
+/// One mounted row of the pane's virtual list, built from the
+/// projection's pre-resolved row: name, metadata and pin state were
+/// settled at projection build, so only the current-model check and the
+/// keyboard cursor read live state here. Group/section heads, state
+/// lines and the overflow fold are pseudo-rows in the same index space.
+fn picker_row_el(
+    theme: &UiTheme,
+    picker_row: &PickerRow,
+    s: &AppState,
+    effective_entry: Option<&str>,
+    effective_model: Option<&str>,
+    meta_wrap_chars: usize,
+) -> El {
+    match picker_row {
+        PickerRow::Model {
+            key,
+            entry_id,
+            model_id,
+            primary,
+            meta,
+            source,
+            pinned,
+            flat_idx,
+        } => {
+            // A merged-product row names its source ("Gateway"/"CLI") at
+            // the head of the quiet meta line — no extra element, no
+            // height change beyond the line the row already carries, and
+            // the accessible name reads it with the meta. Unpaired rows
+            // keep their meta exactly as projected.
+            let meta = match source {
+                Some(tag) if meta.is_empty() => tag.to_string(),
+                Some(tag) => format!("{tag} · {meta}"),
+                None => meta.clone(),
+            };
+            header_model_row(
+                theme,
+                HeaderModelRowSpec {
+                    key: key.clone(),
+                    entry_id: entry_id.clone(),
+                    model_id: model_id.clone(),
+                    primary: primary.clone(),
+                    meta_two_lines: meta.chars().count() > meta_wrap_chars,
+                    meta,
+                    selected: effective_entry == Some(entry_id.as_str())
+                        && effective_model == Some(model_id.as_str()),
+                    keyboard_selected: *flat_idx == s.header_model_selected,
+                    pinned: *pinned,
+                },
+            )
+        }
+        PickerRow::GroupHead { key, label, count } => row()
+            .key(key.clone())
+            .w_full()
+            .h(22.0)
+            .gap(6.0)
+            .center_y()
+            .child(
+                text(label.clone())
+                    .font(ts::LABEL)
+                    .color(theme.text_secondary)
+                    .truncate(),
+            )
+            .child(
+                text(count.to_string())
+                    .font(ts::CAPTION)
+                    .color(theme.text_secondary),
+            )
+            .child(el().grow(1.0)),
+        PickerRow::SectionHead { key, label } => row()
+            .key(key.clone())
+            .w_full()
+            .h(22.0)
+            .center_y()
+            .child(
+                text(label.clone())
+                    .font(ts::LABEL)
+                    .color(theme.text_secondary)
+                    .truncate(),
+            ),
+        PickerRow::StateLine { key, text: line_text, kind } => {
+            let (font, color, wrap) = match kind {
+                PickerStateKind::Error => (ts::LABEL, theme.danger, true),
+                PickerStateKind::Busy => (ts::LABEL, theme.text_secondary, false),
+                PickerStateKind::Empty => (ts::LABEL, theme.text_secondary, false),
+                PickerStateKind::Detail => (ts::CAPTION, theme.text_secondary, true),
+                PickerStateKind::NotReady => (ts::LABEL, theme.text_secondary, false),
+            };
+            let line = text(line_text.clone())
+                .key(key.clone())
+                .w_full()
+                .font(font)
+                .color(color);
+            if wrap {
+                line.wrap()
+            } else {
+                line
+            }
+        }
+        PickerRow::Overflow { key, hidden } => row()
+            .key(key.clone())
+            .w_full()
+            .h(28.0)
+            .center_y()
+            .child(
+                text(format!("+{hidden} daha — aramayı daralt"))
+                    .font(ts::CAPTION)
+                    .color(theme.text_secondary),
+            ),
+    }
+}
+
 /// Keycap hint pair for the picker footer. The chips are read-outs, not
 /// targets, so they sit below the 24 pt minimum the clickable rows keep.
 fn model_menu_kbd_hint(theme: &UiTheme, key_label: &str, action: &str) -> El {
@@ -648,9 +716,35 @@ fn model_menu_kbd_hint(theme: &UiTheme, key_label: &str, action: &str) -> El {
         )
 }
 
-/// Rail row badge: the provider's first letters. The app ships no provider
-/// logos, so a letter tile is the honest identity - the same fallback rule the
-/// bot avatars use when no body art resolves.
+/// Rail row badge glyph size for a brand mark: most of the 18 pt tile
+/// (RAIL_BADGE_SIZE), because brand marks are full-bleed fills on their
+/// view grid rather than the stroke glyphs (STAR, search) that sit at
+/// 12 pt in the same tile. The tile ground and ink stay text_secondary,
+/// so a brand row and a letter row read as the same family.
+const RAIL_BRAND_ICON_SIZE: f32 = 14.0;
+
+/// What a rail badge shows for one provider row: the provider's brand
+/// mark when the catalog entry ships one, else its first letters.
+enum RailBadgeGlyph {
+    Brand(&'static rune::Icon),
+    Initials(String),
+}
+
+/// Brand mark by catalog entry id first (icons::provider_brand_icon -
+/// the same helper the providers screen tiles use), else the letter
+/// fallback (rail_initials). Category glyphs are deliberately not
+/// consulted here: the rail tile is either the product's own mark or
+/// the honest initials, never a kind guess.
+fn rail_badge_glyph(entry_id: &str, label: &str) -> RailBadgeGlyph {
+    match icons::provider_brand_icon(entry_id) {
+        Some(mark) => RailBadgeGlyph::Brand(mark),
+        None => RailBadgeGlyph::Initials(rail_initials(label)),
+    }
+}
+
+/// Rail row badge fallback: the provider's first letters, shown when the
+/// entry ships no brand mark (rail_badge_glyph) - the same fallback rule
+/// the bot avatars use when no body art resolves.
 fn rail_initials(label: &str) -> String {
     let words: Vec<&str> = label
         .split(|c: char| !c.is_alphanumeric())
@@ -691,9 +785,14 @@ fn header_rail_row(theme: &UiTheme, entry: &HeaderRailEntry, selected: bool) -> 
     } else if entry.id.is_empty() {
         icon(&icons::MAGNIFYING_GLASS, 12.0).color(theme.text_secondary)
     } else {
-        text(rail_initials(&entry.label))
-            .font(ts::MICRO)
-            .color(theme.text_secondary)
+        match rail_badge_glyph(&entry.id, &entry.label) {
+            RailBadgeGlyph::Brand(mark) => {
+                icon(mark, RAIL_BRAND_ICON_SIZE).color(theme.text_secondary)
+            }
+            RailBadgeGlyph::Initials(letters) => {
+                text(letters).font(ts::MICRO).color(theme.text_secondary)
+            }
+        }
     };
     let mut row_el = row()
         .key(format!(
@@ -858,18 +957,14 @@ pub fn model_menu_overlay(
     let profile = s.selected_bot_profile();
     let current_model = profile.map(|p| p.model.clone());
     let bot_name = profile.map(|p| p.name.clone()).unwrap_or_default();
-    let (total_models, total_providers) = s.header_model_counts();
+    let proj = s.header_projection();
+    let (total_models, total_providers) = proj.counts;
     let has_providers = !s.providers.is_empty();
     let effort = s.header_effort();
-    let rail = s.header_rail();
-    let selection = s.header_rail_selected();
-    let current_entry_id = profile.and_then(|prof| {
-        let preset = prof.provider_config.clone().unwrap_or_default().acp_preset;
-        s.providers
-            .iter()
-            .find(|e| e.provider == prof.provider && e.acp_preset == preset)
-            .map(|e| e.id.clone())
-    });
+    let selection = proj.selected_rail.and_then(|i| proj.rail.get(i)).cloned();
+    // Rail identity, not kind+preset: same-kind cards share a kind, so
+    // the first kind match would name the wrong card as current.
+    let current_entry_id = s.selected_bot_current_entry_id();
     // Effective selection rides on the draft: it mirrors the saved profile
     // until a pick lands, then it IS the pick (the profile follows on the
     // server echo). Row checks and the effort label read the same pair, so a
@@ -888,7 +983,12 @@ pub fn model_menu_overlay(
     // While an ACP pick's levels are being probed the block below shows a
     // loading line instead of chips; reserve its height so the card does
     // not jump when the chips land.
-    let effort_pending = effort.is_none() && s.header_model_effort_probe.is_some();
+    let effort_pending = effort.is_none()
+        && s.header_model_effort_probe.is_some()
+        && s.header_model_effort_probe_since_ms != 0;
+    // A timed-out probe (its clock back at the zero sentinel) swaps the
+    // loading line for the failure line in the same slot below.
+    let effort_failed = effort.is_none() && s.header_effort_probe_failed();
     // Reserve exactly what the block renders: card gap (8) + block
     // (pt 2 + title 16 + gap 6 + chip rows of 32 with 6 gaps). The chip rows
     // are chunks of four over levels plus the default chip when selected
@@ -909,6 +1009,8 @@ pub fn model_menu_overlay(
             + effort_chip_rows.saturating_sub(1) as f32 * 6.0
     } else if effort_pending {
         8.0 + 16.0
+    } else if effort_failed {
+        8.0 + 22.0
     } else {
         0.0
     };
@@ -926,21 +1028,20 @@ pub fn model_menu_overlay(
     // the chat either — both panes scroll internally.
     // (Rune's grow children collapse in an auto-height column, so the height is
     // counted here and handed to the pane row instead.)
-    let rail_content = rail.len() as f32 * 34.0 + 4.0;
-    // Pane estimate: head (18 + gap 8) + per-group head in the cross-provider
-    // pane (18 + gap 4) + rows at their two-line height (52 + gap 4).
-    let pane_groups = s.header_pane_groups();
-    let pane_rows_count = if selection.as_ref().is_some_and(|e| e.is_pinned) {
-        s.header_pane_pinned().len()
-    } else {
-        pane_groups.iter().map(|g| g.models.len()).sum::<usize>()
-    };
-    let grouped_extra = if selection.as_ref().is_some_and(|e| e.id.is_empty()) {
-        pane_groups.len() as f32 * 22.0
-    } else {
-        0.0
-    };
-    let pane_content = 26.0 + grouped_extra + pane_rows_count as f32 * 56.0;
+    let rail_content = proj.rail.len() as f32 * 34.0 + 4.0;
+    // Pane estimate: head (18 + gap 8) + per-row heights off the
+    // projection's render list (model rows at their two-line height,
+    // heads/state/overflow rows at their fixed bands).
+    let pane_content = 26.0
+        + proj
+            .render_rows
+            .iter()
+            .map(|r| match r {
+                PickerRow::Model { .. } => 56.0,
+                PickerRow::GroupHead { .. } | PickerRow::SectionHead { .. } => 22.0,
+                PickerRow::StateLine { .. } | PickerRow::Overflow { .. } => 30.0,
+            })
+            .sum::<f32>();
     let max_body = model_menu_body_cap(win_h, y, chrome_h, effort_h);
     let body_h = rail_content.max(pane_content).clamp(140.0, max_body);
     let h = chrome_h + effort_h + body_h;
@@ -988,10 +1089,16 @@ pub fn model_menu_overlay(
                 .autofocus()
                 .on_edit(|st: &mut AppState| &mut st.header_model_edit)
                 .on_change(|st: &mut AppState, _tx: &mut rune::Tx| {
-                    st.header_model_query = st.header_model_edit.text.clone();
-                    // A typed query re-opens the cross-provider result pane:
-                    // the rail may sit on the bot's provider, but the answer to
-                    // "where is this model?" is not one provider deep.
+                    // Debounced: the typed text waits ~200 ms of poll time
+                    // before it becomes the applied query the projection
+                    // filters by (header_effective_model_query). A typed
+                    // query still re-opens the cross-provider result pane
+                    // per keystroke: the rail may sit on the bot's
+                    // provider, but the answer to "where is this model?"
+                    // is not one provider deep.
+                    st.header_model_pending_query =
+                        Some(st.header_model_edit.text.clone());
+                    st.header_model_pending_since_poll = st.last_poll_secs;
                     st.header_rail_focus = None;
                     st.header_model_selected = 0;
                 })
@@ -1038,11 +1145,7 @@ pub fn model_menu_overlay(
                             true
                         }
                         Key::Text(t) if ev.mods.alt && t == "p" => {
-                            if let Some((entry_id, model_id)) = st
-                                .header_model_flat_rows()
-                                .get(st.header_model_selected)
-                                .cloned()
-                            {
+                            if let Some((entry_id, model_id)) = st.header_cursor_row() {
                                 st.toggle_header_pinned_model(&entry_id, &model_id);
                             }
                             true
@@ -1104,7 +1207,7 @@ pub fn model_menu_overlay(
         list_state(theme, kit, &catalog_error, "Tekrar dene", |st: &mut AppState| {
             st.refresh_providers()
         })
-    } else if !s.header_model_query.trim().is_empty() && total_models == 0 {
+    } else if !s.header_effective_model_query().trim().is_empty() && total_models == 0 {
         // A query that matches nothing is a filter story, not a setup one: it
         // says what was searched and offers the way back to the rows.
         col()
@@ -1123,7 +1226,7 @@ pub fn model_menu_overlay(
             .child(
                 text(format!(
                     "«{}» aramasıyla eşleşen model yok.",
-                    s.header_model_query.trim()
+                    s.header_effective_model_query().trim()
                 ))
                 .font(ts::CAPTION)
                 .color(theme.text_secondary)
@@ -1135,7 +1238,7 @@ pub fn model_menu_overlay(
                     .on_press(|st: &mut AppState| st.clear_header_model_search())
                     .build(kit),
             )
-    } else if rail.is_empty() {
+    } else if proj.rail.is_empty() {
         list_state(
             theme,
             kit,
@@ -1154,14 +1257,17 @@ pub fn model_menu_overlay(
             .min_h(0.0)
             .gap(2.0)
             .scroll(ScrollSpec::default());
-        for entry in rail.iter() {
+        for entry in proj.rail.iter() {
             let is_selected = selection.as_ref().is_some_and(|sel| sel.id == entry.id);
             rail_col = rail_col.child(header_rail_row(theme, entry, is_selected));
         }
 
-        // Right pane: the rows the selected rail entry owns. The cursor index
-        // walks the same order as header_pane_rows.
-        let mut flat_idx = 0usize;
+        // Right pane: the projection's virtual rows. Model rows carry
+        // their flat (keyboard) index; group heads, state lines and the
+        // overflow fold are pseudo-rows in the same index space, so the
+        // render walk and the cursor walk cannot disagree. Only the
+        // viewport's rows mount (.virtual_rows, timeline pattern); the
+        // keyboard cursor's row is mounted on demand by scroll_into_view.
         let mut pane = col()
             .key("header-model-pane")
             .w_full()
@@ -1173,150 +1279,45 @@ pub fn model_menu_overlay(
             // One projection (computed above for the height estimate) feeds
             // the head and the rows: they must agree on what is on screen,
             // and the refresh flag comes from the same groups.
-            let refreshing = pane_groups.iter().any(|group| group.busy);
-            pane = pane.child(header_pane_head(theme, &entry, refreshing));
-            let mut rows_col = col()
-                .key("header-model-pane-list")
+            pane = pane.child(header_pane_head(theme, &entry, proj.pane_refreshing));
+            let rows_proj = proj.clone();
+            let key_proj = proj.clone();
+            let theme_c = *theme;
+            let eff_entry = effective_entry_id.clone();
+            let eff_model = effective_model.clone();
+            let vcol = col()
+                .key("header-model-pane-virtual")
                 .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .shrink()
+                .growth(GrowthSpec::default())
                 .gap(4.0)
-                .scroll(ScrollSpec::default());
-            // The pinned pane is a shortcut across providers, so its rows name
-            // their provider; a provider pane says it once, in the head.
-            if entry.is_pinned {
-                for (entry_id, model_id) in s.header_pane_pinned() {
-                    let keyboard_selected = flat_idx == s.header_model_selected;
-                    flat_idx += 1;
-                    let provider_label = s
-                        .providers
-                        .iter()
-                        .find(|e| e.id == entry_id)
-                        .map(|e| e.label.clone())
-                        .filter(|l| !l.is_empty())
-                        .unwrap_or_else(|| human_model_label(model_id.as_str()));
-                    let selected = effective_entry_id.as_deref() == Some(entry_id.as_str())
-                        && effective_model.as_deref() == Some(model_id.as_str());
-                    let meta = header_model_row_meta(
-                        s,
-                        &entry_id,
-                        &model_id,
-                        None,
-                        Some(provider_label.as_str()),
-                    );
-                    rows_col = rows_col.child(header_model_row(
-                        theme,
-                        HeaderModelRowSpec {
-                            key: format!("header-model-pinned-{entry_id}-{model_id}"),
-                            entry_id: entry_id.clone(),
-                            model_id: model_id.clone(),
-                            primary: header_model_name(s, &entry_id, &model_id, None),
-                            meta_two_lines: meta.chars().count() > meta_wrap_chars,
-                            meta,
-                            selected,
-                            keyboard_selected,
-                            pinned: s.is_header_pinned(&entry_id, &model_id),
-                        },
-                    ));
-                }
-            } else {
-                let grouped = entry.id.is_empty();
-                for group in pane_groups {
-                    let mut gcol = col()
-                        .key(format!("header-model-pane-group-{}", group.entry_id))
-                        .w_full()
-                        .gap(4.0);
-                    if grouped {
-                        // Cross-provider pane: each block says whose models
-                        // these are, or the model name alone would be context
-                        // free.
-                        gcol = gcol.child(
-                            row()
-                                .w_full()
-                                .gap(6.0)
-                                .center_y()
-                                .child(
-                                    text(group.label.clone())
-                                        .font(ts::LABEL)
-                                        .color(theme.text_secondary)
-                                        .truncate(),
-                                )
-                                .child(
-                                    text(group.models.len().to_string())
-                                        .font(ts::CAPTION)
-                                        .color(theme.text_secondary),
-                                )
-                                .child(el().grow(1.0)),
-                        );
-                    }
-                    if group.models.is_empty() {
-                        if let Some(err) = &group.error {
-                            gcol = gcol.child(
-                                text(err.clone())
-                                    .font(ts::LABEL)
-                                    .color(theme.danger)
-                                    .wrap(),
-                            );
-                        } else if group.busy {
-                            gcol = gcol.child(
-                                text("Modeller yükleniyor…")
-                                    .font(ts::LABEL)
-                                    .color(theme.text_secondary),
-                            );
-                        } else if group.available {
-                            gcol = gcol.child(
-                                text("Model bulunamadı")
-                                    .font(ts::LABEL)
-                                    .color(theme.text_secondary),
-                            );
-                        } else if let Some(detail) = &group.status_detail {
-                            gcol = gcol.child(
-                                text(detail.clone())
-                                    .font(ts::CAPTION)
-                                    .color(theme.text_secondary)
-                                    .wrap(),
-                            );
-                        } else {
-                            gcol = gcol.child(
-                                text("Sağlayıcı hazır değil")
-                                    .font(ts::LABEL)
-                                    .color(theme.text_secondary),
-                            );
-                        }
-                    }
-                    for model in &group.models {
-                        let selected = effective_entry_id.as_deref()
-                            == Some(group.entry_id.as_str())
-                            && effective_model.as_deref() == Some(model.id.as_str());
-                        let keyboard_selected = flat_idx == s.header_model_selected;
-                        flat_idx += 1;
-                        let meta = header_model_row_meta(
-                            s,
-                            &group.entry_id,
-                            &model.id,
-                            Some(model),
-                            None,
-                        );
-                        gcol = gcol.child(header_model_row(
-                            theme,
-                            HeaderModelRowSpec {
-                                key: format!("header-model-{}-{}", group.entry_id, model.id),
-                                entry_id: group.entry_id.clone(),
-                                model_id: model.id.clone(),
-                                primary: header_model_name(s, &group.entry_id, &model.id, Some(model)),
-                                meta_two_lines: meta.chars().count() > meta_wrap_chars,
-                                meta,
-                                selected,
-                                keyboard_selected,
-                                pinned: s.is_header_pinned(&group.entry_id, &model.id),
-                            },
-                        ));
-                    }
-                    rows_col = rows_col.child(gcol);
-                }
-            }
-            pane = pane.child(rows_col);
+                .virtual_rows(
+                    proj.render_rows.len(),
+                    MODEL_ROW_EST_H,
+                    move |_st: &AppState, i: usize| {
+                        std::borrow::Cow::Owned(key_proj.render_rows[i].key().to_string())
+                    },
+                    move |st: &AppState, i: usize| {
+                        picker_row_el(
+                            &theme_c,
+                            &rows_proj.render_rows[i],
+                            st,
+                            eff_entry.as_deref(),
+                            eff_model.as_deref(),
+                            meta_wrap_chars,
+                        )
+                    },
+                )
+                .virtual_rows_version(s.header_projection_version_now());
+            pane = pane.child(
+                col()
+                    .key("header-model-pane-list")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .shrink()
+                    .scroll(ScrollSpec::default())
+                    .child(vcol),
+            );
         }
         row()
             .key("header-model-panes")
@@ -1354,6 +1355,45 @@ pub fn model_menu_overlay(
                 .child(
                     text("Düşünme seviyeleri yükleniyor…")
                         .font(ts::CAPTION)
+                        .color(theme.text_secondary),
+                ),
+        );
+    }
+
+    if effort_failed {
+        // The probe timed out and the menu stayed open (the header tick
+        // marks the probe failed instead of closing): the pick stands —
+        // it committed before the probe — only its levels are unknown.
+        // The row itself is the retry, in the slot the loading line
+        // occupied; an answer landing late resolves it into chips.
+        card = card.child(
+            row()
+                .key("header-model-effort-failed")
+                .role("button")
+                .label("Düşünme seviyeleri alınamadı, tekrar dene")
+                .focusable(true)
+                .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                .w_full()
+                .h(22.0)
+                .gap(6.0)
+                .center_y()
+                .radius(radius::ROW)
+                .hover(theme.hover_fill)
+                .token_hover_motion(mot::hover(), mot::hover())
+                .on_press(|st: &mut AppState| {
+                    let _ = st.retry_header_effort_probe();
+                })
+                .child(icon(&icons::CIRCLE_X, 14.0).color(theme.danger))
+                .child(
+                    text("Düşünme seviyeleri alınamadı")
+                        .font(ts::LABEL)
+                        .color(theme.danger)
+                        .truncate(),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    text("Tekrar dene")
+                        .font(ts::LABEL)
                         .color(theme.text_secondary),
                 ),
         );
@@ -1677,6 +1717,69 @@ fn status_strip(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             .combined(Transition::opacity())
             .springs(mot::pair(mot::settle())),
     )
+}
+
+#[cfg(test)]
+mod rail_badge_tests {
+    use super::*;
+
+    fn brand_name(glyph: &RailBadgeGlyph) -> Option<&'static str> {
+        match glyph {
+            RailBadgeGlyph::Brand(mark) => Some(mark.name),
+            RailBadgeGlyph::Initials(_) => None,
+        }
+    }
+
+    fn initials(glyph: &RailBadgeGlyph) -> Option<&str> {
+        match glyph {
+            RailBadgeGlyph::Brand(_) => None,
+            RailBadgeGlyph::Initials(letters) => Some(letters.as_str()),
+        }
+    }
+
+    #[test]
+    fn rail_badge_prefers_brand_mark_over_initials() {
+        // Catalog ids with a vendored mark show the mark, even though
+        // the label would also yield initials ("Anthropic API" -> "AA").
+        assert_eq!(
+            brand_name(&rail_badge_glyph("anthropic", "Anthropic API")),
+            Some("anthropic")
+        );
+        assert_eq!(
+            brand_name(&rail_badge_glyph("open_ai_compat", "OpenAI (API Key)")),
+            Some("openai")
+        );
+        assert_eq!(
+            brand_name(&rail_badge_glyph("acp_opencode", "OpenCode")),
+            Some("opencode")
+        );
+        assert_eq!(
+            brand_name(&rail_badge_glyph("copilot_sdk", "Copilot")),
+            Some("github")
+        );
+    }
+
+    #[test]
+    fn rail_badge_falls_back_to_initials_without_a_mark() {
+        // No brand mark for the id: the letter tile is unchanged.
+        assert_eq!(
+            initials(&rail_badge_glyph("token_harbor", "Token Harbor")),
+            Some("TH")
+        );
+        assert_eq!(
+            initials(&rail_badge_glyph("custom_gateway", "My Gateway")),
+            Some("MG")
+        );
+        assert_eq!(initials(&rail_badge_glyph("nope", "OpenCode")), Some("OC"));
+        // The pseudo-entries never reach the brand lookup in the row
+        // (pinned / all-results keep their glyphs), but selection alone
+        // must still be letters for them, never a stray mark.
+        assert_eq!(
+            initials(&rail_badge_glyph("#pinned", "Sabitlenenler")),
+            Some("S")
+        );
+        assert_eq!(initials(&rail_badge_glyph("", "Tümü")), Some("T"));
+    }
 }
 
 

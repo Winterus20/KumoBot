@@ -35,6 +35,4 @@ pub use jobs::pid_is_live;
 #[cfg(test)]
 pub use registry::is_valid_tool_name;
 #[cfg(test)]
-pub use shell::{
-    exec_shell_exec, is_sensitive_env_name, shell_output_to_json, ShellOutput,
-};
+pub use shell::{is_sensitive_env_name, shell_output_to_json, ShellOutput};

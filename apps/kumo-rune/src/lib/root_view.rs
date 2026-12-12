@@ -169,7 +169,8 @@ pub(super) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     root.on_key_preview(palette_shortcut)
 }
 
-/// Ctrl+K and Escape for the command palette. Wired twice on purpose:
+/// Ctrl+K, Ctrl+/, Ctrl+1-9, Alt+Up/Down and Escape for the command
+/// palette and bot switching. Wired twice on purpose:
 /// `El::on_key_preview` on the root only runs while something inside the root has
 /// focus (`element_key_preview`, crates/rune/src/runtime/input/focus/keys.rs:40),
 /// and a fresh window has no focused control, so `AppSpec::on_key` — which gets
@@ -190,6 +191,43 @@ pub(super) fn palette_shortcut(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
             tx.focus_when_shown("palette-input", false);
         }
         return true;
+    }
+    if ev.is_command('/') {
+        // Shortcuts overview: open the palette on its shortcuts row (the
+        // hint column then reads as the list). Same open path as Ctrl+K.
+        s.close_header_model_menu();
+        s.bot_context_menu = None;
+        s.palette_query.clear();
+        s.palette_edit.text.clear();
+        s.palette_edit.anchor = 0;
+        s.palette_edit.focus = 0;
+        s.palette_open = true;
+        s.palette_selected = s.palette_shortcuts_index();
+        s.ensure_providers_loaded();
+        tx.focus_when_shown("palette-input", false);
+        return true;
+    }
+    if !s.palette_open {
+        // Ctrl+1..9 -> that bot (bots vec order = bot-list order). While
+        // the palette is open the digits stay text input instead.
+        if let Key::Command(digit) = &ev.key {
+            if let Some(id) = s.bot_id_for_digit(*digit) {
+                s.select_bot(&id);
+                return true;
+            }
+        }
+        // Alt+Up/Down -> previous/next bot (wraps). The header model menu
+        // keeps its own Alt chords while open (chat.rs: Alt+Left/Right
+        // rail, Alt+Down effort), so those keys pass through there.
+        if ev.mods.alt
+            && !s.header_model_menu_open
+            && matches!(ev.key, Key::Up | Key::Down)
+        {
+            if let Some(id) = s.adjacent_bot_id(ev.key == Key::Down) {
+                s.select_bot(&id);
+                return true;
+            }
+        }
     }
     if matches!(ev.key, Key::Escape) && s.bot_context_menu.is_some() {
         s.bot_context_menu = None;

@@ -285,6 +285,7 @@ pub(crate) fn provider_kind_label(kind: ProviderKind) -> &'static str {
         ProviderKind::TokenHarbor => "TokenHarbor",
         ProviderKind::AcpExternal => "ACP harici",
         ProviderKind::CopilotSdk => "Copilot SDK",
+        ProviderKind::CodexAppServer => "Codex uygulama sunucusu",
     }
 }
 
