@@ -90,6 +90,16 @@ fn labeled_mono(theme: &UiTheme, label: &str, body: &str) -> El {
         .child(mono_block(theme, body))
 }
 
+/// Single-line truncation for long unbreakable strings (OAuth URLs have
+/// no spaces to wrap at and would otherwise overflow the card).
+fn truncated(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        text.to_string()
+    } else {
+        format!("{}…", text.chars().take(max_chars).collect::<String>())
+    }
+}
+
 /// Last `n` lines of a (possibly long) installer output tail.
 fn last_lines(text: &str, n: usize) -> String {
     let all: Vec<&str> = text.lines().collect();
@@ -274,7 +284,7 @@ fn pending_login(
                         ),
                 )
                 .child(
-                    text(url.clone())
+                    text(truncated(url, 72))
                         .font(ts::CAPTION)
                         .color(theme.text_faint)
                         .wrap(),
@@ -342,6 +352,22 @@ fn pending_login(
                     ),
                 );
         }
+        if entry.setup_step == ProviderSetupStep::PasteOAuthCode
+            && session.user_code.is_none()
+            && !code_target_open
+        {
+            // No code exists in this flow (browser OAuth only): say so
+            // in-zone instead of jumping 1 -> 3 and leaving the user
+            // hunting for a paste field that was never there.
+            out = out
+                .child(eyebrow(theme, "2 · Kod"))
+                .child(
+                    text("Kod yapıştırılmaz — girişinizi tarayıcıda onaylayın.")
+                        .font(ts::LABEL)
+                        .color(theme.text_secondary)
+                        .wrap(),
+                );
+        }
         out = out
             .child(eyebrow(theme, "3 · Durum"))
             .child(
@@ -359,9 +385,11 @@ fn pending_login(
             );
         if session.authorization_url.is_some() {
             out = out.child(
-                text(
-                    "Sayfayı açın, kodu yapıştırıp onaylayın; giriş tamamlanınca burası otomatik güncellenir.",
-                )
+                text(if entry.setup_step == ProviderSetupStep::PasteOAuthCode {
+                    "Sayfayı açın ve girişinizi tarayıcıda onaylayın; kod yapıştırmanız gerekmez, giriş tamamlanınca burası otomatik güncellenir."
+                } else {
+                    "Sayfayı açın, kodu yapıştırıp onaylayın; giriş tamamlanınca burası otomatik güncellenir."
+                })
                 .font(ts::LABEL)
                 .color(theme.text_secondary)
                 .wrap(),
@@ -786,7 +814,7 @@ fn setup_section(
                 out = out.child(
                     text(
                         if entry.setup_step == ProviderSetupStep::PasteOAuthCode {
-                            "Tarayıcıda girişinizi tamamlayın; istenirse kod buraya yapıştırılır."
+                            "Tarayıcıda girişinizi tamamlayın; kod yapıştırılmaz, onayınız otomatik algılanır."
                         } else {
                             "Sonraki adımda tarayıcı adresi ve tek kullanımlık kod burada belirir; onayınız otomatik algılanır."
                         },
@@ -795,7 +823,13 @@ fn setup_section(
                     .color(theme.text_secondary)
                     .wrap(),
                 );
+                // Antigravity never shows the paste field: its daemon
+                // login runs `agy --print` with piped stdin, where a
+                // pasted code cannot be delivered — the browser flow
+                // is the only honest path there, so the button that
+                // would open a dead-end input is not offered.
                 if entry.setup_step == ProviderSetupStep::PasteOAuthCode
+                    && entry.id != "acp_antigravity"
                     && s.provider_code_target.as_deref() != Some(entry.id.as_str())
                 {
                     out = out.child(
