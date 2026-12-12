@@ -1605,25 +1605,32 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
                     }
                 }
             }
-                // Manually added models: toggleable rows + add form.
-                block = block.child(manual_models_block(
-                    s,
-                    kit,
-                    theme,
-                    &entry.id,
-                    &models.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
-                ));
+                // Manually added models: toggleable rows + add form. ACP
+                // rails list models live from the CLI handshake, so a
+                // typed-in id there could only fail at send time — no
+                // manual entry on those cards.
+                if entry.auth_kind != ProviderAuthKind::AcpCli {
+                    block = block.child(manual_models_block(
+                        s,
+                        kit,
+                        theme,
+                        &entry.id,
+                        &models.iter().map(|m| m.id.clone()).collect::<Vec<_>>(),
+                    ));
+                }
             out = out.child(block);
         } else {
             // Open but never loaded (still loading, or the load
-            // failed): manual entry stays reachable exactly then.
-            out = out.child(
-                col()
-                    .key(format!("provider-models-{}", entry.id))
-                    .w_full()
-                    .gap(4.0)
-                    .child(manual_models_block(s, kit, theme, &entry.id, &[])),
-            );
+            // failed): manual entry stays reachable exactly then — except
+            // on ACP rails, which never offer manual model entry.
+            let mut pane = col()
+                .key(format!("provider-models-{}", entry.id))
+                .w_full()
+                .gap(4.0);
+            if entry.auth_kind != ProviderAuthKind::AcpCli {
+                pane = pane.child(manual_models_block(s, kit, theme, &entry.id, &[]));
+            }
+            out = out.child(pane);
         }
     }
     out

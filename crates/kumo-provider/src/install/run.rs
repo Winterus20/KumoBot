@@ -200,11 +200,13 @@ pub(crate) async fn run_install_streaming(
         (&before_version, &after_version),
         (Some(before), Some(after)) if version_is_newer(before, after)
     );
-    let ok = if use_upgrade {
-        installed && (exited_ok || version_increased)
-    } else {
-        installed
-    };
+    let ok = run_confirmed(
+        is_update,
+        existing.is_some(),
+        exited_ok,
+        version_increased,
+        installed,
+    );
 
     ProviderInstallResponse {
         ok,
@@ -238,6 +240,27 @@ pub(crate) async fn run_install_streaming(
         } else {
             ProviderSetupStep::InstallCli
         },
+    }
+}
+
+/// Success rule for a finished installer run. Fresh installs are confirmed
+/// by the binary resolving afterwards (installers exit non-zero on benign
+/// warnings). Updates are different: the binary already resolved before the
+/// attempt, so "still installed" proves nothing — an update only counts when
+/// the installer exited cleanly or the version actually moved. The recipe
+/// rerun update path (no self-upgrade command) needs the same proof as the
+/// self-upgrade path; without it a crashed installer reported success.
+pub(crate) fn run_confirmed(
+    is_update: bool,
+    had_existing: bool,
+    exited_ok: bool,
+    version_increased: bool,
+    installed_after: bool,
+) -> bool {
+    if is_update && had_existing {
+        installed_after && (exited_ok || version_increased)
+    } else {
+        installed_after
     }
 }
 
@@ -351,9 +374,11 @@ async fn build_command(
             };
             Ok(prepare_npm_command(&effective_package)?)
         }
-        Some(InstallRecipe::OfficialScript { url, dir_flag }) => {
-            prepare_official_script_command(url, dir_flag, ctx).await
-        }
+        Some(InstallRecipe::OfficialScript {
+            url,
+            dir_flag,
+            windows_ps_url,
+        }) => prepare_official_script_command(url, dir_flag, windows_ps_url, ctx).await,
         None => Err(RunFailure {
             command: spec.upgrade_command.clone(),
             message: "This provider has no unattended update path.".to_string(),
@@ -407,11 +432,94 @@ fn prepare_npm_command(package: &str) -> Result<PreparedCommand, RunFailure> {
     })
 }
 
+/// Download one installer script body. Shared by the bash and PowerShell
+/// official-script paths so both stage exactly the bytes that were fetched.
+async fn fetch_installer_text(url: &str, display: &str) -> Result<String, RunFailure> {
+    match crate::shared_client()
+        .get(url)
+        .timeout(Duration::from_secs(60))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => match resp.text().await {
+            Ok(text) => Ok(text),
+            Err(err) => Err(RunFailure {
+                command: Some(display.to_string()),
+                message: format!("Failed reading the installer script: {err}"),
+            }),
+        },
+        Ok(resp) => Err(RunFailure {
+            command: Some(display.to_string()),
+            message: format!("Installer download failed with HTTP {}", resp.status()),
+        }),
+        Err(err) => Err(RunFailure {
+            command: Some(display.to_string()),
+            message: format!("Installer download failed: {err}"),
+        }),
+    }
+}
+
+/// Windows official-script path: download the vendor `.ps1` and run it with
+/// `powershell -File` (argv-only, staged in a file we control). The bash
+/// script cannot be used here — a `C:\...` path handed to Git Bash/WSL bash
+/// loses its backslashes and the script is never found.
+async fn prepare_powershell_script_command(
+    url: &'static str,
+    ctx: &StreamingContext,
+) -> Result<PreparedCommand, RunFailure> {
+    let Some(powershell) =
+        resolve_cli_binary("powershell").or_else(|| resolve_cli_binary("pwsh"))
+    else {
+        return Err(RunFailure {
+            command: None,
+            message: "PowerShell was not found, so the vendor installer cannot run.".to_string(),
+        });
+    };
+    let display = format!("powershell -File <{url}>");
+    ctx.note("Downloading the vendor installer...");
+    let script = fetch_installer_text(url, &display).await?;
+
+    let script_path =
+        std::env::temp_dir().join(format!("kumo-vendor-install-{}.ps1", std::process::id()));
+    if let Err(err) = std::fs::write(&script_path, script) {
+        return Err(RunFailure {
+            command: Some(display),
+            message: format!("Could not stage the installer script: {err}"),
+        });
+    }
+
+    let mut cmd = Command::new(&powershell);
+    cmd.arg("-NoProfile")
+        .arg("-NonInteractive")
+        .arg("-ExecutionPolicy")
+        .arg("Bypass")
+        .arg("-File")
+        .arg(&script_path)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    Ok(PreparedCommand {
+        command: cmd,
+        display,
+        timeout_message: format!("Installer timed out after {}s.", INSTALL_TIMEOUT.as_secs()),
+        spawn_error_prefix: "Failed to run the installer",
+        cleanup_path: Some(script_path),
+    })
+}
+
 async fn prepare_official_script_command(
     url: &'static str,
     dir_flag: &'static str,
+    windows_ps_url: Option<&'static str>,
     ctx: &StreamingContext,
 ) -> Result<PreparedCommand, RunFailure> {
+    if cfg!(windows) {
+        if let Some(ps_url) = windows_ps_url {
+            return prepare_powershell_script_command(ps_url, ctx).await;
+        }
+    }
     let Some(bash) = resolve_cli_binary("bash") else {
         return Err(RunFailure {
             command: None,
@@ -425,34 +533,7 @@ async fn prepare_official_script_command(
     // the exact bytes that will run are written to a file we control and the
     // command line stays argv-only (no shell parsing of remote text).
     ctx.note("Downloading the vendor installer...");
-    let script = match crate::shared_client()
-        .get(url)
-        .timeout(Duration::from_secs(60))
-        .send()
-        .await
-    {
-        Ok(resp) if resp.status().is_success() => match resp.text().await {
-            Ok(text) => text,
-            Err(err) => {
-                return Err(RunFailure {
-                    command: Some(display),
-                    message: format!("Failed reading the installer script: {err}"),
-                });
-            }
-        },
-        Ok(resp) => {
-            return Err(RunFailure {
-                command: Some(display),
-                message: format!("Installer download failed with HTTP {}", resp.status()),
-            });
-        }
-        Err(err) => {
-            return Err(RunFailure {
-                command: Some(display),
-                message: format!("Installer download failed: {err}"),
-            });
-        }
-    };
+    let script = fetch_installer_text(url, &display).await?;
 
     if let Err(err) = std::fs::create_dir_all(&target_dir) {
         return Err(RunFailure {

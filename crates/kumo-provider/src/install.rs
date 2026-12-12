@@ -26,7 +26,7 @@ pub use run::install_cli;
 pub use version::{latest_cli_version, parse_latest_cli_tag, version_is_newer};
 
 #[cfg(test)]
-pub(crate) use run::{clean_output, npm_install_prefix, tail_chars};
+pub(crate) use run::{clean_output, npm_install_prefix, run_confirmed, tail_chars};
 
 #[cfg(test)]
 #[allow(unused_imports)]
@@ -51,6 +51,11 @@ pub enum InstallRecipe {
         url: &'static str,
         /// Directory the vendor installer may override with its `--dir` flag.
         dir_flag: &'static str,
+        /// Vendor PowerShell installer (`install.ps1`) used on Windows instead
+        /// of the bash script: a `C:\...` path handed to Git Bash/WSL bash
+        /// mangles (backslashes eaten), so Windows runs the `.ps1` through
+        /// `powershell -File` with no `--dir` argument.
+        windows_ps_url: Option<&'static str>,
     },
 }
 
@@ -108,14 +113,19 @@ pub fn install_spec(rail_id: &str) -> Option<InstallSpec> {
             rail_id: "acp_antigravity",
             kind: ProviderInstallKind::Automatic,
             binary: "agy",
-            command_display: "curl -fsSL https://antigravity.google/cli/install.sh | bash"
-                .to_string(),
-            // No separate upgrade command: updating Antigravity reruns the
-            // official installer, which replaces the binary in place.
-            upgrade_command: None,
+            command_display: if cfg!(windows) {
+                "irm https://antigravity.google/cli/install.ps1 | iex".to_string()
+            } else {
+                "curl -fsSL https://antigravity.google/cli/install.sh | bash".to_string()
+            },
+            // `agy update` is the official self-update (CLI reference);
+            // rerunning the vendor installer as the update path broke on
+            // Windows (bash path mangling) and reported false success.
+            upgrade_command: Some("agy update".to_string()),
             recipe: Some(InstallRecipe::OfficialScript {
                 url: "https://antigravity.google/cli/install.sh",
                 dir_flag: "--dir",
+                windows_ps_url: Some("https://antigravity.google/cli/install.ps1"),
             }),
         }),
         _ => None,

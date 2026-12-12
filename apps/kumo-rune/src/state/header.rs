@@ -308,6 +308,17 @@ impl AppState {
         if entry_id.is_empty() || model_id.is_empty() {
             return false;
         }
+        // ACP catalog entries list models live from the CLI handshake; a
+        // typed-in id could only fail at send time, so manual entry is
+        // refused for them. HTTP rails keep it (custom ids are real there).
+        if self
+            .providers
+            .iter()
+            .find(|p| p.id == entry_id)
+            .is_some_and(|p| p.provider == ProviderKind::AcpExternal)
+        {
+            return false;
+        }
         // An id the live list already carries would duplicate the row
         // (and the manual entry is not visibility-toggleable through
         // the live path), so reject it here.
@@ -787,7 +798,15 @@ impl AppState {
             // A recorded allowlist hides manual models too (the card's
             // manual rows toggle the same record); the bot's current
             // model stays pinned above regardless.
-            if let Some(customs) = self.header_custom_models.get(&entry.id).cloned() {
+            // ACP entries never carry manual models (see
+            // add_header_custom_model); the filter keeps any legacy
+            // customs out of the picker instead of showing dead rows.
+            let customs = if entry.provider == ProviderKind::AcpExternal {
+                None
+            } else {
+                self.header_custom_models.get(&entry.id).cloned()
+            };
+            if let Some(customs) = customs {
                 let current_model = if is_current {
                     profile.map(|p| p.model.as_str())
                 } else {

@@ -39,6 +39,16 @@ fn fallback_bin_dirs() -> Vec<PathBuf> {
     }
     #[cfg(target_os = "macos")]
     dirs.push(PathBuf::from("/opt/homebrew/bin"));
+    // The Antigravity PowerShell installer drops `agy` here and only sometimes
+    // extends PATH; a daemon started before the install would miss it.
+    #[cfg(windows)]
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        dirs.push(
+            PathBuf::from(local_app_data)
+                .join("agy")
+                .join("bin"),
+        );
+    }
     dirs
 }
 

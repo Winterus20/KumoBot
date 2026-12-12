@@ -24,3 +24,10 @@ Yönetim: 4 araştırma subagent'ı (backend, Rune UI, dış doğruluk, proto/st
 - Canlı uçtan uca: gerçek CLI kurulumu (npm/script), gerçek güncelleme, gerçek giriş (provider başına), sohbet seçicide favorilerin görsel onayı, açık temada Sağlayıcılar ekranı.
 - Bilinen sınırlar: agy `latest_cli_version=None` (güvenilir makine kaynağı yok); OpenCode ACP `authenticate` hâlâ ölü seam (login CLI subprocess üzerinden); Copilot Rust SDK gömülü runtime varsayımı dış araştırmayla çelişkili (ayrı kayda geçirildi, bu işin konusu değil).
 - Push / PR / auto-merge ve sürüm etiketi oturum sonu sorusuyla.
+
+## Devam düzeltmesi (aynı gün, canlı kullanım bulgusu)
+
+- **Antigravity güncelleme yanlış başarısı:** kullanıcı "CLI güncelle"ye bastı; UI yeşil "Kurulum tamamlandı" gösterirken Çıktı `/bin/bash: C:UsersYigit...sh: No such file or directory` diyordu. İki kök neden: (1) başarı kuralı recipe-rerun güncellemesinde yalnız "binary hâlâ var mı"ya bakıyordu (`run.rs` eski `installed` dalı) — `run_confirmed` çıkarıldı: kurulu binary'nin güncellemesi ancak installer temiz çıktıysa **veya** sürüm arttıysa başarılı. (2) Windows'ta `.sh` scripti `C:\...` yoluyla Git Bash'e gidince yol bozuluyordu — Antigravity reçetesine `windows_ps_url` + PowerShell `-File` yolu eklendi; güncelleme yolu artık resmî `agy update` (upgrade_command). `resolve_cli_binary` fallback'ine `%LOCALAPPDATA%\agy\bin` eklendi.
+- **ACP'de manuel model ekleme kaldırıldı:** Sağlayıcı kartlarında manuel model bloğu yalnız HTTP raylarında; ACP raylarında blok yok, sohbet seçici ACP custom'larını göstermez, `add_header_custom_model` ACP girişini reddeder. HTTP raylarında (OpenAI-compat vb.) korundu.
+- Doğrulama: `kumo-provider` 92 test (yeni `run_confirmed` matrisi), `kumo-rune` nextest 181/181, clippy iki pakette temiz.
+- Canlı test hazırlığı: kullanıcının OpenCode'u `2.5.1 → 2.5.0`'a düşürüldü (bun global, `~/.bun/bin`) — sıradaki "CLI güncelle" basışı gerçek güncelleme yolunu uçtan uca denecek (`opencode upgrade`).

@@ -42,8 +42,26 @@
             Some(InstallRecipe::OfficialScript { .. })
         ));
         assert_eq!(agy.binary, "agy");
-        // Antigravity updates by rerunning its installer script.
-        assert_eq!(agy.upgrade_command, None);
+        // Antigravity updates through its own `agy update` self-update.
+        assert_eq!(agy.upgrade_command.as_deref(), Some("agy update"));
+    }
+
+    #[test]
+    fn run_confirmed_requires_proof_for_updates_of_installed_binaries() {
+        // Fresh install: the binary resolving afterwards is the proof, the
+        // exit code is advisory (installers warn-exit).
+        assert!(run_confirmed(false, false, false, false, true));
+        assert!(!run_confirmed(false, false, true, false, false));
+        // Update of an already-installed binary: "still installed" proves
+        // nothing — a crashed installer must not report success (the
+        // Antigravity recipe-rerun bug this rule replaces).
+        assert!(!run_confirmed(true, true, false, false, true));
+        assert!(run_confirmed(true, true, true, false, true));
+        assert!(run_confirmed(true, true, false, true, true));
+        assert!(!run_confirmed(true, true, true, true, false));
+        // Update-as-install (binary was missing): resolving afterwards is
+        // again the proof.
+        assert!(run_confirmed(true, false, false, false, true));
     }
 
     #[test]
