@@ -831,7 +831,8 @@ mod tests {
         }
 
         async fn call(&self, ctx: &TurnContext, name: &str) -> (String, bool) {
-            self.agent
+            let outcome = self
+                .agent
                 .execute_single_tool(
                     ctx,
                     &ToolCallDto {
@@ -841,7 +842,8 @@ mod tests {
                     },
                 )
                 .await
-                .expect("dispatch must not fail as an agent error")
+                .expect("dispatch must not fail as an agent error");
+            (outcome.text, outcome.is_error)
         }
     }
 

@@ -361,10 +361,36 @@ pub fn build_anthropic_request_body(req: &ProviderRequest) -> Value {
     for msg in &req.messages {
         match msg.role {
             MessageRole::Tool => {
+                // Faz D §4.3: with ephemeral images attached, the
+                // tool_result content becomes a block array (text +
+                // base64 image); without them it stays the plain
+                // string exactly as before.
+                let content = if msg.images.is_empty() {
+                    json!(msg.content)
+                } else {
+                    let mut blocks = Vec::with_capacity(msg.images.len() + 1);
+                    if !msg.content.is_empty() {
+                        blocks.push(json!({
+                            "type": "text",
+                            "text": msg.content,
+                        }));
+                    }
+                    for image in &msg.images {
+                        blocks.push(json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": image.mime,
+                                "data": image.data_base64,
+                            },
+                        }));
+                    }
+                    Value::Array(blocks)
+                };
                 pending_tool_results.push(json!({
                     "type": "tool_result",
                     "tool_use_id": msg.tool_call_id.as_deref().unwrap_or(""),
-                    "content": msg.content,
+                    "content": content,
                 }));
                 if msg.cache_control && req.enable_prompt_cache {
                     pending_breakpoint = true;

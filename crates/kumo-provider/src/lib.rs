@@ -40,7 +40,7 @@ pub use pricing::{
 pub use types::{
     ChatMessage, ChatToolDef, ExternalToolProvider, ModelProvider, ProviderError,
     ProviderErrorClass, ProviderRequest, ProviderResult, ProviderStreamChunk, ProviderUsage,
-    StreamAccumulator, ToolCallPayload, ToolChoice, ToolImageBlock,
+    StreamAccumulator, ToolCallOutcome, ToolCallPayload, ToolChoice, ToolImageBlock,
 };
 
 /// Timeout for establishing a TCP/TLS connection to a provider.
@@ -248,6 +248,7 @@ mod tests {
             messages: vec![ChatMessage {
                 role: MessageRole::User,
                 content: "Where did we deploy?".into(),
+                images: vec![],
                 tool_calls: vec![],
                 tool_call_id: None,
                 cache_control: false,

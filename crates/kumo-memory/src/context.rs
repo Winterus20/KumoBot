@@ -515,6 +515,9 @@ impl WorkingMessage {
         ChatMessage {
             role: self.role,
             content: self.content,
+            // Rebuilt from the store: text only, by construction. The
+            // ephemeral turn images (Faz D §4.2) never reach this path.
+            images: Vec::new(),
             tool_calls: self.tool_calls,
             tool_call_id: self.tool_call_id,
             cache_control: false,

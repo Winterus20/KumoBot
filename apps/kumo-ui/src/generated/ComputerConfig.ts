@@ -11,4 +11,14 @@ import type { VmPlacement } from "./VmPlacement";
  * Every field defaults individually, so `{}` (rows written before this
  * config existed) deserializes to the all-default configuration.
  */
-export type ComputerConfig = { mode: ComputerMode, permission_level: ComputerPermissionLevel, browser_profile: BrowserProfileKind, captcha_policy: CaptchaPolicy, vm_placement: VmPlacement, mcp_servers: Array<string>, };
+export type ComputerConfig = { mode: ComputerMode, permission_level: ComputerPermissionLevel, browser_profile: BrowserProfileKind, captcha_policy: CaptchaPolicy, vm_placement: VmPlacement, mcp_servers: Array<string>, 
+/**
+ * Faz D görsel girdi opt-in'i (O-D5): açıkken okuma araçlarının ve
+ * doğrulanamayan mutasyonların ekran görüntüsü modele görsel blok
+ * olarak gider — ancak modelin vision yeteneği `Some(true)` ise
+ * (fail-closed yetenek kapısı ayrıca uygulanır). Varsayılan kapalı:
+ * görsel girdi yalnız bu bayrak açıkken ve yalnız araç çıktısı
+ * görsel taşıdığında çalışır; her adımda sistematik ekran görüntüsü
+ * eklenmez.
+ */
+visual_input: boolean, };

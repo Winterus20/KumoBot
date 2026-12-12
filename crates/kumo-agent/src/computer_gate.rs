@@ -30,7 +30,7 @@ use kumo_proto::{
     format_mcp_tool_name, frame_fingerprint, is_model_surface_tool_allowed,
     mcp_server_id_from_tool_name, mcp_tool_segment_from_tool_name, ComputerMode,
 };
-use kumo_provider::{ExternalToolProvider, ToolCallPayload};
+use kumo_provider::{ExternalToolProvider, ToolCallOutcome, ToolCallPayload, ToolImageBlock};
 use serde_json::Value;
 
 use super::tools;
@@ -783,8 +783,157 @@ pub(crate) fn computer_driver_preflight_denial(
     }
 }
 
+/// Visual-input policy for one gate call (Faz D §4.4, O-D5): the bot
+/// opt-in (`ComputerConfig.visual_input`, default off) AND the model
+/// vision capability must both pass — fail-closed, so `None`
+/// (unknown) never admits an image.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VisualPolicy {
+    pub enabled: bool,
+    pub supports_vision: Option<bool>,
+}
+
+impl VisualPolicy {
+    pub fn allows(self) -> bool {
+        self.enabled && self.supports_vision == Some(true)
+    }
+}
+
+/// Static vision-capability inference by model-id family, mirroring
+/// the `kumo-provider` catalog's fail-closed convention
+/// (`context_window_for` returns `None` for unknown families instead
+/// of guessing): well-known multimodal families read `Some(true)`,
+/// everything else — including unknown/proxied ids — reads `None`
+/// (unknown), which the gate treats as "no image, text only". The
+/// live per-model `supports_vision` from `/models` remains the
+/// source of truth when the agent grows a catalog handle; until
+/// then this inference is the gate's only signal, and the bot opt-in
+/// still defaults off.
+pub fn resolve_supports_vision(model_id: &str) -> Option<bool> {
+    let id = model_id.trim().to_ascii_lowercase();
+    let leaf = id.rsplit('/').next().unwrap_or(id.as_str());
+    if leaf.is_empty() {
+        return None;
+    }
+    // Embedding models are not chat models at all: a `gpt-4o-embedding`-style
+    // id must never inherit vision from its chat-family prefix (provider 400).
+    if leaf
+        .split(['-', '.', '_', ':'])
+        .any(|segment| segment == "embedding" || segment == "embeddings")
+    {
+        return None;
+    }
+    // Anchored family prefix + boundary only: a family name occurring
+    // anywhere else (`...-claude-paraphrase`, `my-gpt-4o-...`) proves
+    // nothing about the leaf's actual family.
+    if is_vision_claude(leaf)
+        || (family_prefix(leaf, "gemini")
+            && leaf
+                .get(7..)
+                .and_then(|rest| rest.chars().next())
+                .is_some_and(|c| c.is_ascii_digit()))
+        || family_prefix(leaf, "gpt-4o")
+        || family_prefix(leaf, "gpt-5")
+        || family_prefix(leaf, "chatgpt-4o")
+        // OpenAI reasoning families (`o1`, `o3`, `o4-mini`) are multimodal.
+        || family_prefix(leaf, "o1")
+        || family_prefix(leaf, "o3")
+        || family_prefix(leaf, "o4")
+    {
+        return Some(true);
+    }
+    None
+}
+
+/// `leaf == prefix`, or `prefix` immediately followed by a boundary
+/// character (`-`, `.`, `_`, `:` — e.g. the `:free` suffix some routers
+/// append). `gpt-4o-mini` matches `gpt-4o`; `gpt-4oops` does not.
+fn family_prefix(leaf: &str, prefix: &str) -> bool {
+    leaf == prefix
+        || leaf
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with(['-', '.', '_', ':']))
+}
+
+/// Vision-capable Claude generations only: `claude-3*` (`claude-3-5-sonnet`)
+/// and the named `claude-{sonnet,opus,haiku}-<gen>=4+` ids
+/// (`claude-sonnet-4-20250514`, `claude-opus-4-6`). The text-only Claude 2
+/// line (`claude-2.1`, `claude-instant-1.2`) and `claude-20...` digit runs
+/// stay unknown (fail-closed).
+fn is_vision_claude(leaf: &str) -> bool {
+    let Some(rest) = leaf.strip_prefix("claude-") else {
+        return false;
+    };
+    // Leading version number: one digit, then a boundary or end.
+    let digit_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len == 1 {
+        let generation = rest.as_bytes()[0] - b'0';
+        let after = &rest[1..];
+        return generation >= 3 && (after.is_empty() || after.starts_with(['-', '.', '_', ':']));
+    }
+    // Named family: `sonnet-4…`, `opus-4…`, `haiku-4…` (generation >= 4).
+    for family in ["sonnet", "opus", "haiku"] {
+        if let Some(after) = rest
+            .strip_prefix(family)
+            .and_then(|tail| tail.strip_prefix('-'))
+        {
+            let version_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if version_len > 0 {
+                if let Ok(generation) = after[..version_len].parse::<u32>() {
+                    let tail = &after[version_len..];
+                    if generation >= 4
+                        && (tail.is_empty() || tail.starts_with(['-', '.', '_', ':']))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Base64 length ceiling for one forwarded image block, mirroring the
+/// producing side's cap (`kumo-mcp` manager: at most one block, at
+/// most 1 MiB of base64).
+const MAX_VISUAL_INPUT_BASE64_LEN: usize = 1024 * 1024;
+
+/// Picks the image blocks of `payload` that may reach the model under
+/// `policy` (Faz D §4.4): at most one block, only when the policy
+/// allows, only within the size ceiling. An oversized block is
+/// dropped with an honest text note appended to `text`; a block the
+/// vision capability blocks is dropped silently for the text path
+/// (plus one WARN, §4.4) — the text itself is never altered.
+fn forwardable_images(
+    payload: &ToolCallPayload,
+    policy: VisualPolicy,
+    text: &mut String,
+) -> Vec<ToolImageBlock> {
+    let Some(image) = payload.images.first() else {
+        return Vec::new();
+    };
+    if !policy.allows() {
+        // Opt-in off is the user's standing choice (silent); an
+        // unconfirmed vision capability on an opted-in bot is the
+        // §4.4 WARN case.
+        if policy.enabled {
+            tracing::warn!(
+                mime = %image.mime,
+                "visual input dropped: model vision capability is not confirmed (fail-closed)"
+            );
+        }
+        return Vec::new();
+    }
+    if image.data_base64.len() > MAX_VISUAL_INPUT_BASE64_LEN {
+        text.push_str("\n[screenshot omitted: exceeds the 1 MiB visual-input limit]");
+        return Vec::new();
+    }
+    vec![image.clone()]
+}
+
 /// Executes one `computer-` driver call through the full gate and
-/// returns the model-visible `(output, is_error)` pair. Approval has
+/// returns the model-visible [`ToolCallOutcome`] (text + admitted
+/// ephemeral images, Faz D §4.1). Approval has
 /// already happened in `tool_exec` (§4.3 park point sits immediately
 /// after the existing gate); the unwired/mode refusals were already
 /// checked there before approval (see
@@ -801,12 +950,13 @@ pub(crate) async fn execute_computer_tool_call(
     exposed_name: &str,
     args: Value,
     mode: ComputerMode,
+    visual_policy: VisualPolicy,
     tool_timeout: Duration,
-) -> (String, bool) {
+) -> ToolCallOutcome {
     // §7 mode rule, re-checked fail-closed (already enforced before
     // approval in `tool_exec`; `control` here is wired by definition).
     if let Some(denial) = computer_driver_preflight_denial(mode, raw_tool, true) {
-        return (denial, true);
+        return ToolCallOutcome::plain(denial, true);
     }
 
     // §1.7 defense in depth: the advertise filter and the surface gate
@@ -814,7 +964,7 @@ pub(crate) async fn execute_computer_tool_call(
     // proto allowlist so no dispatch path can reach the driver with a
     // non-allowlisted tool (`run_script` must never pass).
     if !is_model_surface_tool_allowed(server_id, raw_tool) {
-        return (
+        return ToolCallOutcome::plain(
             format!("tool '{raw_tool}' is not exposed for computer use on server '{server_id}'"),
             true,
         );
@@ -823,7 +973,7 @@ pub(crate) async fn execute_computer_tool_call(
     // §4.6 kural 3: foreground delivery is never requested in this
     // slice; a background refusal is passed through, never escalated.
     if foreground_requested(&args) {
-        return (FOREGROUND_REFUSAL.to_string(), true);
+        return ToolCallOutcome::plain(FOREGROUND_REFUSAL, true);
     }
 
     let mutation = is_mutation_tool(raw_tool);
@@ -832,7 +982,7 @@ pub(crate) async fn execute_computer_tool_call(
     // the bot already holds control (where `wait_until_free` is ready
     // immediately and could otherwise win the race below).
     if cancel.is_cancelled() {
-        return (CANCELLED_REFUSAL.to_string(), true);
+        return ToolCallOutcome::plain(CANCELLED_REFUSAL, true);
     }
 
     // §4.3 park: capture the epoch BEFORE waiting, then wait outside
@@ -854,14 +1004,14 @@ pub(crate) async fn execute_computer_tool_call(
         tokio::select! {
             biased;
             _ = cancel.cancelled() => {
-                return (CANCELLED_REFUSAL.to_string(), true);
+                return ToolCallOutcome::plain(CANCELLED_REFUSAL, true);
             }
             clearance = control.wait_until_free(bot_id, admitted_epoch) => clearance,
         }
     };
     match clearance {
         Clearance::Stopped { .. } => {
-            return (STOPPED_REFUSAL.to_string(), true);
+            return ToolCallOutcome::plain(STOPPED_REFUSAL, true);
         }
         Clearance::Granted {
             epoch: granted_epoch,
@@ -871,7 +1021,7 @@ pub(crate) async fn execute_computer_tool_call(
             // fire on the stale picture; reads proceed and clear the
             // flag (§4.4 step 4).
             if granted_epoch != admitted_epoch && mutation {
-                return (FRESH_READ_REFUSAL.to_string(), true);
+                return ToolCallOutcome::plain(FRESH_READ_REFUSAL, true);
             }
         }
     }
@@ -879,13 +1029,13 @@ pub(crate) async fn execute_computer_tool_call(
     // §4.4 taze-okuma kilidi: the first mutation after a hand-back is
     // refused until a successful read lands. The flag stays set.
     if mutation && control.needs_fresh_read(bot_id) {
-        return (FRESH_READ_REFUSAL.to_string(), true);
+        return ToolCallOutcome::plain(FRESH_READ_REFUSAL, true);
     }
 
     // §7 UWP/AppContainer: unmeasured target class, mutations refused;
     // reads stay free.
     if mutation && control.target_app_kind(bot_id) == ComputerAppKind::Uwp {
-        return (UWP_REFUSAL.to_string(), true);
+        return ToolCallOutcome::plain(UWP_REFUSAL, true);
     }
 
     // Pre-action observation (§6.2 step 0): the post-state comparison
@@ -898,16 +1048,16 @@ pub(crate) async fn execute_computer_tool_call(
     // metadata, so they are refused outright in this slice.
     if is_form_write_tool(raw_tool) {
         let Some(token) = args.get("element_token").and_then(Value::as_str) else {
-            return (COORDINATE_REFUSAL.to_string(), true);
+            return ToolCallOutcome::plain(COORDINATE_REFUSAL, true);
         };
         let meta = pre
             .as_ref()
             .and_then(|observation| resolve_element_meta(observation, token));
         let Some(meta) = meta else {
-            return (META_MISSING_REFUSAL.to_string(), true);
+            return ToolCallOutcome::plain(META_MISSING_REFUSAL, true);
         };
         if classify_form_target(meta) == Sensitivity::Sensitive {
-            return (SENSITIVE_REFUSAL.to_string(), true);
+            return ToolCallOutcome::plain(SENSITIVE_REFUSAL, true);
         }
     }
 
@@ -921,13 +1071,13 @@ pub(crate) async fn execute_computer_tool_call(
     // `call_payload` await'ine kadar kalan yarış belgeli olarak durur
     // (dispatch kilit altında değildir).
     if control.holder(bot_id) != ComputerHolder::Bot {
-        return (USER_TOOK_CONTROL_REFUSAL.to_string(), true);
+        return ToolCallOutcome::plain(USER_TOOK_CONTROL_REFUSAL, true);
     }
 
     // Driver call (§6.2 step 1), inside the ordinary tool timeout.
     let payload = match call_payload(provider, exposed_name, args.clone(), tool_timeout).await {
         Ok(payload) => payload,
-        Err(error) => return (error, true),
+        Err(error) => return ToolCallOutcome::plain(error, true),
     };
     if payload.is_error {
         // Driver refusal (background_unavailable, window_minimized,
@@ -946,7 +1096,7 @@ pub(crate) async fn execute_computer_tool_call(
                 },
             );
         }
-        return (
+        return ToolCallOutcome::plain(
             tools::cap_tool_output(payload.text, tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES),
             true,
         );
@@ -966,7 +1116,20 @@ pub(crate) async fn execute_computer_tool_call(
                 observation_from_payload(&payload, raw_tool == "get_desktop_state"),
             );
         }
-        return (capped_text, false);
+        // Faz D §4.4: a read tool that returned a screenshot forwards
+        // it (policy + size permitting) — the model's primary seeing
+        // path. Non-read tools never forward images.
+        let mut text = capped_text;
+        let images = if is_fresh_read_tool(raw_tool) {
+            forwardable_images(&payload, visual_policy, &mut text)
+        } else {
+            Vec::new()
+        };
+        return ToolCallOutcome {
+            text,
+            is_error: false,
+            images,
+        };
     }
 
     // §6.2 step 3: exactly ONE post-read, never a mutation retry.
@@ -977,13 +1140,20 @@ pub(crate) async fn execute_computer_tool_call(
                 _ => None,
             },
         );
+    // The window post-read asks for a screenshot exactly when the visual
+    // policy allows forwarding (§4.4): same single post-read, no second
+    // read. With `false` the driver returns no frame at all and the
+    // Unverified forwarding below could never fire on this (primary)
+    // path. The fetched frame is forwarded only on Unverified;
+    // Confirmed/ObservedChanged fetch-and-drop it (classified from the
+    // same payload, pixels never reach the model).
     let (post_tool, post_args) = match window_target {
         Some((pid, window_id)) => (
             "get_window_state",
             serde_json::json!({
                 "pid": pid,
                 "window_id": window_id,
-                "include_screenshot": false,
+                "include_screenshot": visual_policy.allows(),
                 "timeout_ms": 1000,
             }),
         ),
@@ -1106,7 +1276,24 @@ pub(crate) async fn execute_computer_tool_call(
         },
     );
 
-    (text, false)
+    // Faz D §4.4: only an Unverified post-state forwards the post-read
+    // frame (one frame — the model's only "what happened?" answer);
+    // Confirmed/ObservedChanged keep the text line alone. The
+    // classification above already consumed the same post payload.
+    let images = if outcome == ControlOutcome::Unverified {
+        post_payload
+            .as_ref()
+            .map(|post| forwardable_images(post, visual_policy, &mut text))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    ToolCallOutcome {
+        text,
+        is_error: false,
+        images,
+    }
 }
 
 /// `structuredContent.delivery.mode` (§4.6 kural 1): reported, never
@@ -1124,7 +1311,7 @@ fn structured_delivery_mode(payload: &ToolCallPayload) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kumo_provider::{ChatToolDef, ToolImageBlock};
+    use kumo_provider::{ChatToolDef, ToolCallOutcome, ToolImageBlock};
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
@@ -1301,9 +1488,13 @@ mod tests {
     }
 
     /// Scripted provider: rules matched by raw-tool suffix, every call
-    /// recorded by exposed name.
+    /// recorded by exposed name (and args, for screenshot-flag checks).
+    /// Honors `include_screenshot:false` like the real driver: such a
+    /// call returns a payload with no image blocks, so a gate that
+    /// asks for `false` can never be rescued by a scripted frame.
     struct FakeProvider {
         calls: Arc<Mutex<Vec<String>>>,
+        call_args: Arc<Mutex<Vec<(String, Value)>>>,
         rules: Arc<HashMap<String, ToolCallPayload>>,
     }
 
@@ -1311,6 +1502,7 @@ mod tests {
         fn new(rules: Vec<(&str, ToolCallPayload)>) -> Self {
             Self {
                 calls: Arc::new(Mutex::new(Vec::new())),
+                call_args: Arc::new(Mutex::new(Vec::new())),
                 rules: Arc::new(
                     rules
                         .into_iter()
@@ -1324,10 +1516,27 @@ mod tests {
             self.calls.lock().unwrap().clone()
         }
 
-        fn payload_for(&self, name: &str) -> ToolCallPayload {
+        /// The `include_screenshot` flag of the most recent call to
+        /// `raw_tool`, when the caller sent one at all.
+        fn screenshot_flag_for(&self, raw_tool: &str) -> Option<bool> {
+            self.call_args
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|(name, _)| name.rsplit("__").next() == Some(raw_tool))
+                .and_then(|(_, args)| args.get("include_screenshot").and_then(Value::as_bool))
+        }
+
+        fn payload_for(&self, name: &str, args: &Value) -> ToolCallPayload {
             self.calls.lock().unwrap().push(name.to_string());
+            self.call_args
+                .lock()
+                .unwrap()
+                .push((name.to_string(), args.clone()));
             let raw = name.rsplit("__").next().unwrap_or(name);
-            self.rules
+            let mut payload = self
+                .rules
                 .get(raw)
                 .cloned()
                 .unwrap_or_else(|| ToolCallPayload {
@@ -1335,7 +1544,11 @@ mod tests {
                     is_error: false,
                     images: Vec::new(),
                     structured: None,
-                })
+                });
+            if args.get("include_screenshot").and_then(Value::as_bool) == Some(false) {
+                payload.images.clear();
+            }
+            payload
         }
     }
 
@@ -1345,16 +1558,16 @@ mod tests {
             Vec::new()
         }
 
-        async fn call_tool(&self, name: &str, _args: Value) -> anyhow::Result<String> {
-            Ok(self.payload_for(name).text)
+        async fn call_tool(&self, name: &str, args: Value) -> anyhow::Result<String> {
+            Ok(self.payload_for(name, &args).text)
         }
 
         async fn call_tool_payload(
             &self,
             name: &str,
-            _args: Value,
+            args: Value,
         ) -> anyhow::Result<ToolCallPayload> {
-            Ok(self.payload_for(name))
+            Ok(self.payload_for(name, &args))
         }
     }
 
@@ -1442,6 +1655,27 @@ mod tests {
         run_mode(provider, control, raw_tool, args, ComputerMode::Computer).await
     }
 
+    /// Outcome-returning run (Faz D): existing tests keep the
+    /// `(String, bool)` helpers above; visual-input tests read the
+    /// full outcome.
+    async fn run_outcome(
+        provider: &FakeProvider,
+        control: &FakeControl,
+        raw_tool: &str,
+        args: Value,
+        policy: VisualPolicy,
+    ) -> ToolCallOutcome {
+        run_mode_outcome(
+            provider,
+            control,
+            raw_tool,
+            args,
+            ComputerMode::Computer,
+            policy,
+        )
+        .await
+    }
+
     /// Runs one gate call against any control port (the production
     /// [`SharedComputerControl`] adapter included).
     async fn run_on(
@@ -1451,7 +1685,7 @@ mod tests {
         args: Value,
     ) -> (String, bool) {
         let exposed = format_mcp_tool_name(SERVER, raw_tool);
-        execute_computer_tool_call(
+        let outcome = execute_computer_tool_call(
             provider,
             control,
             &CancelToken::default(),
@@ -1462,9 +1696,11 @@ mod tests {
             &exposed,
             args,
             ComputerMode::Computer,
+            VisualPolicy::default(),
             Duration::from_secs(5),
         )
-        .await
+        .await;
+        (outcome.text, outcome.is_error)
     }
 
     /// One desktop payload: a frame image plus stable structured fields
@@ -1492,6 +1728,26 @@ mod tests {
         args: Value,
         mode: ComputerMode,
     ) -> (String, bool) {
+        let outcome = run_mode_outcome(
+            provider,
+            control,
+            raw_tool,
+            args,
+            mode,
+            VisualPolicy::default(),
+        )
+        .await;
+        (outcome.text, outcome.is_error)
+    }
+
+    async fn run_mode_outcome(
+        provider: &FakeProvider,
+        control: &FakeControl,
+        raw_tool: &str,
+        args: Value,
+        mode: ComputerMode,
+        policy: VisualPolicy,
+    ) -> ToolCallOutcome {
         let exposed = format_mcp_tool_name(SERVER, raw_tool);
         execute_computer_tool_call(
             provider,
@@ -1504,6 +1760,7 @@ mod tests {
             &exposed,
             args,
             mode,
+            policy,
             Duration::from_secs(5),
         )
         .await
@@ -1580,6 +1837,7 @@ mod tests {
             &exposed,
             serde_json::json!({ "x": 1, "y": 2 }),
             ComputerMode::Computer,
+            VisualPolicy::default(),
             Duration::from_secs(5),
         );
         tokio::pin!(pending);
@@ -1588,7 +1846,11 @@ mod tests {
             _ = tokio::time::sleep(Duration::from_millis(50)) => {}
         }
         cancel.cancel();
-        let (out, is_error) = pending.await;
+        let ToolCallOutcome {
+            text: out,
+            is_error,
+            ..
+        } = pending.await;
         assert!(is_error, "cancelled while parked is an honest error");
         assert!(
             out.contains("eylem çalıştırılmadı"),
@@ -2731,6 +2993,7 @@ mod tests {
                     &exposed,
                     serde_json::json!({}),
                     ComputerMode::Computer,
+                    VisualPolicy::default(),
                     Duration::from_secs(5),
                 )
                 .await
@@ -2748,7 +3011,11 @@ mod tests {
         );
 
         control.hand_back();
-        let (out, is_error) = tokio::time::timeout(Duration::from_secs(2), task)
+        let ToolCallOutcome {
+            text: out,
+            is_error,
+            ..
+        } = tokio::time::timeout(Duration::from_secs(2), task)
             .await
             .expect("hand_back wakes the parked read")
             .expect("task panicked");
@@ -2771,7 +3038,11 @@ mod tests {
         let cancel = CancelToken::default();
         cancel.cancel();
         let exposed = format_mcp_tool_name(SERVER, "click");
-        let (out, is_error) = tokio::time::timeout(
+        let ToolCallOutcome {
+            text: out,
+            is_error,
+            ..
+        } = tokio::time::timeout(
             Duration::from_secs(2),
             execute_computer_tool_call(
                 &provider,
@@ -2784,6 +3055,7 @@ mod tests {
                 &exposed,
                 serde_json::json!({ "x": 1, "y": 2 }),
                 ComputerMode::Computer,
+                VisualPolicy::default(),
                 Duration::from_secs(5),
             ),
         )
@@ -2880,6 +3152,390 @@ mod tests {
             control.holder(BOT),
             ComputerHolder::User,
             "sanity: the take really happened before the refusal"
+        );
+    }
+
+    fn enabled_policy() -> VisualPolicy {
+        VisualPolicy {
+            enabled: true,
+            supports_vision: Some(true),
+        }
+    }
+
+    #[test]
+    fn visual_policy_requires_opt_in_and_confirmed_vision() {
+        // Faz D §4.4/O-D5: bot opt-in'i VE Some(true) yetenek şart;
+        // None (bilinmiyor) dahil öteki her kombinasyon fail-closed.
+        assert!(enabled_policy().allows());
+        assert!(!VisualPolicy::default().allows());
+        assert!(!VisualPolicy {
+            enabled: true,
+            supports_vision: None,
+        }
+        .allows());
+        assert!(!VisualPolicy {
+            enabled: true,
+            supports_vision: Some(false),
+        }
+        .allows());
+        assert!(!VisualPolicy {
+            enabled: false,
+            supports_vision: Some(true),
+        }
+        .allows());
+    }
+
+    #[test]
+    fn resolve_supports_vision_by_family_fail_closed_on_unknown() {
+        assert_eq!(
+            resolve_supports_vision("claude-sonnet-4-20250514"),
+            Some(true)
+        );
+        assert_eq!(
+            resolve_supports_vision("anthropic/claude-opus-4-6"),
+            Some(true)
+        );
+        assert_eq!(
+            resolve_supports_vision("claude-3-5-sonnet-20241022"),
+            Some(true)
+        );
+        assert_eq!(resolve_supports_vision("gpt-4o"), Some(true));
+        assert_eq!(resolve_supports_vision("gpt-4o-mini"), Some(true));
+        assert_eq!(resolve_supports_vision("gpt-5-codex"), Some(true));
+        assert_eq!(resolve_supports_vision("chatgpt-4o-latest"), Some(true));
+        assert_eq!(resolve_supports_vision("gemini-2.5-pro"), Some(true));
+        assert_eq!(resolve_supports_vision("o3-mini"), Some(true));
+        assert_eq!(resolve_supports_vision("deepseek-chat"), None);
+        assert_eq!(resolve_supports_vision("gpt-3.5-turbo"), None);
+        assert_eq!(resolve_supports_vision("totally-unknown"), None);
+        assert_eq!(resolve_supports_vision(""), None);
+    }
+
+    #[test]
+    fn resolve_supports_vision_rejects_unanchored_and_non_vision_ids() {
+        // A family name merely occurring inside the leaf proves nothing:
+        // paraphrase/proxy ids must stay unknown (fail-closed), or the
+        // provider 400s on images it cannot accept.
+        assert_eq!(resolve_supports_vision("foo-claude-paraphrase"), None);
+        assert_eq!(resolve_supports_vision("prefix-gpt-4o-alias"), None);
+        assert_eq!(resolve_supports_vision("xclaude-sonnet-4"), None);
+        // The text-only Claude 2 line (and instant) has no vision.
+        assert_eq!(resolve_supports_vision("claude-2.1"), None);
+        assert_eq!(resolve_supports_vision("claude-instant-1.2"), None);
+        assert_eq!(resolve_supports_vision("claude-2-sonnet"), None);
+        // Embedding models never inherit vision from a chat prefix.
+        assert_eq!(resolve_supports_vision("gpt-4o-embedding"), None);
+        assert_eq!(resolve_supports_vision("gemini-embedding-001"), None);
+        assert_eq!(resolve_supports_vision("text-embedding-3-small"), None);
+        assert_eq!(resolve_supports_vision("my-gpt-5-embedding"), None);
+    }
+
+    #[tokio::test]
+    async fn read_tool_image_reaches_outcome_when_policy_allows() {
+        // Faz D §4.4 satır 1: okuma aracı görseli (politika açıkken)
+        // araç çıktısı olarak modele gider; metin olduğu gibi kalır.
+        let control = FakeControl::new();
+        let provider = FakeProvider::new(vec![(
+            "get_desktop_state",
+            desktop_payload("ZnJhbWUtYQ==", "d1"),
+        )]);
+        let outcome = run_outcome(
+            &provider,
+            &control,
+            "get_desktop_state",
+            serde_json::json!({}),
+            enabled_policy(),
+        )
+        .await;
+        assert!(!outcome.is_error, "{outcome:?}");
+        assert_eq!(outcome.text, "desktop");
+        assert_eq!(outcome.images.len(), 1);
+        assert_eq!(outcome.images[0].mime, "image/png");
+        assert_eq!(outcome.images[0].data_base64, "ZnJhbWUtYQ==");
+    }
+
+    #[tokio::test]
+    async fn vision_unknown_model_gets_text_only() {
+        // Faz D §4.4 yetenek kapısı: supports_vision=None -> görsel
+        // hiç eklenmez, metin yolu birebir korunur.
+        let control = FakeControl::new();
+        let provider = FakeProvider::new(vec![(
+            "get_desktop_state",
+            desktop_payload("ZnJhbWUtYQ==", "d1"),
+        )]);
+        let outcome = run_outcome(
+            &provider,
+            &control,
+            "get_desktop_state",
+            serde_json::json!({}),
+            VisualPolicy {
+                enabled: true,
+                supports_vision: None,
+            },
+        )
+        .await;
+        assert!(!outcome.is_error, "{outcome:?}");
+        assert_eq!(outcome.text, "desktop");
+        assert!(outcome.images.is_empty(), "no image without vision");
+    }
+
+    #[tokio::test]
+    async fn read_tool_image_dropped_when_visual_input_disabled() {
+        // O-D5 varsayılanı kapalı: bot bayrağı kapalıyken vision'lı
+        // model bile görsel almaz.
+        let control = FakeControl::new();
+        let provider = FakeProvider::new(vec![(
+            "get_desktop_state",
+            desktop_payload("ZnJhbWUtYQ==", "d1"),
+        )]);
+        let outcome = run_outcome(
+            &provider,
+            &control,
+            "get_desktop_state",
+            serde_json::json!({}),
+            VisualPolicy {
+                enabled: false,
+                supports_vision: Some(true),
+            },
+        )
+        .await;
+        assert!(!outcome.is_error, "{outcome:?}");
+        assert_eq!(outcome.text, "desktop");
+        assert!(outcome.images.is_empty());
+    }
+
+    fn window_post_payload(
+        image_base64: &str,
+        revision: u64,
+        snapshot: &str,
+        value: &str,
+    ) -> ToolCallPayload {
+        ToolCallPayload {
+            text: "tree".to_string(),
+            is_error: false,
+            images: vec![ToolImageBlock {
+                mime: "image/png".to_string(),
+                data_base64: image_base64.to_string(),
+            }],
+            structured: Some(window_state_structured(revision, snapshot, value)),
+        }
+    }
+
+    #[tokio::test]
+    async fn unverified_post_read_image_reaches_outcome() {
+        // Faz D §4.4 satır 3: Unverified post-okuma karesi (1 kare)
+        // araç çıktısı olarak eklenir; sınıflandırma aynı payload'dan.
+        // The fake honors `include_screenshot`, so this only passes if
+        // the window post-read actually requested the frame — with
+        // `false` the driver (and the fake) would return no image.
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let provider = FakeProvider::new(vec![
+            (
+                "click",
+                payload(
+                    "clicked",
+                    Some(serde_json::json!({ "effect": "unverifiable" })),
+                ),
+            ),
+            (
+                "get_window_state",
+                window_post_payload("aW1nLWZyYW1l", 10, "s2", ""),
+            ),
+        ]);
+        let outcome = run_outcome(
+            &provider,
+            &control,
+            "click",
+            serde_json::json!({}),
+            enabled_policy(),
+        )
+        .await;
+        assert!(!outcome.is_error, "{outcome:?}");
+        assert!(
+            outcome.text.contains("post-state: unverified"),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            provider.screenshot_flag_for("get_window_state"),
+            Some(true),
+            "window post-read must request the frame when policy allows"
+        );
+        assert_eq!(outcome.images.len(), 1);
+        assert_eq!(outcome.images[0].data_base64, "aW1nLWZyYW1l");
+    }
+
+    #[tokio::test]
+    async fn unverified_post_read_has_no_frame_when_visual_policy_disabled() {
+        // Policy kapalıyken pencere post-read'i kare istemez
+        // (`include_screenshot:false`); dürüst sahte/sürücü görselsiz
+        // döner ve Unverified bile piksel taşımaz — metin yolu aynen.
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let provider = FakeProvider::new(vec![
+            (
+                "click",
+                payload(
+                    "clicked",
+                    Some(serde_json::json!({ "effect": "unverifiable" })),
+                ),
+            ),
+            (
+                "get_window_state",
+                window_post_payload("aW1nLWZyYW1l", 10, "s2", ""),
+            ),
+        ]);
+        let outcome = run_outcome(
+            &provider,
+            &control,
+            "click",
+            serde_json::json!({}),
+            VisualPolicy {
+                enabled: false,
+                supports_vision: Some(true),
+            },
+        )
+        .await;
+        assert!(!outcome.is_error, "{outcome:?}");
+        assert!(
+            outcome.text.contains("post-state: unverified"),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            provider.screenshot_flag_for("get_window_state"),
+            Some(false),
+            "window post-read must not request a frame when policy is off"
+        );
+        assert!(
+            outcome.images.is_empty(),
+            "no frame arrives when the post-read did not ask for one"
+        );
+    }
+
+    #[tokio::test]
+    async fn confirmed_mutation_drops_post_read_image() {
+        // Faz D §4.4 satır 2: Confirmed sonrası piksel taşınmaz,
+        // metin satırı yeterlidir.
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let provider = FakeProvider::new(vec![
+            (
+                "type_text",
+                payload(
+                    "wrote",
+                    Some(serde_json::json!({
+                        "effect": "confirmed",
+                        "evidence": [{ "kind": "value_readback" }],
+                    })),
+                ),
+            ),
+            (
+                "get_window_state",
+                window_post_payload("aW1nLWZyYW1l", 10, "s2", "hello"),
+            ),
+        ]);
+        let outcome = run_outcome(
+            &provider,
+            &control,
+            "type_text",
+            serde_json::json!({ "element_token": "s1:0", "text": "hello" }),
+            enabled_policy(),
+        )
+        .await;
+        assert!(!outcome.is_error, "{outcome:?}");
+        assert!(
+            outcome.text.contains("post-state: confirmed"),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            provider.screenshot_flag_for("get_window_state"),
+            Some(true),
+            "policy açıkken kare çekildi; düşürme iletimde olur"
+        );
+        assert!(outcome.images.is_empty(), "confirmed carries no frame");
+    }
+
+    #[tokio::test]
+    async fn observed_changed_drops_post_read_image() {
+        // Faz D §4.4 satır 2 (ObservedChanged varyantı): pencere
+        // post-read'i kare çeker ama revision hareketi ObservedChanged
+        // bırakırsa piksel modele gitmez; metin satırı yeterlidir.
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let provider = FakeProvider::new(vec![
+            (
+                "click",
+                payload(
+                    "clicked",
+                    Some(serde_json::json!({ "effect": "unverifiable" })),
+                ),
+            ),
+            (
+                "get_window_state",
+                window_post_payload("aW1nLWZyYW1l", 11, "s2", ""),
+            ),
+        ]);
+        let outcome = run_outcome(
+            &provider,
+            &control,
+            "click",
+            serde_json::json!({}),
+            enabled_policy(),
+        )
+        .await;
+        assert!(!outcome.is_error, "{outcome:?}");
+        assert!(
+            outcome.text.contains("post-state: observed-changed"),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            provider.screenshot_flag_for("get_window_state"),
+            Some(true),
+            "policy açıkken kare çekildi; düşürme iletimde olur"
+        );
+        assert!(
+            outcome.images.is_empty(),
+            "observed-changed carries no frame"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_post_read_image_is_dropped_with_note() {
+        // 1 MiB base64 tavanı aşılırsa blok düşürülür, metne dürüst
+        // not eklenir; sınıflandırma ve metin yolu bozulmaz.
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let oversized = "A".repeat(1024 * 1024 + 1);
+        let provider = FakeProvider::new(vec![
+            (
+                "click",
+                payload(
+                    "clicked",
+                    Some(serde_json::json!({ "effect": "unverifiable" })),
+                ),
+            ),
+            (
+                "get_window_state",
+                window_post_payload(&oversized, 10, "s2", ""),
+            ),
+        ]);
+        let outcome = run_outcome(
+            &provider,
+            &control,
+            "click",
+            serde_json::json!({}),
+            enabled_policy(),
+        )
+        .await;
+        assert!(!outcome.is_error, "{outcome:?}");
+        assert!(
+            outcome.text.contains("post-state: unverified"),
+            "{outcome:?}"
+        );
+        assert!(outcome.images.is_empty(), "oversized frame dropped");
+        assert!(
+            outcome.text.contains("[screenshot omitted"),
+            "honest drop note: {outcome:?}"
         );
     }
 }

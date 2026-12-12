@@ -693,6 +693,7 @@ mod tests {
             captcha_policy: CaptchaPolicy::Handback,
             vm_placement: VmPlacement::Vps,
             mcp_servers: vec!["playwright".into(), "vision".into()],
+            visual_input: true,
         }
     }
 
@@ -724,6 +725,7 @@ mod tests {
                 captcha_policy: CaptchaPolicy::Try,
                 vm_placement: VmPlacement::Local,
                 mcp_servers: Vec::new(),
+                visual_input: false,
             }
         );
 
@@ -731,7 +733,7 @@ mod tests {
         let json = serialize_computer_config(&custom).unwrap();
         assert_eq!(
             json,
-            r#"{"mode":"browser","permission_level":"sor","browser_profile":"real","captcha_policy":"handback","vm_placement":"vps","mcp_servers":["playwright","vision"]}"#
+            r#"{"mode":"browser","permission_level":"sor","browser_profile":"real","captcha_policy":"handback","vm_placement":"vps","mcp_servers":["playwright","vision"],"visual_input":true}"#
         );
         assert_eq!(
             deserialize_computer_config(Some(&json)).unwrap(),

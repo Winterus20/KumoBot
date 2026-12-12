@@ -5,6 +5,7 @@ use super::tools;
 use super::{AgentLoop, AgentResult, TurnContext};
 use kumo_bots::format_roster_update;
 use kumo_proto::{ApprovalKind, BotRole, HookDecision, HookPoint, ToolCallDto};
+use kumo_provider::{ToolCallOutcome, ToolImageBlock};
 use serde_json::json;
 
 impl AgentLoop {
@@ -12,7 +13,7 @@ impl AgentLoop {
         &self,
         ctx: &TurnContext,
         tc: &ToolCallDto,
-    ) -> AgentResult<(String, bool)> {
+    ) -> AgentResult<ToolCallOutcome> {
         // on_before_tool hook
         let before_payload = serde_json::json!({
             "bot_id": ctx.bot_id,
@@ -31,7 +32,10 @@ impl AgentLoop {
         {
             HookDecision::Continue => {}
             HookDecision::Block { reason } => {
-                return Ok((format!("Blocked by on_before_tool hook: {reason}"), true));
+                return Ok(ToolCallOutcome::plain(
+                    format!("Blocked by on_before_tool hook: {reason}"),
+                    true,
+                ));
             }
             HookDecision::Modify { payload } => {
                 if let Some(args) = payload.get("arguments") {
@@ -57,7 +61,7 @@ impl AgentLoop {
         let schema = tools::builtin_tool_schema(&tc.name).or(plugin_schema);
         if let Some(schema) = schema {
             if let Err(reason) = tools::validate_tool_args_for(&tc.name, &schema, &effective_args) {
-                return Ok((reason, true));
+                return Ok(ToolCallOutcome::plain(reason, true));
             }
         }
 
@@ -75,6 +79,9 @@ impl AgentLoop {
             self.inner.config.max_tool_timeout,
         );
 
+        // Ephemeral images admitted by the computer gate (Faz D §4.2);
+        // every other arm leaves this empty and the text path is exact.
+        let mut tool_images: Vec<ToolImageBlock> = Vec::new();
         let (mut output, mut is_error) = match tc.name.as_str() {
             "fs_grep" => {
                 let root = self.inner.workspace_root.clone();
@@ -401,20 +408,38 @@ impl AgentLoop {
                                                 true,
                                             ),
                                             Some(control) => {
-                                                super::computer_gate::execute_computer_tool_call(
-                                                    provider.as_ref(),
-                                                    control.as_ref(),
-                                                    &ctx.cancel,
-                                                    &ctx.bot_id,
-                                                    &tc.id,
-                                                    &server_id,
-                                                    &raw_tool,
-                                                    other,
-                                                    effective_args.clone(),
-                                                    ctx.bot.computer.mode,
-                                                    self.inner.config.tool_timeout,
-                                                )
-                                                .await
+                                                // Faz D §4.4/O-D5 visual policy:
+                                                // bot opt-in (default off) AND
+                                                // a confirmed vision capability,
+                                                // both resolved from the turn's
+                                                // bot snapshot.
+                                                let outcome =
+                                                    super::computer_gate::execute_computer_tool_call(
+                                                        provider.as_ref(),
+                                                        control.as_ref(),
+                                                        &ctx.cancel,
+                                                        &ctx.bot_id,
+                                                        &tc.id,
+                                                        &server_id,
+                                                        &raw_tool,
+                                                        other,
+                                                        effective_args.clone(),
+                                                        ctx.bot.computer.mode,
+                                                        super::computer_gate::VisualPolicy {
+                                                            enabled: ctx
+                                                                .bot
+                                                                .computer
+                                                                .visual_input,
+                                                            supports_vision:
+                                                                super::computer_gate::resolve_supports_vision(
+                                                                    &ctx.bot.model,
+                                                                ),
+                                                        },
+                                                        self.inner.config.tool_timeout,
+                                                    )
+                                                    .await;
+                                                tool_images = outcome.images;
+                                                (outcome.text, outcome.is_error)
                                             }
                                         }
                                     } else {
@@ -474,7 +499,11 @@ impl AgentLoop {
             }
         }
 
-        Ok((output, is_error))
+        Ok(ToolCallOutcome {
+            text: output,
+            is_error,
+            images: tool_images,
+        })
     }
 }
 

@@ -1912,7 +1912,7 @@ async fn dispatch_rejects_a_disallowed_computer_surface_tool_before_the_provider
         route_switches: Arc::new(Mutex::new(0)),
     };
 
-    let (output, is_error) = env
+    let outcome = env
         .agent
         .execute_single_tool(
             &ctx,
@@ -1924,6 +1924,7 @@ async fn dispatch_rejects_a_disallowed_computer_surface_tool_before_the_provider
         )
         .await
         .unwrap();
+    let (output, is_error) = (outcome.text, outcome.is_error);
 
     assert!(is_error, "the call must be rejected as a tool error");
     assert!(output.contains("browser-b1"), "names the server: {output}");
@@ -1995,7 +1996,7 @@ async fn forbidden_code_executing_mcp_tool_is_never_advertised_nor_dispatched() 
         route_switches: Arc::new(Mutex::new(0)),
     };
     for name in hidden {
-        let (output, is_error) = env
+        let outcome = env
             .agent
             .execute_single_tool(
                 &ctx,
@@ -2007,6 +2008,7 @@ async fn forbidden_code_executing_mcp_tool_is_never_advertised_nor_dispatched() 
             )
             .await
             .unwrap();
+        let (output, is_error) = (outcome.text, outcome.is_error);
         assert!(is_error, "{name} must be a tool error");
         if name.ends_with("__again") {
             assert!(
@@ -2034,7 +2036,7 @@ async fn forbidden_code_executing_mcp_tool_is_never_advertised_nor_dispatched() 
     // (c) The provider path is live in this fixture: the same bot and gate
     // let the ordinary tool through, so (b) proves the gate and not a dead
     // fixture.
-    let (output, is_error) = env
+    let outcome = env
         .agent
         .execute_single_tool(
             &ctx,
@@ -2046,6 +2048,7 @@ async fn forbidden_code_executing_mcp_tool_is_never_advertised_nor_dispatched() 
         )
         .await
         .unwrap();
+    let (output, is_error) = (outcome.text, outcome.is_error);
     assert!(!is_error, "ordinary tool must be callable: {output}");
     assert_eq!(
         calls.lock().unwrap().clone(),
@@ -2126,7 +2129,7 @@ async fn surface_tool_without_control_is_fail_closed() {
         cancel: CancelToken::default(),
         route_switches: Arc::new(Mutex::new(0)),
     };
-    let (output, is_error) = env
+    let outcome = env
         .agent
         .execute_single_tool(
             &ctx,
@@ -2138,6 +2141,7 @@ async fn surface_tool_without_control_is_fail_closed() {
         )
         .await
         .unwrap();
+    let (output, is_error) = (outcome.text, outcome.is_error);
     assert!(is_error, "unwired control must fail closed: {output}");
     assert!(
         output.contains("computer control is not wired in this build"),
@@ -2149,7 +2153,7 @@ async fn surface_tool_without_control_is_fail_closed() {
     );
 
     // Allowlist dışı sürücü aracı (§1.7) aynı yolda reddedilir.
-    let (output, is_error) = env
+    let outcome = env
         .agent
         .execute_single_tool(
             &ctx,
@@ -2161,6 +2165,7 @@ async fn surface_tool_without_control_is_fail_closed() {
         )
         .await
         .unwrap();
+    let (output, is_error) = (outcome.text, outcome.is_error);
     assert!(is_error, "run_script must be refused: {output}");
     assert!(
         output.contains("forbidden") || output.contains("not exposed for computer use"),
@@ -2190,7 +2195,7 @@ async fn unwired_and_browser_mode_refusals_precede_any_approval_prompt() {
             cancel: CancelToken::default(),
             route_switches: Arc::new(Mutex::new(0)),
         };
-        agent
+        let outcome = agent
             .execute_single_tool(
                 &ctx,
                 &kumo_proto::ToolCallDto {
@@ -2200,7 +2205,8 @@ async fn unwired_and_browser_mode_refusals_precede_any_approval_prompt() {
                 },
             )
             .await
-            .unwrap()
+            .unwrap();
+        (outcome.text, outcome.is_error)
     }
 
     // (a) Computer modu + Sor + unwired: wired ret prompt öncesi.

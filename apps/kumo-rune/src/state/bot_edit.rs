@@ -596,6 +596,7 @@ mod computer_tests {
             // untouched when any surfaced field changes.
             vm_placement: VmPlacement::Cloud,
             mcp_servers: vec!["srv-a".to_string()],
+            visual_input: false,
         }
     }
 

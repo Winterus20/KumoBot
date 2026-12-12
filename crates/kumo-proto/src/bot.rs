@@ -573,6 +573,15 @@ pub struct ComputerConfig {
     pub vm_placement: VmPlacement,
     #[serde(default)]
     pub mcp_servers: Vec<String>,
+    /// Faz D görsel girdi opt-in'i (O-D5): açıkken okuma araçlarının ve
+    /// doğrulanamayan mutasyonların ekran görüntüsü modele görsel blok
+    /// olarak gider — ancak modelin vision yeteneği `Some(true)` ise
+    /// (fail-closed yetenek kapısı ayrıca uygulanır). Varsayılan kapalı:
+    /// görsel girdi yalnız bu bayrak açıkken ve yalnız araç çıktısı
+    /// görsel taşıdığında çalışır; her adımda sistematik ekran görüntüsü
+    /// eklenmez.
+    #[serde(default)]
+    pub visual_input: bool,
 }
 
 impl Default for ComputerConfig {
@@ -584,6 +593,7 @@ impl Default for ComputerConfig {
             captcha_policy: CaptchaPolicy::Try,
             vm_placement: VmPlacement::Local,
             mcp_servers: Vec::new(),
+            visual_input: false,
         }
     }
 }

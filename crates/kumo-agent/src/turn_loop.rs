@@ -1,14 +1,18 @@
 //! The native-API turn loop: orchestration, cancellation handling, and
 //! thought flushing.
 
+use std::collections::{HashMap, HashSet};
+
 use super::control::apply_route_overlay;
 use super::support::{estimate_tokens, journal_step_index, tool_batch_signature, turn_usage_json};
 use super::usage_meter::{MeterSource, TurnUsage};
 use super::{AgentError, AgentLoop, AgentResult, InterruptCause, TurnContext};
-use kumo_proto::{EventKind, HookDecision, HookPoint, MessageRole, ToolCallDto, TurnUsageDto};
+use kumo_proto::{
+    frame_fingerprint, EventKind, HookDecision, HookPoint, MessageRole, ToolCallDto, TurnUsageDto,
+};
 use kumo_provider::{
     estimate_cost, is_external_provider, resolve_context_window, ChatMessage, ProviderRequest,
-    ToolChoice,
+    ToolCallOutcome, ToolChoice, ToolImageBlock,
 };
 use kumo_store::{NewMessage, QuotaView, UsageRecord};
 use serde_json::json;
@@ -31,6 +35,110 @@ pub(crate) fn turn_completed_usage(turn: &TurnUsage) -> Option<TurnUsageDto> {
         output: turn.normalized.output,
         estimated: turn.estimated,
     })
+}
+
+/// The persisted tool message for one executed call: text only, by
+/// construction (Faz D §4.2). Ephemeral images live solely in the
+/// turn-local side table below and never enter `NewMessage`, so the
+/// next turn rebuilds the message without pixels.
+fn tool_result_message(bot_id: &str, tc: &ToolCallDto, outcome: &ToolCallOutcome) -> NewMessage {
+    NewMessage {
+        id: None,
+        bot_id: bot_id.to_string(),
+        role: MessageRole::Tool,
+        content_text: outcome.text.clone(),
+        tool_calls: Vec::new(),
+        tool_call_id: Some(tc.id.clone()),
+        token_count: estimate_tokens(&outcome.text),
+        raw_artifact_path: None,
+    }
+}
+
+/// Records one ephemeral image in the turn side table, deduped by
+/// frame fingerprint (§4.2): the same frame is never sent twice in
+/// one turn, even across different tool calls.
+fn note_turn_image(
+    table: &mut HashMap<String, ToolImageBlock>,
+    seen: &mut HashSet<u64>,
+    tool_call_id: &str,
+    image: ToolImageBlock,
+) {
+    let mut bytes = image.mime.as_bytes().to_vec();
+    bytes.extend_from_slice(image.data_base64.as_bytes());
+    if !seen.insert(frame_fingerprint(&bytes)) {
+        return;
+    }
+    table.entry(tool_call_id.to_string()).or_insert(image);
+}
+
+/// Attaches the turn's ephemeral images onto the matching tool
+/// messages of the next request (§4.2). Messages rebuilt from the
+/// store carry no images, so this only ever fills the entries the
+/// side table holds for this turn; everything else is untouched.
+fn attach_turn_images(messages: &mut [ChatMessage], table: &HashMap<String, ToolImageBlock>) {
+    if table.is_empty() {
+        return;
+    }
+    for msg in messages.iter_mut() {
+        let Some(id) = msg.tool_call_id.as_deref() else {
+            continue;
+        };
+        if let Some(image) = table.get(id) {
+            msg.images = vec![image.clone()];
+        }
+    }
+}
+
+/// Hook-facing view of the request messages (ORTA #2): ephemeral image
+/// pixels are stripped before `on_before_model` sees them, so a plugin
+/// can never persist the 1 MiB base64 it was never supposed to hold
+/// (§4.2 ephemeral). Only metadata crosses: per-image mime + base64
+/// length, under `images_metadata` (the `images` key itself is removed).
+fn hook_messages_view(messages: &[ChatMessage]) -> Vec<serde_json::Value> {
+    messages
+        .iter()
+        .map(|msg| {
+            let mut value = serde_json::to_value(msg).unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(object) = value.as_object_mut() {
+                object.remove("images");
+                if !msg.images.is_empty() {
+                    object.insert(
+                        "images_metadata".to_string(),
+                        serde_json::json!(msg
+                            .images
+                            .iter()
+                            .map(|image| json!({
+                                "mime": image.mime,
+                                "data_base64_len": image.data_base64.len(),
+                            }))
+                            .collect::<Vec<_>>()),
+                    );
+                }
+            }
+            value
+        })
+        .collect()
+}
+
+/// Restores turn images onto hook-`Modify`d messages that came back
+/// without pixels (the hook only ever saw metadata): a plugin editing
+/// text must not silently drop the frame, and pixels a plugin put
+/// there itself are left alone.
+fn restore_hook_images(messages: &mut [ChatMessage], table: &HashMap<String, ToolImageBlock>) {
+    if table.is_empty() {
+        return;
+    }
+    for msg in messages.iter_mut() {
+        if !msg.images.is_empty() {
+            continue;
+        }
+        let Some(id) = msg.tool_call_id.as_deref() else {
+            continue;
+        };
+        if let Some(image) = table.get(id) {
+            msg.images = vec![image.clone()];
+        }
+    }
 }
 
 impl AgentLoop {
@@ -105,6 +213,11 @@ impl AgentLoop {
         // empty-completion guard below distinguishes a silent empty answer
         // from a legitimate tool-only turn.
         let mut turn_had_tool_call = false;
+        // Faz D §4.2 ephemeral side table: `tool_call_id -> image` for
+        // this turn only. Dropped with the turn — never persisted, so
+        // a later turn sees the text (and the post-state line) only.
+        let mut turn_images: HashMap<String, ToolImageBlock> = HashMap::new();
+        let mut seen_frame_fingerprints: HashSet<u64> = HashSet::new();
 
         // Report this bot's background jobs once, at the top of the turn. Doing it per
         // iteration would repeat the same line every step and waste context.
@@ -165,7 +278,7 @@ impl AgentLoop {
             // Budget against the model's real window so a small-context model compacts
             // sooner instead of failing the request with a provider 400.
             let context_window = resolve_context_window(&ctx.bot.model, None);
-            let built = self
+            let mut built = self
                 .inner
                 .memory
                 .build_context_with_window(
@@ -178,6 +291,10 @@ impl AgentLoop {
 
             let tools = self.collect_tools_for_bot(&ctx.bot).await;
             let provider = self.resolve_provider(&ctx.bot)?;
+
+            // Faz D §4.2: iliştirme store'dan kurulan mesajların üstüne,
+            // yalnız bu turun yan tablosundaki kareler için yapılır.
+            attach_turn_images(&mut built.messages, &turn_images);
 
             // Fallback prompt size, used only when the provider reports no usage at all.
             let estimated_prompt_tokens = estimate_tokens(&ctx.bot.system_prompt) as u64
@@ -211,13 +328,14 @@ impl AgentLoop {
                     .map(str::to_string),
             };
 
-            // on_before_model hook
+            // on_before_model hook: metadata-only view — ephemeral
+            // image pixels never cross into the plugin layer (§4.2).
             let before_payload = serde_json::json!({
                 "bot_id": ctx.bot_id,
                 "bot_id": ctx.bot.id,
                 "turn_id": ctx.turn_id,
                 "model": req.model,
-                "messages": req.messages,
+                "messages": hook_messages_view(&req.messages),
             });
             // Recorded so a resumed turn can tell which requests were already paid for.
             let _ = self
@@ -261,9 +379,12 @@ impl AgentLoop {
                 }
                 HookDecision::Modify { payload } => {
                     if let Some(msgs_val) = payload.get("messages") {
-                        if let Ok(msgs) =
+                        if let Ok(mut msgs) =
                             serde_json::from_value::<Vec<ChatMessage>>(msgs_val.clone())
                         {
+                            // The hook saw metadata only; put this
+                            // turn's pixels back where it left none.
+                            restore_hook_images(&mut msgs, &turn_images);
                             req.messages = msgs;
                         }
                     }
@@ -637,17 +758,21 @@ impl AgentLoop {
                 .await;
 
                 match self.execute_single_tool(&ctx, tc).await {
-                    Ok((output, is_error)) => {
-                        tool_results.push(NewMessage {
-                            id: None,
-                            bot_id: ctx.bot_id.clone(),
-                            role: MessageRole::Tool,
-                            content_text: output.clone(),
-                            tool_calls: Vec::new(),
-                            tool_call_id: Some(tc.id.clone()),
-                            token_count: estimate_tokens(&output),
-                            raw_artifact_path: None,
-                        });
+                    Ok(outcome) => {
+                        // Faz D §4.2: görsel yalnız yan tabloya girer;
+                        // kalıcı mesaj metin özetini taşır.
+                        for image in &outcome.images {
+                            note_turn_image(
+                                &mut turn_images,
+                                &mut seen_frame_fingerprints,
+                                &tc.id,
+                                image.clone(),
+                            );
+                        }
+                        let message = tool_result_message(&ctx.bot_id, tc, &outcome);
+                        let output = message.content_text.clone();
+                        let is_error = outcome.is_error;
+                        tool_results.push(message);
 
                         let preview: String = output.chars().take(280).collect();
                         self.emit_persisted_event(
@@ -820,7 +945,8 @@ impl AgentLoop {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kumo_provider::NormalizedUsage;
+    use kumo_provider::{NormalizedUsage, ToolCallOutcome, ToolImageBlock};
+    use std::collections::{HashMap, HashSet};
 
     fn reported_turn() -> TurnUsage {
         TurnUsage {
@@ -923,5 +1049,158 @@ mod tests {
             EventKind::TurnCompleted { usage, .. } => assert_eq!(usage, None),
             other => panic!("unexpected event: {other:?}"),
         }
+    }
+
+    fn frame_image(data_base64: &str) -> ToolImageBlock {
+        ToolImageBlock {
+            mime: "image/png".into(),
+            data_base64: data_base64.into(),
+        }
+    }
+
+    fn tool_call(id: &str) -> ToolCallDto {
+        ToolCallDto {
+            id: id.into(),
+            name: "mcp__computer-ccddeeff__get_desktop_state".into(),
+            arguments: serde_json::json!({}),
+        }
+    }
+
+    #[test]
+    fn multi_part_tool_message_carries_text_and_image() {
+        // Faz D §4.2: yan tablodaki görsel, bir sonraki isteğin tool
+        // mesajına metinle birlikte (çok parçalı) iliştirilir.
+        let mut table = HashMap::new();
+        let mut seen = HashSet::new();
+        note_turn_image(&mut table, &mut seen, "c1", frame_image("aW1nLWZyYW1l"));
+        let mut messages = vec![
+            ChatMessage::tool_result("c1", "desktop tree"),
+            ChatMessage::tool_result("other", "plain"),
+        ];
+        attach_turn_images(&mut messages, &table);
+        assert_eq!(messages[0].content, "desktop tree");
+        assert_eq!(messages[0].images.len(), 1);
+        assert_eq!(messages[0].images[0].data_base64, "aW1nLWZyYW1l");
+        assert_eq!(messages[0].images[0].mime, "image/png");
+        // Eşleşmeyen mesaj metin yolu olarak kalır.
+        assert_eq!(messages[1].content, "plain");
+        assert!(messages[1].images.is_empty());
+    }
+
+    #[test]
+    fn text_path_unchanged_when_no_turn_images() {
+        // Yan tablo boşken iliştirme hiçbir şeyi değiştirmez (eski
+        // metin yolu regresyonsuz).
+        let messages = vec![ChatMessage::tool_result("c1", "tree")];
+        let mut messages = messages;
+        attach_turn_images(&mut messages, &HashMap::new());
+        assert_eq!(messages[0].content, "tree");
+        assert!(messages[0].images.is_empty());
+    }
+
+    #[test]
+    fn images_never_persisted_to_store_message() {
+        // Faz D §4.2 ephemeral kuralı: kalıcı NewMessage yalnız metni
+        // taşır; piksel verisi metne de sızmaz.
+        let outcome = ToolCallOutcome {
+            text: "clicked\npost-state: unverified (no visible change)".into(),
+            is_error: false,
+            images: vec![frame_image("U0VDUkVUX0J5VEVT")],
+        };
+        let message = tool_result_message("bot_1", &tool_call("c1"), &outcome);
+        assert_eq!(message.role, MessageRole::Tool);
+        assert_eq!(message.tool_call_id.as_deref(), Some("c1"));
+        assert_eq!(
+            message.content_text,
+            "clicked\npost-state: unverified (no visible change)"
+        );
+        assert!(
+            !message.content_text.contains("U0VDUkVUX0J5VEVT"),
+            "image bytes must never reach the persisted text"
+        );
+    }
+
+    #[test]
+    fn same_frame_fingerprint_not_sent_twice() {
+        // Faz D §4.2 dedupe: aynı kare ikinci kez tabloya girmez;
+        // farklı kare girer.
+        let mut table = HashMap::new();
+        let mut seen = HashSet::new();
+        note_turn_image(&mut table, &mut seen, "c1", frame_image("aW1nLWEtYnl0ZXM="));
+        note_turn_image(&mut table, &mut seen, "c2", frame_image("aW1nLWEtYnl0ZXM="));
+        assert_eq!(table.len(), 1);
+        assert!(table.contains_key("c1"));
+        note_turn_image(&mut table, &mut seen, "c3", frame_image("aW1nLWItYnl0ZXM="));
+        assert_eq!(table.len(), 2);
+
+        let mut messages = vec![
+            ChatMessage::tool_result("c2", "same frame again"),
+            ChatMessage::tool_result("c3", "new frame"),
+        ];
+        attach_turn_images(&mut messages, &table);
+        assert!(
+            messages[0].images.is_empty(),
+            "the duplicate frame is not attached again"
+        );
+        assert_eq!(messages[1].images.len(), 1);
+    }
+
+    #[test]
+    fn hook_messages_view_strips_pixels_but_keeps_metadata() {
+        // ORTA #2: `on_before_model` payload'ı piksel taşımaz; yalnız
+        // adet/boyut metadata'sı gider ve asıl mesajlar dokunulmaz.
+        let messages = vec![
+            ChatMessage::tool_result_with_images(
+                "c1",
+                "desktop tree",
+                vec![frame_image("U0VDUkVUX0J5VEVT")],
+            ),
+            ChatMessage::tool_result("c2", "plain"),
+        ];
+        let view = hook_messages_view(&messages);
+        let serialized = serde_json::to_string(&view).unwrap();
+        assert!(
+            !serialized.contains("U0VDUkVUX0J5VEVT"),
+            "hook payload must never carry pixels: {serialized}"
+        );
+        assert!(view[0].get("images").is_none(), "images key stripped");
+        assert_eq!(
+            view[0]["images_metadata"],
+            serde_json::json!([{ "mime": "image/png", "data_base64_len": 16 }])
+        );
+        assert!(view[1].get("images_metadata").is_none());
+        assert_eq!(view[0]["content"], "desktop tree");
+        // Asıl istek mesajları pikselini korur (model hâlâ görecek).
+        assert_eq!(messages[0].images.len(), 1);
+        assert_eq!(messages[0].images[0].data_base64, "U0VDUkVUX0J5VEVT");
+    }
+
+    #[test]
+    fn hook_modify_round_trip_restores_turn_images() {
+        // Plugin metadata-only mesajları aynen geri gönderirse (Modify
+        // yankısı) kare düşmesin; plugin'in kendi koyduğu görsel de
+        // üzerine yazılmasın.
+        let secret = "U0VDUkVUX0J5VEVT";
+        let mut table = HashMap::new();
+        let mut seen = HashSet::new();
+        note_turn_image(&mut table, &mut seen, "c1", frame_image(secret));
+        let messages = vec![ChatMessage::tool_result_with_images(
+            "c1",
+            "desktop tree",
+            vec![frame_image(secret)],
+        )];
+        let mut decoded: Vec<ChatMessage> =
+            serde_json::from_value(serde_json::json!(hook_messages_view(&messages))).unwrap();
+        assert!(decoded[0].images.is_empty(), "hook view carries no pixels");
+        restore_hook_images(&mut decoded, &table);
+        assert_eq!(decoded[0].images.len(), 1);
+        assert_eq!(decoded[0].images[0].data_base64, secret);
+
+        decoded[0].images = vec![frame_image("cGx1Z2luLWltYWdl")];
+        restore_hook_images(&mut decoded, &table);
+        assert_eq!(
+            decoded[0].images[0].data_base64, "cGx1Z2luLWltYWdl",
+            "plugin-supplied images are not overwritten"
+        );
     }
 }

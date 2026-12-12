@@ -35,6 +35,51 @@ fn extract_pricing_and_capabilities_from_openrouter_shape() {
 }
 
 #[test]
+fn openai_tool_content_carries_image_url_data_uri() {
+    // Faz D §4.3: a tool result with an ephemeral image serializes as a
+    // part array (text + image_url data URI); the text-only shape is
+    // the plain string, unchanged.
+    let mut req = request_with_tools();
+    let image = crate::ToolImageBlock {
+        mime: "image/png".into(),
+        data_base64: "aW1nLWJ5dGVz".into(),
+    };
+    req.messages = vec![
+        crate::ChatMessage::assistant(
+            "",
+            vec![kumo_proto::ToolCallDto {
+                id: "call_1".into(),
+                name: "get_desktop_state".into(),
+                arguments: json!({}),
+            }],
+        ),
+        crate::ChatMessage::tool_result_with_images("call_1", "desktop tree", vec![image]),
+    ];
+    let body = build_openai_request_body(&req, true);
+    let msgs = body["messages"].as_array().unwrap();
+    let tool_msg = msgs
+        .iter()
+        .find(|m| m["role"] == "tool")
+        .expect("tool message present");
+    let parts = tool_msg["content"].as_array().unwrap();
+    assert_eq!(parts.len(), 2, "text + image parts: {parts:?}");
+    assert_eq!(parts[0]["type"], "text");
+    assert_eq!(parts[0]["text"], "desktop tree");
+    assert_eq!(parts[1]["type"], "image_url");
+    assert_eq!(
+        parts[1]["image_url"]["url"],
+        "data:image/png;base64,aW1nLWJ5dGVz"
+    );
+
+    // Vision-less fallback: no images attached -> the string shape.
+    req.messages[1] = crate::ChatMessage::tool_result("call_1", "desktop tree");
+    let body = build_openai_request_body(&req, true);
+    let msgs = body["messages"].as_array().unwrap();
+    let tool_msg = msgs.iter().find(|m| m["role"] == "tool").unwrap();
+    assert_eq!(tool_msg["content"], "desktop tree", "body: {body}");
+}
+
+#[test]
 fn tool_choice_none_serializes_to_none_on_the_openai_wire() {
     let mut req = request_with_tools();
     req.tool_choice = Some(ToolChoice::None);

@@ -20,6 +20,52 @@ fn request_with_tools() -> ProviderRequest {
 }
 
 #[test]
+fn anthropic_tool_result_carries_image_block() {
+    // Faz D §4.3: a tool result with an ephemeral image serializes as a
+    // block array (text + base64 image); the text-only shape is the
+    // plain string, unchanged.
+    let mut req = request_with_tools();
+    let image = crate::ToolImageBlock {
+        mime: "image/png".into(),
+        data_base64: "aW1nLWJ5dGVz".into(),
+    };
+    req.messages = vec![
+        crate::ChatMessage::user("look"),
+        crate::ChatMessage::assistant(
+            "",
+            vec![kumo_proto::ToolCallDto {
+                id: "tu_1".into(),
+                name: "get_desktop_state".into(),
+                arguments: json!({}),
+            }],
+        ),
+        crate::ChatMessage::tool_result_with_images("tu_1", "desktop tree", vec![image]),
+    ];
+    let body = build_anthropic_request_body(&req);
+    let msgs = body["messages"].as_array().unwrap();
+    let blocks = msgs.last().unwrap()["content"][0]["content"]
+        .as_array()
+        .unwrap();
+    assert_eq!(blocks.len(), 2, "text + image blocks: {blocks:?}");
+    assert_eq!(blocks[0]["type"], "text");
+    assert_eq!(blocks[0]["text"], "desktop tree");
+    assert_eq!(blocks[1]["type"], "image");
+    assert_eq!(blocks[1]["source"]["type"], "base64");
+    assert_eq!(blocks[1]["source"]["media_type"], "image/png");
+    assert_eq!(blocks[1]["source"]["data"], "aW1nLWJ5dGVz");
+
+    // Vision-less fallback: no images attached -> the string shape.
+    req.messages[2] = crate::ChatMessage::tool_result("tu_1", "desktop tree");
+    let body = build_anthropic_request_body(&req);
+    let msgs = body["messages"].as_array().unwrap();
+    assert_eq!(
+        msgs.last().unwrap()["content"][0]["content"],
+        "desktop tree",
+        "text-only tool_result stays a plain string: {body}"
+    );
+}
+
+#[test]
 fn temperature_is_sent_when_set_on_the_2023_06_01_wire() {
     // The 2023-06-01 pin accepts sampling parameters, so a caller-set
     // temperature must reach the body (HEAD parity). The reverted
