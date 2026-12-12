@@ -241,11 +241,12 @@ impl AppState {
                 // A live auth failure means the cached catalog probe lied
                 // (signed out behind the daemon's back); reload the
                 // catalog so the card drops back to its login state.
-                let auth_failed = rail_id == "copilot_sdk"
-                    && response
-                        .error
-                        .as_deref()
-                        .is_some_and(|e| e.to_ascii_lowercase().contains("authenticat"));
+                let auth_failed = response.error.as_deref().is_some_and(|e| {
+                    let lower = e.to_ascii_lowercase();
+                    lower.contains("authenticat")
+                        || lower.contains("not signed in")
+                        || lower.contains("please sign in")
+                });
                 self.provider_test_status
                     .insert(rail_id.clone(), (response.ok, now_hhmm()));
                 self.provider_test_results.insert(rail_id, response);
@@ -312,8 +313,10 @@ impl AppState {
                         // daemon clears its probe cache on them, so reload
                         // the catalog and let the card fall back to its
                         // login state (with the sign-in button).
-                        let auth_failed = rail_id == "copilot_sdk"
-                            && message.to_ascii_lowercase().contains("authenticat");
+                        let lower = message.to_ascii_lowercase();
+                        let auth_failed = lower.contains("authenticat")
+                            || lower.contains("not signed in")
+                            || lower.contains("please sign in");
                         self.provider_errors.insert(rail_id, message);
                         if auth_failed {
                             self.refresh_providers();

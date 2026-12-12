@@ -315,7 +315,13 @@ pub async fn list_provider_models(
                 .external_agents
                 .list_acp_models(preset, None)
                 .await
-                .map_err(|e| provider_setup_error(e.to_string()))?;
+                .map_err(|e| {
+                    let message = e.to_string();
+                    if is_auth_failure(&message) {
+                        kumo_provider::auth_probe::clear_probe_cache();
+                    }
+                    provider_setup_error(message)
+                })?;
             if let Some(model_id) = requested {
                 match state
                     .external_agents
@@ -460,6 +466,9 @@ pub async fn test_provider(
                 .external_agents
                 .test_acp(preset, req.provider_config.as_ref())
                 .await;
+            if resp.error.as_deref().is_some_and(is_auth_failure) {
+                kumo_provider::auth_probe::clear_probe_cache();
+            }
             Ok(Json(resp))
         }
         ProviderKind::CopilotSdk => {
@@ -484,7 +493,9 @@ pub async fn test_provider(
 /// first hard auth failure from a live call is that something.
 fn is_auth_failure(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
-    lower.contains("not authenticated") || lower.contains("please authenticate")
+    lower.contains("authenticat")
+        || lower.contains("not signed in")
+        || lower.contains("please sign in")
 }
 
 /// Keep only free models (the no-credentials OpenCode list shape).
@@ -576,6 +587,10 @@ mod tests {
             "Copilot list_models failed: RPC error -32603: Request models.list failed with message: Not authenticated. Please authenticate first."
         ));
         assert!(is_auth_failure("NOT AUTHENTICATED"));
+        assert!(is_auth_failure(
+            "ACP 'session/new' error: jsonrpc(-32000): Authentication required"
+        ));
+        assert!(is_auth_failure("Please sign in to view account usage"));
         assert!(!is_auth_failure("connection refused"));
         assert!(!is_auth_failure(""));
     }

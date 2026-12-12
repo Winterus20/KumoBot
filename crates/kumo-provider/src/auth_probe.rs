@@ -18,6 +18,11 @@ use super::resolve_cli_binary;
 /// Hard ceiling for one probe process.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(2_500);
 
+/// `agy usage` performs a network quota round trip when signed in, which
+/// the 2.5 s probe budget can miss (that budget only ever measured the
+/// signed-out fast path, because the credential-file shortcut hid it).
+const AGY_USAGE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// How long a probe answer is reused before it is measured again. Long enough
 /// that browsing the Providers tab never re-spawns a CLI, short enough that a
 /// sign-in done outside KumoBot shows up on its own; the login/install paths
@@ -74,14 +79,19 @@ pub fn antigravity_signed_in() -> bool {
 
 /// Uncached variant for the login flow, which must observe a sign-in that
 /// just completed instead of a value cached a minute ago.
+///
+/// The credential file is deliberately NOT consulted: `agy logout` clears
+/// the CLI's own credential store but leaves `oauth_creds.json` with live
+/// looking access/refresh tokens behind (verified 2026-12-12: tokens
+/// present, `agy usage` already answering "Please sign in"). File
+/// presence therefore proved a sign-in that no longer exists, and the
+/// catalog kept the card Ready with no login button. `agy usage` is the
+/// CLI's own honest answer, signed in or out.
 pub fn antigravity_signed_in_fresh() -> bool {
-    if antigravity_has_credentials() {
-        return true;
-    }
     let Some(binary) = resolve_cli_binary("agy") else {
         return false;
     };
-    run_bounded(&binary, &["usage"], PROBE_TIMEOUT).is_some_and(|output| output.success)
+    run_bounded(&binary, &["usage"], AGY_USAGE_TIMEOUT).is_some_and(|output| output.success)
 }
 
 /// Google OAuth credential store the Antigravity/Gemini CLI writes on sign-in.
@@ -97,9 +107,10 @@ fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// A credential file carrying an access or refresh token proves the CLI has a
-/// linked Google account. Reading it costs a file read instead of the network
-/// round trip `agy usage` performs.
+/// A credential file carrying an access or refresh token. Presence alone
+/// no longer proves a live sign-in (`agy logout` leaves the file behind —
+/// see `antigravity_signed_in_fresh`); kept for callers that need the raw
+/// file signal, not as a signed-in verdict.
 pub fn antigravity_has_credentials() -> bool {
     let Ok(text) = std::fs::read_to_string(antigravity_creds_path()) else {
         return false;
