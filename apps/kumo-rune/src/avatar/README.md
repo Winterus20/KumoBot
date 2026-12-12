@@ -96,7 +96,10 @@ gallery_default_color, hash_string.
    the gaze (El-level yaw only as fallback). Vendor slice stacks, roll
    beyond the small El lean, and done-celebration squash-stretch are
    not applied; eyes/mouth/ribbons are not contour-projected. WP-B
-   lift (breath/hop/bob/done pop) moves the eye pair, mouth and marks.
+   lift (breath/hop/bob/done pop) moves the eye pair, mouth and marks;
+   the 2026-12-12 click pop additionally deforms the silhouette itself
+   (squash-and-stretch + hop offset around the bottom anchor, face
+   riding along) and bursts sparkle marks (motion::hop_envelope).
 3. Ribbons are flat, not a 3D cage: WP-B draws one elliptical working
    sweep arc (rotating gap) and three Done celebration rings in body
    tint shades (vendor effects.ts uses tilted 3D ribbon geometry around

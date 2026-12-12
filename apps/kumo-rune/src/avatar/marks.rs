@@ -82,6 +82,33 @@ pub fn bang_parts(center: Pt, unit: f32, time: f64, still: bool) -> Vec<Vec<Pt>>
     ]
 }
 
+/// Six four-point sparkle stars bursting around `center`. Progress
+/// 0..1 expands the ring radius, rotates the stars and shrinks them;
+/// the caller fades alpha by progress. Empty outside (0, 1) or still.
+pub fn sparkle_parts(center: Pt, progress: f32, still: bool) -> Vec<Vec<Pt>> {
+    let p = if progress.is_finite() { progress.clamp(0.0, 1.0) } else { 0.0 };
+    if still || p <= 0.0 || p >= 1.0 {
+        return Vec::new();
+    }
+    let radius = 30.0 + 26.0 * p;
+    let size = 6.0 * (1.0 - 0.5 * p);
+    [0.5f32, 1.55, 2.6, 3.65, 4.7, 5.75]
+        .iter()
+        .map(|base| {
+            let a = base + p * 1.1;
+            let c = [center[0] + a.cos() * radius, center[1] + a.sin() * radius * 0.82];
+            let rot = a + p * 1.4;
+            (0..8)
+                .map(|k| {
+                    let ang = rot + k as f32 * core::f32::consts::FRAC_PI_4;
+                    let r = if k % 2 == 0 { size } else { size * 0.34 };
+                    [c[0] + ang.cos() * r, c[1] + ang.sin() * r]
+                })
+                .collect()
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,6 +117,16 @@ mod tests {
         let parts = dots_parts([50.0, 54.0], 40.0, 0.0, true);
         assert_eq!(parts.len(), 3);
         assert!(parts.iter().all(|p| p.len() == 24 && p.iter().all(|q| q[0].is_finite())));
+    }
+    #[test]
+    fn sparkle_parts_burst_midway_only() {
+        let parts = sparkle_parts([50.0, 50.0], 0.5, false);
+        assert_eq!(parts.len(), 6);
+        assert!(parts.iter().all(|p| p.len() == 8 && p.iter().all(|q| q[0].is_finite() && q[1].is_finite())));
+        assert!(sparkle_parts([50.0, 50.0], 0.0, false).is_empty());
+        assert!(sparkle_parts([50.0, 50.0], 1.0, false).is_empty());
+        assert!(sparkle_parts([50.0, 50.0], 0.5, true).is_empty());
+        assert!(sparkle_parts([50.0, 50.0], f32::NAN, false).is_empty());
     }
     #[test]
     fn bang_two_parts() {

@@ -375,11 +375,20 @@ impl LiveAvatar {
                     self.hover_blink_at = None;
                 }
             }
-            // Selection pop: one 0.28s lift pulse from the stamp.
+            // Selection pop (click/select stamp): full squash-and-stretch
+            // hop — anticipation crouch, launch stretch, landing squash,
+            // damped settle — with a joy spike (happy eyes, wide smile)
+            // and a sparkle burst. Envelope: motion::hop_envelope.
             if let Some(t0) = self.pop_at {
                 let e = now_secs - t0;
-                if (0.0..0.28).contains(&e) {
-                    pose.lift += (core::f64::consts::PI * e / 0.28).sin() as f32;
+                let (squash, hop_dy, sparkle, joy) = crate::avatar::motion::hop_envelope(e);
+                if squash != 0.0 || hop_dy != 0.0 || sparkle != 0.0 || joy != 0.0 {
+                    pose.squash = (pose.squash + squash).clamp(-0.35, 0.45);
+                    pose.hop_dy += hop_dy;
+                    pose.sparkle = sparkle;
+                    pose.lift += joy * 0.55;
+                    pose.eyes.arc = pose.eyes.arc.max(joy * 0.9 * (1.0 - pose.eyes.slit.clamp(0.0, 1.0)));
+                    pose.mouth = (pose.mouth + joy * 0.5).clamp(0.0, 1.0);
                 }
             }
         }
@@ -481,6 +490,31 @@ mod tests {
         assert!(carried <= delta * 2.0, "no cliff: Δ {} vs before {}", carried, delta);
     }
     #[test]
+    fn pop_drives_squash_hop_and_sparkles() {
+        let mut live = LiveAvatar::new("cloud", AvatarMood::Neutral, 0.0);
+        live.pop_at = Some(2.0);
+        let crouch = live.step(0.016, 2.06);
+        assert!(crouch.squash < -0.08, "anticipation crouch: {}", crouch.squash);
+        let launch = live.step(0.016, 2.25);
+        assert!(launch.squash > 0.08 && launch.hop_dy < -2.0, "launch: {} {}", launch.squash, launch.hop_dy);
+        assert!(launch.sparkle > 0.0 && launch.sparkle < 1.0, "sparkle burst: {}", launch.sparkle);
+        assert!(launch.eyes.arc > 0.3, "joy eyes: {}", launch.eyes.arc);
+        let settled = live.step(0.016, 3.2);
+        assert_eq!(settled.squash, 0.0);
+        assert_eq!(settled.hop_dy, 0.0);
+        assert_eq!(settled.sparkle, 0.0);
+    }
+    #[test]
+    fn pop_is_ignored_under_reduced_motion() {
+        let mut live = LiveAvatar::new("cloud", AvatarMood::Neutral, 0.0);
+        live.reduced_motion = true;
+        live.pop_at = Some(2.0);
+        let p = live.step(0.016, 2.25);
+        assert_eq!(p.squash, 0.0);
+        assert_eq!(p.hop_dy, 0.0);
+        assert_eq!(p.sparkle, 0.0);
+    }
+    #[test]
     fn hover_entry_blinks_once_shortly_after() {
         let mut live = LiveAvatar::new("cloud", AvatarMood::Neutral, 10.0);
         live.note_follow(true, 10.0);
@@ -508,14 +542,18 @@ mod tests {
     }
 
     #[test]
-    fn selection_pop_lifts_once() {
+    fn selection_pop_hops_once() {
         let mut live = LiveAvatar::new("cloud", AvatarMood::Neutral, 0.0);
         live.idle_rest = true;
         live.pop_at = Some(5.0);
-        let p = live.step(0.016, 5.14);
-        assert!(p.lift > 0.8, "pop peak: {}", p.lift);
-        let p2 = live.step(0.016, 5.5);
+        let crouch = live.step(0.016, 5.06);
+        assert!(crouch.squash < 0.0, "anticipation crouch: {}", crouch.squash);
+        let p = live.step(0.016, 5.28);
+        assert!(p.lift > 0.4, "pop peak lift: {}", p.lift);
+        assert!(p.squash > 0.1 && p.hop_dy < -2.0, "launch stretch: {} {}", p.squash, p.hop_dy);
+        let p2 = live.step(0.016, 6.1);
         assert_eq!(p2.lift, 0.0, "pop expired");
+        assert_eq!(p2.squash, 0.0);
     }
 
     #[test]

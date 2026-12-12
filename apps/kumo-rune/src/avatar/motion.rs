@@ -59,11 +59,18 @@ pub struct Pose {
     /// 0..1 presence of the done celebration rings; fades 1 -> 0 over
     /// the first `RIBBON_DONE_SECS` seconds of the Done state.
     pub ribbon_done: f32,
+    /// Signed squash-and-stretch deform: >0 stretched tall/thin, <0
+    /// crouched wide/short. 0 at rest and under reduced motion.
+    pub squash: f32,
+    /// Whole-body vertical hop offset in viewBox units (negative = up).
+    pub hop_dy: f32,
+    /// Sparkle burst progress 0..1 while a pop plays; 0 = none.
+    pub sparkle: f32,
 }
 
 impl Default for Pose {
     fn default() -> Self {
-        Pose { gaze_x: 0.0, gaze_y: 0.0, blink: 0.0, squint_l: 0.0, squint_r: 0.0, eyes: EyeLook { arc: 0.0, slit: 0.0 }, dots: 0.0, bang: 0.0, mouth: 0.0, lift: 0.0, ribbon_working: 0.0, ribbon_done: 0.0 }
+        Pose { gaze_x: 0.0, gaze_y: 0.0, blink: 0.0, squint_l: 0.0, squint_r: 0.0, eyes: EyeLook { arc: 0.0, slit: 0.0 }, dots: 0.0, bang: 0.0, mouth: 0.0, lift: 0.0, ribbon_working: 0.0, ribbon_done: 0.0, squash: 0.0, hop_dy: 0.0, sparkle: 0.0 }
     }
 }
 
@@ -319,7 +326,43 @@ pub fn blend_poses(a: &Pose, b: &Pose, t: f32) -> Pose {
         lift: finite_or(mix(a.lift, b.lift, k), 0.0).clamp(0.0, 2.0),
         ribbon_working: clamp01(mix(a.ribbon_working, b.ribbon_working, k)),
         ribbon_done: clamp01(mix(a.ribbon_done, b.ribbon_done, k)),
+        squash: mix(a.squash, b.squash, k).clamp(-0.35, 0.45),
+        hop_dy: mix(a.hop_dy, b.hop_dy, k).clamp(-9.0, 3.0),
+        sparkle: clamp01(mix(a.sparkle, b.sparkle, k)),
     }
+}
+
+/// Pop/hop envelope for a selection-click stamp: elapsed seconds ->
+/// (squash, hop_dy, sparkle, joy). Four beats in 0.95 s: anticipation
+/// crouch (wide/short, pressed down), launch stretch (tall/thin,
+/// airborne), landing squash, then a damped settle oscillation.
+/// `joy` spikes through launch/landing (happy eyes + wide smile).
+/// Outside 0..0.95 s everything is zero, so still poses never hop.
+pub fn hop_envelope(elapsed: f64) -> (f32, f32, f32, f32) {
+    if !elapsed.is_finite() || !(0.0..0.95).contains(&elapsed) {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    let t = elapsed as f32;
+    let (squash, hop_dy, joy) = if t < 0.12 {
+        let u = smooth(t / 0.12);
+        (-0.24 * u, 2.0 * u, 0.0)
+    } else if t < 0.34 {
+        let u = smooth((t - 0.12) / 0.22);
+        (mix(-0.24, 0.30, u), mix(2.0, -7.0, u), smooth((t - 0.12) / 0.16))
+    } else if t < 0.52 {
+        let u = smooth((t - 0.34) / 0.18);
+        (mix(0.30, -0.20, u), mix(-7.0, 0.0, u), 1.0 - 0.3 * u)
+    } else {
+        let dt = t - 0.52;
+        let decay = (-7.0 * dt).exp();
+        (
+            -0.20 * decay * (22.0 * dt).cos(),
+            -1.1 * decay * (22.0 * dt).sin(),
+            0.7 * clamp01((0.85 - t) / 0.33),
+        )
+    };
+    let sparkle = clamp01((t - 0.10) / 0.70);
+    (squash, hop_dy, sparkle, joy)
 }
 
 #[cfg(test)]
@@ -370,6 +413,21 @@ mod tests {
     }
     fn input_age(state: AvatarState, mood: AvatarMood, age: Option<f64>, time: f64, reduced: bool) -> PoseInput {
         PoseInput { seed: 42, time_secs: time, state, mood, state_age: age, gaze: None, reduced_motion: reduced, idle_motion: true }
+    }
+    #[test]
+    fn hop_envelope_phases() {
+        let (sq, dy, _, _) = hop_envelope(0.06);
+        assert!(sq < -0.08 && dy > 0.5, "anticipation crouch: squash={sq} dy={dy}");
+        let (sq, dy, sp, joy) = hop_envelope(0.25);
+        assert!(sq > 0.08 && dy < -3.0 && sp > 0.0 && sp < 1.0 && joy > 0.5, "launch: {sq} {dy} {sp} {joy}");
+        let (sq, dy, _, _) = hop_envelope(0.45);
+        assert!(sq < -0.03 && dy > -7.0, "landing squash: {sq} {dy}");
+        assert_eq!(hop_envelope(0.95), (0.0, 0.0, 0.0, 0.0));
+        assert_eq!(hop_envelope(-1.0), (0.0, 0.0, 0.0, 0.0));
+        for i in 0..=95 {
+            let (a, b, c, d) = hop_envelope(f64::from(i) * 0.01);
+            assert!(a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite(), "finite at {i}");
+        }
     }
     #[test]
     fn mouth_table_state_x_mood() {

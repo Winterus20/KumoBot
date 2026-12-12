@@ -31,6 +31,34 @@ const LIFT_SCALE: f32 = 5.0;
 /// stroke widths stay in points, so widths derive from this via the helpers.
 const DEFAULT_SIZE: f32 = 32.0;
 
+/// Bottom-centre anchor of a flattened silhouette: the squash pivot
+/// (grounded deform, never centre-scaled) and the face-ride reference.
+fn bottom_anchor(subs: &[Vec<Pt>]) -> Pt {
+    let max_y = subs.iter().flatten().map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
+    match contour_bbox_center(subs) {
+        Some(c) if max_y.is_finite() => [c[0], max_y],
+        _ => [50.0, 92.0],
+    }
+}
+
+/// Squash-and-stretch + hop deform around the bottom anchor: vertical
+/// scale `1+squash`, horizontal counter-scale conserving volume, plus
+/// the whole-body hop offset. Identity (cloned) near rest.
+fn deform_subs(subs: &[Vec<Pt>], squash: f32, hop_dy: f32) -> Vec<Vec<Pt>> {
+    if !squash.is_finite() || !hop_dy.is_finite() || (squash.abs() < 0.002 && hop_dy.abs() < 0.02) {
+        return subs.to_vec();
+    }
+    let anchor = bottom_anchor(subs);
+    let sy = (1.0 + squash).clamp(0.68, 1.38);
+    let sx = (1.0 - squash * 0.62).clamp(0.72, 1.32);
+    subs.iter()
+        .map(|sub| sub.iter().map(|p| [
+            anchor[0] + (p[0] - anchor[0]) * sx,
+            anchor[1] + (p[1] - anchor[1]) * sy + hop_dy,
+        ]).collect())
+        .collect()
+}
+
 /// Eye LOD factor by element size (WP-B): size <= 28 -> x1.5 (cap),
 /// size <= 40 -> x1.35, larger -> definition scale unchanged.
 pub(crate) fn eye_lod_factor(size: f32) -> f32 {
@@ -246,7 +274,18 @@ fn avatar_shape_inner(def: &AvatarDefinition, pose: &Pose, body: Rgb, time_secs:
         Some((yaw, pitch, subs)) => Some(project_subpaths(subs, *yaw, *pitch)),
         None => path::cached_subpaths(&def.body_path).map(|s| (*s).clone()),
     };
-    if let Some(subs) = &layers {
+    // Squash-and-stretch deform: the click hop (pose.squash/hop_dy)
+    // plus a breath swell riding `lift`. Face features below apply the
+    // same anchor ride so they never detach from the deforming body.
+    let squash = (if pose.squash.is_finite() { pose.squash.clamp(-0.35, 0.45) } else { 0.0 })
+        + (if pose.lift.is_finite() { (pose.lift * 0.05).clamp(0.0, 0.06) } else { 0.0 });
+    let hop_dy = if pose.hop_dy.is_finite() { pose.hop_dy.clamp(-9.0, 3.0) } else { 0.0 };
+    let anchor: Pt = match &layers {
+        Some(subs) => bottom_anchor(subs),
+        None => [def.eyes.x, 92.0],
+    };
+    if let Some(raw_subs) = &layers {
+        let subs = deform_subs(raw_subs, squash, hop_dy);
         // Posterised dome stack: five translated silhouette copies in
         // stepped shade/tint tones behind the main fill (vendor volume
         // approximation on the shapes API). Deep shade peeks out at the
@@ -261,9 +300,9 @@ fn avatar_shape_inner(def: &AvatarDefinition, pose: &Pose, body: Rgb, time_secs:
             (-1.2, -1.9, with_alpha(to_rune_color(tint(body, 0.38)), 0.55)),
         ];
         for (dx, dy, col) in stack {
-            shape = shape.fill_path(&translated_path(subs, dx, dy), col);
+            shape = shape.fill_path(&translated_path(&subs, dx, dy), col);
         }
-        shape = shape.fill_path(&path_from_subpaths(subs), body_color);
+        shape = shape.fill_path(&path_from_subpaths(&subs), body_color);
     } else {
         let shade_color = to_rune_color(shade(body, 0.35));
         shape = shape
@@ -285,12 +324,19 @@ fn avatar_shape_inner(def: &AvatarDefinition, pose: &Pose, body: Rgb, time_secs:
                 shape = shape.stroke(ring, ribbon_width(size) * 0.8, with_alpha(col, done * (0.85 - i as f32 * 0.15)));
             }
         }
+        if pose.sparkle.is_finite() && pose.sparkle > 0.0 && pose.sparkle < 1.0 {
+            let p = pose.sparkle;
+            let centre: Pt = [def.eyes.x, def.eyes.y - 6.0 + lift];
+            for part in marks::sparkle_parts(centre, p, still) {
+                shape = shape.fill_path(&path_from_points(&part), with_alpha(to_rune_color(tint(body, 0.55)), (1.0 - p) * 0.9));
+            }
+        }
     }
     let mark_weight = pose.dots.max(pose.bang);
     if mark_weight > 0.5 {
         // Phase-1: mark drawn over the full body at the eye-pair centre
         // (vendor shrinks the body away; see README differences).
-        let centre: Pt = [def.eyes.x, def.eyes.y - 2.0 + lift];
+        let centre: Pt = [def.eyes.x, def.eyes.y - 2.0 + lift + (def.eyes.y - anchor[1]) * squash + hop_dy];
         let unit = 42.0;
         if pose.bang >= pose.dots {
             for part in marks::bang_parts(centre, unit, time_secs, still) {
@@ -302,7 +348,10 @@ fn avatar_shape_inner(def: &AvatarDefinition, pose: &Pose, body: Rgb, time_secs:
             }
         }
     } else {
-        let spots = eye_spots_sized(def, pose, lod);
+        let mut spots = eye_spots_sized(def, pose, lod);
+        for spot in &mut spots {
+            spot.y += (spot.y - anchor[1]) * squash + hop_dy;
+        }
         let squints = [pose.squint_l, pose.squint_r];
         // Gleam: a body-tinted bead highlight inside pill eyes (never on
         // arc/slit looks, never on a near-closed blink) — the glossy cue
@@ -322,7 +371,8 @@ fn avatar_shape_inner(def: &AvatarDefinition, pose: &Pose, body: Rgb, time_secs:
         // spacing, following gaze partially and lift fully (eyes.rs pattern).
         let s = def.eyes.scale * lod;
         let mouth_centre: Pt = [def.eyes.x + pose.gaze_x * GAZE_X * s * 0.6, def.eyes.y + 9.0 + pose.gaze_y * GAZE_Y * s * 0.6 + lift];
-        let mouth_w = (def.eyes.spacing * 0.72 * s).max(1.0);
+        let mouth_centre: Pt = [mouth_centre[0], mouth_centre[1] + (mouth_centre[1] - anchor[1]) * squash + hop_dy];
+        let mouth_w = (def.eyes.spacing * 0.72 * s * (1.0 - squash * 0.62).clamp(0.72, 1.32)).max(1.0);
         let mouth_pts = mouth_outline(mouth_centre, mouth_w, pose.mouth);
         shape = shape.fill_path(&path_from_points(&mouth_pts), with_alpha(eye_color, 0.92));
     }
@@ -539,6 +589,36 @@ mod tests {
         (min[0], min[1], max[0], max[1])
     }
 
+    #[test]
+    fn hop_pose_deforms_and_sparkles() {
+        let def = fallback_cloud();
+        let rest_pose = still_pose(AvatarState::Idle, AvatarMood::Neutral);
+        assert_eq!(rest_pose.squash, 0.0);
+        assert_eq!(rest_pose.sparkle, 0.0);
+        let rest = avatar_shape(&def, &rest_pose, [20, 179, 165], 1.0, false);
+        let mut pose = rest_pose;
+        pose.squash = 0.25;
+        pose.hop_dy = -6.0;
+        pose.sparkle = 0.5;
+        let shape = avatar_shape(&def, &pose, [20, 179, 165], 1.0, false);
+        assert!(!shape.is_empty());
+        assert!(shape.ops.len() > rest.ops.len(), "sparkles add ops: {} vs {}", shape.ops.len(), rest.ops.len());
+    }
+    #[test]
+    fn deform_subs_stretches_crouches_and_lifts() {
+        let subs = vec![vec![[20.0, 20.0], [80.0, 20.0], [80.0, 80.0], [20.0, 80.0], [20.0, 20.0]]];
+        let (x0, y0, x1, y1) = bbox_of(&subs);
+        let up = deform_subs(&subs, 0.3, -6.0);
+        let (ux0, uy0, ux1, uy1) = bbox_of(&up);
+        assert!(uy1 - uy0 > (y1 - y0) * 1.2, "stretch grows height: {} -> {}", y1 - y0, uy1 - uy0);
+        assert!(ux1 - ux0 < x1 - x0, "stretch narrows width (volume): {} -> {}", x1 - x0, ux1 - ux0);
+        assert!(uy0 < y0 - 3.0, "hop lifts the top: {y0} -> {uy0}");
+        assert!((uy1 - (y1 - 6.0)).abs() < 0.5, "bottom anchor rides hop_dy only: {uy1}");
+        let crouch = deform_subs(&subs, -0.24, 2.0);
+        let (_, cy0, _, cy1) = bbox_of(&crouch);
+        assert!(cy1 - cy0 < (y1 - y0) * 0.85, "crouch shrinks height: {}", cy1 - cy0);
+        assert_eq!(deform_subs(&subs, 0.0, 0.0), subs, "rest is identity");
+    }
     #[test]
     fn contour_projection_is_identity_at_rest() {
         let subs = vec![vec![[10.0, 20.0], [90.0, 20.0], [90.0, 80.0], [10.0, 80.0], [10.0, 20.0]]];

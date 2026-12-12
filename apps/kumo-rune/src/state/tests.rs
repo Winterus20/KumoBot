@@ -302,11 +302,11 @@ fn header_model_change_applies_default_effort() {
     );
     assert_eq!(s.bot_edit.bot_pending_field.as_deref(), Some("model"));
 
-    // A cached model with an empty effort list leaves the stored
-    // effort untouched (bot panel parity).
+    // A cached model with an empty effort list clears the stored effort:
+    // the previous model's level must not ride into the new model config.
     s.bot_edit.acp_effort = "high".to_string();
     s.select_header_model("copilot", "plain-model");
-    assert_eq!(s.bot_edit.acp_effort, "high");
+    assert_eq!(s.bot_edit.acp_effort, "");
 }
 
 #[test]
@@ -538,6 +538,267 @@ fn header_acp_probe_defers_while_prefetch_in_flight() {
     assert!(s.header_model_effort_probe.is_none());
     assert!(s.header_effort().is_some());
 }
+
+#[test]
+fn header_pick_a_then_b_stale_probe_cannot_poison() {
+    let mut s = header_menu_state();
+    s.providers.push(catalog_entry(
+        "acp-opencode",
+        "OpenCode",
+        ProviderKind::AcpExternal,
+        true,
+    ));
+    s.provider_models.insert(
+        "acp-opencode".to_string(),
+        vec![
+            header_model_info("oc-a"),
+            header_model_info_with_efforts("oc-b", &["low", "high"], Some("low")),
+        ],
+    );
+    s.stamp_provider_models_fetched("acp-opencode");
+    s.toggle_header_model_menu();
+    s.select_header_model("acp-opencode", "oc-a");
+    assert!(s.header_model_effort_probe.is_some(), "A probe in flight");
+    // B (levels already cached) replaces the pick before A lands.
+    s.select_header_model("acp-opencode", "oc-b");
+    assert!(s.header_model_menu_open);
+    assert!(s.header_model_effort_probe.is_none(), "pick B resets the probe");
+    assert_eq!(s.bot_edit.acp_effort, "low");
+    // A enriched landing (full list, A default high) must not touch B.
+    s.apply_client_event(ClientEvent::ProviderModelsLoaded {
+        rail_id: "acp-opencode".to_string(),
+        models: vec![
+            header_model_info_with_efforts("oc-a", &["low", "high"], Some("high")),
+            header_model_info_with_efforts("oc-b", &["low", "high"], Some("low")),
+        ],
+        open_models: false,
+    });
+    assert!(s.header_model_menu_open, "stale landing must not close B");
+    assert_eq!(s.bot_edit.acp_effort, "low", "A default must not overwrite B");
+    s.select_header_effort("high");
+    assert_eq!(
+        s.header_effort_memory
+            .get("acp-opencode:oc-b")
+            .map(|v| v.as_str()),
+        Some("high")
+    );
+}
+
+#[test]
+fn header_free_search_only_free_models() {
+    let mut s = header_menu_state();
+    let mut free_one = header_model_info("free-one");
+    free_one.is_free = true;
+    s.provider_models.insert(
+        "openai-compat".to_string(),
+        vec![free_one, header_model_info("freebie-pro"), header_model_info("plain")],
+    );
+    s.header_model_query = "free".to_string();
+    let groups = s.header_model_groups();
+    let openai = groups.iter().find(|g| g.entry_id == "openai-compat").expect("group");
+    let ids: Vec<&str> = openai.models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(ids, vec!["free-one"], "paid names containing free must not leak");
+    s.toggle_header_pinned_model("openai-compat", "freebie-pro");
+    s.toggle_header_pinned_model("openai-compat", "free-one");
+    let pinned = s.header_pinned_rows();
+    assert_eq!(pinned.len(), 1);
+    assert_eq!(pinned[0].1, "free-one");
+}
+
+#[test]
+fn turkish_fold_search_matches() {
+    assert!(model_search_matches("ırmak-1", None, "I"));
+    assert!(model_search_matches("istanbul-1", None, "İ"));
+    assert!(model_search_matches("gpt-5", None, "GPT"));
+    assert!(!model_search_matches("gpt-5", None, "xyz"));
+}
+
+#[test]
+fn copilot_kind_levels_end_to_end() {
+    let mut s = header_menu_state();
+    s.provider_models.insert(
+        "copilot".to_string(),
+        vec![header_model_info_with_efforts(
+            "copilot-think",
+            &["low", "high"],
+            Some("low"),
+        )],
+    );
+    s.toggle_header_model_menu();
+    s.select_header_model("copilot", "copilot-think");
+    assert!(s.header_model_menu_open, "cached levels keep the menu open");
+    s.select_header_effort("high");
+    assert_eq!(s.bot_edit.acp_effort, "high");
+    assert_eq!(
+        s.header_effort_memory
+            .get("copilot:copilot-think")
+            .map(|v| v.as_str()),
+        Some("high")
+    );
+}
+
+#[test]
+fn provider_model_cache_edges() {
+    let mut s = AppState::new();
+    s.apply_provider_model_cache("{not json");
+    assert!(s.provider_models.is_empty(), "corrupt document loads nothing");
+    s.apply_provider_model_cache(
+        r#"{"version":99,"entries":{"e1":{"fetched_ms":1,"models":[{"id":"m1","is_free":false}]}}}"#,
+    );
+    assert!(s.provider_models.is_empty(), "newer schema is left alone");
+    s.apply_provider_model_cache(
+        r#"{"version":1,"entries":{"e1":{"models":[{"id":"m1","is_free":false}]}}}"#,
+    );
+    assert!(s.provider_models.contains_key("e1"), "stamp-less entry still loads");
+    assert!(s.provider_models_stale("e1"), "stamp 0 counts as stale");
+    let future = super::helpers::epoch_ms() + 3_600_000;
+    s.provider_models_fetched_ms.insert("e1".to_string(), future);
+    assert!(s.provider_models_stale("e1"), "a future stamp is not fresh forever");
+    s.apply_client_event(ClientEvent::ProviderModelsLoaded {
+        rail_id: "e2".to_string(),
+        models: Vec::new(),
+        open_models: false,
+    });
+    assert!(s.provider_models_stale("e2"), "an empty landing earns no freshness");
+}
+
+#[test]
+fn header_probe_sends_targeted_load_payload() {
+    let mut s = header_menu_state();
+    s.providers.push(catalog_entry(
+        "acp-opencode",
+        "OpenCode",
+        ProviderKind::AcpExternal,
+        true,
+    ));
+    s.provider_models.insert(
+        "acp-opencode".to_string(),
+        vec![header_model_info("oc-plain")],
+    );
+    s.stamp_provider_models_fetched("acp-opencode");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    s.cmd_tx = Some(tx);
+    s.toggle_header_model_menu();
+    while rx.try_recv().is_ok() {}
+    s.select_header_model("acp-opencode", "oc-plain");
+    // The pick commits config/model first; the probe load comes after them.
+    loop {
+        match rx.try_recv() {
+            Ok(UiCommand::LoadProviderModels {
+                rail_id,
+                provider,
+                model,
+                open_models,
+                ..
+            }) => {
+                assert_eq!(rail_id, "acp-opencode");
+                assert_eq!(provider, ProviderKind::AcpExternal);
+                assert_eq!(model.as_deref(), Some("oc-plain"));
+                assert!(!open_models);
+                break;
+            }
+            Ok(_) => continue,
+            Err(e) => panic!("probe command never sent: {e}"),
+        }
+    }
+}
+
+#[test]
+fn header_probe_failure_rules() {
+    let fixture = || {
+        let mut s = header_menu_state();
+        s.providers.push(catalog_entry(
+            "acp-opencode",
+            "OpenCode",
+            ProviderKind::AcpExternal,
+            true,
+        ));
+        s.provider_models.insert(
+            "acp-opencode".to_string(),
+            vec![header_model_info("oc-plain")],
+        );
+        s.stamp_provider_models_fetched("acp-opencode");
+        s
+    };
+    // Sent probe fails: menu closes with it.
+    let mut s = fixture();
+    s.toggle_header_model_menu();
+    s.select_header_model("acp-opencode", "oc-plain");
+    assert!(s.header_model_effort_probe_sent);
+    s.apply_client_event(ClientEvent::ProviderActionFailed {
+        rail_id: Some("acp-opencode".to_string()),
+        message: "boom".to_string(),
+    });
+    assert!(!s.header_model_menu_open);
+    assert!(s.header_model_effort_probe.is_none());
+    // Deferred probe (prefetch held the rail): failure re-queues it.
+    let mut s = fixture();
+    s.provider_busy
+        .insert("acp-opencode".to_string(), "Modeller yükleniyor…");
+    s.toggle_header_model_menu();
+    s.select_header_model("acp-opencode", "oc-plain");
+    assert!(!s.header_model_effort_probe_sent);
+    s.apply_client_event(ClientEvent::ProviderActionFailed {
+        rail_id: Some("acp-opencode".to_string()),
+        message: "boom".to_string(),
+    });
+    assert!(s.header_model_menu_open);
+    assert!(s.header_model_effort_probe_sent, "deferred probe re-queued");
+}
+
+#[test]
+fn header_logout_clears_cached_models() {
+    let mut s = header_menu_state();
+    s.stamp_provider_models_fetched("copilot");
+    assert!(s.provider_models.contains_key("copilot") || s.provider_models_fetched_ms.contains_key("copilot"));
+    s.apply_client_event(ClientEvent::ProviderLogoutDone {
+        rail_id: "copilot".to_string(),
+        response: ProviderLogoutResponse {
+            ok: true,
+            detail: None,
+            error: None,
+        },
+    });
+    assert!(!s.provider_models.contains_key("copilot"));
+    assert!(!s.provider_models_fetched_ms.contains_key("copilot"));
+}
+
+#[test]
+fn header_pick_survives_partial_bot_echo() {
+    let mut s = header_menu_state();
+    s.providers.push(catalog_entry(
+        "acp-opencode",
+        "OpenCode",
+        ProviderKind::AcpExternal,
+        true,
+    ));
+    s.provider_models.insert(
+        "acp-opencode".to_string(),
+        vec![header_model_info("oc-plain")],
+    );
+    s.stamp_provider_models_fetched("acp-opencode");
+    s.toggle_header_model_menu();
+    s.select_header_model("acp-opencode", "oc-plain");
+    assert_eq!(s.bot_edit.model, "oc-plain");
+    // Partial echo: provider_config landed, model still the old one.
+    let mut echo = s.bots[0].clone();
+    echo.provider_config = Some(ProviderConfig {
+        acp_preset: Some(AcpPreset::OpenCode),
+        ..Default::default()
+    });
+    s.apply_client_event(ClientEvent::BotUpdated(echo));
+    assert_eq!(s.bot_edit.model, "oc-plain", "draft must not rewind to the old model");
+    assert_eq!(s.bot_edit.provider, ProviderKind::AcpExternal);
+}
+
+#[test]
+fn header_counts_include_pinned_only_provider() {
+    let mut s = header_menu_state();
+    s.toggle_header_pinned_model("openai-compat", "demo-model");
+    s.toggle_header_pinned_model("openai-compat", "gpt-x");
+    assert_eq!(s.header_model_counts(), (2, 1));
+}
+
 #[test]
 fn provider_vault_delete_clears_confirm() {
     let mut s = header_menu_state();
@@ -1356,12 +1617,17 @@ fn select_bot_stamps_avatar_pop() {
     let mut s = avatar_test_state();
     s.last_poll_secs = 40.0;
     s.select_bot("bot-2");
-    s.tick_live_avatars(40.1);
+    s.tick_live_avatars(40.06);
     let pose = s.live_poses["bot-2"];
-    assert!(pose.lift > 0.3, "selection pop lifts: {}", pose.lift);
-    s.tick_live_avatars(40.7);
+    assert!(pose.squash < -0.05, "hop anticipation crouch: {}", pose.squash);
+    s.tick_live_avatars(40.35);
+    let pose = s.live_poses["bot-2"];
+    assert!(pose.lift > 0.3, "selection pop launch lift: {}", pose.lift);
+    assert!(pose.hop_dy < -2.0, "airborne: {}", pose.hop_dy);
+    s.tick_live_avatars(41.1);
     let pose = s.live_poses["bot-2"];
     assert_eq!(pose.lift, 0.0, "pop expires into idle rest");
+    assert_eq!(pose.squash, 0.0);
 }
 
 #[test]
@@ -1405,6 +1671,12 @@ fn pose_changed_epsilon_covers_new_fields() {
     let mut d = a;
     d.lift = 0.01;
     assert!(pose_changed(&a, &d));
+    let mut e = a;
+    e.squash = 0.01;
+    assert!(pose_changed(&a, &e), "hop squash participates");
+    let mut f = a;
+    f.sparkle = 0.01;
+    assert!(pose_changed(&a, &f), "sparkle participates");
 }
 
 /// Sub-EPS drift must accumulate against the presented (committed) pose,
