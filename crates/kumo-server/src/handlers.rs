@@ -30,7 +30,7 @@ pub use plugins::{
 };
 pub use providers::{
     get_model_prefs, install_provider, list_provider_models, list_providers, provider_install_status,
-    provider_login, put_model_prefs, test_provider,
+    provider_login, provider_logout, put_model_prefs, test_provider,
 };
 pub use telemetry::{get_telemetry, refresh_telemetry};
 pub use vault::{delete_vault_key, list_vault_keys, set_vault_key, DeleteVaultKeyResponse};

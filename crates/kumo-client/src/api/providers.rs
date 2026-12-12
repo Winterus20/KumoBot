@@ -2,8 +2,8 @@ use super::*;
 use kumo_proto::{
     ProviderCatalogEntry, ProviderInstallAction, ProviderInstallRequest, ProviderInstallResponse,
     ProviderInstallStatusRequest, ProviderInstallStatusResponse, ProviderLoginRequest,
-    ProviderLoginResponse, ProviderModelInfo, ProviderTestRequest, ProviderTestResponse,
-    UiModelPrefs,
+    ProviderLoginResponse, ProviderLogoutRequest, ProviderLogoutResponse, ProviderModelInfo,
+    ProviderTestRequest, ProviderTestResponse, UiModelPrefs,
 };
 
 impl KumoApiClient {
@@ -20,6 +20,20 @@ impl KumoApiClient {
         self.request(
             Method::POST,
             "/api/providers/login",
+            Some(&body),
+            PROVIDER_LOGIN_TIMEOUT,
+        )
+        .await
+    }
+
+    pub async fn provider_logout(
+        &self,
+        payload: &ProviderLogoutRequest,
+    ) -> Result<ProviderLogoutResponse, ClientError> {
+        let body = json_body(payload)?;
+        self.request(
+            Method::POST,
+            "/api/providers/logout",
             Some(&body),
             PROVIDER_LOGIN_TIMEOUT,
         )

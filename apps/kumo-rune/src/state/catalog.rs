@@ -106,6 +106,7 @@ impl AppState {
         }
         self.provider_busy.insert(rail_id.to_string(), label);
         self.provider_errors.remove(rail_id);
+        self.provider_logout_results.remove(rail_id);
         true
     }
 
@@ -143,6 +144,18 @@ impl AppState {
             action,
             session_id,
             auth_code,
+        });
+    }
+
+    /// Sign the account out of a provider rail (worker: kumo-client
+    /// provider_logout). Only rails with daemon-managed sign-out
+    /// (Copilot, Antigravity) expose the button.
+    pub fn request_provider_logout(&mut self, rail_id: &str) {
+        if !self.begin_provider_action(rail_id, "Çıkış yapılıyor…") {
+            return;
+        }
+        self.send_command(UiCommand::ProviderLogout {
+            rail_id: rail_id.to_string(),
         });
     }
 

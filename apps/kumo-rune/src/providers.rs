@@ -617,6 +617,24 @@ fn setup_section(
                         .build(kit),
                 );
             }
+            // Sign-out for rails whose account the daemon manages
+            // (Copilot: vault token + gh session; Antigravity:
+            // `agy logout`). API-key rails already carry key delete in
+            // their vault controls.
+            if !pending
+                && matches!(entry.id.as_str(), "copilot_sdk" | "acp_antigravity")
+            {
+                primary = primary.child(
+                    Button::new("Çıkış yap")
+                        .variant(ButtonVariant::Ghost)
+                        .disabled(disabled)
+                        .on_press({
+                            let rail_id = rail_id.clone();
+                            move |st: &mut AppState| st.request_provider_logout(&rail_id)
+                        })
+                        .build(kit),
+                );
+            }
             let manual_update =
                 show_update && entry.install_kind == Some(ProviderInstallKind::ManualOnly);
             if show_update && !manual_update {
@@ -646,6 +664,28 @@ fn setup_section(
             // pending panel the DeviceSignIn state uses.
             if pending {
                 out = out.child(pending_login(s, kit, theme, entry, disabled));
+            }
+            if let Some(resp) = s.provider_logout_results.get(&entry.id) {
+                let (color, message) = if resp.ok {
+                    (
+                        theme.success,
+                        resp.detail.clone().unwrap_or_else(|| "Çıkış yapıldı".into()),
+                    )
+                } else {
+                    (
+                        theme.danger,
+                        resp.error
+                            .clone()
+                            .unwrap_or_else(|| "Çıkış yapılamadı".into()),
+                    )
+                };
+                out = out.child(
+                    text(message)
+                        .key(format!("provider-logout-result-{}", entry.id))
+                        .font(ts::LABEL)
+                        .color(color)
+                        .wrap(),
+                );
             }
             // A manual-only update has nothing to press: show its
             // command instead (same honest fallback as install).

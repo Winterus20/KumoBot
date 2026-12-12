@@ -7,8 +7,8 @@ use kumo_proto::{
     AcpPreset, ProviderCatalogEntry, ProviderInstallAction, ProviderInstallPhase,
     ProviderInstallRequest, ProviderInstallResponse, ProviderInstallStatusRequest,
     ProviderInstallStatusResponse, ProviderKind, ProviderLoginPhase, ProviderLoginRequest,
-    ProviderLoginResponse, ProviderModelInfo, ProviderSetupStep, ProviderTestRequest,
-    ProviderTestResponse, UiModelPrefs,
+    ProviderLoginResponse, ProviderLogoutRequest, ProviderLogoutResponse, ProviderModelInfo,
+    ProviderSetupStep, ProviderTestRequest, ProviderTestResponse, UiModelPrefs,
 };
 use kumo_provider::{
     build_provider_catalog, fetch_anthropic_models, fetch_openai_models, find_first_secret,
@@ -260,6 +260,30 @@ pub async fn provider_login(
     }
     if rail_id == "copilot_sdk" && resp.phase == ProviderLoginPhase::Completed {
         state.external_agents.shutdown().await;
+    }
+    Ok(Json(resp))
+}
+
+pub async fn provider_logout(
+    State(state): State<AppState>,
+    Json(req): Json<ProviderLogoutRequest>,
+) -> Result<Json<ProviderLogoutResponse>, ApiError> {
+    let rail_id = req.rail_id.trim();
+    if !matches!(rail_id, "copilot_sdk" | "acp_antigravity") {
+        return Err(ApiError::bad_request(format!(
+            "Sign-out is not available for provider '{rail_id}'."
+        )));
+    }
+    let resp = kumo_provider::login::sign_out_provider(&state.vault, rail_id).await;
+    if resp.ok {
+        // The sign-out just changed what the CLI probes report; drop the
+        // cached answers so the refreshed catalog shows the login state.
+        kumo_provider::auth_probe::clear_probe_cache();
+        if rail_id == "copilot_sdk" {
+            // Drop the SDK client so the next turn re-resolves auth
+            // instead of reusing the ended session's credentials.
+            state.external_agents.shutdown().await;
+        }
     }
     Ok(Json(resp))
 }

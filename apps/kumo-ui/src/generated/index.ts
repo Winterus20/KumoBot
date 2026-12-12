@@ -53,6 +53,8 @@ export type { ProviderLoginAction } from "./ProviderLoginAction";
 export type { ProviderLoginPhase } from "./ProviderLoginPhase";
 export type { ProviderLoginRequest } from "./ProviderLoginRequest";
 export type { ProviderLoginResponse } from "./ProviderLoginResponse";
+export type { ProviderLogoutRequest } from "./ProviderLogoutRequest";
+export type { ProviderLogoutResponse } from "./ProviderLogoutResponse";
 export type { ProviderModelInfo } from "./ProviderModelInfo";
 export type { ProviderSetupStep } from "./ProviderSetupStep";
 export type { ProviderTestRequest } from "./ProviderTestRequest";

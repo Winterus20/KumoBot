@@ -52,6 +52,8 @@ mod tests {
         ProviderLoginPhase::export_all(&cfg).unwrap();
         ProviderLoginRequest::export_all(&cfg).unwrap();
         ProviderLoginResponse::export_all(&cfg).unwrap();
+        ProviderLogoutRequest::export_all(&cfg).unwrap();
+        ProviderLogoutResponse::export_all(&cfg).unwrap();
         ProviderCatalogEntry::export_all(&cfg).unwrap();
         ProviderModelInfo::export_all(&cfg).unwrap();
         ProviderTestRequest::export_all(&cfg).unwrap();

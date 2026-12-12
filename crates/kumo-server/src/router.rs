@@ -83,6 +83,7 @@ pub(crate) fn build_router_with_static_dir(state: AppState, static_ui_dir: Optio
             post(handlers::provider_install_status),
         )
         .route("/providers/login", post(handlers::provider_login))
+        .route("/providers/logout", post(handlers::provider_logout))
         .route(
             "/ui/model-prefs",
             get(handlers::get_model_prefs).put(handlers::put_model_prefs),

@@ -24,7 +24,7 @@ use kumo_proto::{
     UpdateBotRequest, UiPanel, VaultKeyEntry, ProviderCatalogEntry, ProviderInstallAction,
     ProviderAuthKind, ProviderInstallKind, ProviderInstallPhase, ProviderInstallState,
     ProviderInstallResponse, ProviderLoginAction, ProviderLoginPhase,
-    ProviderLoginResponse, ProviderModelInfo, ProviderSetupStep, ProviderTestResponse, WireProtocol,
+    ProviderLoginResponse, ProviderLogoutResponse, ProviderModelInfo, ProviderSetupStep, ProviderTestResponse, WireProtocol,
     ModelRef, UiModelPrefs, APPEARANCE_IMAGE_MAX_CHARS,
 };
 use rune::{FileHandle, TextEdit};
@@ -308,6 +308,9 @@ pub struct AppState {
     /// Last login user-code copied to the clipboard (its copy button
     /// shows the check state while the same code is on screen).
     pub copied_login_code: Option<String>,
+    /// Last sign-out outcome per rail (rendered under the Ready card's
+    /// action row until the next provider action clears it).
+    pub provider_logout_results: HashMap<String, ProviderLogoutResponse>,
     /// In-flight background CLI installs per rail: created at request
     /// time (session still empty), filled by progress events from the
     /// worker's install-status poll, cleared on the terminal result.

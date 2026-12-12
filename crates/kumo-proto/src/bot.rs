@@ -388,6 +388,26 @@ pub struct ProviderLoginResponse {
     pub error: Option<String>,
 }
 
+/// Request payload for `POST /api/providers/logout`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProviderLogoutRequest {
+    pub rail_id: String,
+}
+
+/// Result of a provider account sign-out (`POST /api/providers/logout`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProviderLogoutResponse {
+    pub ok: bool,
+    #[serde(default)]
+    #[ts(optional)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
+    pub error: Option<String>,
+}
+
 /// Visual appearance for a bot (Open Bot Avatar gallery body + optional photo).
 ///
 /// Empty/`{}` means UI automatic: fallback body `cloud`, hue from bot id hash, mood neutral.

@@ -674,6 +674,32 @@ pub(crate) async fn client_worker_loop(
                                     }
                                 }
                             }
+                            Some(UiCommand::ProviderLogout { rail_id }) => {
+                                let payload = ProviderLogoutRequest {
+                                    rail_id: rail_id.clone(),
+                                };
+                                match api.provider_logout(&payload).await {
+                                    Ok(response) => {
+                                        let signed_out = response.ok;
+                                        let _ = ev_tx.send(ClientEvent::ProviderLogoutDone {
+                                            rail_id,
+                                            response,
+                                        });
+                                        if signed_out {
+                                            if let Ok(list) = api.list_providers().await {
+                                                let _ =
+                                                    ev_tx.send(ClientEvent::ProvidersLoaded(list));
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let _ = ev_tx.send(ClientEvent::ProviderActionFailed {
+                                            rail_id: Some(rail_id),
+                                            message: e.to_string(),
+                                        });
+                                    }
+                                }
+                            }
                             Some(UiCommand::InstallProvider { rail_id, action }) => {
                                 // Background first: the daemon starts the
                                 // job and hands back a session id the poll

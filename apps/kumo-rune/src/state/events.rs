@@ -236,6 +236,17 @@ impl AppState {
             ClientEvent::UiModelPrefsLoaded(prefs) => {
                 self.apply_ui_model_prefs_loaded(prefs);
             }
+            ClientEvent::ProviderLogoutDone { rail_id, response } => {
+                self.provider_busy.remove(&rail_id);
+                let signed_out = response.ok;
+                self.provider_logout_results.insert(rail_id.clone(), response);
+                if signed_out {
+                    // The catalog reload (worker-side on success) flips
+                    // the card to its login state; drop any stale
+                    // pending-login panel with it.
+                    self.provider_login_sessions.remove(&rail_id);
+                }
+            }
             ClientEvent::ProviderTestDone { rail_id, response } => {
                 self.provider_busy.remove(&rail_id);
                 // A live auth failure means the cached catalog probe lied

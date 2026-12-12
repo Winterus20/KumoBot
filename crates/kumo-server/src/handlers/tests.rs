@@ -958,4 +958,20 @@ async fn provider_install_and_login_reject_unsupported_rails() {
         "{}",
         err.message
     );
+
+    let err = match provider_logout(
+        State(h.state.clone()),
+        Json(serde_json::from_value(json!({ "rail_id": "token_harbor" })).unwrap()),
+    )
+    .await
+    {
+        Ok(_) => panic!("logout for a non-whitelisted rail must fail"),
+        Err(err) => err,
+    };
+    assert_eq!(err.status, StatusCode::BAD_REQUEST);
+    assert!(
+        err.message.contains("Sign-out is not available"),
+        "{}",
+        err.message
+    );
 }

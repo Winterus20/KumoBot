@@ -48,7 +48,8 @@ use kumo_client::{
 use kumo_proto::{
     DecideApprovalRequest, EventEnvelope, EventKind, ProviderInstallPhase,
     ProviderInstallResponse, ProviderInstallStatusAction, ProviderInstallStatusRequest,
-    ProviderLoginPhase, ProviderLoginRequest, ProviderTestRequest, SendMessageRequest,
+    ProviderLoginPhase, ProviderLoginRequest, ProviderLogoutRequest, ProviderTestRequest,
+    SendMessageRequest,
     SetVaultKeyRequest, UiActionRequest,
 };
 use rune::{

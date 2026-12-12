@@ -437,6 +437,7 @@ pub enum UiCommand {
     DeleteVaultKey { key_name: String },
     LoadProviders,
     ProviderLogin { rail_id: String, action: ProviderLoginAction, session_id: Option<String>, auth_code: Option<String> },
+    ProviderLogout { rail_id: String },
     InstallProvider { rail_id: String, action: ProviderInstallAction },
     CancelProviderInstall { rail_id: String },
     LoadUiModelPrefs,
@@ -496,6 +497,7 @@ pub enum ClientEvent {
     ProvidersLoaded(Vec<ProviderCatalogEntry>),
     ProvidersFailed(String),
     ProviderLoginDone { rail_id: String, response: ProviderLoginResponse },
+    ProviderLogoutDone { rail_id: String, response: ProviderLogoutResponse },
     ProviderInstallProgress { rail_id: String, session_id: String, phase: ProviderInstallPhase, tail: String },
     ProviderInstallDone { rail_id: String, response: ProviderInstallResponse },
     /// Server header-model prefs load result: Some(prefs) on success

@@ -182,6 +182,7 @@ impl AppState {
             provider_test_results: HashMap::new(),
             provider_login_sessions: HashMap::new(),
             copied_login_code: None,
+            provider_logout_results: HashMap::new(),
             provider_install_jobs: HashMap::new(),
             provider_login_poll_at: HashMap::new(),
             provider_install_results: HashMap::new(),

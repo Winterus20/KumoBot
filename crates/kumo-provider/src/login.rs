@@ -25,8 +25,11 @@ const SESSION_TTL: Duration = Duration::from_secs(15 * 60);
 const READ_IDLE_FAIL: Duration = Duration::from_secs(90);
 
 mod copilot;
+mod logout;
 mod prompts;
 mod session;
+
+pub use logout::sign_out_provider;
 #[cfg(test)]
 mod tests;
 
