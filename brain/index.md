@@ -52,15 +52,15 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. **Oturum başında tam m
 <!-- BEGIN GENERATED:research -->
 - [research/README.md](research/README.md) — araştırma standardı ve kök docs/ köprüsü; tam harita ve docs listesi orada.
 Toplam 54 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
-- [Frontend İlham Siteleri — Kumo Rune Sentezi (2026-12-11)](research/2026-12-11-frontend-ilham-sentez.md)
-- [Görsel Rakip Karşılaştırması — Neden Rakipler Güzel, Bizimki Vasat Görünüyor (2…](research/2026-12-11-gorsel-rakip-karsilastirma.md)
-- [Component Adayları — Kısa Liste (2026-12-11)](research/2026-12-11-component-adaylari.md)
-- [OpenCode bağlantısı: ACP stdio mu, server/SDK mı? (2026-12-11)](research/2026-12-11-opencode-acp-vs-server.md)
-- [Component Adayları — A Grubu (2026-12-11)](research/2026-12-11-component-adaylari-a-grubu.md)
-- [Component Adayları — B Grubu (2026-12-11)](research/2026-12-11-component-adaylari-b-grubu.md)
 - [Kumo Rune yerel frontend denetimi — 2026-12-11](research/2026-12-11-yerel-frontend-audit.md)
+- [Frontend İlham Siteleri — Kumo Rune Sentezi (2026-12-11)](research/2026-12-11-frontend-ilham-sentez.md)
+- [OpenCode bağlantısı: ACP stdio mu, server/SDK mı? (2026-12-11)](research/2026-12-11-opencode-acp-vs-server.md)
+- [Görsel Rakip Karşılaştırması — Neden Rakipler Güzel, Bizimki Vasat Görünüyor (2…](research/2026-12-11-gorsel-rakip-karsilastirma.md)
 - [Frontend İlham — B Grubu (2026-12-11)](research/2026-12-11-frontend-ilham-b-grubu.md)
 - [Frontend İlhamı — A Grubu (2026-12-11)](research/2026-12-11-frontend-ilham-a-grubu.md)
+- [Component Adayları — Kısa Liste (2026-12-11)](research/2026-12-11-component-adaylari.md)
+- [Component Adayları — B Grubu (2026-12-11)](research/2026-12-11-component-adaylari-b-grubu.md)
+- [Component Adayları — A Grubu (2026-12-11)](research/2026-12-11-component-adaylari-a-grubu.md)
 - [Provider Model Kartı — Toplu Seçim ve Arama Planı](research/2026-12-11-provider-model-toplu-secim-arama-plani.md)
 <!-- END GENERATED:research -->
 
@@ -69,22 +69,22 @@ Toplam 54 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 167 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
-- **2026-12-12** — [2026-12-12 — UI akıcılık düzeltmesi (panel yayı, tekerlek eğrisi, poll işi)](log/2026-12-12-akicilik-duzeltmesi.md)
+Toplam 168 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-12** — [2026-12-12 — GitHub kapanışı (PR #25 merge + v0.1.0-pre-alpha.8)](log/2026-12-12-github-kapanis.md)
 - **2026-12-12** — [2026-12-12 — UI akıcılık hissi araştırması (panel + sohbet kaydırma)](log/2026-12-12-ui-akicilik-arastirmasi.md)
 - **2026-12-12** — [2026-12-12 — Kaydırma akıcılığı: önizleme önbelleği](log/2026-12-12-kaydirma-akisligi-onbellek.md)
-- **2026-12-11** — [2026-12-11 — ACP tam yüzey uygulaması (Faz 1-5, ekip işi)](log/2026-12-11-acp-tam-yuzey-uygulamasi.md)
-- **2026-12-11** — [2026-12-11 — İkon düğmesi standardı: araştırma + denetim + tamamlama](log/2026-12-11-ikon-dugmesi-standardı.md)
-- **2026-12-11** — [2026-12-11 — Ekleme (dosya yükleme) düğmesi hover belirginliği](log/2026-12-11-ekleme-hover.md)
-- **2026-12-11** — [2026-12-11 — Form alanları da tek kutu (plain input)](log/2026-12-11-form-alani-tek-kutu.md)
-- **2026-12-11** — [2026-12-11 — Bot arama alanı tek kutu](log/2026-12-11-bot-arama-alani.md)
-- **2026-12-11** — [2026-12-11 — Seçili bot vurgusu tüm botlarda silik yıkama](log/2026-12-11-secili-bot-siligi.md)
-- **2026-12-11** — [2026-12-11 — Ana bot kartı çizgileri yumuşatıldı](log/2026-12-11-ana-bot-cizgileri.md)
-- **2026-12-11** — [2026-12-11 — Avatar plakası kalktı](log/2026-12-11-avatar-plakasi-kalkti.md)
-- **2026-12-11** — [2026-12-11 — Ana bot tacı (sol panel, sol üst köşe)](log/2026-12-11-ana-bot-taci.md)
-- **2026-12-11** — [2026-12-11 — Sağ panel: kimlik bloğu + İş bölümleri (MausBot/Grok dili)](log/2026-12-11-sag-panel-kimlik.md)
-- **2026-12-11** — [2026-12-11 — Rail alt sırası, Sağlayıcılar Ayarlar içinde, ana bot kartı](log/2026-12-11-rail-alt-sira-saglayicilar.md)
+- **2026-12-12** — [2026-12-12 — UI akıcılık düzeltmesi (panel yayı, tekerlek eğrisi, poll işi)](log/2026-12-12-akicilik-duzeltmesi.md)
+- **2026-12-11** — [İkon butonlar + bot satırı sağ-tık temizleme menüsü (2026-12-11)](log/2026-12-11-ui-icons-context-menu.md)
+- **2026-12-11** — [2026-12-11 — Tool Card v3: sentetik çıktı kutuları gizlendi](log/2026-12-11-tool-card-v3.md)
+- **2026-12-11** — [2026-12-11 — Timeline görüntü düzeltmesi: sıralı segmentler](log/2026-12-11-tool-card-duzeltme.md)
+- **2026-12-11** — [2026-12-11 — Tool Call Card timeline'a uyarlandı](log/2026-12-11-tool-call-card.md)
+- **2026-12-11** — [Subagent entegrasyonları: kontur 3D + yeni bot görünümü (2026-12-11)](log/2026-12-11-subagent-integrations.md)
+- **2026-12-11** — [2026-12-11 — Sol panel tek ray (Grok/MausBot deseni)](log/2026-12-11-sol-panel-rail.md)
+- **2026-12-11** — [2026-12-11 — Sol panel kenardan sürüklenebilir genişletme](log/2026-12-11-sol-panel-genisletme.md)
 - **2026-12-11** — [2026-12-11 — Sohbet sekmesi kalktı; her bot kendi sohbeti](log/2026-12-11-sohbet-sekmesi-kalkti.md)
+- **2026-12-11** — [Sohbet ölçüsü 1080 geniş ölçü (2026-12-11)](log/2026-12-11-sohbet-olcusu-1080.md)
+- **2026-12-11** — [2026-12-11 — Seçili bot vurgusu tüm botlarda silik yıkama](log/2026-12-11-secili-bot-siligi.md)
+- **2026-12-11** — [2026-12-11 — Sağ panel: kimlik bloğu + İş bölümleri (MausBot/Grok dili)](log/2026-12-11-sag-panel-kimlik.md)
 <!-- END GENERATED:log -->
 
 ---
