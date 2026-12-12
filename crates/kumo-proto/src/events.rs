@@ -4,6 +4,7 @@ use ts_rs::TS;
 use crate::api::{MessageDto, ToolCallDto};
 use crate::approval::ApprovalRequest;
 use crate::bot::BotProfile;
+use crate::computer::ComputerSessionDto;
 use crate::plugin::{PluginLogEntry, PluginSummary};
 use crate::telemetry::TurnUsageDto;
 use crate::ui::UiPanel;
@@ -74,7 +75,7 @@ pub enum EventKind {
         approval: ApprovalRequest,
     },
     PluginReloaded {
-        plugin: PluginSummary,
+        plugin: Box<PluginSummary>,
     },
     PluginLog {
         entry: PluginLogEntry,
@@ -89,5 +90,10 @@ pub enum EventKind {
     },
     BotRosterUpdated {
         bots: Vec<BotProfile>,
+    },
+    /// Computer session transition (start/stop/takeover/hand-back/NoDriver/
+    /// Disconnected). Emitted only on transitions — frames are not events.
+    ComputerSessionChanged {
+        session: Box<ComputerSessionDto>,
     },
 }

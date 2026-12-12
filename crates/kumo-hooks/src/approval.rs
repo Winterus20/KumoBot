@@ -72,7 +72,9 @@ impl PluginManager {
                             .shared
                             .emit_persisted_event(
                                 None,
-                                &EventKind::PluginReloaded { plugin: summary },
+                                &EventKind::PluginReloaded {
+                                    plugin: Box::new(summary),
+                                },
                             )
                             .await;
                     }
@@ -237,7 +239,7 @@ impl PluginManager {
             .emit_persisted_event(
                 None,
                 &EventKind::PluginReloaded {
-                    plugin: summary.clone(),
+                    plugin: Box::new(summary.clone()),
                 },
             )
             .await;

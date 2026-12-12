@@ -315,7 +315,7 @@ impl PluginManager {
             .emit_persisted_event(
                 None,
                 &EventKind::PluginReloaded {
-                    plugin: summary.clone(),
+                    plugin: Box::new(summary.clone()),
                 },
             )
             .await;
@@ -342,7 +342,12 @@ impl PluginManager {
                 drop(records);
                 self.inner
                     .shared
-                    .emit_persisted_event(None, &EventKind::PluginReloaded { plugin: summary })
+                    .emit_persisted_event(
+                        None,
+                        &EventKind::PluginReloaded {
+                            plugin: Box::new(summary),
+                        },
+                    )
                     .await;
             }
             return;
@@ -387,7 +392,12 @@ impl PluginManager {
         drop(records);
         self.inner
             .shared
-            .emit_persisted_event(None, &EventKind::PluginReloaded { plugin: summary })
+            .emit_persisted_event(
+                None,
+                &EventKind::PluginReloaded {
+                    plugin: Box::new(summary),
+                },
+            )
             .await;
     }
 

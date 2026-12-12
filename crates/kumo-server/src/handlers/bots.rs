@@ -58,7 +58,31 @@ pub async fn update_bot(
         .update_bot(&id, req)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("bot '{id}' not found")))?;
-    spawn_browser_clone_ensure(&state, &updated);
+    if matches!(
+        updated.computer.mode,
+        ComputerMode::Off | ComputerMode::Browser
+    ) {
+        // Hard teardown (contract §1.6): switching the mode off — or into
+        // `Browser`, where the computer driver surface does not exist
+        // (`start` 409s there) — stops any live computer session
+        // synchronously, shim + daemon down. Without the `Browser` arm a
+        // session started in `Computer` mode would keep living (and keep
+        // being frameable) after the user left computer mode behind.
+        // The `computer-<8>` allowlist entry deliberately stays (the mode
+        // gate refuses calls while off/browser), so a later `start` in
+        // `Computer`/`Vm` needs no rewrite.
+        crate::computer::session::teardown_computer_session(
+            &state,
+            &updated.id,
+            updated.computer.mode,
+        )
+        .await;
+    }
+    if !matches!(updated.computer.mode, ComputerMode::Off) {
+        // `Browser` still drives the browser surface, so its clone ensure
+        // runs as before — after the computer teardown above.
+        spawn_browser_clone_ensure(&state, &updated);
+    }
     Ok(Json(updated))
 }
 
@@ -409,7 +433,7 @@ async fn revive_browser_clone(
 static BOT_CLONE_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     OnceLock::new();
 
-fn clone_lock_for(bot_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+pub(crate) fn clone_lock_for(bot_id: &str) -> Arc<tokio::sync::Mutex<()>> {
     let locks = BOT_CLONE_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
     let mut guard = locks
         .lock()
@@ -425,7 +449,7 @@ fn clone_lock_for(bot_id: &str) -> Arc<tokio::sync::Mutex<()>> {
 /// path is guessed here. An in-memory database (tests) has no file and thus
 /// no home; callers then skip filesystem-backed registration instead of
 /// inventing a fallback directory.
-async fn resolve_data_home(state: &AppState) -> Option<PathBuf> {
+pub(crate) async fn resolve_data_home(state: &AppState) -> Option<PathBuf> {
     let db_file = state
         .db
         .call(|conn| {
@@ -614,6 +638,14 @@ pub async fn delete_archived_bot(
 /// orphan keeps the deleted bot's browser alive, while the profile stays on
 /// disk so the same signed-in browser is reused if the bot is restored.
 async fn teardown_browser_clone(state: &AppState, bot_id: &str, remove_profile: bool) {
+    // Computer session first (contract §1.6): archive/delete stops the
+    // computer daemon + shim too, and the session record is forgotten so
+    // no per-bot state outlives the bot. The `computer/<bot_id>` directory
+    // (incl. `cua-driver-home`) follows the same archive/delete rule as
+    // the browser profile below.
+    crate::computer::session::teardown_computer_session(state, bot_id, ComputerMode::Off).await;
+    state.computer_sessions.forget(bot_id);
+
     // Serialize with the ensure pass: an in-flight ensure for this bot must
     // not re-register a clone after the teardown removed it, and a queued
     // ensure re-reads the bot under the lock (gone -> exits) so a deleted bot
@@ -868,6 +900,8 @@ mod browser_registration_tests {
             event_tx,
             started_at: Instant::now(),
             server_limits: ServerLimits::default(),
+            computer_control: None,
+            computer_sessions: crate::computer::ComputerSessionManager::new(None),
         };
         Harness { state, root }
     }

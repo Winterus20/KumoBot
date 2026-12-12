@@ -222,6 +222,8 @@ mod tests {
             event_tx,
             started_at: Instant::now(),
             server_limits: ServerLimits::default(),
+            computer_control: None,
+            computer_sessions: crate::computer::ComputerSessionManager::new(None),
         };
         TestState { state, temp_dir }
     }

@@ -1,0 +1,507 @@
+//! Computer-use session contract types (Phase C, slice C2).
+//!
+//! Runtime-only surface: session state, driver status, frame metadata and
+//! the takeover/target/stop request-response pairs. No frames or secrets
+//! travel in these DTOs — frame bytes come from the dedicated frame
+//! endpoint. Every field defaults individually, so payloads written before
+//! a field existed still deserialize (frozen-contract additive rule).
+
+use serde::{Deserialize, Serialize};
+use ts_rs::TS;
+
+use crate::bot::ComputerMode;
+
+/// Computer session state. The variant set mirrors the Rune label
+/// dictionary one-to-one (11 variants) so the UI never grows a second enum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ComputerSessionState {
+    /// Session not started (mode off, or daemon never started).
+    #[default]
+    Off,
+    /// `POST .../start` accepted a driver and is bringing the session up.
+    Starting,
+    /// Session is up; no turn is actively driving.
+    Ready,
+    /// A bot turn is actively driving the computer surface.
+    BotDriving,
+    /// The user holds control (takeover active).
+    UserDriving,
+    /// The user holds control and at least one bot call is parked.
+    BotWaiting,
+    /// The surface is blocked on a login the user must complete.
+    LoginPending,
+    /// A computer action is waiting on an approval decision.
+    ApprovalPending,
+    /// Session was explicitly stopped (restartable via `start`).
+    Stopped,
+    /// The driver stopped answering (written by the server on GET).
+    Disconnected,
+    /// No usable driver binary/daemon (see `driver.reason`).
+    NoDriver,
+}
+
+/// Who currently holds computer control. Exactly one holder at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ComputerControlHolder {
+    #[default]
+    Bot,
+    User,
+}
+
+/// Why the driver is unavailable. `UnsupportedVersion` (binary outside the
+/// accepted range) and `Incompatible` (binary fine, daemon contract
+/// mismatch) are distinct: the second can happen with a correct binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ComputerDriverUnavailableReason {
+    MissingBinary,
+    UnsupportedVersion,
+    UnsupportedPlatform,
+    Incompatible,
+    SpawnFailed,
+    HandshakeFailed,
+    NotStarted,
+}
+
+/// How the driver binary was resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ComputerDriverSource {
+    /// `KUMO_COMPUTER_DRIVER_BIN` override (operator-specified).
+    Env,
+    /// Pinned install under `<home>/tools/cua-driver`.
+    Pinned,
+    /// Found on `PATH` (identity unverified).
+    Path,
+}
+
+/// Resolved driver status shown to the user (never a fake "ready").
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ComputerDriverStatus {
+    #[serde(default)]
+    pub available: bool,
+    /// `None` when no binary was found at all.
+    #[serde(default)]
+    pub source: Option<ComputerDriverSource>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub binary_path: Option<String>,
+    /// `false` for PATH-resolved binaries (no runtime signature check).
+    #[serde(default)]
+    pub identity_verified: bool,
+    #[serde(default)]
+    pub reason: Option<ComputerDriverUnavailableReason>,
+    /// Single honest detail line for the UI.
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+/// Which surface a frame was captured from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ComputerFrameSource {
+    #[default]
+    Window,
+    Desktop,
+}
+
+/// Metadata for the most recent captured frame. Bytes travel separately
+/// (`GET .../computer/frame`); `seq` is the source of the
+/// `X-Kumo-Frame-Seq` header, `age_ms` is computed by the server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ComputerFrameInfo {
+    #[serde(default)]
+    pub source: ComputerFrameSource,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub mime: String,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub fingerprint: u64,
+    #[serde(default)]
+    pub seq: u64,
+    /// RFC3339 capture instant.
+    #[serde(default)]
+    pub captured_at: String,
+    #[serde(default)]
+    pub age_ms: u64,
+}
+
+/// Post-state classification of the last mutating driver action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ComputerControlOutcome {
+    Confirmed,
+    ObservedChanged,
+    /// The safe default: nothing was proven to have happened.
+    #[default]
+    Unverified,
+}
+
+/// Application kind of a bound target, from the driver's own `list_apps`
+/// output (`kind` field). `Uwp` targets are fail-closed for mutation
+/// (unmeasured AppContainer class).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ComputerAppKind {
+    Desktop,
+    Uwp,
+    #[default]
+    Unknown,
+}
+
+/// One bound (or candidate) window target.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ComputerTargetInfo {
+    #[serde(default)]
+    pub pid: u32,
+    #[serde(default)]
+    pub window_id: i64,
+    #[serde(default)]
+    pub app_name: Option<String>,
+    #[serde(default)]
+    pub app_kind: ComputerAppKind,
+    /// RFC3339 bind instant; re-bound when the window changes.
+    #[serde(default)]
+    pub bound_at: String,
+}
+
+/// The most recent mutating driver action and its classification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ComputerLastAction {
+    /// Model tool call id.
+    #[serde(default)]
+    pub action_id: String,
+    /// Raw driver tool name (`click`, `type_text`, ...).
+    #[serde(default)]
+    pub tool: String,
+    #[serde(default)]
+    pub outcome: ComputerControlOutcome,
+    /// Driver-reported `delivery.mode` (`background` | `foreground`).
+    #[serde(default)]
+    pub delivery: Option<String>,
+    /// RFC3339 instant.
+    #[serde(default)]
+    pub at: String,
+    /// One-line classification reason as shown to the model.
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+/// Full computer session snapshot for one bot. Carries no frame bytes and
+/// no secrets.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ComputerSessionDto {
+    #[serde(default)]
+    pub bot_id: String,
+    /// `computer-<8>` clone id for this bot.
+    #[serde(default)]
+    pub server_id: String,
+    #[serde(default)]
+    pub state: ComputerSessionState,
+    /// RFC3339 instant the current state was entered.
+    #[serde(default)]
+    pub state_since: String,
+    /// The bot's configured computer mode (visibility only).
+    #[serde(default)]
+    pub mode: ComputerMode,
+    #[serde(default)]
+    pub driver: ComputerDriverStatus,
+    /// Currently bound window, if any.
+    #[serde(default)]
+    pub target: Option<ComputerTargetInfo>,
+    /// Candidate windows (at most 5). Empty in the standard tier, where
+    /// discovery belongs to the driver.
+    #[serde(default)]
+    pub targets: Vec<ComputerTargetInfo>,
+    #[serde(default)]
+    pub holder: ComputerControlHolder,
+    /// RFC3339 instant the current holder took control.
+    #[serde(default)]
+    pub holder_since: Option<String>,
+    /// Parked bot calls while the user holds control (`> 0` explains
+    /// `BotWaiting`).
+    #[serde(default)]
+    pub parked_calls: u32,
+    /// Control was handed back and the first fresh read is still pending.
+    #[serde(default)]
+    pub needs_fresh_read: bool,
+    /// Reserved (frozen contract): no producer in this slice — the
+    /// server always sends `None` rather than inventing a turn id.
+    #[serde(default)]
+    pub paused_turn_id: Option<String>,
+    /// Most recent frame metadata; `None` means the UI draws no frame.
+    #[serde(default)]
+    pub frame: Option<ComputerFrameInfo>,
+    /// Milliseconds since the last successful driver call; `None` when no
+    /// call has succeeded yet (never fabricated).
+    #[serde(default)]
+    pub liveness_age_ms: Option<u64>,
+    #[serde(default)]
+    pub last_action: Option<ComputerLastAction>,
+    /// Driver session label, when the driver reported one. Reserved
+    /// (frozen contract): the driver reports no label in this slice, so
+    /// the server always sends the empty default.
+    #[serde(default)]
+    pub session_label: String,
+}
+
+/// Takeover toggle action (`Devral` / `Ajana geri ver`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ComputerTakeoverAction {
+    Take,
+    HandBack,
+}
+
+/// `POST /api/bots/{id}/computer/takeover` request. `request_id` is
+/// client-generated and is the replay key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ComputerTakeoverRequest {
+    pub action: ComputerTakeoverAction,
+    #[serde(default)]
+    pub request_id: String,
+}
+
+/// Takeover response: whether anything changed, whether this was a replay
+/// of an already-seen `request_id`, and the resulting session snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ComputerTakeoverResponse {
+    #[serde(default)]
+    pub applied: bool,
+    #[serde(default)]
+    pub replayed: bool,
+    #[serde(default)]
+    pub session: ComputerSessionDto,
+}
+
+/// `POST /api/bots/{id}/computer/stop` request.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ComputerStopRequest {
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// `POST /api/bots/{id}/computer/target` request: bind this window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ComputerTargetRequest {
+    #[serde(default)]
+    pub pid: u32,
+    #[serde(default)]
+    pub window_id: i64,
+}
+
+/// Stop response: whether anything stopped, whether a running bot turn was
+/// cancelled, and the resulting session snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ComputerStopResponse {
+    #[serde(default)]
+    pub stopped: bool,
+    #[serde(default)]
+    pub cancelled_turn: bool,
+    #[serde(default)]
+    pub session: ComputerSessionDto,
+}
+
+/// Bound candidate lists are capped so a misbehaving discovery source can
+/// never flood the DTO.
+pub const COMPUTER_TARGETS_MAX: usize = 5;
+
+/// Keep at most [`COMPUTER_TARGETS_MAX`] candidates, order preserved.
+pub fn bound_computer_targets(targets: Vec<ComputerTargetInfo>) -> Vec<ComputerTargetInfo> {
+    let mut targets = targets;
+    targets.truncate(COMPUTER_TARGETS_MAX);
+    targets
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proto_computer_session_defaults_parse_without_new_fields() {
+        // Empty object: every field defaults (additive contract).
+        let dto: ComputerSessionDto = serde_json::from_str("{}").unwrap();
+        assert_eq!(dto.state, ComputerSessionState::Off);
+        assert_eq!(dto.holder, ComputerControlHolder::Bot);
+        assert_eq!(dto.mode, ComputerMode::Off);
+        assert!(!dto.driver.available);
+        assert!(dto.target.is_none());
+        assert!(dto.targets.is_empty());
+        assert!(dto.frame.is_none());
+        assert!(dto.liveness_age_ms.is_none());
+
+        // Pre-field payload: only the identity fields present.
+        let dto: ComputerSessionDto =
+            serde_json::from_str(r#"{"bot_id":"bot_1","server_id":"computer-12345678"}"#).unwrap();
+        assert_eq!(dto.bot_id, "bot_1");
+        assert_eq!(dto.server_id, "computer-12345678");
+        assert_eq!(dto.state, ComputerSessionState::Off);
+
+        // Nested defaults ride along.
+        let driver: ComputerDriverStatus = serde_json::from_str("{}").unwrap();
+        assert!(!driver.available);
+        assert!(!driver.identity_verified);
+        let target: ComputerTargetInfo = serde_json::from_str("{}").unwrap();
+        assert_eq!(target.app_kind, ComputerAppKind::Unknown);
+        let frame: ComputerFrameInfo = serde_json::from_str("{}").unwrap();
+        assert_eq!(frame.source, ComputerFrameSource::Window);
+        assert_eq!(frame.seq, 0);
+    }
+
+    #[test]
+    fn session_state_variants_match_rune_labels() {
+        // The 11 wire names must stay identical to the Rune label
+        // dictionary (computer_labels.rs); the UI maps these names only.
+        let expected = [
+            "off",
+            "starting",
+            "ready",
+            "bot_driving",
+            "user_driving",
+            "bot_waiting",
+            "login_pending",
+            "approval_pending",
+            "stopped",
+            "disconnected",
+            "no_driver",
+        ];
+        let variants = [
+            ComputerSessionState::Off,
+            ComputerSessionState::Starting,
+            ComputerSessionState::Ready,
+            ComputerSessionState::BotDriving,
+            ComputerSessionState::UserDriving,
+            ComputerSessionState::BotWaiting,
+            ComputerSessionState::LoginPending,
+            ComputerSessionState::ApprovalPending,
+            ComputerSessionState::Stopped,
+            ComputerSessionState::Disconnected,
+            ComputerSessionState::NoDriver,
+        ];
+        assert_eq!(variants.len(), 11);
+        for (variant, name) in variants.iter().zip(expected) {
+            let wire = serde_json::to_value(variant).unwrap();
+            assert_eq!(wire.as_str().unwrap(), name);
+            let back: ComputerSessionState = serde_json::from_value(wire).unwrap();
+            assert_eq!(&back, variant);
+        }
+        assert_eq!(ComputerSessionState::default(), ComputerSessionState::Off);
+        assert_eq!(ComputerControlHolder::default(), ComputerControlHolder::Bot);
+        assert_eq!(ComputerAppKind::default(), ComputerAppKind::Unknown);
+        assert_eq!(ComputerFrameSource::default(), ComputerFrameSource::Window);
+    }
+
+    #[test]
+    fn computer_dto_roundtrips() {
+        let dto = ComputerSessionDto {
+            bot_id: "bot_1".into(),
+            server_id: "computer-12345678".into(),
+            state: ComputerSessionState::BotWaiting,
+            state_since: "2026-12-12T00:00:00Z".into(),
+            mode: ComputerMode::Computer,
+            driver: ComputerDriverStatus {
+                available: true,
+                source: Some(ComputerDriverSource::Pinned),
+                version: Some("0.73.7".into()),
+                binary_path: Some("C:/tools/cua-driver.exe".into()),
+                identity_verified: true,
+                reason: None,
+                detail: None,
+            },
+            target: Some(ComputerTargetInfo {
+                pid: 42,
+                window_id: 7,
+                app_name: Some("Notepad".into()),
+                app_kind: ComputerAppKind::Desktop,
+                bound_at: "2026-12-12T00:00:00Z".into(),
+            }),
+            targets: Vec::new(),
+            holder: ComputerControlHolder::User,
+            holder_since: Some("2026-12-12T00:00:00Z".into()),
+            parked_calls: 1,
+            needs_fresh_read: false,
+            paused_turn_id: None,
+            frame: Some(ComputerFrameInfo {
+                source: ComputerFrameSource::Window,
+                width: 800,
+                height: 600,
+                mime: "image/jpeg".into(),
+                bytes: 12345,
+                fingerprint: 99,
+                seq: 3,
+                captured_at: "2026-12-12T00:00:00Z".into(),
+                age_ms: 120,
+            }),
+            liveness_age_ms: Some(120),
+            last_action: Some(ComputerLastAction {
+                action_id: "call_1".into(),
+                tool: "click".into(),
+                outcome: ComputerControlOutcome::ObservedChanged,
+                delivery: Some("background".into()),
+                at: "2026-12-12T00:00:00Z".into(),
+                detail: None,
+            }),
+            session_label: "kumo".into(),
+        };
+        let json = serde_json::to_string(&dto).unwrap();
+        let back: ComputerSessionDto = serde_json::from_str(&json).unwrap();
+        assert_eq!(dto, back);
+    }
+
+    #[test]
+    fn targets_list_is_bounded() {
+        let many: Vec<ComputerTargetInfo> = (0..9)
+            .map(|i| ComputerTargetInfo {
+                pid: i,
+                window_id: i64::from(i),
+                ..Default::default()
+            })
+            .collect();
+        let bounded = bound_computer_targets(many);
+        assert_eq!(bounded.len(), COMPUTER_TARGETS_MAX);
+        assert_eq!(bounded[0].pid, 0);
+    }
+
+    #[test]
+    fn takeover_request_wire_shape() {
+        let req = ComputerTakeoverRequest {
+            action: ComputerTakeoverAction::HandBack,
+            request_id: "r1".into(),
+        };
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(json.contains(r#""action":"hand_back""#), "{json}");
+        let back: ComputerTakeoverRequest = serde_json::from_str(&json).unwrap();
+        assert_eq!(req, back);
+        // Missing request_id defaults to empty (handler rejects it as 400);
+        // the action itself is required.
+        let bare: ComputerTakeoverRequest = serde_json::from_str(r#"{"action":"take"}"#).unwrap();
+        assert!(bare.request_id.is_empty());
+        assert!(serde_json::from_str::<ComputerTakeoverRequest>(r#"{"request_id":"r2"}"#).is_err());
+    }
+}

@@ -1,0 +1,424 @@
+//! Computer session client (contract §3): session snapshot, start,
+//! takeover, stop, explicit target binding, and the frame byte path.
+//!
+//! The frame endpoint returns image bytes, not JSON: `get_computer_frame`
+//! reads the raw body plus the `X-Kumo-Frame-*` headers and never routes
+//! the payload through JSON decoding. A 204 (no frame yet) is a successful
+//! return with empty bytes and the driver reason in the headers; a 409
+//! (driver unavailable) becomes a `ClientError::Http` like every other
+//! API error, with the `{error}` body preserved as text.
+
+use std::time::Duration;
+
+use kumo_proto::{
+    ComputerSessionDto, ComputerStopRequest, ComputerStopResponse, ComputerTakeoverRequest,
+    ComputerTakeoverResponse, ComputerTargetRequest,
+};
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
+
+use super::{build_query, empty_object, enum_wire, json_body, DEFAULT_TIMEOUT};
+use crate::error::{extract_error_message, ApiError, ClientError};
+
+use super::KumoApiClient;
+
+/// Frame fetch timeout: below the 10 s default, above the server's 4 s
+/// driver capture budget.
+pub const FRAME_TIMEOUT: Duration = Duration::from_secs(8);
+/// `GET /api/bots/{id}/computer/frame` timeout (alias kept next to the
+/// frame methods for discoverability).
+pub const COMPUTER_FRAME_TIMEOUT: Duration = FRAME_TIMEOUT;
+
+/// Parsed `X-Kumo-Frame-*` / `X-Kumo-Driver-Reason` response headers.
+/// Missing headers parse to zero/empty (the 204 path carries only the age
+/// and reason).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FrameHeaders {
+    pub seq: u64,
+    pub captured_at: String,
+    pub age_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub fingerprint: u64,
+    pub driver_reason: Option<String>,
+}
+
+/// Which surface to photograph (`?target=window|desktop`, default window).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FrameQueryTarget {
+    #[default]
+    Window,
+    Desktop,
+}
+
+/// Frame query parameters.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FrameQuery {
+    pub target: FrameQueryTarget,
+}
+
+/// One frame response: HTTP status, parsed headers, and raw bytes (empty
+/// on 204).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ComputerFrameBytes {
+    pub status: u16,
+    pub headers: FrameHeaders,
+    pub bytes: Vec<u8>,
+}
+
+fn header_u64(get: &impl Fn(&str) -> Option<String>, name: &str) -> u64 {
+    get(name)
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn header_u32(get: &impl Fn(&str) -> Option<String>, name: &str) -> u32 {
+    get(name)
+        .and_then(|v| v.trim().parse::<u32>().ok())
+        .unwrap_or(0)
+}
+
+/// Build `FrameHeaders` from any header getter (native `HeaderMap::get`
+/// here; the wasm branch resolves the same names through its response
+/// headers). Pure, so both transports share one parser.
+pub(crate) fn headers_from_getter(get: impl Fn(&str) -> Option<String>) -> FrameHeaders {
+    FrameHeaders {
+        seq: header_u64(&get, "x-kumo-frame-seq"),
+        captured_at: get("x-kumo-frame-captured-at").unwrap_or_default(),
+        age_ms: header_u64(&get, "x-kumo-frame-age-ms"),
+        width: header_u32(&get, "x-kumo-frame-width"),
+        height: header_u32(&get, "x-kumo-frame-height"),
+        fingerprint: header_u64(&get, "x-kumo-frame-fingerprint"),
+        driver_reason: get("x-kumo-driver-reason").filter(|v| !v.is_empty()),
+    }
+}
+
+impl KumoApiClient {
+    /// `GET /api/bots/{id}/computer` — session snapshot.
+    pub async fn get_computer_session(
+        &self,
+        bot_id: &str,
+    ) -> Result<ComputerSessionDto, ClientError> {
+        self.request(
+            Method::GET,
+            &Self::bot_path(bot_id, "/computer"),
+            None,
+            DEFAULT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// `POST /api/bots/{id}/computer/start` — the only call that may spawn
+    /// a driver daemon. Idempotent on the server.
+    pub async fn start_computer_session(
+        &self,
+        bot_id: &str,
+    ) -> Result<ComputerSessionDto, ClientError> {
+        self.request(
+            Method::POST,
+            &Self::bot_path(bot_id, "/computer/start"),
+            Some(&empty_object()),
+            DEFAULT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// `POST /api/bots/{id}/computer/takeover` — Devral / Ajana geri ver.
+    /// The response carries the resulting `.session` snapshot.
+    pub async fn takeover_computer(
+        &self,
+        bot_id: &str,
+        request: &ComputerTakeoverRequest,
+    ) -> Result<ComputerTakeoverResponse, ClientError> {
+        self.request(
+            Method::POST,
+            &Self::bot_path(bot_id, "/computer/takeover"),
+            Some(&json_body(request)?),
+            DEFAULT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// `POST /api/bots/{id}/computer/stop` — stop the session (and cancel
+    /// the running turn). The response carries the resulting `.session`.
+    pub async fn stop_computer_session(
+        &self,
+        bot_id: &str,
+        request: &ComputerStopRequest,
+    ) -> Result<ComputerStopResponse, ClientError> {
+        self.request(
+            Method::POST,
+            &Self::bot_path(bot_id, "/computer/stop"),
+            Some(&json_body(request)?),
+            DEFAULT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// `POST /api/bots/{id}/computer/target` — bind an explicit window.
+    pub async fn set_computer_target(
+        &self,
+        bot_id: &str,
+        request: &ComputerTargetRequest,
+    ) -> Result<ComputerSessionDto, ClientError> {
+        self.request(
+            Method::POST,
+            &Self::bot_path(bot_id, "/computer/target"),
+            Some(&json_body(request)?),
+            DEFAULT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// `GET /api/bots/{id}/computer/frame?target=...` — raw frame bytes.
+    ///
+    /// Native and wasm share this code path on purpose: the wasm reqwest
+    /// backend is fetch-based, so `Response::bytes()` reads the body via
+    /// `array_buffer()` and `headers()` resolves the same
+    /// `X-Kumo-Frame-*` names — one `ComputerFrameBytes` result either way
+    /// (contract §3 byte path).
+    pub async fn get_computer_frame(
+        &self,
+        bot_id: &str,
+        query: &FrameQuery,
+    ) -> Result<ComputerFrameBytes, ClientError> {
+        let target = enum_wire(&query.target);
+        let path = format!(
+            "{}{}",
+            Self::bot_path(bot_id, "/computer/frame"),
+            build_query(&[("target".to_string(), target)])
+        );
+        let response = self
+            .http
+            .get(self.build_url(&path))
+            .timeout(FRAME_TIMEOUT)
+            .send()
+            .await?;
+        let status = response.status().as_u16();
+        let status_text = response
+            .status()
+            .canonical_reason()
+            .unwrap_or_default()
+            .to_string();
+        let headers = headers_from_getter(|name| {
+            response
+                .headers()
+                .get(name)
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string)
+        });
+
+        // 204: no frame yet — headers only, empty bytes (body unread).
+        if status == 204 {
+            return Ok(ComputerFrameBytes {
+                status,
+                headers,
+                bytes: Vec::new(),
+            });
+        }
+
+        let bytes = response.bytes().await?.to_vec();
+        if !(200..300).contains(&status) {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            return Err(ClientError::Http(ApiError::new(
+                status,
+                extract_error_message(status, &status_text, &text),
+                text,
+            )));
+        }
+        Ok(ComputerFrameBytes {
+            status,
+            headers,
+            bytes,
+        })
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Serves exactly one canned raw HTTP response (arbitrary headers and
+    /// binary body) and captures the request line.
+    async fn serve_raw_once(
+        status_line: &str,
+        extra_headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> (String, Arc<Mutex<String>>, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let captured = Arc::new(Mutex::new(String::new()));
+        let captured_writer = Arc::clone(&captured);
+        let status_line = status_line.to_string();
+        let mut head = format!(
+            "HTTP/1.1 {status_line}\r\ncontent-length: {}\r\nconnection: close\r\n",
+            body.len()
+        );
+        for (name, value) in extra_headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
+        }
+        head.push_str("\r\n");
+        let mut response = head.into_bytes();
+        response.extend_from_slice(body);
+        let handle = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match stream.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if String::from_utf8_lossy(&buf).contains("\r\n\r\n") {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Ok(mut slot) = captured_writer.lock() {
+                    *slot = String::from_utf8_lossy(&buf).to_string();
+                }
+                let _ = stream.write_all(&response).await;
+                let _ = stream.shutdown().await;
+            }
+        });
+        (format!("http://127.0.0.1:{port}"), captured, handle)
+    }
+
+    fn request_line(captured: &Arc<Mutex<String>>) -> String {
+        captured
+            .lock()
+            .unwrap()
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn client_frame_fetch_returns_bytes() {
+        let png = [0x89u8, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3];
+        let (base, captured, handle) = serve_raw_once(
+            "200 OK",
+            &[
+                ("content-type", "image/jpeg"),
+                ("x-kumo-frame-seq", "7"),
+                ("x-kumo-frame-captured-at", "2026-12-12T00:00:00Z"),
+                ("x-kumo-frame-age-ms", "42"),
+                ("x-kumo-frame-width", "960"),
+                ("x-kumo-frame-height", "540"),
+                ("x-kumo-frame-fingerprint", "123456789"),
+                ("cache-control", "no-store"),
+            ],
+            &png,
+        )
+        .await;
+        let client = KumoApiClient::new(&base);
+        let frame = client
+            .get_computer_frame("bot_1", &FrameQuery::default())
+            .await
+            .unwrap();
+        handle.await.unwrap();
+        assert_eq!(
+            request_line(&captured),
+            "GET /api/bots/bot_1/computer/frame?target=window HTTP/1.1"
+        );
+        assert_eq!(frame.status, 200);
+        assert_eq!(frame.bytes, png, "raw bytes, never JSON-decoded");
+        assert_eq!(frame.headers.seq, 7);
+        assert_eq!(frame.headers.age_ms, 42);
+        assert_eq!(frame.headers.width, 960);
+        assert_eq!(frame.headers.height, 540);
+        assert_eq!(frame.headers.fingerprint, 123456789);
+        assert_eq!(frame.headers.captured_at, "2026-12-12T00:00:00Z");
+        assert_eq!(frame.headers.driver_reason, None);
+    }
+
+    #[tokio::test]
+    async fn client_frame_fetch_204_has_reason_and_no_bytes() {
+        let (base, _captured, handle) = serve_raw_once(
+            "204 No Content",
+            &[
+                ("x-kumo-frame-age-ms", "1500"),
+                ("x-kumo-driver-reason", "no bound window"),
+            ],
+            &[],
+        )
+        .await;
+        let client = KumoApiClient::new(&base);
+        let frame = client
+            .get_computer_frame(
+                "bot_1",
+                &FrameQuery {
+                    target: FrameQueryTarget::Desktop,
+                },
+            )
+            .await
+            .unwrap();
+        handle.await.unwrap();
+        assert_eq!(frame.status, 204);
+        assert!(frame.bytes.is_empty());
+        assert_eq!(frame.headers.age_ms, 1500);
+        assert_eq!(
+            frame.headers.driver_reason.as_deref(),
+            Some("no bound window")
+        );
+        assert_eq!(frame.headers.seq, 0);
+    }
+
+    #[tokio::test]
+    async fn client_frame_409_maps_to_http_error() {
+        let (base, _captured, handle) = serve_raw_once(
+            "409 Conflict",
+            &[("content-type", "application/json")],
+            br#"{"error":"driver unavailable: missing_binary"}"#,
+        )
+        .await;
+        let client = KumoApiClient::new(&base);
+        let err = client
+            .get_computer_frame("bot_1", &FrameQuery::default())
+            .await
+            .unwrap_err();
+        handle.await.unwrap();
+        match err {
+            ClientError::Http(api_err) => {
+                assert_eq!(api_err.status, 409);
+                assert_eq!(api_err.message, "driver unavailable: missing_binary");
+            }
+            other => panic!("expected Http error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn frame_client_bytes_native_and_wasm() {
+        // Native: bytes() + headers() (exercised end-to-end above). Wasm:
+        // the same reqwest surface over the fetch backend (bytes() reads
+        // via array_buffer), so both targets return ComputerFrameBytes;
+        // the pure header parser is shared and pinned here.
+        let table = [
+            ("x-kumo-frame-seq", "9"),
+            ("x-kumo-frame-age-ms", "12"),
+            ("x-kumo-frame-width", "640"),
+            ("x-kumo-frame-height", "480"),
+            ("x-kumo-frame-fingerprint", "77"),
+            ("x-kumo-driver-reason", "timeout"),
+        ];
+        let headers = headers_from_getter(|name| {
+            table
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.to_string())
+        });
+        assert_eq!(headers.seq, 9);
+        assert_eq!(headers.width, 640);
+        assert_eq!(headers.driver_reason.as_deref(), Some("timeout"));
+        // Unknown/garbage values degrade to zero, never panic.
+        let empty = headers_from_getter(|_| Some("garbage".to_string()));
+        assert_eq!(empty.seq, 0);
+        assert_eq!(FRAME_TIMEOUT, Duration::from_secs(8));
+    }
+}

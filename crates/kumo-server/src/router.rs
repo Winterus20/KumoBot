@@ -63,6 +63,27 @@ pub(crate) fn build_router_with_static_dir(
         .route("/uploads", post(handlers::upload_attachment))
         .route("/bots/{id}/cancel", post(handlers::cancel_bot))
         .route("/bots/{id}/clear", post(handlers::clear_bot))
+        .route("/bots/{id}/computer", get(handlers::get_computer_session))
+        .route(
+            "/bots/{id}/computer/start",
+            post(handlers::start_computer_session),
+        )
+        .route(
+            "/bots/{id}/computer/takeover",
+            post(handlers::computer_takeover),
+        )
+        .route(
+            "/bots/{id}/computer/stop",
+            post(handlers::stop_computer_session),
+        )
+        .route(
+            "/bots/{id}/computer/frame",
+            get(handlers::get_computer_frame),
+        )
+        .route(
+            "/bots/{id}/computer/target",
+            post(handlers::set_computer_target),
+        )
         .route("/events", get(handlers::list_events))
         .route("/approvals", get(handlers::list_approvals))
         .route("/approvals/{id}/decide", post(handlers::decide_approval))

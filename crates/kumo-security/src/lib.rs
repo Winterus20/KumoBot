@@ -1,11 +1,16 @@
 //! Encrypted secret vault and idempotent approval gate.
 
 mod approval;
+pub mod computer_control;
 mod vault;
 
 pub use approval::{
     pattern_matches, policy_candidate, ApprovalDecisionOutcome, ApprovalGate, PolicyEvidence,
     ToolPolicyIdentity,
+};
+pub use computer_control::{
+    classify_form_target, Clearance, ComputerControl, ElementMeta, Observation, Sensitivity,
+    TakeoverChange,
 };
 use thiserror::Error;
 pub use vault::Vault;

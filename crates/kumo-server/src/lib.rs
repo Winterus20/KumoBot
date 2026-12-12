@@ -4,6 +4,7 @@
 //! stays off by default (plan 11 §3.5) and is re-enabled opt-in by setting
 //! the `KUMO_UI_DIR` environment variable (see [`UI_DIR_ENV_VAR`]).
 
+mod computer;
 mod handlers;
 mod middleware;
 mod router;
@@ -16,6 +17,7 @@ mod tests;
 
 pub use handlers::cleanup_unbound_uploads;
 
+pub use computer::{sweep_computer_sessions, ComputerSessionManager, ComputerSweepReport};
 pub use handlers::{
     sweep_browser_clones, ApiError, BrowserCloneSweep, CancelBotResponse, DeleteVaultKeyResponse,
 };

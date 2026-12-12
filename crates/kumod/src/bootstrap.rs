@@ -188,6 +188,18 @@ pub async fn bootstrap_state(
     let mut server_limits = opts.server_limits();
     server_limits.allowed_origins = opts.allowed_origins();
 
+    // Computer control: ONE lock instance shared by the server state, the
+    // session manager, and the agent gate's adapter (contract §4.2 — two
+    // instances would make park/epoch meaningless).
+    let computer_control = Arc::new(kumo_security::ComputerControl::new());
+    let computer_sessions =
+        kumo_server::ComputerSessionManager::new(Some(computer_control.clone()));
+    let shared_computer_control = Arc::new(kumo_agent::computer_gate::SharedComputerControl::new(
+        computer_control.clone(),
+    ));
+    computer_sessions.set_shared_control(Arc::clone(&shared_computer_control));
+    agent_loop.set_computer_control(shared_computer_control);
+
     let state = AppState {
         db,
         vault: vault.clone(),
@@ -206,6 +218,8 @@ pub async fn bootstrap_state(
         event_tx,
         started_at: Instant::now(),
         server_limits,
+        computer_control: Some(computer_control),
+        computer_sessions,
     };
 
     let swept = kumo_server::cleanup_unbound_uploads(&state).await;
@@ -220,6 +234,22 @@ pub async fn bootstrap_state(
     // listener must not wait on a roster of 30 s handshakes, and any failure
     // inside the sweep is a WARN that can never take the daemon down (the
     // returned state is already complete and independent of this task).
+    // Computer boot sweep (contract §1.6): resets in-memory sessions to
+    // Off and warns about orphan daemons. It starts/stops no process while
+    // the O-6 gate is closed, so it is safe to run in the background too.
+    let computer_sweep_state = state.clone();
+    tokio::spawn(async move {
+        let report = kumo_server::sweep_computer_sessions(computer_sweep_state).await;
+        if report.sessions_reset > 0 || report.orphans_warned > 0 {
+            info!(
+                sessions_reset = report.sessions_reset,
+                orphans_warned = report.orphans_warned,
+                orphan_stop_attempted = report.orphan_stop_attempted,
+                "computer session boot sweep finished"
+            );
+        }
+    });
+
     let sweep_state = state.clone();
     tokio::spawn(async move {
         let report = kumo_server::sweep_browser_clones(sweep_state).await;

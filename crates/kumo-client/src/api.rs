@@ -19,6 +19,7 @@ use crate::error::{extract_error_message, ApiError, ClientError};
 
 mod admin;
 mod bots;
+mod computer;
 mod memory_events;
 mod plugins;
 mod policies;
@@ -40,6 +41,11 @@ pub const PROVIDER_TEST_TIMEOUT: Duration = Duration::from_secs(25);
 pub const PROVIDER_LOGIN_TIMEOUT: Duration = Duration::from_secs(120);
 /// `POST /api/providers/install` timeout (daemon bounds installs at 150 s).
 pub const PROVIDER_INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
+
+pub use computer::{
+    ComputerFrameBytes, FrameHeaders, FrameQuery, FrameQueryTarget, COMPUTER_FRAME_TIMEOUT,
+    FRAME_TIMEOUT,
+};
 
 /// Response of `POST /api/bots/{id}/cancel` (api.ts `CancelBotResponse`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

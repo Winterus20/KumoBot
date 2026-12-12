@@ -121,6 +121,7 @@ async fn setup_test_app_with_limits(server_limits: ServerLimits) -> TestHarness 
         )])),
     );
 
+    let computer_control = Arc::new(kumo_security::ComputerControl::new());
     let state = AppState {
         db,
         vault: vault.clone(),
@@ -137,6 +138,8 @@ async fn setup_test_app_with_limits(server_limits: ServerLimits) -> TestHarness 
         event_tx,
         started_at: Instant::now(),
         server_limits,
+        computer_control: Some(computer_control.clone()),
+        computer_sessions: ComputerSessionManager::new(Some(computer_control)),
     };
     // Exercise the API-only variant explicitly so existing tests
     // (including the non-API 404 case) are independent of any ambient
@@ -522,4 +525,435 @@ async fn bot_delete_archive_complete_and_primary_guard_routes_work() {
     let bots: Vec<BotProfile> = read_json(resp).await;
     assert!(!bots.iter().any(|b| b.id == worker.id));
     assert!(bots.iter().any(|b| b.id == primary.id));
+}
+
+// ---------------------------------------------------------------------------
+// Computer session routes (contract §10.2)
+// ---------------------------------------------------------------------------
+
+/// RAII guard for `KUMO_COMPUTER_DRIVER_BIN`: points the driver resolver
+/// at a nonexistent absolute path (authoritative override -> MissingBinary)
+/// and restores the prior value on drop.
+struct DriverBinGuard {
+    prior: Option<std::ffi::OsString>,
+}
+
+impl DriverBinGuard {
+    fn set_to_nonexistent() -> Self {
+        let prior = std::env::var_os(kumo_mcp::computer_registration::COMPUTER_DRIVER_BIN_ENV);
+        let bogus = std::env::temp_dir().join("kumo-no-such-cua-driver.exe");
+        std::env::set_var(
+            kumo_mcp::computer_registration::COMPUTER_DRIVER_BIN_ENV,
+            bogus.as_os_str(),
+        );
+        Self { prior }
+    }
+}
+
+impl Drop for DriverBinGuard {
+    fn drop(&mut self) {
+        match &self.prior {
+            Some(value) => std::env::set_var(
+                kumo_mcp::computer_registration::COMPUTER_DRIVER_BIN_ENV,
+                value,
+            ),
+            None => std::env::remove_var(kumo_mcp::computer_registration::COMPUTER_DRIVER_BIN_ENV),
+        }
+    }
+}
+
+async fn create_computer_bot(h: &TestHarness, name: &str) -> BotProfile {
+    let req = CreateBotRequest {
+        computer: Some(kumo_proto::ComputerConfig {
+            mode: kumo_proto::ComputerMode::Computer,
+            ..Default::default()
+        }),
+        name: name.to_string(),
+        role: Some(BotRole::Worker),
+        provider: ProviderKind::OpenAiCompat,
+        model: "test-v1".to_string(),
+        base_url: None,
+        provider_config: None,
+        system_prompt: "test bot".to_string(),
+        is_primary: Some(false),
+        enabled_plugins: Some(Vec::new()),
+        max_delegation_depth: Some(2),
+        appearance: None,
+    };
+    let resp = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/bots")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&req).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+    read_json(resp).await
+}
+
+async fn post_json(
+    h: &TestHarness,
+    uri: String,
+    body: serde_json::Value,
+) -> axum::response::Response {
+    h.router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(uri)
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&body).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn unknown_bot_is_404_on_every_route() {
+    let h = setup_test_app().await;
+    let base = "/api/bots/no_such_bot/computer";
+    let cases: Vec<(&str, Method, String, serde_json::Value)> = vec![
+        ("get", Method::GET, base.to_string(), json!(null)),
+        ("start", Method::POST, format!("{base}/start"), json!({})),
+        (
+            "takeover",
+            Method::POST,
+            format!("{base}/takeover"),
+            json!({"action": "take", "request_id": "r1"}),
+        ),
+        ("stop", Method::POST, format!("{base}/stop"), json!({})),
+        (
+            "target",
+            Method::POST,
+            format!("{base}/target"),
+            json!({"pid": 1, "window_id": 2}),
+        ),
+    ];
+    for (label, method, uri, body) in cases {
+        let mut builder = Request::builder().method(method).uri(uri);
+        let payload = if body.is_null() {
+            Body::empty()
+        } else {
+            builder = builder.header("content-type", "application/json");
+            Body::from(serde_json::to_vec(&body).unwrap())
+        };
+        let resp = h
+            .router
+            .clone()
+            .oneshot(builder.body(payload).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND, "{label} must 404");
+    }
+    let resp = get_with_router(
+        &h.router,
+        "/api/bots/no_such_bot/computer/frame?target=window",
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND, "frame must 404");
+}
+
+#[tokio::test]
+async fn start_with_mode_off_is_409() {
+    let h = setup_test_app().await;
+    let resp = get_with_router(&h.router, "/api/bots").await;
+    let bots: Vec<BotProfile> = read_json(resp).await;
+    let primary = &bots[0];
+    assert_eq!(primary.computer.mode, kumo_proto::ComputerMode::Off);
+
+    let resp = post_json(
+        &h,
+        format!("/api/bots/{}/computer/start", primary.id),
+        json!({}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let text = body_text(resp).await;
+    assert!(
+        text.contains("off"),
+        "body must say the mode is off: {text}"
+    );
+}
+
+#[tokio::test]
+async fn start_without_driver_is_409_and_get_reports_reason() {
+    let _guard = DriverBinGuard::set_to_nonexistent();
+    let h = setup_test_app().await;
+    let bot = create_computer_bot(&h, "No Driver Bot").await;
+
+    let resp = post_json(
+        &h,
+        format!("/api/bots/{}/computer/start", bot.id),
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        resp.status(),
+        StatusCode::CONFLICT,
+        "missing driver must 409"
+    );
+    let text = body_text(resp).await;
+    assert!(text.contains("driver unavailable"), "{text}");
+
+    let resp = get_with_router(&h.router, &format!("/api/bots/{}/computer", bot.id)).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let dto: kumo_proto::ComputerSessionDto = read_json(resp).await;
+    assert_eq!(dto.state, kumo_proto::ComputerSessionState::NoDriver);
+    assert!(!dto.driver.available);
+    assert_eq!(
+        dto.driver.reason,
+        Some(kumo_proto::ComputerDriverUnavailableReason::MissingBinary)
+    );
+}
+
+#[tokio::test]
+async fn stop_is_idempotent() {
+    let h = setup_test_app().await;
+    let resp = get_with_router(&h.router, "/api/bots").await;
+    let bots: Vec<BotProfile> = read_json(resp).await;
+    let primary = &bots[0];
+
+    for attempt in 1..=2 {
+        let resp = post_json(
+            &h,
+            format!("/api/bots/{}/computer/stop", primary.id),
+            json!({}),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "attempt {attempt}");
+        let resp_body: kumo_proto::ComputerStopResponse = read_json(resp).await;
+        assert!(!resp_body.stopped, "attempt {attempt}: nothing was running");
+        assert!(!resp_body.cancelled_turn, "attempt {attempt}");
+    }
+}
+
+#[tokio::test]
+async fn stop_cancels_running_turn() {
+    let h = setup_test_app().await;
+    let bot = create_computer_bot(&h, "Busy Bot").await;
+
+    // A shell_exec tool call parks the turn in the approval wait (300 s
+    // default), which makes "turn active" deterministic to observe.
+    h.state.agent_loop.register_provider(
+        &bot.id,
+        Arc::new(MockProvider::from_turns(vec![MockTurn::tool_call(
+            "call_1",
+            "shell_exec",
+            json!({"command": "echo hi"}),
+        )])),
+    );
+    let send = SendMessageRequest {
+        content: "run it".into(),
+        attachment_ids: Vec::new(),
+    };
+    let resp = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("/api/bots/{}/messages", bot.id))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&send).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let mut active = false;
+    for _ in 0..100 {
+        if h.state.agent_loop.is_turn_active(&bot.id) {
+            active = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(active, "turn must be parked/active before stop");
+
+    let resp = post_json(&h, format!("/api/bots/{}/computer/stop", bot.id), json!({})).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: kumo_proto::ComputerStopResponse = read_json(resp).await;
+    assert!(body.cancelled_turn, "stop must cancel the running turn");
+}
+
+#[tokio::test]
+async fn frame_without_session_is_204_with_age() {
+    let h = setup_test_app().await;
+    let resp = get_with_router(&h.router, "/api/bots").await;
+    let bots: Vec<BotProfile> = read_json(resp).await;
+    let primary = &bots[0];
+
+    let resp = get_with_router(
+        &h.router,
+        &format!("/api/bots/{}/computer/frame?target=window", primary.id),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    assert!(
+        resp.headers().contains_key("x-kumo-frame-age-ms"),
+        "204 must carry the last-frame age header"
+    );
+    assert!(resp.headers().contains_key("x-kumo-driver-reason"));
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024).await.unwrap();
+    assert!(bytes.is_empty(), "204 body must be empty");
+}
+
+#[tokio::test]
+async fn mode_off_patch_tears_down_session() {
+    let _guard = DriverBinGuard::set_to_nonexistent();
+    let h = setup_test_app().await;
+    let bot = create_computer_bot(&h, "Toggle Bot").await;
+
+    // Start fails (no driver) and lands the session on NoDriver.
+    let resp = post_json(
+        &h,
+        format!("/api/bots/{}/computer/start", bot.id),
+        json!({}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let resp = get_with_router(&h.router, &format!("/api/bots/{}/computer", bot.id)).await;
+    let dto: kumo_proto::ComputerSessionDto = read_json(resp).await;
+    assert_eq!(dto.state, kumo_proto::ComputerSessionState::NoDriver);
+
+    // PATCH mode Off -> synchronous teardown -> state Off (not NoDriver).
+    let resp = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/bots/{}", bot.id))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({"computer": {"mode": "off"}})).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let updated: BotProfile = read_json(resp).await;
+    assert_eq!(updated.computer.mode, kumo_proto::ComputerMode::Off);
+
+    let resp = get_with_router(&h.router, &format!("/api/bots/{}/computer", bot.id)).await;
+    let dto: kumo_proto::ComputerSessionDto = read_json(resp).await;
+    assert_eq!(dto.state, kumo_proto::ComputerSessionState::Off);
+
+    // And start is refused again while the mode is off.
+    let resp = post_json(
+        &h,
+        format!("/api/bots/{}/computer/start", bot.id),
+        json!({}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let text = body_text(resp).await;
+    assert!(text.contains("off"), "{text}");
+}
+
+#[tokio::test]
+async fn mode_browser_patch_tears_down_session_and_start_is_409() {
+    // ORTA #2: PATCH Computer -> Browser must tear the computer session
+    // down like Off does; a live session must not keep living in a mode
+    // where the driver surface does not exist.
+    let _guard = DriverBinGuard::set_to_nonexistent();
+    let h = setup_test_app().await;
+    let bot = create_computer_bot(&h, "Browser Toggle Bot").await;
+
+    // Land the session on NoDriver first (failed start, no driver binary).
+    let resp = post_json(
+        &h,
+        format!("/api/bots/{}/computer/start", bot.id),
+        json!({}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let resp = get_with_router(&h.router, &format!("/api/bots/{}/computer", bot.id)).await;
+    let dto: kumo_proto::ComputerSessionDto = read_json(resp).await;
+    assert_eq!(dto.state, kumo_proto::ComputerSessionState::NoDriver);
+
+    // PATCH mode Browser -> synchronous computer teardown -> state Off.
+    let resp = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PATCH)
+                .uri(format!("/api/bots/{}", bot.id))
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({"computer": {"mode": "browser"}})).unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let updated: BotProfile = read_json(resp).await;
+    assert_eq!(updated.computer.mode, kumo_proto::ComputerMode::Browser);
+
+    let resp = get_with_router(&h.router, &format!("/api/bots/{}/computer", bot.id)).await;
+    let dto: kumo_proto::ComputerSessionDto = read_json(resp).await;
+    assert_eq!(
+        dto.state,
+        kumo_proto::ComputerSessionState::Off,
+        "Browser switch must not leave a live/NoDriver computer session behind"
+    );
+
+    // Start is refused in Browser mode (real HTTP start path).
+    let resp = post_json(
+        &h,
+        format!("/api/bots/{}/computer/start", bot.id),
+        json!({}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+    let text = body_text(resp).await;
+    assert!(text.contains("browser"), "{text}");
+}
+
+#[tokio::test]
+async fn stop_preserves_no_driver_state() {
+    // Small fix: an explicit stop on a NoDriver session reports
+    // `stopped: false` and must not overwrite the NoDriver verdict
+    // (which carries the unavailable reason) with `Stopped`.
+    let _guard = DriverBinGuard::set_to_nonexistent();
+    let h = setup_test_app().await;
+    let bot = create_computer_bot(&h, "NoDriver Stop Bot").await;
+
+    let resp = post_json(
+        &h,
+        format!("/api/bots/{}/computer/start", bot.id),
+        json!({}),
+    )
+    .await;
+    assert_eq!(resp.status(), StatusCode::CONFLICT);
+
+    let resp = post_json(&h, format!("/api/bots/{}/computer/stop", bot.id), json!({})).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body: kumo_proto::ComputerStopResponse = read_json(resp).await;
+    assert!(!body.stopped, "nothing was running");
+    assert_eq!(
+        body.session.state,
+        kumo_proto::ComputerSessionState::NoDriver,
+        "stop must not erase the NoDriver reason"
+    );
+
+    let resp = get_with_router(&h.router, &format!("/api/bots/{}/computer", bot.id)).await;
+    let dto: kumo_proto::ComputerSessionDto = read_json(resp).await;
+    assert_eq!(dto.state, kumo_proto::ComputerSessionState::NoDriver);
+    assert_eq!(
+        dto.driver.reason,
+        Some(kumo_proto::ComputerDriverUnavailableReason::MissingBinary)
+    );
 }

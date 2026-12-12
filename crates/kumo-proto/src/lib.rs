@@ -1,6 +1,7 @@
 pub mod api;
 pub mod approval;
 pub mod bot;
+pub mod computer;
 pub mod events;
 pub mod hooks;
 pub mod mcp;
@@ -11,6 +12,7 @@ pub mod ui;
 pub use api::*;
 pub use approval::*;
 pub use bot::*;
+pub use computer::*;
 pub use events::*;
 pub use hooks::*;
 pub use mcp::*;
@@ -118,6 +120,25 @@ mod tests {
         EventEnvelope::export_all(&cfg).unwrap();
         EventKind::export_all(&cfg).unwrap();
 
+        ComputerSessionState::export_all(&cfg).unwrap();
+        ComputerControlHolder::export_all(&cfg).unwrap();
+        ComputerDriverUnavailableReason::export_all(&cfg).unwrap();
+        ComputerDriverSource::export_all(&cfg).unwrap();
+        ComputerDriverStatus::export_all(&cfg).unwrap();
+        ComputerFrameSource::export_all(&cfg).unwrap();
+        ComputerFrameInfo::export_all(&cfg).unwrap();
+        ComputerControlOutcome::export_all(&cfg).unwrap();
+        ComputerAppKind::export_all(&cfg).unwrap();
+        ComputerTargetInfo::export_all(&cfg).unwrap();
+        ComputerLastAction::export_all(&cfg).unwrap();
+        ComputerSessionDto::export_all(&cfg).unwrap();
+        ComputerTakeoverAction::export_all(&cfg).unwrap();
+        ComputerTakeoverRequest::export_all(&cfg).unwrap();
+        ComputerTakeoverResponse::export_all(&cfg).unwrap();
+        ComputerStopRequest::export_all(&cfg).unwrap();
+        ComputerTargetRequest::export_all(&cfg).unwrap();
+        ComputerStopResponse::export_all(&cfg).unwrap();
+
         McpServerStatus::export_all(&cfg).unwrap();
         McpServerConfig::export_all(&cfg).unwrap();
         McpToolInfo::export_all(&cfg).unwrap();
@@ -196,6 +217,28 @@ mod tests {
         assert!(decision_json.contains("\"action\":\"modify\""));
         let decoded_decision: HookDecision = serde_json::from_str(&decision_json).unwrap();
         assert_eq!(decision, decoded_decision);
+    }
+
+    #[test]
+    fn event_kind_computer_variant_roundtrips() {
+        let envelope = EventEnvelope {
+            event_id: 7,
+            bot_id: Some("bot_1".into()),
+            kind: EventKind::ComputerSessionChanged {
+                session: Box::new(ComputerSessionDto {
+                    bot_id: "bot_1".into(),
+                    server_id: "computer-12345678".into(),
+                    state: ComputerSessionState::Ready,
+                    holder: ComputerControlHolder::User,
+                    ..Default::default()
+                }),
+            },
+            created_at: "2026-12-12T00:00:00Z".into(),
+        };
+        let json = serde_json::to_string(&envelope).unwrap();
+        assert!(json.contains("\"computer_session_changed\""), "{json}");
+        let decoded: EventEnvelope = serde_json::from_str(&json).unwrap();
+        assert_eq!(envelope, decoded);
     }
 
     #[test]

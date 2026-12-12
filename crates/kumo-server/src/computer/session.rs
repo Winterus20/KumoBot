@@ -1,0 +1,1996 @@
+//! Computer session manager: per-bot session records, the start/stop
+//! lifecycle, takeover application, target binding, the boot sweep, and
+//! DTO snapshot derivation (contract §1.6/§2/§3/§4).
+//!
+//! The manager owns no processes directly: daemon/clone operations go
+//! through `driver.rs` (the single C1 boundary), the lock lives in
+//! `kumo_security::ComputerControl` (shared with `kumo-agent`), and every
+//! transition is published as a persisted `ComputerSessionChanged` event.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use kumo_agent::computer_gate::{ComputerAppKind as GateAppKind, ComputerControlPort};
+use kumo_agent::AgentLoop;
+use kumo_bots::BotManager;
+use kumo_mcp::computer_registration::{
+    computer_server_id, sweep_orphan_computer_daemons, ComputerDaemon,
+};
+use kumo_mcp::McpManager;
+use kumo_proto::{
+    bound_computer_targets, ComputerAppKind, ComputerControlHolder, ComputerDriverStatus,
+    ComputerDriverUnavailableReason, ComputerMode, ComputerSessionDto, ComputerSessionState,
+    ComputerTakeoverAction, ComputerTakeoverResponse, ComputerTargetInfo, McpServerStatus,
+    UpdateBotRequest,
+};
+use kumo_security::ComputerControl;
+use kumo_store::Db;
+use tokio::sync::{broadcast, Mutex as TokioMutex};
+use tracing::{info, warn};
+
+use crate::computer::driver;
+use crate::computer::frames::CachedFrame;
+use crate::AppState;
+
+/// How long without a successful driver call before a live session is
+/// reported `Disconnected` (contract §5.2: frames/sessions never look live
+/// past this age).
+pub const COMPUTER_DISCONNECT_AFTER: Duration = Duration::from_secs(10);
+
+/// A concurrent `start` that finds the session `Starting` (or a `stop`
+/// still shutting the old daemon down, see `SessionInner::stopping`)
+/// polls every 25 ms for at most 4_000 rounds — ≈100 s total — and then
+/// fails with `start timed out` instead of stealing the claim. Stealing
+/// (bumping the generation and spawning a second daemon) was rejected:
+/// both starts would race the same per-bot daemon home / MCP server id,
+/// and the loser's cleanup (`stop_clone` under that same id) could tear
+/// down the winner's shim. Timing out preserves the single-owner
+/// invariant; the caller can simply retry, and if the first start later
+/// commits, the retry takes the idempotent `Ready` fast path.
+pub const START_POLL_INTERVAL: Duration = Duration::from_millis(25);
+pub const START_POLL_MAX_POLLS: u32 = 4_000;
+
+/// Dependencies every session operation needs, borrowed from `AppState`.
+pub struct SessionDeps<'a> {
+    pub db: &'a Db,
+    pub event_tx: &'a broadcast::Sender<kumo_proto::EventEnvelope>,
+    pub mcp: &'a McpManager,
+    pub bot_manager: &'a BotManager,
+    pub agent: &'a AgentLoop,
+}
+
+/// Why `start` failed; the handler maps it to a 409 with this message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartFailure {
+    pub message: String,
+}
+
+/// Why a target bind failed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetBindError {
+    /// Session is not started (409).
+    NotStarted,
+    /// Malformed or unknown target pair (400), message is client-facing.
+    Invalid(String),
+}
+
+/// Outcome of a manager `stop`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StopOutcome {
+    pub stopped: bool,
+    pub session: ComputerSessionDto,
+}
+
+/// RFC3339 (UTC, second precision) for a `SystemTime`.
+pub fn fmt_rfc3339(t: SystemTime) -> String {
+    let secs = t
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let sod = secs.rem_euclid(86_400);
+    let (hh, mm, ss) = (sod / 3600, (sod % 3600) / 60, sod % 60);
+    // Civil-from-days (Howard Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
+pub fn now_rfc3339() -> String {
+    fmt_rfc3339(SystemTime::now())
+}
+
+fn instant_to_rfc3339(t: Instant) -> String {
+    let now_inst = Instant::now();
+    let now_sys = SystemTime::now();
+    let sys = if t <= now_inst {
+        now_sys
+            .checked_sub(now_inst.duration_since(t))
+            .unwrap_or(UNIX_EPOCH)
+    } else {
+        now_sys
+            .checked_add(t.duration_since(now_inst))
+            .unwrap_or(now_sys)
+    };
+    fmt_rfc3339(sys)
+}
+
+fn age_of(t: Instant, now: Instant) -> Duration {
+    if t <= now {
+        now.duration_since(t)
+    } else {
+        Duration::ZERO
+    }
+}
+
+/// Map the driver's `list_apps` `kind` string to the DTO app kind. Only
+/// the driver's own data counts; anything unknown stays `Unknown`.
+/// Pure `Disconnected` decision for the GET-time refresh: a `Ready`
+/// session with a daemon fires when the MCP shim reports dead, or when
+/// the last successful driver call is older than
+/// [`COMPUTER_DISCONNECT_AFTER`]. No liveness stamp means "never proven
+/// live" and never fires on age alone — real `start`s stamp liveness on
+/// the healthy probe, so a stamp-less `Ready` session is a fabricated
+/// one (tests), not a production state. Extracted so the transition is
+/// unit-testable without a fake daemon process.
+pub fn disconnected_should_fire(
+    state: ComputerSessionState,
+    has_daemon: bool,
+    mcp_dead: bool,
+    last_driver_ok_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if state != ComputerSessionState::Ready || !has_daemon {
+        return false;
+    }
+    if mcp_dead {
+        return true;
+    }
+    last_driver_ok_at
+        .map(|t| age_of(t, now) > COMPUTER_DISCONNECT_AFTER)
+        .unwrap_or(false)
+}
+
+#[cfg(test)]
+pub fn app_kind_from_list_apps(kind: Option<&str>) -> ComputerAppKind {
+    match kind {
+        Some(k) if k.eq_ignore_ascii_case("uwp") => ComputerAppKind::Uwp,
+        Some(k) if k.eq_ignore_ascii_case("desktop") => ComputerAppKind::Desktop,
+        _ => ComputerAppKind::Unknown,
+    }
+}
+
+/// One bot's in-memory session record.
+pub(crate) struct SessionInner {
+    pub bot_id: String,
+    pub server_id: String,
+    /// Stored base state. `BotDriving`/`UserDriving`/`BotWaiting` are
+    /// derived at DTO time from holder/parked/turn activity, never stored.
+    pub state: ComputerSessionState,
+    pub state_since: String,
+    pub driver: ComputerDriverStatus,
+    pub daemon: Option<ComputerDaemon>,
+    pub target: Option<ComputerTargetInfo>,
+    pub targets: Vec<ComputerTargetInfo>,
+    pub frame: Option<CachedFrame>,
+    /// Frame sequence counter; increments only on an accepted fresh
+    /// capture (cache hits never bump it).
+    pub seq: u64,
+    /// Bumped by `stop` (and mode-off teardown). An in-flight `start`
+    /// captures the generation when it claims `Starting`; if the value
+    /// moved by commit time, a stop intervened and the start must discard
+    /// its daemon instead of resurrecting the session.
+    pub start_generation: u64,
+    /// Set by `stop` while it shuts the taken daemon down *outside* the
+    /// lock (stop-clone + daemon shutdown are slow awaits and must not
+    /// block GET/takeover/target). A concurrent `start` polls while this
+    /// is set instead of claiming the session and spawning a second
+    /// daemon into the middle of the teardown. Cleared by the owning
+    /// `stop` when it re-locks to settle the final state.
+    pub stopping: bool,
+}
+
+impl SessionInner {
+    pub(crate) fn new(bot_id: &str) -> Self {
+        Self {
+            bot_id: bot_id.to_string(),
+            server_id: computer_server_id(bot_id),
+            state: ComputerSessionState::Off,
+            state_since: now_rfc3339(),
+            driver: ComputerDriverStatus {
+                reason: Some(ComputerDriverUnavailableReason::NotStarted),
+                ..Default::default()
+            },
+            daemon: None,
+            target: None,
+            targets: Vec::new(),
+            frame: None,
+            seq: 0,
+            start_generation: 0,
+            stopping: false,
+        }
+    }
+
+    fn set_state(&mut self, state: ComputerSessionState) {
+        self.state = state;
+        self.state_since = now_rfc3339();
+    }
+
+    pub(crate) fn is_started(&self) -> bool {
+        self.daemon.is_some()
+            && matches!(
+                self.state,
+                ComputerSessionState::Starting
+                    | ComputerSessionState::Ready
+                    | ComputerSessionState::Disconnected
+            )
+    }
+
+    pub(crate) fn frame_age_ms(&self, now: Instant) -> Option<u64> {
+        self.frame
+            .as_ref()
+            .map(|f| age_of(f.captured_instant, now).as_millis() as u64)
+    }
+
+    fn dto_state(
+        &self,
+        holder: ComputerControlHolder,
+        parked_calls: u32,
+        turn_active: bool,
+    ) -> ComputerSessionState {
+        match self.state {
+            ComputerSessionState::Ready
+            | ComputerSessionState::BotDriving
+            | ComputerSessionState::UserDriving
+            | ComputerSessionState::BotWaiting => {
+                if holder == ComputerControlHolder::User {
+                    if parked_calls > 0 {
+                        ComputerSessionState::BotWaiting
+                    } else {
+                        ComputerSessionState::UserDriving
+                    }
+                } else if turn_active {
+                    ComputerSessionState::BotDriving
+                } else {
+                    ComputerSessionState::Ready
+                }
+            }
+            other => other,
+        }
+    }
+
+    pub(crate) fn to_dto(
+        &self,
+        mode: ComputerMode,
+        control: Option<&ComputerControl>,
+        turn_active: bool,
+        now: Instant,
+    ) -> ComputerSessionDto {
+        let holder = control
+            .map(|c| c.holder(&self.bot_id))
+            .unwrap_or(ComputerControlHolder::Bot);
+        // SEC-F4: an unwired control proves no holder — the frozen
+        // proto holder has only `Bot`/`User` (non-Optional), so no
+        // neutral holder value exists without a proto change. Never
+        // derive a driving state from the fallback: unwired calls
+        // fail closed, so a turn flag alone must not claim
+        // `BotDriving`; the session reports its base state instead.
+        let effective_turn_active = turn_active && control.is_some();
+        let parked_calls = control.map(|c| c.parked_calls(&self.bot_id)).unwrap_or(0);
+        let needs_fresh_read = control
+            .map(|c| c.needs_fresh_read(&self.bot_id))
+            .unwrap_or(false);
+        let holder_since = control
+            .and_then(|c| c.holder_since(&self.bot_id))
+            .map(instant_to_rfc3339);
+        let liveness_age_ms = control
+            .and_then(|c| c.last_driver_ok_at(&self.bot_id))
+            .map(|t| age_of(t, now).as_millis() as u64);
+        let last_action = control.and_then(|c| c.last_action(&self.bot_id));
+        // Effective bound target: the agent gate's latest successful read
+        // is the source of truth for "which window is being driven". The
+        // gate writes only the shared lock's observation slot, so a DTO
+        // that ignored it would report `target: None` (and every window
+        // frame 204) for the whole agent flow. When the observation names
+        // a different window than the stored bind, the observation wins;
+        // its kind is `Unknown` here because the observation carries no
+        // kind — `sync_target_in` persists the gate-ledger kind into the
+        // stored bind on the snapshot/frame paths before this runs.
+        let observed = control
+            .and_then(|c| c.observation(&self.bot_id))
+            .filter(|o| o.pid != 0 && o.window_id != 0)
+            .map(|o| ComputerTargetInfo {
+                pid: o.pid,
+                window_id: o.window_id,
+                app_name: None,
+                app_kind: ComputerAppKind::Unknown,
+                bound_at: now_rfc3339(),
+            });
+        let target = match (&observed, &self.target) {
+            (Some(obs), Some(current))
+                if (current.pid, current.window_id) == (obs.pid, obs.window_id) =>
+            {
+                Some(current.clone())
+            }
+            (Some(obs), _) => Some(obs.clone()),
+            (None, current) => current.clone(),
+        };
+        let frame = self.frame.as_ref().map(|f| {
+            let mut info = f.info.clone();
+            info.age_ms = age_of(f.captured_instant, now).as_millis() as u64;
+            info
+        });
+        ComputerSessionDto {
+            bot_id: self.bot_id.clone(),
+            server_id: self.server_id.clone(),
+            state: self.dto_state(holder, parked_calls, effective_turn_active),
+            state_since: self.state_since.clone(),
+            mode,
+            driver: self.driver.clone(),
+            target,
+            targets: self.targets.clone(),
+            holder,
+            holder_since,
+            parked_calls,
+            needs_fresh_read,
+            // Frozen-contract fields with no producer in this slice: the
+            // agent loop exposes turn activity (a bool), not a paused turn
+            // id, and the driver reports no session label. Both stay at
+            // their defaults instead of inventing values (see proto docs).
+            paused_turn_id: None,
+            frame,
+            liveness_age_ms,
+            last_action,
+            session_label: String::new(),
+        }
+    }
+}
+
+/// Per-bot computer session records plus the shared control lock handle.
+#[derive(Clone)]
+pub struct ComputerSessionManager {
+    sessions: Arc<StdMutex<HashMap<String, Arc<TokioMutex<SessionInner>>>>>,
+    control: Option<Arc<ComputerControl>>,
+    /// Optional agent-side adapter notified of target app-kind binds
+    /// (C4's UWP gate reads the kind from there). Wired once at bootstrap
+    /// via [`Self::set_shared_control`]; absent in tests/embeddings.
+    shared_control: Arc<StdMutex<Option<Arc<kumo_agent::computer_gate::SharedComputerControl>>>>,
+}
+
+impl ComputerSessionManager {
+    pub fn new(control: Option<Arc<ComputerControl>>) -> Self {
+        Self {
+            sessions: Arc::new(StdMutex::new(HashMap::new())),
+            control,
+            shared_control: Arc::new(StdMutex::new(None)),
+        }
+    }
+
+    /// Wire the agent gate's adapter over the SAME lock instance
+    /// (contract §4.2 single-instance rule; called once by kumod).
+    pub fn set_shared_control(
+        &self,
+        shared: Arc<kumo_agent::computer_gate::SharedComputerControl>,
+    ) {
+        let mut guard = self
+            .shared_control
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(shared);
+    }
+
+    fn notify_target_kind(&self, bot_id: &str, kind: ComputerAppKind) {
+        let shared = {
+            let guard = self
+                .shared_control
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.clone()
+        };
+        if let Some(shared) = shared {
+            shared.note_target_app_kind(bot_id, kind);
+        }
+    }
+
+    /// The bound target's kind as the agent gate currently knows it
+    /// (its ledger, fed by `list_apps` via [`Self::note_observation_target`]
+    /// or by C4's gate-side callback). `None` when no shared adapter is
+    /// wired (tests/embeddings).
+    fn shared_target_kind(&self, bot_id: &str) -> Option<ComputerAppKind> {
+        let guard = self
+            .shared_control
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let shared = guard.as_ref()?;
+        Some(match shared.target_app_kind(bot_id) {
+            GateAppKind::Desktop => ComputerAppKind::Desktop,
+            GateAppKind::Uwp => ComputerAppKind::Uwp,
+            GateAppKind::Unknown => ComputerAppKind::Unknown,
+        })
+    }
+
+    /// Persist the shared lock's latest observation as the bound target.
+    /// Caller must hold the session lock. Returns the kind to notify the
+    /// gate ledger about when the bind changed or the kind upgraded.
+    ///
+    /// Kind resolution: the gate ledger is a per-bot *scalar* — it
+    /// carries no window identity — so its kind is trusted only for the
+    /// window already stored as the target (`same`). For a different
+    /// window the ledger is ignored entirely: applying the previous
+    /// window's `Desktop` to a new `Uwp` window would fail open.
+    /// Within the same window the more restrictive kind wins (`Uwp`
+    /// over `Desktop` over `Unknown`, #9); a kindless observation never
+    /// downgrades a known kind. With no stored target there is no
+    /// same-window bind to trust the scalar against, so the kind stays
+    /// `Unknown` until a same-window bind/`list_apps` kind lands.
+    pub(crate) fn sync_target_in(&self, inner: &mut SessionInner) -> Option<ComputerAppKind> {
+        let observation = self.control_ref()?.observation(&inner.bot_id)?;
+        if observation.pid == 0 || observation.window_id == 0 {
+            return None;
+        }
+        let current = inner.target.clone();
+        let same = current
+            .as_ref()
+            .map(|t| (t.pid, t.window_id) == (observation.pid, observation.window_id))
+            .unwrap_or(false);
+        let kind = if same {
+            // Same window only: merge ledger + stored, restrictive wins.
+            let stored = current.as_ref().map(|t| t.app_kind).unwrap_or_default();
+            let ledger = self.shared_target_kind(&inner.bot_id).unwrap_or_default();
+            if stored == ComputerAppKind::Uwp || ledger == ComputerAppKind::Uwp {
+                ComputerAppKind::Uwp
+            } else if stored == ComputerAppKind::Desktop || ledger == ComputerAppKind::Desktop {
+                ComputerAppKind::Desktop
+            } else {
+                ComputerAppKind::Unknown
+            }
+        } else {
+            // Different (or no) stored window: the scalar ledger kind
+            // belongs to some other window — never apply it here.
+            ComputerAppKind::Unknown
+        };
+        let changed = !same
+            || current
+                .as_ref()
+                .map(|t| t.app_kind != kind)
+                .unwrap_or(false);
+        if !changed {
+            return None;
+        }
+        inner.target = Some(ComputerTargetInfo {
+            pid: observation.pid,
+            window_id: observation.window_id,
+            app_name: if same {
+                current.as_ref().and_then(|t| t.app_name.clone())
+            } else {
+                None
+            },
+            app_kind: kind,
+            bound_at: if same {
+                current
+                    .as_ref()
+                    .map(|t| t.bound_at.clone())
+                    .unwrap_or_else(now_rfc3339)
+            } else {
+                now_rfc3339()
+            },
+        });
+        Some(kind)
+    }
+
+    /// Public observation→target sync for the agent gate (C4): after a
+    /// successful read lands in the shared lock (`note_observation`),
+    /// this binds the reported window as the session target and
+    /// notifies the ledger kind back (when the bind changed or the
+    /// kind upgraded). Kind resolution follows [`Self::sync_target_in`]:
+    /// the gate ledger is a per-bot scalar with no window identity, so
+    /// it is applied only in the same window — the reported window is
+    /// already the stored target — where it merges restrictively with
+    /// the stored kind (a prior `list_apps` bind). For a different (or
+    /// no) stored window the ledger is ignored entirely and the kind
+    /// stays `Unknown` until a same-window bind/`list_apps` kind lands.
+    /// Returns the bound target, if any. Never spawns anything and
+    /// never touches the daemon.
+    pub async fn sync_target_from_observation(&self, bot_id: &str) -> Option<ComputerTargetInfo> {
+        let arc = self.session_for(bot_id);
+        let (notify_kind, target) = {
+            let mut inner = arc.lock().await;
+            let notify_kind = self.sync_target_in(&mut inner);
+            (notify_kind, inner.target.clone())
+        };
+        if let Some(kind) = notify_kind {
+            self.notify_target_kind(bot_id, kind);
+        }
+        target
+    }
+
+    pub fn control(&self) -> Option<Arc<ComputerControl>> {
+        self.control.clone()
+    }
+
+    pub(crate) fn session_for(&self, bot_id: &str) -> Arc<TokioMutex<SessionInner>> {
+        let mut guard = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .entry(bot_id.to_string())
+            .or_insert_with(|| Arc::new(TokioMutex::new(SessionInner::new(bot_id))))
+            .clone()
+    }
+
+    pub fn has_session(&self, bot_id: &str) -> bool {
+        let guard = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.contains_key(bot_id)
+    }
+
+    /// Forget a bot's session record entirely (bot deleted), including
+    /// its `ComputerControl` ledger entry (observation/holder/liveness),
+    /// so no per-bot state outlives the bot.
+    pub fn forget(&self, bot_id: &str) {
+        {
+            let mut guard = self
+                .sessions
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(bot_id);
+        }
+        if let Some(control) = self.control_ref() {
+            control.forget(bot_id);
+        }
+    }
+
+    fn control_ref(&self) -> Option<&ComputerControl> {
+        self.control.as_deref()
+    }
+
+    /// Note one successful driver call for liveness (also called by the
+    /// agent gate after successful reads; see report contract points).
+    pub fn note_driver_ok(&self, bot_id: &str) {
+        if let Some(control) = self.control_ref() {
+            control.note_driver_ok(bot_id);
+        }
+    }
+
+    /// Bind the window a successful driver read just reported (first
+    /// observation wins; later reads re-bind when the window changes).
+    /// Also records liveness. Never spawns anything.
+    pub async fn note_observation_target(
+        &self,
+        bot_id: &str,
+        pid: u32,
+        window_id: i64,
+        app_kind: ComputerAppKind,
+    ) {
+        if pid == 0 || window_id == 0 {
+            return;
+        }
+        let arc = self.session_for(bot_id);
+        let mut inner = arc.lock().await;
+        let same = inner
+            .target
+            .as_ref()
+            .map(|t| (t.pid, t.window_id) == (pid, window_id))
+            .unwrap_or(false);
+        // First observation binds; a later read of the same window
+        // upgrades the kind toward the more restrictive one (`Uwp`
+        // always wins over `Desktop`/`Unknown`, #9 — a `Desktop` record
+        // must never mask a later `Uwp` classification of the same
+        // window), while `Unknown`/less-restrictive re-reads never
+        // downgrade a known kind. A new window re-binds outright.
+        let changed = if same {
+            let stored = inner
+                .target
+                .as_ref()
+                .map(|t| t.app_kind)
+                .unwrap_or_default();
+            let upgraded = match (stored, app_kind) {
+                (ComputerAppKind::Uwp, _) => None,
+                (_, ComputerAppKind::Uwp) => Some(ComputerAppKind::Uwp),
+                (ComputerAppKind::Unknown, ComputerAppKind::Desktop) => {
+                    Some(ComputerAppKind::Desktop)
+                }
+                _ => None,
+            };
+            match upgraded {
+                Some(kind) => {
+                    if let Some(target) = inner.target.as_mut() {
+                        target.app_kind = kind;
+                    }
+                    true
+                }
+                None => false,
+            }
+        } else {
+            inner.target = Some(ComputerTargetInfo {
+                pid,
+                window_id,
+                app_name: None,
+                app_kind,
+                bound_at: now_rfc3339(),
+            });
+            true
+        };
+        drop(inner);
+        if changed {
+            self.notify_target_kind(bot_id, app_kind);
+        }
+        self.note_driver_ok(bot_id);
+    }
+
+    /// GET-time snapshot. Applies the server-side `Disconnected`
+    /// transition (MCP error status, or last successful driver call older
+    /// than [`COMPUTER_DISCONNECT_AFTER`]) and emits the event for it.
+    /// There is no background refresh: the stored state is corrected here.
+    pub async fn snapshot(
+        &self,
+        deps: &SessionDeps<'_>,
+        bot_id: &str,
+        mode: ComputerMode,
+    ) -> ComputerSessionDto {
+        let arc = self.session_for(bot_id);
+        let (dto, transitioned, notify_kind) = {
+            let mut inner = arc.lock().await;
+            // Bind the agent gate's latest observation before deriving
+            // the DTO, so `target`/`app_kind` track the driven window
+            // even when no explicit target bind ever happened.
+            let notify_kind = self.sync_target_in(&mut inner);
+            let transitioned = self.refresh_disconnected(deps, &mut inner).await;
+            let dto = inner.to_dto(
+                mode,
+                self.control_ref(),
+                deps.agent.is_turn_active(bot_id),
+                Instant::now(),
+            );
+            (dto, transitioned, notify_kind)
+        };
+        if let Some(kind) = notify_kind {
+            self.notify_target_kind(bot_id, kind);
+        }
+        if transitioned {
+            emit_session_changed(deps, &dto).await;
+        }
+        dto
+    }
+
+    async fn refresh_disconnected(&self, deps: &SessionDeps<'_>, inner: &mut SessionInner) -> bool {
+        if inner.state != ComputerSessionState::Ready || inner.daemon.is_none() {
+            return false;
+        }
+        let mcp_dead = match deps.mcp.get_server(&inner.server_id).await {
+            Some(summary) => matches!(
+                summary.status,
+                McpServerStatus::Error | McpServerStatus::Disconnected
+            ),
+            None => false,
+        };
+        let last_ok = self
+            .control_ref()
+            .and_then(|c| c.last_driver_ok_at(&inner.bot_id));
+        let stale = disconnected_should_fire(
+            inner.state,
+            inner.daemon.is_some(),
+            mcp_dead,
+            last_ok,
+            Instant::now(),
+        );
+        if stale {
+            inner.set_state(ComputerSessionState::Disconnected);
+            inner.frame = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// `POST .../start` body. Idempotent: a live session is returned
+    /// untouched (no respawn, no second allowlist write).
+    ///
+    /// Lock discipline: the session lock is held only for short state
+    /// reads/commits. The long work (old-daemon teardown, spawn, probe,
+    /// clone registration, allowlist DB write) runs unlocked between
+    /// claiming `Starting` and committing `Ready`, so GET/stop/takeover/
+    /// target stay responsive while a start is in flight. A `stop`
+    /// during the unlocked window bumps `start_generation`; the commit
+    /// then discards the freshly spawned daemon instead of resurrecting
+    /// a stopped session. A second concurrent `start` that finds
+    /// `Starting` waits (polls) and then re-evaluates the settled state.
+    /// If a stop intervenes during that wait the outcome is
+    /// race-dependent (documented, not hidden): while the session is
+    /// still observed as `Starting` under the stop-bumped generation,
+    /// the waiter reports cancelled (generation mismatch); but if the
+    /// stop has already settled (`Stopped`/`Off`/`NoDriver`, `stopping`
+    /// cleared) before the waiter's next poll, the `Starting` branch —
+    /// and its generation check — is never reached, so the waiter
+    /// re-evaluates the settled state, takes a fresh claim under the
+    /// current generation, and proceeds to spawn. Callers that need a
+    /// deterministic verdict after racing a stop should retry `start`
+    /// once they observe the settled/cancelled outcome. The wait is
+    /// bounded (≈100 s, [`START_POLL_MAX_POLLS`] ×
+    /// [`START_POLL_INTERVAL`]); on expiry it fails `start timed out`
+    /// rather than stealing the claim — see the constants for why.
+    /// (Honest scope, #4: Phase B/C, the generation-discard commit and
+    /// this poll timeout are NOT exercised by any unit test — reaching
+    /// them needs a fake cua-driver daemon fixture, which does not
+    /// exist; the tests below pin only the lock-free state derivations.)
+    pub async fn start(
+        &self,
+        deps: &SessionDeps<'_>,
+        bot_id: &str,
+        mode: ComputerMode,
+        home: Option<&Path>,
+    ) -> Result<ComputerSessionDto, StartFailure> {
+        // Defensive mode gate (the handler rejects these first with the
+        // HTTP wording; the manager stays fail-closed for direct callers).
+        match mode {
+            ComputerMode::Off => {
+                return Err(StartFailure {
+                    message: "computer mode is off".to_string(),
+                });
+            }
+            ComputerMode::Browser => {
+                return Err(StartFailure {
+                    message: "computer mode is browser; the computer driver is not available in this mode"
+                        .to_string(),
+                });
+            }
+            ComputerMode::Computer | ComputerMode::Vm => {}
+        }
+
+        let arc = self.session_for(bot_id);
+
+        // Phase A (short lock): claim `Starting`, or take the idempotent
+        // fast path, or wait out a concurrent start.
+        let mut waited: u32 = 0;
+        let mut wait_generation: Option<u64> = None;
+        let (old_daemon, generation) = loop {
+            let mut inner = arc.lock().await;
+            let already_up = inner.state == ComputerSessionState::Ready
+                && inner.daemon.as_ref().map(|d| d.is_alive()).unwrap_or(false);
+            if already_up {
+                let dto = inner.to_dto(
+                    mode,
+                    self.control_ref(),
+                    deps.agent.is_turn_active(bot_id),
+                    Instant::now(),
+                );
+                return Ok(dto);
+            }
+            // A `stop` is shutting the old daemon down outside the lock:
+            // poll like `Starting` (below) instead of claiming the
+            // session mid-teardown and racing its shutdown.
+            if inner.stopping {
+                if waited >= START_POLL_MAX_POLLS {
+                    drop(inner);
+                    return Err(StartFailure {
+                        message: "start timed out".to_string(),
+                    });
+                }
+                drop(inner);
+                waited += 1;
+                tokio::time::sleep(START_POLL_INTERVAL).await;
+                continue;
+            }
+            if inner.state == ComputerSessionState::Starting {
+                // ≈100 s ceiling (4_000 × 25 ms, see START_POLL_MAX_POLLS):
+                // on expiry fail with `start timed out` — never fall
+                // through and steal the `Starting` claim with the same
+                // generation, which would spawn a second daemon racing
+                // the first under the same server id. Generation check
+                // below applies only while still observed `Starting`:
+                // a stop that already settled exits this branch on the
+                // next poll and the waiter re-evaluates the settled
+                // state (fresh claim + spawn) — race-dependent vs. the
+                // cancelled outcome here; see the `start` doc.
+                if waited >= START_POLL_MAX_POLLS {
+                    drop(inner);
+                    return Err(StartFailure {
+                        message: "start timed out".to_string(),
+                    });
+                }
+                match wait_generation {
+                    None => wait_generation = Some(inner.start_generation),
+                    Some(g) if g != inner.start_generation => {
+                        drop(inner);
+                        return Err(StartFailure {
+                            message: "start cancelled: session was stopped".to_string(),
+                        });
+                    }
+                    _ => {}
+                }
+                drop(inner);
+                waited += 1;
+                tokio::time::sleep(START_POLL_INTERVAL).await;
+                continue;
+            }
+            let old_daemon = inner.daemon.take();
+            inner.set_state(ComputerSessionState::Starting);
+            let generation = inner.start_generation;
+            break (old_daemon, generation);
+        };
+
+        // Phase B (no lock): tear down the previous daemon, resolve the
+        // driver, spawn + probe, register the clone, allowlist it.
+        if let Some(old) = old_daemon {
+            driver::stop_clone(deps.mcp, bot_id).await;
+            old.shutdown().await;
+        }
+
+        let Some(home) = home else {
+            let status = ComputerDriverStatus {
+                available: false,
+                reason: Some(ComputerDriverUnavailableReason::MissingBinary),
+                detail: Some("daemon data home is unknown (in-memory database)".to_string()),
+                ..Default::default()
+            };
+            return Err(self
+                .fail_start(
+                    &arc,
+                    deps,
+                    mode,
+                    generation,
+                    status,
+                    format!(
+                        "driver unavailable: {}",
+                        driver::reason_token(ComputerDriverUnavailableReason::MissingBinary)
+                    ),
+                )
+                .await);
+        };
+
+        let (resolution, mut status) = driver::resolve_status(home);
+        if !status.available {
+            let reason = status
+                .reason
+                .unwrap_or(ComputerDriverUnavailableReason::MissingBinary);
+            let message =
+                unavailable_message(reason, status.version.as_deref(), status.detail.as_deref());
+            return Err(self
+                .fail_start(&arc, deps, mode, generation, status, message)
+                .await);
+        }
+        Self::publish_start_status(&arc, generation, &status).await;
+
+        let driver_path = resolution.path.clone().unwrap_or_default();
+        let daemon = match driver::spawn_daemon(&driver_path, home, bot_id).await {
+            Ok(daemon) => daemon,
+            Err(detail) => {
+                status.available = false;
+                status.reason = Some(ComputerDriverUnavailableReason::SpawnFailed);
+                status.detail = Some(detail.clone());
+                let message = format!(
+                    "driver unavailable: {}: {}",
+                    driver::reason_token(ComputerDriverUnavailableReason::SpawnFailed),
+                    detail
+                );
+                return Err(self
+                    .fail_start(&arc, deps, mode, generation, status, message)
+                    .await);
+            }
+        };
+
+        // Health = the allowed `call` probe verdict (never `status` exit).
+        let isolated_home = kumo_mcp::computer_registration::computer_driver_home(home, bot_id);
+        let report = driver::probe(&driver_path, daemon.pipe(), &isolated_home).await;
+        driver::apply_probe_report(&mut status, &report);
+        if !matches!(
+            report.outcome,
+            kumo_mcp::computer_registration::DriverProbeOutcome::Healthy { .. }
+        ) {
+            let reason = status
+                .reason
+                .unwrap_or(ComputerDriverUnavailableReason::SpawnFailed);
+            let detail = status.detail.clone().unwrap_or_default();
+            let message = unavailable_message(reason, status.version.as_deref(), Some(&detail));
+            daemon.shutdown().await;
+            return Err(self
+                .fail_start(&arc, deps, mode, generation, status, message)
+                .await);
+        }
+        // Liveness: the healthy probe is a successful driver call; stamp
+        // it now so the GET-time `Disconnected` age check has a baseline
+        // even before the first agent read or frame lands.
+        self.note_driver_ok(bot_id);
+        Self::publish_start_status(&arc, generation, &status).await;
+
+        // Register the MCP shim, then allowlist its id (contract §1.2).
+        let outcome = driver::ensure_clone(deps.mcp, bot_id, &daemon).await;
+        let server_id = match outcome.server_id() {
+            Some(server_id) => server_id.to_string(),
+            None => {
+                let detail = match &outcome {
+                    kumo_mcp::computer_registration::ComputerCloneOutcome::NotReady { detail } => {
+                        detail.clone()
+                    }
+                    _ => String::new(),
+                };
+                status.available = false;
+                status.reason = Some(ComputerDriverUnavailableReason::HandshakeFailed);
+                status.detail = Some(detail.clone());
+                let message = format!(
+                    "driver unavailable: {}: {}",
+                    driver::reason_token(ComputerDriverUnavailableReason::HandshakeFailed),
+                    detail
+                );
+                daemon.shutdown().await;
+                return Err(self
+                    .fail_start(&arc, deps, mode, generation, status, message)
+                    .await);
+            }
+        };
+
+        if let Err(err) = write_computer_allowlist_id(deps, bot_id, &server_id).await {
+            warn!(bot_id = %bot_id, error = %err, "could not allowlist the computer driver server");
+            status.available = false;
+            status.reason = Some(ComputerDriverUnavailableReason::HandshakeFailed);
+            status.detail = Some(err);
+            driver::stop_clone(deps.mcp, bot_id).await;
+            daemon.shutdown().await;
+            return Err(self
+                .fail_start(
+                    &arc,
+                    deps,
+                    mode,
+                    generation,
+                    status,
+                    "could not allowlist the driver server".to_string(),
+                )
+                .await);
+        }
+
+        // Phase C (short lock): commit only if no stop intervened.
+        let mut daemon_opt = Some(daemon);
+        let dto = {
+            let mut inner = arc.lock().await;
+            if inner.start_generation != generation || inner.state != ComputerSessionState::Starting
+            {
+                None
+            } else {
+                inner.driver = status;
+                inner.server_id = server_id;
+                inner.daemon = daemon_opt.take();
+                inner.set_state(ComputerSessionState::Ready);
+                Some(inner.to_dto(
+                    mode,
+                    self.control_ref(),
+                    deps.agent.is_turn_active(bot_id),
+                    Instant::now(),
+                ))
+            }
+        };
+        let Some(dto) = dto else {
+            // Stopped while starting: discard the daemon we just brought
+            // up; the stop already published the settled state.
+            if let Some(daemon) = daemon_opt {
+                driver::stop_clone(deps.mcp, bot_id).await;
+                daemon.shutdown().await;
+            }
+            return Err(StartFailure {
+                message: "start cancelled: session was stopped".to_string(),
+            });
+        };
+        self.note_driver_ok(bot_id);
+        emit_session_changed(deps, &dto).await;
+        Ok(dto)
+    }
+
+    /// Publish the in-flight start's driver status for GET readers
+    /// (short lock; no-op when a stop already settled the session).
+    async fn publish_start_status(
+        arc: &Arc<TokioMutex<SessionInner>>,
+        generation: u64,
+        status: &ComputerDriverStatus,
+    ) {
+        let mut inner = arc.lock().await;
+        if inner.start_generation == generation && inner.state == ComputerSessionState::Starting {
+            inner.driver = status.clone();
+        }
+    }
+
+    /// Settle a failed start into `NoDriver` (short lock + emit) unless a
+    /// stop already settled the session, in which case the stop's state
+    /// wins and only the error travels back. Callers do their own daemon/
+    /// clone cleanup unlocked before calling this.
+    async fn fail_start(
+        &self,
+        arc: &Arc<TokioMutex<SessionInner>>,
+        deps: &SessionDeps<'_>,
+        mode: ComputerMode,
+        generation: u64,
+        status: ComputerDriverStatus,
+        message: String,
+    ) -> StartFailure {
+        let dto = {
+            let mut inner = arc.lock().await;
+            if inner.start_generation == generation && inner.state == ComputerSessionState::Starting
+            {
+                inner.driver = status;
+                inner.set_state(ComputerSessionState::NoDriver);
+                Some(inner.to_dto(mode, self.control_ref(), false, Instant::now()))
+            } else {
+                None
+            }
+        };
+        if let Some(dto) = dto {
+            emit_session_changed(deps, &dto).await;
+            StartFailure { message }
+        } else {
+            StartFailure {
+                message: "start cancelled: session was stopped".to_string(),
+            }
+        }
+    }
+
+    /// `POST .../stop` body (and the mode-off teardown with
+    /// `for_mode_off = true`, which lands on `Off` instead of `Stopped`).
+    /// Idempotent: stopping an already-stopped session reports
+    /// `stopped: false`.
+    pub async fn stop(
+        &self,
+        deps: &SessionDeps<'_>,
+        bot_id: &str,
+        mode: ComputerMode,
+        for_mode_off: bool,
+    ) -> StopOutcome {
+        let arc = self.session_for(bot_id);
+        // Phase 1 (short lock): cancel any in-flight start and take the
+        // daemon out. The slow shutdown (stop-clone + daemon shutdown)
+        // runs unlocked below (#5) — holding the lock across those
+        // awaits blocked GET/takeover/target for their whole duration.
+        // `stopping` marks the unlocked window so `start` polls instead
+        // of claiming the session mid-teardown (see `start`).
+        let (daemon, generation, was_active, previous) = {
+            let mut inner = arc.lock().await;
+            // Cancel any in-flight start: its commit checks this
+            // generation and discards its daemon instead of resurrecting
+            // the session.
+            inner.start_generation += 1;
+            let generation = inner.start_generation;
+            let was_active = inner.daemon.is_some()
+                || matches!(
+                    inner.state,
+                    ComputerSessionState::Starting
+                        | ComputerSessionState::Ready
+                        | ComputerSessionState::Disconnected
+                );
+            if was_active {
+                if let Some(control) = self.control_ref() {
+                    control.stop(bot_id);
+                }
+            }
+            let daemon = inner.daemon.take();
+            inner.frame = None;
+            let previous = inner.state;
+            if daemon.is_some() {
+                // Shutdown owner: state settles in phase 3, after the
+                // old daemon is actually down.
+                inner.stopping = true;
+            }
+            (daemon, generation, was_active, previous)
+        };
+
+        // No daemon to shut down (never started, already stopped, or a
+        // concurrent stop is the shutdown owner): settle inline under
+        // the (re-taken) short lock. A concurrent owner's `stopping`
+        // flag is left untouched — it clears it in its own phase 3.
+        let Some(daemon) = daemon else {
+            let mut inner = arc.lock().await;
+            inner.frame = None;
+            // Generation guard (same pattern as phase 3's
+            // `settled_here`): if a new `start` committed `Ready`
+            // between the phase-1 bump and this re-lock, its generation
+            // has moved on — settle nothing here, or the inline stop
+            // would flip the live session to `Stopped` while its daemon
+            // keeps running (leaked). Only the DTO is returned.
+            let settled_here = inner.start_generation == generation;
+            if settled_here {
+                // An explicit stop must not erase a `NoDriver` verdict:
+                // that state carries the unavailable reason the UI
+                // shows, and nothing was running to stop. Only the
+                // mode-off teardown lands on `Off`.
+                let next = stop_next_state(for_mode_off, inner.state);
+                if next != inner.state {
+                    inner.set_state(next);
+                }
+            }
+            let transitioned = settled_here && previous != inner.state;
+            let dto = inner.to_dto(
+                mode,
+                self.control_ref(),
+                deps.agent.is_turn_active(bot_id),
+                Instant::now(),
+            );
+            drop(inner);
+            if settled_here && (was_active || transitioned) {
+                emit_session_changed(deps, &dto).await;
+            }
+            return StopOutcome {
+                stopped: was_active,
+                session: dto,
+            };
+        };
+
+        // Phase 2 (no lock): shut the old daemon + shim down.
+        driver::stop_clone(deps.mcp, bot_id).await;
+        daemon.shutdown().await;
+
+        // Phase 3 (short lock): clear `stopping` and settle the state,
+        // unless a later stop already settled it (generation moved —
+        // that stop emitted; never overwrite its verdict with ours).
+        let (dto, settled_here) = {
+            let mut inner = arc.lock().await;
+            inner.stopping = false;
+            inner.frame = None;
+            let settled_here = inner.start_generation == generation;
+            if settled_here {
+                let next = stop_next_state(for_mode_off, previous);
+                if next != inner.state {
+                    inner.set_state(next);
+                }
+            }
+            let dto = inner.to_dto(
+                mode,
+                self.control_ref(),
+                deps.agent.is_turn_active(bot_id),
+                Instant::now(),
+            );
+            (dto, settled_here)
+        };
+        if settled_here && (was_active || previous != dto.state) {
+            emit_session_changed(deps, &dto).await;
+        }
+        StopOutcome {
+            stopped: was_active,
+            session: dto,
+        }
+    }
+
+    /// `POST .../takeover` body. Fail-closed when no control is wired or
+    /// the driver/session is unavailable (409 at the handler).
+    pub async fn apply_takeover(
+        &self,
+        deps: &SessionDeps<'_>,
+        bot_id: &str,
+        mode: ComputerMode,
+        action: ComputerTakeoverAction,
+        request_id: &str,
+    ) -> Result<ComputerTakeoverResponse, String> {
+        let Some(control) = self.control.clone() else {
+            return Err("computer control is not wired in this build".to_string());
+        };
+        {
+            let arc = self.session_for(bot_id);
+            let inner = arc.lock().await;
+            if inner.state == ComputerSessionState::NoDriver || !inner.driver.available {
+                let reason = inner
+                    .driver
+                    .reason
+                    .unwrap_or(ComputerDriverUnavailableReason::NotStarted);
+                return Err(format!(
+                    "driver unavailable: {}",
+                    driver::reason_token(reason)
+                ));
+            }
+            match inner.state {
+                ComputerSessionState::Off | ComputerSessionState::Stopped => {
+                    return Err("driver unavailable: not_started".to_string());
+                }
+                ComputerSessionState::Disconnected => {
+                    return Err("driver unavailable: disconnected".to_string());
+                }
+                _ => {}
+            }
+        }
+
+        let change = match action {
+            ComputerTakeoverAction::Take => control.take(bot_id, request_id),
+            ComputerTakeoverAction::HandBack => control.hand_back(bot_id, request_id),
+        };
+        if change.applied {
+            info!(
+                bot_id = %bot_id, holder = ?change.holder, request_id = %request_id,
+                "computer control changed"
+            );
+            if matches!(action, ComputerTakeoverAction::HandBack) {
+                deps.agent.push_system_update(
+                    bot_id,
+                    "<system-update type=\"computer\">control returned; re-read state before acting</system-update>",
+                );
+            }
+        }
+        let dto = self.snapshot(deps, bot_id, mode).await;
+        if change.applied {
+            emit_session_changed(deps, &dto).await;
+        }
+        Ok(ComputerTakeoverResponse {
+            applied: change.applied,
+            replayed: change.replayed,
+            session: dto,
+        })
+    }
+
+    /// `POST .../target` body: bind the chosen window. In the standard
+    /// tier `targets` is empty (discovery is the driver's), so any
+    /// well-formed pair binds; when candidates exist the pair must be one.
+    pub async fn bind_target(
+        &self,
+        deps: &SessionDeps<'_>,
+        bot_id: &str,
+        mode: ComputerMode,
+        pid: u32,
+        window_id: i64,
+    ) -> Result<ComputerSessionDto, TargetBindError> {
+        if pid == 0 || window_id == 0 {
+            return Err(TargetBindError::Invalid(
+                "pid/window_id missing or not in targets".to_string(),
+            ));
+        }
+        let arc = self.session_for(bot_id);
+        let (dto, changed, bound_kind) = {
+            let mut inner = arc.lock().await;
+            if !inner.is_started() {
+                return Err(TargetBindError::NotStarted);
+            }
+            if !inner.targets.is_empty()
+                && !inner
+                    .targets
+                    .iter()
+                    .any(|t| t.pid == pid && t.window_id == window_id)
+            {
+                return Err(TargetBindError::Invalid(
+                    "pid/window_id missing or not in targets".to_string(),
+                ));
+            }
+            let same = inner
+                .target
+                .as_ref()
+                .map(|t| t.pid == pid && t.window_id == window_id)
+                .unwrap_or(false);
+            let mut changed = false;
+            let mut bound_kind = ComputerAppKind::Unknown;
+            if !same {
+                let app_kind = inner
+                    .targets
+                    .iter()
+                    .find(|t| t.pid == pid && t.window_id == window_id)
+                    .map(|t| t.app_kind)
+                    .unwrap_or(ComputerAppKind::Unknown);
+                bound_kind = app_kind;
+                inner.target = Some(ComputerTargetInfo {
+                    pid,
+                    window_id,
+                    app_name: None,
+                    app_kind,
+                    bound_at: now_rfc3339(),
+                });
+                changed = true;
+            } else {
+                // Same window: restrictive merge like
+                // `note_observation_target` — `targets` kind can only
+                // upgrade the stored kind (`Uwp` always wins over
+                // `Desktop`/`Unknown`, `Desktop` over `Unknown`); a
+                // kindless/less-restrictive candidate never downgrades.
+                // An upgrade is a change: `bound_kind` notifies the
+                // ledger below, exactly like a fresh bind.
+                let stored = inner
+                    .target
+                    .as_ref()
+                    .map(|t| t.app_kind)
+                    .unwrap_or_default();
+                let incoming = inner
+                    .targets
+                    .iter()
+                    .find(|t| t.pid == pid && t.window_id == window_id)
+                    .map(|t| t.app_kind)
+                    .unwrap_or_default();
+                let upgraded = match (stored, incoming) {
+                    (ComputerAppKind::Uwp, _) => None,
+                    (_, ComputerAppKind::Uwp) => Some(ComputerAppKind::Uwp),
+                    (ComputerAppKind::Unknown, ComputerAppKind::Desktop) => {
+                        Some(ComputerAppKind::Desktop)
+                    }
+                    _ => None,
+                };
+                if let Some(kind) = upgraded {
+                    if let Some(target) = inner.target.as_mut() {
+                        target.app_kind = kind;
+                    }
+                    bound_kind = kind;
+                    changed = true;
+                }
+            }
+            let dto = inner.to_dto(
+                mode,
+                self.control_ref(),
+                deps.agent.is_turn_active(bot_id),
+                Instant::now(),
+            );
+            (dto, changed, bound_kind)
+        };
+        if changed {
+            self.notify_target_kind(bot_id, bound_kind);
+            emit_session_changed(deps, &dto).await;
+        }
+        Ok(dto)
+    }
+
+    /// Replace the candidate list (bounded to five). Wave 2 standard tier
+    /// keeps it empty; the bounded tier (O-8) feeds it from discovery.
+    pub async fn set_targets(&self, bot_id: &str, targets: Vec<ComputerTargetInfo>) {
+        let arc = self.session_for(bot_id);
+        let mut inner = arc.lock().await;
+        inner.targets = bound_computer_targets(targets);
+    }
+
+    pub(crate) async fn session_ids(&self) -> Vec<String> {
+        let guard = self
+            .sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.keys().cloned().collect()
+    }
+}
+
+/// Settled state after a `stop`: mode-off teardown lands on `Off`; an
+/// explicit stop preserves a `NoDriver` verdict (it carries the
+/// unavailable reason and nothing was running); everything else lands
+/// on `Stopped`.
+fn stop_next_state(for_mode_off: bool, previous: ComputerSessionState) -> ComputerSessionState {
+    if for_mode_off {
+        ComputerSessionState::Off
+    } else if previous == ComputerSessionState::NoDriver {
+        ComputerSessionState::NoDriver
+    } else {
+        ComputerSessionState::Stopped
+    }
+}
+
+fn unavailable_message(
+    reason: ComputerDriverUnavailableReason,
+    version: Option<&str>,
+    detail: Option<&str>,
+) -> String {
+    match reason {
+        ComputerDriverUnavailableReason::Incompatible => {
+            let detail = detail.unwrap_or_default().trim();
+            if detail.is_empty() {
+                "incompatible driver".to_string()
+            } else {
+                format!("incompatible driver: {detail}")
+            }
+        }
+        ComputerDriverUnavailableReason::UnsupportedVersion => {
+            let version = version.unwrap_or_default().trim();
+            if version.is_empty() {
+                format!("driver unavailable: {}", driver::reason_token(reason))
+            } else {
+                format!("driver unavailable: unsupported version {version}")
+            }
+        }
+        other => format!("driver unavailable: {}", driver::reason_token(other)),
+    }
+}
+
+/// Persist `bot_id`'s computer allowlist entry for `server_id`:
+/// per-bot lock, re-read, append only when absent (idempotent — an
+/// already-listed id writes nothing). Fail-closed unless the mode is
+/// `Computer` or `Vm` (#7: `Off` too, not only `Browser`): the computer
+/// driver surface exists only in those modes, so a start that reaches
+/// this helper in `Off`/`Browser` mode is a bug and must surface as
+/// the start's 409, never as a silent success with no allowlist entry.
+pub async fn write_computer_allowlist_id(
+    deps: &SessionDeps<'_>,
+    bot_id: &str,
+    server_id: &str,
+) -> Result<(), String> {
+    let lock = crate::handlers::clone_lock_for(bot_id);
+    let _guard = lock.lock_owned().await;
+    let bot = deps
+        .bot_manager
+        .get_bot(bot_id)
+        .await
+        .map_err(|err| format!("could not allowlist the driver server: {err}"))?
+        .ok_or_else(|| "could not allowlist the driver server: bot not found".to_string())?;
+    if !matches!(bot.computer.mode, ComputerMode::Computer | ComputerMode::Vm) {
+        return Err(format!(
+            "could not allowlist the driver server: computer mode is {:?}",
+            bot.computer.mode
+        )
+        .to_ascii_lowercase());
+    }
+    if bot.computer.mcp_servers.iter().any(|id| id == server_id) {
+        return Ok(());
+    }
+    let mut computer = bot.computer.clone();
+    computer.mcp_servers.push(server_id.to_string());
+    deps.bot_manager
+        .update_bot(
+            bot_id,
+            UpdateBotRequest {
+                computer: Some(computer),
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|err| format!("could not allowlist the driver server: {err}"))?;
+    Ok(())
+}
+
+/// Persist + broadcast one `ComputerSessionChanged` event (the approval
+/// gate's emit pattern: SQLite first, then the broadcast channel).
+pub async fn emit_session_changed(deps: &SessionDeps<'_>, dto: &ComputerSessionDto) {
+    let kind = kumo_proto::EventKind::ComputerSessionChanged {
+        session: Box::new(dto.clone()),
+    };
+    match deps.db.append_event(Some(&dto.bot_id), &kind).await {
+        Ok(envelope) => {
+            let _ = deps.event_tx.send(envelope);
+        }
+        Err(err) => {
+            warn!(bot_id = %dto.bot_id, error = %err, "failed to persist computer session event");
+        }
+    }
+}
+
+/// Report of [`sweep_computer_sessions`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ComputerSweepReport {
+    /// In-memory sessions pulled back to `Off` (frames cleared).
+    pub sessions_reset: usize,
+    /// Orphan daemon pid files found under `<home>/computer/*`.
+    pub orphans_warned: usize,
+    /// Whether the sweep attempted to stop an orphan. Always `false` in
+    /// this slice: the C1 sweep is warn-only in both O-6 gate states (the
+    /// stop path against a foreign daemon is unimplemented pending the
+    /// O-6 probe), so reporting a derived value here would be theatre.
+    pub orphan_stop_attempted: bool,
+}
+
+/// Boot reconciliation (contract §1.6): reset in-memory sessions to `Off`
+/// and clear frame/observation slots. Starts and stops **no** process;
+/// orphan daemons are only warned about while the O-6 gate is closed.
+pub(crate) async fn sweep_sessions(
+    manager: &ComputerSessionManager,
+    home: Option<&Path>,
+) -> ComputerSweepReport {
+    let mut report = ComputerSweepReport::default();
+    for bot_id in manager.session_ids().await {
+        let arc = manager.session_for(&bot_id);
+        let mut inner = arc.lock().await;
+        if inner.state != ComputerSessionState::Off || inner.frame.is_some() {
+            report.sessions_reset += 1;
+        }
+        inner.frame = None;
+        inner.target = None;
+        inner.set_state(ComputerSessionState::Off);
+        drop(inner);
+        if let Some(control) = manager.control_ref() {
+            control.stop(&bot_id);
+            control.clear_observation(&bot_id);
+        }
+    }
+    if let Some(home) = home {
+        report.orphans_warned = sweep_orphan_computer_daemons(home);
+        // C1's sweep only ever warns (contract §1.6/O-6); it attempts no
+        // stop in either gate state, hence the field stays `false`.
+        report.orphan_stop_attempted = false;
+    }
+    report
+}
+
+/// Daemon-start sweep (re-exported from `kumo_server` for `kumod`).
+pub async fn sweep_computer_sessions(state: AppState) -> ComputerSweepReport {
+    let home = crate::handlers::resolve_data_home(&state).await;
+    sweep_sessions(&state.computer_sessions, home.as_deref()).await
+}
+
+/// Synchronous computer teardown for the mode-off PATCH path and bot
+/// deletion: stops the session (daemon + shim) without touching the
+/// allowlist entry.
+pub async fn teardown_computer_session(state: &AppState, bot_id: &str, mode: ComputerMode) {
+    let deps = SessionDeps {
+        db: &state.db,
+        event_tx: &state.event_tx,
+        mcp: &state.mcp_manager,
+        bot_manager: &state.bot_manager,
+        agent: &state.agent_loop,
+    };
+    state
+        .computer_sessions
+        .stop(&deps, bot_id, mode, true)
+        .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rfc3339_formatting_is_calendar_correct() {
+        assert_eq!(fmt_rfc3339(UNIX_EPOCH), "1970-01-01T00:00:00Z");
+        assert_eq!(
+            fmt_rfc3339(UNIX_EPOCH + Duration::from_secs(1_704_067_200)),
+            "2024-01-01T00:00:00Z"
+        );
+        assert_eq!(
+            fmt_rfc3339(UNIX_EPOCH + Duration::from_secs(1_735_689_599)),
+            "2024-12-31T23:59:59Z"
+        );
+    }
+
+    #[test]
+    fn target_app_kind_comes_from_list_apps() {
+        assert_eq!(app_kind_from_list_apps(Some("uwp")), ComputerAppKind::Uwp);
+        assert_eq!(app_kind_from_list_apps(Some("UWP")), ComputerAppKind::Uwp);
+        assert_eq!(
+            app_kind_from_list_apps(Some("desktop")),
+            ComputerAppKind::Desktop
+        );
+        assert_eq!(
+            app_kind_from_list_apps(Some("something-else")),
+            ComputerAppKind::Unknown
+        );
+        assert_eq!(app_kind_from_list_apps(None), ComputerAppKind::Unknown);
+    }
+
+    #[test]
+    fn dto_has_no_frame_or_liveness_without_evidence() {
+        // Scope (honest): this pins only the DTO derivation — with no
+        // captured frame and no liveness stamp the DTO invents neither.
+        // The GET-time `Disconnected` transition itself is decided by
+        // `disconnected_should_fire` and covered by
+        // `disconnected_decision_matrix` below (a fake daemon process is
+        // not available to unit tests, so no HTTP-level transition test
+        // is claimed here).
+        let mut inner = SessionInner::new("bot_1");
+        inner.state = ComputerSessionState::Ready;
+        let dto = inner.to_dto(ComputerMode::Computer, None, false, Instant::now());
+        assert!(dto.frame.is_none());
+        assert!(dto.liveness_age_ms.is_none());
+    }
+
+    #[test]
+    fn disconnected_decision_matrix() {
+        let now = Instant::now();
+        let fresh = Some(now);
+        let stale = Some(now - COMPUTER_DISCONNECT_AFTER - Duration::from_secs(1));
+        let ready = ComputerSessionState::Ready;
+        // Healthy: fresh stamp, live shim -> no transition.
+        assert!(!disconnected_should_fire(ready, true, false, fresh, now));
+        // (b) trigger: stamp older than the disconnect age -> fires. This
+        // is the path `start` now feeds by stamping liveness on the
+        // healthy probe (and the gate re-stamps on every good read).
+        assert!(disconnected_should_fire(ready, true, false, stale, now));
+        // Exactly at the boundary does not fire (strictly older than).
+        assert!(!disconnected_should_fire(
+            ready,
+            true,
+            false,
+            Some(now - COMPUTER_DISCONNECT_AFTER),
+            now
+        ));
+        // Dead MCP shim fires regardless of the stamp.
+        assert!(disconnected_should_fire(ready, true, true, fresh, now));
+        assert!(disconnected_should_fire(ready, true, true, None, now));
+        // No stamp alone never fires (never fabricated).
+        assert!(!disconnected_should_fire(ready, true, false, None, now));
+        // Non-Ready states and daemon-less records never fire.
+        assert!(!disconnected_should_fire(
+            ComputerSessionState::Off,
+            true,
+            true,
+            stale,
+            now
+        ));
+        assert!(!disconnected_should_fire(
+            ComputerSessionState::Disconnected,
+            true,
+            true,
+            stale,
+            now
+        ));
+        assert!(!disconnected_should_fire(ready, false, true, stale, now));
+    }
+
+    #[test]
+    fn dto_derives_holder_states() {
+        let control = ComputerControl::new();
+        let mut inner = SessionInner::new("bot_1");
+        inner.state = ComputerSessionState::Ready;
+
+        let ready = inner.to_dto(
+            ComputerMode::Computer,
+            Some(&control),
+            false,
+            Instant::now(),
+        );
+        assert_eq!(ready.state, ComputerSessionState::Ready);
+
+        control.take("bot_1", "r1");
+        let user = inner.to_dto(
+            ComputerMode::Computer,
+            Some(&control),
+            false,
+            Instant::now(),
+        );
+        assert_eq!(user.state, ComputerSessionState::UserDriving);
+
+        let _guard = control.note_parked("bot_1");
+        let waiting = inner.to_dto(
+            ComputerMode::Computer,
+            Some(&control),
+            false,
+            Instant::now(),
+        );
+        assert_eq!(waiting.state, ComputerSessionState::BotWaiting);
+        assert_eq!(waiting.parked_calls, 1);
+    }
+
+    #[test]
+    fn unwired_control_dto_never_claims_bot_driving() {
+        // SEC-F4: with no wired control every call fails closed, so
+        // the DTO must not claim "bot sürüyor" from a bare turn flag.
+        // The frozen proto holder has no neutral variant (only
+        // `Bot`/`User`, non-Optional), so neutrality rides on the
+        // derived state: base `Ready`, never a driving state.
+        let mut inner = SessionInner::new("bot_1");
+        inner.state = ComputerSessionState::Ready;
+        let dto = inner.to_dto(ComputerMode::Computer, None, true, Instant::now());
+        assert_eq!(dto.state, ComputerSessionState::Ready);
+        assert_eq!(dto.parked_calls, 0);
+        assert!(dto.holder_since.is_none());
+        assert!(!dto.needs_fresh_read);
+
+        // A stored driving state is likewise not re-derived unwired.
+        inner.state = ComputerSessionState::BotDriving;
+        let dto = inner.to_dto(ComputerMode::Computer, None, true, Instant::now());
+        assert_eq!(dto.state, ComputerSessionState::Ready);
+
+        // Some-arm regression guard: wired control + active turn
+        // keeps the existing `BotDriving` derivation and holder.
+        let control = ComputerControl::new();
+        inner.state = ComputerSessionState::Ready;
+        let wired = inner.to_dto(ComputerMode::Computer, Some(&control), true, Instant::now());
+        assert_eq!(wired.state, ComputerSessionState::BotDriving);
+        assert_eq!(wired.holder, ComputerControlHolder::Bot);
+    }
+
+    #[tokio::test]
+    async fn target_binds_from_first_observation() {
+        let manager = ComputerSessionManager::new(Some(Arc::new(ComputerControl::new())));
+        manager
+            .note_observation_target("bot_1", 42, 7, ComputerAppKind::Desktop)
+            .await;
+        let arc = manager.session_for("bot_1");
+        let inner = arc.lock().await;
+        let target = inner.target.clone().expect("first observation binds");
+        assert_eq!((target.pid, target.window_id), (42, 7));
+        assert_eq!(target.app_kind, ComputerAppKind::Desktop);
+        // A later read of another window re-binds.
+        drop(inner);
+        manager
+            .note_observation_target("bot_1", 43, 8, ComputerAppKind::Unknown)
+            .await;
+        let inner = arc.lock().await;
+        assert_eq!(inner.target.as_ref().unwrap().window_id, 8);
+    }
+
+    #[tokio::test]
+    async fn observation_target_kind_upgrades_but_never_downgrades() {
+        let manager = ComputerSessionManager::new(Some(Arc::new(ComputerControl::new())));
+        // Unknown first, then the `list_apps` kind for the same window.
+        manager
+            .note_observation_target("bot_1", 42, 7, ComputerAppKind::Unknown)
+            .await;
+        manager
+            .note_observation_target("bot_1", 42, 7, ComputerAppKind::Desktop)
+            .await;
+        let arc = manager.session_for("bot_1");
+        assert_eq!(
+            arc.lock().await.target.as_ref().unwrap().app_kind,
+            ComputerAppKind::Desktop,
+            "known kind upgrades Unknown for the same window"
+        );
+        drop(arc.lock().await);
+        // A later kindless read of the same window keeps Desktop.
+        manager
+            .note_observation_target("bot_1", 42, 7, ComputerAppKind::Unknown)
+            .await;
+        assert_eq!(
+            manager
+                .session_for("bot_1")
+                .lock()
+                .await
+                .target
+                .as_ref()
+                .unwrap()
+                .app_kind,
+            ComputerAppKind::Desktop,
+            "a kindless re-read never downgrades a known kind"
+        );
+        drop(manager.session_for("bot_1").lock().await);
+        // #9: a `Uwp` classification of the same window always upgrades
+        // a recorded `Desktop` (more restrictive kind wins), and a
+        // later `Desktop`/kindless re-read never downgrades it back.
+        manager
+            .note_observation_target("bot_1", 42, 7, ComputerAppKind::Uwp)
+            .await;
+        assert_eq!(
+            manager
+                .session_for("bot_1")
+                .lock()
+                .await
+                .target
+                .as_ref()
+                .unwrap()
+                .app_kind,
+            ComputerAppKind::Uwp,
+            "Uwp upgrades a recorded Desktop for the same window"
+        );
+        drop(manager.session_for("bot_1").lock().await);
+        manager
+            .note_observation_target("bot_1", 42, 7, ComputerAppKind::Desktop)
+            .await;
+        assert_eq!(
+            manager
+                .session_for("bot_1")
+                .lock()
+                .await
+                .target
+                .as_ref()
+                .unwrap()
+                .app_kind,
+            ComputerAppKind::Uwp,
+            "Desktop re-read never downgrades a recorded Uwp"
+        );
+    }
+
+    #[tokio::test]
+    async fn uwp_upgrade_notifies_gate_ledger() {
+        // #9 second half: the Uwp upgrade is also reported to the gate
+        // ledger (the agent gate blocks UWP mutations from there), and
+        // a later less-restrictive re-read leaves the ledger at Uwp.
+        let control = Arc::new(ComputerControl::new());
+        let manager = ComputerSessionManager::new(Some(control.clone()));
+        let shared = Arc::new(kumo_agent::computer_gate::SharedComputerControl::new(
+            control,
+        ));
+        manager.set_shared_control(shared.clone());
+
+        manager
+            .note_observation_target("bot_1", 42, 7, ComputerAppKind::Desktop)
+            .await;
+        assert_eq!(shared.target_app_kind("bot_1"), GateAppKind::Desktop);
+
+        manager
+            .note_observation_target("bot_1", 42, 7, ComputerAppKind::Uwp)
+            .await;
+        assert_eq!(
+            shared.target_app_kind("bot_1"),
+            GateAppKind::Uwp,
+            "ledger notified of the Uwp upgrade"
+        );
+
+        manager
+            .note_observation_target("bot_1", 42, 7, ComputerAppKind::Desktop)
+            .await;
+        assert_eq!(
+            shared.target_app_kind("bot_1"),
+            GateAppKind::Uwp,
+            "no downgrade notification for a Desktop re-read"
+        );
+    }
+
+    #[tokio::test]
+    async fn ledger_kind_not_applied_to_a_different_window() {
+        // #2: ledger says Desktop (from window 42/7); an observation of
+        // window 43/8 must bind Unknown — never inherit the other
+        // window's kind (old Desktop -> new UWP would fail open).
+        let control = Arc::new(ComputerControl::new());
+        let manager = ComputerSessionManager::new(Some(control.clone()));
+        let shared = Arc::new(kumo_agent::computer_gate::SharedComputerControl::new(
+            control.clone(),
+        ));
+        manager.set_shared_control(shared.clone());
+
+        manager
+            .note_observation_target("bot_1", 42, 7, ComputerAppKind::Desktop)
+            .await;
+        assert_eq!(shared.target_app_kind("bot_1"), GateAppKind::Desktop);
+
+        control.note_observation("bot_1", kumo_security::Observation::now(43, 8, 5));
+        let synced = manager.sync_target_from_observation("bot_1").await.unwrap();
+        assert_eq!((synced.pid, synced.window_id), (43, 8));
+        assert_eq!(
+            synced.app_kind,
+            ComputerAppKind::Unknown,
+            "ledger kind of a different window must not be applied"
+        );
+        assert_eq!(
+            shared.target_app_kind("bot_1"),
+            GateAppKind::Unknown,
+            "sync re-notifies the ledger with the new window's kind"
+        );
+    }
+
+    #[test]
+    fn stop_next_state_matrix() {
+        // #5 helper (the unlocked shutdown itself needs a fake daemon
+        // process, which no fixture provides — see start_never_spawns…
+        // honesty note below).
+        use ComputerSessionState as S;
+        assert_eq!(stop_next_state(true, S::Ready), S::Off);
+        assert_eq!(stop_next_state(true, S::NoDriver), S::Off);
+        assert_eq!(stop_next_state(false, S::NoDriver), S::NoDriver);
+        assert_eq!(stop_next_state(false, S::Ready), S::Stopped);
+        assert_eq!(stop_next_state(false, S::Off), S::Stopped);
+    }
+
+    #[tokio::test]
+    async fn lock_observation_binds_target_and_kind_in_dto() {
+        // Production agent flow: the gate writes ONLY the shared lock's
+        // observation slot (plus its ledger kind from `list_apps`); the
+        // session layer must surface both in the DTO. This is the
+        // blocker chain (`control.observation -> inner.target -> DTO`)
+        // that previously read nowhere, leaving `target` always None.
+        let control = Arc::new(ComputerControl::new());
+        let manager = ComputerSessionManager::new(Some(control.clone()));
+        let shared = Arc::new(kumo_agent::computer_gate::SharedComputerControl::new(
+            control.clone(),
+        ));
+        manager.set_shared_control(shared.clone());
+        shared.note_target_app_kind("bot_1", ComputerAppKind::Desktop);
+
+        // Gate-side successful read lands only in the lock.
+        control.note_observation("bot_1", kumo_security::Observation::now(42, 7, 3));
+
+        // Before any sync, the DTO already follows the observation
+        // (kind Unknown: the observation itself carries none).
+        let arc = manager.session_for("bot_1");
+        let dto = arc.lock().await.to_dto(
+            ComputerMode::Computer,
+            Some(&control),
+            false,
+            Instant::now(),
+        );
+        let target = dto.target.expect("DTO target follows the observation");
+        assert_eq!((target.pid, target.window_id), (42, 7));
+        assert_eq!(target.app_kind, ComputerAppKind::Unknown);
+
+        // The sync (snapshot/frame path) binds the observed window. The
+        // gate ledger is a window-less scalar (#2), so with no stored
+        // target yet its kind is NOT trusted for this first window —
+        // the bind lands `Unknown` (never an unverifiable `Desktop`).
+        let synced = manager
+            .sync_target_from_observation("bot_1")
+            .await
+            .expect("sync binds the observed window");
+        assert_eq!(
+            synced.app_kind,
+            ComputerAppKind::Unknown,
+            "window-less ledger kind is ignored without a same-window bind"
+        );
+        // Once the window is the stored target, a ledger kind fed by
+        // `list_apps` for that same window applies on the next sync.
+        shared.note_target_app_kind("bot_1", ComputerAppKind::Desktop);
+        let synced = manager
+            .sync_target_from_observation("bot_1")
+            .await
+            .expect("sync re-reads same window");
+        assert_eq!(
+            synced.app_kind,
+            ComputerAppKind::Desktop,
+            "kind comes from the gate ledger for the same window"
+        );
+        let dto = arc.lock().await.to_dto(
+            ComputerMode::Computer,
+            Some(&control),
+            false,
+            Instant::now(),
+        );
+        let target = dto.target.expect("target persisted");
+        assert_eq!((target.pid, target.window_id), (42, 7));
+        assert_eq!(target.app_kind, ComputerAppKind::Desktop);
+        assert_eq!(
+            shared.target_app_kind("bot_1"),
+            GateAppKind::Desktop,
+            "manager notified the gate ledger on bind"
+        );
+
+        // A kindless re-read of a new window re-binds without inventing a
+        // kind, and sync never spawns or resurrects a daemon.
+        shared.note_target_app_kind("bot_1", ComputerAppKind::Unknown);
+        control.note_observation("bot_1", kumo_security::Observation::now(43, 8, 4));
+        let synced = manager.sync_target_from_observation("bot_1").await.unwrap();
+        assert_eq!((synced.pid, synced.window_id), (43, 8));
+        assert_eq!(synced.app_kind, ComputerAppKind::Unknown);
+        assert!(arc.lock().await.daemon.is_none(), "sync never spawns");
+    }
+
+    #[tokio::test]
+    async fn start_never_spawns_from_an_agent_call() {
+        // Observation/liveness notes (the agent-call path) must leave the
+        // daemon untouched: only POST .../start may spawn (contract §1.6).
+        // Honest scope (#4): `start` Phase B/C (daemon spawn/probe/clone,
+        // allowlist write), the generation-discard commit in Phase C,
+        // the ≈100 s concurrent-start poll timeout and the `stop`
+        // unlocked-shutdown path are NOT covered by any test here —
+        // they need a fake cua-driver daemon fixture and none exists;
+        // only pure state derivations and this no-spawn invariant are
+        // pinned.
+        let manager = ComputerSessionManager::new(Some(Arc::new(ComputerControl::new())));
+        manager.note_driver_ok("bot_1");
+        manager
+            .note_observation_target("bot_1", 1, 2, ComputerAppKind::Unknown)
+            .await;
+        let arc = manager.session_for("bot_1");
+        let inner = arc.lock().await;
+        assert!(inner.daemon.is_none(), "no daemon may appear from a read");
+        assert_eq!(inner.state, ComputerSessionState::Off);
+    }
+
+    #[tokio::test]
+    async fn boot_orphan_sweep_is_gated_by_o6() {
+        let root = std::env::temp_dir().join(format!(
+            "kumo_computer_sweep_{}",
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let pid_file = root
+            .join("computer")
+            .join("bot_1")
+            .join("cua-driver-home")
+            .join("daemon.pid");
+        std::fs::create_dir_all(pid_file.parent().unwrap()).unwrap();
+        std::fs::write(&pid_file, "12345").unwrap();
+
+        let control = Arc::new(ComputerControl::new());
+        let manager = ComputerSessionManager::new(Some(control.clone()));
+        // Seed a live-looking session + observation, then sweep.
+        control.take("bot_1", "r1");
+        control.note_observation("bot_1", kumo_security::Observation::now(1, 2, 3));
+        {
+            let arc = manager.session_for("bot_1");
+            let mut inner = arc.lock().await;
+            inner.state = ComputerSessionState::Ready;
+        }
+
+        let report = sweep_sessions(&manager, Some(&root)).await;
+        assert_eq!(report.orphans_warned, 1, "pid file counted + warned");
+        assert!(
+            !report.orphan_stop_attempted,
+            "O-6 gate closed: sweep never stops a foreign daemon"
+        );
+        assert_eq!(report.sessions_reset, 1);
+        let arc = manager.session_for("bot_1");
+        let inner = arc.lock().await;
+        assert_eq!(inner.state, ComputerSessionState::Off);
+        assert!(inner.frame.is_none());
+        drop(inner);
+        assert!(
+            control.observation("bot_1").is_none(),
+            "observation cleared"
+        );
+        assert_eq!(
+            control.holder("bot_1"),
+            ComputerControlHolder::Bot,
+            "control.stop returns the holder to the bot"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
