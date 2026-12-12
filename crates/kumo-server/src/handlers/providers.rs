@@ -506,6 +506,10 @@ pub async fn test_provider(
                 .is_some_and(is_auth_failure)
             {
                 kumo_provider::auth_probe::clear_probe_cache();
+                // A dead token leaves no catalogue to serve either: drop
+                // the cached list so the picker cannot offer rows the
+                // account can no longer run.
+                state.external_agents.invalidate_copilot_models();
             }
             Ok(Json(resp))
         }

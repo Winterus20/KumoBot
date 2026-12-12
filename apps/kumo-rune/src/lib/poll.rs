@@ -93,6 +93,7 @@ fn ensure_client(s: &mut AppState) {
 pub(super) fn poll_app(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     ensure_client(s);
     s.ensure_header_model_prefs_loaded();
+    s.flush_provider_model_cache();
     // Model lists come from disk first: the picker has rows on its first open
     // even while the daemon is still answering.
     s.ensure_provider_model_cache_loaded();
@@ -110,6 +111,15 @@ pub(super) fn poll_app(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     let bots_before = s.bots.len();
     let selected_before = s.selected_bot.clone();
     let mut changed = s.poll_client();
+    if s.tick_header_effort_probe() {
+        changed = true;
+    }
+    // The picker lives on the Chat tab only; leaving it closes the menu
+    // (and any probe it was waiting on) instead of resurrecting it later.
+    if s.tab != RailTab::Chat && s.header_model_menu_open {
+        s.close_header_model_menu();
+        changed = true;
+    }
     // Bot editor autosave: fire the debounced commit when due, and keep
     // the panel's bridge TextEdits seeded from the draft strings.
     s.tick_bot_edit();

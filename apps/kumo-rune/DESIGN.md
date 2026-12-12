@@ -59,6 +59,7 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
   sabitleri theme.rs'den yeniden türetir; kod ve denetim sürüklenemez).
 - Tek accent rengi; bot başına kimlik accent'i botun gövde rengidir ve kullanıcı balonu, gönder düğmesi ile seçili bot satırında taşınır (metin mürekkebi kontrastla çift olarak seçilir, gövde koyulaştırılabilir). Etkileşim durumu (focus/hover) ile küçük seçim göstergeleri (check ikonu, seçim kenarlığı, "yeni" rozeti) global accent'te kalır; kimlik rengi dolu yüzeylerde yaşar: rail seçim hapı, sağ panel Bot/İş sekmeleri, SDUI panel çipleri, tema ve onay segmentleri, gönder düğmesi, kullanıcı balonu, sağlayıcı simge karosu, seçili bot satırı ile palet seçim hapının yıkaması. Durum renkleri (success/warning/danger) yalnız işlevsel
   anlam taşır, dekor değil.
+- Hiyerarşi renkten değil mürekkepten kurulur: seçili satır, açık hap ve vurgu durumu birincil mürekkep + dolgu yükselişiyle okunur; accent yalnız tik, nokta ve odak gibi küçük işaretlerde harcanır (MausBot kuralı). İki çerçeve aynı anda renkli parlamaz.
 - Mürekkep basamakları yüzeye göre çözülür: birincil metin her yerde 7:1,
   ikincil metin 7:1, en soluk katman 4.5:1 (canvas/surface/raised üzerinde;
   overlay yalnız birincil ya da accent mürekkep taşır).
@@ -157,10 +158,11 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
 - Yüz: gözler + ağız. Ağız mood/state ile değişir (mutlu büyür, beklerken düzleşir).
 - Durumlar gerçek olaylardan beslenir: Thinking/Working (akış), Waiting (onay),
   Blocked (red), Done (bitiş pulse). Mood yalnız nötr/mutlu; ifade yükü state+ağızda.
-- Hacim hissi stroke halkasıyla verilir; canlı shader yok. Ribbons yalnız
+- Hacim hissi basamaklı kubbe katmanlarıyla verilir (2026-12-12): sol üstte ışık basamakları, altta gölge basamakları; tekdüze kontur halkası yok, canlı shader yok. Ribbons yalnız
   Working/Done'da, gövde tonlarında çizilir.
 - Bakış izleme spring hızıyla çalışır: yarıda kesilen hareket momentumunu korur.
   İmleç takibi sol panel satırında ve Görünüm önizlemesinde çalışır: bakış imlecin avatar içindeki konumuna tam döner (sol alt köşe → sol alta; menzil 1.25× boyut). İmleç avatarın dışındayken takip etmez, ayrılınca spring ile dine döner. Header hapı, mesaj oluğu ve boş durum hep durağandır; idle bot dinlenirken bakış/kırpma/nefes de durur. Meşgul/onay durum animasyonları sürer. Gövde bakışla döner: El rotate_y + perspektif (yaw), pitch dikey sıkışma, ~3° lean; gözler şekil içinde ayrıca hafif paralaks kayar (çift dönüşüm garip görünür; gözler gövde dönüşüne biner).
+- Tıklama/seçim zıplaması (2026-12-12): seçim pop'u tam squash-stretch hop'tur — öngerilme çökmesi, fırlama esnemesi, iniş ezilmesi, sönümlü oturma salınımı + sparkle patlaması; gövde alt çapadan deforme olur, yüz birlikte biner. Azaltılmış hareket veya "Avatar hareketi" kapalıyken hiçbiri çalışmaz.
 - Fotoğraf (varsa) üretilen gövdenin yerine geçer; çözülemezse baş harf döşemesi.
   Özel renk (#rrggbb) ton/galeri rengini ezer.
 - Azaltılmış hareket OS tercihine bağlıdır (Cx::is_reduced_motion): canlı poz

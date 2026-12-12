@@ -477,7 +477,7 @@ fn render_collapsed(s: &AppState, theme: &UiTheme, width: f32, win_w: f32) -> El
                     // Same open path as Ctrl+K (root_view palette_shortcut):
                     // the palette input takes focus as the card mounts.
                     st.palette_open = true;
-                    st.header_model_menu_open = false;
+                    st.close_header_model_menu();
                     st.bot_context_menu = None;
                     st.palette_selected = 0;
                     st.ensure_providers_loaded();

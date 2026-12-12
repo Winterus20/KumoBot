@@ -28,6 +28,9 @@ pub fn pose_changed(a: &crate::avatar::motion::Pose, b: &crate::avatar::motion::
         || (a.lift - b.lift).abs() > EPS
         || (a.ribbon_working - b.ribbon_working).abs() > EPS
         || (a.ribbon_done - b.ribbon_done).abs() > EPS
+        || (a.squash - b.squash).abs() > EPS
+        || (a.hop_dy - b.hop_dy).abs() > EPS
+        || (a.sparkle - b.sparkle).abs() > EPS
 }
 
 /// State key for one SDUI form field edit: `{panel_id}:{field_name}`.
@@ -188,19 +191,37 @@ fn format_micro_price(micro: u64) -> String {
 /// card: id + display_name case-insensitive substring, plus an alias
 /// pass where separators are ignored ("gpt5" finds "gpt-5"). An empty
 /// query matches everything.
+/// Turkish-aware case fold for search: locale-insensitive lowercasing maps
+/// dotted capital I to i+combining-dot and ASCII I to i, neither of which
+/// meets its Turkish counterpart ("I" never finds a model starting with a
+/// dotless i, a dotted-capital query never finds a plain i). Fold first.
+pub fn fold_tr(s: &str) -> String {
+    // The whole i-family (I, dotted capital, dotless small, plain i) folds
+    // to plain i: model ids and provider brands mix ASCII and Turkish
+    // casing, and strict Turkish folding would make "openai" miss "OpenAI"
+    // while "I" misses a dotless-i model. Search correctness here means
+    // never missing, occasionally over-matching.
+    s.chars()
+        .flat_map(|c| match c {
+            'İ' | 'I' | 'ı' => vec!['i'],
+            _ => c.to_lowercase().collect::<Vec<_>>(),
+        })
+        .collect()
+}
+
 pub fn model_search_matches(model_id: &str, display_name: Option<&str>, query: &str) -> bool {
-    let query = query.trim().to_lowercase();
+    let query = fold_tr(query.trim());
     if query.is_empty() {
         return true;
     }
-    if model_id.to_lowercase().contains(&query) {
+    if fold_tr(model_id).contains(&query) {
         return true;
     }
-    if display_name.is_some_and(|n| n.to_lowercase().contains(&query)) {
+    if display_name.is_some_and(|n| fold_tr(n).contains(&query)) {
         return true;
     }
     let norm = |s: &str| {
-        s.to_lowercase()
+        fold_tr(s)
             .chars()
             .filter(|c| c.is_alphanumeric())
             .collect::<String>()

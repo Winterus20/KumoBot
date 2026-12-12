@@ -272,9 +272,9 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_botto
             .radius(radius::SHEET)
             .fill(theme.composer_fill)
             .border(1.0, theme.border)
-            // An input well in the pane, not a floating card: the fill recesses
-            // (`composer_fill` = inset) and the hairline above it is the seam, so
-            // no shadow is needed here.
+            // The pill is one step above the pane (`composer_fill` = raised)
+            // and sealed by its hairline, so no shadow is needed here; the
+            // recesses inside it (segment, chips) stay `inset`.
             .center_y()
             .child(
                 el()

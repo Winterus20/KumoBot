@@ -164,7 +164,8 @@ fn pending_card(s: &AppState, kit: &Kit, theme: &UiTheme, a: &ApprovalRequest, c
         .radius(radius::CARD)
         .fill(theme.card)
         .border(1.0, theme.border)
-        .shadow(4.0, 16.0, theme.shadow_color())
+        // Flat like every in-conversation card: only floating layers
+        // (menu, palette) cast shadows; this card sits in the reading flow.
         .child(
             text(kind_title(a.kind, &a.summary))
                 .font(ts::TITLE)

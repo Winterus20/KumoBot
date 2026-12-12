@@ -54,7 +54,7 @@ mod types;
 mod tests;
 
 pub use helpers::{
-    avatar_done_pulse, day_label, model_capability_label, model_capability_suffix,
+    avatar_done_pulse, day_label, fold_tr, model_capability_label, model_capability_suffix,
     model_context_label, model_context_suffix, model_price_label, model_price_suffix,
     model_search_matches, panel_form_key, pose_changed, time_label,
 };
@@ -133,6 +133,8 @@ pub struct AppState {
     /// Whether the targeted probe load was actually sent for the pending
     /// pick (an in-flight prefetch landing first forces the retry).
     pub header_model_effort_probe_sent: bool,
+    /// Epoch ms when the pending probe was created (poll timeout guard).
+    pub header_model_effort_probe_since_ms: u64,
     /// Most-recent header/panel model picks, (entry_id, model_id),
     /// newest first (max 5): shortcut section in the header menu.
     pub header_recents: Vec<(String, String)>,
@@ -338,6 +340,8 @@ pub struct AppState {
     /// first poll arms it.
     model_cache_path: Option<PathBuf>,
     model_cache_loaded: bool,
+    model_cache_last_write_ms: u64,
+    model_cache_dirty: bool,
     pub provider_models_open: HashSet<String>,
     pub provider_code_edit: TextEdit,
     pub provider_code_target: Option<String>,

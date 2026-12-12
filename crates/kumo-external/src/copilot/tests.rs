@@ -26,15 +26,20 @@ fn model_list_cache_serves_fresh_entries_and_expires_at_its_ttl() {
     let mut cache = ModelListCache::new(Duration::from_secs(300));
     let t0 = Instant::now();
     assert!(cache.get(t0).is_none(), "empty cache asks the network");
-    cache.put(
+    let gen = cache.generation();
+    assert!(cache.put(
+        gen,
         t0,
         vec![ProviderModelInfo {
             id: "gpt-x".to_string(),
             ..Default::default()
         }],
-    );
+    ));
     assert_eq!(
-        cache.get(t0 + Duration::from_secs(299)).expect("fresh entry")[0].id,
+        cache
+            .get(t0 + Duration::from_secs(299))
+            .expect("fresh entry")[0]
+            .id,
         "gpt-x"
     );
     assert!(
@@ -43,6 +48,19 @@ fn model_list_cache_serves_fresh_entries_and_expires_at_its_ttl() {
     );
     cache.clear();
     assert!(cache.get(t0).is_none(), "sign-out drops the cached list");
+    // A fetch that started before the clear must not write its list back.
+    assert!(
+        !cache.put(
+            gen,
+            t0,
+            vec![ProviderModelInfo {
+                id: "stale".to_string(),
+                ..Default::default()
+            }],
+        ),
+        "stale generation rejected"
+    );
+    assert!(cache.get(t0).is_none());
 }
 
 #[test]
@@ -227,6 +245,58 @@ fn parse_copilot_capi_models_filters_chat_enabled_and_extracts_efforts() {
     assert_eq!(parsed[1].context_window, Some(128_000));
     assert!(parsed[1].supported_efforts.is_empty());
     assert_eq!(parsed[1].default_effort, None);
+}
+
+#[test]
+fn parse_copilot_capi_models_accepts_effort_forms_and_thinking_flag() {
+    let payload = json!({
+        "data": [
+            {
+                "id": "bool-model",
+                "capabilities": {
+                    "type": "chat",
+                    "supports": { "reasoning_effort": true }
+                }
+            },
+            {
+                "id": "scalar-model",
+                "capabilities": {
+                    "type": "chat",
+                    "supports": { "reasoning_effort": "High" }
+                }
+            },
+            {
+                "id": "thinking-model",
+                "capabilities": {
+                    "type": "chat",
+                    "supports": { "thinking": true }
+                }
+            },
+            {
+                "id": "plain-model",
+                "capabilities": {
+                    "type": "chat",
+                    "supports": { "vision": true, "tool_calls": true }
+                }
+            }
+        ]
+    });
+
+    let parsed = parse_copilot_capi_models(&payload);
+    assert_eq!(parsed.len(), 4);
+    let by_id = |id: &str| parsed.iter().find(|m| m.id == id).expect("model");
+    assert!(by_id("bool-model").supports_reasoning);
+    assert!(by_id("bool-model").supported_efforts.is_empty());
+    assert_eq!(
+        by_id("scalar-model").supported_efforts,
+        vec!["high".to_string()]
+    );
+    assert!(by_id("scalar-model").supports_reasoning);
+    assert!(by_id("thinking-model").supports_reasoning);
+    let plain = by_id("plain-model");
+    assert_eq!(plain.supports_vision, Some(true));
+    assert_eq!(plain.supports_tools, Some(true));
+    assert!(!plain.supports_reasoning);
 }
 
 #[test]

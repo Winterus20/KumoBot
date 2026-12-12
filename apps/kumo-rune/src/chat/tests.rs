@@ -879,7 +879,7 @@ fn model_menu_pinned_pane_names_provider_and_price_tier() {
     let rail = find(&rt, "header-rail-#pinned");
     click(&mut rt, centre(&rail));
     settle(&mut rt);
-    let row = find(&rt, "header-model-pinned-opencode/free");
+    let row = find(&rt, "header-model-pinned-acp_opencode-opencode/free");
     let label = row.label.clone().unwrap_or_default();
     assert!(label.contains("OpenCode Free"), "row leads with the display name: {label}");
     assert!(
@@ -949,21 +949,27 @@ fn model_menu_empty_state_offers_the_clear_action() {
 
 #[test]
 fn model_menu_body_cap_keeps_the_card_off_the_full_window() {
-    // Tall window, tall catalog: the absolute cap wins (card 132+58+420).
-    assert_eq!(model_menu_body_cap(1080.0, 56.0, 58.0), 420.0);
+    // Tall window, tall catalog: the absolute cap wins (card chrome+58+420).
+    assert_eq!(model_menu_body_cap(1080.0, 56.0, MENU_CHROME_H, 58.0), 420.0);
     // Standard 800 pt window: the 66% fraction cap wins.
-    let cap = model_menu_body_cap(800.0, 56.0, 58.0);
-    assert!((132.0 + 58.0 + cap - 528.0).abs() < 0.01, "card height {cap}");
-    let cap = model_menu_body_cap(800.0, 56.0, 0.0);
-    assert!((132.0 + cap - 528.0).abs() < 0.01, "card height {cap}");
+    let cap = model_menu_body_cap(800.0, 56.0, MENU_CHROME_H, 58.0);
+    assert!(
+        (MENU_CHROME_H + 58.0 + cap - 528.0).abs() < 0.01,
+        "card height {cap}"
+    );
+    let cap = model_menu_body_cap(800.0, 56.0, MENU_CHROME_H, 0.0);
+    assert!(
+        (MENU_CHROME_H + cap - 528.0).abs() < 0.01,
+        "card height {cap}"
+    );
     // Tiny window: the 140 pt floor holds, never above the window cap.
-    assert_eq!(model_menu_body_cap(480.0, 56.0, 58.0), 140.0);
+    assert_eq!(model_menu_body_cap(480.0, 56.0, MENU_CHROME_H, 58.0), 140.0);
     for win_h in [500.0, 720.0, 900.0, 1440.0] {
-        let cap = model_menu_body_cap(win_h, 56.0, 58.0);
-        let win_cap = (win_h - 56.0 - 12.0 - 132.0 - 58.0).max(140.0);
+        let cap = model_menu_body_cap(win_h, 56.0, MENU_CHROME_H, 58.0);
+        let win_cap = (win_h - 56.0 - 12.0 - MENU_CHROME_H - 58.0).max(140.0);
         assert!(cap <= win_cap + 0.01, "win {win_h}: cap {cap} > win {win_cap}");
         assert!(
-            132.0 + 58.0 + cap <= win_h * 0.66 + 0.01 || cap <= 140.01,
+            MENU_CHROME_H + 58.0 + cap <= win_h * 0.66 + 0.01 || cap <= 140.01,
             "win {win_h}: card over fraction"
         );
     }
@@ -1050,6 +1056,75 @@ fn model_menu_pick_with_levels_stays_open_for_the_level_pick() {
     assert!(
         rt.state.header_model_menu_open,
         "the level pick itself keeps the menu open"
+    );
+}
+
+#[test]
+fn model_menu_scrim_click_closes() {
+    let mut rt = model_menu_runtime();
+    click(&mut rt, (24.0, 24.0));
+    assert!(
+        !rt.state.header_model_menu_open,
+        "a tap outside the card closes the menu"
+    );
+}
+
+#[test]
+fn model_menu_catalog_loading_is_not_a_failure() {
+    let mut s = AppState::new();
+    s.load_demo();
+    s.providers.clear();
+    s.providers_loading = true;
+    s.header_model_menu_open = true;
+    let mut rt = Runtime::new(s, model_menu_view, (1280.0, 800.0), Env::new(true, 1.0));
+    for _ in 0..24 {
+        rt.frame(1.0 / 60.0);
+    }
+    find(&rt, "header-model-loading");
+    assert!(
+        rt.elements()
+            .iter()
+            .all(|e| e.text.as_deref() != Some("Sağlayıcı listesi yüklenemedi.")),
+        "loading must not read as failure"
+    );
+}
+
+#[test]
+fn model_menu_five_levels_fit_inside_the_card() {
+    let mut s = AppState::new();
+    s.load_demo();
+    s.provider_models.insert(
+        "open_ai_compat".to_string(),
+        vec![kumo_proto::ProviderModelInfo {
+            id: "gpt-effort5".to_string(),
+            supported_efforts: vec![
+                "low".to_string(),
+                "medium".to_string(),
+                "high".to_string(),
+                "xhigh".to_string(),
+                "max".to_string(),
+            ],
+            default_effort: Some("low".to_string()),
+            supports_reasoning: true,
+            ..Default::default()
+        }],
+    );
+    s.header_model_menu_open = true;
+    let mut rt = Runtime::new(s, model_menu_view, (1280.0, 800.0), Env::new(true, 1.0));
+    for _ in 0..24 {
+        rt.frame(1.0 / 60.0);
+    }
+    let row = find(&rt, "header-model-open_ai_compat-gpt-effort5");
+    click(&mut rt, centre(&row));
+    settle(&mut rt);
+    find(&rt, "header-model-effort-row-1");
+    let menu = find(&rt, "header-model-menu");
+    let foot = find(&rt, "header-model-foot");
+    let menu_bottom = menu.rect[1] + menu.rect[3];
+    let foot_bottom = foot.rect[1] + foot.rect[3];
+    assert!(
+        foot_bottom <= menu_bottom + 0.5,
+        "footer escaped the card: foot bottom {foot_bottom}, card bottom {menu_bottom}"
     );
 }
 

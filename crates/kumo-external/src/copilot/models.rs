@@ -84,19 +84,37 @@ pub(crate) fn parse_copilot_capi_models(body: &Value) -> Vec<ProviderModelInfo> 
             .unwrap_or(false);
 
         let mut supported_efforts = Vec::new();
-        if let Some(arr) = item
-            .pointer("/capabilities/supports/reasoning_effort")
-            .and_then(|v| v.as_array())
-        {
-            for val in arr {
-                let Some(raw) = val.as_str() else {
-                    continue;
-                };
+        // reasoning_effort arrives as a list, a scalar level, or a bare bool
+        // across catalogue generations; accept all three, plus the separate
+        // thinking flag the SDK path honours.
+        let mut reasoning_flag = false;
+        match item.pointer("/capabilities/supports/reasoning_effort") {
+            Some(Value::Array(arr)) => {
+                for val in arr {
+                    let Some(raw) = val.as_str() else {
+                        continue;
+                    };
+                    let normalized = raw.trim().to_ascii_lowercase();
+                    if !normalized.is_empty() && !supported_efforts.contains(&normalized) {
+                        supported_efforts.push(normalized);
+                    }
+                }
+            }
+            Some(Value::Bool(enabled)) => reasoning_flag = *enabled,
+            Some(Value::String(raw)) => {
                 let normalized = raw.trim().to_ascii_lowercase();
-                if !normalized.is_empty() && !supported_efforts.contains(&normalized) {
+                if !normalized.is_empty() {
                     supported_efforts.push(normalized);
                 }
             }
+            _ => {}
+        }
+        if item
+            .pointer("/capabilities/supports/thinking")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            reasoning_flag = true;
         }
 
         let default_effort = item
@@ -113,7 +131,8 @@ pub(crate) fn parse_copilot_capi_models(body: &Value) -> Vec<ProviderModelInfo> 
             .pointer("/capabilities/supports/toolCalls")
             .or_else(|| item.pointer("/capabilities/supports/tool_calls"))
             .and_then(|v| v.as_bool());
-        let supports_reasoning = !supported_efforts.is_empty() || default_effort.is_some();
+        let supports_reasoning =
+            reasoning_flag || !supported_efforts.is_empty() || default_effort.is_some();
 
         models.push(ProviderModelInfo {
             id: id.to_string(),

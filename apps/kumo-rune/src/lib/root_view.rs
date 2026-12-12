@@ -179,7 +179,7 @@ pub(super) fn palette_shortcut(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
     if ev.is_command('k') {
         s.palette_open = !s.palette_open;
         if s.palette_open {
-            s.header_model_menu_open = false;
+            s.close_header_model_menu();
             s.bot_context_menu = None;
             s.palette_selected = 0;
             s.ensure_providers_loaded();

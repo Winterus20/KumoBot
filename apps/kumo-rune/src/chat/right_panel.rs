@@ -12,7 +12,7 @@ fn panel_card(key: &str, theme: &UiTheme) -> El {
         .gap(8.0)
         .radius(radius::CARD)
         .fill(theme.raised)
-        .border(1.0, theme.border)
+        .border(1.0, theme.separator)
 }
 
 fn panel_section_header(title: &str, theme: &UiTheme) -> El {

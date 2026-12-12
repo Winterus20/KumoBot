@@ -8,6 +8,15 @@ pub const PINNED_RAIL_ID: &str = "#pinned";
 /// Rail id of the cross-provider result pane, shown only while a query
 /// matches more than one provider.
 pub const ALL_RAIL_ID: &str = "";
+/// Rail id of the synthetic current-model group (no catalog yet).
+pub const CURRENT_RAIL_ID: &str = "#current";
+/// How long a level probe may stay unanswered before the menu gives up.
+pub const EFFORT_PROBE_TIMEOUT_MS: u64 = 30_000;
+
+/// Whether a folded query asks for the free attribute specifically.
+pub(super) fn is_free_query(folded_query: &str) -> bool {
+    matches!(folded_query, "free" | "ücretsiz" | "ucretsiz")
+}
 
 impl AppState {
     /// Whether a model shows in the header model menu for a provider
@@ -373,17 +382,31 @@ impl AppState {
     /// and the search query both narrow them; the pin records themselves stay,
     /// so unhiding or clearing the query brings the rows back.
     pub fn header_pinned_rows(&self) -> Vec<(String, String)> {
-        let query = self.header_model_query.trim().to_lowercase();
+        let query = fold_tr(self.header_model_query.trim());
+        let free_query = is_free_query(&query);
         self.header_pinned_models
             .iter()
             .filter(|(entry_id, model_id)| {
-                self.header_model_visible(entry_id, model_id)
-                    && (query.is_empty()
-                        || model_search_matches(
-                            model_id,
-                            self.cached_model_display_name(entry_id, model_id).as_deref(),
-                            &query,
-                        ))
+                if !self.header_model_visible(entry_id, model_id) {
+                    return false;
+                }
+                if query.is_empty() {
+                    return true;
+                }
+                if free_query {
+                    // The free rule is an attribute rule here too: a pinned
+                    // model with no cached record cannot prove it is free.
+                    return self
+                        .provider_models
+                        .get(entry_id)
+                        .and_then(|models| models.iter().find(|m| &m.id == model_id))
+                        .is_some_and(|m| m.is_free);
+                }
+                model_search_matches(
+                    model_id,
+                    self.cached_model_display_name(entry_id, model_id).as_deref(),
+                    &query,
+                )
             })
             .cloned()
             .collect()
@@ -463,8 +486,14 @@ impl AppState {
                 return Some(i);
             }
         }
+        // Searching: a provider pane beats the pinned shortcut (the query
+        // answered in that provider; the pinned pane is the fallback below).
         rail.iter()
             .position(|e| e.is_current && e.count > 0)
+            .or_else(|| {
+                rail.iter()
+                    .position(|e| !e.is_pinned && e.count > 0)
+            })
             .or_else(|| rail.iter().position(|e| e.count > 0))
             .or(Some(0))
     }
@@ -741,6 +770,8 @@ impl AppState {
             return;
         }
         self.header_model_menu_open = true;
+        // A probe from a previous open must not resolve into this one.
+        self.clear_header_effort_probe();
         clear_edit(&mut self.header_model_edit);
         self.header_model_query.clear();
         // The rail opens on the bot's own provider, so the model the bot runs
@@ -938,7 +969,6 @@ impl AppState {
         } else {
             None
         };
-        self.header_model_effort_probe_sent = true;
         self.send_command(UiCommand::LoadProviderModels {
             rail_id: entry.id.clone(),
             provider: entry.provider,
@@ -948,6 +978,8 @@ impl AppState {
             model: Some(model_id.to_string()),
             open_models: false,
         });
+        // Marked sent only once the command actually went out.
+        self.header_model_effort_probe_sent = true;
     }
 
     /// A model list landed for a pending effort probe: resolve it. Levels
@@ -962,6 +994,13 @@ impl AppState {
         };
         if entry_id != rail_id {
             return false;
+        }
+        // Stale probe: a newer pick replaced the draft model meanwhile. Its
+        // landing must neither write its default into the current draft nor
+        // close the newer pick's menu.
+        if self.bot_edit.model.trim() != model_id {
+            self.clear_header_effort_probe();
+            return true;
         }
         if self.draft_effort_choices().is_some() {
             if let Some(def) = self.draft_model_default_effort(&model_id) {
@@ -991,9 +1030,41 @@ impl AppState {
             self.queue_header_effort_probe(&entry_id, &model_id);
             return true;
         }
+        // Probed and level-less: the previous model's level must not stay
+        // drafted against this model, so clear it (and commit the clear)
+        // instead of only closing.
         self.clear_header_effort_probe();
+        if !self.bot_edit.acp_effort.is_empty() {
+            self.bot_edit.acp_effort.clear();
+            if let Some(bot_id) = self.selected_bot.clone() {
+                if let Some(edit) =
+                    self.form_edits.get_mut(&format!("bot:{bot_id}:acp_effort"))
+                {
+                    edit.text.clear();
+                    edit.anchor = 0;
+                    edit.focus = 0;
+                }
+            }
+            self.commit_provider_config();
+        }
         self.header_model_menu_open = false;
         true
+    }
+
+    /// Poll guard: a probe whose answer never lands (dropped command,
+    /// disconnected worker) must not hold the menu open forever.
+    pub fn tick_header_effort_probe(&mut self) -> bool {
+        if self.header_model_effort_probe.is_none() {
+            return false;
+        }
+        let since = self.header_model_effort_probe_since_ms;
+        if since != 0
+            && super::helpers::epoch_ms().saturating_sub(since) > EFFORT_PROBE_TIMEOUT_MS
+        {
+            self.close_header_model_menu();
+            return true;
+        }
+        false
     }
 
     /// What the picker currently lists: (models, providers with rows). The
@@ -1008,15 +1079,23 @@ impl AppState {
             0
         };
         let mut models = pinned;
-        let mut providers = 0usize;
+        // A provider whose every model is pinned left its group but not the
+        // count: providers = groups with rows PLUS pinned-only providers.
+        let mut provider_ids: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        if self.header_model_query.trim().is_empty() {
+            for (entry_id, _model_id) in self.header_pinned_rows() {
+                provider_ids.insert(entry_id);
+            }
+        }
         for group in self.header_model_groups() {
             if group.models.is_empty() {
                 continue;
             }
-            providers += 1;
+            provider_ids.insert(group.entry_id.clone());
             models += group.models.len();
         }
-        (models, providers)
+        (models, provider_ids.len())
     }
 
     /// Empty-state action: drop the query so every model the allowlist shows
@@ -1040,7 +1119,7 @@ impl AppState {
             .and_then(|p| p.provider_config.clone())
             .unwrap_or_default()
             .acp_preset;
-        let query = self.header_model_query.trim().to_lowercase();
+        let query = fold_tr(self.header_model_query.trim());
         let mut groups = Vec::new();
         for entry in &self.providers {
             let is_current = profile
@@ -1129,15 +1208,18 @@ impl AppState {
                 // A query that names an attribute selects by that attribute.
                 // Without this split, "free" answers from the provider whose
                 // label happens to say "Free Tier" and returns its paid list.
-                let free_query = matches!(query.as_str(), "free" | "ücretsiz" | "ucretsiz");
+                let free_query = is_free_query(&query);
                 // Typing a provider's own name ("copilot", "openai") keeps
                 // that provider's whole list instead of dropping the group:
-                // the group head is what the query matched.
-                let provider_match = !free_query && entry.label.to_lowercase().contains(&query);
+                // the group head is what the query matched. A free query is
+                // an attribute rule only: the name matcher stays out, or a
+                // paid model with "free" in its name leaks back in.
+                let provider_match = !free_query && fold_tr(&entry.label).contains(&query);
                 models.retain(|m| {
                     provider_match
                         || (free_query && m.is_free)
-                        || model_search_matches(&m.id, m.display_name.as_deref(), &query)
+                        || (!free_query
+                            && model_search_matches(&m.id, m.display_name.as_deref(), &query))
                 });
                 if models.is_empty() {
                     continue;
@@ -1162,9 +1244,12 @@ impl AppState {
         }
         if groups.is_empty() && self.providers.is_empty() {
             if let Some(p) = profile {
-                let matches = query.is_empty() || p.model.to_lowercase().contains(&query);
+                let matches =
+                    query.is_empty() || fold_tr(&p.model).contains(&query);
                 groups.push(HeaderModelGroup {
-                    entry_id: String::new(),
+                    // Sentinel distinct from ALL_RAIL_ID (""), which is the
+                    // cross-provider result pane.
+                    entry_id: CURRENT_RAIL_ID.to_string(),
                     label: crate::bot_panel::provider_kind_label(p.provider).to_string(),
                     available: true,
                     status_detail: None,
@@ -1234,12 +1319,11 @@ impl AppState {
             .clone()
             .unwrap_or_default()
             .acp_preset;
-        let entry = self.providers.iter().find(|e| {
-            e.provider == profile.provider && e.acp_preset == current_preset
-        })?;
+        let entry_id =
+            self.entry_id_for_model(profile.provider, current_preset, &profile.model)?;
         let info = self
             .provider_models
-            .get(&entry.id)?
+            .get(&entry_id)?
             .iter()
             .find(|m| m.id == profile.model)?;
         if info.supported_efforts.is_empty() {
@@ -1258,7 +1342,6 @@ impl AppState {
                 .unwrap_or_default()
                 .to_string()
         };
-        let uses_default = stored.is_empty();
         let selected = if !stored.is_empty()
             && info.supported_efforts.iter().any(|e| e == &stored)
         {
@@ -1270,7 +1353,9 @@ impl AppState {
         };
         Some(HeaderEffort {
             supported: info.supported_efforts.clone(),
-            uses_default: uses_default && selected.is_none(),
+            // Nothing effectively selected (unset, or a stored level the
+            // model no longer supports) reads as the provider default.
+            uses_default: selected.is_none(),
             selected,
         })
     }
@@ -1285,11 +1370,8 @@ impl AppState {
         }
         if let Some(p) = self.selected_bot_profile().cloned() {
             let preset = p.provider_config.clone().unwrap_or_default().acp_preset;
-            if let Some(entry_id) = self
-                .providers
-                .iter()
-                .find(|e| e.provider == p.provider && e.acp_preset == preset)
-                .map(|e| e.id.clone())
+            if let Some(entry_id) =
+                self.entry_id_for_model(p.provider, preset, &p.model)
             {
                 self.header_effort_memory
                     .remove(&format!("{entry_id}:{}", p.model));
@@ -1326,11 +1408,8 @@ impl AppState {
         }
         if let Some(p) = self.selected_bot_profile().cloned() {
             let preset = p.provider_config.clone().unwrap_or_default().acp_preset;
-            if let Some(entry_id) = self
-                .providers
-                .iter()
-                .find(|e| e.provider == p.provider && e.acp_preset == preset)
-                .map(|e| e.id.clone())
+            if let Some(entry_id) =
+                self.entry_id_for_model(p.provider, preset, &p.model)
             {
                 let model = p.model.clone();
                 self.record_effort_memory(&entry_id, &model, effort);
@@ -1351,22 +1430,27 @@ impl AppState {
         self.commit_provider_config();
     }
 
-    /// Effort choices for the panel's drafted model (bot_edit), from
-    /// the cached live list of the entry matching the draft provider:
-    /// the matching catalog entry first, then the bot panel's own
-    /// "bot:{id}" load cache. Same selection rule as header_effort:
-    /// Catalog entry that owns the drafted model: among the entries matching
-    /// the draft provider+preset, the first whose cache holds the model with
-    /// levels, else the first holding it at all, else the first match. A
-    /// plain find-by-provider is wrong when two entries share a preset (the
-    /// demo catalog does): the first may hold no list for this model.
+    /// Catalog entry that owns a model for a provider+preset: among matching
+    /// entries, the first whose cache holds it with levels, else the first
+    /// holding it, else the first match. A plain find-by-provider is wrong
+    /// when two entries share a preset: the first may hold no list for it.
     fn draft_entry_id_for_model(&self, model_id: &str) -> Option<String> {
+        self.entry_id_for_model(self.bot_edit.provider, self.bot_edit.acp_preset, model_id)
+    }
+
+    /// Catalog entry that owns a model for a given provider+preset: among the
+    /// matching entries, the first whose cache holds the model with levels,
+    /// else the first holding it at all, else the first match.
+    pub(crate) fn entry_id_for_model(
+        &self,
+        provider: ProviderKind,
+        preset: Option<AcpPreset>,
+        model_id: &str,
+    ) -> Option<String> {
         let matching: Vec<&ProviderCatalogEntry> = self
             .providers
             .iter()
-            .filter(|e| {
-                e.provider == self.bot_edit.provider && e.acp_preset == self.bot_edit.acp_preset
-            })
+            .filter(|e| e.provider == provider && e.acp_preset == preset)
             .collect();
         let has_model = |e: &ProviderCatalogEntry, with_efforts: bool| {
             self.provider_models.get(&e.id).is_some_and(|models| {
@@ -1383,28 +1467,37 @@ impl AppState {
             .map(|e| e.id.clone())
     }
 
-    /// the draft value when supported, else the model's default.
+    /// Effort choices for the panel's drafted model (bot_edit), from the
+    /// cached live list of the owning catalog entry, then the bot panel's
+    /// own load cache. Same selection rule as header_effort: the draft
+    /// value when supported, else the model's default.
     pub fn draft_effort_choices(&self) -> Option<HeaderEffort> {
         // Catalog cache first, then the bot panel's own "bot:{id}"
         // load cache — including when no catalog entry matches the
         // draft provider (the bot cache must not be unreachable).
         let model_id = self.bot_edit.model.trim();
         let entry_id = self.draft_entry_id_for_model(model_id);
-        let info = entry_id
+        let catalog_info = entry_id
             .as_deref()
             .and_then(|id| self.provider_models.get(id))
-            .and_then(|models| models.iter().find(|m| m.id == model_id))
-            .or_else(|| {
-                let bot_key = format!("bot:{}", self.selected_bot.as_deref()?);
-                self.provider_models
-                    .get(&bot_key)
-                    .and_then(|models| models.iter().find(|m| m.id == model_id))
-            })?;
+            .and_then(|models| models.iter().find(|m| m.id == model_id));
+        let bot_info = self.selected_bot.as_deref().and_then(|bot_id| {
+            self.provider_models
+                .get(&format!("bot:{bot_id}"))
+                .and_then(|models| models.iter().find(|m| m.id == model_id))
+        });
+        // A level-less catalog record must not shadow a levelled bot-panel
+        // record for the same model (and vice versa): prefer whichever
+        // carries levels, then either record.
+        let info = catalog_info
+            .filter(|m| !m.supported_efforts.is_empty())
+            .or_else(|| bot_info.filter(|m| !m.supported_efforts.is_empty()))
+            .or(catalog_info)
+            .or(bot_info)?;
         if info.supported_efforts.is_empty() {
             return None;
         }
         let stored = self.bot_edit.acp_effort.trim().to_string();
-        let uses_default = stored.is_empty();
         let selected = if !stored.is_empty()
             && info.supported_efforts.iter().any(|e| e == &stored)
         {
@@ -1416,7 +1509,9 @@ impl AppState {
         };
         Some(HeaderEffort {
             supported: info.supported_efforts.clone(),
-            uses_default: uses_default && selected.is_none(),
+            // Nothing effectively selected (unset, or a stored level the
+            // model no longer supports) reads as the provider default.
+            uses_default: selected.is_none(),
             selected,
         })
     }
@@ -1431,10 +1526,14 @@ impl AppState {
         if !current.supported.iter().any(|e| e == effort) {
             return;
         }
-        if let Some(entry_id) = self.draft_entry_id_for_model(self.bot_edit.model.trim()) {
-            let model = self.bot_edit.model.trim().to_string();
-            self.record_effort_memory(&entry_id, &model, effort);
-        }
+        // Memory keys on the owning entry; a model only the bot-panel cache
+        // knows keys on that cache, so the remembered level survives until
+        // the catalog list lands.
+        let model = self.bot_edit.model.trim().to_string();
+        let memory_key = self
+            .draft_entry_id_for_model(&model)
+            .unwrap_or_else(|| format!("bot:{}", self.selected_bot.as_deref().unwrap_or_default()));
+        self.record_effort_memory(&memory_key, &model, effort);
         self.bot_edit.acp_effort = effort.to_string();
         if let Some(bot_id) = self.selected_bot.clone() {
             if let Some(edit) = self
@@ -1522,6 +1621,9 @@ impl AppState {
     /// the level pick is the second half of the same choice, and the effort
     /// row below the panes now targets the drafted model.
     pub fn select_header_model(&mut self, entry_id: &str, model_id: &str) {
+        // Every pick starts a fresh probe story: a stale probe from an
+        // earlier pick must never resolve into this one.
+        self.clear_header_effort_probe();
         let Some(entry) = self.providers.iter().find(|p| p.id == entry_id).cloned() else {
             return;
         };
@@ -1542,9 +1644,9 @@ impl AppState {
         }
         self.record_header_recent(entry_id, model_id);
         // The new model's cached effort list decides the stored effort
-        // (see cached_model_default_effort). A model missing from the
-        // cache leaves the effort untouched, matching the bot panel,
-        // which now applies the same rule on a model change.
+        // (see cached_model_default_effort). Known level-less models (and
+        // non-ACP cache misses) clear a stale level below; an ACP cache
+        // miss stays unknown until its probe resolves.
         let effort_apply = self
             .cached_model_default_effort(entry_id, model_id)
             .or_else(|| {
@@ -1553,8 +1655,25 @@ impl AppState {
         self.bot_edit.provider = entry.provider;
         self.bot_edit.acp_preset = entry.acp_preset;
         self.bot_edit.model = model_id.to_string();
+        let mut effort_cleared = false;
         if let Some(effort) = &effort_apply {
             self.bot_edit.acp_effort = effort.clone();
+        } else {
+            let cached = self
+                .provider_models
+                .get(entry_id)
+                .and_then(|ms| ms.iter().find(|m| m.id == model_id))
+                .or_else(|| {
+                    self.provider_models
+                        .get(&format!("bot:{}", profile.id))
+                        .and_then(|ms| ms.iter().find(|m| m.id == model_id))
+                });
+            let unknown_acp =
+                entry.provider == ProviderKind::AcpExternal && cached.is_none();
+            if !unknown_acp && !self.bot_edit.acp_effort.is_empty() {
+                self.bot_edit.acp_effort.clear();
+                effort_cleared = true;
+            }
         }
         let bot_id = profile.id.clone();
         if let Some(edit) = self.form_edits.get_mut(&format!("bot:{bot_id}:model")) {
@@ -1573,8 +1692,17 @@ impl AppState {
                 edit.anchor = end;
                 edit.focus = end;
             }
+        } else if effort_cleared {
+            if let Some(edit) = self
+                .form_edits
+                .get_mut(&format!("bot:{bot_id}:acp_effort"))
+            {
+                edit.text.clear();
+                edit.anchor = 0;
+                edit.focus = 0;
+            }
         }
-        if provider_changed || effort_apply.is_some() {
+        if provider_changed || effort_apply.is_some() || effort_cleared {
             self.commit_provider_config();
         }
         self.commit_bot_update(
@@ -1604,6 +1732,7 @@ impl AppState {
                 self.header_model_effort_probe =
                     Some((entry.id.clone(), model_id.to_string()));
                 self.header_model_effort_probe_sent = false;
+                self.header_model_effort_probe_since_ms = super::helpers::epoch_ms();
                 self.queue_header_effort_probe(&entry.id, model_id);
             }
         } else {

@@ -114,6 +114,21 @@ impl AppState {
         });
         let cfg = profile.provider_config.clone().unwrap_or_default();
         let acp_args = cfg.acp_args.clone().unwrap_or_default();
+        // An in-flight header pick (model commit pending, or its level probe
+        // running) must survive partial echoes: provider_config and model
+        // land in separate commits, and the echo between them would
+        // otherwise rewind the draft to the old model for a frame.
+        let pending_pick = same_bot
+            && (old.bot_pending_field.as_deref() == Some("model")
+                || self.header_model_effort_probe.is_some());
+        let pick_draft = pending_pick.then(|| {
+            (
+                old.provider,
+                old.acp_preset,
+                old.model.clone(),
+                old.acp_effort.clone(),
+            )
+        });
         self.bot_edit = BotEditState {
             name: profile.name.clone(),
             role: profile.role,
@@ -142,6 +157,12 @@ impl AppState {
         };
         if let (Some(field), Some(value)) = (focused.as_deref(), focused_value) {
             self.bot_set_text_value(field, value);
+        }
+        if let Some((provider, preset, model, effort)) = pick_draft {
+            self.bot_edit.provider = provider;
+            self.bot_edit.acp_preset = preset;
+            self.bot_edit.model = model;
+            self.bot_edit.acp_effort = effort;
         }
     }
 

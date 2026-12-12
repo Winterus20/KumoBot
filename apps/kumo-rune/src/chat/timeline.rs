@@ -238,7 +238,9 @@ fn markdown_style(kit: &Kit, theme: &UiTheme) -> MarkdownStyle {
         .heading_font(4, ts::TITLE)
         .table_outline(None)
         .table_rules(theme.separator)
-        .table_header_fill(theme.surface)
+        // The header band takes the card's own fill, so the table rides the
+        // prose instead of stamping a darker slab across the card.
+        .table_header_fill(theme.raised)
         .table_header_text(theme.text_secondary)
         .table_header_weight(600.0)
         .table_cell_padding(12.0, 7.0)

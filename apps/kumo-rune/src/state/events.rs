@@ -64,6 +64,7 @@ impl AppState {
                         Some(id) => self.select_bot(&id),
                         None => {
                             self.selected_bot = None;
+                            self.close_header_model_menu();
                             self.sync_appearance_draft();
                             self.sync_bot_edit();
                         }
@@ -245,6 +246,10 @@ impl AppState {
                     // the card to its login state; drop any stale
                     // pending-login panel with it.
                     self.provider_login_sessions.remove(&rail_id);
+                    // The old account's rows must not survive anywhere: the
+                    // bot's own provider stays listed, but with no cached
+                    // models to pick from a dead account.
+                    self.invalidate_provider_models(&rail_id);
                 }
             }
             ClientEvent::ProviderTestDone { rail_id, response } => {
@@ -300,7 +305,11 @@ impl AppState {
                             .insert(rail_id.clone(), added.into_iter().collect());
                     }
                 }
-                self.stamp_provider_models_fetched(&rail_id);
+                // An empty landing earns no stamp: it must not suppress the
+                // retry for a whole TTL (provider_models_stale agrees).
+                if !models.is_empty() {
+                    self.stamp_provider_models_fetched(&rail_id);
+                }
                 self.provider_models.insert(rail_id.clone(), models);
                 self.persist_provider_model_cache();
                 // A pending effort probe for this rail resolves against the
@@ -326,15 +335,23 @@ impl AppState {
                     Some(rail_id) => {
                         self.provider_busy.remove(&rail_id);
                         self.provider_install_jobs.remove(&rail_id);
-                        // A failed effort probe leaves nothing to pick: drop
-                        // the pending probe and close with it.
+                        // A failed targeted probe leaves nothing to pick:
+                        // drop it and close. A deferred probe (the targeted
+                        // load never went out because this prefetch held the
+                        // rail) re-queues now that the rail is free.
                         if self
                             .header_model_effort_probe
                             .as_ref()
                             .is_some_and(|(e, _)| e == &rail_id)
                         {
-                            self.clear_header_effort_probe();
-                            self.header_model_menu_open = false;
+                            if self.header_model_effort_probe_sent {
+                                self.clear_header_effort_probe();
+                                self.header_model_menu_open = false;
+                            } else if let Some((entry_id, model_id)) =
+                                self.header_model_effort_probe.clone()
+                            {
+                                self.queue_header_effort_probe(&entry_id, &model_id);
+                            }
                         }
                         // Models/test auth failures surface here too: the
                         // daemon clears its probe cache on them, so reload
@@ -359,6 +376,9 @@ impl AppState {
             ClientEvent::TelemetryFailed(message) => self.apply_telemetry_failed(message),
             ClientEvent::Failed(_) => {
                 self.connection = ConnectionStatus::Offline;
+                if self.header_model_effort_probe.is_some() {
+                    self.close_header_model_menu();
+                }
             }
             ClientEvent::DaemonStatusLoaded { health, cursor, base_url } => {
                 self.daemon_loading = false;
@@ -518,6 +538,7 @@ impl AppState {
                         Some(id) => self.select_bot(&id),
                         None => {
                             self.selected_bot = None;
+                            self.close_header_model_menu();
                             self.sync_appearance_draft();
                             self.sync_bot_edit();
                         }
@@ -634,6 +655,7 @@ impl AppState {
                         Some(id) => self.select_bot(&id),
                         None => {
                             self.selected_bot = None;
+                            self.close_header_model_menu();
                             self.sync_appearance_draft();
                             self.sync_bot_edit();
                             self.rebuild_timeline();

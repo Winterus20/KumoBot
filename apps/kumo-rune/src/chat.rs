@@ -205,10 +205,10 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_top: f32)
     let profile = s.selected_bot_profile();
     let bot_name = profile.map(|b| b.name.clone()).unwrap_or_default();
     let model = profile.map(|b| b.model.clone()).unwrap_or_default();
-    // The bot pill wears a hairline of the bot's identity colour.
-    let pill_border = profile
-        .map(|p| with_alpha(crate::bot_list::bot_identity_pair(p).0, 0.45))
-        .unwrap_or(theme.border);
+    // The bot pill wears the quiet hairline, not an identity frame: the
+    // bot's colour already rides in its avatar, and two coloured frames
+    // (bot + model) made the header compete with itself.
+    let pill_border = theme.border;
 
     let mut pill = row()
         .key("header-bot-pill")
@@ -283,7 +283,7 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_top: f32)
         } else {
             theme.raised
         })
-        .border(1.0, if menu_open { theme.accent } else { theme.border })
+        .border(1.0, if menu_open { theme.border_strong } else { theme.border })
         .hover(theme.hover_fill)
         .token_hover_motion(mot::hover(), mot::hover())
         .center_y()
@@ -300,7 +300,7 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_top: f32)
             text(model_label)
                 .font(ts::LABEL)
                 .color(if menu_open {
-                    theme.accent
+                    theme.text
                 } else {
                     theme.text_secondary
                 })
@@ -310,7 +310,7 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_top: f32)
         )
         .child(
             icon(&icons::CHEVRON_DOWN, 12.0).color(if menu_open {
-                theme.accent
+                theme.text
             } else {
                 theme.text_secondary
             }),
@@ -344,7 +344,7 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_top: f32)
             }
         })
         .motion_intent(MotionIntent::CUT)
-        .child(icon(&icons::PANELS, 18.0).color(if s.right_panel_open { theme.accent } else { theme.text_secondary }));
+        .child(icon(&icons::PANELS, 18.0).color(if s.right_panel_open { theme.text } else { theme.text_secondary }));
 
     let mut bar = row()
         .w_full()
@@ -383,6 +383,12 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_top: f32)
 /// metadata for a model, two when it did (name above, cost and reach below).
 const MODEL_ROW_H: f32 = 36.0;
 const MODEL_ROW_META_H: f32 = 52.0;
+/// Row height when the metadata line wraps to a second visual line.
+const MODEL_ROW_META2_H: f32 = 68.0;
+/// Provider-rail badge tile and the current-provider dot (named sizes, not
+/// token steps: they are glyphs, drawn in ROW radius squares).
+const RAIL_BADGE_SIZE: f32 = 18.0;
+const CURRENT_DOT_SIZE: f32 = 6.0;
 
 /// Cached metadata for one menu row: the provider's live list first, then the
 /// caller's row model (manual ids and the bot's pinned current model may carry
@@ -459,9 +465,32 @@ struct HeaderModelRowSpec {
     model_id: String,
     primary: String,
     meta: String,
+    /// Metadata too long for the pane width: wraps to a second line and the
+    /// full text rides in the row tooltip.
+    meta_two_lines: bool,
     selected: bool,
     keyboard_selected: bool,
     pinned: bool,
+}
+
+/// Element key of a model row in the active pane (render and reveal agree).
+fn model_row_key(s: &AppState, entry_id: &str, model_id: &str) -> String {
+    if s.header_rail_selected().is_some_and(|e| e.is_pinned) {
+        format!("header-model-pinned-{entry_id}-{model_id}")
+    } else {
+        format!("header-model-{entry_id}-{model_id}")
+    }
+}
+
+/// Scroll the pane so the keyboard cursor row is visible after a move.
+fn reveal_cursor_row(s: &AppState, tx: &mut rune::Tx) {
+    if let Some((entry_id, model_id)) = s
+        .header_model_flat_rows()
+        .get(s.header_model_selected)
+        .cloned()
+    {
+        tx.scroll_into_view(model_row_key(s, &entry_id, &model_id));
+    }
 }
 
 fn header_model_row(theme: &UiTheme, spec: HeaderModelRowSpec) -> El {
@@ -471,6 +500,7 @@ fn header_model_row(theme: &UiTheme, spec: HeaderModelRowSpec) -> El {
         model_id,
         primary,
         meta,
+        meta_two_lines,
         selected,
         keyboard_selected,
         pinned,
@@ -484,33 +514,45 @@ fn header_model_row(theme: &UiTheme, spec: HeaderModelRowSpec) -> El {
     }
     if selected {
         a11y_label.push_str(", seçili");
+    } else if keyboard_selected {
+        a11y_label.push_str(", imleç üzerinde");
     }
     let star_label = if pinned {
-        format!("Sabitlemeyi kaldır: {model_id}")
+        format!("Sabitlemeyi kaldır: {primary}")
     } else {
-        format!("Sabitle: {model_id}")
+        format!("Sabitle: {primary}")
     };
     let entry_pick = entry_id.clone();
     let model_pick = model_id.clone();
     let pin_entry = entry_id.clone();
     let pin_model = model_id.clone();
-    let ink = if selected { theme.accent } else { theme.text };
+    // Hierarchy comes from ink, not colour: the selected row reads in the
+    // primary ink on its raised fill; the accent survives only in the
+    // check glyph, the way the reference pickers spend it.
+    let ink = theme.text;
     let mut name_row = row()
         .gap(6.0)
         .center_y()
         .child(text(primary).font(ts::LABEL).color(ink).truncate());
     if selected {
-        name_row = name_row.child(text("geçerli").font(ts::CAPTION).color(theme.accent));
+        name_row = name_row.child(text("geçerli").font(ts::CAPTION).color(theme.text_secondary));
     }
-    let row_h = if meta.is_empty() { MODEL_ROW_H } else { MODEL_ROW_META_H };
+    let row_h = if meta.is_empty() {
+        MODEL_ROW_H
+    } else if meta_two_lines {
+        MODEL_ROW_META2_H
+    } else {
+        MODEL_ROW_META_H
+    };
+    let meta_help = meta_two_lines.then(|| meta.clone());
     let mut body = col().grow(1.0).min_w(0.0).gap(2.0).child(name_row);
     if !meta.is_empty() {
-        body = body.child(
-            text(meta)
-                .font(ts::CAPTION)
-                .color(theme.text_secondary)
-                .truncate(),
-        );
+        let meta_text = text(meta).font(ts::CAPTION).color(theme.text_secondary);
+        body = body.child(if meta_two_lines {
+            meta_text.wrap()
+        } else {
+            meta_text.truncate()
+        });
     }
     let mut row_el = el()
         .key(key.clone())
@@ -525,14 +567,9 @@ fn header_model_row(theme: &UiTheme, spec: HeaderModelRowSpec) -> El {
         .radius(radius::ROW)
         .hover(theme.hover_fill)
         .token_hover_motion(mot::hover(), mot::hover())
-        .border(
-            1.0,
-            if keyboard_selected {
-                theme.accent
-            } else {
-                with_alpha(theme.text, 0.0)
-            },
-        )
+        // Keyboard selection is a fill lift, never a coloured frame: a
+        // 1 pt accent box around the row was the loudest line in the menu.
+        .border(1.0, with_alpha(theme.text, 0.0))
         .fill(if selected {
             theme.selected_fill
         } else if keyboard_selected {
@@ -542,9 +579,16 @@ fn header_model_row(theme: &UiTheme, spec: HeaderModelRowSpec) -> El {
         })
         .center_y()
         .motion(mot::settle())
+        // Rows leaving a pane fade on the settle exit instead of painting
+        // their old box through the fade (no layout push: exiting nodes do
+        // not lay out).
+        .transition(Transition::opacity().springs(mot::pair(mot::settle())))
         .on_press(move |st: &mut AppState| {
             st.select_header_model(&entry_pick, &model_pick);
         });
+    if let Some(help) = meta_help {
+        row_el = row_el.help(help);
+    }
     if selected {
         row_el = row_el.child(icon(&icons::CHECK, 14.0).color(theme.accent));
     } else {
@@ -639,15 +683,17 @@ fn rail_initials(label: &str) -> String {
 /// selected fill. "Where I am" and "what this bot runs" stay two signals.
 fn header_rail_row(theme: &UiTheme, entry: &HeaderRailEntry, selected: bool) -> El {
     let entry_id = entry.id.clone();
+    // The rail's selected row reads in the primary ink on its raised fill;
+    // accent ink on every badge made the whole rail shout. The one accent
+    // left is the 6 pt dot marking the bot's own provider (below).
     let badge: El = if entry.is_pinned {
-        icon(&icons::STAR, 12.0).color(if selected { theme.accent } else { theme.text_secondary })
+        icon(&icons::STAR, 12.0).color(theme.text_secondary)
     } else if entry.id.is_empty() {
-        icon(&icons::MAGNIFYING_GLASS, 12.0)
-            .color(if selected { theme.accent } else { theme.text_secondary })
+        icon(&icons::MAGNIFYING_GLASS, 12.0).color(theme.text_secondary)
     } else {
         text(rail_initials(&entry.label))
             .font(ts::MICRO)
-            .color(if selected { theme.accent } else { theme.text_secondary })
+            .color(theme.text_secondary)
     };
     let mut row_el = row()
         .key(format!(
@@ -659,28 +705,27 @@ fn header_rail_row(theme: &UiTheme, entry: &HeaderRailEntry, selected: bool) -> 
             }
         ))
         .role("button")
-        .label(if entry.is_current {
-            format!("{}, botun sağlayıcısı", entry.label)
-        } else {
-            entry.label.clone()
+        .label({
+            let mut label = if entry.is_current {
+                format!("{}, botun sağlayıcısı", entry.label)
+            } else {
+                entry.label.clone()
+            };
+            if selected {
+                label.push_str(", seçili");
+            }
+            label
         })
         .focusable(true)
         .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
         .w_full()
-        .h(30.0)
+        .h(hit::SM)
         .px(8.0)
         .gap(6.0)
         .radius(radius::ROW)
         .hover(theme.hover_fill)
         .token_hover_motion(mot::hover(), mot::hover())
-        .border(
-            1.0,
-            if selected {
-                theme.accent
-            } else {
-                with_alpha(theme.text, 0.0)
-            },
-        )
+        .border(1.0, with_alpha(theme.text, 0.0))
         .fill(if selected {
             theme.selected_fill
         } else {
@@ -693,7 +738,7 @@ fn header_rail_row(theme: &UiTheme, entry: &HeaderRailEntry, selected: bool) -> 
         })
         .child(
             el()
-                .size(18.0, 18.0)
+                .size(RAIL_BADGE_SIZE, RAIL_BADGE_SIZE)
                 .radius(radius::ROW)
                 .fill(theme.inset)
                 .center()
@@ -702,17 +747,22 @@ fn header_rail_row(theme: &UiTheme, entry: &HeaderRailEntry, selected: bool) -> 
         .child(
             text(entry.label.clone())
                 .font(ts::LABEL)
-                .color(if selected { theme.accent } else { theme.text })
+                .color(theme.text)
                 .truncate(),
         )
         .child(el().grow(1.0));
     if entry.is_current {
-        row_el = row_el.child(el().size(6.0, 6.0).radius(radius::ROW).fill(theme.accent));
+        row_el = row_el.child(
+            el()
+                .size(CURRENT_DOT_SIZE, CURRENT_DOT_SIZE)
+                .radius(radius::ROW)
+                .fill(theme.accent),
+        );
     }
     row_el.child(
         text(entry.count.to_string())
             .font(ts::CAPTION)
-            .color(theme.text_faint),
+            .color(theme.text_secondary),
     )
 }
 
@@ -733,7 +783,7 @@ fn header_pane_head(theme: &UiTheme, entry: &HeaderRailEntry, refreshing: bool) 
         .child(
             text(entry.count.to_string())
                 .font(ts::CAPTION)
-                .color(theme.text_faint),
+                .color(theme.text_secondary),
         )
         .child(el().grow(1.0));
     if refreshing {
@@ -747,7 +797,7 @@ fn header_pane_head(theme: &UiTheme, entry: &HeaderRailEntry, refreshing: bool) 
         );
     }
     if entry.is_current {
-        head = head.child(text("geçerli").font(ts::CAPTION).color(theme.accent));
+        head = head.child(text("geçerli").font(ts::CAPTION).color(theme.text_secondary));
     }
     head
 }
@@ -756,11 +806,16 @@ fn header_pane_head(theme: &UiTheme, entry: &HeaderRailEntry, refreshing: bool) 
 /// block + this body) never takes the full window — at most the absolute
 /// BODY_MAX of pane rows, and at most CARD_MAX_FRACTION of the window.
 /// Both panes scroll internally, so the cap only limits visible rows.
-fn model_menu_body_cap(win_h: f32, y: f32, effort_h: f32) -> f32 {
+/// Fixed chrome of the picker card around the panes: vertical padding,
+/// title, search, count line, footer and the card gaps between them. One
+/// named value so every height formula below agrees on it.
+const MENU_CHROME_H: f32 = 132.0;
+
+fn model_menu_body_cap(win_h: f32, y: f32, chrome_h: f32, effort_h: f32) -> f32 {
     const BODY_MAX: f32 = 420.0;
     const CARD_MAX_FRACTION: f32 = 0.66;
-    let win_cap = (win_h - y - 12.0 - 132.0 - effort_h).max(140.0);
-    let fraction_cap = (win_h * CARD_MAX_FRACTION - 132.0 - effort_h).max(140.0);
+    let win_cap = (win_h - y - 12.0 - chrome_h - effort_h).max(140.0);
+    let fraction_cap = (win_h * CARD_MAX_FRACTION - chrome_h - effort_h).max(140.0);
     win_cap.min(BODY_MAX).min(fraction_cap).clamp(140.0, win_cap)
 }
 
@@ -792,6 +847,12 @@ pub fn model_menu_overlay(
     let panel_w = if s.right_panel_open { panel_width(s, main_width) } else { 0.0 };
     // Narrow windows shrink the card instead of pushing it off-screen.
     let card_w = CARD_W.min((win_w - panel_w - 16.0).max(280.0));
+    // Narrow cards shrink the rail share instead of crushing the model pane.
+    let rail_w = if card_w >= 480.0 { RAIL_W } else { 120.0 };
+    // Characters fitting the meta line: pane width minus row chrome
+    // (card padding 20 + pane gap 10 + slot padding 8 + row padding 20 +
+    // check gutter 14 + gaps 16 + pin 32) at roughly 5.5 pt per character.
+    let meta_wrap_chars = ((card_w - rail_w - 102.0) / 5.5).max(20.0) as usize;
     let x = (win_w - panel_w - 56.0 - card_w).max(8.0);
     let y = safe_top + 56.0;
     let profile = s.selected_bot_profile();
@@ -818,13 +879,9 @@ pub fn model_menu_overlay(
     } else {
         Some(s.bot_edit.model.clone())
     };
-    let effective_entry_id = s
-        .providers
-        .iter()
-        .find(|e| {
-            e.provider == s.bot_edit.provider && e.acp_preset == s.bot_edit.acp_preset
-        })
-        .map(|e| e.id.clone())
+    let effective_entry_id = effective_model
+        .as_deref()
+        .and_then(|m| s.entry_id_for_model(s.bot_edit.provider, s.bot_edit.acp_preset, m))
         .or_else(|| current_entry_id.clone());
     // Chrome around the panes: padding, title, search, count and footer, plus
     // the effort block when the present model reports levels.
@@ -832,12 +889,36 @@ pub fn model_menu_overlay(
     // loading line instead of chips; reserve its height so the card does
     // not jump when the chips land.
     let effort_pending = effort.is_none() && s.header_model_effort_probe.is_some();
+    // Reserve exactly what the block renders: card gap (8) + block
+    // (pt 2 + title 16 + gap 6 + chip rows of 32 with 6 gaps). The chip rows
+    // are chunks of four over levels plus the default chip when selected
+    // is None, so a five-level model reserves two rows, not one.
+    let effort_chip_rows = effort
+        .as_ref()
+        .map(|e| {
+            (e.supported.len() + if e.selected.is_none() { 1 } else { 0 })
+                .div_ceil(4)
+                .max(1)
+        })
+        .unwrap_or(0);
     let effort_h = if effort.is_some() {
-        58.0
+        8.0 + 2.0
+            + 16.0
+            + 6.0
+            + effort_chip_rows as f32 * 32.0
+            + effort_chip_rows.saturating_sub(1) as f32 * 6.0
     } else if effort_pending {
-        34.0
+        8.0 + 16.0
     } else {
         0.0
+    };
+    // The count line is conditional; its absence must not leave a phantom
+    // caption+gap band inside the fixed chrome.
+    let count_visible = total_models > 0 || !has_providers;
+    let chrome_h = if count_visible {
+        MENU_CHROME_H
+    } else {
+        MENU_CHROME_H - 24.0
     };
     // The card sizes to its rows, capped well below the window edge (see
     // model_menu_body_cap): a two-model provider should not open a mostly
@@ -845,11 +926,24 @@ pub fn model_menu_overlay(
     // the chat either — both panes scroll internally.
     // (Rune's grow children collapse in an auto-height column, so the height is
     // counted here and handed to the pane row instead.)
-    let rail_content = rail.len() as f32 * 32.0 + 4.0;
-    let pane_content = 34.0 + s.header_pane_rows().len() as f32 * 50.0;
-    let max_body = model_menu_body_cap(win_h, y, effort_h);
+    let rail_content = rail.len() as f32 * 34.0 + 4.0;
+    // Pane estimate: head (18 + gap 8) + per-group head in the cross-provider
+    // pane (18 + gap 4) + rows at their two-line height (52 + gap 4).
+    let pane_groups = s.header_pane_groups();
+    let pane_rows_count = if selection.as_ref().is_some_and(|e| e.is_pinned) {
+        s.header_pane_pinned().len()
+    } else {
+        pane_groups.iter().map(|g| g.models.len()).sum::<usize>()
+    };
+    let grouped_extra = if selection.as_ref().is_some_and(|e| e.id.is_empty()) {
+        pane_groups.len() as f32 * 22.0
+    } else {
+        0.0
+    };
+    let pane_content = 26.0 + grouped_extra + pane_rows_count as f32 * 56.0;
+    let max_body = model_menu_body_cap(win_h, y, chrome_h, effort_h);
     let body_h = rail_content.max(pane_content).clamp(140.0, max_body);
-    let h = 132.0 + effort_h + body_h;
+    let h = chrome_h + effort_h + body_h;
 
     let mut card = col()
         .key("header-model-menu")
@@ -901,16 +995,30 @@ pub fn model_menu_overlay(
                     st.header_rail_focus = None;
                     st.header_model_selected = 0;
                 })
-                // Palette pattern: arrows move the model cursor, Tab (or
-                // Alt+arrows) steps the rail, Enter activates, Escape closes.
-                .on_key(|st: &mut AppState, ev: &rune::KeyEvent, _tx: &mut rune::Tx| -> bool {
+                // Palette pattern: arrows move the model cursor (and reveal
+                // its row), Tab (or Alt+arrows) steps the rail, Alt+Down
+                // focuses the effort chips, Alt+P pins the cursor row,
+                // Enter activates, Escape closes.
+                .on_key(|st: &mut AppState, ev: &rune::KeyEvent, tx: &mut rune::Tx| -> bool {
                     match &ev.key {
+                        Key::Down if ev.mods.alt => {
+                            if let Some(choices) = st.header_effort() {
+                                let key = match &choices.selected {
+                                    Some(level) => format!("header-effort-{level}"),
+                                    None => "header-effort-default".to_string(),
+                                };
+                                tx.focus(key, false);
+                            }
+                            true
+                        }
                         Key::Down => {
                             st.header_model_move(true);
+                            reveal_cursor_row(st, tx);
                             true
                         }
                         Key::Up => {
                             st.header_model_move(false);
+                            reveal_cursor_row(st, tx);
                             true
                         }
                         Key::Enter => {
@@ -927,6 +1035,16 @@ pub fn model_menu_overlay(
                         }
                         Key::Right if ev.mods.alt => {
                             st.header_rail_move(true);
+                            true
+                        }
+                        Key::Text(t) if ev.mods.alt && t == "p" => {
+                            if let Some((entry_id, model_id)) = st
+                                .header_model_flat_rows()
+                                .get(st.header_model_selected)
+                                .cloned()
+                            {
+                                st.toggle_header_pinned_model(&entry_id, &model_id);
+                            }
                             true
                         }
                         _ => false,
@@ -962,14 +1080,30 @@ pub fn model_menu_overlay(
 
     // Body: two panes when there is something to list, otherwise the honest
     // state that explains why not (catalog missing, nothing set up, no match).
-    let body: El = if !has_providers {
-        list_state(
-            theme,
-            kit,
-            "Sağlayıcı listesi yüklenemedi.",
-            "Tekrar dene",
-            |st: &mut AppState| st.refresh_providers(),
-        )
+    let catalog_error = s
+        .providers_error
+        .clone()
+        .unwrap_or_else(|| "Sağlayıcı listesi yüklenemedi.".to_string());
+    let body: El = if !has_providers && s.providers_loading {
+        // Still answering: an honest loading line, not the failure state
+        // (the count line above says the same thing in other words).
+        col()
+            .key("header-model-loading")
+            .w_full()
+            .h(body_h)
+            .shrink()
+            .center()
+            .gap(8.0)
+            .child(icon(&icons::BRAIN, 20.0).color(theme.text_secondary))
+            .child(
+                text("Sağlayıcılar yükleniyor…")
+                    .font(ts::TITLE)
+                    .color(theme.text),
+            )
+    } else if !has_providers {
+        list_state(theme, kit, &catalog_error, "Tekrar dene", |st: &mut AppState| {
+            st.refresh_providers()
+        })
     } else if !s.header_model_query.trim().is_empty() && total_models == 0 {
         // A query that matches nothing is a filter story, not a setup one: it
         // says what was searched and offers the way back to the rows.
@@ -1015,7 +1149,7 @@ pub fn model_menu_overlay(
     } else {
         let mut rail_col = col()
             .key("header-model-rail")
-            .w(RAIL_W)
+            .w_full()
             .h_full()
             .min_h(0.0)
             .gap(2.0)
@@ -1036,10 +1170,9 @@ pub fn model_menu_overlay(
             .shrink()
             .gap(8.0);
         if let Some(entry) = selection.clone() {
-            // One projection for the head and the rows: they must agree on
-            // what is on screen, and the refresh flag comes from the same
-            // groups the rows are drawn from.
-            let pane_groups = s.header_pane_groups();
+            // One projection (computed above for the height estimate) feeds
+            // the head and the rows: they must agree on what is on screen,
+            // and the refresh flag comes from the same groups.
             let refreshing = pane_groups.iter().any(|group| group.busy);
             pane = pane.child(header_pane_head(theme, &entry, refreshing));
             let mut rows_col = col()
@@ -1061,23 +1194,26 @@ pub fn model_menu_overlay(
                         .iter()
                         .find(|e| e.id == entry_id)
                         .map(|e| e.label.clone())
-                        .unwrap_or_default();
+                        .filter(|l| !l.is_empty())
+                        .unwrap_or_else(|| human_model_label(model_id.as_str()));
                     let selected = effective_entry_id.as_deref() == Some(entry_id.as_str())
                         && effective_model.as_deref() == Some(model_id.as_str());
+                    let meta = header_model_row_meta(
+                        s,
+                        &entry_id,
+                        &model_id,
+                        None,
+                        Some(provider_label.as_str()),
+                    );
                     rows_col = rows_col.child(header_model_row(
                         theme,
                         HeaderModelRowSpec {
-                            key: format!("header-model-pinned-{model_id}"),
+                            key: format!("header-model-pinned-{entry_id}-{model_id}"),
                             entry_id: entry_id.clone(),
                             model_id: model_id.clone(),
                             primary: header_model_name(s, &entry_id, &model_id, None),
-                            meta: header_model_row_meta(
-                                s,
-                                &entry_id,
-                                &model_id,
-                                None,
-                                Some(provider_label.as_str()),
-                            ),
+                            meta_two_lines: meta.chars().count() > meta_wrap_chars,
+                            meta,
                             selected,
                             keyboard_selected,
                             pinned: s.is_header_pinned(&entry_id, &model_id),
@@ -1109,26 +1245,26 @@ pub fn model_menu_overlay(
                                 .child(
                                     text(group.models.len().to_string())
                                         .font(ts::CAPTION)
-                                        .color(theme.text_faint),
+                                        .color(theme.text_secondary),
                                 )
                                 .child(el().grow(1.0)),
                         );
                     }
-                    if group.models.is_empty() && group.busy {
-                        gcol = gcol.child(
-                            text("Modeller yükleniyor…")
-                                .font(ts::LABEL)
-                                .color(theme.text_secondary),
-                        );
-                    } else if let Some(err) = &group.error {
-                        gcol = gcol.child(
-                            text(err.clone())
-                                .font(ts::LABEL)
-                                .color(theme.danger)
-                                .wrap(),
-                        );
-                    } else if group.models.is_empty() {
-                        if group.available {
+                    if group.models.is_empty() {
+                        if let Some(err) = &group.error {
+                            gcol = gcol.child(
+                                text(err.clone())
+                                    .font(ts::LABEL)
+                                    .color(theme.danger)
+                                    .wrap(),
+                            );
+                        } else if group.busy {
+                            gcol = gcol.child(
+                                text("Modeller yükleniyor…")
+                                    .font(ts::LABEL)
+                                    .color(theme.text_secondary),
+                            );
+                        } else if group.available {
                             gcol = gcol.child(
                                 text("Model bulunamadı")
                                     .font(ts::LABEL)
@@ -1141,6 +1277,12 @@ pub fn model_menu_overlay(
                                     .color(theme.text_secondary)
                                     .wrap(),
                             );
+                        } else {
+                            gcol = gcol.child(
+                                text("Sağlayıcı hazır değil")
+                                    .font(ts::LABEL)
+                                    .color(theme.text_secondary),
+                            );
                         }
                     }
                     for model in &group.models {
@@ -1149,6 +1291,13 @@ pub fn model_menu_overlay(
                             && effective_model.as_deref() == Some(model.id.as_str());
                         let keyboard_selected = flat_idx == s.header_model_selected;
                         flat_idx += 1;
+                        let meta = header_model_row_meta(
+                            s,
+                            &group.entry_id,
+                            &model.id,
+                            Some(model),
+                            None,
+                        );
                         gcol = gcol.child(header_model_row(
                             theme,
                             HeaderModelRowSpec {
@@ -1156,13 +1305,8 @@ pub fn model_menu_overlay(
                                 entry_id: group.entry_id.clone(),
                                 model_id: model.id.clone(),
                                 primary: header_model_name(s, &group.entry_id, &model.id, Some(model)),
-                                meta: header_model_row_meta(
-                                    s,
-                                    &group.entry_id,
-                                    &model.id,
-                                    Some(model),
-                                    None,
-                                ),
+                                meta_two_lines: meta.chars().count() > meta_wrap_chars,
+                                meta,
                                 selected,
                                 keyboard_selected,
                                 pinned: s.is_header_pinned(&group.entry_id, &model.id),
@@ -1183,7 +1327,7 @@ pub fn model_menu_overlay(
             .child(
                 col()
                     .key("header-model-rail-slot")
-                    .w(RAIL_W)
+                    .w(rail_w)
                     .h_full()
                     .min_h(0.0)
                     .py(2.0)
@@ -1254,6 +1398,18 @@ pub fn model_menu_overlay(
         for level in &effort.supported {
             items.push((level.clone(), false));
         }
+        // Ordered chip keys for keyboard navigation between chips.
+        let chip_keys: Vec<String> = items
+            .iter()
+            .map(|(label, is_default)| {
+                if *is_default {
+                    "header-effort-default".to_string()
+                } else {
+                    format!("header-effort-{label}")
+                }
+            })
+            .collect();
+        let mut chip_idx = 0usize;
         for (row_idx, chunk) in items.chunks(4).enumerate() {
             let mut chip_row = row()
                 .key(format!("header-model-effort-row-{row_idx}"))
@@ -1290,14 +1446,54 @@ pub fn model_menu_overlay(
                         .label(chip_label)
                         .focusable(true)
                         .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
-                        .h(30.0)
+                        .h(hit::SM)
                         .px(10.0)
                         .radius(radius::ROW)
                         .fill(if selected { theme.selected_fill } else { theme.inset })
-                        .border(1.0, if selected { theme.accent } else { theme.border })
+                        .border(1.0, if selected { theme.border_strong } else { theme.border })
                         .hover(theme.hover_fill)
                         .token_hover_motion(mot::hover(), mot::hover())
                         .center()
+                        .on_key({
+                            let keys_nav = chip_keys.clone();
+                            let level_pick = level_pick.clone();
+                            let my_idx = chip_idx;
+                            chip_idx += 1;
+                            move |st: &mut AppState,
+                                  ev: &rune::KeyEvent,
+                                  tx: &mut rune::Tx|
+                             -> bool {
+                                match &ev.key {
+                                    _ if matches!(ev.key, Key::Enter)
+                                        || matches!(&ev.key, Key::Text(t) if t == " ") =>
+                                    {
+                                        if default_pick {
+                                            st.select_header_effort_default();
+                                        } else {
+                                            st.select_header_effort(&level_pick);
+                                        }
+                                        true
+                                    }
+                                    Key::Right => {
+                                        if let Some(k) = keys_nav.get(my_idx + 1) {
+                                            tx.focus(k.clone(), false);
+                                        }
+                                        true
+                                    }
+                                    Key::Left => {
+                                        if my_idx > 0 {
+                                            tx.focus(keys_nav[my_idx - 1].clone(), false);
+                                        }
+                                        true
+                                    }
+                                    Key::Up => {
+                                        tx.focus("header-model-search-input", false);
+                                        true
+                                    }
+                                    _ => false,
+                                }
+                            }
+                        })
                         .on_press(move |st: &mut AppState| {
                             if default_pick {
                                 st.select_header_effort_default();
@@ -1309,7 +1505,7 @@ pub fn model_menu_overlay(
                             text(label_text.clone())
                                 .font(ts::LABEL)
                                 .color(if selected {
-                                    theme.accent
+                                    theme.text
                                 } else {
                                     theme.text_secondary
                                 })
@@ -1322,7 +1518,7 @@ pub fn model_menu_overlay(
         card = card.child(seg);
     }
 
-    card.child(
+    let card = card.child(
         row()
             .key("header-model-foot")
             .w_full()
@@ -1330,6 +1526,8 @@ pub fn model_menu_overlay(
             .center_y()
             .child(model_menu_kbd_hint(theme, "↑↓", "model"))
             .child(model_menu_kbd_hint(theme, "Tab", "sağlayıcı"))
+            .child(model_menu_kbd_hint(theme, "Alt+↓", "seviye"))
+            .child(model_menu_kbd_hint(theme, "Alt+P", "sabitle"))
             .child(model_menu_kbd_hint(theme, "↵", "seç"))
             .child(model_menu_kbd_hint(theme, "esc", "kapat"))
             .child(el().grow(1.0))
@@ -1337,13 +1535,36 @@ pub fn model_menu_overlay(
                 text(if bot_name.is_empty() {
                     "Seçim bu bot için".to_string()
                 } else {
-                    format!("Seçim · {bot_name}")
+                    bot_name.clone()
                 })
                 .font(ts::CAPTION)
                 .color(theme.text_secondary)
                 .truncate(),
             ),
-    )
+    );
+
+    // Full-window scrim: a tap outside the card closes (and clears any
+    // pending level probe with it). Without it the chat underneath stays
+    // clickable while the menu floats over it.
+    col()
+        .key("header-model-menu-overlay")
+        .absolute(0.0, 0.0)
+        .w(win_w)
+        .h(win_h)
+        .child(
+            el()
+                .key("header-model-menu-scrim")
+                .absolute(0.0, 0.0)
+                .size(win_w, win_h)
+                .fill(rune::Color {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                    a: 0.12,
+                })
+                .on_press(|st: &mut AppState| st.close_header_model_menu()),
+        )
+        .child(card)
 }
 
 /// One-action state inside the picker body: a sentence plus the button that

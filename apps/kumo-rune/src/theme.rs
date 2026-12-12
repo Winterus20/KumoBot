@@ -8,10 +8,10 @@
 //!
 //! | level     | role                                        | dark      | light     |
 //! |-----------|---------------------------------------------|-----------|-----------|
-//! | `canvas`  | the well behind everything (`inset` too)    | `#07080a` | `#a2a097` |
-//! | `surface` | chrome: rail, bot list, header, composer bar| `#27282a` | `#bdbbb2` |
-//! | `raised`  | the reading sheet, cards, panels            | `#3c3d3f` | `#dbd9d0` |
-//! | `overlay` | floating layers: palette, drawer, right panel| `#505153`| `#fcfaf1` |
+//! | `canvas`  | the well behind everything (`inset` too)    | `#07080b` | `#9ca0a2` |
+//! | `surface` | chrome: rail, bot list, header, composer bar| `#27282b` | `#bababd` |
+//! | `raised`  | the reading sheet, cards, panels            | `#3c3e40` | `#d8d9db` |
+//! | `overlay` | floating layers: palette, drawer, right panel| `#505254`| `#fafbfc` |
 //!
 //! Every adjacent pair clears 1.35 WCAG contrast (computed by
 //! `scripts/ui-audit/ramp.py`, which prints the constants below; the audit
@@ -28,13 +28,13 @@ use rune::{tok::type_, Color, TextStyle};
 use rune_kit::{Kit, Palette, PaletteFocus, PaletteSeed, Radius, StateColors, Type};
 
 /// Surface ramp, darkest first. `canvas`, `surface`, `raised`, `overlay`.
-const DARK_SURFACES: [u32; 4] = [0x07080A, 0x27282A, 0x3C3D3F, 0x505153];
+const DARK_SURFACES: [u32; 4] = [0x07080B, 0x27282B, 0x3C3E40, 0x505254];
 /// Ink ramp: `text`, `secondary`, `faint`, `focus` ring.
-const DARK_INKS: [u32; 4] = [0xF0F1F3, 0xCFD0D2, 0xA6A7A9, 0x7FC8F5];
+const DARK_INKS: [u32; 4] = [0xF2F4F7, 0xD3D6DC, 0xA8ADB4, 0x6CB2E8];
 /// Surface ramp, darkest (canvas) first.
-const LIGHT_SURFACES: [u32; 4] = [0xA2A097, 0xBDBBB2, 0xDBD9D0, 0xFCFAF1];
+const LIGHT_SURFACES: [u32; 4] = [0x9CA0A2, 0xBABABD, 0xD8D9DB, 0xFAFBFC];
 /// Ink ramp: `text`, `secondary`, `faint`, `focus` ring.
-const LIGHT_INKS: [u32; 4] = [0x131108, 0x302E25, 0x39372E, 0x0C4A8A];
+const LIGHT_INKS: [u32; 4] = [0x111417, 0x22262B, 0x32363B, 0x0C4A8A];
 
 /// Corner radii: exactly four steps. No other value is written in the app.
 ///
@@ -219,8 +219,8 @@ impl UiTheme {
         let focus_ring = token(inks[3]);
         let (accent, accent_fg, success, warning, danger) = if dark {
             (
-                rgb(0x5F, 0xB8, 0xE8),
-                rgb(0x04, 0x11, 0x1A),
+                rgb(0x4D, 0xA3, 0xE8),
+                rgb(0x06, 0x12, 0x1F),
                 rgb(0x6C, 0xCB, 0x5F),
                 rgb(0xE8, 0xB9, 0x3E),
                 rgb(0xFF, 0x8A, 0x7A),
@@ -228,7 +228,7 @@ impl UiTheme {
         } else {
             (
                 rgb(0x0A, 0x4E, 0x8C),
-                rgb(0xFC, 0xFA, 0xF1),
+                rgb(0xFA, 0xFB, 0xFC),
                 rgb(0x0F, 0x66, 0x14),
                 rgb(0x7A, 0x46, 0x00),
                 rgb(0xA3, 0x1F, 0x12),
@@ -247,24 +247,29 @@ impl UiTheme {
             // inset = canvas painted near-black holes into the chat surface (the
             // user read them as empty space).
             inset: mix(surface, canvas, INSET_DEPTH),
-            // The composer bar is part of the chat surface (one continuous area),
-            // sealed by its own hairline; the input well INSIDE it is the inset, so
-            // the recess is where the user types, not the whole strip.
-            composer_fill: surface,
+            // The composer pill sits one step above the chat surface: the
+            // typing well reads as one raised control on the continuous pane,
+            // sealed by its hairline. The recess inside it (the segment,
+            // attachment chips) stays `inset`, one step below `surface`.
+            composer_fill: raised,
             text,
             text_secondary,
             text_faint,
             // Hairlines: `fg` at low alpha, so a border reads on every level.
-            border: with_alpha(text, 0.16),
-            border_strong: with_alpha(text, 0.30),
-            separator: with_alpha(text, 0.10),
+            // 11 % / 7 % keeps the seam present but recessive (reference
+            // apps sit at 7-12 %); `border_strong` is only for the rail seam
+            // between two fills of the same tone.
+            border: with_alpha(text, 0.11),
+            border_strong: with_alpha(text, 0.24),
+            separator: with_alpha(text, 0.07),
             accent,
             accent_fg,
             success,
             warning,
             danger,
             // States are a lift, not a new colour: the row rises one level.
-            hover_fill: with_alpha(text, 0.07),
+            // 6 % ink is the calm hover every reference chat app uses.
+            hover_fill: with_alpha(text, 0.06),
             selected_fill: raised,
             focus_ring,
         }
@@ -350,9 +355,10 @@ impl UiTheme {
 
     /// The user's own message: a wash of the accent over the surface, so their
     /// voice reads apart from the assistant's text without leaving the family.
-    /// Measured 2.4:1 against the surface (N3 needs 1.35).
+    /// A quieter wash than before (16 % dark / 13 % light), still well clear
+    /// of the 1.35 neighbour floor (N3).
     pub fn bubble_fill(&self) -> Color {
-        mix(self.surface, self.accent, if self.dark { 0.22 } else { 0.18 })
+        mix(self.surface, self.accent, if self.dark { 0.16 } else { 0.13 })
     }
 
     /// Drop-shadow ink for a raised or floating layer.
