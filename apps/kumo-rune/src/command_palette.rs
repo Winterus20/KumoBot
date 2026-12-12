@@ -60,7 +60,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, win_w: f32
                         .matched_motion(mot::row())
                         .pin(Some(-10.0), Some(0.0), Some(-10.0), Some(0.0))
                         .radius(radius::ROW)
-                        .fill(theme.selected_fill),
+                        .fill(with_alpha(crate::bot_list::bot_accent_or(s, theme), 0.20)),
                 );
             }
             list = list.child(

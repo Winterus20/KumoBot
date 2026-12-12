@@ -113,8 +113,13 @@ pub async fn bootstrap_state(
     bot_manager.emit_current_roster().await;
 
     let mcp_manager = McpManager::new();
-    let external_agents =
-        ExternalAgentManager::new(vault.clone(), approval_gate.clone(), &opts.workspace_dir);
+    let external_agents = ExternalAgentManager::new(
+        vault.clone(),
+        approval_gate.clone(),
+        &opts.workspace_dir,
+        db.clone(),
+    )
+    .with_mcp_manager(Arc::new(mcp_manager.clone()));
 
     let agent_config = opts.agent_config();
     info!(

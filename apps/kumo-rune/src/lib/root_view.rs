@@ -1,31 +1,6 @@
 use super::*;
 use crate::{bot_create, bot_list, chat, command_palette, mot, plugins, providers, rail, sdui, settings};
 
-fn placeholder_tab(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
-    col()
-        .key("tab-placeholder")
-        .w_full()
-        .h_full()
-        .center()
-        .gap(12.0)
-        .fill(theme.canvas)
-        .child(crate::empty_state::hero(
-            &format!("{} ekranı", s.tab.label()),
-            "Bu ekran Faz 3 diliminde açılacak.",
-            theme,
-            // No global reduced-motion preference exists yet; the avatar
-            // path owns the only reduced flag (LiveAvatar::reduced_motion,
-            // default false). Hero falls back to a plain column when set.
-            false,
-        ))
-        .child(
-            Button::new("Sohbete dön")
-                .variant(ButtonVariant::Ghost)
-                .on_press(|st: &mut AppState| st.tab = RailTab::Chat)
-                .build(kit),
-        )
-}
-
 /// Slice 3+4 (docs/14-motion-plan.md §3): a tab pane is one visual replaced by
 /// another, not two panels shown side by side. Fading both at once paints two trees
 /// over each other for ~0.1 s — the gate's `ink-overlap` pairs (`chat-header` over
@@ -54,14 +29,16 @@ pub(super) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let theme = UiTheme::new(s.theme_pref.is_dark(cx.system_dark()));
     let kit: Arc<Kit> = Arc::new(theme.kit());
     // Narrow breakpoint: under 600pt (the width in Rune's own `Cx::window_size`
-    // doc example, runtime/cx/window.rs) the 280pt bot-list lock would leave
-    // the pane only 76pt at 412pt, so the row drops the list and chat gets
-    // win_w-56pt. `window_size()` is read-tracked: resizing across the
-    // breakpoint rebuilds this view on the next commit. Pinned rev cb9bbfa
-    // ships it (see chat.rs) — the old hard-coded 1280-derived width is gone.
+    // doc example, runtime/cx/window.rs) the wide rail's bot stack would
+    // leave the pane cramped at 412pt, so narrow keeps the 56pt tab rail
+    // and bots move to the drawer overlay; chat gets win_w-56pt. Wide
+    // layouts run ONE 80pt rail (bots + tabs, rail.rs) — the old 56+280
+    // two-column chrome is gone. `window_size()` is read-tracked:
+    // resizing across the breakpoint rebuilds this view on the next commit.
     let (win_w, win_h) = cx.window_size();
     let narrow = win_w < 600.0;
-    let main_width = (win_w - 56.0 - if narrow { 0.0 } else { 280.0 }).max(0.0);
+    let rail_w = if narrow { rail::RAIL_W_NARROW } else { rail::sidebar_width(s, win_w) };
+    let main_width = (win_w - rail_w).max(0.0);
     // Safe-area insets [top,right,bottom,left] (`Cx::safe_area`, cx.rs):
     // browser/Android host insets, zero on desktop. Only top (header) and
     // bottom (composer) are consumed; left/right ride inside rail/list px.
@@ -80,7 +57,6 @@ pub(super) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         RailTab::Usage => usage::render(s, &kit, &theme),
         RailTab::Plugins => plugins::render(s, &kit, &theme),
         RailTab::Settings => settings::render(s, &kit, &theme, narrow),
-        _ => placeholder_tab(s, &kit, &theme),
     };
     let main_pane = animated_pane(main_pane);
     // Show the OS Mica backdrop (main) through the root only in the light
@@ -105,20 +81,24 @@ pub(super) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .key("root")
         .w_full()
         .h_full()
-        .motion(mot::root())
         .fill(root_fill)
-        .child(rail::render(s, &theme, narrow).shrink_by(0.0));
-    // Narrow: no bot-list child (280pt lock); rail stays (56pt icons only).
-    if !narrow {
-        root = root.child(bot_list::render(s, &kit, &theme).shrink_by(0.0));
+        .child(rail::render(s, &kit, &theme, narrow, win_w).shrink_by(0.0));
+    // While the rail grip is held its width changes every frame; the root
+    // layout spring would trail the pointer, so it drops for the drag and
+    // returns on release (right-panel grip pattern, chat.rs).
+    if !s.sidebar_resizing {
+        root = root.motion(mot::root());
     }
+    // Wide: the rail itself carries the bot stack (rail.rs), so no
+    // separate bot-list column mounts. Narrow: no bot-list child either —
+    // the 280pt list lives in the drawer overlay below (bot_drawer_open).
     root = root
         // The tab pane takes the room the two fixed siblings leave, and
         // `min_w(0.0)` lets it go below its content width. Every tab root
         // (plugins, providers, usage, settings, sdui, chat)
         // opens with `.w_full()`, i.e. width 100% of this row: without `grow`
         // that resolves against the whole window, so the pane runs off the
-        // right edge by rail + bot list (336 pt). Measured on `plugins-screen`:
+        // right edge by the rail width (56pt narrow / 80-480pt wide, user-dragged). Measured on `plugins-screen`:
         // box [336,0,1280,800] with `plugin-search-input` at x 1314 — outside
         // the 1280 pt window, untappable (--script: "not shown ... outside what
         // is drawn of the window").
@@ -157,6 +137,18 @@ pub(super) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             s, &kit, &theme, win_w, win_h, safe_top, main_width,
         ));
     }
+    // Bot-row context menu: anchored at the right-click point, clamped
+    // inside the window; floats over the wide list and the narrow
+    // drawer alike (scrim tap / Escape / picking the item closes it).
+    if s.bot_context_menu.is_some() {
+        root = root.child(bot_list::context_menu_overlay(s, &theme, win_w, win_h));
+    }
+    // Wide clear-confirm: the card's old home was the bot list, which now
+    // renders only inside the narrow drawer. Wide layouts float it by the
+    // rail so context-menu/palette entries stay visible and answerable.
+    if !narrow && s.clear_confirm_bot.is_some() {
+        root = root.child(bot_list::clear_confirm_overlay(s, &kit, &theme, win_w, win_h));
+    }
     if s.palette_open {
         // Slice 3+4: the card grows in on the OPEN spring from 96 % and leaves on its
         // 32 % shorter exit (`mot::pair`), instead of the default crossfade.
@@ -188,6 +180,7 @@ pub(super) fn palette_shortcut(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
         s.palette_open = !s.palette_open;
         if s.palette_open {
             s.header_model_menu_open = false;
+            s.bot_context_menu = None;
             s.palette_selected = 0;
             s.ensure_providers_loaded();
             // Task-8: the search field takes focus as the card mounts, so the
@@ -196,6 +189,10 @@ pub(super) fn palette_shortcut(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
             // instead of depending on this one.
             tx.focus_when_shown("palette-input", false);
         }
+        return true;
+    }
+    if matches!(ev.key, Key::Escape) && s.bot_context_menu.is_some() {
+        s.bot_context_menu = None;
         return true;
     }
     if matches!(ev.key, Key::Escape) && s.header_model_menu_open {

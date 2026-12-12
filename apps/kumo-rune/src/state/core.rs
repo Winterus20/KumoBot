@@ -15,6 +15,30 @@ static REDUCED_MOTION_SEEN: std::sync::atomic::AtomicBool =
 static REDUCED_MOTION_VALUE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// On-disk shape of the avatar-motion pref (the header-prefs pattern: a
+/// `serde_json::Value` object written verbatim to
+/// cursor_dir/avatar-motion-prefs.json).
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(super) fn avatar_motion_pref_value(enabled: bool) -> serde_json::Value {
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "avatar_motion_enabled".to_string(),
+        serde_json::Value::Bool(enabled),
+    );
+    serde_json::Value::Object(map)
+}
+
+/// Parse the avatar-motion pref file body; None keeps the default (on).
+#[cfg(any(not(target_arch = "wasm32"), test))]
+pub(super) fn parse_avatar_motion_pref(raw: &str) -> Option<bool> {
+    match serde_json::from_slice::<serde_json::Value>(raw.as_bytes()) {
+        Ok(serde_json::Value::Object(map)) => {
+            map.get("avatar_motion_enabled").and_then(|v| v.as_bool())
+        }
+        _ => None,
+    }
+}
+
 impl AppState {
     pub fn new() -> Self {
         AppState {
@@ -33,12 +57,17 @@ impl AppState {
             queue: Vec::new(),
             failed_sends: Vec::new(),
             draft_attachments: Vec::new(),
+            parked_drafts: HashMap::new(),
+            parked_attachments: HashMap::new(),
+            preview_cache: HashMap::new(),
+            preview_stamp: (0, String::new(), 0),
             busy_bot: None,
             busy_turn: None,
             approval_mode_auto: false,
             worked_open: HashSet::new(),
             approval_details_open: HashSet::new(),
             clear_confirm_bot: None,
+            bot_context_menu: None,
             palette_open: false,
             palette_edit: TextEdit::default(),
             palette_query: String::new(),
@@ -61,6 +90,8 @@ impl AppState {
             right_panel_tab: 0,
             right_panel_width: crate::chat::RIGHT_PANEL_WIDTH,
             panel_resizing: false,
+            sidebar_width: crate::rail::SIDEBAR_MIN_W,
+            sidebar_resizing: false,
             seq: 0,
             bench_note: None,
             cmd_tx: None,
@@ -75,6 +106,7 @@ impl AppState {
             avatar_done_until: HashMap::new(),
             avatar_blocked_until: HashMap::new(),
             avatar_last_state: HashMap::new(),
+            avatar_pop_at: HashMap::new(),
             appearance_preview_state: None,
             last_poll_secs: 0.0,
             usage: None,
@@ -114,6 +146,9 @@ impl AppState {
             theme_pref: ThemePref::System,
             mobile_preview: false,
             show_compaction: true,
+            avatar_motion_enabled: true,
+            avatar_motion_path: None,
+            avatar_motion_loaded: false,
             settings_requested: false,
             daemon_base_url_edit: edit_with(&crate::base_url()),
             daemon_base_url: crate::base_url(),
@@ -226,6 +261,104 @@ impl AppState {
         }
     }
 
+    /// Combined avatar-motion stop flag: the OS reduced-motion preference
+    /// or the user's "Avatar hareketi" switch-off. Every live surface
+    /// (tick, slot still branch, editor preview, working dot) reads this
+    /// one flag.
+    pub fn avatar_motion_off(&self) -> bool {
+        self.effective_reduced_motion() || !self.avatar_motion_enabled
+    }
+
+    /// Set the persisted avatar-motion pref (Settings switch handler).
+    pub fn set_avatar_motion_enabled(&mut self, enabled: bool) {
+        self.avatar_motion_enabled = enabled;
+        self.persist_avatar_motion_pref();
+    }
+
+    /// Flip the avatar-motion pref and persist the new value.
+    pub fn toggle_avatar_motion(&mut self) {
+        let next = !self.avatar_motion_enabled;
+        self.set_avatar_motion_enabled(next);
+    }
+
+    /// Load the persisted avatar-motion pref once (native only:
+    /// cursor_dir/avatar-motion-prefs.json, next to the header prefs).
+    /// Runs from poll_app; on wasm the pref stays in-memory (default on).
+    pub fn ensure_avatar_motion_pref_loaded(&mut self) {
+        if self.avatar_motion_loaded {
+            return;
+        }
+        self.avatar_motion_loaded = true;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let path = crate::cursor_dir().join("avatar-motion-prefs.json");
+            self.avatar_motion_path = Some(path.clone());
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Some(enabled) = parse_avatar_motion_pref(&raw) {
+                    self.avatar_motion_enabled = enabled;
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        let _ = &self.avatar_motion_path;
+    }
+
+    /// Persist the avatar-motion pref next to the header prefs (native
+    /// only; wasm keeps it in-session).
+    fn persist_avatar_motion_pref(&self) {
+        let _ = &self.avatar_motion_path;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(path) = &self.avatar_motion_path {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(
+                path,
+                avatar_motion_pref_value(self.avatar_motion_enabled).to_string(),
+            );
+        }
+    }
+
+    /// Rebuild the per-bot preview/time cache when the message tail
+    /// fingerprint moved. Called from the poll tick (never from view):
+    /// renders read O(1) entries instead of rescanning per bot.
+    pub fn refresh_preview_cache(&mut self) {
+        let (len, last_id, last_len) = match self.messages.last() {
+            Some(m) => (self.messages.len(), m.id.as_str(), m.text.len()),
+            None => (0, "", 0),
+        };
+        if len == self.preview_stamp.0
+            && last_id == self.preview_stamp.1.as_str()
+            && last_len == self.preview_stamp.2
+        {
+            return;
+        }
+        self.preview_stamp = (len, last_id.to_string(), last_len);
+        let ids: Vec<String> = self.bots.iter().map(|b| b.id.clone()).collect();
+        self.preview_cache.clear();
+        for id in ids {
+            let preview = self.last_preview(&id);
+            let time_label = self.last_time_label(&id);
+            self.preview_cache.insert(id, (preview, time_label));
+        }
+    }
+
+    /// Cached preview (tick-refreshed); falls back to the scan when the
+    /// cache has no entry yet (tests render without a poll tick).
+    pub fn cached_preview(&self, bot_id: &str) -> String {
+        match self.preview_cache.get(bot_id) {
+            Some((preview, _)) => preview.clone(),
+            None => self.last_preview(bot_id),
+        }
+    }
+
+    pub fn cached_time_label(&self, bot_id: &str) -> String {
+        match self.preview_cache.get(bot_id) {
+            Some((_, time_label)) => time_label.clone(),
+            None => self.last_time_label(bot_id),
+        }
+    }
+
     pub fn last_preview(&self, bot_id: &str) -> String {
         self.messages
             .iter()
@@ -295,7 +428,25 @@ impl AppState {
 
     pub fn select_bot(&mut self, bot_id: &str) {
         self.close_header_model_menu();
+        // Park the outgoing bot's composer draft (text + attachments) and
+        // restore the incoming bot's: each bot owns its conversation,
+        // draft included, so unsent text can never be sent to the wrong bot.
+        if let Some(prev) = self.selected_bot.clone() {
+            if prev != bot_id {
+                let parked_text = std::mem::take(&mut self.draft);
+                let parked_atts = std::mem::take(&mut self.draft_attachments);
+                self.parked_drafts.insert(prev.clone(), parked_text);
+                self.parked_attachments.insert(prev, parked_atts);
+            }
+        }
         self.selected_bot = Some(bot_id.to_string());
+        if let Some(d) = self.parked_drafts.remove(bot_id) {
+            self.draft = d;
+        }
+        if let Some(a) = self.parked_attachments.remove(bot_id) {
+            self.draft_attachments = a;
+        }
+        self.avatar_pop_at.insert(bot_id.to_string(), self.last_poll_secs);
         self.sync_appearance_draft();
         self.sync_bot_edit();
         self.rebuild_timeline();

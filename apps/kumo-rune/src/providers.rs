@@ -24,7 +24,7 @@ use rune_kit::{Button, ButtonVariant, Divider, Kit, TextInput};
 
 use crate::icons;
 use crate::mot;
-use crate::state::{AppState, ProviderViewFilter};
+use crate::state::{AppState, ProviderViewFilter, RailTab};
 use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH, UiTheme};
 
 fn auth_label(kind: ProviderAuthKind) -> &'static str {
@@ -584,6 +584,8 @@ fn manual_models_block(
                 ))
                 .focusable(true)
                 .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                .hover(theme.hover_fill)
+                .token_hover_motion(mot::hover(), mot::hover())
                 .center()
                 .on_press(move |st: &mut AppState| {
                     if !busy {
@@ -699,6 +701,8 @@ fn manual_models_block(
 fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) -> El {
     let disabled = s.provider_busy_label(&entry.id).is_some();
     let (dot_color, pill_label) = status_pill(s, theme, entry);
+    let (ident_fill, ident_ink) = s.selected_bot_profile().map(crate::bot_list::bot_identity_pair)
+        .unwrap_or((theme.accent, theme.accent_fg));
     let mut out = col()
         .key(format!("provider-card-{}", entry.id))
         .role("group")
@@ -722,10 +726,10 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
                         .role("img")
                         .label(entry.label.clone())
                         .size(36.0, 36.0)
-                        .radius(radius::ROW)
-                        .fill(theme.inset)
+                        .radius(radius::CARD)
+                        .fill(if entry.available && !disabled { ident_fill } else { theme.inset })
                         .center()
-                        .child(icon(provider_icon(entry), 19.0).color(if entry.available && !disabled { theme.accent } else { theme.text_secondary })),
+                        .child(icon(provider_icon(entry), 19.0).color(if entry.available && !disabled { ident_ink } else { theme.text_secondary })),
                 )
                 .child(
                     col()
@@ -1108,6 +1112,8 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
                                 .radius(radius::ROW)
                                 .fill(if selected { theme.selected_fill } else { theme.inset })
                                 .border(1.0, if selected { theme.accent } else { theme.border })
+                                .hover(theme.hover_fill)
+                                .token_hover_motion(mot::hover(), mot::hover())
                                 .center()
                                 .on_press(move |st: &mut AppState| {
                                     st.provider_capability_filter
@@ -1155,6 +1161,8 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
                                 .radius(radius::ROW)
                                 .fill(if selected { theme.selected_fill } else { theme.inset })
                                 .border(1.0, if selected { theme.accent } else { theme.border })
+                                .hover(theme.hover_fill)
+                                .token_hover_motion(mot::hover(), mot::hover())
                                 .center()
                                 .on_press(move |st: &mut AppState| {
                                     st.provider_view_filter.insert(chip_entry.clone(), value);
@@ -1360,12 +1368,32 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .gap(10.0)
                 .center_y()
                 .child(
+                    el()
+                        .key("providers-back")
+                        .role("button")
+                        .label("Ayarlara dön")
+                        .help("Ayarlara dön")
+                        .focusable(true)
+                        .size(hit::MD, hit::MD)
+                        .radius(radius::ROW)
+                        .fill(with_alpha(theme.text, 0.0))
+                        .hover(theme.hover_fill)
+                        .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                        .center()
+                        .on_press(|st: &mut AppState| st.tab = RailTab::Settings)
+                        .child(
+                            icon(&icons::CHEVRON_DOWN, 18.0)
+                                .color(theme.text_secondary)
+                                .icon_rotation(std::f32::consts::FRAC_PI_2),
+                        ),
+                )
+                .child(
                     col()
                         .grow(1.0)
                         .gap(2.0)
                         .child(
                             text("Sağlayıcılar")
-                                .font(ts::TITLE)
+                                .font(ts::DOC)
                                 .color(theme.text)
                                 .truncate(),
                         )

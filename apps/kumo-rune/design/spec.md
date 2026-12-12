@@ -17,27 +17,27 @@ Kanıt zinciri: OpenBot'un iki katmanlı sohbet ayrımı ve FIFO kuyruğu yerel 
 
 ## 2. Ekran iskeleti
 
-    +-------+----------------+----------------------------------+--------------+
-    | rail  | BotList        | Chat header (tek satır, 48px)    | sağ panel     |
-    | 56px  | 280px          |----------------------------------| (koşullu,    |
-    |       |                | timeline (sanallaştırılmış)      |  320-400px)   |
-    |       |                |  - gün ayırıcıları               |              |
-    |       |                |  - kullanıcı balonu (sağda)      | İş / Dosyalar|
-    |       |                |  - asistan akışı (balonsuz)      | / Tarayıcı    |
-    |       |                |  - Worked for… katlı satırı      | sekmeleri    |
-    |       |                |  - araç çağrı satırları          |              |
-    |       |                |  - onay kartı (konuşma içi)      |              |
-    |       |                |----------------------------------|              |
-    |       |                | kuyruk şeridi (koşullu)          |              |
-    |       |                | composer (hap, 48px taban)       |              |
-    +-------+----------------+----------------------------------+--------------+
+    +----------+-----------------------------------------------+--------------+
+    | rail 80  | Chat header (tek satır, 48px)                 | sağ panel     |
+    | dar: 56  |-----------------------------------------------| (koşullu,    |
+    | Ara/+ ↻  | timeline (sanallaştırılmış)                   |  320-400px)   |
+    | botlar ▾ |  - gün ayırıcıları                            |              |
+    | sekmeler |  - kullanıcı balonu (sağda)                   | İş / Dosyalar|
+    | ⚙ ·      |  - asistan akışı (balonsuz)                   | / Tarayıcı    |
+    |          |  - Worked for… katlı satırı                   | sekmeleri    |
+    |          |  - araç çağrı satırları                       |              |
+    |          |  - onay kartı (konuşma içi)                   |              |
+    |          |-----------------------------------------------|              |
+    |          | kuyruk şeridi (koşullu)                       |              |
+    |          | composer (hap, 48px taban)                    |              |
+    +----------+-----------------------------------------------+--------------+
 
 Ölçü kuralları:
 
 | Öğe | Değer | Gerekçe |
 | :--- | :--- | :--- |
-| Rail genişliği | 56px | Üç bot hibrit düzenindeki OpenBot page rail ölçüsü (mockups/ui-refresh-2026-12-09/three-bots/README.md) |
-| BotList genişliği | 280px | MausBot sidebar ve Reason sidebar ölçüsü; iki araştırma da 280px bildirir |
+| Rail genişliği | 80-480px sürüklenebilir geniş / 56px dar | Geniş: Grok/MausBot tek-sütun deseni; varsayılan 80px dar avatar rayı (60px bot düğmesi, 52px avatar kapı), sağ kenardan 260px eşiğinin üstüne çekilince bırakılan tam genişlikte geniş düzen (arama + seçili kart + satırlar), altında bırakmak 80px'e tam daraltır, tavan sohbetin 360px altına inmeyecek şekilde; darda eski sekme rayı |
+| Bot listesi | genişte rail avatarları; darde çekmece içinde 280px | Eski 280px BotList genişte kalktı (rail+liste = 336px chrome); liste yalnız <600px çekmecesinde yaşar |
 | Sohbet okuma ölçüsü | en fazla 760px, ortalanmış | Uzun satır yorgunluğunu azaltır; Grok'un sınırlı okuma genişliği gözlemiyle aynı yön |
 | Sağ panel | 344px (320-400 arası sürüklenebilir) | Koşullu panel; kalıcı değildir |
 | Pencere asgari boyutu | 960 x 640 | Sohbet kolonu 420px altına inmez; altında sağ panel dock yerine overlay olur |
@@ -49,21 +49,21 @@ Mobil kırılımı yoktur. Uygulama yalnız masaüstü Windows hedefler (plan D6
 
 ### 3.1 Rail
 
-Dikey ikon rayı, pencerenin en solunda, Mica malzemenin üzerinde durur. Üstten aşağıda: Sohbet, Sağlayıcılar, Kullanım, Onaylar, Eklentiler, Paneller, Ayarlar. Bu sıra üç bot hibrit düzeninden gelir ve mevcut ürünün sekme envanteriyle (chat, providers, usage, plugins, panels, settings) uyumludur; Onaylar girişi buraya onay bekleyen iş sayısını rozetle taşır.
+Tek dikey ray, pencerenin en solunda, Mica malzemenin üzerinde durur (2026-12-11: eski 56px sekme rayı + 280px BotList tek sütunda birleşti; desen Grok Bot ve MausBot ekranlarındaki gibi bot avatarlarının rayın kendisi olduğu düzendir). Geniş düzende üstten aşağıda: Ara (komut paleti) ve Yeni Bot ikonları; ayraç; kayan bot avatarları (seçili bot kimlik yıkaması + kenarlık taşır, meşgul botun çalışma noktası ve onay rozeti avatar köşesindedir; bot adı/önizleme/saat tooltip'te, seçim her zaman header hapında görünür); ayraç; en altta Paneller, Eklentiler, Kullanım, Ayarlar dizilimi ve bağlantı noktası (Kullanım Ayarlar'ın üstünde, Eklentiler onun üstünde; Sağlayıcılar sekme değildir, Ayarlar içindeki bölümden açılan alt ekrandır). Sohbet bir sekme değildir: bot düğmesine (veya geniş düzende karta/satıra) basmak o botun sohbetini açar; her botun konuşması ayrıdır ve yazılmamış composer taslağı da bot başına park edilir. Geniş düzende en üstte her zaman ana botun (is_primary, avatarının sağ üst köşesinde taç rozetiyle (onay rozetinin yerinde)) kartı durur; seçimdeki bot her düzende yalnız silik bir yıkama taşır; hiçbir botta kenarlık/çerçeve çizgisi yoktur, başka bot seçiliyken ana bot kartı tamamen çerçevesizdir; altında öteki botların satırları gelir. Dar düzende (<600px) sekme rayı kalır (56px); raydaki Botlar düğmesi çekmeceyi açar, bot seçimi o botun sohbetine iner (§3.2). Geniş düzende rail sağ kenarından sürüklenerek büyütülür: eşik 260px'dir: altında bırakmak 80px'e tam daraltır, üstünde bırakılan genişlik aynen kalır (tavan 480px, sohbet 360px altına sıkışmaz); tutamaç klavyeyle de sürülür (oklar/Home/End, çift tık daraltır).
 
 - Her düğme 40x40px vuruş alanına sahip 20px ikon taşır ve erişilebilir adı vardır. İkon-only düğme etiketsiz bırakılmaz; Rune tarafında label karşılığı ui hattınca doğrulanır.
-- Aktif sekme dolgu + accent göstergesiyle ayrılır; pasif öğe hover ve press dolgularını alır.
+- Aktif sekme, seçili botun kimlik renginde dolu hap ile ayrılır (görsel yenileme 2026-12-11; hap tüm sekmelerde aynı anda tek öğedir, matched uçuş sürer); pasif öğe hover ve press dolgularını alır.
 - Faz 1'de yalnız Sohbet işlevsel ekrandır. Diğer girişler kabukta görünür; tıklama Faz 3 ekranı açmaz, sahte ekran üretilmez. Bu durum uygulama sahibinin kararı olmadan değiştirilmez (lead notu, §10).
 - Rail altında bağlantı durum noktası durur: bağlı yeşil, yeniden bağlanıyor sarı ve nefes alan nokta, kopuk kırmızı. Nokta tek başına anlam taşımaz; aynı bilgi header altında ince durum şeridinde metinle de söylenir.
 
-### 3.2 BotList (sidebar)
+### 3.2 BotList (dar mod çekmecesi)
 
-280px genişliğinde, rail ile aynı malzemeyi paylaşan ikinci chrome sütunu.
+Geniş düzende botlar rail avatarlarıdır (§3.1); aşağıdaki liste yalnız dar kırılımda (<600px) header hapından açılan çekmecenin içinde, 280px genişliğinde ve rail ile aynı malzemeyle yaşar. İçeriği aynıdır:
 
 - Üstte arama alanı: solda arama ikonu, yer tutucu metni örnek kalıpla biter ("Bot ara…"). Arama bot adı ve son mesaj metninde çalışır; sonuçsuz durumda tek satır boş durum ve "Aramayı temizle" düğmesi görünür.
 - Arama altında birincil "Yeni sohbet" hapı tam genişliktedir.
 - Bölüm başlıkları küçük ve sessizdir: "Botlar" ve "Araçlar". Başlıklar süs değildir; satırların ait olduğu grubu söyler.
-- Bot satırı tek satırlıdır ve 64px yüksekliktedir: solda 52px canlı avatar kabı ve ortada bot adı (yarı kalın, tek satır kesme); sağda varsa onay rozeti. Son mesaj önizlemesi ve saat gösterilmez (kullanıcı kararı 2026-12-11).
+- Bot satırı tek satırlıdır ve 64px yüksekliktedir: solda 52px canlı avatar kabı ve ortada bot adı (yarı kalın, tek satır kesme); sağda varsa onay rozeti. Son mesaj önizlemesi ve saat bot adının altında ikincil satırda gösterilir (görsel yenileme 2026-12-11; name-only kararı bu tarihte supersede edildi).
 - Çalışmakta olan botun satırında avatar kabının yanında küçük çalışan göstergesi görünür. Renk tek başına durum bildirmez; göstergenin yanında metin karşılığı da satır önizlemesinde yer tutar.
 - Botun altında thread satırları girintili durur: "Ana" rozetli ana konuşma ve yan sohbet satırları. Seçili thread aynı seçili dolgusunu alır.
 - Satır eylemleri: temizle, ikon düğmesiyle açılır ve her zaman onay ister. Doğrudan silme yoktur; onay küçük bir diyalog kartında, yıkıcı düğme danger rengiyle ve fiili açık yazar ("Konuşmayı temizle").
@@ -82,8 +82,8 @@ Sohbetin gövdesi sanallaştırılmış bir listedir. Uzun listede yalnız gör�
 
 Satır türleri:
 
-1. Kullanıcı mesajı: sağa hizalı, en fazla kolon genişliğinin yüzde 72'si, inset dolgulu balon. Uzun metin balon içinde sarılır, taşmaz.
-2. Asistan cevabı: balonsuz akan metin. Avatar oluğu yalnız grubun ilk satırında görünür; aynı göndericinin 5 dakika içindeki ardışık mesajları tek grup sayılır ve avatar ile zaman tekrarlanmaz.
+1. Kullanıcı mesajı: sağa hizalı, en fazla kolon genişliğinin yüzde 85'i, botun kimlik renginde dolu balon (mürekkep kontrastla seçilir; koyu gövde koyulaştırılabilir). Uzun metin balon içinde sarılır, taşmaz.
+2. Asistan cevabı: final metin raised blokta; düşünme/araç izi balonsuz üstte akar. Avatar oluğu yalnız grubun ilk satırında görünür; aynı göndericinin 5 dakika içindeki ardışık mesajları tek grup sayılır ve avatar ile zaman tekrarlanmaz.
 3. Gün ayırıcıları: 1 saatten uzun boşluklarda ve gün geçişinde ortalanmış, sessiz, küçük metin satırı.
 4. Worked for… satırı: asistan cevabının üstünde katlanabilir tek satır. İçinde süre ve özet durur ("12 sn çalıştı"). Açılınca araç çağrılarının listesi görünür. Ara iş gürültüsü konuşmanın ana akışına dökülmez; MausBot ve Grok Bot'taki katlama deseninin karşılığıdır.
 5. Araç çağrı satırı: tek satır, küçük mono metin: fiil, hedef ve durum ikonu. Tekrarlanan çağrılar tek grup satırında toplanır. Açılan satırda çıktı inset mono blokta gösterilir; çıktının ilk bölümü kısaltılır, gerisi "Devamını göster" ile açılır. Varsayılan görünüm temiz sohbettir; araç dökümü kendiliğinden konuşmayı kirletmez.

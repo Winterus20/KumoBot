@@ -20,6 +20,9 @@ impl AppState {
                 bot_id: "bot-1".to_string(),
                 role: MessageRole::User,
                 text: "ĞŞİı test mesajı: özet tablo ve kod bloğu içeren bir cevap hazırla.".to_string(),
+                segments: vec![MsgSegment::Text(
+                    "ĞŞİı test mesajı: özet tablo ve kod bloğu içeren bir cevap hazırla.".to_string(),
+                )],
                 streaming: false,
                 turn_id: None,
                 tools: Vec::new(),
@@ -33,7 +36,20 @@ impl AppState {
                 id: "m2".to_string(),
                 bot_id: "bot-1".to_string(),
                 role: MessageRole::Assistant,
-                text: md2,
+                text: md2.clone(),
+                segments: vec![
+                    MsgSegment::Thinking(
+                        "Özet tablo ve kod bloğunu içeren cevabı hazırlıyorum.".to_string(),
+                    ),
+                    MsgSegment::Tool(ToolLine {
+                        name: "shell".to_string(),
+                        target: "cargo test -p kumo-proto".to_string(),
+                        output: "test result: ok".to_string(),
+                        is_error: false,
+                        done: true,
+                    }),
+                    MsgSegment::Text(md2),
+                ],
                 streaming: false,
                 turn_id: Some("t1".to_string()),
                 tools: vec![ToolLine {
@@ -54,6 +70,7 @@ impl AppState {
                 bot_id: "bot-1".to_string(),
                 role: MessageRole::Assistant,
                 text: "Akış devam ediyor: ".to_string(),
+                segments: vec![MsgSegment::Text("Akış devam ediyor: ".to_string())],
                 streaming: true,
                 turn_id: Some("t2".to_string()),
                 tools: Vec::new(),

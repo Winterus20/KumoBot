@@ -264,6 +264,24 @@ impl McpManager {
             .find(|s| s.id == server_id)
     }
 
+    /// Return the configurations of all enabled MCP servers, sorted by id.
+    ///
+    /// This is the user-intent view (the `enabled` flag), regardless of
+    /// connection status: callers that hand the configs to another agent
+    /// (e.g. ACP `mcpServers` passthrough) let that agent spawn the servers
+    /// itself, so a server that failed to connect here is still included.
+    pub async fn enabled_configs(&self) -> Vec<McpServerConfig> {
+        let reg = self.inner.read().await;
+        let mut configs: Vec<McpServerConfig> = reg
+            .servers
+            .values()
+            .filter(|server| server.config.enabled)
+            .map(|server| server.config.clone())
+            .collect();
+        configs.sort_by(|a, b| a.id.cmp(&b.id));
+        configs
+    }
+
     /// Return all connected MCP tools formatted as provider `ChatToolDef` schemas.
     pub async fn list_tool_defs(&self) -> Vec<ChatToolDef> {
         let reg = self.inner.read().await;
@@ -410,3 +428,40 @@ pub fn format_mcp_tool_name(server_id: &str, tool_name: &str) -> String {
     };
     format!("mcp__{}__{}", sanitize(server_id), sanitize(tool_name))
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use kumo_proto::McpServerConfig;
+
+    use super::*;
+
+    fn config(id: &str, enabled: bool) -> McpServerConfig {
+        McpServerConfig {
+            id: id.into(),
+            name: format!("name-{id}"),
+            // Deliberately unspawnable: an enabled server whose connect fails
+            // immediately is still reported by enabled_configs (user intent),
+            // while a disabled one never reaches spawn at all.
+            command: "kumo-mcp-test-no-such-binary".into(),
+            args: Vec::new(),
+            env: BTreeMap::new(),
+            enabled,
+        }
+    }
+
+    #[tokio::test]
+    async fn enabled_configs_returns_only_enabled_servers_sorted_by_id() {
+        let manager = McpManager::new();
+        manager.add_or_update_server(config("zeta", false)).await;
+        manager.add_or_update_server(config("beta", true)).await;
+        manager.add_or_update_server(config("alpha", true)).await;
+
+        let configs = manager.enabled_configs().await;
+        let ids: Vec<&str> = configs.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, vec!["alpha", "beta"]);
+        assert!(configs.iter().all(|c| c.enabled));
+    }
+}
+

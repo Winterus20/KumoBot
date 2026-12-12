@@ -3,7 +3,18 @@
 //! extractor (kumo-rune skeleton has no serde_json guarantee), plus the
 //! appearance resolution rules from apps/kumo-ui lib/botAppearance.ts.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
+
 use crate::avatar::color::{oklch, parse_hex, Rgb};
+
+// Resolved bodies by trimmed id (`""` = the cloud fallback). Without this,
+// resolve_body re-parses the vendor JSON on every call — it runs per poll
+// tick and per avatar slot render. Bounded: cleared whole past 64 entries
+// so a stream of arbitrary custom ids cannot grow it without limit.
+thread_local! {
+    static BODY_CACHE: RefCell<HashMap<String, AvatarDefinition>> = RefCell::new(HashMap::new());
+}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AvatarEyes {
@@ -77,10 +88,22 @@ pub fn gallery_body(id: &str) -> Option<AvatarDefinition> {
 /// Resolve a body id the way botAppearance.ts does: trim, empty/unknown -> cloud.
 pub fn resolve_body(body_id: Option<&str>) -> AvatarDefinition {
     let id = body_id.map(str::trim).filter(|s| !s.is_empty());
-    match id {
+    let key = id.unwrap_or_default();
+    if let Some(def) = BODY_CACHE.with(|c| c.borrow().get(key).cloned()) {
+        return def;
+    }
+    let def = match id {
         Some(id) => gallery_body(id).unwrap_or_else(fallback_cloud),
         None => fallback_cloud(),
-    }
+    };
+    BODY_CACHE.with(|c| {
+        let mut cache = c.borrow_mut();
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        cache.insert(key.to_string(), def.clone());
+    });
+    def
 }
 
 fn json_string_after(text: &str, key: &str) -> Option<String> {

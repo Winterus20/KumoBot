@@ -13,7 +13,7 @@
 
 use crate::avatar::definition::{hash_string, AvatarDefinition, AvatarMood};
 use crate::avatar::follow::{follow_gaze, Follow, FollowState};
-use crate::avatar::motion::{blend_poses, compute_pose, AvatarState, Pose, PoseInput};
+use crate::avatar::motion::{blend_poses, compute_pose, noise, AvatarState, Pose, PoseInput};
 use crate::avatar::track::SpringTrack;
 use crate::mot;
 
@@ -22,6 +22,17 @@ use crate::mot;
 const MAX_VARIANTS: usize = 4;
 /// A faded-out variant below this weight no longer shows (0.1 % of a field).
 const VANISHED: f32 = 1e-3;
+/// Curiosity-glance timing (seconds) and the pointer speed (gaze units
+/// per second) above which the pointer counts as moving again.
+const GLANCE_SECS: f64 = 0.45;
+const GLANCE_FADE_SECS: f64 = 0.18;
+const GLANCE_IDLE_SECS: f64 = 1.8;
+const GLANCE_MOVE_SPEED: f32 = 0.30;
+
+fn smooth01(u: f32) -> f32 {
+    let x = u.clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
 
 /// One (state, mood) look and the spring pulling it in or out.
 #[derive(Debug, Clone, Copy)]
@@ -44,6 +55,17 @@ pub struct LiveAvatar {
     /// Rest an Idle avatar still (no blink/wander/breath) while the
     /// pointer is not over its left-panel row. Set per tick.
     pub idle_rest: bool,
+    /// Selection pop stamp (poll secs); step adds a 0.28s lift pulse.
+    pub pop_at: Option<f64>,
+    was_following: bool,
+    hover_blink_at: Option<f64>,
+    glance_dir: Option<(f32, f32)>,
+    glance_started: f64,
+    glance_fade: Option<(f64, f32)>,
+    glance_seq: u32,
+    last_target_change: f64,
+    last_target: Option<(f32, f32)>,
+    last_target_at: f64,
 }
 
 impl LiveAvatar {
@@ -67,6 +89,16 @@ impl LiveAvatar {
             variants: vec![Variant { state, mood, weight: SpringTrack::resting(1.0, mot::row(), now_secs) }],
             reduced_motion: false,
             idle_rest: false,
+            pop_at: None,
+            was_following: false,
+            hover_blink_at: None,
+            glance_dir: None,
+            glance_started: now_secs,
+            glance_fade: None,
+            glance_seq: 0,
+            last_target_change: now_secs,
+            last_target: None,
+            last_target_at: now_secs,
         }
     }
 
@@ -147,6 +179,116 @@ impl LiveAvatar {
         self.pointer_gaze = None;
     }
 
+    /// Follow-session edges: entering stamps a short-delay entry blink
+    /// (MausBot FIRST_HOVER_BLINK 250-700ms); leaving clears it and any
+    /// curiosity glance. Called per tick with the follow verdict.
+    pub fn note_follow(&mut self, following: bool, now_secs: f64) {
+        if following && !self.was_following {
+            let delay = 0.25 + f64::from(noise(self.seed, 31)) * 0.45;
+            self.hover_blink_at = Some(now_secs + delay);
+            self.last_target_change = now_secs;
+        }
+        if !following {
+            self.hover_blink_at = None;
+            self.begin_glance_fade(now_secs);
+        }
+        self.was_following = following;
+    }
+
+    /// Current glance blend weight 0..1 (0 = no glance). The natural
+    /// envelope is sin^2 over GLANCE_SECS (zero slope at both ends, so
+    /// onset and expiry never kick the follow spring); a cancelled
+    /// glance instead fades from its current weight over
+    /// GLANCE_FADE_SECS. Clears expired glance state as a side effect.
+    fn glance_envelope(&mut self, now_secs: f64) -> f32 {
+        if self.glance_dir.is_none() {
+            self.glance_fade = None;
+            return 0.0;
+        }
+        if let Some((start, from_e)) = self.glance_fade {
+            let u = ((now_secs - start) / GLANCE_FADE_SECS).clamp(0.0, 1.0) as f32;
+            if u >= 1.0 {
+                self.glance_dir = None;
+                self.glance_fade = None;
+                return 0.0;
+            }
+            return from_e * (1.0 - smooth01(u));
+        }
+        let phase = ((now_secs - self.glance_started) / GLANCE_SECS).clamp(0.0, 1.0);
+        if phase >= 1.0 {
+            self.glance_dir = None;
+            self.last_target_change = now_secs;
+            return 0.0;
+        }
+        let s = (phase * core::f64::consts::PI).sin() as f32;
+        s * s
+    }
+
+    /// Start fading an active glance out from its current weight.
+    /// Idempotent while a fade is already running.
+    fn begin_glance_fade(&mut self, now_secs: f64) {
+        if self.glance_dir.is_none() || self.glance_fade.is_some() {
+            return;
+        }
+        let e = self.glance_envelope(now_secs);
+        if e > 0.0 {
+            self.glance_fade = Some((now_secs, e));
+        } else {
+            self.glance_dir = None;
+        }
+    }
+
+    /// Effective follow target: the pointer gaze, plus a brief
+    /// curiosity glance (seeded direction, 0.45s envelope) when the
+    /// pointer has been still for 1.8s. Reduced motion never glances.
+    fn glance_target(&mut self, now_secs: f64) -> Option<(f32, f32)> {
+        let target = self.pointer_gaze;
+        // Real pointer speed, not a per-poll position delta: the old fixed
+        // 0.04 threshold meant a different speed at every poll cadence.
+        let moved = match (target, self.last_target) {
+            (Some(a), Some(b)) => {
+                let dt = (now_secs - self.last_target_at).max(0.0);
+                let dist = (a.0 - b.0).hypot(a.1 - b.1);
+                dt > 0.0 && dist / dt as f32 > GLANCE_MOVE_SPEED
+            }
+            (Some(_), None) | (None, Some(_)) => true,
+            _ => false,
+        };
+        if moved {
+            self.last_target_change = now_secs;
+            self.begin_glance_fade(now_secs);
+        }
+        self.last_target = target;
+        self.last_target_at = now_secs;
+        if self.reduced_motion {
+            self.glance_dir = None;
+            self.glance_fade = None;
+            return target;
+        }
+        if target.is_none() {
+            // Pointer left mid-glance: fade the glance contribution out
+            // over the rest pose instead of dropping it in one frame.
+            self.begin_glance_fade(now_secs);
+        }
+        if self.glance_dir.is_none()
+            && target.is_some()
+            && now_secs - self.last_target_change > GLANCE_IDLE_SECS
+        {
+            self.glance_seq += 1;
+            let a = noise(self.seed, 40 + i64::from(self.glance_seq)) * core::f32::consts::TAU;
+            self.glance_dir = Some((a.cos() * 0.75, a.sin() * 0.75));
+            self.glance_started = now_secs;
+            self.glance_fade = None;
+        }
+        let e = self.glance_envelope(now_secs);
+        if e <= 0.0 {
+            return target;
+        }
+        let g = self.glance_dir.expect("envelope > 0 implies a glance direction");
+        let base = target.unwrap_or((0.0, 0.0));
+        Some((base.0 * (1.0 - e) + g.0 * e, base.1 * (1.0 - e) + g.1 * e))
+    }
+
     fn pose_at(&self, state: AvatarState, mood: AvatarMood, now_secs: f64, state_age: Option<f64>) -> Pose {
         compute_pose(&PoseInput {
             seed: self.seed,
@@ -162,6 +304,10 @@ impl LiveAvatar {
 
     /// Drop the least visible variant when a new look arrives before the old
     /// ones finished fading (only reachable after several retargets in a row).
+    /// The cap is soft: a variant still carrying visible weight is never
+    /// dropped, because removing it would pop the presented mix in one
+    /// frame. Over-cap variants then fade out and are reaped by the retain
+    /// in step once they fall below VANISHED.
     fn drop_faintest(&mut self) {
         let faintest = self
             .variants
@@ -170,7 +316,9 @@ impl LiveAvatar {
             .min_by(|a, b| a.1.weight.value().abs().total_cmp(&b.1.weight.value().abs()))
             .map(|(index, _)| index);
         if let Some(index) = faintest {
-            self.variants.swap_remove(index);
+            if self.variants[index].weight.value().abs() <= VANISHED {
+                self.variants.swap_remove(index);
+            }
         }
     }
 
@@ -198,7 +346,8 @@ impl LiveAvatar {
     /// pose. \`dt_secs\` is kept for the poll loop's call shape; the springs run
     /// on the frame timestamps, so a late frame cannot stretch the motion.
     pub fn step(&mut self, _dt_secs: f32, now_secs: f64) -> Pose {
-        self.follow.step(self.pointer_gaze, now_secs, self.reduced_motion);
+        let target = self.glance_target(now_secs);
+        self.follow.step(target, now_secs, self.reduced_motion);
         let age = (now_secs - self.state_since_secs).max(0.0);
         for variant in &mut self.variants {
             if self.reduced_motion {
@@ -208,7 +357,33 @@ impl LiveAvatar {
             variant.weight.sample(now_secs);
         }
         self.variants.retain(|v| v.weight.target() > 0.0 || v.weight.value() > VANISHED);
-        self.presented(now_secs, age)
+        let mut pose = self.presented(now_secs, age);
+        if !self.reduced_motion {
+            // Entry blink pulse: close 90ms, hold 32ms, reopen 68ms.
+            if let Some(bt) = self.hover_blink_at {
+                let e = now_secs - bt;
+                if (0.0..0.19).contains(&e) {
+                    let c = if e < 0.09 {
+                        (e / 0.09) as f32
+                    } else if e < 0.122 {
+                        1.0
+                    } else {
+                        (1.0 - (e - 0.122) / 0.068) as f32
+                    };
+                    pose.blink = pose.blink.max(c);
+                } else if e >= 0.19 {
+                    self.hover_blink_at = None;
+                }
+            }
+            // Selection pop: one 0.28s lift pulse from the stamp.
+            if let Some(t0) = self.pop_at {
+                let e = now_secs - t0;
+                if (0.0..0.28).contains(&e) {
+                    pose.lift += (core::f64::consts::PI * e / 0.28).sin() as f32;
+                }
+            }
+        }
+        pose
     }
 }
 
@@ -306,6 +481,44 @@ mod tests {
         assert!(carried <= delta * 2.0, "no cliff: Δ {} vs before {}", carried, delta);
     }
     #[test]
+    fn hover_entry_blinks_once_shortly_after() {
+        let mut live = LiveAvatar::new("cloud", AvatarMood::Neutral, 10.0);
+        live.note_follow(true, 10.0);
+        let delay = 0.25 + f64::from(noise(live.seed(), 31)) * 0.45;
+        let before = live.step(0.016, 10.0 + delay - 0.03);
+        assert!(before.blink < 0.5, "no entry blink before its time: {}", before.blink);
+        let during = live.step(0.016, 10.0 + delay + 0.10);
+        assert!(during.blink > 0.9, "entry blink closes: {}", during.blink);
+    }
+
+    #[test]
+    fn stationary_pointer_triggers_curiosity_glance() {
+        let mut live = LiveAvatar::new("cloud", AvatarMood::Neutral, 0.0);
+        live.set_pointer_gaze(Some((0.6, 0.0)));
+        let mut steady = (0.0f32, 0.0f32);
+        let mut max_dev = 0.0f32;
+        let mut t = 0.0;
+        while t <= 3.2 {
+            let p = live.step(0.016, t);
+            if t > 1.7 && t < 1.95 { steady = (p.gaze_x, p.gaze_y); }
+            if t >= 1.95 { max_dev = max_dev.max((p.gaze_x - steady.0).abs().max((p.gaze_y - steady.1).abs())); }
+            t += 0.05;
+        }
+        assert!(max_dev > 0.12, "glance deviates from steady gaze: dev={max_dev} steady={steady:?}");
+    }
+
+    #[test]
+    fn selection_pop_lifts_once() {
+        let mut live = LiveAvatar::new("cloud", AvatarMood::Neutral, 0.0);
+        live.idle_rest = true;
+        live.pop_at = Some(5.0);
+        let p = live.step(0.016, 5.14);
+        assert!(p.lift > 0.8, "pop peak: {}", p.lift);
+        let p2 = live.step(0.016, 5.5);
+        assert_eq!(p2.lift, 0.0, "pop expired");
+    }
+
+    #[test]
     fn new_for_bot_seed_separates_bots_and_bodies() {
         let a = LiveAvatar::new_for_bot("bot-a", "cloud", AvatarMood::Neutral, 0.0);
         let b = LiveAvatar::new_for_bot("bot-b", "cloud", AvatarMood::Neutral, 0.0);
@@ -333,6 +546,59 @@ mod tests {
         let late = live.step(FRAME as f32, 20.0);
         assert_eq!(late.ribbon_done, 0.0, "age 10 s must have faded");
         assert!(late.mouth.is_finite() && (0.0..=1.0).contains(&late.mouth));
+    }
+    /// Cancelling a glance mid-flight (pointer moves again) must fade the
+    /// glance contribution out: the follow target itself never jumps.
+    /// Before the fix the cancel cleared the direction in one frame,
+    /// teleporting the target by up to the full glance offset.
+    #[test]
+    fn glance_cancel_fades_without_target_jump() {
+        let mut live = LiveAvatar::new("cloud", AvatarMood::Neutral, 0.0);
+        live.set_pointer_gaze(Some((0.6, 0.0)));
+        let mut prev = live.glance_target(0.0).unwrap();
+        let mut now = 0.0;
+        let mut max_step = 0.0f32;
+        let mut cancelled_at: Option<f64> = None;
+        while now < 2.6 {
+            now += FRAME;
+            if cancelled_at.is_none() && now > 2.05 {
+                // Small but fast pointer move: speed triggers the cancel,
+                // the base target itself only shifts by 0.05.
+                live.set_pointer_gaze(Some((0.65, 0.0)));
+                cancelled_at = Some(now);
+            }
+            let t = live.glance_target(now).unwrap();
+            let step = (t.0 - prev.0).abs().max((t.1 - prev.1).abs());
+            if cancelled_at.is_some() {
+                max_step = max_step.max(step);
+            }
+            prev = t;
+        }
+        assert!(cancelled_at.is_some(), "glance must have been cancelled");
+        assert!(max_step < 0.2, "no target jump on cancel: max step {max_step}");
+        // Fade finished: the target is the plain pointer gaze again.
+        assert!((prev.0 - 0.65).abs() < 1e-6 && prev.1.abs() < 1e-6, "settled on pointer: {prev:?}");
+    }
+    /// Rapid retargets past MAX_VARIANTS never drop a variant that still
+    /// carries visible weight (dropping one popped the mix in one frame).
+    #[test]
+    fn variant_cap_never_drops_visible_weight() {
+        let mut live = LiveAvatar::new("cloud", AvatarMood::Neutral, 0.0);
+        let mut now = 0.0;
+        for state in [AvatarState::Thinking, AvatarState::Working, AvatarState::Blocked, AvatarState::Done] {
+            live.set_state(state, now);
+            now += 0.05;
+            live.step(FRAME as f32, now);
+        }
+        assert_eq!(live.variants.len(), 5, "Idle + four retargets");
+        // Fifth distinct look: cap reached, faintest still visible, so the
+        // soft cap keeps every variant instead of popping the mix.
+        live.set_state(AvatarState::Waiting, now);
+        assert_eq!(live.variants.len(), 6, "no visible variant dropped");
+        // Once faded, step reaps the dead variants again.
+        live.step(FRAME as f32, now + 2.0);
+        live.step(FRAME as f32, now + 2.5);
+        assert_eq!(live.variants.len(), 1, "only the current look remains: {}", live.variants.len());
     }
     #[test]
     fn live_reduced_zeroes_lift_and_ribbons() {

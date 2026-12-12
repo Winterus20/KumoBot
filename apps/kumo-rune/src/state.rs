@@ -55,9 +55,9 @@ pub use helpers::{
     model_price_suffix, model_search_matches, panel_form_key, pose_changed, time_label,
 };
 pub use types::{
-    BotCreateState, BotEditState, ChatMsg, ClientEvent, ConnectionStatus,
+    BotContextMenu, BotCreateState, BotEditState, ChatMsg, ClientEvent, ConnectionStatus,
     DraftAttachStatus, DraftAttachment, DraftSource, FailedSend, HeaderEffort,
-    HeaderModelGroup, PaletteAction, PaletteItem, PluginLogLevelFilter,
+    HeaderModelGroup, MsgSegment, PaletteAction, PaletteItem, PluginLogLevelFilter,
     ProviderViewFilter, QueuedDraft, RailTab, ThemePref, TimelineItem, ToolLine,
     UiCommand,
 };
@@ -85,12 +85,27 @@ pub struct AppState {
     pub queue: Vec<QueuedDraft>,
     pub failed_sends: Vec<FailedSend>,
     pub draft_attachments: Vec<DraftAttachment>,
+    /// Per-bot parked composer drafts: switching bots stashes the
+    /// outgoing bot's text + attachments here and restores the incoming
+    /// bot's (select_bot). Each bot owns its conversation, draft
+    /// included — unsent text never lands in another bot's chat.
+    pub parked_drafts: HashMap<String, TextEdit>,
+    pub parked_attachments: HashMap<String, Vec<DraftAttachment>>,
+    /// Per-bot last-message preview + time cache, rebuilt in tick when
+    /// the message fingerprint changes: rail rows read it per rebuild
+    /// instead of rescanning the whole timeline per bot per frame.
+    pub preview_cache: HashMap<String, (String, String)>,
+    pub preview_stamp: (usize, String, usize),
     pub busy_bot: Option<String>,
     pub busy_turn: Option<String>,
     pub approval_mode_auto: bool,
     pub worked_open: HashSet<String>,
     pub approval_details_open: HashSet<String>,
     pub clear_confirm_bot: Option<String>,
+    /// Bot-row context menu (right-click on a bot row): bot + window-space
+    /// anchor point. None when closed; picking the item sets
+    /// `clear_confirm_bot` for that bot and closes the menu.
+    pub bot_context_menu: Option<BotContextMenu>,
     pub palette_open: bool,
     pub palette_edit: TextEdit,
     pub palette_query: String,
@@ -136,6 +151,17 @@ pub struct AppState {
     /// for the duration, otherwise every frame of the drag would be sprung and
     /// the panel would trail the pointer instead of following it.
     pub panel_resizing: bool,
+    /// Left rail width (pt) as left by the rail's right-edge grip
+    /// (`rail::resize_handle`): 80 collapsed (avatar stack), at/above
+    /// the 260pt threshold expanded at the exact dragged width
+    /// (selected-bot card + bot rows + search field), 80..480 while
+    /// dragging. Kept unclamped here; `rail::sidebar_width` clamps
+    /// and `rail::snap_sidebar_width` snaps on release. Session-only,
+    /// like the right panel width.
+    pub sidebar_width: f32,
+    /// True while the rail grip is held: the root row drops its layout
+    /// spring for the duration so the rail follows the pointer.
+    pub sidebar_resizing: bool,
     /// Narrow-mode bot drawer (overlay replacing the inline bot list under
     /// 600pt): opened from the header bot pill, closed by scrim tap, the
     /// drawer close button, or a bot selection. Wide layouts never read it.
@@ -170,6 +196,8 @@ pub struct AppState {
     pub avatar_blocked_until: HashMap<String, f64>,
     /// Bot id -> last tick-computed avatar state (Done pulse edge detect).
     pub avatar_last_state: HashMap<String, AvatarState>,
+    /// Bot id -> poll-seconds of the last selection (avatar pop stamp).
+    pub avatar_pop_at: HashMap<String, f64>,
     /// Editor preview state override (WP-D); reset to None whenever the
     /// appearance draft re-seeds for another bot.
     pub appearance_preview_state: Option<AvatarState>,
@@ -220,11 +248,18 @@ pub struct AppState {
     pub appearance_saving: bool,
     pub appearance_error: Option<String>,
     pub appearance_saved_note: Option<String>,
-    // Settings screen (task-26, D16): appearance prefs are session-local;
+    // Settings screen (task-26, D16): theme/mobile/compaction prefs are
+    // session-local; avatar_motion_enabled below persists natively.
     // Daemon/MCP/Vault data lands via the ClientEvent settings variants.
     pub theme_pref: ThemePref,
     pub mobile_preview: bool,
     pub show_compaction: bool,
+    /// Avatar motion on/off (Settings > Appearance). Default on; persisted
+    /// natively to cursor_dir/avatar-motion-prefs.json (the header-prefs
+    /// pattern; wasm keeps it in-session), so `false` survives restarts.
+    pub avatar_motion_enabled: bool,
+    avatar_motion_path: Option<PathBuf>,
+    avatar_motion_loaded: bool,
     pub settings_requested: bool,
     pub daemon_base_url_edit: TextEdit,
     pub daemon_base_url: String,

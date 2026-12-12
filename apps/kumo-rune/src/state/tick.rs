@@ -40,17 +40,18 @@ impl AppState {
         out
     }
 
-    /// MausBot hover-gaze parity (PR #6689, POINTER_REACH = 2): the
-    /// hovered bot keeps following only while the window pointer
-    /// stays inside its slot box expanded by twice the slot size;
-    /// outside that (or no pointer / no known box) the hover clears
-    /// and the follow spring eases the look back to rest on later
-    /// ticks (the settling bot stays a tick target until it rests).
+    /// Strict on-avatar follow (user call 2026-12-11): the hovered
+    /// bot keeps following only while the window pointer is over its
+    /// slot box (+8pt tolerance). The MausBot 2x reach zone made the
+    /// avatar track the pointer from anywhere in the panel. Outside
+    /// the box (or no pointer / no known box) the hover clears and
+    /// the follow spring eases the look back to rest on later ticks
+    /// (the settling bot stays a tick target until it rests).
     fn sync_avatar_hover(&mut self) {
         let Some(id) = self.avatar_hover_bot.clone() else { return };
         let keep = match (self.pointer_window, self.avatar_boxes.get(&id).copied()) {
             (Some((x, y)), Some((left, top, w, h))) => {
-                let m = w.max(h) * 2.0;
+                let m = 8.0;
                 x >= left - m && x <= left + w + m && y >= top - m && y <= top + h + m
             }
             _ => false,
@@ -76,47 +77,83 @@ impl AppState {
         use crate::avatar::definition::AvatarMood;
 
         let dt = (now_secs - self.last_poll_secs).clamp(0.0, 0.1);
+        self.refresh_preview_cache();
         self.last_poll_secs = now_secs;
         self.sync_avatar_hover();
+        self.avatar_pop_at.retain(|_, t| now_secs - *t < 1.0);
         self.sync_reduced_motion_from_view();
         self.sync_photo_cache();
-        let reduced = self.effective_reduced_motion();
+        let reduced = self.avatar_motion_off();
+        // While an avatar is hovered the frame loop stays awake (see the
+        // keep-alive at the end): every ticked pose commits then.
+        let keep_alive =
+            !reduced && self.avatar_hover_bot.is_some() && self.pointer_window.is_some();
         let mut any_changed = false;
         for bot_id in self.tick_target_bot_ids() {
-            let Some(bot) = self.bots.iter().find(|b| b.id == bot_id).cloned() else {
+            // Phase 1: derive state/mood/body from borrowed facts, in scopes
+            // that drop the borrow before any map mutation. The poll used to
+            // clone the whole BotProfile per tick target (photo data URLs
+            // included) just to free the borrow for the inserts below.
+            let Some(computed) = self
+                .bots
+                .iter()
+                .find(|b| b.id == bot_id)
+                .map(|bot| crate::bot_list::bot_avatar_state(bot, self))
+            else {
                 continue;
             };
             // Done pulse on the busy -> idle edge; re-derive so this
             // frame already renders Done.
-            let computed = crate::bot_list::bot_avatar_state(&bot, self);
             let prev_state = self.avatar_last_state.get(&bot_id).copied();
             let effective_state = if avatar_done_pulse(prev_state, computed) {
                 self.avatar_done_until.insert(bot_id.clone(), now_secs + 4.0);
-                crate::bot_list::bot_avatar_state(&bot, self)
+                self.bots
+                    .iter()
+                    .find(|b| b.id == bot_id)
+                    .map_or(computed, |bot| crate::bot_list::bot_avatar_state(bot, self))
             } else {
                 computed
             };
             self.avatar_last_state.insert(bot_id.clone(), effective_state);
-            let body_id = if bot.appearance.body_id.is_empty() {
-                None
-            } else {
-                Some(bot.appearance.body_id.as_str())
+            let (body_id, mood) = match self.bots.iter().find(|b| b.id == bot_id) {
+                Some(bot) => {
+                    let body_id = if bot.appearance.body_id.is_empty() {
+                        None
+                    } else {
+                        Some(bot.appearance.body_id.clone())
+                    };
+                    (body_id, AvatarMood::resolve(bot.appearance.mood.as_deref()))
+                }
+                None => continue,
             };
-            let def = crate::avatar::definition::resolve_body(body_id);
-            let mood = AvatarMood::resolve(bot.appearance.mood.as_deref());
-            // Take the avatar out so tick_live_avatar can read &AppState
-            // facts (bot_avatar_state) without a borrow conflict, then
-            // put it back. Seed is per bot+body (WP-B new_for_bot contract).
+            let def = crate::avatar::definition::resolve_body(body_id.as_deref());
+            // Take the avatar out to step it locally, then put it back.
+            // Seed is per bot+body (WP-B new_for_bot contract).
             let mut live = self.live_avatars.remove(&bot_id).unwrap_or_else(|| {
                 crate::avatar::live::LiveAvatar::new_for_bot(&bot_id, &def.id, mood, now_secs)
             });
             live.reduced_motion = reduced;
-            // Follow is left-panel only (user call 2026-12-11): the
-            // chat/header avatars never move, and an unhovered Idle bot
-            // rests still instead of wandering its gaze around.
-            let follows_pointer = self.avatar_hover_bot.as_deref() == Some(bot_id.as_str());
+            // Follow runs on the left-panel rows (hover) and in the
+            // appearance editor preview (its bot is seeded in
+            // appearance_bot_id while the editor is open; user call
+            // 2026-12-11): the chat/header avatars never move, and an
+            // unhovered Idle bot rests still instead of wandering.
+            let appearance_follow = self.appearance_bot_id.as_deref() == Some(bot_id.as_str())
+                && match (self.pointer_window, self.avatar_boxes.get(&bot_id).copied()) {
+                    (Some((x, y)), Some((l, t, w, h))) => {
+                        x >= l - 8.0 && x <= l + w + 8.0 && y >= t - 8.0 && y <= t + h + 8.0
+                    }
+                    _ => false,
+                };
+            // Motion off also stops the look: no pointer gaze is fed, so
+            // the follow springs settle at rest instead of snapping over.
+            let follows_pointer = !reduced
+                && (self.avatar_hover_bot.as_deref() == Some(bot_id.as_str())
+                    || appearance_follow);
             live.idle_rest = effective_state == crate::avatar::motion::AvatarState::Idle
                 && !follows_pointer;
+            live.note_follow(follows_pointer, now_secs);
+            live.pop_at = self.avatar_pop_at.get(&bot_id).copied();
             if follows_pointer {
                 match (self.pointer_window, self.avatar_boxes.get(&bot_id).copied()) {
                     (Some(pointer), Some(box_)) => {
@@ -129,21 +166,34 @@ impl AppState {
                 live.clear_pointer();
             }
             let prev_pose = self.live_poses.get(&bot_id).copied();
-            let pose =
-                crate::bot_list::tick_live_avatar(&mut live, &bot, self, now_secs, dt as f32);
+            let pose = crate::bot_list::tick_live_avatar(
+                &mut live,
+                effective_state,
+                mood,
+                now_secs,
+                dt as f32,
+            );
             let changed = live.is_blending()
                 || match &prev_pose {
                     None => true,
                     Some(prev) => pose_changed(prev, &pose),
                 };
-            self.live_poses.insert(bot_id.clone(), pose);
+            // Store only poses that commit. live_poses is what the view
+            // presents, so comparing the next tick against it measures
+            // drift from the presented frame: a slow tail moving less
+            // than EPS per poll still accumulates past EPS and commits.
+            // (Replacing the stored pose every poll swallowed those
+            // sub-EPS steps frame-to-frame and froze the tail.)
+            if changed || keep_alive {
+                self.live_poses.insert(bot_id.clone(), pose);
+            }
             self.live_avatars.insert(bot_id, live);
             any_changed = any_changed || changed;
         }
         // While an avatar is hovered the frame loop stays awake
         // (MausBot wakes its mascot on hover): blink/breath need
         // frames even with the pointer still.
-        if !reduced && self.avatar_hover_bot.is_some() && self.pointer_window.is_some() {
+        if keep_alive {
             any_changed = true;
         }
         any_changed

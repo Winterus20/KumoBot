@@ -86,11 +86,13 @@ gallery_default_color, hash_string.
    unreachable from this crate; instead a shade stroke ring is drawn
    before the flat fill (still poses included). This remains a visual
    difference from the vendor volume.
-2. No 3D turn: vendor yaw/pitch orbit the volume slices; roll and
-   squash-stretch (done celebration turns) are not applied, and the body
-   silhouette itself does not translate (no Shape transform; `Path` has
-   no public translate). WP-B lift (breath/hop/bob/done pop) moves the
-   eye pair, mouth and marks instead; the silhouette is rigid.
+2. Contour turn, not slice-stack orbit: the body path is parsed
+   (`avatar/path.rs`) and its silhouette is orthographically projected
+   with yaw/pitch and a dome depth term, so the body itself turns with
+   the gaze (El-level yaw only as fallback). Vendor slice stacks, roll
+   beyond the small El lean, and done-celebration squash-stretch are
+   not applied; eyes/mouth/ribbons are not contour-projected. WP-B
+   lift (breath/hop/bob/done pop) moves the eye pair, mouth and marks.
 3. Ribbons are flat, not a 3D cage: WP-B draws one elliptical working
    sweep arc (rotating gap) and three Done celebration rings in body
    tint shades (vendor effects.ts uses tilted 3D ribbon geometry around
@@ -99,7 +101,7 @@ gallery_default_color, hash_string.
    body polys (effects.ts). Here the full body stays and the mark is drawn
    at the eye-pair centre with a fixed 42-unit size; eyes hide above
    weight 0.5 instead of morphing out under the mark.
-5. Gaze travel is symmetric (GAZE_X=1.5, GAZE_Y=1.1 scaled) instead of the
+5. Gaze travel is symmetric (GAZE_X=5.0, GAZE_Y=3.5, clamped) instead of the
    vendor per-direction containment range (needs path winding analysis).
 6. Eye open/shift uses an approximate blink/squint formula; vendor derives
    it from the volume eye plane.

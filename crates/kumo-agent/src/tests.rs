@@ -1001,6 +1001,7 @@ rl.on("line", (line) => {
                 env.vault.clone(),
                 env.gate.clone(),
                 &env.workspace,
+                env.db.clone(),
             ));
 
         // Seed a prior user message carrying an uploaded file: its manifest

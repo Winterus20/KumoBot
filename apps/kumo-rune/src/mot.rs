@@ -25,6 +25,15 @@ pub fn hover() -> Spring {
     Spring::from_response(0.2, 0.7)
 }
 
+/// Avatar cursor-follow look (gaze x/y + attention). Same response as
+/// hover but critically damped (dampingFraction 1.0): the look must
+/// arrive at the pointer and stay there, never swing past it and lean
+/// back the wrong way. Hover at zeta 0.7 overshoots a step by ~4.6 %,
+/// which on a retargeted gaze reads as a momentary wrong-way bend.
+pub fn follow() -> Spring {
+    Spring::from_response(0.2, 1.0)
+}
+
 /// List rows, selection-indicator travel, and the root spring.
 pub fn row() -> Spring {
     Spring::from_response(0.38, 0.82)

@@ -43,7 +43,7 @@ Malzeme üç bölgede kullanılır, her yerde değil:
 | Bölge | Malzeme | Düz karşılık |
 | :--- | :--- | :--- |
 | Pencere zemini | WindowBackdrop (Mica) | canvas |
-| Rail ve BotList | Sidebar malzemesi | surface |
+| Rail (geniş: botlar + sekmeler; dar: sekmeler + bot çekmecesi listesi) | Sidebar malzemesi | surface |
 | Menü, palet, overlay paneller | Popover malzemesi | overlay + gölge |
 | Sohbet kolonu ve kartlar | malzeme yok | raised / inset |
 | Composer | malzeme yok | composer_fill |
@@ -57,7 +57,7 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
   yüzeyi/kart) → overlay (geçici katmanlar). Yükseldikçe iki görünümde de açılır.
 - Komşu kademeler en az 1.35 WCAG kontrastını geçer (scripts/ui-audit/ramp.py
   sabitleri theme.rs'den yeniden türetir; kod ve denetim sürüklenemez).
-- Tek accent rengi. Durum renkleri (success/warning/danger) yalnız işlevsel
+- Tek accent rengi; bot başına kimlik accent'i botun gövde rengidir ve kullanıcı balonu, gönder düğmesi ile seçili bot satırında taşınır (metin mürekkebi kontrastla çift olarak seçilir, gövde koyulaştırılabilir). Etkileşim durumu (focus/hover) ile küçük seçim göstergeleri (check ikonu, seçim kenarlığı, "yeni" rozeti) global accent'te kalır; kimlik rengi dolu yüzeylerde yaşar: rail seçim hapı, sağ panel Bot/İş sekmeleri, SDUI panel çipleri, tema ve onay segmentleri, gönder düğmesi, kullanıcı balonu, sağlayıcı simge karosu, seçili bot satırı ile palet seçim hapının yıkaması. Durum renkleri (success/warning/danger) yalnız işlevsel
   anlam taşır, dekor değil.
 - Mürekkep basamakları yüzeye göre çözülür: birincil metin her yerde 7:1,
   ikincil metin 7:1, en soluk katman 4.5:1 (canvas/surface/raised üzerinde;
@@ -70,7 +70,7 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
 ## 4. Tipografi
 
 - Beş adımlı ölçek, her boyut tam sayı: MICRO 11/600, CAPTION ve LABEL 12/500,
-  TITLE 13/600, BODY 15/400, DOC 17/600 (tek hero adımı). Ölçek theme.rs ts modülündedir.
+  TITLE 13/600, BODY 15/400, DOC 17/600 (hero adımı; ekran başlıkları ve istatistik değerleri bu adımda). Ölçek theme.rs ts modülündedir.
 - Aile sistem fontudur (Segoe UI; kod/çıktı Cascadia Mono). Font gömülmez,
   süslü başlık kullanılmaz. Tipografi ürünün kişiliğini taşır, süs değil.
 - Mono yalnız terminal çıktısı, kimlik ve karma değerlerde.
@@ -81,17 +81,22 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
 - Radius dört adımdır (FLUSH dahil gerçek bir adımdır: kenara dayanan paneller
   bilinçli köşesizdir). Ölçek dışı değer yazılmaz. Nokta/rozet gibi daireler
   kare kutuda ROW yarıçapıyla çizilir, beşinci değer icat edilmez.
-- Sabit iskelet: rail 56, BotList 280, sohbet header 48 tek satır, sağ panel
+- Sabit iskelet: genişte sürüklenebilir tek rail (varsayılan dar 80: üstte Ara ve Yeni Bot ikonları, ortada kayan bot avatarları — seçili bot kimlik yıkaması + kenarlık, meşgul noktası ve onay rozeti avatar köşesinde; en altta Paneller, Eklentiler, Kullanım, Ayarlar dizilimi + bağlantı noktası (Kullanım Ayarlar'ın üstünde, Eklentiler onun üstünde; Sağlayıcılar Ayarlar içinden açılan alt ekrandır); sağ kenardan 260pt eşiğinin üstüne çekilince bırakılan tam genişlikte geniş düzen: arama alanı + ana bot (is_primary) kartı + öteki botların satırları, tavan 480; eşiğin altında bırakmak 80'e tam daraltır), darde (<600) rail 56 + 280'lik bot listesi çekmecesi; sohbet header 48 tek satır, sağ panel
   koşullu 320-400 (varsayılan 344), pencere asgari 960x640, okuma ölçüsü en
   fazla 760 ve ortalanmış. Ayrıntılar design/spec.md §2.
-- Dar kırılım (600 altı): bot listesi düşer, sohbet kolonunu sıkıştırmaz.
+- Dar kırılım (600 altı): bot avatarları düşer, liste header hapından açılan çekmecede yaşar; sohbet kolonu sıkışmaz.
 - İkon düğmeleri etiketsiz bırakılmaz; rail düğmeleri 40x40 vuruş alanında
   20 ikon taşır. İkonlar src/icons.rs tek kaynağından, currentColor ile.
 
 ## 6. Ekran desenleri (özet)
 
-- Timeline: gün ayırıcıları, kullanıcı balonu sağda, asistan akışı balonsuz,
+- Timeline: gün ayırıcıları, kullanıcı balonu botun kimlik renginde dolu ve sağda, asistan cevabı raised blokta (düşünme/araç izi balonsuz üstte),
   Worked for katlı satırı, araç çağrı satırları. Timeline sanallaştırılır.
+- Ekran dili (2026-12-11 genişletme): sayfa başlıkları DOC adımında; istatistik değerleri DOC; içerik kartları CARD radius + raised dolgu + hairline kenarlık (aynı ölçü her ekranda: sağlayıcı, eklenti, ayarlar, kullanım, SDUI). Simge karosu dolu kimlik yüzeyidir; durum rozetleri semantik renkte hap kalır.
+- Sağ panel: Bot/İş sekmeleri kimlik dolgulu; İş akışı satırında durum işareti semantik renkli (✓ success, ! danger, … accent), araç adı ve hedefi ikincil mono tek satır. Panel üstünde dişli (Bot sekmesi) + kapat başlığı ve kimlik bloğu (büyük avatar, ad, sağlayıcı·model satırı; ana botta yıldız) durur; İş sekmesi Aktivite listesinin üstünde Konuşma özeti, Bilgisayar (bağlantı/son senkron/daemon) kartı ve composer taslağını dolduran Dene önerileri taşır — rutinler/konular gibi bizde olmayan veriler uydurulmaz.
+- İkon düğmesi standardı: erişilebilir ad her zaman taşınır (label); yalnız simgeyse işlevi anlatan tooltip (help, sistem gecikmesiyle) eklenir, görünür metni olan düğmede tooltip gerekmez (NN/g: etiketi yalnız tooltip'e saklamayın). Durum katmanları: hover dolgusu + hover motion (mot tokenı), klavye odak halkası; basılı durumu çerçevesi sunmaz, hover/odak karşılar. Boyut: birincil gezintide 44 (hit MD), yoğun satır içinde en az 32 (hit SM) — 24 altına inilmez (WCAG 2.5.8 AA); seçim durumu dolgu + metin/ikon değişikliğiyle (renk tek başına değil), devre dışı hâl solukluk + odak dışılığıyla gösterilir (composer gönder deseni).
+- SDUI blokları chat kart diliyle aynıdır: liste işareti kimlik renginde, tablo başlığı dolgulu bant değil ikincil metin + hairline, kartlar raised + gölge.
+- Boş/yükleniyor/hata yüzeyleri dürüst kalır: sahte işlev üretilmez, hiyerarşi DOC/TITLE/LABEL basamaklarıyla korunur.
 - Onay: modal değil. Karar konuşma içinde, tam karar noktasında kart olarak
   durur; kart beklerken composer kullanılabilir. Üç yol: Bir kez izin ver
   (birincil), Her zaman izin ver, Reddet. Karar sonrası kart tek satırlı
@@ -109,6 +114,7 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
   ayarlanır: 344 pt varsayılan, 280–560 pt aralığı, sohbet kolonu 360 pt'nin
   altına sıkışmaz; çift tık varsayılana döner, tutamaç `separator` rolüyle
   klavye ok/Page/Home-End ile de sürülür (genişlik oturum içi, kayıtlı değil).
+- Sol rail sürüklenebilir bir bölücüdür: sağ kenardaki tutamaç 80-480pt arası sürüklenir (separator rolü; klavye okları adım atar ve düzen sınırında modu değiştirir, Home/End uçlar, çift tık 80'e döner; sohbet 360pt altına sıkışmaz). Eşik 260pt'dir: sürükleme bu eşiği geçince geniş düzene geçer; altında bırakmak 80pt'ye tam daraltır, üstünde bırakılan genişlik aynen kalır (ara genişliğe sıçrama yok). Sürükleme boyu kök spring düşer. Genişlik oturum içidir (sağ panel gibi kayıtlı değil).
 - Provider kartı (Sağlayıcılar): kart içi model arama, görünüm-kapsamlı
   "hepsini seç/gizle" (arama aktifken eşleşenler üstünde), geri al şeridi,
   yetenek + görünüm çipleri, satırda "yeni" rozeti. Seçim kaydı
@@ -142,7 +148,8 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
 
 ## 8. Avatar ilkeleri (2026-12-11 güncellemesi)
 
-- Kap ölçüleri sabit: bot satırı 52, header hapı 28, boş durum 64. Kap, motor
+- Kap ölçüleri sabit: dar rail bot düğmesi 52, geniş düzen satırı 44, seçili bot kartı 88, header hapı 28, boş durum 64.
+- Gövde plakasız durur: slot'un koyu inset zemini kalktı (2026-12-11); gövde bulunduğu yüzeyde yüzer. Fotoğraf ve harf-döşeme kapıları kendi dolgularını korur. Kap, motor
   bulunamazsa durağan yedekle de aynıdır; sohbet yerleşimi motora bağımlı değişmez.
 - Gövde kataloğu 30 tanımdır (16 galeri + 7 starter + 7 soyut şekil), tek JSON
   spec: gövde path'i + göz konumu. Tanımlanamayan id cloud'a düşer.
@@ -152,11 +159,16 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
 - Hacim hissi stroke halkasıyla verilir; canlı shader yok. Ribbons yalnız
   Working/Done'da, gövde tonlarında çizilir.
 - Bakış izleme spring hızıyla çalışır: yarıda kesilen hareket momentumunu korur.
-  İmleç takibi yalnız sol paneldeki bot avatarında çalışır (hover'da uyanır, 2× menzil, ayrılınca spring ile dine döner — MausBot hover-gaze). Header hapı, mesaj oluğu ve boş durum hep durağandır; idle bot dinlenirken bakış/kırpma/nefes de durur. Meşgul/onay durum animasyonları sürer. Gövde bakışla döner: El rotate_y + perspektif (yaw), pitch dikey sıkışma, ~3° lean; gözler şekil içinde ayrıca paralaks kayar.
+  İmleç takibi sol panel satırında ve Görünüm önizlemesinde çalışır: bakış imlecin avatar içindeki konumuna tam döner (sol alt köşe → sol alta; menzil 1.25× boyut). İmleç avatarın dışındayken takip etmez, ayrılınca spring ile dine döner. Header hapı, mesaj oluğu ve boş durum hep durağandır; idle bot dinlenirken bakış/kırpma/nefes de durur. Meşgul/onay durum animasyonları sürer. Gövde bakışla döner: El rotate_y + perspektif (yaw), pitch dikey sıkışma, ~3° lean; gözler şekil içinde ayrıca hafif paralaks kayar (çift dönüşüm garip görünür; gözler gövde dönüşüne biner).
 - Fotoğraf (varsa) üretilen gövdenin yerine geçer; çözülemezse baş harf döşemesi.
   Özel renk (#rrggbb) ton/galeri rengini ezer.
 - Azaltılmış hareket OS tercihine bağlıdır (Cx::is_reduced_motion): canlı poz
   durur, işaretler donar, ribbons çizilmez.
+- Kullanıcı tercihi "Avatar hareketi" (Ayarlar > Görünüm, varsayılan açık;
+  native'de `avatar-motion-prefs.json` ile kalıcı, wasm'de oturum içi) kapalıyken
+  aynı birleşik bayrak (OS azaltılmış hareketi VEYA tercih kapalı) canlı pozu,
+  bakış takibini ve çalışan noktası nabzını durdurur. Durağan durum şekilleri
+  (noktalar, ünlem, kısık gözler) çip önizlemelerinde ve durağan yedekte korunur.
 - Avatar konuşmanın odak bandında değildir; dikkat çeken öğe avatar değil,
   konuşmadaki iş ve karardır. (Kullanıcı kararı 2026-12-11: avatar sahnesinde
   canlı/kutlama efektleri serbesttir; bu bölüm davranışsal çerçeveyi tutar.)

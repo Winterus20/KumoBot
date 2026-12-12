@@ -5,6 +5,11 @@
 //! keyed rects the test aims at.
 
 use super::*;
+use super::timeline::{
+    mono_preview, synthetic_status_text, synthetic_summary, thinking_accessible, thinking_label,
+    tool_display_name, tool_display_name_for, tool_status_word, worked_summary_label,
+};
+use crate::state::{MsgSegment, ToolLine};
 use rune::{Cx, ElementInfo, Env, Runtime};
 
 /// The real chat column laid out on its own. Deliberately not the app's
@@ -14,7 +19,7 @@ use rune::{Cx, ElementInfo, Env, Runtime};
 fn chat_view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let (win_w, _win_h) = cx.window_size();
     let narrow = win_w < 600.0;
-    let main_width = (win_w - 56.0 - if narrow { 0.0 } else { 280.0 }).max(0.0);
+    let main_width = (win_w - if narrow { 56.0 } else { crate::rail::sidebar_width(s, win_w) }).max(0.0);
     let theme = UiTheme::new(s.theme_pref.is_dark(cx.system_dark()));
     let kit = Arc::new(theme.kit());
     let safe = cx.safe_area();
@@ -98,6 +103,53 @@ fn panel_width_clamps_to_the_limits_and_the_chat_minimum() {
     // A pane too narrow for anything else still yields the panel's minimum.
     assert_eq!(clamp_panel_width(900.0, 500.0), PANEL_MIN_W);
     assert_eq!(clamp_panel_width(f32::NAN, 1280.0), RIGHT_PANEL_WIDTH);
+}
+
+#[test]
+fn panel_header_identity_gear_and_close() {
+    let mut rt = runtime();
+    rt.update(|s: &mut AppState, _tx| s.load_demo());
+    tick(&mut rt);
+    open_panel(&mut rt);
+    // Identity block + header buttons mount (screenshots layout).
+    find(&rt, "right-panel-identity");
+    find(&rt, "right-panel-bot-name");
+    find(&rt, "right-panel-gear");
+    // Gear jumps back to the Bot tab from the work tab.
+    let work_tab = centre(&find(&rt, "rptab-1"));
+    click(&mut rt, work_tab);
+    assert_eq!(rt.state.right_panel_tab, 1);
+    let gear = centre(&find(&rt, "right-panel-gear"));
+    click(&mut rt, gear);
+    assert_eq!(rt.state.right_panel_tab, 0, "gear returns to bot settings");
+    // Close unmounts the panel.
+    let close = centre(&find(&rt, "right-panel-close"));
+    click(&mut rt, close);
+    // The panel leaves on its 0.34s exit transition; let it land.
+    for _ in 0..40 {
+        tick(&mut rt);
+    }
+    assert!(
+        !rt.elements().iter().any(|e| e.key.as_deref() == Some("right-panel")),
+        "close hides the panel"
+    );
+}
+
+#[test]
+fn try_asking_prompt_fills_the_composer() {
+    let mut rt = runtime();
+    open_panel(&mut rt);
+    let work_tab = centre(&find(&rt, "rptab-1"));
+    click(&mut rt, work_tab);
+    for _ in 0..5 {
+        tick(&mut rt);
+    }
+    // Real sections mount above the activity feed.
+    find(&rt, "panel-conversation");
+    find(&rt, "panel-computer");
+    let prompt = centre(&find(&rt, "right-panel-prompt-0"));
+    click(&mut rt, prompt);
+    assert_eq!(rt.state.draft.text, "Son yaptığın işi özetle", "prompt prefills the composer draft");
 }
 
 #[test]
@@ -264,4 +316,437 @@ fn narrow_bot_drawer_panel_tap_keeps_open_scrim_tap_closes() {
     click(&mut rt, (412.0 - 16.0, 400.0));
     rt.update(|s: &mut AppState, _tx| open = s.bot_drawer_open);
     assert!(!open, "tap on the scrim strip closes the drawer");
+}
+
+fn exists(rt: &Runtime<AppState>, key: &str) -> bool {
+    rt.elements().iter().any(|e| e.key.as_deref() == Some(key))
+}
+
+#[test]
+fn tool_status_thinking_and_worked_words() {
+    assert_eq!(tool_status_word(true, true), "hata");
+    assert_eq!(tool_status_word(false, true), "tamam");
+    assert_eq!(tool_status_word(false, false), "çalışıyor");
+    assert_eq!(
+        thinking_label(3, false, 0, false),
+        "▸ Çalıştı · 3 araç"
+    );
+    assert_eq!(
+        thinking_label(3, false, 0, true),
+        "▾ Çalıştı · 3 araç"
+    );
+    assert_eq!(thinking_label(0, false, 0, false), "▸ Çalıştı");
+    assert_eq!(
+        thinking_label(2, true, 1, false),
+        "▸ Çalışıyor · 2 araç · 1 hata"
+    );
+    assert_eq!(thinking_accessible(3, false, 0), "Çalıştı, 3 araç çağrısı");
+    assert_eq!(thinking_accessible(0, true, 0), "Çalışıyor");
+    assert_eq!(worked_summary_label(Some(12), false), "12 sn çalıştı");
+    assert_eq!(worked_summary_label(Some(12), true), "çalışıyor");
+    assert_eq!(worked_summary_label(None, false), "çalıştı");
+    assert_eq!(tool_display_name("read"), "read");
+    assert_eq!(tool_display_name("call_01a2669"), "Araç çağrısı");
+    assert_eq!(tool_display_name("thought"), "Düşünme");
+    assert_eq!(mono_preview("kısa"), "kısa");
+    let long = "a".repeat(401);
+    let preview = mono_preview(&long);
+    assert_eq!(preview.chars().count(), 401);
+    assert!(preview.ends_with('…'));
+    // Synthetic runtime placeholders clean to their summary words; real
+    // payloads (plain text, ordinary JSON, a summary without a state
+    // suffix) are never mistaken for them.
+    assert_eq!(
+        synthetic_summary("{\"summary\":\"webfetch [in_progress]\"}"),
+        Some("webfetch".to_string())
+    );
+    assert_eq!(
+        synthetic_summary("{\"summary\":\"read [pending]\"}"),
+        Some("read".to_string())
+    );
+    assert_eq!(
+        synthetic_summary("{\"summary\":\"read [completed]\"}"),
+        Some("read".to_string())
+    );
+    assert_eq!(synthetic_summary("{\"path\":\"x\"}"), None);
+    assert_eq!(synthetic_summary("cargo test"), None);
+    assert_eq!(synthetic_summary("{\"summary\":\"sıradan özet\"}"), None);
+    // Plain-text placeholders (the shape runtimes actually emit in the
+    // output field) clean the same way; a real multi-word sentence that
+    // merely ends with a bracketed state is not a placeholder.
+    assert_eq!(
+        synthetic_status_text("edit [pending]"),
+        Some("edit".to_string())
+    );
+    assert_eq!(
+        synthetic_status_text("call_01a266964c [completed]"),
+        Some("call_01a266964c".to_string())
+    );
+    assert_eq!(
+        synthetic_status_text("webfetch [in_progress]"),
+        Some("webfetch".to_string())
+    );
+    assert_eq!(
+        synthetic_status_text("  edit [failed]  "),
+        Some("edit".to_string())
+    );
+    assert_eq!(synthetic_status_text("görev tamamlandı [completed]"), None);
+    assert_eq!(synthetic_status_text("tamamdır."), None);
+    // A call_... row is named by the cleaned real tool name when there is
+    // one, and by the generic label otherwise; the id never shows.
+    assert_eq!(
+        tool_display_name_for(&ToolLine {
+            name: "call_01a266964c".to_string(),
+            target: "webfetch [pending]".to_string(),
+            output: String::new(),
+            is_error: false,
+            done: false,
+        }),
+        "webfetch"
+    );
+    assert_eq!(
+        tool_display_name_for(&ToolLine {
+            name: "call_01a266964c".to_string(),
+            target: String::new(),
+            output: "call_01a266964c [completed]".to_string(),
+            is_error: false,
+            done: true,
+        }),
+        "Araç çağrısı"
+    );
+}
+
+/// The demo turn m2 carries one finished shell call (target = the
+/// command, output = its result) inside its thinking block. Collapsed,
+/// the timeline shows the worked duration line and the thinking header
+/// only; opening the block reveals the reasoning text and the one-line
+/// tool row with its labelled argument and result sections.
+#[test]
+fn thinking_block_opens_to_rows_with_args_and_result() {
+    // Taller window than the shared 800 pt harness: with the answer card
+    // (visual refresh 2026-12-11) the expanded block plus stick-to-bottom
+    // scroll can push this header above the fold, and the press-aiming
+    // below needs the header on screen.
+    let mut rt = Runtime::new(AppState::new(), chat_view, (1280.0, 1200.0), Env::new(true, 1.0));
+    rt.frame(1.0 / 60.0);
+    rt.update(|s: &mut AppState, _tx| s.load_demo());
+    for _ in 0..60 {
+        tick(&mut rt);
+    }
+    // The worked row is only the duration line (virtual-row roots surface
+    // under their strategy key, worked:m2). The demo call sits inside the
+    // thinking block: while the block is closed its tool rows are hidden.
+    find(&rt, "worked:m2");
+    assert!(
+        !exists(&rt, "tool-row-m2-0"),
+        "closed thinking block must hide its tool rows"
+    );
+    let head = find(&rt, "thinking-m2-0");
+    click(&mut rt, centre(&head));
+    for _ in 0..60 {
+        tick(&mut rt);
+    }
+    find(&rt, "thinking-text-m2-0");
+    find(&rt, "tool-row-m2-0");
+    find(&rt, "tool-args-m2-0");
+    find(&rt, "tool-result-m2-0");
+    assert!(!exists(&rt, "tool-waiting-m2-0"));
+    // Closing the block again hides the tool rows once more. Let the
+    // scroll settle before aiming, and re-aim from a fresh frame if the
+    // press landed during a settle shift.
+    for _ in 0..120 {
+        tick(&mut rt);
+    }
+    let mut closed = false;
+    for _ in 0..6 {
+        if closed {
+            break;
+        }
+        let head = find(&rt, "thinking-m2-0");
+        click(&mut rt, centre(&head));
+        for _ in 0..60 {
+            tick(&mut rt);
+        }
+        rt.update(|s: &mut AppState, _tx| closed = !s.worked_open.contains("m2:0"));
+    }
+    assert!(closed, "thinking block did not close");
+    assert!(
+        !exists(&rt, "tool-row-m2-0"),
+        "closed thinking block must hide its tool rows"
+    );
+    assert!(!exists(&rt, "thinking-text-m2-0"));
+}
+
+/// A call still running has no result: the opened thinking block shows
+/// the waiting placeholder and no result box.
+#[test]
+fn running_tool_row_shows_waiting_placeholder() {
+    let mut rt = runtime();
+    rt.update(|s: &mut AppState, _tx| {
+        s.load_demo();
+        for seg in &mut s.messages[1].segments {
+            if let MsgSegment::Tool(t) = seg {
+                t.done = false;
+                t.output.clear();
+            }
+        }
+        let t = &mut s.messages[1].tools[0];
+        t.done = false;
+        t.output.clear();
+    });
+    for _ in 0..60 {
+        tick(&mut rt);
+    }
+    // The call sits inside the thinking block: open it to see the row.
+    let head = find(&rt, "thinking-m2-0");
+    click(&mut rt, centre(&head));
+    for _ in 0..60 {
+        tick(&mut rt);
+    }
+    find(&rt, "tool-waiting-m2-0");
+    assert!(!exists(&rt, "tool-result-m2-0"));
+}
+
+fn segment_msg(id: &str, segments: Vec<MsgSegment>, tools: Vec<ToolLine>, text: &str) -> ChatMsg {
+    ChatMsg {
+        id: id.to_string(),
+        bot_id: "bot-1".to_string(),
+        role: kumo_proto::MessageRole::Assistant,
+        text: text.to_string(),
+        segments,
+        streaming: false,
+        turn_id: Some(format!("turn-{id}")),
+        tools,
+        worked_secs: Some(3),
+        summary: None,
+        attachments: Vec::new(),
+        created_at: "2026-12-09T09:12:20".to_string(),
+        send_error: None,
+    }
+}
+
+fn read_tool_line() -> ToolLine {
+    ToolLine {
+        name: "read".to_string(),
+        target: "rapor.txt".to_string(),
+        output: "içerik".to_string(),
+        is_error: false,
+        done: true,
+    }
+}
+
+/// The turn must read thinking -> tool (inside the thinking block) ->
+/// text -> thinking -> text, in that tree order, once both thinking
+/// blocks are opened. With the blocks closed their tool rows are hidden.
+#[test]
+fn segment_order_renders_thinking_tool_text_thinking_text() {
+    let mut rt = runtime();
+    rt.update(|s: &mut AppState, _tx| {
+        s.load_demo();
+        s.messages.clear();
+        s.messages.push(segment_msg(
+            "ord1",
+            vec![
+                MsgSegment::Thinking("ilk düşünme".to_string()),
+                MsgSegment::Tool(read_tool_line()),
+                MsgSegment::Text("birinci metin".to_string()),
+                MsgSegment::Thinking("ikinci düşünme".to_string()),
+                MsgSegment::Text("ikinci metin".to_string()),
+            ],
+            vec![read_tool_line()],
+            "birinci metin ikinci metin",
+        ));
+        s.rebuild_timeline();
+    });
+    for _ in 0..60 {
+        tick(&mut rt);
+    }
+    assert!(
+        !exists(&rt, "tool-row-ord1-0"),
+        "tool row visible while its thinking block is closed"
+    );
+    let first = find(&rt, "thinking-ord1-0");
+    click(&mut rt, centre(&first));
+    // Let the stick-bottom scroll settle before aiming at the second
+    // header: aiming mid-settle lands the press on whatever moved under
+    // the point. The retry loop re-aims from a fresh frame each time.
+    for _ in 0..120 {
+        tick(&mut rt);
+    }
+    let mut opened = false;
+    for _ in 0..6 {
+        if opened {
+            break;
+        }
+        let second = find(&rt, "thinking-ord1-3");
+        click(&mut rt, centre(&second));
+        for _ in 0..60 {
+            tick(&mut rt);
+        }
+        rt.update(|s: &mut AppState, _tx| opened = s.worked_open.contains("ord1:3"));
+    }
+    assert!(opened, "second thinking block did not open");
+
+    let keys: Vec<String> = rt
+        .elements()
+        .iter()
+        .filter_map(|e| e.key.clone())
+        .collect();
+    let order = [
+        "thinking-ord1-0",
+        "thinking-text-ord1-0",
+        "tool-row-ord1-0",
+        "text-ord1-2",
+        "thinking-ord1-3",
+        "thinking-text-ord1-3",
+        "text-ord1-4",
+    ];
+    let positions: Vec<usize> = order
+        .iter()
+        .map(|k| {
+            keys.iter()
+                .position(|x| x == k)
+                .unwrap_or_else(|| panic!("missing key {k}"))
+        })
+        .collect();
+    assert!(
+        positions.windows(2).all(|w| w[0] < w[1]),
+        "segment blocks out of order: {positions:?} for {order:?}"
+    );
+}
+
+/// A runtime placeholder ({"summary":"read [pending]"}) is not content:
+/// the opened block shows the row with its cleaned header, and neither
+/// the arguments nor the result box, nor the raw JSON anywhere.
+#[test]
+fn synthetic_pending_placeholder_renders_no_detail_boxes() {
+    let synthetic = "{\"summary\":\"read [pending]\"}";
+    let pending = ToolLine {
+        name: "read".to_string(),
+        target: synthetic.to_string(),
+        output: synthetic.to_string(),
+        is_error: false,
+        done: false,
+    };
+    let mut rt = runtime();
+    rt.update(|s: &mut AppState, _tx| {
+        s.load_demo();
+        s.messages.clear();
+        s.messages.push(segment_msg(
+            "syn1",
+            vec![
+                MsgSegment::Thinking("dosyaya bakıyorum".to_string()),
+                MsgSegment::Tool(pending.clone()),
+            ],
+            vec![pending],
+            "",
+        ));
+        s.rebuild_timeline();
+    });
+    for _ in 0..60 {
+        tick(&mut rt);
+    }
+    // The pending call sits inside the thinking block: open it to see the row.
+    let head = find(&rt, "thinking-syn1-0");
+    click(&mut rt, centre(&head));
+    find(&rt, "tool-row-syn1-0");
+    assert!(!exists(&rt, "tool-args-syn1-0"), "synthetic args box rendered");
+    assert!(!exists(&rt, "tool-result-syn1-0"), "synthetic result box rendered");
+    assert!(!exists(&rt, "tool-waiting-syn1-0"), "synthetic waiting line rendered");
+    assert!(
+        rt.elements()
+            .iter()
+            .all(|e| e.text.as_deref() != Some(synthetic)),
+        "raw synthetic JSON reached the tree"
+    );
+}
+
+/// Plain-text placeholders in the output field ("edit [pending]") are
+/// not content: no result/args box and no waiting line, while a row with
+/// real output keeps its mono box. A thinking-less tool run carries its
+/// calm section label.
+#[test]
+fn plain_synthetic_output_renders_no_boxes() {
+    let edit_pending = ToolLine {
+        name: "edit".to_string(),
+        target: "edit [pending]".to_string(),
+        output: "edit [pending]".to_string(),
+        is_error: false,
+        done: false,
+    };
+    let read_real = ToolLine {
+        name: "read".to_string(),
+        target: "rapor.txt".to_string(),
+        output: "gerçek içerik".to_string(),
+        is_error: false,
+        done: true,
+    };
+    let mut rt = runtime();
+    rt.update(|s: &mut AppState, _tx| {
+        s.load_demo();
+        s.messages.clear();
+        s.messages.push(segment_msg(
+            "syn2",
+            vec![
+                MsgSegment::Thinking("dosyayı düzenliyorum".to_string()),
+                MsgSegment::Tool(edit_pending.clone()),
+                MsgSegment::Tool(read_real.clone()),
+            ],
+            vec![edit_pending, read_real],
+            "",
+        ));
+        s.messages.push(segment_msg(
+            "plain1",
+            vec![MsgSegment::Tool(read_tool_line())],
+            vec![read_tool_line()],
+            "",
+        ));
+        s.rebuild_timeline();
+    });
+    for _ in 0..60 {
+        tick(&mut rt);
+    }
+    // Standalone run (no thinking): labelled, rows visible unopened.
+    find(&rt, "tools-label-plain1-0");
+    find(&rt, "tool-row-plain1-0");
+    // Inside the thinking block: open it, then the pending edit row is
+    // box-less while the real read row keeps its boxes.
+    let head = find(&rt, "thinking-syn2-0");
+    click(&mut rt, centre(&head));
+    for _ in 0..30 {
+        tick(&mut rt);
+    }
+    find(&rt, "tool-row-syn2-0");
+    find(&rt, "tool-row-syn2-1");
+    assert!(!exists(&rt, "tool-args-syn2-0"), "plain synthetic args box rendered");
+    assert!(
+        !exists(&rt, "tool-result-syn2-0"),
+        "plain synthetic result box rendered"
+    );
+    assert!(
+        !exists(&rt, "tool-waiting-syn2-0"),
+        "plain synthetic waiting line rendered"
+    );
+    find(&rt, "tool-args-syn2-1");
+    find(&rt, "tool-result-syn2-1");
+    assert!(
+        rt.elements()
+            .iter()
+            .all(|e| e.text.as_deref() != Some("edit [pending]")),
+        "raw plain synthetic placeholder reached the tree"
+    );
+}
+
+#[test]
+fn human_model_label_speaks_human() {
+    assert_eq!(
+        human_model_label("opencode/muse-ember-1.1-free"),
+        "OpenCode · Muse Ember 1.1 Free"
+    );
+    assert_eq!(human_model_label("gpt-5-mini"), "GPT 5 Mini");
+    assert_eq!(
+        human_model_label("anthropic/claude-sonnet-4-5"),
+        "Anthropic · Claude Sonnet 4 5"
+    );
+    assert_eq!(human_model_label(""), "");
 }

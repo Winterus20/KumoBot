@@ -3,8 +3,10 @@ use super::*;
 /// Still avatar slot for surfaces that must not move (header pill,
 /// message gutter, empty state): still renderer, no pointer handler,
 /// no live pose. Body/color/mood resolution uses the avatar line's
-/// resolve_* helpers over BotAppearance fields.
-pub fn avatar_slot(bot: &BotProfile, s: &AppState, theme: &UiTheme, size: f32) -> El {
+/// resolve_* helpers over BotAppearance fields. No plate fill: the body
+/// floats on the surface behind it (the dark inset squircle was removed
+/// at user request, Grok/MausBot style); photo/initial tiles keep theirs.
+pub fn avatar_slot(bot: &BotProfile, s: &AppState, _theme: &UiTheme, size: f32) -> El {
     let body_id = if bot.appearance.body_id.is_empty() {
         None
     } else {
@@ -35,9 +37,36 @@ pub fn avatar_slot(bot: &BotProfile, s: &AppState, theme: &UiTheme, size: f32) -
         .size(size, size)
         // A squircle, not a circle: one radius token for every avatar size.
         .radius(radius::SHEET)
-        .fill(theme.inset)
         .center()
         .child(crate::avatar::render::bot_avatar_el(&def, size, rgb, state, mood))
+}
+
+/// The bot's identity colours as a readable (fill, ink) pair over its
+/// resolved body colour — the same resolution the avatar slot paints, so the
+/// bubble, send button and selected row wear the bot's own colour.
+pub fn bot_identity_pair(bot: &BotProfile) -> (rune::Color, rune::Color) {
+    let body_id = if bot.appearance.body_id.is_empty() {
+        None
+    } else {
+        Some(bot.appearance.body_id.as_str())
+    };
+    let def = crate::avatar::definition::resolve_body(body_id);
+    let rgb = crate::avatar::definition::resolve_body_color_ex(
+        bot.appearance.custom_color.as_deref(),
+        bot.appearance.hue.map(|h| h as f32),
+        &def.id,
+        &bot.id,
+    );
+    crate::avatar::color::identity_pair(rgb)
+}
+
+/// The selected bot's identity ground (darkened pair fill), falling back to
+/// the global accent when no bot is selected — for tinted selection washes
+/// on non-bot surfaces (command palette pill).
+pub fn bot_accent_or(s: &AppState, theme: &UiTheme) -> rune::Color {
+    s.selected_bot_profile()
+        .map(|b| bot_identity_pair(b).0)
+        .unwrap_or(theme.accent)
 }
 
 /// Interim photo stand-in (WP-F replaces it with the decoded image): a bot
@@ -82,7 +111,7 @@ fn slot_photo_tile(
 /// Poll-ticked pose variant: renders the pose stored by
 /// AppState::tick_live_avatars (state.live_poses) without stepping;
 /// falls back to the still slot when no pose exists yet.
-pub fn avatar_slot_pose(bot: &BotProfile, s: &AppState, theme: &UiTheme, size: f32) -> El {
+pub fn avatar_slot_pose(bot: &BotProfile, s: &AppState, _theme: &UiTheme, size: f32) -> El {
     let body_id = if bot.appearance.body_id.is_empty() {
         None
     } else {
@@ -106,12 +135,12 @@ pub fn avatar_slot_pose(bot: &BotProfile, s: &AppState, theme: &UiTheme, size: f
         }
         return slot_photo_tile(bot, rgb, size, format!("avatar-live-{}", bot.id));
     }
-    // No live pose yet (idle, unselected bot) or reduced motion: render
+    // No live pose yet (idle, unselected bot) or avatar motion off: render
     // the still frame in this same slot el so the pointer handler below
     // still reports hover+box — falling back to avatar_slot drops the
     // handler, and an idle bot could then never wake on hover.
     let body = match s.live_poses.get(&bot.id) {
-        Some(pose) if !s.effective_reduced_motion() => {
+        Some(pose) if !s.avatar_motion_off() => {
             crate::avatar::render::bot_avatar_live_el(&def, size, rgb, pose, s.last_poll_secs, false)
         }
         _ => {
@@ -123,7 +152,6 @@ pub fn avatar_slot_pose(bot: &BotProfile, s: &AppState, theme: &UiTheme, size: f
         .key(format!("avatar-live-{}", bot.id))
         .size(size, size)
         .radius(radius::SHEET)
-        .fill(theme.inset)
         .on_pointer_move_local({
             let bot_id = bot.id.clone();
             move |s: &mut AppState, p, tx| {
@@ -169,16 +197,17 @@ pub fn bot_avatar_state(bot: &BotProfile, s: &AppState) -> AvatarState {
 /// AppState::tick_live_avatars (poll), which first maps the stored window
 /// pointer + this bot's avatar slot box (reported by the slot's
 /// on_pointer_move_local handler in avatar_slot_pose) through
-/// LiveAvatar::gaze_for_pointer + set_pointer_gaze.
+/// LiveAvatar::gaze_for_pointer + set_pointer_gaze. State and mood arrive
+/// precomputed so the poll path needs no BotProfile borrow (or clone) held
+/// across its map mutations.
 pub fn tick_live_avatar(
     live: &mut LiveAvatar,
-    bot: &BotProfile,
-    s: &AppState,
+    state: AvatarState,
+    mood: crate::avatar::definition::AvatarMood,
     now_secs: f64,
     dt_secs: f32,
 ) -> Pose {
-    let mood = AvatarMood::resolve(bot.appearance.mood.as_deref());
-    live.transition_to(bot_avatar_state(bot, s), mood, now_secs);
+    live.transition_to(state, mood, now_secs);
     live.step(dt_secs, now_secs)
 }
 
@@ -187,7 +216,7 @@ pub fn tick_live_avatar(
 pub fn avatar_slot_live(
     bot: &BotProfile,
     s: &AppState,
-    theme: &UiTheme,
+    _theme: &UiTheme,
     size: f32,
     live: &mut LiveAvatar,
     now_secs: f64,
@@ -206,12 +235,12 @@ pub fn avatar_slot_live(
             &def.id,
             &bot.id,
         );
-    let pose = tick_live_avatar(live, bot, s, now_secs, dt_secs);
+    let mood = crate::avatar::definition::AvatarMood::resolve(bot.appearance.mood.as_deref());
+    let pose = tick_live_avatar(live, bot_avatar_state(bot, s), mood, now_secs, dt_secs);
     el()
         .key(format!("avatar-live-{}", bot.id))
         .size(size, size)
         .radius(radius::SHEET)
-        .fill(theme.inset)
         .center()
         .child(crate::avatar::render::bot_avatar_live_el(
             &def, size, rgb, &pose, now_secs, live.reduced_motion,

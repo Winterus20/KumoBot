@@ -51,7 +51,7 @@ pub fn render(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme) -> El {
                 .py(8.0)
                 .radius(radius::ROW)
                 .gap(8.0)
-                .fill(with_alpha(theme.danger, 0.12))
+                .fill(with_alpha(theme.danger, 0.08))
                 .center_y()
                 .child(
                     text("Çevrimdışı: gösterilen veriler son başarılı yenilemeden kalma.")
@@ -89,7 +89,7 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .grow(1.0)
                 .min_h(0.0)
                 .gap(4.0)
-                .child(text("Kullanım").font(ts::TITLE).color(theme.text))
+                .child(text("Kullanım").font(ts::DOC).color(theme.text))
                 .child(
                     text("Kota pencereleri ve telemetri özeti. Kota yüzdeleri paraya çevrilmez; bilinmeyen yüzde 0 gibi gösterilmez.")
                         .font(ts::LABEL)
@@ -372,7 +372,7 @@ fn stat(theme: &UiTheme, label: &str, value: &str) -> El {
         .min_h(0.0)
         .gap(2.0)
         .child(text(label.to_string()).font(ts::LABEL).color(theme.text_secondary))
-        .child(text(value.to_string()).font(ts::TITLE).color(theme.text))
+        .child(text(value.to_string()).font(ts::DOC).color(theme.text))
 }
 
 fn note(theme: &UiTheme, text: &str) -> El {

@@ -84,6 +84,27 @@ pub struct ExternalTaskRequest {
     pub metadata: serde_json::Value,
 }
 
+/// One step of an agent execution plan (ACP `PlanEntry`).
+///
+/// `status` (`pending`/`in_progress`/`completed`) and `priority`
+/// (`high`/`medium`/`low`) stay open strings so unknown future values
+/// from newer agents survive the round trip.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanEntry {
+    pub content: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<String>,
+}
+
+/// One slash command advertised by the agent (ACP `AvailableCommand`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AvailableCommand {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+}
+
 /// Streaming lifecycle events emitted by an `ExternalAgentRunner`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -136,6 +157,50 @@ pub enum ExternalAgentEvent {
         unlimited: Option<bool>,
         /// Reporting adapter: `acp` or `copilot`.
         source: String,
+    },
+    /// Agent execution plan snapshot. Each update replaces the previous
+    /// checklist wholesale; an empty `entries` list clears it (`plan_removed`).
+    Plan {
+        entries: Vec<PlanEntry>,
+    },
+    /// Context compaction report. `summary` is the retained user-displayable
+    /// summary when the agent provided one; `None` marks a bare lifecycle
+    /// ping (started / no summary available).
+    Compaction {
+        summary: Option<String>,
+    },
+    /// Live user-facing notice that is not part of session history (ACP `notice`).
+    Notice {
+        message: String,
+    },
+    /// Slash commands currently available in the session.
+    AvailableCommands {
+        commands: Vec<AvailableCommand>,
+    },
+    /// Session mode changed (ACP `current_mode_update`).
+    ModeChanged {
+        mode_id: String,
+    },
+    /// One session configuration option's current value
+    /// (ACP `config_option_update` carries the complete option list;
+    /// the parser emits one event per option).
+    ConfigChanged {
+        config_id: String,
+        value: String,
+    },
+    /// Session metadata changed; only the title is surfaced.
+    /// `title: None` means the title was explicitly cleared.
+    SessionInfo {
+        title: Option<String>,
+    },
+    /// Streamed user message chunk. Mostly replayed history during
+    /// `session/load`; consumers must not render it as live output.
+    UserMessage {
+        text: String,
+    },
+    /// Provider retry scheduled (OpenCode `_meta["opencode/retry"]`).
+    Retry {
+        message: String,
     },
     ApprovalNeeded {
         summary: String,
@@ -234,6 +299,76 @@ mod tests {
 
         let err = runner.run_task(req, tx).await.unwrap_err();
         assert!(matches!(err, ExternalError::NotImplemented(id) if id == "acp-claude"));
+    }
+
+    #[test]
+    fn new_acp_events_serialize_with_snake_case_tags() {
+        let cases: Vec<(ExternalAgentEvent, &str)> = vec![
+            (
+                ExternalAgentEvent::Plan {
+                    entries: vec![PlanEntry {
+                        content: "step 1".into(),
+                        status: "pending".into(),
+                        priority: Some("high".into()),
+                    }],
+                },
+                "plan",
+            ),
+            (
+                ExternalAgentEvent::Compaction { summary: None },
+                "compaction",
+            ),
+            (
+                ExternalAgentEvent::Notice {
+                    message: "MCP unavailable".into(),
+                },
+                "notice",
+            ),
+            (
+                ExternalAgentEvent::AvailableCommands {
+                    commands: vec![AvailableCommand {
+                        name: "compact".into(),
+                        description: "Compact the session".into(),
+                    }],
+                },
+                "available_commands",
+            ),
+            (
+                ExternalAgentEvent::ModeChanged {
+                    mode_id: "code".into(),
+                },
+                "mode_changed",
+            ),
+            (
+                ExternalAgentEvent::ConfigChanged {
+                    config_id: "mode".into(),
+                    value: "code".into(),
+                },
+                "config_changed",
+            ),
+            (
+                ExternalAgentEvent::SessionInfo { title: None },
+                "session_info",
+            ),
+            (
+                ExternalAgentEvent::UserMessage {
+                    text: "hello".into(),
+                },
+                "user_message",
+            ),
+            (
+                ExternalAgentEvent::Retry {
+                    message: "rate limited".into(),
+                },
+                "retry",
+            ),
+        ];
+        for (ev, tag) in cases {
+            let json = serde_json::to_string(&ev).unwrap();
+            assert!(json.contains(&format!("\"type\":\"{tag}\"")), "{json}");
+            let decoded: ExternalAgentEvent = serde_json::from_str(&json).unwrap();
+            assert_eq!(ev, decoded);
+        }
     }
 
     #[test]

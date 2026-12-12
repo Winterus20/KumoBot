@@ -164,10 +164,12 @@ pub fn render_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .radius(radius::ROW)
                 .fill(theme.card)
                 .border(1.0, theme.border)
+                .focus_within_ring(FOCUS_RING_WIDTH, 0.0, theme.focus_ring)
                 .center_y()
                 .child(
                     TextInput::new(&s.appearance_image_edit)
                         .width(None)
+                        .plain()
                         .placeholder("data:image/png;base64,…")
                         .label("Fotoğraf data URL")
                         // Focus needs a model accessor, not just on_change: Rune reports a
@@ -251,6 +253,8 @@ pub fn render_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                     .radius(radius::SHEET)
                     .fill(theme.inset)
                     .border(1.0, theme.border)
+                    .hover(theme.hover_fill)
+                    .token_hover_motion(mot::hover(), mot::hover())
                     .center()
                     .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
                     .on_press(|_st: &mut AppState, tx: &mut rune::Tx| {

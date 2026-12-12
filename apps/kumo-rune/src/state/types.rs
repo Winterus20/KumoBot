@@ -55,18 +55,16 @@ pub enum RailTab {
     Chat,
     Providers,
     Usage,
-    Approvals,
     Plugins,
     Panels,
     Settings,
 }
 
 impl RailTab {
-    pub const ALL: [RailTab; 7] = [
+    pub const ALL: [RailTab; 6] = [
         RailTab::Chat,
         RailTab::Providers,
         RailTab::Usage,
-        RailTab::Approvals,
         RailTab::Plugins,
         RailTab::Panels,
         RailTab::Settings,
@@ -77,7 +75,6 @@ impl RailTab {
             RailTab::Chat => "Sohbet",
             RailTab::Providers => "Sağlayıcılar",
             RailTab::Usage => "Kullanım",
-            RailTab::Approvals => "Onaylar",
             RailTab::Plugins => "Eklentiler",
             RailTab::Panels => "Paneller",
             RailTab::Settings => "Ayarlar",
@@ -86,7 +83,7 @@ impl RailTab {
 
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ToolLine {
     pub name: String,
     pub target: String,
@@ -112,6 +109,163 @@ pub struct ChatMsg {
     /// error, e.g. daemon unreachable): the row renders an error chip and
     /// the retry payload lives in AppState::failed_sends.
     pub send_error: Option<String>,
+    /// Ordered segments (thinking / text / tool in arrival order); the
+    /// timeline renders these so the turn reads thinking -> text -> thinking
+    /// -> text with tool calls inside the thinking block that precedes them.
+    /// 'text' and 'tools' above are compatibility summaries kept in sync
+    /// by the append_* / push_tool / complete_tool helpers below (and by
+    /// dto_to_msg at construction): 'text' is the concatenation of the Text
+    /// segments, 'tools' the Tool segments plus one folded 'thought'
+    /// ToolLine per Thinking segment (the shape older consumers read).
+    /// Mutating 'text'/'tools' directly does NOT update segments; new
+    /// code must go through the helpers (or set both consistently).
+    pub segments: Vec<MsgSegment>,
+}
+
+/// One ordered piece of an assistant turn, recorded at arrival time so the
+/// render order is the event order instead of a reconstruction.
+#[derive(Debug, Clone, PartialEq)]
+pub enum MsgSegment {
+    /// Reasoning text, already folded from its fragments (a new segment
+    /// starts whenever a tool call or text intervenes).
+    Thinking(String),
+    /// Visible assistant text (markdown), folded from its deltas.
+    Text(String),
+    /// One tool call; start creates it, result completes it in place.
+    Tool(ToolLine),
+}
+
+/// Joins one streamed fragment onto 'cur' with a single separating space,
+/// matching the folding the thought rows always did (never a double space,
+/// never a glued word).
+fn join_fragment(cur: &mut String, frag: &str) {
+    if !cur.is_empty() && !cur.ends_with(' ') && !frag.starts_with(' ') {
+        cur.push(' ');
+    }
+    cur.push_str(frag);
+}
+
+impl ChatMsg {
+    /// Appends a text delta: folds into the trailing Text segment when the
+    /// last segment is text, otherwise opens a new one (so text after a tool
+    /// call renders as its own block, in place).
+    pub fn append_text_delta(&mut self, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        match self.segments.last_mut() {
+            Some(MsgSegment::Text(cur)) => cur.push_str(delta),
+            _ => self.segments.push(MsgSegment::Text(delta.to_string())),
+        }
+        self.text.push_str(delta);
+    }
+
+    /// Appends one reasoning fragment. Folds ONLY into a trailing Thinking
+    /// segment: once a tool call or text has intervened, the next fragment
+    /// opens a new Thinking segment. (The old code searched backwards for
+    /// any thought line and merged every fragment of the turn into the
+    /// first one, which is what scrambled the order.)
+    pub fn append_thinking(&mut self, frag: &str) {
+        match self.segments.last_mut() {
+            Some(MsgSegment::Thinking(cur)) => {
+                join_fragment(cur, frag);
+                // Mirror into the folded compat thought line.
+                if let Some(t) = self.tools.iter_mut().rev().find(|t| t.name == "thought") {
+                    join_fragment(&mut t.output, frag);
+                    t.done = false;
+                    t.is_error = false;
+                } else {
+                    self.tools.push(ToolLine {
+                        name: "thought".to_string(),
+                        target: String::new(),
+                        output: frag.to_string(),
+                        is_error: false,
+                        done: false,
+                    });
+                }
+            }
+            _ => {
+                self.segments.push(MsgSegment::Thinking(frag.to_string()));
+                self.tools.push(ToolLine {
+                    name: "thought".to_string(),
+                    target: String::new(),
+                    output: frag.to_string(),
+                    is_error: false,
+                    done: false,
+                });
+            }
+        }
+    }
+
+    /// Records a tool-call start (or a result with no matching start).
+    pub fn push_tool(&mut self, tool: ToolLine) {
+        self.tools.push(tool.clone());
+        self.segments.push(MsgSegment::Tool(tool));
+    }
+
+    /// Completes the most recent still-running call of 'name' in place
+    /// (segment and compat summary). Returns false when nothing matched,
+    /// so the caller can record the result as its own call. A 'thought'
+    /// result has no Tool segment to complete (thinking is plain text
+    /// here); it only settles the compat thought line.
+    pub fn complete_tool(&mut self, name: &str, output: &str, is_error: bool) -> bool {
+        let mut completed = false;
+        for seg in self.segments.iter_mut().rev() {
+            if let MsgSegment::Tool(t) = seg {
+                if t.name == name && !t.done {
+                    t.output = output.to_string();
+                    t.is_error = is_error;
+                    t.done = true;
+                    completed = true;
+                    break;
+                }
+            }
+        }
+        for t in self.tools.iter_mut().rev() {
+            if t.name == name && !t.done {
+                t.output = output.to_string();
+                t.is_error = is_error;
+                t.done = true;
+                completed = true;
+                break;
+            }
+        }
+        completed
+    }
+
+    /// Applies the authoritative final text of a finished turn without
+    /// disturbing segment order: identical text is a no-op, a longer text
+    /// extending what streamed appends only the suffix, anything else
+    /// replaces the Text segments' content in place (first Text segment
+    /// wins, the rest drop; no Text segment means one is appended last).
+    pub fn set_final_text(&mut self, final_text: &str) {
+        if final_text.is_empty() || self.text == final_text {
+            return;
+        }
+        if !self.text.is_empty() && final_text.starts_with(&self.text) {
+            let suffix = final_text[self.text.len()..].to_string();
+            self.append_text_delta(&suffix);
+            return;
+        }
+        let mut replaced = false;
+        let mut segments: Vec<MsgSegment> = Vec::with_capacity(self.segments.len() + 1);
+        for seg in self.segments.drain(..) {
+            match seg {
+                MsgSegment::Text(_) => {
+                    if !replaced {
+                        segments.push(MsgSegment::Text(final_text.to_string()));
+                        replaced = true;
+                    }
+                }
+                other => segments.push(other),
+            }
+        }
+        if !replaced {
+            segments.push(MsgSegment::Text(final_text.to_string()));
+        }
+        self.segments = segments;
+        self.text = final_text.to_string();
+    }
 }
 
 /// Where a draft attachment's bytes come from: a platform file handle
@@ -193,6 +347,16 @@ pub enum PaletteAction {
     ClearChat(String),
     GoTab(RailTab),
     SelectModel(String, String),
+}
+
+/// Bot-row context menu (right-click): the row's bot plus the press point
+/// in window points. The overlay anchors there (clamped to the window);
+/// picking its single item starts the clear-confirm flow for this bot.
+#[derive(Debug, Clone)]
+pub struct BotContextMenu {
+    pub bot_id: String,
+    pub x: f32,
+    pub y: f32,
 }
 
 #[derive(Debug, Clone)]

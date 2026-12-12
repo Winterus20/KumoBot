@@ -3,7 +3,7 @@ use super::command::normalize_absolute_cwd;
 use super::models::extract_models_from_session_new;
 use super::permission::AcpPermissionContext;
 use super::updates::parse_session_update_events;
-use super::AcpClient;
+use super::{AcpClient, SessionNewParams};
 use crate::ExternalAgentEvent;
 use kumo_proto::{AcpPreset, ProviderConfig};
 use kumo_proto::{ApprovalDecision, DecideApprovalRequest, EventEnvelope};
@@ -202,13 +202,18 @@ rl.on("line", (line) => {
             approval_gate: gate.clone(),
             bot_id: "bot_acp_1".into(),
             timeout: Duration::from_secs(10),
+            workspace_root: temp_dir.clone(),
         }),
+        temp_dir.clone(),
     )
     .await
     .unwrap();
 
     let _init = client.initialize().await.unwrap();
-    let sess = client.session_new(&temp_dir).await.unwrap();
+    let sess = client
+        .session_new(&SessionNewParams::new(temp_dir.clone()))
+        .await
+        .unwrap();
     assert_eq!(sess.models.len(), 2);
     assert!(sess.models[0].is_free);
 
@@ -218,13 +223,15 @@ rl.on("line", (line) => {
 
     let _prompt_res = client.prompt(&sess.session_id, "run check").await.unwrap();
     let _ = approver_task.await;
-    client.terminate().await;
+    // Detach the event sink instead of terminating: the receiver channel must
+    // close (turn loops end on channel close) even though the process lives.
+    client.set_event_sink(None);
 
     let mut chunks = String::new();
     let mut saw_tool = false;
     let mut saw_approval = false;
     let mut saw_usage = None;
-    while let Ok(ev) = rx.try_recv() {
+    while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
         match ev {
             ExternalAgentEvent::OutputChunk { text, .. } => chunks.push_str(&text),
             ExternalAgentEvent::ToolActivity { .. } => saw_tool = true,
@@ -252,6 +259,14 @@ rl.on("line", (line) => {
     assert_eq!(cost, Some(0.0134));
     assert_eq!(currency.as_deref(), Some("USD"));
     assert_eq!(source, "acp");
+    assert!(
+        matches!(
+            tokio::time::timeout(Duration::from_secs(2), rx.recv()).await,
+            Ok(None)
+        ),
+        "event channel must close once the sink is detached, without terminate"
+    );
+    client.terminate().await;
 
     // Verify cancel path on slow prompt
     let client2 = AcpClient::spawn(
@@ -262,11 +277,15 @@ rl.on("line", (line) => {
         &BTreeMap::new(),
         None,
         None,
+        temp_dir.clone(),
     )
     .await
     .unwrap();
     let _ = client2.initialize().await.unwrap();
-    let sess2 = client2.session_new(&temp_dir).await.unwrap();
+    let sess2 = client2
+        .session_new(&SessionNewParams::new(temp_dir.clone()))
+        .await
+        .unwrap();
     let c2_clone = client2.clone();
     let sid2 = sess2.session_id.clone();
     let prompt_handle = tokio::spawn(async move { c2_clone.prompt(&sid2, "slow").await });

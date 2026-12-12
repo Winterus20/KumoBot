@@ -34,6 +34,7 @@ pub(super) fn preview_pose(
     mood: AvatarMood,
     time_secs: f64,
     reduced_motion: bool,
+    gaze: Option<(f32, f32, f32)>,
 ) -> Pose {
     compute_pose(&PoseInput {
         seed: preview_seed(bot_id, body_id),
@@ -41,7 +42,7 @@ pub(super) fn preview_pose(
         state,
         mood,
         state_age: None,
-        gaze: None,
+        gaze,
         reduced_motion,
         idle_motion: true,
     })
@@ -154,14 +155,60 @@ pub(super) fn preview(s: &AppState, theme: &UiTheme) -> El {
         );
         let mood = AvatarMood::resolve(draft.mood.as_deref());
         // Canlı önizleme sırası: çip sabiti > WP-C canlı pozu > still.
+        // The chip pose takes the same pointer gaze the live path
+        // springs toward, so the preview tracks the mouse in every mode.
+        // Sprung chip gaze: reuse the live avatar follow springs (they
+        // already ease toward this pointer via appearance_follow in
+        // tick) instead of the raw OS pointer gaze, which jumped with
+        // every pointer event and made the preview shake. Raw gaze is
+        // only a first-frame fallback before any tick created the live
+        // avatar.
+        // When a live avatar exists its sprung output is authoritative
+        // even at rest (None): falling back to raw gaze whenever the
+        // springs rest would snap the chip pose at the tile edge.
+        let chip_gaze = match s.live_avatars.get(&bot_id) {
+            Some(live) => crate::avatar::follow::follow_gaze(live.follow()),
+            None => match (s.pointer_window, s.avatar_boxes.get(&bot_id).copied()) {
+                (Some(pointer), Some(box_)) => {
+                    let (x, y) = crate::avatar::follow::pointer_gaze(
+                        pointer,
+                        box_,
+                        (def.eyes.x / 100.0, def.eyes.y / 100.0),
+                    );
+                    Some((x, y, 1.0))
+                }
+                _ => None,
+            },
+        };
         let avatar: El = if let Some(state) = s.appearance_preview_state {
-            let pose = preview_pose(&bot_id, &def.id, state, mood, s.last_poll_secs, s.reduced_motion_system);
+            // Motion off (OS reduced or the persisted Avatar hareketi
+            // switch): still pose for the chipped state, no pointer gaze.
+            let motion_off = s.avatar_motion_off();
+            let pose = preview_pose(
+                &bot_id,
+                &def.id,
+                state,
+                mood,
+                s.last_poll_secs,
+                motion_off,
+                if motion_off { None } else { chip_gaze },
+            );
             crate::avatar::render::bot_avatar_live_el(&def, 104.0, rgb, &pose, s.last_poll_secs, false)
         } else if let Some(pose) = s.live_poses.get(&bot_id) {
             crate::avatar::render::bot_avatar_live_el(&def, 104.0, rgb, pose, s.last_poll_secs, false)
         } else {
             crate::avatar::render::bot_avatar_el(&def, 104.0, rgb, AvatarState::Idle, mood)
         };
+        let hover_id = bot_id.clone();
+        let avatar = avatar.on_pointer_move_local(move |s: &mut AppState, p, tx| {
+            s.avatar_boxes.insert(
+                hover_id.clone(),
+                (p.window_x - p.x, p.window_y - p.y, p.w, p.h),
+            );
+            s.avatar_hover_bot = Some(hover_id.clone());
+            tx.live_only();
+            tx.request_poll();
+        });
         tile = tile.child(
             avatar
                 .key("appearance-preview-avatar")
@@ -204,6 +251,8 @@ pub(super) fn preview_state_chips(s: &AppState, theme: &UiTheme) -> El {
                 .px(8.0)
                 .radius(radius::CARD)
                 .fill(fill)
+                .hover(theme.hover_fill)
+                .token_hover_motion(mot::hover(), mot::hover())
                 .center()
                 .on_press(move |st: &mut AppState| {
                     st.appearance_preview_state = value;
@@ -264,6 +313,8 @@ pub(super) fn body_picker(s: &AppState, theme: &UiTheme) -> El {
                     .radius(radius::ROW)
                     .fill(fill)
                     .border(1.0, border)
+                    .hover(theme.hover_fill)
+                    .token_hover_motion(mot::hover(), mot::hover())
                     .center()
                     .on_press(move |st: &mut AppState| {
                         st.appearance_body_id = id_owned.clone();
@@ -301,6 +352,8 @@ pub(super) fn hue_picker(s: &AppState, theme: &UiTheme) -> El {
             .radius(radius::SHEET)
             .fill(if auto_selected { theme.selected_fill } else { theme.inset })
             .border(1.0, if auto_selected { theme.accent } else { theme.border })
+            .hover(theme.hover_fill)
+            .token_hover_motion(mot::hover(), mot::hover())
             .center()
             .on_press(|st: &mut AppState| {
                 st.appearance_hue = None;
@@ -381,6 +434,8 @@ pub(super) fn mood_picker(s: &AppState, theme: &UiTheme) -> El {
                 .px(12.0)
                 .radius(radius::CARD)
                 .fill(fill)
+                .hover(theme.hover_fill)
+                .token_hover_motion(mot::hover(), mot::hover())
                 .center()
                 .on_press(move |st: &mut AppState| {
                     st.appearance_mood = value.map(str::to_string);
@@ -422,6 +477,7 @@ pub(super) fn custom_color_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> 
                 .radius(radius::ROW)
                 .fill(theme.card)
                 .border(1.0, theme.border)
+                .focus_within_ring(FOCUS_RING_WIDTH, 0.0, theme.focus_ring)
                 .center_y()
                 .gap(8.0)
                 .child(
@@ -435,6 +491,7 @@ pub(super) fn custom_color_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> 
                 .child(
                     TextInput::new(&s.appearance_custom_edit)
                         .width(None)
+                        .plain()
                         .placeholder("#rrggbb")
                         .label("Özel renk hex")
                         .on_edit(|st: &mut AppState| &mut st.appearance_custom_edit)

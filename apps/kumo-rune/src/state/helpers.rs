@@ -62,6 +62,62 @@ pub(super) fn thought_summary(target: &str) -> String {
 }
 
 pub(super) fn dto_to_msg(d: MessageDto) -> ChatMsg {
+    // Segment order for a stored message: the tool calls in their recorded
+    // order (consecutive thoughts fold into one Thinking segment), then the
+    // message text as the final Text segment. Stored rows carry no finer
+    // interleaving between text and tool calls, so the historical order is
+    // approximate by construction: thinking and tools first, text last.
+    let join_fragment = |cur: &mut String, frag: &str| {
+        if !cur.is_empty() && !cur.ends_with(' ') && !frag.starts_with(' ') {
+            cur.push(' ');
+        }
+        cur.push_str(frag);
+    };
+    let mut segments: Vec<MsgSegment> = Vec::new();
+    let mut tools: Vec<ToolLine> = Vec::new();
+    for t in &d.tool_calls {
+        if t.name == "thought" {
+            let frag = thought_summary(&t.arguments.to_string());
+            match segments.last_mut() {
+                Some(MsgSegment::Thinking(cur)) => {
+                    join_fragment(cur, &frag);
+                    match tools.last_mut() {
+                        Some(last) if last.name == "thought" => join_fragment(&mut last.output, &frag),
+                        _ => tools.push(ToolLine {
+                            name: "thought".to_string(),
+                            target: String::new(),
+                            output: frag,
+                            is_error: false,
+                            done: true,
+                        }),
+                    }
+                }
+                _ => {
+                    segments.push(MsgSegment::Thinking(frag.clone()));
+                    tools.push(ToolLine {
+                        name: "thought".to_string(),
+                        target: String::new(),
+                        output: frag,
+                        is_error: false,
+                        done: true,
+                    });
+                }
+            }
+        } else {
+            let line = ToolLine {
+                name: t.name.clone(),
+                target: t.arguments.to_string(),
+                output: String::new(),
+                is_error: false,
+                done: true,
+            };
+            segments.push(MsgSegment::Tool(line.clone()));
+            tools.push(line);
+        }
+    }
+    if !d.content_text.is_empty() {
+        segments.push(MsgSegment::Text(d.content_text.clone()));
+    }
     ChatMsg {
         id: d.id.clone(),
         bot_id: d.bot_id.clone(),
@@ -69,32 +125,11 @@ pub(super) fn dto_to_msg(d: MessageDto) -> ChatMsg {
         text: d.content_text.clone(),
         streaming: false,
         turn_id: None,
-        tools: d
-            .tool_calls
-            .iter()
-            .map(|t| {
-                if t.name == "thought" {
-                    ToolLine {
-                        name: t.name.clone(),
-                        target: String::new(),
-                        output: thought_summary(&t.arguments.to_string()),
-                        is_error: false,
-                        done: true,
-                    }
-                } else {
-                    ToolLine {
-                        name: t.name.clone(),
-                        target: t.arguments.to_string(),
-                        output: String::new(),
-                        is_error: false,
-                        done: true,
-                    }
-                }
-            })
-            .collect(),
+        tools,
         worked_secs: None,
         summary: None,
         attachments: d.attachments.clone(),
+        segments,
         created_at: d.created_at.clone(),
         send_error: None,
     }

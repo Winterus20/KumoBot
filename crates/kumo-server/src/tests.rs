@@ -99,7 +99,7 @@ async fn setup_test_app_with_limits(server_limits: ServerLimits) -> TestHarness 
 
     let mcp_manager = McpManager::new();
     let external_agents =
-        ExternalAgentManager::new(vault.clone(), approval_gate.clone(), &temp_dir);
+        ExternalAgentManager::new(vault.clone(), approval_gate.clone(), &temp_dir, db.clone());
     let agent_loop = AgentLoop::new(
         db.clone(),
         vault.clone(),

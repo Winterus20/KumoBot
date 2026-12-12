@@ -25,6 +25,7 @@ use rune_kit::{Button, ButtonVariant, Divider, Kit, Switch, TextArea, TextInput}
 
 use crate::gorunum_editoru;
 use crate::icons;
+use crate::mot;
 use crate::state::AppState;
 use crate::theme::{hit, radius, ts, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH, UiTheme};
 
@@ -130,6 +131,7 @@ pub(crate) fn field_shell(key: &str, theme: &UiTheme, input: El) -> El {
         .radius(radius::ROW)
         .fill(theme.inset)
         .border(1.0, theme.border)
+        .focus_within_ring(FOCUS_RING_WIDTH, 0.0, theme.focus_ring)
         .center_y()
         .child(input)
 }
@@ -217,6 +219,8 @@ pub(crate) fn chip(
         .radius(radius::ROW)
         .fill(fill)
         .border(1.0, border)
+        .hover(theme.hover_fill)
+        .token_hover_motion(mot::hover(), mot::hover())
         .center()
         .on_press(on_press)
         .child(text(label.to_string()).font(ts::LABEL).color(ink).truncate())
@@ -247,6 +251,7 @@ fn text_field(
     let change_key = key.clone();
     input = input
         .width(None)
+        .plain()
         .placeholder(placeholder.to_string())
         .label(label.to_string())
         .invalid(s.bot_edit.field_errors.contains_key(field))

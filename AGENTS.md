@@ -5,8 +5,8 @@ Tüm ajanlar için tek bağlayıcı kural kaynağıdır. Uzun vadeli hafıza `br
 **Proje Aşaması:** v0.1 MVP çekirdeği (`9181464`) üzerine çoklu-provider kataloğu, modüler crate yapısı (2026-12-09) ve native Rune geçişi (2026-12-10) uygulandı; uygulama **pre-alpha** düzeyindedir (henüz alpha değil, ağır geliştirme altında, kararlılık garantisi yok); güncel durum için [brain/state.md](brain/state.md) esas alınır.
 
 ## Oturum Başı Okuma Rotası (30 sn)
-1. [brain/state.md](brain/state.md) — aktif faz, doğrulama durumu, açık kararlar. Her işe başlamadan önce `git fetch` + `git status` ile local↔GitHub senkronunu doğrula; ahead/behind veya beklenmedik kirli ağaç varsa işe başlamadan önce bildir.
-2. [brain/index.md](brain/index.md) — tüm ADR, spec, araştırma ve günlük kayıtları.
+1. [brain/state.md](brain/state.md) — aktif faz, doğrulama durumu, açık kararlar (≤20 KB bütçe; aşılırsa eski maddeler `brain/archive/` altına taşınır, changelog maddesi eklenmez). Her işe başlamadan önce `git fetch` + `git status` ile local↔GitHub senkronunu doğrula; ahead/behind veya beklenmedik kirli ağaç varsa işe başlamadan önce bildir.
+2. [brain/index.md](brain/index.md) — **tam metni okuma**; yalnız görevle ilgili bölümü ara/outline ile aç (üretilmiş tablolar `scripts/brain-index.ps1` ile yenilenir).
 3. `AGENTS.md` — bağlayıcı kurallar ve teslim kriterleri (bu dosya).
 4. [brain/lessons.md](brain/lessons.md) — tekrar edilmemesi gereken dersler.
 5. Yalnızca görevle ilgili `brain/decisions/`, `brain/specs/` ve `brain/research/` dosyaları.
@@ -36,17 +36,17 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ## Branch/PR Stratejisi (hibrit)
 - Küçük iş (docs, küçük fix): doğrudan `main`. Riskli/büyük iş (yeni crate/bağımlılık, proto/şema değişikliği, büyük refactor): `<feat|fix|docs|refactor|chore>/<konu>` dalı + PR. Dış katkılar her zaman fork PR + CI yeşili + sahip onayı.
-- Merge yöntemi squash + auto-merge (repo ayarı; CI yeşil olunca PR otomatik girer), dallar otomatik silinir. `main` koruması PR merge'ünde CI check'lerini şart koşar (docs-only PR'da check koşmaz; sahip admin bypass uygular).
-- Pratik: büyük işte PR'ı draft erken aç (görünürlük + CI geri bildirimi); devasa işi stacked PR'lara böl. `[skip ci]` yalnız belge/ara kayıt commit'lerinde kullanılır.
+- Merge yöntemi squash + auto-merge (repo ayarı; CI yeşil olunca girer), dallar otomatik silinir. `main` koruması PR merge'ünde CI check'lerini şart koşar (docs-only PR'da check koşmaz; sahip admin bypass uygular). Agent PR açmayı ve auto-merge etkinleştirmeyi oturum sonunda sorar; onay olmadan PR açmaz (bkz. Otomatik Commit bölümü).
+- Pratik: onaylı büyük işte PR'ı draft erken aç (görünürlük + CI geri bildirimi); devasa işi stacked PR'lara böl. `[skip ci]` yalnız belge/ara kayıt commit'lerinde kullanılır.
 
-## Otomatik Commit/Push (ajan yetkisi)
-- Agent, görevi doğrulanmış mantıksal adımı tamamlayınca commit + push'u **sormadan** yapar: küçük iş `main`'e; büyük/riskli iş branch'e + PR (draft erken, CI yeşilinde auto-merge). Oturum sonunda doğrulanmış yarım iş bırakılmaz; engel varsa yapılır değil raporlanır. Dependabot major bump'larında karar agentındır: kullanım yüzeyi + changelog + rebase'li CI yeşili geçerse merge eder (değerlendirilen crate workflow allowlist'ine girer, `.github/workflows/dependabot-auto-merge.yml`), geçmezse gerekçeyle kapatır; sahibe önceden sorulmaz, oturum raporunda bildirilir.
-- Ön şart: diff gözden geçirilmiş, ilgisiz değişiklik süpürülmemiş, sır/artefakt yok; koşulmamış test "geçti" sayılmaz. Yarım/bozuk durum yalnız feature branch'ine commitlenir, `main`'e asla.
-- Sormadan yapılmaz: force-push, yeni bağımlılık/crate, kırıcı proto değişikliği, `accepted` ADR, başkasının dalını silme, sonek düşürme/1.0.0 (ADR'a aykırı bayat PR gerekçeli yorumla kapatılabilir). Tag + sürüm artışı otomatik kapsamdadır (bkz. Sürümleme).
+## Otomatik Commit (diğer GitHub işlemleri sorulur)
+- Agent, görevi doğrulanmış mantıksal adımı tamamlayınca **yalnız yerel commit**'i sormadan atar (küçük iş `main` dalına, büyük/riskli iş `<feat|fix|docs|refactor|chore>/<konu>` dalına). Push, PR açma/güncelleme, merge/auto-merge etkinleştirme, tag, GitHub release, uzaktaki dal silme gibi diğer GitHub işlemleri otomatik kapsamda değildir: agent bunları oturum sonunda tek soruda toplar ('diğer GitHub işlemlerini yapayım mı?') ve bekleyen işlemleri listeler; onay gelmeden yapmaz, onaylananları beklenen sırayla yapar ve sonucu oturum raporunda bildirir. Repo tarafındaki hazır otomasyonlar (squash+auto-merge ayarı, dal otomatik silme, `.github/workflows/dependabot-auto-merge.yml`) onaylı PR akışında aynen çalışır; ancak agent onay vermeden PR açıp bu akışı başlatmaz. Dependabot'ta da merge/kapatma kararı agentın değildir: değerlendirmeyi (kullanım yüzeyi + changelog) hazırlar, oturum sonundaki soruya ekler; allowlist'e crate ekleme de onaya tabidir.
+- Ön şart: diff gözden geçirilmiş, ilgisiz değişiklik süpürülmemiş, sır/artefakt yok; koşulmamış test "geçti" sayılmaz. Yarım/bozuk durum yalnız feature branch'ine commitlenir, `main`'e asla. Oturum sonunda doğrulanmış yarım iş bırakılmaz; engel varsa yapılır değil raporlanır.
+- Sormadan yapılmaz: yukarıdaki diğer GitHub işlemlerinin tamamı; ayrıca force-push, yeni bağımlılık/crate, kırıcı proto değişikliği, `accepted` ADR, başkasının dalını silme, sonek düşürme/1.0.0 (ADR'a aykırı bayat PR gerekçeli yorumla kapatılabilir).
 
 ## Sürümleme
-- Tek kaynak kök `Cargo.toml` `workspace.package.version`; üyeler miras alır. Sürüm yalnız etiketlenecek durumda artar: PATCH uyumlu düzeltme, MINOR kırıcı değişiklik/büyük paket (0.x'te kırıcı = MINOR), saf refactor artırmaz. Artış + anotasyonlu tag + GitHub release (pre-release) agent tarafından **otomatik** yapılır.
-- Etiketler: `v<versiyon>-pre-alpha.N` (şimdi) → alpha kriteri tutunca `-alpha.N` → stabilde soneksiz. Otomatik etiket anı: `main`'e anlamlı kod değişikliği girmiş bir iş paketi merge olduğunda (yalnız belge değişimi etiketletmez); aynı sürümde sayaç artar, kırıcı paket varsa MINOR'a geçilir. Sonek düşürme ve `1.0.0` (yalnız proto sözleşmesi + şema sürekliliği sözü verildiğinde) sorulur.
+- Tek kaynak kök `Cargo.toml` `workspace.package.version`; üyeler miras alır. Sürüm yalnız etiketlenecek durumda artar: PATCH uyumlu düzeltme, MINOR kırıcı değişiklik/büyük paket (0.x'te kırıcı = MINOR), saf refactor artırmaz. Artış + anotasyonlu tag + GitHub release (pre-release) **oturum sonundaki soruyla** yapılır; onay olmadan sürüm artışı commit'lense bile tag/release atılmaz.
+- Etiketler: `v<versiyon>-pre-alpha.N` (şimdi) → alpha kriteri tutunca `-alpha.N` → stabilde soneksiz. Etiket anı (onay sonrası): `main`'e anlamlı kod değişikliği girmiş bir iş paketi merge olduğunda (yalnız belge değişimi etiketletmez); aynı sürümde sayaç artar, kırıcı paket varsa MINOR'a geçilir. Sonek düşürme ve `1.0.0` (yalnız proto sözleşmesi + şema sürekliliği sözü verildiğinde) ayrıca sorulur.
 - DB şema sürümü ve Rune pin'i uygulama sürümünden bağımsızdır; biri artarken ötekiler artmak zorunda değildir.
 
 ## Modül Bölme Eşiği
@@ -54,7 +54,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 - Bölme sorumluluğa göre yapılır; `pub use` facade ile public yollar aynı kalır, davranış değişmez (refactor dalı + PR).
 
 ## Derleme/Test Hızı (ajan kuralları)
-- **Önce dara:** Düzenleme döngüsünde `-Fast -Package <crate>` (yalnız check); commit öncesi `-Medium` (check+test); tam kapı (`check.ps1` varsayılanı: test+clippy+drift) yalnız push/teslim öncesi. Telefonda `-Medium`/tam kapı koşulmaz; yalnız hedefli tek-crate check (bkz. CI maddesindeki ayrım).
+- **Önce dara:** Düzenleme döngüsünde `-Fast -Package <crate>` (yalnız check); commit öncesi `-Medium` (check+test); tam kapı (`check.ps1` varsayılanı: test+clippy+drift) yalnız onaylı push/teslim öncesi. Telefonda `-Medium`/tam kapı koşulmaz; yalnız hedefli tek-crate check (bkz. CI maddesindeki ayrım).
 - **Test koşucusu:** `cargo nextest run -p <crate>` varsayılan (paralel, yavaş-test raporu `.config/nextest.toml`); **doctestler nextest'te koşmaz** → `cargo test -p kumo-proto` ayrıca.
 - **CI:** Push/PR'da GitHub Actions koşar (Linux: `cargo test --workspace` + clippy + generated drift; wasm32'de `kumo-rune` check) — belge-only push'lar (`*.md`, `brain/**`, `docs/**`, `rune-docs/**`, `LICENSE`) CI'ı tetiklemez; kırmızı CI ile merge yok. Cache temizliği günlük `cache-cleanup` workflow'u ile otomatik silinir (kullanılmayan/eski snapshot'lar; `scripts/ci/prune_caches.py`). Yerel/CI ayrımı: sıcak artifact'la tek-crate check, Python script testleri ve kumod smoke'u yerelde (saniyeler); soğuk derleme, wasm32 derlemesi, release paketleri ve full doğrulama CI'da. Telefon/Termux'ta tam workspace derlemesi koşulmaz (ısıtma/pil); yerel sonuç yalnız ön elemedir, merge hükmü her durumda GitHub CI'ındır.
 - **İzleme (masaüstünde):** Editörde `bacon [check|test|clippy]` (`bacon.toml`); manuel komut beklemeden hata/test sonucu.
@@ -65,7 +65,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 - **Sistem (C paketi, uygulanmadı — kullanıcı/admin):** Defender istisnası veya Dev Drive; ayrı kayıt `brain/log/2026-12-10-derleme-hizi-arastirmasi.md`.
 
 ## Çalışma Sınırları (3-Tier Boundaries)
-- **Always do:** Oturum başında `brain/state.md` oku; sonunda `brain/state.md` güncelle, `brain/log/YYYY-MM-DD-<konu>.md` ekle ve `brain/index.md` tazele. Yeni hata/mimari dersi `brain/lessons.md` sonuna ekle. Epistemik sınırı koru; dış iddialarda birincil kaynak URL/dosya yolu ver.
+- **Always do:** Oturum başında `brain/state.md` oku; sonunda `brain/state.md` güncelle, `brain/log/YYYY-MM-DD-<konu>.md` ekle ve `scripts/brain-index.ps1` koşarak `brain/index.md` tazele (elle tablo tutma). `brain/state.md` ≤20 KB ve `brain/index.md` ≤15 KB bütçesini koru; aşılırsa eski içeriği aynı oturumda `brain/archive/` altına aynen taşı. Yeni hata/mimari dersi `brain/lessons.md` sonuna ekle. Epistemik sınırı koru; dış iddialarda birincil kaynak URL/dosya yolu ver.
 - **Ask first:** Yeni workspace crate'i veya harici bağımlılık ekleme; `brain/decisions/` altına `status: accepted` ADR yazma veya mevcut kararı supersede etme; kırıcı `kumo-proto` API değişikliği veya `AGENTS.md` kapsam genişletmesi.
 - **Never do:** `brain/decisions/` ve `brain/log/` dosyalarını geriye dönük değiştirme/silme (append-only); çalıştırılmamış testi geçti diye raporlama; `AGENTS.md`'yi şişirme — yeni kural eklerken özlülüğü koru (eskisini güncelle/sadeleştir); sert satır sınırı yok.
 
@@ -73,7 +73,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 - [ ] Değişiklik kapsam içinde tamamlandı ve tasarım/kod gerçekliği çarpıtılmadı.
 - [ ] İlgili teknik doğrulamalar çalıştırıldı (yerel: hedefli tek-crate check/test, script testleri, kumod smoke'u; hüküm: CI koşusu; belge-only ise link/`git status` kontrolü).
 - [ ] `brain/state.md` güncel durumu yansıtıyor.
-- [ ] `brain/log/YYYY-MM-DD-<konu>.md` eklendi ve `brain/index.md` güncellendi.
+- [ ] `brain/log/YYYY-MM-DD-<konu>.md` eklendi, `scripts/brain-index.ps1` koşuldu, `brain/state.md` ≤20 KB / `brain/index.md` ≤15 KB bütçesi içinde.
 
 ## Hızlı Harita
 - [README.md](README.md) · [docs/11-mvp-implementation-plan.md](docs/11-mvp-implementation-plan.md) · [brain/state.md](brain/state.md) · [brain/index.md](brain/index.md) · [brain/README.md](brain/README.md)

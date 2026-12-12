@@ -31,13 +31,15 @@ pub use timeline::markdown_el;
 use right_panel::right_panel;
 use timeline::timeline;
 
-/// Reading measure: the reading sheet is at most 600 pt wide, centered.
+/// Reading measure: the reading sheet is at most 760 pt wide, centered -
+/// the value DESIGN section 5 and design/spec.md section 2 document.
 ///
-/// 760 pt was a ~100-character line at the old 14 pt body; the typographic rule
-/// for a 15 pt sans is under ~80 characters, so the sheet narrows to 600 pt
-/// (~83 characters) and the space it gives up becomes the well that lets the
-/// sheet read as a layer instead of as a wall of colour (K2).
-pub const READING_MEASURE: f32 = 600.0;
+/// History: briefly 600 pt (typographic argument), then 760, then a wide
+/// 1080 chat-only measure (2026-12-11 user choice). The wide measure was
+/// reverted the same day at user request; chat and form surfaces share
+/// this single 760 pt measure again. Narrow windows clamp via
+/// reading_width.
+pub const READING_MEASURE: f32 = 760.0;
 // The available width is NOT derived here any more: `view()` (lib.rs) reads
 // `cx.window_size()` — shipped by the pinned Rune rev cb9bbfa
 // (runtime/cx/window.rs `Cx::window_size`, whose doc example is literally
@@ -123,15 +125,22 @@ pub fn column(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme, narrow: bool, main_
     // While the panel grip is held its width changes every frame; the layout
     // spring would trail the pointer by its response time, so it is dropped for
     // the duration of the drag and returns on release (AppState::panel_resizing).
+    // The subtree springs on mot::panel() rather than the inherited root spring
+    // so the layout travel and the panel's own move_edge entrance below ride
+    // ONE curve: on two springs the chat edge and the panel edge drift apart
+    // mid-flight (a gap/overlap wedge), which reads as judder even at a
+    // perfect frame rate. Enter and exit keep the same spring for the same
+    // reason; the usual exit-shortening would reopen the wedge on close.
     if !s.panel_resizing {
-        root = root.animate_layout();
+        root = root.animate_layout().motion(mot::panel());
     }
     root = root.child(main);
     if panel_open {
         root = root.child(
             // `mot::panel()` (0.34 s, no bounce) rather than the OPEN spring: the
             // panel on a bouncy spring overshoots its rest by 13.7 pt (gate:
-            // `overshoot` on `right-panel`).
+            // `overshoot` on `right-panel`). Same spring the chat-column root
+            // carries above, so the slide and the layout travel stay flush.
             right_panel(s, kit, theme, panel_w, false, main_width).transition(
                 Transition::move_edge(Edge::Trailing)
                     .combined(Transition::opacity())
@@ -142,10 +151,50 @@ pub fn column(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme, narrow: bool, main_
     root
 }
 
+/// Human label for a raw provider/model id ("opencode/muse-ember-1.1-free"
+/// -> "OpenCode · Muse Ember 1.1 Free"): the pill speaks the way the rival
+/// apps do, while the raw id stays in the accessible name and the menu rows
+/// keep their catalog display names first. Pure string work, unit-tested.
+fn human_model_label(model: &str) -> String {
+    fn pretty(raw: &str) -> String {
+        raw.split(['-', '_', ' '])
+            .filter(|w| !w.is_empty())
+            .map(|w| {
+                let lower = w.to_lowercase();
+                match lower.as_str() {
+                    "opencode" => "OpenCode".to_string(),
+                    "openai" => "OpenAI".to_string(),
+                    "xai" => "xAI".to_string(),
+                    "gpt" => "GPT".to_string(),
+                    "api" => "API".to_string(),
+                    _ => {
+                        let mut chars = lower.chars();
+                        match chars.next() {
+                            Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+                            None => String::new(),
+                        }
+                    }
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+    match model.split_once('/') {
+        Some((provider, rest)) if !provider.is_empty() && !rest.is_empty() => {
+            format!("{} · {}", pretty(provider), pretty(rest))
+        }
+        _ => pretty(model),
+    }
+}
+
 fn header(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_top: f32) -> El {
     let profile = s.selected_bot_profile();
     let bot_name = profile.map(|b| b.name.clone()).unwrap_or_default();
     let model = profile.map(|b| b.model.clone()).unwrap_or_default();
+    // The bot pill wears a hairline of the bot's identity colour.
+    let pill_border = profile
+        .map(|p| with_alpha(crate::bot_list::bot_identity_pair(p).0, 0.45))
+        .unwrap_or(theme.border);
 
     let mut pill = row()
         .key("header-bot-pill")
@@ -159,7 +208,7 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_top: f32)
         .radius(radius::SHEET)
         // A chip one step up from the header, not a hole in it.
         .fill(theme.raised)
-        .border(1.0, theme.border)
+        .border(1.0, pill_border)
         .center_y()
         .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
         // The pill's width is the bot name's width, and the name arrives from the
@@ -195,12 +244,16 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_top: f32)
     let model_label = if model.is_empty() {
         "Model seç".to_string()
     } else {
-        model
+        human_model_label(&model)
     };
     let model_pill = row()
         .key("header-model-pill")
         .role("button")
-        .label(format!("Model: {model_label}"))
+        .label(if model.is_empty() {
+            "Model: Model seç".to_string()
+        } else {
+            format!("Model: {model}")
+        })
         .help("Model seç")
         .help_side(Side::Bottom)
         .focusable(true)
@@ -416,6 +469,8 @@ pub fn model_menu_overlay(
                 .h(hit::SM)
                 .px(10.0)
                 .radius(radius::ROW)
+                .hover(theme.hover_fill)
+                .token_hover_motion(mot::hover(), mot::hover())
                 .border(
                     1.0,
                     if keyboard_selected {
@@ -520,18 +575,20 @@ pub fn model_menu_overlay(
                 group.is_current && current_model.as_deref() == Some(model.id.as_str());
             let keyboard_selected = flat_idx == s.header_model_selected;
             flat_idx += 1;
-            let mut line = model.id.clone();
-            if let Some(name) = &model.display_name {
-                if name != &model.id {
-                    line.push_str(&format!(" · {name}"));
-                }
-            }
+            // Display name first (the human label); the raw id rides in the
+            // row's accessible name, not in the visible line.
+            let mut line = model
+                .display_name
+                .clone()
+                .filter(|n| n != &model.id)
+                .unwrap_or_else(|| model.id.clone());
             if model.is_free {
                 line.push_str(" · ücretsiz");
             }
             line.push_str(&crate::state::model_context_suffix(model));
             line.push_str(&crate::state::model_price_suffix(model));
             line.push_str(&crate::state::model_capability_suffix(model));
+            let line_label = line.clone();
             let entry_id = group.entry_id.clone();
             let model_id = model.id.clone();
             let ink = if selected { theme.accent } else { theme.text };
@@ -539,9 +596,9 @@ pub fn model_menu_overlay(
                 .key(format!("header-model-{}-{}", group.entry_id, model.id))
                 .role("button")
                 .label(if selected {
-                    format!("{}, seçili", model.id)
+                    format!("{}, seçili", line_label)
                 } else {
-                    model.id.clone()
+                    line_label
                 })
                 .focusable(true)
                 .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
@@ -550,6 +607,8 @@ pub fn model_menu_overlay(
                 .px(10.0)
                 .gap(8.0)
                 .radius(radius::ROW)
+                .hover(theme.hover_fill)
+                .token_hover_motion(mot::hover(), mot::hover())
                 .border(
                     1.0,
                     if keyboard_selected {
@@ -579,7 +638,7 @@ pub fn model_menu_overlay(
                     .key(format!("header-model-label-{}-{}", group.entry_id, model.id))
                     .grow(1.0)
                     .min_w(0.0)
-                    .child(text(line).font(ts::MONO).color(ink).truncate()),
+                    .child(text(line).font(ts::LABEL).color(ink).truncate()),
             );
             gcol = gcol.child(row_el);
         }
@@ -689,6 +748,8 @@ pub fn model_menu_overlay(
                     .radius(radius::ROW)
                     .fill(if selected { theme.selected_fill } else { theme.inset })
                     .border(1.0, if selected { theme.accent } else { theme.border })
+                    .hover(theme.hover_fill)
+                    .token_hover_motion(mot::hover(), mot::hover())
                     .center()
                     .on_press(move |st: &mut AppState| {
                         st.header_capability_filter = pick.clone();
@@ -777,6 +838,8 @@ pub fn model_menu_overlay(
                             theme.inset
                         })
                         .border(1.0, if selected { theme.accent } else { theme.border })
+                        .hover(theme.hover_fill)
+                        .token_hover_motion(mot::hover(), mot::hover())
                         .center()
                         .on_press(move |st: &mut AppState| {
                             if default_pick {
@@ -826,11 +889,16 @@ pub fn model_menu_overlay(
 }
 
 fn status_strip(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
-    let (fill, ink) = match s.connection {
+    // Connecting stays quiet (visual refresh 2026-12-11): no filled band —
+    // the warning hue rides only in the dot, the words in secondary ink.
+    // Offline keeps a faint danger wash so the recovery actions read urgent.
+    let (fill, ink, label_ink) = match s.connection {
         ConnectionStatus::Connecting => {
-            (with_alpha(theme.warning, 0.14), theme.warning)
+            (with_alpha(theme.warning, 0.0), theme.warning, theme.text_secondary)
         }
-        ConnectionStatus::Offline => (with_alpha(theme.danger, 0.14), theme.danger),
+        ConnectionStatus::Offline => {
+            (with_alpha(theme.danger, 0.08), theme.danger, theme.text)
+        }
         ConnectionStatus::Live => return el().key("status-strip").h(0.0),
     };
     let mut out = row()
@@ -857,7 +925,7 @@ fn status_strip(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             text(s.connection.label())
                 .key("status-label")
                 .font(ts::LABEL)
-                .color(theme.text)
+                .color(label_ink)
                 // Its box takes the new words' width on `mot::travel()`: a label that
                 // overshoots its rest by a point reads as a jitter (gate:
                 // `overshoot status-strip/status-label` w 70.9 → 205.2 by 1.4 pt).

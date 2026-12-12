@@ -757,6 +757,7 @@ fn send_failed_marks_message_and_retry_clears() {
         bot_id: "bot-1".to_string(),
         role: MessageRole::User,
         text: "merhaba".to_string(),
+        segments: vec![MsgSegment::Text("merhaba".to_string())],
         streaming: false,
         turn_id: None,
         tools: Vec::new(),
@@ -813,6 +814,7 @@ fn push_test_msg(s: &mut AppState, bot_id: &str, streaming: bool) {
         bot_id: bot_id.to_string(),
         role: MessageRole::Assistant,
         text: "x".to_string(),
+        segments: vec![MsgSegment::Text("x".to_string())],
         streaming,
         turn_id: None,
         tools: Vec::new(),
@@ -913,6 +915,70 @@ fn tick_reduced_flag_reaches_live_avatar() {
 }
 
 #[test]
+fn avatar_motion_defaults_on_and_toggle_flips_off_flag() {
+    let mut s = avatar_test_state();
+    assert!(s.avatar_motion_enabled, "avatar motion defaults on");
+    s.toggle_avatar_motion();
+    assert!(!s.avatar_motion_enabled);
+    assert!(
+        s.avatar_motion_off(),
+        "switch-off stops motion regardless of the OS pref"
+    );
+    s.toggle_avatar_motion();
+    assert!(s.avatar_motion_enabled);
+}
+
+#[test]
+fn avatar_motion_pref_json_roundtrip() {
+    use super::core::{avatar_motion_pref_value, parse_avatar_motion_pref};
+    for enabled in [true, false] {
+        let raw = avatar_motion_pref_value(enabled).to_string();
+        assert_eq!(parse_avatar_motion_pref(&raw), Some(enabled));
+    }
+    // Missing/garbled bodies parse to None, which keeps the default (on).
+    assert_eq!(parse_avatar_motion_pref("{}"), None);
+    assert_eq!(parse_avatar_motion_pref("not json"), None);
+    assert_eq!(
+        parse_avatar_motion_pref("{\"avatar_motion_enabled\":\"x\"}"),
+        None
+    );
+}
+
+#[test]
+fn avatar_motion_off_rests_tick_pose_even_when_hovered() {
+    let mut s = avatar_test_state();
+    // Hover the selected bot-1 with the pointer inside its slot.
+    s.avatar_boxes
+        .insert("bot-1".to_string(), (100.0, 100.0, 52.0, 52.0));
+    s.avatar_hover_bot = Some("bot-1".to_string());
+    s.pointer_window = Some((150.0, 126.0));
+    for i in 0..=20 {
+        s.tick_live_avatars(40.0 + f64::from(i) * 0.05);
+    }
+    let live_pose = s.live_poses["bot-1"];
+    assert!(
+        live_pose.gaze_x > 0.15,
+        "hover follows the pointer while on: {}",
+        live_pose.gaze_x
+    );
+    // Toggle off through the same setter the Settings switch calls.
+    s.set_avatar_motion_enabled(false);
+    assert!(s.avatar_motion_off());
+    for i in 1..=10 {
+        s.tick_live_avatars(41.0 + f64::from(i) * 0.05);
+    }
+    assert!(
+        s.live_avatars["bot-1"].reduced_motion,
+        "combined flag reaches the live avatar"
+    );
+    let pose = s.live_poses["bot-1"];
+    assert_eq!(pose.gaze_x, 0.0, "no gaze while off");
+    assert_eq!(pose.gaze_y, 0.0, "no gaze while off");
+    assert_eq!(pose.blink, 0.0, "no blink while off");
+    assert_eq!(pose.lift, 0.0, "no breath/pop lift while off");
+}
+
+#[test]
 fn tick_covers_busy_and_approval_bots() {
     let mut s = avatar_test_state();
     s.busy_bot = Some("bot-2".to_string());
@@ -930,16 +996,16 @@ fn tick_covers_busy_and_approval_bots() {
 fn hovered_idle_bot_ticks_and_follows_pointer() {
     let mut s = avatar_test_state();
     // bot-2 idle, not selected/busy: only the hover wakes it.
-    s.avatar_boxes.insert("bot-2".to_string(), (100.0, 100.0, 32.0, 32.0));
+    s.avatar_boxes.insert("bot-2".to_string(), (100.0, 100.0, 52.0, 52.0));
     s.avatar_hover_bot = Some("bot-2".to_string());
-    s.pointer_window = Some((190.0, 116.0));
+    s.pointer_window = Some((150.0, 126.0));
     s.tick_live_avatars(40.0);
     assert!(s.live_poses.contains_key("bot-2"), "hovered idle bot ticked");
     for i in 1..=20 {
         s.tick_live_avatars(40.0 + f64::from(i) * 0.05);
     }
     let pose = s.live_poses["bot-2"];
-    assert!(pose.gaze_x > 0.25, "gaze follows pointer right: {}", pose.gaze_x);
+    assert!(pose.gaze_x > 0.15, "gaze follows pointer right: {}", pose.gaze_x);
     assert!(
         pose.gaze_y.abs() < 0.35,
         "pointer level with the eyes: {}",
@@ -950,9 +1016,9 @@ fn hovered_idle_bot_ticks_and_follows_pointer() {
 #[test]
 fn pointer_leaving_reach_clears_hover_and_eases_back() {
     let mut s = avatar_test_state();
-    s.avatar_boxes.insert("bot-2".to_string(), (100.0, 100.0, 32.0, 32.0));
+    s.avatar_boxes.insert("bot-2".to_string(), (100.0, 100.0, 52.0, 52.0));
     s.avatar_hover_bot = Some("bot-2".to_string());
-    s.pointer_window = Some((190.0, 116.0));
+    s.pointer_window = Some((150.0, 126.0));
     for i in 0..=20 {
         s.tick_live_avatars(40.0 + f64::from(i) * 0.05);
     }
@@ -977,6 +1043,55 @@ fn idle_unhovered_bot_rests_still() {
     assert_eq!(pose.gaze_x, 0.0, "no wandering gaze while unhovered");
     assert_eq!(pose.blink, 0.0, "no blink at rest");
     assert_eq!(pose.lift, 0.0, "no breath lift at rest");
+}
+
+#[test]
+fn appearance_tab_selected_bot_follows_pointer() {
+    let mut s = avatar_test_state();
+    s.appearance_bot_id = Some("bot-1".to_string());
+    s.avatar_boxes.insert("bot-1".to_string(), (100.0, 100.0, 104.0, 104.0));
+    s.pointer_window = Some((200.0, 148.0));
+    for i in 0..=20 {
+        s.tick_live_avatars(40.0 + f64::from(i) * 0.05);
+    }
+    let pose = s.live_poses["bot-1"];
+    assert!(pose.gaze_x > 0.2, "appearance preview gazes at pointer: {}", pose.gaze_x);
+    assert!(!s.live_avatars["bot-1"].idle_rest, "preview bot never rests in its tab");
+}
+
+#[test]
+fn composer_draft_parks_per_bot() {
+    let mut s = AppState::new();
+    s.select_bot("bot-1");
+    s.draft.text = "birinci bot taslağı".to_string();
+    s.select_bot("bot-2");
+    assert!(s.draft.text.is_empty(), "bot-2 starts with its own empty draft");
+    s.draft.text = "ikinci bot taslağı".to_string();
+    s.select_bot("bot-1");
+    assert_eq!(s.draft.text, "birinci bot taslağı", "bot-1 draft restored");
+    s.select_bot("bot-2");
+    assert_eq!(s.draft.text, "ikinci bot taslağı", "bot-2 draft restored");
+    // Re-selecting the same bot keeps the live draft untouched.
+    s.select_bot("bot-2");
+    assert_eq!(s.draft.text, "ikinci bot taslağı");
+    // Clearing bot-2 drops its draft everywhere; bot-1 keeps its own.
+    s.clear_chat("bot-2");
+    assert!(s.draft.text.is_empty(), "selected bot draft cleared with its chat");
+    s.select_bot("bot-1");
+    assert_eq!(s.draft.text, "birinci bot taslağı", "other bot draft survives");
+}
+
+#[test]
+fn select_bot_stamps_avatar_pop() {
+    let mut s = avatar_test_state();
+    s.last_poll_secs = 40.0;
+    s.select_bot("bot-2");
+    s.tick_live_avatars(40.1);
+    let pose = s.live_poses["bot-2"];
+    assert!(pose.lift > 0.3, "selection pop lifts: {}", pose.lift);
+    s.tick_live_avatars(40.7);
+    let pose = s.live_poses["bot-2"];
+    assert_eq!(pose.lift, 0.0, "pop expires into idle rest");
 }
 
 #[test]
@@ -1022,6 +1137,34 @@ fn pose_changed_epsilon_covers_new_fields() {
     assert!(pose_changed(&a, &d));
 }
 
+/// Sub-EPS drift must accumulate against the presented (committed) pose,
+/// not against last poll's stored pose: storing every poll swallowed
+/// slow spring tails frame-to-frame and froze them until an unrelated
+/// commit jumped the accumulated motion in one frame.
+#[test]
+fn slow_pose_drift_commits_against_presented_frame() {
+    let mut s = avatar_test_state();
+    s.busy_bot = Some("bot-1".to_string());
+    // Thinking bot: gaze and squint are slow sines; settle the blend.
+    for i in 0..=40 {
+        s.tick_live_avatars(40.0 + f64::from(i) * 0.05);
+    }
+    let committed = s.live_poses["bot-1"];
+    assert_eq!(committed.blink, 0.0, "window must start blink-free");
+    let mut first_commit = None;
+    for i in 1..=200 {
+        if s.tick_live_avatars(42.0 + f64::from(i) * 0.001) {
+            first_commit = Some(i);
+            break;
+        }
+    }
+    let i = first_commit.expect("drift accumulates past EPS within 0.2 s");
+    assert!(i >= 2, "first sub-EPS polls must not commit: tick {i}");
+    let presented = s.live_poses["bot-1"];
+    assert!(pose_changed(&committed, &presented), "presented pose actually moved");
+    assert_eq!(presented.blink, 0.0, "no blink inside the window");
+}
+
 #[test]
 fn bot_create_submit_requires_name_and_model() {
     let mut s = avatar_test_state();
@@ -1049,6 +1192,122 @@ fn bot_create_submit_validates_base_url_and_guards_double_submit() {
     assert!(s.submit_bot_create());
     assert!(s.bot_create.submitting);
     assert!(!s.submit_bot_create(), "second submit while in flight is a no-op");
+}
+
+#[test]
+fn deterministic_appearance_is_stable_for_same_name() {
+    use crate::state::bot_create::deterministic_appearance;
+    assert_eq!(deterministic_appearance("Alpha"), deterministic_appearance("Alpha"));
+    assert_eq!(deterministic_appearance("  Alpha  "), deterministic_appearance("Alpha"));
+    // Empty (or whitespace-only) names hash stably too: the same
+    // fallback pick every time, never a panic or a random body.
+    assert_eq!(deterministic_appearance(""), deterministic_appearance(""));
+    assert_eq!(deterministic_appearance("   "), deterministic_appearance(""));
+}
+
+#[test]
+fn deterministic_appearance_varies_body_and_stays_in_catalog() {
+    use crate::state::bot_create::deterministic_appearance;
+    use std::collections::HashSet;
+    let names = ["Alpha", "Beta", "Gamma", "Delta", "Nova", "Atlas", "Lyra", "Orion"];
+    let bodies: HashSet<&str> = names.iter().map(|n| deterministic_appearance(n).0).collect();
+    assert!(bodies.len() >= 3, "expected varied bodies over 8 names, got {bodies:?}");
+    for name in names.iter().chain([""].iter()) {
+        let (body, hue) = deterministic_appearance(name);
+        assert!(kumo_proto::APPEARANCE_BODY_IDS.contains(&body), "{body} not in catalog");
+        if let Some(h) = hue {
+            assert!(kumo_proto::APPEARANCE_HUE_PRESETS.contains(&h), "hue {h} not a preset");
+        }
+    }
+}
+
+#[test]
+fn deterministic_appearance_uses_token_palette_slots() {
+    use crate::state::bot_create::deterministic_appearance;
+    // hash(name) % 6 over blue, purple, pink, orange, green, graphite
+    // (design/tokens.md avatar-bot-color-index), nearest preset hues.
+    assert_eq!(deterministic_appearance("Orion").1, Some(255), "blue slot");
+    assert_eq!(deterministic_appearance("Nova").1, Some(290), "purple slot");
+    assert_eq!(deterministic_appearance("Atlas").1, Some(320), "pink slot");
+    assert_eq!(deterministic_appearance("Alpha").1, Some(55), "orange slot");
+    assert_eq!(deterministic_appearance("Gamma").1, Some(145), "green slot");
+    assert_eq!(deterministic_appearance("Beta").1, None, "graphite slot has no hue");
+}
+
+#[test]
+fn apply_deterministic_appearance_fills_only_unset_fields() {
+    use crate::state::bot_create::apply_deterministic_appearance;
+    // Neither field set: both filled (Alpha -> chat / orange 55).
+    let mut a = BotAppearance::default();
+    apply_deterministic_appearance("Alpha", &mut a);
+    assert_eq!(a.body_id, "chat");
+    assert_eq!(a.hue, Some(55));
+    // Re-running on a filled appearance changes nothing.
+    let once = a.clone();
+    apply_deterministic_appearance("Alpha", &mut a);
+    assert_eq!(a, once);
+    // Explicit body + hue are never overwritten.
+    let mut a = BotAppearance {
+        body_id: "cat".to_string(),
+        hue: Some(205),
+        ..BotAppearance::default()
+    };
+    apply_deterministic_appearance("Alpha", &mut a);
+    assert_eq!(a.body_id, "cat");
+    assert_eq!(a.hue, Some(205));
+    // Explicit body only: body kept, hue filled.
+    let mut a = BotAppearance { body_id: "cat".to_string(), ..BotAppearance::default() };
+    apply_deterministic_appearance("Alpha", &mut a);
+    assert_eq!(a.body_id, "cat");
+    assert_eq!(a.hue, Some(55));
+    // Explicit hue only: hue kept, body filled.
+    let mut a = BotAppearance { hue: Some(205), ..BotAppearance::default() };
+    apply_deterministic_appearance("Alpha", &mut a);
+    assert_eq!(a.body_id, "chat");
+    assert_eq!(a.hue, Some(205));
+    // Explicit custom color: kept, and no hue is layered under it.
+    let mut a = BotAppearance {
+        custom_color: Some("#112233".to_string()),
+        ..BotAppearance::default()
+    };
+    apply_deterministic_appearance("Alpha", &mut a);
+    assert_eq!(a.body_id, "chat");
+    assert_eq!(a.hue, None);
+    assert_eq!(a.custom_color.as_deref(), Some("#112233"));
+    // Graphite slot (Beta -> rocket): the gray rides custom_color.
+    let mut a = BotAppearance::default();
+    apply_deterministic_appearance("Beta", &mut a);
+    assert_eq!(a.body_id, "rocket");
+    assert_eq!(a.hue, None);
+    assert_eq!(a.custom_color.as_deref(), Some("#7a7a7a"));
+}
+
+#[test]
+fn bot_create_submit_assigns_deterministic_appearance_to_profile() {
+    let mut s = avatar_test_state();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    s.cmd_tx = Some(tx);
+    s.open_bot_create();
+    s.bot_create_text("name", "Alpha".to_string());
+    s.bot_create_text("model", "gpt-4o-mini".to_string());
+    assert!(s.submit_bot_create());
+    let cmd = rx.try_recv().expect("create command sent to worker");
+    let UiCommand::CreateBot { request } = cmd else {
+        panic!("expected a CreateBot command");
+    };
+    assert_eq!(request.name, "Alpha");
+    let appearance = request.appearance.clone().expect("appearance assigned at submit");
+    assert_eq!(appearance.body_id, "chat");
+    assert_eq!(appearance.hue, Some(55));
+    // The profile the server echoes back (store persists
+    // req.appearance into BotProfile.appearance) keeps the pick.
+    let mut profile = demo_bot("bot-new", &request.name, false);
+    profile.appearance = appearance;
+    s.bot_create_succeeded(profile);
+    let stored = s.selected_bot_profile().expect("new bot selected");
+    assert_eq!(stored.id, "bot-new");
+    assert_eq!(stored.appearance.body_id, "chat");
+    assert_eq!(stored.appearance.hue, Some(55));
 }
 
 #[test]
@@ -1186,4 +1445,62 @@ fn provider_vault_save_keeps_input_until_success_and_open_masks() {
     s.provider_token_visible = true;
     s.open_provider_token_input("openai-compat");
     assert!(!s.provider_token_visible);
+}
+
+/// Live event order is recorded as segments: two thought fragments
+/// separated by a tool call (or by text) must NOT fold into the first
+/// thinking segment (the old rev().find(name == "thought") merge), while
+/// consecutive fragments still fold, text deltas fold into one Text
+/// segment, and the compat text/tools summaries stay in sync.
+#[test]
+fn thought_fragments_split_by_tool_or_text_stay_separate_segments() {
+    let mut s = AppState::new();
+    s.selected_bot = Some("bot-1".to_string());
+    s.apply_tool_start("bot-1", "turn-1", "thought", "{\"summary\":\"bir\"}");
+    s.apply_tool_start("bot-1", "turn-1", "read", "dosya.txt");
+    s.apply_tool_start("bot-1", "turn-1", "thought", "{\"summary\":\"iki\"}");
+    s.apply_text_delta("bot-1", "turn-1", "Mer");
+    s.apply_text_delta("bot-1", "turn-1", "haba");
+    s.apply_tool_start("bot-1", "turn-1", "thought", "{\"summary\":\"üç\"}");
+
+    let m = s.messages.last().expect("streaming message");
+    assert_eq!(m.segments.len(), 5);
+    assert_eq!(m.segments[0], MsgSegment::Thinking("bir".to_string()));
+    assert!(matches!(&m.segments[1], MsgSegment::Tool(t) if t.name == "read"));
+    assert_eq!(m.segments[2], MsgSegment::Thinking("iki".to_string()));
+    assert_eq!(m.segments[3], MsgSegment::Text("Merhaba".to_string()));
+    assert_eq!(m.segments[4], MsgSegment::Thinking("üç".to_string()));
+    assert_eq!(m.text, "Merhaba");
+    assert_eq!(
+        m.tools.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(),
+        vec!["thought", "read", "thought", "thought"]
+    );
+
+    // A further fragment folds into the trailing Thinking segment only.
+    s.apply_tool_start("bot-1", "turn-1", "thought", "{\"summary\":\"dört\"}");
+    let m = s.messages.last().expect("streaming message");
+    assert_eq!(m.segments.len(), 5);
+    assert_eq!(m.segments[4], MsgSegment::Thinking("üç dört".to_string()));
+
+    // The read result completes its segment in place.
+    s.apply_tool_result("bot-1", "turn-1", "read", "içerik", false);
+    let m = s.messages.last().expect("streaming message");
+    assert!(
+        matches!(&m.segments[1], MsgSegment::Tool(t) if t.done && t.output == "içerik"),
+        "tool segment was not completed in place: {:?}",
+        m.segments[1]
+    );
+
+    // Final text identical to what streamed changes nothing; an extended
+    // final text appends only the suffix (as a trailing Text segment,
+    // since thinking is the trailing segment here).
+    s.apply_turn_completed("bot-1", "turn-1", "Merhaba", None, None);
+    let m = s.messages.last().expect("streaming message");
+    assert_eq!(m.segments.len(), 5);
+    assert_eq!(m.text, "Merhaba");
+    s.apply_turn_completed("bot-1", "turn-1", "Merhaba!", None, None);
+    let m = s.messages.last().expect("streaming message");
+    assert_eq!(m.text, "Merhaba!");
+    assert_eq!(m.segments.len(), 6);
+    assert_eq!(m.segments[5], MsgSegment::Text("!".to_string()));
 }

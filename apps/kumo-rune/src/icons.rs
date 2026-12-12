@@ -14,7 +14,7 @@ pub static CHAT: Icon = Icon { name: "comment", view: 16.0, body: r#"<path d="M1
 pub static PROVIDERS: Icon = Icon { name: "providers", view: 16.0, body: r#"<path d="M13.5 4.5V2.5H11.5M13.5 4.5H15.5M13.5 4.5V8M13.5 8H15.5M13.5 8V8.5V11.5M13.5 11.5V13.5H11.5M13.5 11.5H15.5M2.5 8H0.5M2.5 8V4.5M2.5 8V11.5M2.5 4.5V2.5H4.5M2.5 4.5H0.5M2.5 11.5V13.5H4.5M2.5 11.5H0.5M4.5 13.5V15.5M4.5 13.5H8M8 13.5V15.5M8 13.5H11.5M11.5 13.5V15.5M11.5 2.5V0.5M11.5 2.5H8M8 2.5V0.5M8 2.5H4.5M4.5 2.5V0.5M5.5 10.5V5.5H10.5V10.5H5.5Z" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>"# };
 /// `window-analytics` — usage chart (Kullanım tab).
 pub static USAGE: Icon = Icon { name: "window-analytics", view: 16.0, body: r#"<path d="M6.5 2.5H1.5V13.5H14.5V10.5M9.5 2.5H14.5V7.5H9.5V2.5Z" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>"# };
-/// `shield` — approval check-shield (Onaylar tab).
+/// `shield` — approval check-shield (composer Ask segment).
 pub static APPROVALS: Icon = Icon { name: "shield", view: 20.0, body: r#"<path d="M7.49935 9.3737L9.16602 11.0404L12.4994 7.70703M9.99935 2.08203L17.0827 4.3737V9.92565C17.0827 14.0694 13.3327 16.2487 9.99935 18.047C6.66602 16.2487 2.91602 14.0694 2.91602 9.92565V4.3737L9.99935 2.08203Z" stroke="currentColor" stroke-linecap="square"/>"# };
 /// `extensions` — plugin window (Eklentiler tab).
 pub static PLUGINS: Icon = Icon { name: "extensions", view: 16.0, body: r#"<path d="M1.5 2.5V13.5H14.5V2.5H1.5Z" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/><path d="M4.5 6.5V9.5M8 6.5V9.5M11.5 6.5V9.5" stroke-linecap="round" stroke="currentColor"/>"# };
@@ -33,6 +33,15 @@ pub static CHEVRON_DOWN: Icon = Icon { name: "chevron-down", view: 16.0, body: r
 /// `check` — header model menu selection mark. Authored locally (16 grid,
 /// same stroke language as `chevron-down`).
 pub static CHECK: Icon = Icon { name: "check", view: 16.0, body: r#"<path d="M3 8.5L6.5 12L13 4.5" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>"# };
+/// `refresh-cw` — bot list reload. Authored locally (16 grid, feather
+/// refresh-cw geometry rescaled into the 2.5..13.5 drawing box).
+pub static REFRESH: Icon = Icon { name: "refresh-cw", view: 16.0, body: r#"<path d="M13.5 4V7H10.5M12.3 9.5A4.5 4.5 0 1 1 11.2 4.8L13.5 7" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>"# };
+/// `arrow-up` — composer send. Authored locally (16 grid, same stroke
+/// language as `plus`).
+pub static ARROW_UP: Icon = Icon { name: "arrow-up", view: 16.0, body: r#"<path d="M8 13.5V2.5M3 7.5L8 2.5L13 7.5" stroke-linecap="round" stroke-linejoin="round" stroke="currentColor"/>"# };
+/// `stop` — composer stop while a turn runs. Authored locally (filled
+/// square on the 16 grid).
+pub static STOP: Icon = Icon { name: "stop", view: 16.0, body: r#"<path d="M3.5 3.5H12.5V12.5H3.5Z" fill="currentColor"/>"# };
 /// `magnifying-glass` — bot search (design/spec.md section 3.2).
 pub static MAGNIFYING_GLASS: Icon = Icon { name: "magnifying-glass", view: 16.0, body: r#"<path d="M11.5 7C11.5 9.48528 9.48528 11.5 7 11.5C4.51472 11.5 2.5 9.48528 2.5 7C2.5 4.51472 4.51472 2.5 7 2.5C9.48528 2.5 11.5 4.51472 11.5 7Z" stroke="currentColor"/><path d="M13.5 13.5L10.5 10.5" stroke-linecap="round" stroke="currentColor"/>"# };
 // --- docs/15 Faz 3: provider tiles + segment icons ---
@@ -68,5 +77,7 @@ pub static SUN: Icon = Icon { name: "sun", view: 24.0, body: r#"<circle cx="12" 
 /// `moon` — theme segment: Koyu. Authored locally (simple geometry, 24 grid).
 pub static MOON: Icon = Icon { name: "moon", view: 24.0, body: r#"<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"# };
 /// `zap` — composer segment: Auto. Authored locally (bolt silhouette, 24 grid).
+pub static CROWN: Icon = Icon { name: "crown", view: 16.0, body: r#"<path d="M2.8 13.2L3.6 6l2.8 3L8 4.2l1.6 4.8 2.8-3 .8 7.2z" fill="currentColor"/>"# };
+pub static STAR: Icon = Icon { name: "star", view: 16.0, body: r#"<path d="M8 1.6l1.9 4 4.4.6-3.2 3.1.7 4.4L8 11.8l-3.8 2-.7-4.4-3.2-3.1 4.4-.6z" fill="currentColor"/>"# };
 pub static ZAP: Icon = Icon { name: "zap", view: 24.0, body: r#"<path d="M13 2 4.5 13.5H11L9.5 22 19 10h-6.5L13 2Z" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>"# };
 

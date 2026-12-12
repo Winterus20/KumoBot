@@ -1,0 +1,874 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+
+use kumo_proto::{ApprovalKind, ApprovalStatus};
+use serde_json::{json, Map, Value};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
+use tokio::sync::Notify;
+use tracing::debug;
+
+use crate::ExternalAgentEvent;
+
+use super::command::{build_os_command, normalize_absolute_cwd};
+use super::permission::AcpPermissionContext;
+use super::transport::{EventSink, ACP_APPROVAL_TIMEOUT};
+
+// Reverse (agent-to-client) method handlers: fs/*, terminal/*, elicitation/create.
+// Every handler runs on its own spawned task; the transport reader never blocks on us.
+
+pub(super) const MAX_READ_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const DEFAULT_TERMINAL_OUTPUT_LIMIT: usize = 1024 * 1024;
+pub(super) const MAX_TERMINAL_OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
+
+const JSONRPC_INVALID_PARAMS: i64 = -32602;
+const JSONRPC_INTERNAL_ERROR: i64 = -32603;
+const JSONRPC_PERMISSION_DENIED: i64 = -32001;
+
+static NEXT_TERMINAL_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Error returned to the agent as a JSON-RPC error object.
+#[derive(Debug, Clone)]
+pub(super) struct ReverseError {
+    pub(super) code: i64,
+    pub(super) message: String,
+    pub(super) data: Option<Value>,
+}
+
+impl ReverseError {
+    pub(super) fn invalid_params(message: impl Into<String>) -> Self {
+        Self {
+            code: JSONRPC_INVALID_PARAMS,
+            message: message.into(),
+            data: None,
+        }
+    }
+    pub(super) fn internal(message: impl Into<String>) -> Self {
+        Self {
+            code: JSONRPC_INTERNAL_ERROR,
+            message: message.into(),
+            data: None,
+        }
+    }
+    pub(super) fn permission_denied() -> Self {
+        Self {
+            code: JSONRPC_PERMISSION_DENIED,
+            message: "permission denied".to_string(),
+            data: None,
+        }
+    }
+}
+
+type TerminalRegistry = Arc<StdMutex<HashMap<String, Arc<TerminalEntry>>>>;
+
+/// Shared context for reverse handlers. workspace_root is the confinement
+/// root for fs and terminal cwd checks; permission is only an approval gate.
+#[derive(Clone)]
+pub(super) struct ReverseContext {
+    permission: Option<AcpPermissionContext>,
+    workspace_root: PathBuf,
+    event_tx: EventSink,
+    terminals: TerminalRegistry,
+}
+
+impl ReverseContext {
+    pub(super) fn new(
+        permission: Option<AcpPermissionContext>,
+        workspace_root: PathBuf,
+        event_tx: EventSink,
+    ) -> Self {
+        Self {
+            permission,
+            workspace_root: normalize_absolute_cwd(&workspace_root),
+            event_tx,
+            terminals: Arc::new(StdMutex::new(HashMap::new())),
+        }
+    }
+
+    pub(super) fn event_tx(&self) -> Option<tokio::sync::mpsc::Sender<ExternalAgentEvent>> {
+        super::transport::current_event_sink(&self.event_tx)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct TerminalExit {
+    exit_code: Option<i32>,
+    signal: Option<String>,
+}
+
+struct TerminalEntry {
+    child: Arc<StdMutex<Option<tokio::process::Child>>>,
+    output: Arc<StdMutex<Vec<u8>>>,
+    truncated: Arc<AtomicBool>,
+    exit_status: Arc<StdMutex<Option<TerminalExit>>>,
+}
+
+impl TerminalEntry {
+    fn exit_json(&self) -> Option<Value> {
+        let info = self.exit_status.lock().ok().and_then(|g| g.clone());
+        info.map(|e| json!({ "exitCode": e.exit_code, "signal": e.signal }))
+    }
+}
+
+pub(super) fn is_reverse_method(method: &str) -> bool {
+    matches!(
+        method,
+        "elicitation/create"
+            | "fs/read_text_file"
+            | "fs/write_text_file"
+            | "terminal/create"
+            | "terminal/output"
+            | "terminal/wait_for_exit"
+            | "terminal/kill"
+            | "terminal/release"
+    )
+}
+
+/// Dispatch one reverse request. cancel_notify lets pending approvals unwind
+/// when the ACP client is cancelled or dropped.
+pub(super) async fn handle_reverse_request(
+    ctx: &ReverseContext,
+    method: &str,
+    params: Value,
+    cancel_notify: &Notify,
+) -> Result<Value, ReverseError> {
+    match method {
+        "fs/read_text_file" => fs_read_text_file(ctx, &params).await,
+        "fs/write_text_file" => fs_write_text_file(ctx, &params, cancel_notify).await,
+        "terminal/create" => terminal_create(ctx, &params, cancel_notify).await,
+        "terminal/output" => terminal_output(ctx, &params),
+        "terminal/wait_for_exit" => terminal_wait_for_exit(ctx, &params).await,
+        "terminal/kill" => terminal_kill(ctx, &params),
+        "terminal/release" => terminal_release(ctx, &params),
+        "elicitation/create" => elicitation_create(ctx, &params, cancel_notify).await,
+        other => Err(ReverseError::invalid_params(format!(
+            "unsupported reverse method: {other}"
+        ))),
+    }
+}
+
+async fn request_approval(
+    ctx: &ReverseContext,
+    cancel_notify: &Notify,
+    kind: ApprovalKind,
+    summary: String,
+    payload: Value,
+) -> ApprovalStatus {
+    if let Some(tx) = ctx.event_tx() {
+        let _ = tx
+            .send(ExternalAgentEvent::ApprovalNeeded {
+                summary: summary.clone(),
+                payload: payload.clone(),
+            })
+            .await;
+    }
+    let Some(perm) = &ctx.permission else {
+        return ApprovalStatus::Denied;
+    };
+    let timeout = if perm.timeout.is_zero() {
+        ACP_APPROVAL_TIMEOUT
+    } else {
+        perm.timeout
+    };
+    perm.approval_gate
+        .request_and_wait(
+            Some(perm.bot_id.clone()),
+            kind,
+            summary,
+            payload,
+            timeout,
+            Some(cancel_notify),
+        )
+        .await
+        .unwrap_or(ApprovalStatus::Denied)
+}
+
+fn require_approved(status: ApprovalStatus) -> Result<(), ReverseError> {
+    if status == ApprovalStatus::Approved {
+        Ok(())
+    } else {
+        Err(ReverseError::permission_denied())
+    }
+}
+
+fn required_str(params: &Value, field: &str) -> Result<String, ReverseError> {
+    params
+        .get(field)
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            ReverseError::invalid_params(format!("missing or invalid string field: {field}"))
+        })
+}
+
+// ---- Workspace confinement ----
+
+/// Resolve an existing path and require it to stay inside root after
+/// canonicalization, so symlink escapes are rejected.
+pub(super) fn confine_existing(root: &Path, requested: &Path) -> Result<PathBuf, ReverseError> {
+    if !requested.is_absolute() {
+        return Err(ReverseError::invalid_params(format!(
+            "path must be absolute: {}",
+            requested.display()
+        )));
+    }
+    let root_c = normalize_absolute_cwd(root);
+    let target_c = std::fs::canonicalize(requested)
+        .map(|p| normalize_absolute_cwd(&p))
+        .map_err(|e| {
+            ReverseError::invalid_params(format!(
+                "path is not accessible: {} ({e})",
+                requested.display()
+            ))
+        })?;
+    if target_c.strip_prefix(&root_c).is_ok() {
+        Ok(target_c)
+    } else {
+        Err(ReverseError::invalid_params(format!(
+            "path is outside the workspace root: {}",
+            requested.display()
+        )))
+    }
+}
+
+/// Resolve a (possibly not yet existing) write target inside root.
+/// The longest existing ancestor is canonicalized and checked, then the
+/// remaining suffix is joined with ParentDir components clamped so the
+/// result can never climb above that ancestor.
+pub(super) fn confine_for_write(root: &Path, requested: &Path) -> Result<PathBuf, ReverseError> {
+    if !requested.is_absolute() {
+        return Err(ReverseError::invalid_params(format!(
+            "path must be absolute: {}",
+            requested.display()
+        )));
+    }
+    let root_c = normalize_absolute_cwd(root);
+    let mut ancestor = requested.to_path_buf();
+    while !ancestor.exists() {
+        match ancestor.parent() {
+            Some(parent) => ancestor = parent.to_path_buf(),
+            None => {
+                return Err(ReverseError::invalid_params(
+                    "path has no existing ancestor",
+                ))
+            }
+        }
+    }
+    let ancestor_c = std::fs::canonicalize(&ancestor)
+        .map(|p| normalize_absolute_cwd(&p))
+        .map_err(|e| {
+            ReverseError::invalid_params(format!(
+                "path is not accessible: {} ({e})",
+                requested.display()
+            ))
+        })?;
+    if ancestor_c.strip_prefix(&root_c).is_err() {
+        return Err(ReverseError::invalid_params(format!(
+            "path is outside the workspace root: {}",
+            requested.display()
+        )));
+    }
+    let suffix = requested.strip_prefix(&ancestor).unwrap_or(Path::new(""));
+    let mut target = ancestor_c.clone();
+    for component in suffix.components() {
+        use std::path::Component;
+        match component {
+            Component::Normal(part) => target.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if target == ancestor_c || !target.pop() {
+                    return Err(ReverseError::invalid_params(
+                        "path escapes the workspace root",
+                    ));
+                }
+            }
+            _ => {
+                return Err(ReverseError::invalid_params(
+                    "path contains a non-filesystem component",
+                ))
+            }
+        }
+    }
+    Ok(target)
+}
+
+// ---- fs/read_text_file and fs/write_text_file ----
+
+fn take_char_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+async fn fs_read_text_file(ctx: &ReverseContext, params: &Value) -> Result<Value, ReverseError> {
+    let path = PathBuf::from(required_str(params, "path")?);
+    let target = confine_existing(&ctx.workspace_root, &path)?;
+    let start_line = params
+        .get("line")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(1)
+        .max(1);
+    let line_limit = params.get("limit").and_then(|v| v.as_u64());
+    let file = tokio::fs::File::open(&target)
+        .await
+        .map_err(|e| ReverseError::internal(format!("failed to open {}: {e}", target.display())))?;
+    let mut reader = BufReader::new(file);
+    let mut content = String::new();
+    let mut line_no: u64 = 0;
+    let mut collected: u64 = 0;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).await.map_err(|e| {
+            ReverseError::internal(format!("failed to read {}: {e}", target.display()))
+        })?;
+        if n == 0 {
+            break;
+        }
+        line_no += 1;
+        if line_no < start_line {
+            continue;
+        }
+        if content.len() >= MAX_READ_BYTES {
+            break;
+        }
+        content.push_str(take_char_prefix(&line, MAX_READ_BYTES - content.len()));
+        collected += 1;
+        if let Some(limit) = line_limit {
+            if collected >= limit {
+                break;
+            }
+        }
+    }
+    Ok(json!({ "content": content }))
+}
+
+async fn fs_write_text_file(
+    ctx: &ReverseContext,
+    params: &Value,
+    cancel_notify: &Notify,
+) -> Result<Value, ReverseError> {
+    let path = PathBuf::from(required_str(params, "path")?);
+    let content = required_str(params, "content")?;
+    let target = confine_for_write(&ctx.workspace_root, &path)?;
+    let summary = format!("Write text file: {}", target.display());
+    let status = request_approval(
+        ctx,
+        cancel_notify,
+        ApprovalKind::FsWrite,
+        summary,
+        params.clone(),
+    )
+    .await;
+    require_approved(status)?;
+    if let Some(parent) = target.parent() {
+        tokio::fs::create_dir_all(parent).await.map_err(|e| {
+            ReverseError::internal(format!(
+                "failed to create parent directory {}: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    // Re-resolve after directory creation and approval wait, then write.
+    let target = confine_for_write(&ctx.workspace_root, &target)?;
+    tokio::fs::write(&target, content).await.map_err(|e| {
+        ReverseError::internal(format!("failed to write {}: {e}", target.display()))
+    })?;
+    Ok(json!({}))
+}
+
+// ---- terminal/* ----
+
+fn parse_terminal_env(params: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    match params.get("env") {
+        Some(Value::Array(items)) => {
+            for item in items {
+                let name = item.get("name").and_then(|v| v.as_str());
+                let value = item.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(name) = name {
+                    out.push((name.to_string(), value.to_string()));
+                }
+            }
+        }
+        Some(Value::Object(map)) => {
+            for (name, value) in map {
+                if let Some(value) = value.as_str() {
+                    out.push((name.clone(), value.to_string()));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+fn append_output(
+    output: &Arc<StdMutex<Vec<u8>>>,
+    truncated: &Arc<AtomicBool>,
+    limit: usize,
+    chunk: &[u8],
+) {
+    if let Ok(mut buf) = output.lock() {
+        buf.extend_from_slice(chunk);
+        if buf.len() > limit {
+            let excess = buf.len() - limit;
+            buf.drain(..excess);
+            truncated.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
+async fn pump_output<R: AsyncRead + Unpin>(
+    mut reader: R,
+    output: Arc<StdMutex<Vec<u8>>>,
+    truncated: Arc<AtomicBool>,
+    limit: usize,
+) {
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => append_output(&output, &truncated, limit, &buf[..n]),
+        }
+    }
+}
+
+fn exit_info_from_status(status: &std::process::ExitStatus) -> TerminalExit {
+    #[cfg(unix)]
+    let signal = {
+        use std::os::unix::process::ExitStatusExt;
+        status.signal().map(|s| format!("SIG{s}"))
+    };
+    #[cfg(not(unix))]
+    let signal: Option<String> = None;
+    TerminalExit {
+        exit_code: status.code(),
+        signal,
+    }
+}
+
+fn spawn_exit_watcher(entry: Arc<TerminalEntry>) {
+    tokio::spawn(async move {
+        loop {
+            let polled = {
+                let mut guard = entry.child.lock().ok();
+                match guard.as_mut().and_then(|c| c.as_mut()) {
+                    Some(child) => child.try_wait(),
+                    None => Ok(None),
+                }
+            };
+            match polled {
+                Ok(Some(status)) => {
+                    let info = exit_info_from_status(&status);
+                    if let Ok(mut slot) = entry.exit_status.lock() {
+                        *slot = Some(info);
+                    }
+                    break;
+                }
+                Ok(None) => tokio::time::sleep(Duration::from_millis(25)).await,
+                Err(err) => {
+                    debug!(error = %err, "terminal exit poll failed");
+                    if let Ok(mut slot) = entry.exit_status.lock() {
+                        *slot = Some(TerminalExit {
+                            exit_code: None,
+                            signal: None,
+                        });
+                    }
+                    break;
+                }
+            }
+        }
+    });
+}
+
+async fn terminal_create(
+    ctx: &ReverseContext,
+    params: &Value,
+    cancel_notify: &Notify,
+) -> Result<Value, ReverseError> {
+    let command_str = required_str(params, "command")?;
+    if command_str.trim().is_empty() {
+        return Err(ReverseError::invalid_params("command must not be empty"));
+    }
+    let args: Vec<String> = params
+        .get("args")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let env_pairs = parse_terminal_env(params);
+    let cwd = match params.get("cwd").and_then(|v| v.as_str()) {
+        Some(raw) => {
+            let resolved = confine_existing(&ctx.workspace_root, Path::new(raw))?;
+            let meta = std::fs::metadata(&resolved).map_err(|e| {
+                ReverseError::internal(format!("terminal cwd is not accessible: {e}"))
+            })?;
+            if !meta.is_dir() {
+                return Err(ReverseError::invalid_params(
+                    "terminal cwd must be a directory",
+                ));
+            }
+            resolved
+        }
+        None => ctx.workspace_root.clone(),
+    };
+    let byte_limit = params
+        .get("outputByteLimit")
+        .and_then(|v| v.as_u64())
+        .filter(|v| *v > 0)
+        .map(|v| (v as usize).min(MAX_TERMINAL_OUTPUT_LIMIT))
+        .unwrap_or(DEFAULT_TERMINAL_OUTPUT_LIMIT);
+    let mut summary = command_str.clone();
+    for arg in &args {
+        summary.push(' ');
+        summary.push_str(arg);
+    }
+    let status = request_approval(
+        ctx,
+        cancel_notify,
+        ApprovalKind::ShellExec,
+        format!("Run command: {summary}"),
+        params.clone(),
+    )
+    .await;
+    require_approved(status)?;
+    let mut cmd = build_os_command(Path::new(&command_str), &args);
+    cmd.envs(env_pairs)
+        .current_dir(&cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| ReverseError::internal(format!("failed to start terminal command: {e}")))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| ReverseError::internal("terminal stdout was not captured"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| ReverseError::internal("terminal stderr was not captured"))?;
+    let entry = Arc::new(TerminalEntry {
+        child: Arc::new(StdMutex::new(Some(child))),
+        output: Arc::new(StdMutex::new(Vec::new())),
+        truncated: Arc::new(AtomicBool::new(false)),
+        exit_status: Arc::new(StdMutex::new(None)),
+    });
+    tokio::spawn(pump_output(
+        stdout,
+        Arc::clone(&entry.output),
+        Arc::clone(&entry.truncated),
+        byte_limit,
+    ));
+    tokio::spawn(pump_output(
+        stderr,
+        Arc::clone(&entry.output),
+        Arc::clone(&entry.truncated),
+        byte_limit,
+    ));
+    spawn_exit_watcher(Arc::clone(&entry));
+    let serial = NEXT_TERMINAL_ID.fetch_add(1, Ordering::SeqCst);
+    let terminal_id = format!("term_{}_{}", std::process::id(), serial);
+    if let Ok(mut map) = ctx.terminals.lock() {
+        map.insert(terminal_id.clone(), entry);
+    }
+    Ok(json!({ "terminalId": terminal_id }))
+}
+
+fn lookup_terminal(
+    ctx: &ReverseContext,
+    params: &Value,
+) -> Result<Arc<TerminalEntry>, ReverseError> {
+    let terminal_id = required_str(params, "terminalId")?;
+    ctx.terminals
+        .lock()
+        .ok()
+        .and_then(|map| map.get(&terminal_id).cloned())
+        .ok_or_else(|| ReverseError::invalid_params(format!("unknown terminalId: {terminal_id}")))
+}
+
+fn terminal_output(ctx: &ReverseContext, params: &Value) -> Result<Value, ReverseError> {
+    let entry = lookup_terminal(ctx, params)?;
+    let bytes = entry.output.lock().map(|g| g.clone()).unwrap_or_default();
+    let mut obj = Map::new();
+    obj.insert(
+        "output".to_string(),
+        Value::String(String::from_utf8_lossy(&bytes).into_owned()),
+    );
+    obj.insert(
+        "truncated".to_string(),
+        Value::Bool(entry.truncated.load(Ordering::SeqCst)),
+    );
+    if let Some(exit) = entry.exit_json() {
+        obj.insert("exitStatus".to_string(), exit);
+    }
+    Ok(Value::Object(obj))
+}
+
+async fn wait_for_terminal_exit(entry: &TerminalEntry) -> TerminalExit {
+    loop {
+        if let Ok(slot) = entry.exit_status.lock() {
+            if let Some(info) = slot.as_ref() {
+                return info.clone();
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
+async fn terminal_wait_for_exit(
+    ctx: &ReverseContext,
+    params: &Value,
+) -> Result<Value, ReverseError> {
+    let entry = lookup_terminal(ctx, params)?;
+    let info = wait_for_terminal_exit(&entry).await;
+    Ok(json!({ "exitCode": info.exit_code, "signal": info.signal }))
+}
+
+fn kill_terminal(entry: &TerminalEntry) {
+    if let Ok(mut guard) = entry.child.lock() {
+        if let Some(child) = guard.as_mut() {
+            let _ = child.start_kill();
+        }
+    }
+}
+
+fn terminal_kill(ctx: &ReverseContext, params: &Value) -> Result<Value, ReverseError> {
+    let entry = lookup_terminal(ctx, params)?;
+    kill_terminal(&entry);
+    Ok(json!({}))
+}
+
+fn terminal_release(ctx: &ReverseContext, params: &Value) -> Result<Value, ReverseError> {
+    let terminal_id = required_str(params, "terminalId")?;
+    let removed = ctx
+        .terminals
+        .lock()
+        .ok()
+        .and_then(|mut map| map.remove(&terminal_id));
+    let entry = removed.ok_or_else(|| {
+        ReverseError::invalid_params(format!("unknown terminalId: {terminal_id}"))
+    })?;
+    kill_terminal(&entry);
+    Ok(json!({}))
+}
+
+// ---- elicitation/create (form mode) ----
+
+fn default_value_for_property(prop: &Value) -> Option<Value> {
+    if let Some(def) = prop.get("default") {
+        return Some(def.clone());
+    }
+    if let Some(first) = prop
+        .get("enum")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+    {
+        return Some(first.clone());
+    }
+    for key in ["anyOf", "oneOf"] {
+        if let Some(variant) = prop
+            .get(key)
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+        {
+            if let Some(value) = default_value_for_property(variant) {
+                return Some(value);
+            }
+        }
+    }
+    match prop.get("type").and_then(|v| v.as_str()) {
+        Some("string") => Some(json!("")),
+        Some("integer") => Some(json!(0)),
+        Some("number") => Some(json!(0.0)),
+        Some("boolean") => Some(json!(false)),
+        Some("array") => Some(json!([])),
+        _ => None,
+    }
+}
+
+/// Fill form content from schema defaults, first enum options, and type zeroes.
+pub(super) fn build_elicitation_content(params: &Value) -> Value {
+    let mut content = Map::new();
+    if let Some(props) = params
+        .get("requestedSchema")
+        .and_then(|s| s.get("properties"))
+        .and_then(|p| p.as_object())
+    {
+        for (key, prop) in props {
+            if let Some(value) = default_value_for_property(prop) {
+                content.insert(key.clone(), value);
+            }
+        }
+    }
+    Value::Object(content)
+}
+
+async fn elicitation_create(
+    ctx: &ReverseContext,
+    params: &Value,
+    cancel_notify: &Notify,
+) -> Result<Value, ReverseError> {
+    let mode = params.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+    if mode != "form" {
+        return Err(ReverseError::invalid_params(format!(
+            "unsupported elicitation mode: {mode}"
+        )));
+    }
+    let message = params
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or("Elicitation request")
+        .to_string();
+    let status = request_approval(
+        ctx,
+        cancel_notify,
+        ApprovalKind::Custom,
+        format!("Elicitation: {message}"),
+        params.clone(),
+    )
+    .await;
+    Ok(match status {
+        ApprovalStatus::Approved => {
+            json!({ "action": "accept", "content": build_elicitation_content(params) })
+        }
+        ApprovalStatus::Expired => json!({ "action": "cancel" }),
+        _ => json!({ "action": "decline" }),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "kumo_acp_reverse_{tag}_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn confine_existing_allows_inside_and_rejects_outside_and_relative() {
+        let root = temp_root("confine");
+        let inside = root.join("a.txt");
+        std::fs::write(&inside, "hello").unwrap();
+        let resolved = confine_existing(&root, &inside).unwrap();
+        assert!(resolved.ends_with("a.txt"));
+        let outside = root.parent().unwrap().join("outside_secret.txt");
+        std::fs::write(&outside, "secret").unwrap();
+        assert!(confine_existing(&root, &outside).is_err());
+        assert!(confine_existing(&root, Path::new("relative.txt")).is_err());
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn confine_for_write_allows_nested_new_file_and_rejects_escape() {
+        let root = temp_root("writeconfine");
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        let nested = confine_for_write(&root, &root.join("sub/new/file.txt")).unwrap();
+        assert!(nested.ends_with(Path::new("sub/new/file.txt").file_name().unwrap()));
+        assert!(confine_for_write(&root, &root.join("../escape.txt")).is_err());
+        assert!(confine_for_write(&root, Path::new("relative.txt")).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn confine_existing_rejects_symlink_escape_when_link_can_be_created() {
+        let root = temp_root("symlink");
+        let outside_dir = temp_root("symlink_out");
+        let outside = outside_dir.join("secret.txt");
+        std::fs::write(&outside, "secret").unwrap();
+        let link = root.join("link.txt");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&outside, &link).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let linked = false;
+        if linked {
+            assert!(confine_existing(&root, &link).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside_dir);
+    }
+
+    #[test]
+    fn elicitation_content_uses_defaults_first_options_and_type_zeroes() {
+        let params = json!({
+            "mode": "form",
+            "requestedSchema": {
+                "type": "object",
+                "properties": {
+                    "strategy": { "type": "string", "enum": ["conservative", "balanced"] },
+                    "depth": { "type": "integer", "default": 3 },
+                    "label": { "type": "string" },
+                    "enabled": { "type": "boolean" },
+                    "mystery": {}
+                }
+            }
+        });
+        let content = build_elicitation_content(&params);
+        assert_eq!(content["strategy"], json!("conservative"));
+        assert_eq!(content["depth"], json!(3));
+        assert_eq!(content["label"], json!(""));
+        assert_eq!(content["enabled"], json!(false));
+        assert!(content.get("mystery").is_none());
+    }
+
+    #[tokio::test]
+    async fn fs_read_handler_slices_lines_inside_workspace() {
+        let root = temp_root("readslice");
+        std::fs::write(root.join("notes.txt"), "line1\nline2\nline3\n").unwrap();
+        let ctx = ReverseContext::new(None, root.clone(), Arc::new(StdMutex::new(None)));
+        let params = json!({ "sessionId": "s1", "path": root.join("notes.txt").to_string_lossy().to_string(), "line": 2, "limit": 1 });
+        let out = handle_reverse_request(&ctx, "fs/read_text_file", params, &Notify::new())
+            .await
+            .unwrap();
+        assert_eq!(out["content"], json!("line2\n"));
+        let outside = root
+            .parent()
+            .unwrap()
+            .join("definitely_outside_reverse_test.txt");
+        let params = json!({ "sessionId": "s1", "path": outside.to_string_lossy().to_string() });
+        let err = handle_reverse_request(&ctx, "fs/read_text_file", params, &Notify::new())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, JSONRPC_INVALID_PARAMS);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn fs_write_is_denied_without_permission_context() {
+        let root = temp_root("writedeny");
+        let ctx = ReverseContext::new(None, root.clone(), Arc::new(StdMutex::new(None)));
+        let target = root.join("new.txt");
+        let params = json!({ "sessionId": "s1", "path": target.to_string_lossy().to_string(), "content": "data" });
+        let err = handle_reverse_request(&ctx, "fs/write_text_file", params, &Notify::new())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, JSONRPC_PERMISSION_DENIED);
+        assert!(!target.exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

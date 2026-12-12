@@ -16,8 +16,14 @@ pub struct FollowState {
 
 pub const REST: FollowState = FollowState { x: 0.0, y: 0.0, attention: 0.0 };
 
-const REACH: f32 = 1.0;
-const MIN_SIZE: f32 = 160.0;
+/// Reach in avatar sizes: the look saturates (tanh) at this distance
+/// from the eyes. Kept close to the slot (user call 2026-12-11: the
+/// gaze must point AT the pointer — bottom-left mouse, bottom-left
+/// look). Tightened again the same day: at 1.25x the on-avatar
+/// deflection still read as barely moving, so 0.85x puts a corner
+/// pointer at ~70% deflection.
+const REACH: f32 = 0.85;
+const MIN_SIZE: f32 = 40.0;
 
 /// Look direction (-1..1, x right, y down) toward a point, from the box.
 /// origin is where the look starts as a fraction of the box (the eyes).
@@ -49,9 +55,11 @@ pub struct Follow {
 impl Follow {
     pub fn new(now: f64) -> Self {
         Follow {
-            x: SpringTrack::resting(0.0, mot::hover(), now),
-            y: SpringTrack::resting(0.0, mot::hover(), now),
-            attention: SpringTrack::resting(0.0, mot::settle(), now),
+            // Critically damped (mot::follow): a fixed pointer target is
+            // approached monotonically, with no overshoot past the pointer.
+            x: SpringTrack::resting(0.0, mot::follow(), now),
+            y: SpringTrack::resting(0.0, mot::follow(), now),
+            attention: SpringTrack::resting(0.0, mot::follow(), now),
         }
     }
 
@@ -106,6 +114,13 @@ mod tests {
         assert!(g.0 < 1.0 && g.0 > 0.9);
     }
     #[test]
+    fn near_corner_gaze_points_diagonally_at_pointer() {
+        // 52px slot, eyes near centre; pointer at the bottom-left corner.
+        let g = pointer_gaze((2.0, 50.0), (0.0, 0.0, 52.0, 52.0), (0.5, 0.46));
+        assert!(g.0 < -0.25 && g.1 > 0.25, "down-left: {g:?}");
+        assert!((g.0.abs() - g.1.abs()).abs() < 0.12, "diagonal balance: {g:?}");
+    }
+    #[test]
     fn follow_eases_and_rests() {
         let mut follow = Follow::new(0.0);
         follow.step(Some((1.0, 0.0)), 0.016, false);
@@ -128,5 +143,39 @@ mod tests {
         // One 120 fps frame later: still moving toward the look it was going to.
         let next = follow.step(Some((-1.0, 0.0)), 0.048, false);
         assert!(next.x > flying.x, "momentum kept: {} → {}", flying.x, next.x);
+    }
+    /// A fixed target is approached monotonically: the critically damped
+    /// look never passes the pointer and never reverses toward it.
+    #[test]
+    fn fixed_target_no_overshoot_monotonic() {
+        let mut follow = Follow::new(0.0);
+        let mut prev = 0.0f32;
+        let mut now = 0.0;
+        for _ in 0..480 {
+            now += 1.0 / 240.0;
+            let s = follow.step(Some((1.0, -0.5)), now, false);
+            assert!(s.x <= 1.0 + 1e-6, "overshoot past target: {} at {now}", s.x);
+            assert!(s.x >= prev - 1e-6, "reversed: {} after {prev} at {now}", s.x);
+            assert!(s.y >= -0.5 - 1e-6 && s.y <= 1e-6, "y overshoot: {} at {now}", s.y);
+            prev = s.x;
+        }
+        assert!((prev - 1.0).abs() < 1e-3, "settled on target: {prev}");
+    }
+    /// Springs are sampled in closed form from timestamps, so one late
+    /// frame lands exactly where fine steps land: no dt integration drift.
+    #[test]
+    fn large_dt_matches_fine_steps() {
+        let mut coarse = Follow::new(0.0);
+        coarse.step(Some((1.0, 0.0)), 0.0, false);
+        let jumped = coarse.step(Some((1.0, 0.0)), 0.18, false);
+        let mut fine = Follow::new(0.0);
+        fine.step(Some((1.0, 0.0)), 0.0, false);
+        let mut now = 0.0;
+        let mut stepped = jumped;
+        for _ in 0..36 {
+            now += 0.005;
+            stepped = fine.step(Some((1.0, 0.0)), now, false);
+        }
+        assert!((jumped.x - stepped.x).abs() < 1e-5, "{} vs {}", jumped.x, stepped.x);
     }
 }

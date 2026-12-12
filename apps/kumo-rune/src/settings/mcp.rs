@@ -40,6 +40,8 @@ fn mcp_row(server: &McpServerSummary, s: &AppState, theme: &UiTheme) -> El {
                 .label(server.name.clone())
                 .focusable(true)
                 .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                .hover(theme.hover_fill)
+                .token_hover_motion(mot::hover(), mot::hover())
                 .on_press(move |st: &mut AppState| st.toggle_mcp_expanded(&id))
                 .child(
                     col()
