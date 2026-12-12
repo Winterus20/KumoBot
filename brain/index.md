@@ -69,7 +69,8 @@ Toplam 54 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 170 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 171 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-12** — [2026-12-12 — Sağlayıcı yaşam döngüsü: kurulum/güncelleme/giriş/model favorileri](log/2026-12-12-provider-lifecycle.md)
 - **2026-12-12** — [2026-12-12 — Branch durumu yeniden doğrulandı (düzeltme mevcut)](log/2026-12-12-branch-durumu-yeniden-dogrulama.md)
 - **2026-12-12** — [2026-12-12 — Branch birleşme durumu netleştirildi (PR #24 kapatıldı)](log/2026-12-12-branch-birlesme.md)
 - **2026-12-12** — [2026-12-12 — GitHub kapanışı (PR #25 merge + v0.1.0-pre-alpha.8)](log/2026-12-12-github-kapanis.md)
@@ -84,7 +85,6 @@ Toplam 170 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-11** — [2026-12-11 — Sol panel tek ray (Grok/MausBot deseni)](log/2026-12-11-sol-panel-rail.md)
 - **2026-12-11** — [2026-12-11 — Sol panel kenardan sürüklenebilir genişletme](log/2026-12-11-sol-panel-genisletme.md)
 - **2026-12-11** — [2026-12-11 — Sohbet sekmesi kalktı; her bot kendi sohbeti](log/2026-12-11-sohbet-sekmesi-kalkti.md)
-- **2026-12-11** — [Sohbet ölçüsü 1080 geniş ölçü (2026-12-11)](log/2026-12-11-sohbet-olcusu-1080.md)
 <!-- END GENERATED:log -->
 
 ---

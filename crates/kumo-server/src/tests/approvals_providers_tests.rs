@@ -301,6 +301,145 @@ async fn missing_cli_is_reported_as_a_client_error_never_a_gateway_error() {
 }
 
 #[tokio::test]
+async fn background_install_rejects_rail_without_spec() {
+    let h = setup_test_app().await;
+    let resp = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/providers/install")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "rail_id": "token_harbor", "background": true }))
+                        .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn install_status_unknown_session_is_not_found() {
+    let h = setup_test_app().await;
+    let resp = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/providers/install/status")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({
+                        "rail_id": "acp_opencode",
+                        "session_id": "no-such-session"
+                    }))
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+    let body: serde_json::Value = read_json(resp).await;
+    assert!(body["error"]
+        .as_str()
+        .unwrap_or("")
+        .contains("not found or expired"));
+}
+
+#[tokio::test]
+async fn ui_model_prefs_default_empty_then_put_get_roundtrip() {
+    let h = setup_test_app().await;
+
+    // GET before any PUT is the empty default document, never an error.
+    let resp = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/ui/model-prefs")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let prefs: kumo_proto::UiModelPrefs = read_json(resp).await;
+    assert_eq!(prefs, kumo_proto::UiModelPrefs::default());
+
+    let sent = serde_json::json!({
+        "visible": { "acp_opencode": ["opencode/free-one"] },
+        "pinned": [{ "entry_id": "acp_opencode", "model_id": "opencode/free-one" }],
+        "recents": [],
+        "efforts": { "opencode/free-one": "high" },
+        "custom": { "acp_opencode": ["my/custom"] }
+    });
+    let resp = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/ui/model-prefs")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&sent).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let echoed: kumo_proto::UiModelPrefs = read_json(resp).await;
+    assert_eq!(echoed.pinned.len(), 1);
+    assert_eq!(echoed.efforts.get("opencode/free-one").map(String::as_str), Some("high"));
+
+    // A fresh GET reads back exactly what was PUT (persisted via the store).
+    let resp = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/ui/model-prefs")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let prefs: kumo_proto::UiModelPrefs = read_json(resp).await;
+    assert_eq!(prefs, echoed);
+    assert_eq!(
+        prefs.visible.get("acp_opencode").map(Vec::as_slice),
+        Some(["opencode/free-one".to_string()].as_slice())
+    );
+
+    // An oversized document is a 400 and does not overwrite the stored one.
+    let oversized = serde_json::json!({
+        "pinned": (0..513)
+            .map(|i| json!({ "entry_id": "acp_opencode", "model_id": format!("m{i}") }))
+            .collect::<Vec<_>>()
+    });
+    let resp = h
+        .router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::PUT)
+                .uri("/api/ui/model-prefs")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&oversized).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
 async fn provider_login_rejects_non_whitelisted_rails() {
     let h = setup_test_app().await;
     let resp = h

@@ -11,6 +11,7 @@ mod messages;
 mod schema;
 mod shell_jobs;
 mod tool_policies;
+mod ui_prefs;
 mod usage;
 
 #[cfg(test)]

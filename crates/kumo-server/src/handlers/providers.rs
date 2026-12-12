@@ -4,9 +4,11 @@ use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use kumo_proto::{
-    AcpPreset, ProviderCatalogEntry, ProviderInstallRequest, ProviderInstallResponse, ProviderKind,
-    ProviderLoginPhase, ProviderLoginRequest, ProviderLoginResponse, ProviderModelInfo,
-    ProviderTestRequest, ProviderTestResponse,
+    AcpPreset, ProviderCatalogEntry, ProviderInstallAction, ProviderInstallPhase,
+    ProviderInstallRequest, ProviderInstallResponse, ProviderInstallStatusRequest,
+    ProviderInstallStatusResponse, ProviderKind, ProviderLoginPhase, ProviderLoginRequest,
+    ProviderLoginResponse, ProviderModelInfo, ProviderSetupStep, ProviderTestRequest,
+    ProviderTestResponse, UiModelPrefs,
 };
 use kumo_provider::{
     build_provider_catalog, fetch_anthropic_models, fetch_openai_models, find_first_secret,
@@ -49,6 +51,7 @@ pub async fn list_providers(
 /// `provider::install` whitelist, so this endpoint cannot be used to run
 /// arbitrary programs.
 pub async fn install_provider(
+    State(state): State<AppState>,
     Json(req): Json<ProviderInstallRequest>,
 ) -> Result<Json<ProviderInstallResponse>, ApiError> {
     let Some(spec) = kumo_provider::install::install_spec(req.rail_id.trim()) else {
@@ -57,6 +60,40 @@ pub async fn install_provider(
             req.rail_id
         )));
     };
+    if req.background {
+        let session_id = state
+            .provider_install
+            .start(req.rail_id.trim(), req.action)
+            .await
+            .map_err(|err| ApiError::bad_request(err.to_string()))?;
+        let installed = spec.is_installed();
+        let command = if req.action == ProviderInstallAction::Update {
+            spec.upgrade_command
+                .clone()
+                .unwrap_or_else(|| spec.command_display.clone())
+        } else {
+            spec.command_display.clone()
+        };
+        let verb = if req.action == ProviderInstallAction::Update {
+            "Update"
+        } else {
+            "Install"
+        };
+        return Ok(Json(ProviderInstallResponse {
+            ok: true,
+            session_id: Some(session_id),
+            installed,
+            command: Some(command),
+            output: None,
+            detail: Some(format!("{verb} started in the background")),
+            error: None,
+            next_step: if installed {
+                ProviderSetupStep::Ready
+            } else {
+                ProviderSetupStep::InstallCli
+            },
+        }));
+    }
     let response = kumo_provider::install::install_cli(&spec, req.action).await;
     if response.ok {
         // A fresh install or update changes the probed CLI version and sign-in
@@ -64,6 +101,139 @@ pub async fn install_provider(
         kumo_provider::auth_probe::clear_probe_cache();
     }
     Ok(Json(response))
+}
+
+/// Poll (or cancel) a background install session started with
+/// `background: true`. Unknown sessions are a plain 404 in the `{error}`
+/// style every other handler uses.
+pub async fn provider_install_status(
+    State(state): State<AppState>,
+    Json(req): Json<ProviderInstallStatusRequest>,
+) -> Result<Json<ProviderInstallStatusResponse>, ApiError> {
+    let rail_id = req.rail_id.trim();
+    let session_id = req.session_id.trim();
+    let snapshot = state
+        .provider_install
+        .status(session_id, req.action)
+        .await
+        .filter(|snap| snap.rail_id == rail_id)
+        .ok_or_else(|| {
+            ApiError::not_found("provider install session not found or expired")
+        })?;
+    if snapshot.phase == ProviderInstallPhase::Completed {
+        // Mirror the synchronous install path: a finished install changes
+        // the probed CLI version/sign-in answers, so drop the cache.
+        kumo_provider::auth_probe::clear_probe_cache();
+    }
+    Ok(Json(ProviderInstallStatusResponse {
+        ok: snapshot.phase == ProviderInstallPhase::Completed,
+        session_id: Some(snapshot.session_id),
+        phase: snapshot.phase,
+        tail_output: snapshot.tail_output,
+        detail: snapshot.detail,
+        error: snapshot.error,
+        installed: snapshot.installed,
+        cli_version: snapshot.cli_version,
+        next_step: snapshot.next_step,
+    }))
+}
+
+/// Storage scope/key for the header model-picker preferences.
+const MODEL_PREFS_SCOPE: &str = "global";
+const MODEL_PREFS_KEY: &str = "header_model_prefs";
+
+/// `GET /api/ui/model-prefs`: the stored header model preferences, or an
+/// empty default document when nothing was saved yet.
+pub async fn get_model_prefs(
+    State(state): State<AppState>,
+) -> Result<Json<UiModelPrefs>, ApiError> {
+    match state.db.get_ui_pref(MODEL_PREFS_SCOPE, MODEL_PREFS_KEY).await? {
+        Some(raw) => {
+            let prefs: UiModelPrefs = serde_json::from_str(&raw).map_err(|err| {
+                ApiError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("stored model preferences are unreadable: {err}"),
+                )
+            })?;
+            Ok(Json(prefs))
+        }
+        None => Ok(Json(UiModelPrefs::default())),
+    }
+}
+
+/// `PUT /api/ui/model-prefs`: validate the caps, persist, and echo the
+/// stored preferences back.
+pub async fn put_model_prefs(
+    State(state): State<AppState>,
+    Json(prefs): Json<UiModelPrefs>,
+) -> Result<Json<UiModelPrefs>, ApiError> {
+    validate_model_prefs(&prefs)?;
+    let raw = serde_json::to_string(&prefs).map_err(|err| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("model preferences could not be serialized: {err}"),
+        )
+    })?;
+    state
+        .db
+        .set_ui_pref(MODEL_PREFS_SCOPE, MODEL_PREFS_KEY, &raw)
+        .await?;
+    Ok(Json(prefs))
+}
+
+/// Caps for stored model preferences: at most 1024 entries in total (map
+/// keys plus every listed id/reference), each id non-empty and at most 512
+/// chars, and pinned/recents capped at 512 entries each.
+fn validate_model_prefs(prefs: &UiModelPrefs) -> Result<(), ApiError> {
+    fn check_id(id: &str) -> Result<(), ApiError> {
+        if id.trim().is_empty() {
+            return Err(ApiError::bad_request(
+                "model preference ids must not be empty",
+            ));
+        }
+        if id.chars().count() > 512 {
+            return Err(ApiError::bad_request(
+                "model preference ids must be at most 512 characters",
+            ));
+        }
+        Ok(())
+    }
+
+    if prefs.pinned.len() > 512 {
+        return Err(ApiError::bad_request(
+            "pinned models must be at most 512 entries",
+        ));
+    }
+    if prefs.recents.len() > 512 {
+        return Err(ApiError::bad_request(
+            "recent models must be at most 512 entries",
+        ));
+    }
+
+    let mut entries = 0usize;
+    for (entry_id, model_ids) in prefs.visible.iter().chain(prefs.custom.iter()) {
+        check_id(entry_id)?;
+        entries += 1 + model_ids.len();
+        for model_id in model_ids {
+            check_id(model_id)?;
+        }
+    }
+    for (model_id, effort) in &prefs.efforts {
+        check_id(model_id)?;
+        check_id(effort)?;
+        entries += 1;
+    }
+    for model_ref in prefs.pinned.iter().chain(prefs.recents.iter()) {
+        check_id(&model_ref.entry_id)?;
+        check_id(&model_ref.model_id)?;
+        entries += 1;
+    }
+    if entries > 1024 {
+        return Err(ApiError::bad_request(
+            "model preferences must contain at most 1024 entries",
+        ));
+    }
+    Ok(())
 }
 
 /// Start, poll, submit, or cancel a whitelisted provider login session.
@@ -161,6 +331,12 @@ pub async fn list_provider_models(
                         );
                     }
                 }
+            }
+            if preset == AcpPreset::OpenCode && !opencode_has_credentials(&state.vault)? {
+                // Without an OpenCode Vault key or a CLI auth file the
+                // session only answers with the free tier, so paid models
+                // would fail on the first turn; offer only free ones.
+                retain_free_models(&mut models);
             }
             Ok(Json(models))
         }
@@ -287,6 +463,21 @@ pub async fn test_provider(
     }
 }
 
+/// Keep only free models (the no-credentials OpenCode list shape).
+fn retain_free_models(models: &mut Vec<ProviderModelInfo>) {
+    models.retain(|m| m.is_free);
+}
+
+/// OpenCode answers with paid models only once it holds credentials: an
+/// `opencode_api_key` in the Vault (injected as `OPENCODE_API_KEY`) or a
+/// non-empty CLI `auth.json` from an interactive sign-in.
+fn opencode_has_credentials(
+    vault: &kumo_security::Vault,
+) -> Result<bool, ApiError> {
+    let has_vault_key = find_first_secret(vault, &["opencode_api_key"])?.is_some();
+    Ok(has_vault_key || kumo_provider::auth_probe::opencode_has_auth_file())
+}
+
 /// Merge a single-model ACP effort probe into the full live list: the
 /// probed efforts/default replace the list entry's when the probe
 /// found any (the session list only carries efforts for the session's
@@ -353,6 +544,53 @@ mod tests {
         merge_acp_model_probe(&mut models, model("free-text", &["high"]));
         assert_eq!(models.len(), 2);
         assert_eq!(models[1].id, "free-text");
+    }
+
+    #[test]
+    fn free_filter_keeps_only_free_models() {
+        let free = ProviderModelInfo {
+            id: "opencode/free-one".to_string(),
+            is_free: true,
+            ..Default::default()
+        };
+        let mut models = vec![model("paid-one", &[]), free, model("paid-two", &[])];
+        retain_free_models(&mut models);
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].id, "opencode/free-one");
+        assert!(models[0].is_free);
+
+        let mut paid_only = vec![model("paid-one", &[])];
+        retain_free_models(&mut paid_only);
+        assert!(paid_only.is_empty());
+    }
+
+    #[test]
+    fn model_prefs_caps_reject_oversized_documents() {
+        let prefs = UiModelPrefs {
+            pinned: (0..513)
+                .map(|i| kumo_proto::ModelRef {
+                    entry_id: "acp_opencode".to_string(),
+                    model_id: format!("m{i}"),
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let err = validate_model_prefs(&prefs).expect_err("513 pinned must be rejected");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+        let mut prefs = UiModelPrefs::default();
+        prefs.visible
+            .insert("acp_opencode".to_string(), vec![" ".to_string()]);
+        let err = validate_model_prefs(&prefs).expect_err("blank id must be rejected");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
+
+        let mut prefs = UiModelPrefs::default();
+        prefs.visible.insert(
+            "acp_opencode".to_string(),
+            (0..1025).map(|i| format!("m{i}")).collect(),
+        );
+        let err = validate_model_prefs(&prefs).expect_err(">1024 entries must be rejected");
+        assert_eq!(err.status, StatusCode::BAD_REQUEST);
     }
 
     #[test]

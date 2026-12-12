@@ -96,6 +96,108 @@ impl AppState {
         let _ = &self.header_models_path;
         #[cfg(target_arch = "wasm32")]
         let _ = &self.header_prefs_path;
+        // Server mirror: request the shared prefs once after the local
+        // files landed. The reply (UiModelPrefsLoaded) replaces the
+        // local sets when the server holds any, or migrates the local
+        // sets up when the server is still empty. On wasm the server
+        // copy is the only persistence, so the request runs there too.
+        if !self.header_prefs_server_requested {
+            self.header_prefs_server_requested = true;
+            self.send_command(UiCommand::LoadUiModelPrefs);
+        }
+    }
+
+    /// The current local header prefs as the server document
+    /// (visible allowlists sorted for a stable shape, pinned/recents
+    /// as ModelRefs, effort memory verbatim, custom models per entry).
+    pub fn assembled_ui_model_prefs(&self) -> UiModelPrefs {
+        let mut visible = std::collections::BTreeMap::new();
+        for (entry, set) in &self.header_visible_models {
+            let mut ids: Vec<String> = set.iter().cloned().collect();
+            ids.sort();
+            visible.insert(entry.clone(), ids);
+        }
+        let refs = |rows: &Vec<(String, String)>| -> Vec<ModelRef> {
+            rows.iter()
+                .map(|(entry, model)| ModelRef {
+                    entry_id: entry.clone(),
+                    model_id: model.clone(),
+                })
+                .collect()
+        };
+        UiModelPrefs {
+            visible,
+            pinned: refs(&self.header_pinned_models),
+            recents: refs(&self.header_recents),
+            efforts: self.header_effort_memory.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+            custom: self
+                .header_custom_models
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        }
+    }
+
+    /// Push the assembled prefs to the server (best-effort). Gated on
+    /// the server load having returned, so an early local toggle can
+    /// never clobber a server set this client has not seen yet.
+    fn enqueue_ui_model_prefs_save(&self) {
+        if !self.header_prefs_server_loaded {
+            return;
+        }
+        let prefs = self.assembled_ui_model_prefs();
+        self.send_command(UiCommand::SaveUiModelPrefs { prefs });
+    }
+
+    /// Apply the server load result. A failed load (None) keeps the
+    /// local prefs untouched and stays silent; a non-empty server
+    /// document replaces every set (then mirrors back to the local
+    /// files); an empty server document migrates the current local
+    /// sets up once.
+    pub fn apply_ui_model_prefs_loaded(&mut self, loaded: Option<UiModelPrefs>) {
+        self.header_prefs_server_loaded = true;
+        let Some(prefs) = loaded else {
+            return;
+        };
+        let non_empty = !prefs.visible.is_empty()
+            || !prefs.pinned.is_empty()
+            || !prefs.recents.is_empty()
+            || !prefs.efforts.is_empty()
+            || !prefs.custom.is_empty();
+        if non_empty {
+            self.header_visible_models = prefs
+                .visible
+                .iter()
+                .map(|(entry, ids)| (entry.clone(), ids.iter().cloned().collect()))
+                .collect();
+            let pairs = |rows: &Vec<ModelRef>| -> Vec<(String, String)> {
+                rows.iter()
+                    .map(|r| (r.entry_id.clone(), r.model_id.clone()))
+                    .collect()
+            };
+            self.header_pinned_models = pairs(&prefs.pinned);
+            self.header_recents = pairs(&prefs.recents);
+            self.header_effort_memory =
+                prefs.efforts.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+            self.header_custom_models = prefs
+                .custom
+                .iter()
+                .filter(|(_, ids)| !ids.is_empty())
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            self.persist_header_model_prefs();
+            self.persist_header_extra_prefs();
+        } else {
+            let local = self.assembled_ui_model_prefs();
+            let local_non_empty = !local.visible.is_empty()
+                || !local.pinned.is_empty()
+                || !local.recents.is_empty()
+                || !local.efforts.is_empty()
+                || !local.custom.is_empty();
+            if local_non_empty {
+                self.send_command(UiCommand::SaveUiModelPrefs { prefs: local });
+            }
+        }
     }
 
     fn persist_header_model_prefs(&self) {
@@ -120,6 +222,7 @@ impl AppState {
             }
             let _ = std::fs::write(path, serde_json::Value::Object(map).to_string());
         }
+        self.enqueue_ui_model_prefs_save();
     }
 
     /// Persist recents/pinned/effort-memory/custom models next to the
@@ -165,6 +268,7 @@ impl AppState {
             }
             let _ = std::fs::write(path, serde_json::Value::Object(root).to_string());
         }
+        self.enqueue_ui_model_prefs_save();
     }
 
     /// Record a model pick at the front of the recents list (deduped,
@@ -706,6 +810,16 @@ impl AppState {
                     }
                 }
             }
+            // Pinned models live in the shortcuts section above the
+            // groups, so they leave their provider group (no duplicate
+            // rows, one flat keyboard row). With a search query the
+            // sections hide, so the group rows must keep them instead.
+            let had_models = !models.is_empty();
+            let dedup_pinned = query.is_empty();
+            if dedup_pinned {
+                let entry_id = entry.id.clone();
+                models.retain(|m| !self.is_header_pinned(&entry_id, &m.id));
+            }
             if !query.is_empty() {
                 models.retain(|m| model_search_matches(&m.id, m.display_name.as_deref(), &query));
                 if models.is_empty() {
@@ -730,6 +844,11 @@ impl AppState {
                 if models.is_empty() {
                     continue;
                 }
+            }
+            // A group left empty only because every model is pinned
+            // drops out entirely; the pinned section carries the rows.
+            if dedup_pinned && had_models && models.is_empty() {
+                continue;
             }
             groups.push(HeaderModelGroup {
                 entry_id: entry.id.clone(),

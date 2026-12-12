@@ -63,6 +63,137 @@ async fn poll_sleep() {
     let _ = rx.await;
 }
 
+/// Millisecond sleep for the install poll loop: tokio's time driver
+/// natively, `window.setTimeout` on wasm (same split as `poll_sleep`).
+#[cfg(not(target_arch = "wasm32"))]
+async fn sleep_millis(ms: u64) {
+    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn sleep_millis(ms: u64) {
+    use wasm_bindgen::closure::Closure;
+    use wasm_bindgen::JsCast;
+    let Some(window) = web_sys::window() else {
+        return;
+    };
+    let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+    let callback = Closure::once(move |_: wasm_bindgen::JsValue| {
+        let _ = tx.send(());
+    });
+    let _ = window.set_timeout_with_callback_and_timeout_and_arguments_0(
+        callback.as_ref().unchecked_ref(),
+        ms.min(i32::MAX as u64) as i32,
+    );
+    callback.forget();
+    let _ = rx.await;
+}
+
+/// Build the terminal install result the card already knows how to
+/// render from one status snapshot, so the background poll and the
+/// cancel path land on the exact ProviderInstallDone handling.
+fn install_response_from_status(
+    status: &kumo_proto::ProviderInstallStatusResponse,
+    session_id: &str,
+) -> ProviderInstallResponse {
+    let cancelled = status.phase == ProviderInstallPhase::Cancelled;
+    let error = status.error.clone().or_else(|| {
+        cancelled.then(|| "Kurulum iptal edildi.".to_string())
+    });
+    ProviderInstallResponse {
+        ok: status.phase == ProviderInstallPhase::Completed,
+        session_id: Some(session_id.to_string()),
+        installed: status.installed,
+        command: None,
+        output: status.tail_output.clone(),
+        detail: status.detail.clone(),
+        error,
+        next_step: status.next_step,
+    }
+}
+
+fn install_is_terminal(phase: ProviderInstallPhase) -> bool {
+    matches!(
+        phase,
+        ProviderInstallPhase::Completed
+            | ProviderInstallPhase::Failed
+            | ProviderInstallPhase::Cancelled
+    )
+}
+
+/// Poll one background install job until it terminates: every ~700 ms
+/// a status snapshot becomes a ProviderInstallProgress event, and the
+/// terminal snapshot is posted as ProviderInstallDone through the
+/// existing result path (plus a catalog refresh on success). The
+/// iteration cap is a fail-safe only; a lost session errors out of
+/// the status call long before it.
+async fn poll_install_job(
+    api: KumoApiClient,
+    ev_tx: Sender<ClientEvent>,
+    rail_id: String,
+    session_id: String,
+) {
+    for _ in 0..2400 {
+        sleep_millis(700).await;
+        let payload = ProviderInstallStatusRequest {
+            rail_id: rail_id.clone(),
+            session_id: session_id.clone(),
+            action: ProviderInstallStatusAction::Status,
+        };
+        match api.install_status(&payload).await {
+            Ok(status) => {
+                if install_is_terminal(status.phase) {
+                    let ok = status.phase == ProviderInstallPhase::Completed;
+                    let response = install_response_from_status(&status, &session_id);
+                    let _ = ev_tx.send(ClientEvent::ProviderInstallDone {
+                        rail_id: rail_id.clone(),
+                        response,
+                    });
+                    if ok {
+                        if let Ok(list) = api.list_providers().await {
+                            let _ = ev_tx.send(ClientEvent::ProvidersLoaded(list));
+                        }
+                    }
+                    break;
+                }
+                let _ = ev_tx.send(ClientEvent::ProviderInstallProgress {
+                    rail_id: rail_id.clone(),
+                    session_id: session_id.clone(),
+                    phase: status.phase,
+                    tail: status.tail_output.clone().unwrap_or_default(),
+                });
+            }
+            Err(e) => {
+                let _ = ev_tx.send(ClientEvent::ProviderActionFailed {
+                    rail_id: Some(rail_id.clone()),
+                    message: e.to_string(),
+                });
+                break;
+            }
+        }
+    }
+}
+
+/// Host the install poll on the current runtime: a plain spawn on
+/// native, `spawn_local` on wasm (the web client's futures are
+/// deliberately !Send, and the worker loop already runs inside a
+/// LocalSet there).
+fn spawn_install_poll(
+    api: KumoApiClient,
+    ev_tx: Sender<ClientEvent>,
+    rail_id: String,
+    session_id: String,
+) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        tokio::spawn(poll_install_job(api, ev_tx, rail_id, session_id));
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        tokio::task::spawn_local(poll_install_job(api, ev_tx, rail_id, session_id));
+    }
+}
+
 /// Shared snapshot fetch (startup + every (re)connect): health, bot
 /// roster, the chosen bot's messages when the choice changed since the
 /// last snapshot, and SDUI panels. Returns the chosen bot id so the next
@@ -137,6 +268,10 @@ pub(crate) async fn client_worker_loop(
             // (re)connect re-runs the same path below.
             let mut snapshot_bot = load_snapshot(&api, &ev_tx, None).await;
 
+            // Background install sessions by rail, so a cancel command
+            // can name the daemon job it should terminate.
+            let mut install_sessions: std::collections::HashMap<String, String> =
+                std::collections::HashMap::new();
             let mut last_status: Option<WsStatus> = None;
             #[cfg(target_arch = "wasm32")] web_sys::console::log_1(&wasm_bindgen::JsValue::from_str("WSDBG2 loop entry"));
             'outer: loop {
@@ -540,27 +675,130 @@ pub(crate) async fn client_worker_loop(
                                 }
                             }
                             Some(UiCommand::InstallProvider { rail_id, action }) => {
-                                match api.install_provider(&rail_id, action).await {
+                                // Background first: the daemon starts the
+                                // job and hands back a session id the poll
+                                // task follows (~700 ms), so the worker
+                                // loop stays responsive and the card can
+                                // show live output + cancel. A background
+                                // start that fails (or answers without a
+                                // session) falls back to the sync call.
+                                match api
+                                    .install_provider_with_background(&rail_id, action, true)
+                                    .await
+                                {
                                     Ok(response) => {
-                                        let ok = response.ok;
-                                        let _ = ev_tx.send(ClientEvent::ProviderInstallDone {
-                                            rail_id,
-                                            response,
-                                        });
-                                        if ok {
-                                            if let Ok(list) = api.list_providers().await {
-                                                let _ =
-                                                    ev_tx.send(ClientEvent::ProvidersLoaded(list));
+                                        if let Some(session_id) = response.session_id.clone() {
+                                            install_sessions
+                                                .insert(rail_id.clone(), session_id.clone());
+                                            let _ = ev_tx.send(ClientEvent::ProviderInstallProgress {
+                                                rail_id: rail_id.clone(),
+                                                session_id: session_id.clone(),
+                                                phase: ProviderInstallPhase::Pending,
+                                                tail: response.output.clone().unwrap_or_default(),
+                                            });
+                                            spawn_install_poll(
+                                                api.clone(),
+                                                ev_tx.clone(),
+                                                rail_id.clone(),
+                                                session_id,
+                                            );
+                                        } else {
+                                            let ok = response.ok;
+                                            let _ = ev_tx.send(ClientEvent::ProviderInstallDone {
+                                                rail_id: rail_id.clone(),
+                                                response,
+                                            });
+                                            if ok {
+                                                if let Ok(list) = api.list_providers().await {
+                                                    let _ =
+                                                        ev_tx.send(ClientEvent::ProvidersLoaded(list));
+                                                }
                                             }
                                         }
                                     }
-                                    Err(e) => {
-                                        let _ = ev_tx.send(ClientEvent::ProviderActionFailed {
-                                            rail_id: Some(rail_id),
-                                            message: e.to_string(),
-                                        });
+                                    Err(_) => {
+                                        match api.install_provider(&rail_id, action).await {
+                                            Ok(response) => {
+                                                let ok = response.ok;
+                                                let _ = ev_tx.send(ClientEvent::ProviderInstallDone {
+                                                    rail_id: rail_id.clone(),
+                                                    response,
+                                                });
+                                                if ok {
+                                                    if let Ok(list) = api.list_providers().await {
+                                                        let _ =
+                                                            ev_tx.send(ClientEvent::ProvidersLoaded(list));
+                                                    }
+                                                }
+                                            }
+                                            Err(e) => {
+                                                let _ = ev_tx.send(ClientEvent::ProviderActionFailed {
+                                                    rail_id: Some(rail_id),
+                                                    message: e.to_string(),
+                                                });
+                                            }
+                                        }
                                     }
                                 }
+                            }
+                            Some(UiCommand::CancelProviderInstall { rail_id }) => {
+                                if let Some(session_id) = install_sessions.get(&rail_id).cloned() {
+                                    let payload = ProviderInstallStatusRequest {
+                                        rail_id: rail_id.clone(),
+                                        session_id: session_id.clone(),
+                                        action: ProviderInstallStatusAction::Cancel,
+                                    };
+                                    match api.install_status(&payload).await {
+                                        Ok(status) => {
+                                            if install_is_terminal(status.phase) {
+                                                install_sessions.remove(&rail_id);
+                                                let ok = status.phase == ProviderInstallPhase::Completed;
+                                                let response =
+                                                    install_response_from_status(&status, &session_id);
+                                                let _ = ev_tx.send(ClientEvent::ProviderInstallDone {
+                                                    rail_id: rail_id.clone(),
+                                                    response,
+                                                });
+                                                if ok {
+                                                    if let Ok(list) = api.list_providers().await {
+                                                        let _ =
+                                                            ev_tx.send(ClientEvent::ProvidersLoaded(list));
+                                                    }
+                                                }
+                                            } else {
+                                                let _ = ev_tx.send(ClientEvent::ProviderInstallProgress {
+                                                    rail_id: rail_id.clone(),
+                                                    session_id: session_id.clone(),
+                                                    phase: status.phase,
+                                                    tail: status.tail_output.clone().unwrap_or_default(),
+                                                });
+                                            }
+                                        }
+                                        Err(e) => {
+                                            let _ = ev_tx.send(ClientEvent::ProviderActionFailed {
+                                                rail_id: Some(rail_id),
+                                                message: e.to_string(),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            Some(UiCommand::LoadUiModelPrefs) => {
+                                // Best-effort mirror: a failed load
+                                // stays silent (None) so the local prefs
+                                // keep working and the connection state
+                                // is never flipped by a prefs endpoint.
+                                match api.get_model_prefs().await {
+                                    Ok(prefs) => {
+                                        let _ = ev_tx.send(ClientEvent::UiModelPrefsLoaded(Some(prefs)));
+                                    }
+                                    Err(_) => {
+                                        let _ = ev_tx.send(ClientEvent::UiModelPrefsLoaded(None));
+                                    }
+                                }
+                            }
+                            Some(UiCommand::SaveUiModelPrefs { prefs }) => {
+                                let _ = api.put_model_prefs(&prefs).await;
                             }
                             Some(UiCommand::TestProvider {
                                 rail_id,

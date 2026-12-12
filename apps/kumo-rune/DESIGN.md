@@ -123,6 +123,7 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
   eylemleri ve varsa "CLI güncelle" düğmesi de durur; satırda context
   büyüklüğü ve fiyat birimi (/MTok) yazılır. Efor satırında seçili seviye
   yoksa "Varsayılan" çipi sağlayıcı varsayılanının geçerli olduğunu söyler.
+  Kurulum bekleyen kart ilerleme, canlı çıktı ve iptal gösterir; hazır kartta güncelleme birincil satırdadır ve sabitlenen modeller sohbet seçicisinde en üstte toplanır.
 - Dürüst placeholder: olmayan ekran sahte işlevsel gösterilmez (spec 3.1).
 - Bağlantı durumu: nokta tek başına anlam taşımaz; aynı bilgi ince durum
   şeridinde metinle de söylenir.

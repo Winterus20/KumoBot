@@ -144,7 +144,10 @@ impl AppState {
     }
 
     /// Install/update a missing CLI (worker: kumo-client
-    /// install_provider with ProviderInstallAction::Install/Update).
+    /// install_provider_with_background; the worker polls the daemon
+    /// job and posts progress + the terminal result through the usual
+    /// ProviderInstallDone path). The job view opens immediately so
+    /// the card's CTA zone swaps in place, with no layout jump.
     pub fn request_provider_install(&mut self, rail_id: &str, action: ProviderInstallAction) {
         let label = match action {
             ProviderInstallAction::Install => "Kurulum sürüyor…",
@@ -153,10 +156,69 @@ impl AppState {
         if !self.begin_provider_action(rail_id, label) {
             return;
         }
+        self.provider_install_results.remove(rail_id);
+        self.provider_install_jobs.insert(
+            rail_id.to_string(),
+            ProviderInstallJobView {
+                session_id: String::new(),
+                phase: ProviderInstallPhase::Pending,
+                tail: String::new(),
+                action,
+                started_at: Instant::now(),
+            },
+        );
         self.send_command(UiCommand::InstallProvider {
             rail_id: rail_id.to_string(),
             action,
         });
+    }
+
+    /// Cancel the in-flight background install for one rail (worker:
+    /// install_status with the Cancel action). The job view stays
+    /// until the terminal result lands, so the card keeps showing the
+    /// honest running state in the meantime.
+    pub fn request_provider_install_cancel(&mut self, rail_id: &str) {
+        self.send_command(UiCommand::CancelProviderInstall {
+            rail_id: rail_id.to_string(),
+        });
+    }
+
+    /// Auto-poll pending device/OAuth logins: a session that is still
+    /// Pending gets a Status re-request roughly every 4 s of poll
+    /// time, so the user need not press "Durumu sorgula" by hand (the
+    /// manual button stays as the fallback). A busy rail is skipped
+    /// (its status request is already in flight); the stamp resets so
+    /// no burst follows. Returns true when a request was sent.
+    pub fn tick_provider_login_polls(&mut self, now_secs: f64) -> bool {
+        let pending: Vec<String> = self
+            .provider_login_sessions
+            .iter()
+            .filter(|(_, s)| s.phase == ProviderLoginPhase::Pending)
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.provider_login_poll_at
+            .retain(|id, _| pending.iter().any(|p| p == id));
+        let mut sent = false;
+        for rail_id in pending {
+            let due = match self.provider_login_poll_at.get(&rail_id) {
+                // First sighting: stamp now, poll after the interval.
+                None => {
+                    self.provider_login_poll_at.insert(rail_id.clone(), now_secs);
+                    false
+                }
+                Some(at) => now_secs - *at >= 4.0,
+            };
+            if !due {
+                continue;
+            }
+            self.provider_login_poll_at.insert(rail_id.clone(), now_secs);
+            if self.provider_busy_label(&rail_id).is_some() {
+                continue;
+            }
+            self.request_provider_login(&rail_id, ProviderLoginAction::Status);
+            sent = true;
+        }
+        sent
     }
 
     /// Test a provider connection (worker: kumo-client test_provider);

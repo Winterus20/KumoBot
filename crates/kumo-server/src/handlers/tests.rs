@@ -28,7 +28,7 @@ use kumo_external::ExternalAgentManager;
 use kumo_hooks::PluginManager;
 use kumo_mcp::McpManager;
 use kumo_memory::{MemoryConfig, MemoryEngine};
-use kumo_provider::{MockProvider, MockTurn, ProviderLoginManager};
+use kumo_provider::{MockProvider, MockTurn, ProviderInstallManager, ProviderLoginManager};
 use kumo_security::{ApprovalGate, Vault};
 use kumo_store::{Db, NewMemory, NewMessage};
 
@@ -124,6 +124,7 @@ async fn setup_state() -> TestState {
         external_agents,
         quota_prober: None,
         provider_login: ProviderLoginManager::new(vault),
+        provider_install: ProviderInstallManager::new(),
         event_tx,
         started_at: Instant::now(),
         server_limits: ServerLimits::default(),
@@ -925,9 +926,10 @@ async fn provider_test_missing_tokenharbor_key() {
 async fn provider_install_and_login_reject_unsupported_rails() {
     let h = setup_state().await;
 
-    let err = match install_provider(Json(
-        serde_json::from_value(json!({ "rail_id": "token_harbor" })).unwrap(),
-    ))
+    let err = match install_provider(
+        State(h.state.clone()),
+        Json(serde_json::from_value(json!({ "rail_id": "token_harbor" })).unwrap()),
+    )
     .await
     {
         Ok(_) => panic!("installing a rail without a CLI must fail"),

@@ -15,11 +15,13 @@ use kumo_proto::ProviderInstallKind;
 
 use super::resolve_cli_binary;
 
+pub mod job;
 mod run;
 mod version;
 #[cfg(test)]
 mod tests;
 
+pub use job::{InstallJobError, InstallJobSnapshot, ProviderInstallManager};
 pub use run::install_cli;
 pub use version::{latest_cli_version, parse_latest_cli_tag, version_is_newer};
 

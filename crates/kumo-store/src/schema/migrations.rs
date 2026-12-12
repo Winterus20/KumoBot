@@ -467,4 +467,22 @@ CREATE TABLE IF NOT EXISTS external_sessions (
 "#,
         add_columns: &[],
     },
+    Migration {
+        version: 17,
+        name: "ui_prefs",
+        // Daemon-persisted UI preferences (currently the header model
+        // picker state) as scope/key JSON rows, so every UI surface reads
+        // the same values instead of per-client local storage. Mirrors the
+        // plugin_kv shape; values are opaque JSON validated by the server.
+        sql: r#"
+CREATE TABLE IF NOT EXISTS ui_prefs (
+    scope TEXT NOT NULL,
+    key TEXT NOT NULL,
+    value_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(scope, key)
+);
+"#,
+        add_columns: &[],
+    },
 ];

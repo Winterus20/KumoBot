@@ -365,6 +365,160 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_top: f32)
         .child(Divider::horizontal().build(kit))
 }
 
+/// Display line for one header-menu row: the model's display name
+/// (raw id when the catalog reports none), then the free/context/
+/// price/capability suffixes the providers screen already speaks.
+/// Cached info wins; the caller's row model is the fallback.
+fn header_model_display_line(
+    s: &AppState,
+    entry_id: &str,
+    model_id: &str,
+    fallback: Option<&kumo_proto::ProviderModelInfo>,
+) -> String {
+    let cached = s
+        .provider_models
+        .get(entry_id)
+        .and_then(|models| models.iter().find(|m| m.id == model_id));
+    let info = cached.or(fallback);
+    let mut line = match info {
+        Some(m) => m
+            .display_name
+            .clone()
+            .filter(|n| n != &m.id)
+            .unwrap_or_else(|| m.id.clone()),
+        None => model_id.to_string(),
+    };
+    if let Some(m) = info {
+        if m.is_free {
+            line.push_str(" · ücretsiz");
+        }
+        line.push_str(&crate::state::model_context_suffix(m));
+        line.push_str(&crate::state::model_price_suffix(m));
+        line.push_str(&crate::state::model_capability_suffix(m));
+    }
+    line
+}
+
+/// One header-menu model row, shared by the shortcut sections and the
+/// provider groups: CHECK at the left when the model is the bot's
+/// current one, LABEL display name primary with the provider as a
+/// CAPTION suffix, and the 32pt star toggle at the right (filled
+/// accent when pinned, outline ghost when not). The row settles on
+/// mot::settle() when state changes underneath it.
+struct HeaderModelRowSpec {
+    key: String,
+    entry_id: String,
+    model_id: String,
+    primary: String,
+    provider_label: String,
+    selected: bool,
+    keyboard_selected: bool,
+    pinned: bool,
+}
+
+fn header_model_row(theme: &UiTheme, spec: HeaderModelRowSpec) -> El {
+    let HeaderModelRowSpec {
+        key,
+        entry_id,
+        model_id,
+        primary,
+        provider_label,
+        selected,
+        keyboard_selected,
+        pinned,
+    } = spec;
+    let a11y_label = if selected {
+        format!("{primary}, seçili")
+    } else {
+        primary.clone()
+    };
+    let star_label = if pinned {
+        format!("Sabitlemeyi kaldır: {model_id}")
+    } else {
+        format!("Sabitle: {model_id}")
+    };
+    let entry_pick = entry_id.clone();
+    let model_pick = model_id.clone();
+    let pin_entry = entry_id.clone();
+    let pin_model = model_id.clone();
+    let ink = if selected { theme.accent } else { theme.text };
+    let mut lines = row().gap(6.0).center_y().child(
+        text(primary)
+            .font(ts::LABEL)
+            .color(ink)
+            .truncate(),
+    );
+    if !provider_label.is_empty() {
+        lines = lines.child(
+            text(provider_label)
+                .font(ts::CAPTION)
+                .color(theme.text_faint)
+                .truncate(),
+        );
+    }
+    let mut row_el = el()
+        .key(key.clone())
+        .role("button")
+        .label(a11y_label)
+        .focusable(true)
+        .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+        .w_full()
+        .h(hit::SM)
+        .px(10.0)
+        .gap(8.0)
+        .radius(radius::ROW)
+        .hover(theme.hover_fill)
+        .token_hover_motion(mot::hover(), mot::hover())
+        .border(
+            1.0,
+            if keyboard_selected {
+                theme.accent
+            } else {
+                with_alpha(theme.text, 0.0)
+            },
+        )
+        .fill(if selected {
+            theme.selected_fill
+        } else {
+            with_alpha(theme.text, 0.0)
+        })
+        .center_y()
+        .motion(mot::settle())
+        .on_press(move |st: &mut AppState| {
+            st.select_header_model(&entry_pick, &model_pick);
+        });
+    if selected {
+        row_el = row_el.child(icon(&icons::CHECK, 14.0).color(theme.accent));
+    } else {
+        row_el = row_el.child(el().size(14.0, 14.0));
+    }
+    row_el = row_el
+        .child(col().grow(1.0).min_w(0.0).child(lines))
+        .child(
+            el()
+                .key(format!("{key}-pin"))
+                .role("button")
+                .label(star_label.clone())
+                .help(star_label)
+                .focusable(true)
+                .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                .size(hit::SM, hit::SM)
+                .radius(radius::ROW)
+                .fill(with_alpha(theme.text, 0.0))
+                .hover(theme.hover_fill)
+                .token_hover_motion(mot::hover(), mot::hover())
+                .center()
+                .on_press(move |st: &mut AppState| {
+                    st.toggle_header_pinned_model(&pin_entry, &pin_model);
+                })
+                .child(
+                    icon(if pinned { &icons::STAR } else { &icons::STAR_OUTLINE }, 16.0)
+                        .color(if pinned { theme.accent } else { theme.text_secondary }),
+                ),
+        );
+    row_el
+}
+
 /// Header model menu: full-window scrim (tap closes) plus an absolute
 /// Popover card anchored under the model pill (right edge aligns with the
 /// pill's right edge: rail+list sit left of the main pane, the right panel
@@ -427,15 +581,41 @@ pub fn model_menu_overlay(
     });
     let mut flat_idx = 0usize;
     for (section_idx, (title, section_rows)) in s.header_menu_sections().iter().enumerate() {
+        // Pinned section header: filled accent star + MICRO eyebrow +
+        // count; the recents section keeps the plain LABEL head.
+        let head = if title == &"Sabitlenenler" {
+            row()
+                .key(format!("header-model-section-head-{section_idx}"))
+                .gap(6.0)
+                .center_y()
+                .child(icon(&icons::STAR, 11.0).color(theme.accent))
+                .child(
+                    text("SABİTLENENLER")
+                        .font(ts::MICRO)
+                        .color(theme.text_secondary),
+                )
+                .child(
+                    text(format!("({})", section_rows.len()))
+                        .font(ts::CAPTION)
+                        .color(theme.text_faint),
+                )
+        } else {
+            row()
+                .key(format!("header-model-section-head-{section_idx}"))
+                .gap(6.0)
+                .center_y()
+                .child(
+                    text(title.to_string())
+                        .font(ts::LABEL)
+                        .color(theme.text_secondary),
+                )
+        };
         let mut gcol = col()
             .key(format!("header-model-section-{section_idx}"))
             .w_full()
             .gap(4.0)
-            .child(
-                text(title.to_string())
-                    .font(ts::LABEL)
-                    .color(theme.text_secondary),
-            );
+            .motion(mot::settle())
+            .child(head);
         for (entry_id, model_id) in section_rows {
             let keyboard_selected = flat_idx == s.header_model_selected;
             flat_idx += 1;
@@ -447,60 +627,21 @@ pub fn model_menu_overlay(
                 .find(|e| &e.id == entry_id)
                 .map(|e| e.label.clone())
                 .unwrap_or_default();
-            let line = if provider_label.is_empty() {
-                model_id.clone()
-            } else {
-                format!("{model_id} · {provider_label}")
-            };
-            let ink = if selected { theme.accent } else { theme.text };
-            let entry_pick = entry_id.clone();
-            let model_pick = model_id.clone();
-            let mut row_el = el()
-                .key(format!("header-model-section-row-{section_idx}-{model_id}"))
-                .role("button")
-                .label(if selected {
-                    format!("{model_id}, seçili")
-                } else {
-                    model_id.clone()
-                })
-                .focusable(true)
-                .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
-                .w_full()
-                .h(hit::SM)
-                .px(10.0)
-                .radius(radius::ROW)
-                .hover(theme.hover_fill)
-                .token_hover_motion(mot::hover(), mot::hover())
-                .border(
-                    1.0,
-                    if keyboard_selected {
-                        theme.accent
-                    } else {
-                        with_alpha(theme.text, 0.0)
-                    },
-                )
-                .fill(if selected {
-                    theme.selected_fill
-                } else {
-                    with_alpha(theme.text, 0.0)
-                })
-                .hover(theme.hover_fill)
-                .token_hover_motion(mot::hover(), mot::hover())
-                .center_y()
-                .on_press(move |st: &mut AppState| {
-                    st.select_header_model(&entry_pick, &model_pick);
-                });
-            if selected {
-                row_el = row_el.child(icon(&icons::CHECK, 14.0).color(theme.accent));
-            } else {
-                row_el = row_el.child(el().size(14.0, 14.0));
-            }
-            row_el = row_el.child(
-                col().grow(1.0).min_w(0.0).child(
-                    text(line).font(ts::MONO).color(ink).truncate(),
-                ),
-            );
-            gcol = gcol.child(row_el);
+            let primary = header_model_display_line(s, entry_id, model_id, None);
+            let pinned = s.is_header_pinned(entry_id, model_id);
+            gcol = gcol.child(header_model_row(
+                theme,
+                HeaderModelRowSpec {
+                    key: format!("header-model-section-row-{section_idx}-{model_id}"),
+                    entry_id: entry_id.clone(),
+                    model_id: model_id.clone(),
+                    primary,
+                    provider_label,
+                    selected,
+                    keyboard_selected,
+                    pinned,
+                },
+            ));
         }
         list = list.child(gcol);
     }
@@ -508,7 +649,8 @@ pub fn model_menu_overlay(
         let mut gcol = col()
             .key(format!("header-model-group-{}", group.entry_id))
             .w_full()
-            .gap(4.0);
+            .gap(4.0)
+            .motion(mot::settle());
         let mut head = row()
             .key(format!("header-model-group-head-{}", group.entry_id))
             .w_full()
@@ -577,70 +719,22 @@ pub fn model_menu_overlay(
             flat_idx += 1;
             // Display name first (the human label); the raw id rides in the
             // row's accessible name, not in the visible line.
-            let mut line = model
-                .display_name
-                .clone()
-                .filter(|n| n != &model.id)
-                .unwrap_or_else(|| model.id.clone());
-            if model.is_free {
-                line.push_str(" · ücretsiz");
-            }
-            line.push_str(&crate::state::model_context_suffix(model));
-            line.push_str(&crate::state::model_price_suffix(model));
-            line.push_str(&crate::state::model_capability_suffix(model));
-            let line_label = line.clone();
-            let entry_id = group.entry_id.clone();
-            let model_id = model.id.clone();
-            let ink = if selected { theme.accent } else { theme.text };
-            let mut row_el = el()
-                .key(format!("header-model-{}-{}", group.entry_id, model.id))
-                .role("button")
-                .label(if selected {
-                    format!("{}, seçili", line_label)
-                } else {
-                    line_label
-                })
-                .focusable(true)
-                .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
-                .w_full()
-                .h(hit::SM)
-                .px(10.0)
-                .gap(8.0)
-                .radius(radius::ROW)
-                .hover(theme.hover_fill)
-                .token_hover_motion(mot::hover(), mot::hover())
-                .border(
-                    1.0,
-                    if keyboard_selected {
-                        theme.accent
-                    } else {
-                        with_alpha(theme.text, 0.0)
-                    },
-                )
-                .fill(if selected {
-                    theme.selected_fill
-                } else {
-                    with_alpha(theme.text, 0.0)
-                })
-                .hover(theme.hover_fill)
-                .token_hover_motion(mot::hover(), mot::hover())
-                .center_y()
-                .on_press(move |st: &mut AppState| {
-                    st.select_header_model(&entry_id, &model_id);
-                });
-            if selected {
-                row_el = row_el.child(icon(&icons::CHECK, 14.0).color(theme.accent));
-            } else {
-                row_el = row_el.child(el().size(14.0, 14.0));
-            }
-            row_el = row_el.child(
-                col()
-                    .key(format!("header-model-label-{}-{}", group.entry_id, model.id))
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .child(text(line).font(ts::LABEL).color(ink).truncate()),
-            );
-            gcol = gcol.child(row_el);
+            let primary =
+                header_model_display_line(s, &group.entry_id, &model.id, Some(model));
+            let pinned = s.is_header_pinned(&group.entry_id, &model.id);
+            gcol = gcol.child(header_model_row(
+                theme,
+                HeaderModelRowSpec {
+                    key: format!("header-model-{}-{}", group.entry_id, model.id),
+                    entry_id: group.entry_id.clone(),
+                    model_id: model.id.clone(),
+                    primary,
+                    provider_label: group.label.clone(),
+                    selected,
+                    keyboard_selected,
+                    pinned,
+                },
+            ));
         }
         list = list.child(gcol);
     }

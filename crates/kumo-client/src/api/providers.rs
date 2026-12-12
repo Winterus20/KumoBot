@@ -1,8 +1,9 @@
 use super::*;
 use kumo_proto::{
     ProviderCatalogEntry, ProviderInstallAction, ProviderInstallRequest, ProviderInstallResponse,
-    ProviderLoginRequest, ProviderLoginResponse, ProviderModelInfo, ProviderTestRequest,
-    ProviderTestResponse,
+    ProviderInstallStatusRequest, ProviderInstallStatusResponse, ProviderLoginRequest,
+    ProviderLoginResponse, ProviderModelInfo, ProviderTestRequest, ProviderTestResponse,
+    UiModelPrefs,
 };
 
 impl KumoApiClient {
@@ -30,9 +31,23 @@ impl KumoApiClient {
         rail_id: &str,
         action: ProviderInstallAction,
     ) -> Result<ProviderInstallResponse, ClientError> {
+        self.install_provider_with_background(rail_id, action, false)
+            .await
+    }
+
+    /// `POST /api/providers/install` with an explicit background flag:
+    /// `background: true` starts the install as a daemon job and returns
+    /// immediately with a `session_id` to poll via [`Self::install_status`].
+    pub async fn install_provider_with_background(
+        &self,
+        rail_id: &str,
+        action: ProviderInstallAction,
+        background: bool,
+    ) -> Result<ProviderInstallResponse, ClientError> {
         let payload = ProviderInstallRequest {
             rail_id: rail_id.to_string(),
             action,
+            background,
         };
         let body = json_body(&payload)?;
         self.request(
@@ -40,6 +55,45 @@ impl KumoApiClient {
             "/api/providers/install",
             Some(&body),
             PROVIDER_INSTALL_TIMEOUT,
+        )
+        .await
+    }
+
+    /// `POST /api/providers/install/status`: poll (or cancel) a background
+    /// install session. A poll is a cheap in-memory snapshot, so it uses
+    /// the default timeout rather than the install timeout.
+    pub async fn install_status(
+        &self,
+        payload: &ProviderInstallStatusRequest,
+    ) -> Result<ProviderInstallStatusResponse, ClientError> {
+        let body = json_body(payload)?;
+        self.request(
+            Method::POST,
+            "/api/providers/install/status",
+            Some(&body),
+            DEFAULT_TIMEOUT,
+        )
+        .await
+    }
+
+    /// `GET /api/ui/model-prefs`: header model-picker preferences shared
+    /// across UI surfaces (empty default when never saved).
+    pub async fn get_model_prefs(&self) -> Result<UiModelPrefs, ClientError> {
+        self.request(Method::GET, "/api/ui/model-prefs", None, DEFAULT_TIMEOUT)
+            .await
+    }
+
+    /// `PUT /api/ui/model-prefs`: persist and echo back the preferences.
+    pub async fn put_model_prefs(
+        &self,
+        prefs: &UiModelPrefs,
+    ) -> Result<UiModelPrefs, ClientError> {
+        let body = json_body(prefs)?;
+        self.request(
+            Method::PUT,
+            "/api/ui/model-prefs",
+            Some(&body),
+            DEFAULT_TIMEOUT,
         )
         .await
     }

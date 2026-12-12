@@ -202,8 +202,28 @@ impl AppState {
                     self.queue_header_model_loads();
                 }
             }
+            ClientEvent::ProviderInstallProgress { rail_id, session_id, phase, tail } => {
+                // Worker poll of the daemon job: refresh the live job
+                // view in place (creating it if a failure cleared it
+                // and the poll is still running).
+                let job = self.provider_install_jobs.entry(rail_id.clone()).or_insert_with(|| {
+                    ProviderInstallJobView {
+                        session_id: String::new(),
+                        phase: ProviderInstallPhase::Pending,
+                        tail: String::new(),
+                        action: ProviderInstallAction::Install,
+                        started_at: Instant::now(),
+                    }
+                });
+                if !session_id.is_empty() {
+                    job.session_id = session_id;
+                }
+                job.phase = phase;
+                job.tail = tail;
+            }
             ClientEvent::ProviderInstallDone { rail_id, response } => {
                 self.provider_busy.remove(&rail_id);
+                self.provider_install_jobs.remove(&rail_id);
                 if let Some(err) = &response.error {
                     self.provider_errors
                         .insert(rail_id.clone(), err.clone());
@@ -212,6 +232,9 @@ impl AppState {
                 if self.header_model_menu_open {
                     self.queue_header_model_loads();
                 }
+            }
+            ClientEvent::UiModelPrefsLoaded(prefs) => {
+                self.apply_ui_model_prefs_loaded(prefs);
             }
             ClientEvent::ProviderTestDone { rail_id, response } => {
                 self.provider_busy.remove(&rail_id);
@@ -273,6 +296,7 @@ impl AppState {
                 match rail_id {
                     Some(rail_id) => {
                         self.provider_busy.remove(&rail_id);
+                        self.provider_install_jobs.remove(&rail_id);
                         self.provider_errors.insert(rail_id, message);
                     }
                     None => {

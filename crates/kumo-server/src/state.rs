@@ -12,7 +12,7 @@ use kumo_external::ExternalAgentManager;
 use kumo_hooks::PluginManager;
 use kumo_mcp::McpManager;
 use kumo_memory::MemoryEngine;
-use kumo_provider::ProviderLoginManager;
+use kumo_provider::{ProviderInstallManager, ProviderLoginManager};
 use kumo_security::{ApprovalGate, Vault};
 use kumo_store::Db;
 
@@ -85,6 +85,9 @@ pub struct AppState {
     /// any embedding that does not wire probes (refresh then just re-reads).
     pub quota_prober: Option<Arc<dyn QuotaRefresher>>,
     pub provider_login: ProviderLoginManager,
+    /// Background CLI install jobs polled via
+    /// `POST /api/providers/install/status`.
+    pub provider_install: ProviderInstallManager,
     pub event_tx: broadcast::Sender<EventEnvelope>,
     pub started_at: Instant,
     pub server_limits: ServerLimits,

@@ -24,6 +24,7 @@ pub use catalog::{
     vault_candidates_for_provider, DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_OPENAI_BASE_URL,
     TOKENHARBOR_ANTHROPIC_BASE_URL, TOKENHARBOR_OPENAI_BASE_URL,
 };
+pub use install::{InstallJobError, InstallJobSnapshot, ProviderInstallManager};
 pub use login::{login_rail_allowed, setup_step_after_install, ProviderLoginManager};
 #[cfg(feature = "test-util")]
 pub use mock::{MockProvider, MockTurn};

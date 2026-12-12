@@ -1,8 +1,11 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use kumo_proto::{ProviderInstallAction, ProviderInstallResponse, ProviderSetupStep};
+use tokio::io::AsyncRead;
 use tokio::process::Command;
 
 use crate::auth_probe::cli_version;
@@ -12,6 +15,71 @@ use crate::resolve_cli_binary;
 use super::version::version_is_newer;
 use super::{InstallRecipe, InstallSpec, INSTALL_TIMEOUT, OUTPUT_TAIL_LIMIT};
 
+/// Shared state for one streaming install run: the bounded cleaned output
+/// tail the reader tasks append to, plus the cancellation flag the job
+/// manager (or a superseding start) sets to kill the child.
+pub(crate) struct StreamingContext {
+    pub(crate) tail: Arc<std::sync::Mutex<String>>,
+    cancelled: Arc<AtomicBool>,
+}
+
+impl StreamingContext {
+    pub(crate) fn new() -> Self {
+        Self {
+            tail: Arc::new(std::sync::Mutex::new(String::new())),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Cancellation handle handed to the job manager session.
+    pub(crate) fn cancel_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
+    }
+
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn tail_text(&self) -> String {
+        self.tail
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+
+    /// Append one already-cleaned log note (a single line) to the tail.
+    pub(crate) fn note(&self, line: &str) {
+        append_to_tail(&self.tail, line);
+    }
+}
+
+/// Append cleaned text to the shared tail buffer, keeping only the last
+/// [`OUTPUT_TAIL_LIMIT`] characters, stay-on-boundary trimmed, and dropping
+/// a repeated final line (installer spinners redraw the same frame).
+fn append_to_tail(tail: &Arc<std::sync::Mutex<String>>, cleaned: &str) {
+    if cleaned.is_empty() {
+        return;
+    }
+    let Ok(mut guard) = tail.lock() else {
+        return;
+    };
+    if !cleaned.contains('\n') {
+        if let Some(last) = guard.lines().last() {
+            if last == cleaned {
+                return;
+            }
+        }
+    }
+    if !guard.is_empty() && !guard.ends_with('\n') {
+        guard.push('\n');
+    }
+    guard.push_str(cleaned);
+    if guard.chars().count() > OUTPUT_TAIL_LIMIT {
+        let trimmed = tail_chars(&guard, OUTPUT_TAIL_LIMIT);
+        *guard = trimmed;
+    }
+}
+
 /// Install a provider's CLI dependency and report whether it became usable.
 ///
 /// Install keeps the original behaviour (no-op when the binary already
@@ -20,11 +88,30 @@ use super::{InstallRecipe, InstallSpec, INSTALL_TIMEOUT, OUTPUT_TAIL_LIMIT};
 /// (npm rails reinstall package@latest; official-script rails rerun the
 /// vendor installer). An update against a missing binary falls through to
 /// the plain install path, so the endpoint is safe to call in either state.
+///
+/// This synchronous entry point is the streaming core awaited to
+/// completion; the background job manager drives the same core with a
+/// shared tail/cancel context so its behaviour cannot drift from this one.
 pub async fn install_cli(
     spec: &InstallSpec,
     action: ProviderInstallAction,
 ) -> ProviderInstallResponse {
+    run_install_streaming(spec, action, StreamingContext::new()).await
+}
+
+/// The one streaming install core behind both the synchronous endpoint and
+/// the background job manager. Reader tasks stream the child's piped
+/// stdout/stderr into `ctx`'s bounded tail as it runs; the 150 s timeout
+/// and a set cancellation flag both kill the child.
+pub(crate) async fn run_install_streaming(
+    spec: &InstallSpec,
+    action: ProviderInstallAction,
+    ctx: StreamingContext,
+) -> ProviderInstallResponse {
     let is_update = action == ProviderInstallAction::Update;
+    if ctx.is_cancelled() {
+        return cancelled_response(spec, is_update, spec.command_display.clone(), &ctx);
+    }
     let existing = spec.detect();
     let use_upgrade = is_update && existing.is_some() && spec.upgrade_command.is_some();
     let before_version = if existing.is_some() {
@@ -36,6 +123,7 @@ pub async fn install_cli(
         if let Some(existing) = &existing {
             return ProviderInstallResponse {
                 ok: true,
+                session_id: None,
                 installed: true,
                 command: Some(spec.command_display.clone()),
                 output: None,
@@ -50,6 +138,7 @@ pub async fn install_cli(
     if !use_upgrade && recipe.is_none() {
         return ProviderInstallResponse {
             ok: false,
+            session_id: None,
             installed: existing.is_some(),
             command: Some(
                 spec.upgrade_command
@@ -70,59 +159,30 @@ pub async fn install_cli(
         };
     }
 
-    let outcome = if use_upgrade {
-        match &existing {
-            Some(binary) => run_binary_upgrade(binary).await,
-            None => Err(RunFailure {
-                command: None,
-                message: "Cannot update a CLI that is not installed.".to_string(),
-            }),
-        }
-    } else {
-        match recipe {
-            Some(InstallRecipe::Npm { package }) => {
-                let effective_package = if is_update {
-                    format!("{package}@latest")
-                } else {
-                    package.to_string()
-                };
-                install_via_npm(&effective_package)
-                    .await
-                    .map(|(command, output)| (command, output, true))
-            }
-            Some(InstallRecipe::OfficialScript { url, dir_flag }) => {
-                install_via_official_script(url, dir_flag)
-                    .await
-                    .map(|(command, output)| (command, output, true))
-            }
-            None => Err(RunFailure {
-                command: spec.upgrade_command.clone(),
-                message: "This provider has no unattended update path.".to_string(),
-            }),
-        }
-    };
-
-    let (command_display, combined_output, exited_ok) = match outcome {
-        Ok(pair) => pair,
+    let prepared = match build_command(spec, recipe, is_update, use_upgrade, &existing, &ctx).await
+    {
+        Ok(prepared) => prepared,
         Err(RunFailure { command, message }) => {
-            let still_installed = spec.is_installed();
-            return ProviderInstallResponse {
-                ok: false,
-                installed: still_installed,
-                command: Some(command.unwrap_or(spec.command_display.clone())),
-                output: None,
-                detail: None,
-                error: Some(message),
-                next_step: if is_update && still_installed {
-                    setup_step_after_install(spec.rail_id)
-                } else {
-                    ProviderSetupStep::InstallCli
-                },
-            };
+            return failure_response(spec, is_update, command, message, &ctx);
+        }
+    };
+    let command_display = prepared.display.clone();
+
+    let outcome = spawn_and_stream(prepared, &ctx).await;
+    let (exited_ok, tail) = match outcome {
+        StreamOutcome::Exited { exited_ok } => (exited_ok, ctx.tail_text()),
+        StreamOutcome::Cancelled => {
+            return cancelled_response(spec, is_update, command_display, &ctx);
+        }
+        StreamOutcome::TimedOut(message) => {
+            return failure_response(spec, is_update, Some(command_display), message, &ctx);
+        }
+        StreamOutcome::SpawnFailed(message) => {
+            return failure_response(spec, is_update, Some(command_display), message, &ctx);
         }
     };
 
-    let tail = tail_chars(combined_output.trim(), OUTPUT_TAIL_LIMIT);
+    let tail = tail_chars(tail.trim(), OUTPUT_TAIL_LIMIT);
 
     // The exit code is not authoritative for installs: installers exit
     // non-zero on benign warnings, and a stale shell hash can hide a
@@ -148,6 +208,7 @@ pub async fn install_cli(
 
     ProviderInstallResponse {
         ok,
+        session_id: None,
         installed,
         command: Some(command_display),
         output: if tail.is_empty() { None } else { Some(tail) },
@@ -180,18 +241,360 @@ pub async fn install_cli(
     }
 }
 
+fn tail_output(ctx: &StreamingContext) -> Option<String> {
+    let tail = ctx.tail_text();
+    let tail = tail.trim();
+    if tail.is_empty() {
+        None
+    } else {
+        Some(tail.to_string())
+    }
+}
+
+fn cancelled_response(
+    spec: &InstallSpec,
+    is_update: bool,
+    command: String,
+    ctx: &StreamingContext,
+) -> ProviderInstallResponse {
+    let still_installed = spec.is_installed();
+    ProviderInstallResponse {
+        ok: false,
+        session_id: None,
+        installed: still_installed,
+        command: Some(command),
+        output: tail_output(ctx),
+        detail: None,
+        error: Some("Install cancelled.".to_string()),
+        next_step: if is_update && still_installed {
+            setup_step_after_install(spec.rail_id)
+        } else {
+            ProviderSetupStep::InstallCli
+        },
+    }
+}
+
+fn failure_response(
+    spec: &InstallSpec,
+    is_update: bool,
+    command: Option<String>,
+    message: String,
+    ctx: &StreamingContext,
+) -> ProviderInstallResponse {
+    let still_installed = spec.is_installed();
+    ProviderInstallResponse {
+        ok: false,
+        session_id: None,
+        installed: still_installed,
+        command: Some(command.unwrap_or_else(|| spec.command_display.clone())),
+        output: tail_output(ctx),
+        detail: None,
+        error: Some(message),
+        next_step: if is_update && still_installed {
+            setup_step_after_install(spec.rail_id)
+        } else {
+            ProviderSetupStep::InstallCli
+        },
+    }
+}
+
 /// A failure that happened before any installer process produced output.
 struct RunFailure {
     command: Option<String>,
     message: String,
 }
 
-fn join_output(output: &std::process::Output) -> String {
-    clean_output(&format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    ))
+/// A fully-built installer command, ready to spawn with piped stdio.
+struct PreparedCommand {
+    command: Command,
+    display: String,
+    timeout_message: String,
+    spawn_error_prefix: &'static str,
+    /// Staged vendor-installer script to delete after the run.
+    cleanup_path: Option<PathBuf>,
+}
+
+async fn build_command(
+    spec: &InstallSpec,
+    recipe: Option<InstallRecipe>,
+    is_update: bool,
+    use_upgrade: bool,
+    existing: &Option<PathBuf>,
+    ctx: &StreamingContext,
+) -> Result<PreparedCommand, RunFailure> {
+    if use_upgrade {
+        // The binary auto-detects its own install method, so no
+        // package-manager knowledge is needed here.
+        let binary = existing.as_deref().expect("upgrade requires a binary");
+        let display = format!("{} upgrade", binary.display());
+        let mut cmd = Command::new(binary);
+        cmd.arg("upgrade")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        return Ok(PreparedCommand {
+            command: cmd,
+            display,
+            timeout_message: format!("Update timed out after {}s.", INSTALL_TIMEOUT.as_secs()),
+            spawn_error_prefix: "Failed to run the upgrade",
+            cleanup_path: None,
+        });
+    }
+
+    match recipe {
+        Some(InstallRecipe::Npm { package }) => {
+            let effective_package = if is_update {
+                format!("{package}@latest")
+            } else {
+                package.to_string()
+            };
+            Ok(prepare_npm_command(&effective_package)?)
+        }
+        Some(InstallRecipe::OfficialScript { url, dir_flag }) => {
+            prepare_official_script_command(url, dir_flag, ctx).await
+        }
+        None => Err(RunFailure {
+            command: spec.upgrade_command.clone(),
+            message: "This provider has no unattended update path.".to_string(),
+        }),
+    }
+}
+
+fn prepare_npm_command(package: &str) -> Result<PreparedCommand, RunFailure> {
+    let Some(npm) = resolve_cli_binary("npm") else {
+        return Err(RunFailure {
+            command: None,
+            message: "npm was not found on the daemon's PATH, so the install cannot run here."
+                .to_string(),
+        });
+    };
+
+    let Some(prefix) = npm_install_prefix(&npm) else {
+        return Err(RunFailure {
+            command: None,
+            message: format!("Could not derive an install prefix from {}", npm.display()),
+        });
+    };
+
+    let display = format!(
+        "{} install -g --prefix {} {}",
+        npm.display(),
+        prefix.display(),
+        package
+    );
+
+    let mut cmd = Command::new(&npm);
+    cmd.arg("install")
+        .arg("-g")
+        .arg("--prefix")
+        .arg(&prefix)
+        .arg("--no-audit")
+        .arg("--no-fund")
+        .arg("--loglevel=error")
+        .arg(package)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    Ok(PreparedCommand {
+        command: cmd,
+        display,
+        timeout_message: format!("Install timed out after {}s.", INSTALL_TIMEOUT.as_secs()),
+        spawn_error_prefix: "Failed to run npm",
+        cleanup_path: None,
+    })
+}
+
+async fn prepare_official_script_command(
+    url: &'static str,
+    dir_flag: &'static str,
+    ctx: &StreamingContext,
+) -> Result<PreparedCommand, RunFailure> {
+    let Some(bash) = resolve_cli_binary("bash") else {
+        return Err(RunFailure {
+            command: None,
+            message: "bash was not found, so the vendor installer cannot run.".to_string(),
+        });
+    };
+    let target_dir = user_local_bin();
+    let display = format!("bash <{url}> {dir_flag} {}", target_dir.display());
+
+    // Fetch the vendor script ourselves rather than piping it through a shell, so
+    // the exact bytes that will run are written to a file we control and the
+    // command line stays argv-only (no shell parsing of remote text).
+    ctx.note("Downloading the vendor installer...");
+    let script = match crate::shared_client()
+        .get(url)
+        .timeout(Duration::from_secs(60))
+        .send()
+        .await
+    {
+        Ok(resp) if resp.status().is_success() => match resp.text().await {
+            Ok(text) => text,
+            Err(err) => {
+                return Err(RunFailure {
+                    command: Some(display),
+                    message: format!("Failed reading the installer script: {err}"),
+                });
+            }
+        },
+        Ok(resp) => {
+            return Err(RunFailure {
+                command: Some(display),
+                message: format!("Installer download failed with HTTP {}", resp.status()),
+            });
+        }
+        Err(err) => {
+            return Err(RunFailure {
+                command: Some(display),
+                message: format!("Installer download failed: {err}"),
+            });
+        }
+    };
+
+    if let Err(err) = std::fs::create_dir_all(&target_dir) {
+        return Err(RunFailure {
+            command: Some(display),
+            message: format!("Could not create {}: {err}", target_dir.display()),
+        });
+    }
+
+    let script_path =
+        std::env::temp_dir().join(format!("kumo-vendor-install-{}.sh", std::process::id()));
+    if let Err(err) = std::fs::write(&script_path, script) {
+        return Err(RunFailure {
+            command: Some(display),
+            message: format!("Could not stage the installer script: {err}"),
+        });
+    }
+
+    let mut cmd = Command::new(&bash);
+    cmd.arg(&script_path)
+        .arg(dir_flag)
+        .arg(&target_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    Ok(PreparedCommand {
+        command: cmd,
+        display,
+        timeout_message: format!("Installer timed out after {}s.", INSTALL_TIMEOUT.as_secs()),
+        spawn_error_prefix: "Failed to run the installer",
+        cleanup_path: Some(script_path),
+    })
+}
+
+enum StreamOutcome {
+    Exited { exited_ok: bool },
+    Cancelled,
+    TimedOut(String),
+    SpawnFailed(String),
+}
+
+/// Spawn a prepared installer, stream its piped stdout/stderr into the
+/// shared tail, and resolve on exit, the install timeout, or cancellation
+/// (both kill the child). The staged script file, if any, is removed
+/// before returning on every path.
+async fn spawn_and_stream(mut prepared: PreparedCommand, ctx: &StreamingContext) -> StreamOutcome {
+    let outcome = spawn_and_stream_inner(&mut prepared, ctx).await;
+    // The script is single-use staging, never a cache.
+    if let Some(path) = &prepared.cleanup_path {
+        let _ = std::fs::remove_file(path);
+    }
+    outcome
+}
+
+async fn spawn_and_stream_inner(
+    prepared: &mut PreparedCommand,
+    ctx: &StreamingContext,
+) -> StreamOutcome {
+    let mut child = match prepared.command.spawn() {
+        Ok(child) => child,
+        Err(err) => {
+            return StreamOutcome::SpawnFailed(format!(
+                "{}: {err}",
+                prepared.spawn_error_prefix
+            ));
+        }
+    };
+
+    let mut readers = Vec::new();
+    if let Some(stdout) = child.stdout.take() {
+        readers.push(tokio::spawn(pump_stream(stdout, Arc::clone(&ctx.tail))));
+    }
+    if let Some(stderr) = child.stderr.take() {
+        readers.push(tokio::spawn(pump_stream(stderr, Arc::clone(&ctx.tail))));
+    }
+
+    enum Wait {
+        Exited(std::io::Result<std::process::ExitStatus>),
+        Cancelled,
+    }
+    let cancelled_poll = async {
+        while !ctx.is_cancelled() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let outcome = tokio::time::timeout(INSTALL_TIMEOUT, async {
+        tokio::select! {
+            res = child.wait() => Wait::Exited(res),
+            _ = cancelled_poll => Wait::Cancelled,
+        }
+    })
+    .await;
+
+    let outcome = match outcome {
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            StreamOutcome::TimedOut(prepared.timeout_message.clone())
+        }
+        Ok(Wait::Cancelled) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            StreamOutcome::Cancelled
+        }
+        Ok(Wait::Exited(Ok(status))) => StreamOutcome::Exited {
+            exited_ok: status.success(),
+        },
+        Ok(Wait::Exited(Err(err))) => StreamOutcome::SpawnFailed(format!(
+            "{}: {err}",
+            prepared.spawn_error_prefix
+        )),
+    };
+
+    // Reader tasks end at pipe EOF once the child is gone; bound the join
+    // so a grandchild holding the pipe cannot hang the run.
+    for reader in readers {
+        let _ = tokio::time::timeout(Duration::from_secs(2), reader).await;
+    }
+
+    outcome
+}
+
+/// Drain one installer pipe, cleaning each chunk the way a terminal would
+/// replay it and appending the result to the shared bounded tail.
+async fn pump_stream<R: AsyncRead + Unpin + Send + 'static>(
+    mut reader: R,
+    tail: Arc<std::sync::Mutex<String>>,
+) {
+    use tokio::io::AsyncReadExt;
+    let mut buf = [0u8; 8192];
+    loop {
+        match reader.read(&mut buf).await {
+            Ok(0) => break,
+            Ok(n) => {
+                let text = String::from_utf8_lossy(&buf[..n]);
+                let cleaned = clean_output(&text);
+                append_to_tail(&tail, &cleaned);
+            }
+            Err(_) => break,
+        }
+    }
 }
 
 /// Turn raw installer subprocess output into displayable log text.
@@ -300,172 +703,6 @@ pub(crate) fn clean_output(raw: &str) -> String {
     }
     commit(&mut lines, &buf);
     lines.join("\n")
-}
-
-/// Run a CLI self-upgrade ([binary, upgrade]) and report whether it exited
-/// successfully. The binary auto-detects its own install method, so no
-/// package-manager knowledge is needed here.
-async fn run_binary_upgrade(binary: &Path) -> Result<(String, String, bool), RunFailure> {
-    let command_display = format!("{} upgrade", binary.display());
-    let mut cmd = Command::new(binary);
-    cmd.arg("upgrade")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    match tokio::time::timeout(INSTALL_TIMEOUT, cmd.output()).await {
-        Err(_) => Err(RunFailure {
-            command: Some(command_display),
-            message: format!("Update timed out after {}s.", INSTALL_TIMEOUT.as_secs()),
-        }),
-        Ok(Err(err)) => Err(RunFailure {
-            command: Some(command_display),
-            message: format!("Failed to run the upgrade: {err}"),
-        }),
-        Ok(Ok(output)) => Ok((
-            command_display,
-            join_output(&output),
-            output.status.success(),
-        )),
-    }
-}
-
-async fn install_via_npm(package: &str) -> Result<(String, String), RunFailure> {
-    let Some(npm) = resolve_cli_binary("npm") else {
-        return Err(RunFailure {
-            command: None,
-            message: "npm was not found on the daemon's PATH, so the install cannot run here."
-                .to_string(),
-        });
-    };
-
-    let Some(prefix) = npm_install_prefix(&npm) else {
-        return Err(RunFailure {
-            command: None,
-            message: format!("Could not derive an install prefix from {}", npm.display()),
-        });
-    };
-
-    let command_display = format!(
-        "{} install -g --prefix {} {}",
-        npm.display(),
-        prefix.display(),
-        package
-    );
-
-    let mut cmd = Command::new(&npm);
-    cmd.arg("install")
-        .arg("-g")
-        .arg("--prefix")
-        .arg(&prefix)
-        .arg("--no-audit")
-        .arg("--no-fund")
-        .arg("--loglevel=error")
-        .arg(package)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    match tokio::time::timeout(INSTALL_TIMEOUT, cmd.output()).await {
-        Err(_) => Err(RunFailure {
-            command: Some(command_display),
-            message: format!("Install timed out after {}s.", INSTALL_TIMEOUT.as_secs()),
-        }),
-        Ok(Err(err)) => Err(RunFailure {
-            command: Some(command_display),
-            message: format!("Failed to run npm: {err}"),
-        }),
-        Ok(Ok(output)) => Ok((command_display, join_output(&output))),
-    }
-}
-
-async fn install_via_official_script(
-    url: &'static str,
-    dir_flag: &'static str,
-) -> Result<(String, String), RunFailure> {
-    let Some(bash) = resolve_cli_binary("bash") else {
-        return Err(RunFailure {
-            command: None,
-            message: "bash was not found, so the vendor installer cannot run.".to_string(),
-        });
-    };
-    let target_dir = user_local_bin();
-    let command_display = format!("bash <{url}> {dir_flag} {}", target_dir.display());
-
-    // Fetch the vendor script ourselves rather than piping it through a shell, so
-    // the exact bytes that will run are written to a file we control and the
-    // command line stays argv-only (no shell parsing of remote text).
-    let script = match crate::shared_client()
-        .get(url)
-        .timeout(Duration::from_secs(60))
-        .send()
-        .await
-    {
-        Ok(resp) if resp.status().is_success() => match resp.text().await {
-            Ok(text) => text,
-            Err(err) => {
-                return Err(RunFailure {
-                    command: Some(command_display),
-                    message: format!("Failed reading the installer script: {err}"),
-                });
-            }
-        },
-        Ok(resp) => {
-            return Err(RunFailure {
-                command: Some(command_display),
-                message: format!("Installer download failed with HTTP {}", resp.status()),
-            });
-        }
-        Err(err) => {
-            return Err(RunFailure {
-                command: Some(command_display),
-                message: format!("Installer download failed: {err}"),
-            });
-        }
-    };
-
-    if let Err(err) = std::fs::create_dir_all(&target_dir) {
-        return Err(RunFailure {
-            command: Some(command_display),
-            message: format!("Could not create {}: {err}", target_dir.display()),
-        });
-    }
-
-    let script_path =
-        std::env::temp_dir().join(format!("kumo-vendor-install-{}.sh", std::process::id()));
-    if let Err(err) = std::fs::write(&script_path, script) {
-        return Err(RunFailure {
-            command: Some(command_display),
-            message: format!("Could not stage the installer script: {err}"),
-        });
-    }
-
-    let mut cmd = Command::new(&bash);
-    cmd.arg(&script_path)
-        .arg(dir_flag)
-        .arg(&target_dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    let result = tokio::time::timeout(INSTALL_TIMEOUT, cmd.output()).await;
-    // The script is single-use staging, never a cache.
-    let _ = std::fs::remove_file(&script_path);
-
-    match result {
-        Err(_) => Err(RunFailure {
-            command: Some(command_display),
-            message: format!("Installer timed out after {}s.", INSTALL_TIMEOUT.as_secs()),
-        }),
-        Ok(Err(err)) => Err(RunFailure {
-            command: Some(command_display),
-            message: format!("Failed to run the installer: {err}"),
-        }),
-        Ok(Ok(output)) => Ok((command_display, join_output(&output))),
-    }
 }
 
 /// `~/.local/bin`, falling back to the temp directory when there is no `HOME`.

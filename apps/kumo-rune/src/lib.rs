@@ -46,8 +46,10 @@ use kumo_client::{
     WsStatus,
 };
 use kumo_proto::{
-    DecideApprovalRequest, EventEnvelope, EventKind, ProviderLoginPhase, ProviderLoginRequest,
-    ProviderTestRequest, SendMessageRequest, SetVaultKeyRequest, UiActionRequest,
+    DecideApprovalRequest, EventEnvelope, EventKind, ProviderInstallPhase,
+    ProviderInstallResponse, ProviderInstallStatusAction, ProviderInstallStatusRequest,
+    ProviderLoginPhase, ProviderLoginRequest, ProviderTestRequest, SendMessageRequest,
+    SetVaultKeyRequest, UiActionRequest,
 };
 use rune::{
     row, AppSpec, Cx, El, Key, KeyEvent, SpringPair, Transition, Tx, WindowOptions,

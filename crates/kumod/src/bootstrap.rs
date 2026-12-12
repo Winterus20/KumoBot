@@ -200,6 +200,7 @@ pub async fn bootstrap_state(
         })),
         external_agents,
         provider_login: kumo_provider::ProviderLoginManager::new(vault),
+        provider_install: kumo_provider::ProviderInstallManager::new(),
         event_tx,
         started_at: Instant::now(),
         server_limits,

@@ -132,6 +132,21 @@ pub enum ProviderInstallAction {
     Update,
 }
 
+/// Whether a provider CLI that can be installed is present on this host.
+///
+/// `NotRequired` for rails with no installable CLI dependency (API-key and
+/// compiled-in SDK providers); the other two distinguish a missing binary
+/// the UI can offer to install from one that is already resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ProviderInstallState {
+    #[default]
+    NotRequired,
+    Installed,
+    Missing,
+}
+
 /// How the daemon can install a provider's missing CLI dependency.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
@@ -186,6 +201,10 @@ pub struct ProviderCatalogEntry {
     /// Human-readable update command, shown verbatim in the UI.
     #[serde(default)]
     pub update_command: Option<String>,
+    /// Whether this rail's CLI dependency is installed, missing, or none
+    /// is required (see [`ProviderInstallState`]).
+    #[serde(default)]
+    pub install_state: ProviderInstallState,
 }
 
 /// Model metadata discovered from a provider's live endpoint or CLI handshake.
@@ -256,6 +275,10 @@ pub struct ProviderInstallRequest {
     /// Install a missing CLI or update the installed one (default: install).
     #[serde(default)]
     pub action: ProviderInstallAction,
+    /// Start the install as a background job and return immediately with a
+    /// session id to poll via `POST /api/providers/install/status`.
+    #[serde(default)]
+    pub background: bool,
 }
 
 /// Result of an attempted CLI/SDK installation.
@@ -263,6 +286,11 @@ pub struct ProviderInstallRequest {
 #[ts(export)]
 pub struct ProviderInstallResponse {
     pub ok: bool,
+    /// Background job session id, set only when the request asked for a
+    /// background start; poll it via `POST /api/providers/install/status`.
+    #[serde(default)]
+    #[ts(optional)]
+    pub session_id: Option<String>,
     /// `true` once the binary resolves on the daemon's `PATH` after the attempt.
     pub installed: bool,
     /// Command the daemon actually ran, for auditability.
@@ -272,6 +300,61 @@ pub struct ProviderInstallResponse {
     pub detail: Option<String>,
     pub error: Option<String>,
     /// What the UI should do immediately after a successful install.
+    #[serde(default)]
+    pub next_step: ProviderSetupStep,
+}
+
+/// Phase of a background provider install session returned to the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ProviderInstallPhase {
+    #[default]
+    Pending,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// Action for `POST /api/providers/install/status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ProviderInstallStatusAction {
+    /// Poll an in-flight install session without changing it.
+    #[default]
+    Status,
+    /// Terminate the install process and mark the session cancelled.
+    Cancel,
+}
+
+/// Request payload for `POST /api/providers/install/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProviderInstallStatusRequest {
+    pub rail_id: String,
+    pub session_id: String,
+    #[serde(default)]
+    pub action: ProviderInstallStatusAction,
+}
+
+/// Snapshot of a background provider install session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProviderInstallStatusResponse {
+    /// `true` only once the install completed successfully.
+    pub ok: bool,
+    pub session_id: Option<String>,
+    pub phase: ProviderInstallPhase,
+    /// Bounded tail of the installer's cleaned stdout/stderr so far.
+    pub tail_output: Option<String>,
+    pub detail: Option<String>,
+    pub error: Option<String>,
+    /// Whether the CLI binary resolves on the daemon's `PATH` right now.
+    pub installed: bool,
+    pub cli_version: Option<String>,
+    /// What the UI should do next (meaningful once the job finishes).
     #[serde(default)]
     pub next_step: ProviderSetupStep,
 }

@@ -68,7 +68,7 @@ fn catalog_entry(
     provider: ProviderKind,
     available: bool,
 ) -> ProviderCatalogEntry {
-    use kumo_proto::{ProviderAuthKind, ProviderSetupStep};
+    use kumo_proto::{ProviderAuthKind, ProviderInstallState, ProviderSetupStep};
     ProviderCatalogEntry {
         setup_step: ProviderSetupStep::Ready,
         device_sign_in_available: false,
@@ -90,6 +90,7 @@ fn catalog_entry(
         latest_cli_version: None,
         update_available: false,
         update_command: None,
+        install_state: ProviderInstallState::NotRequired,
     }
 }
 
@@ -125,6 +126,15 @@ fn header_model_info_with_efforts(
 fn header_menu_state() -> AppState {
     let mut s = AppState::new();
     s.load_demo(); // bot-1: OpenAiCompat / "demo-model"
+    // The demo seeds a full provider catalog + pins/recents for the
+    // snapshots; this fixture replaces the catalog wholesale, so it
+    // also resets the seeded prefs to the pre-menu baseline.
+    s.providers_loaded = false;
+    s.providers_loading = false;
+    s.header_pinned_models.clear();
+    s.header_recents.clear();
+    s.provider_models.remove("acp_opencode");
+    s.provider_models.remove("open_ai_compat");
     s.providers = vec![
         catalog_entry("openai-compat", "OpenAI", ProviderKind::OpenAiCompat, true),
         catalog_entry("copilot", "Copilot", ProviderKind::CopilotSdk, true),
@@ -325,6 +335,10 @@ fn header_menu_open_loads_catalog_then_queues_models() {
     let mut s = AppState::new();
     s.load_demo();
     s.providers = Vec::new();
+    // Demo seeds a loaded catalog; this test starts from not-loaded.
+    s.providers_loaded = false;
+    s.header_pinned_models.clear();
+    s.header_recents.clear();
     s.toggle_header_model_menu();
     assert!(s.header_model_menu_open);
     assert!(s.providers_loading);

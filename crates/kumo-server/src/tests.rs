@@ -24,7 +24,7 @@ use kumo_bots::BotManager;
 use kumo_hooks::PluginManager;
 use kumo_mcp::McpManager;
 use kumo_memory::{MemoryConfig, MemoryEngine};
-use kumo_provider::ProviderLoginManager;
+use kumo_provider::{ProviderInstallManager, ProviderLoginManager};
 use kumo_provider::{MockProvider, MockTurn};
 use kumo_security::{ApprovalGate, Vault};
 use kumo_store::Db;
@@ -132,6 +132,7 @@ async fn setup_test_app_with_limits(server_limits: ServerLimits) -> TestHarness 
         external_agents,
         quota_prober: None,
         provider_login: ProviderLoginManager::new(vault),
+        provider_install: ProviderInstallManager::new(),
         event_tx,
         started_at: Instant::now(),
         server_limits,

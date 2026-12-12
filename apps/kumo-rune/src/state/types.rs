@@ -438,6 +438,9 @@ pub enum UiCommand {
     LoadProviders,
     ProviderLogin { rail_id: String, action: ProviderLoginAction, session_id: Option<String>, auth_code: Option<String> },
     InstallProvider { rail_id: String, action: ProviderInstallAction },
+    CancelProviderInstall { rail_id: String },
+    LoadUiModelPrefs,
+    SaveUiModelPrefs { prefs: UiModelPrefs },
     TestProvider { rail_id: String, provider: ProviderKind, acp_preset: Option<kumo_proto::AcpPreset>, base_url: Option<String>, model: Option<String> },
     LoadProviderModels { rail_id: String, provider: ProviderKind, acp_preset: Option<kumo_proto::AcpPreset>, base_url: Option<String>, bot_id: Option<String>, model: Option<String>, open_models: bool },
     SetProviderVaultKey { rail_id: String, key_name: String, secret_value: String },
@@ -493,7 +496,12 @@ pub enum ClientEvent {
     ProvidersLoaded(Vec<ProviderCatalogEntry>),
     ProvidersFailed(String),
     ProviderLoginDone { rail_id: String, response: ProviderLoginResponse },
+    ProviderInstallProgress { rail_id: String, session_id: String, phase: ProviderInstallPhase, tail: String },
     ProviderInstallDone { rail_id: String, response: ProviderInstallResponse },
+    /// Server header-model prefs load result: Some(prefs) on success
+    /// (possibly the empty default), None when the load failed and the
+    /// local prefs simply stay in charge (silent, best-effort sync).
+    UiModelPrefsLoaded(Option<UiModelPrefs>),
     ProviderTestDone { rail_id: String, response: ProviderTestResponse },
     ProviderModelsLoaded { rail_id: String, models: Vec<ProviderModelInfo>, open_models: bool },
     ProviderVaultDone { rail_id: String, key_name: String, deleted: bool },
@@ -630,6 +638,21 @@ pub struct HeaderEffort {
     /// selected "Varsayılan" chip (e.g. Copilot models whose live list
     /// carries supported levels but no default_reasoning_effort).
     pub uses_default: bool,
+}
+
+/// Live view of one background CLI install (providers screen): the
+/// daemon job session, its phase, and the installer's recent output.
+/// Created when the install is requested (session id still empty),
+/// updated by ProviderInstallProgress events, removed on the terminal
+/// ProviderInstallDone. `started_at` drives the honest elapsed clock;
+/// there is no percentage, because the daemon reports none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderInstallJobView {
+    pub session_id: String,
+    pub phase: ProviderInstallPhase,
+    pub tail: String,
+    pub action: ProviderInstallAction,
+    pub started_at: Instant,
 }
 
 /// Visibility chip of a provider card: which slice of the allowlist the

@@ -22,8 +22,10 @@ use kumo_proto::{
     PluginStatus, PluginSummary, ProviderConfig, ProviderKind, UiActionResponse, UiBadgeTone, UiBlock,
     ProviderUsageSummary, QuotaSummary, QuotaWindowSummary, TelemetrySummary, UiFormField,
     UpdateBotRequest, UiPanel, VaultKeyEntry, ProviderCatalogEntry, ProviderInstallAction,
-    ProviderInstallResponse, ProviderLoginAction, ProviderLoginPhase, ProviderLoginResponse,
-    ProviderModelInfo, ProviderTestResponse, WireProtocol, APPEARANCE_IMAGE_MAX_CHARS,
+    ProviderAuthKind, ProviderInstallKind, ProviderInstallPhase, ProviderInstallState,
+    ProviderInstallResponse, ProviderLoginAction, ProviderLoginPhase,
+    ProviderLoginResponse, ProviderModelInfo, ProviderSetupStep, ProviderTestResponse, WireProtocol,
+    ModelRef, UiModelPrefs, APPEARANCE_IMAGE_MAX_CHARS,
 };
 use rune::{FileHandle, TextEdit};
 
@@ -58,8 +60,8 @@ pub use types::{
     BotContextMenu, BotCreateState, BotEditState, ChatMsg, ClientEvent, ConnectionStatus,
     DraftAttachStatus, DraftAttachment, DraftSource, FailedSend, HeaderEffort,
     HeaderModelGroup, MsgSegment, PaletteAction, PaletteItem, PluginLogLevelFilter,
-    ProviderViewFilter, QueuedDraft, RailTab, ThemePref, TimelineItem, ToolLine,
-    UiCommand,
+    ProviderInstallJobView, ProviderViewFilter, QueuedDraft, RailTab, ThemePref, TimelineItem,
+    ToolLine, UiCommand,
 };
 // Private helpers shared by the impl submodules (via their `super::*` glob).
 use helpers::{
@@ -140,6 +142,12 @@ pub struct AppState {
     pub header_visible_models: HashMap<String, HashSet<String>>,
     header_models_path: Option<PathBuf>,
     header_models_prefs_loaded: bool,
+    /// Server prefs sync (GET/PUT /api/ui/model-prefs): the load is
+    /// requested once after the local files land; saves are gated on
+    /// `header_prefs_server_loaded` (load returned) so an early toggle
+    /// cannot clobber the server with a not-yet-synced local set.
+    header_prefs_server_requested: bool,
+    pub header_prefs_server_loaded: bool,
     pub right_panel_open: bool,
     pub right_panel_tab: usize,
     /// Side-slot width of the chat right panel (pt), as the user left it with
@@ -297,6 +305,13 @@ pub struct AppState {
     pub provider_errors: HashMap<String, String>,
     pub provider_test_results: HashMap<String, ProviderTestResponse>,
     pub provider_login_sessions: HashMap<String, ProviderLoginResponse>,
+    /// In-flight background CLI installs per rail: created at request
+    /// time (session still empty), filled by progress events from the
+    /// worker's install-status poll, cleared on the terminal result.
+    pub provider_install_jobs: HashMap<String, ProviderInstallJobView>,
+    /// Last auto-poll stamp (poll seconds) per pending login session;
+    /// the poll tick re-requests Status when a session is ~4 s stale.
+    pub provider_login_poll_at: HashMap<String, f64>,
     pub provider_install_results: HashMap<String, ProviderInstallResponse>,
     pub provider_models: HashMap<String, Vec<ProviderModelInfo>>,
     pub provider_models_open: HashSet<String>,

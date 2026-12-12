@@ -17,15 +17,21 @@
 
 use kumo_proto::{
     AcpPreset, ProviderAuthKind, ProviderCatalogEntry, ProviderInstallAction, ProviderInstallKind,
-    ProviderKind, ProviderLoginAction, ProviderLoginPhase, ProviderSetupStep,
+    ProviderInstallState, ProviderKind, ProviderLoginAction, ProviderLoginPhase,
+    ProviderSetupStep,
 };
 use rune::{col, el, icon, row, text, El, Key, ScrollSpec, TextEdit};
-use rune_kit::{Button, ButtonVariant, Divider, Kit, TextInput};
+use rune_kit::{
+    Button, ButtonVariant, ControlSize, Divider, Kit, Progress, Skeleton, Spinner, TextInput,
+};
 
 use crate::icons;
 use crate::mot;
-use crate::state::{AppState, ProviderViewFilter, RailTab};
+use crate::state::{AppState, ProviderInstallJobView, ProviderViewFilter, RailTab};
 use crate::theme::{hit, radius, ts, with_alpha, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH, UiTheme};
+
+/// Reading measure shared with the chat column and Settings (760pt).
+const CONTENT_WIDTH: f32 = crate::chat::READING_MEASURE;
 
 fn auth_label(kind: ProviderAuthKind) -> &'static str {
     match kind {
@@ -63,6 +69,178 @@ fn mono_block(theme: &UiTheme, body: &str) -> El {
         .child(text(body.to_string()).font(ts::MONO).color(theme.text).wrap())
 }
 
+/// MICRO eyebrow over a zone (login steps, output blocks): the small
+/// secondary label the settings/usage section heads already use.
+fn eyebrow(theme: &UiTheme, label: &str) -> El {
+    text(label.to_string())
+        .font(ts::MICRO)
+        .color(theme.text_secondary)
+}
+
+/// A LABEL-captioned mono block (install command, installer output).
+fn labeled_mono(theme: &UiTheme, label: &str, body: &str) -> El {
+    col()
+        .w_full()
+        .gap(4.0)
+        .child(
+            text(label.to_string())
+                .font(ts::LABEL)
+                .color(theme.text_secondary),
+        )
+        .child(mono_block(theme, body))
+}
+
+/// Last `n` lines of a (possibly long) installer output tail.
+fn last_lines(text: &str, n: usize) -> String {
+    let all: Vec<&str> = text.lines().collect();
+    let start = all.len().saturating_sub(n);
+    all[start..].join("\n")
+}
+
+/// Honest elapsed clock for a running install job (mm:ss, no percent:
+/// the daemon reports output, never progress).
+fn job_elapsed_label(job: &ProviderInstallJobView) -> String {
+    let secs = job.started_at.elapsed().as_secs();
+    format!("{:02}:{:02}", secs / 60, secs % 60)
+}
+
+fn job_busy_label(job: &ProviderInstallJobView) -> &'static str {
+    match job.action {
+        ProviderInstallAction::Install => "Kurulum sürüyor…",
+        ProviderInstallAction::Update => "Güncelleme sürüyor…",
+    }
+}
+
+/// In-place replacement for the CTA zone while a background install
+/// runs: spinner + busy label + elapsed, an indeterminate progress
+/// bar, the live output tail, and the working cancel button. The
+/// layout stays put; only this zone's contents swap.
+fn installing_block(
+    _s: &AppState,
+    kit: &Kit,
+    theme: &UiTheme,
+    entry: &ProviderCatalogEntry,
+    job: &ProviderInstallJobView,
+) -> El {
+    let rail_id = entry.id.clone();
+    let busy = job_busy_label(job);
+    let mut out = col()
+        .key(format!("provider-installing-{}", entry.id))
+        .w_full()
+        .gap(8.0)
+        .child(
+            row()
+                .key(format!("provider-installing-head-{}", entry.id))
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(Spinner::new().color(theme.accent).build(kit))
+                .child(
+                    text(busy.to_string())
+                        .font(ts::LABEL)
+                        .color(theme.text),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    text(job_elapsed_label(job))
+                        .font(ts::CAPTION)
+                        .color(theme.text_faint),
+                ),
+        )
+        .child(
+            Progress::new(None)
+                .build(kit)
+                .key(format!("provider-install-progress-{}", entry.id))
+                .label(busy),
+        );
+    if !job.tail.trim().is_empty() {
+        out = out.child(labeled_mono(theme, "Çıktı", &last_lines(&job.tail, 10)));
+    }
+    out.child(
+        row()
+            .key(format!("provider-installing-actions-{}", entry.id))
+            .gap(8.0)
+            .child(
+                Button::new("İptal et")
+                    .variant(ButtonVariant::Ghost)
+                    .on_press(move |st: &mut AppState| {
+                        st.request_provider_install_cancel(&rail_id);
+                    })
+                    .build(kit),
+            ),
+    )
+}
+
+/// The pasted OAuth code field plus its submit row (single-target
+/// input). Shared by the pending-login zone 2 and the pre-login
+/// "Kod gir…" flow so both speak identically.
+fn provider_code_input_block(
+    s: &AppState,
+    kit: &Kit,
+    entry: &ProviderCatalogEntry,
+    disabled: bool,
+) -> El {
+    let rail_id = entry.id.clone();
+    col()
+        .key(format!("provider-code-fields-{}", entry.id))
+        .w_full()
+        .gap(8.0)
+        .child(
+            TextInput::new(&s.provider_code_edit)
+                .width(None)
+                .placeholder("Yetkilendirme kodunu yapıştırın")
+                .label("Yetkilendirme kodu")
+                .secure()
+                .revealed(s.provider_code_visible)
+                // Task-11: the model accessor makes the editor focusable
+                // (Rune focuses a text field only with `input.access`,
+                // focus/query.rs:191); `.key` gives it a readable node key.
+                .on_edit(|st: &mut AppState| &mut st.provider_code_edit)
+                .build(kit)
+                .key("provider-code-input"),
+        )
+        .child(
+            row()
+                .gap(8.0)
+                .child(
+                    Button::new("Kodu gönder")
+                        .variant(ButtonVariant::Submit)
+                        .disabled(disabled)
+                        .on_press({
+                            let rail_id = rail_id.clone();
+                            move |st: &mut AppState| {
+                                st.request_provider_login(
+                                    &rail_id,
+                                    ProviderLoginAction::SubmitCode,
+                                )
+                            }
+                        })
+                        .build(kit),
+                )
+                .child(
+                    Button::new("Vazgeç")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|st: &mut AppState| st.close_provider_code_input())
+                        .build(kit),
+                )
+                .child(
+                    Button::new(if s.provider_code_visible { "Gizle" } else { "Göster" })
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|st: &mut AppState| {
+                            st.provider_code_visible = !st.provider_code_visible;
+                        })
+                        .build(kit),
+                ),
+        )
+}
+
+/// Pending login as three numbered zones: 1 address (labeled mono
+/// block; no copy/open affordance is faked), 2 code (centered mono
+/// tile for device sign-in, the pasted-code field for PasteOAuth),
+/// 3 status (spinner + waiting label + detail). Button hierarchy
+/// keeps one Submit per phase: the paste flow's "Kodu gönder" rides
+/// in zone 2, "Durumu sorgula" is the muted manual fallback (the
+/// poll tick polls on its own), "Girişi iptal et" stays faint.
 fn pending_login(
     s: &AppState,
     kit: &Kit,
@@ -71,48 +249,72 @@ fn pending_login(
     disabled: bool,
 ) -> El {
     let rail_id = entry.id.clone();
-    let session = s.provider_login_sessions.get(&entry.id);
-    let mut out = col().key(format!("provider-login-{}", entry.id)).w_full().gap(8.0);
-    if let Some(session) = session {
+    let mut out = col().key(format!("provider-login-{}", entry.id)).w_full().gap(10.0);
+    if let Some(session) = s.provider_login_sessions.get(&entry.id) {
         if let Some(url) = &session.authorization_url {
-            out = out.child(mono_block(theme, url));
+            out = out
+                .child(eyebrow(theme, "1 · Adres"))
+                .child(mono_block(theme, url));
         }
-        if let Some(code) = &session.user_code {
-            out = out.child(
-                text(format!("Kod: {code}"))
-                    .font(ts::MONO)
-                    .color(theme.accent)
-                    .wrap(),
+        let code_target_open =
+            s.provider_code_target.as_deref() == Some(entry.id.as_str());
+        if entry.setup_step == ProviderSetupStep::PasteOAuthCode && code_target_open {
+            out = out
+                .child(eyebrow(theme, "2 · Kod"))
+                .child(provider_code_input_block(s, kit, entry, disabled));
+        } else if let Some(code) = &session.user_code {
+            out = out
+                .child(eyebrow(theme, "2 · Kod"))
+                .child(
+                    row().w_full().center().child(
+                        el()
+                            .key(format!("provider-login-code-{}", entry.id))
+                            .role("img")
+                            .label(format!("Kullanıcı kodu: {code}"))
+                            .px(16.0)
+                            .py(10.0)
+                            .radius(radius::ROW)
+                            .fill(theme.inset)
+                            .border(1.0, theme.border)
+                            .center()
+                            .child(
+                                text(code.clone())
+                                    .font(ts::MONO)
+                                    .color(theme.accent),
+                            ),
+                    ),
+                );
+        }
+        out = out
+            .child(eyebrow(theme, "3 · Durum"))
+            .child(
+                row()
+                    .key(format!("provider-login-status-{}", entry.id))
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(Spinner::new().color(theme.accent).build(kit))
+                    .child(
+                        text("Giriş bekleniyor")
+                            .font(ts::LABEL)
+                            .color(theme.text),
+                    ),
             );
-        }
         if let Some(detail) = &session.detail {
             out = out.child(
                 text(detail.clone())
-                    .font(ts::LABEL)
+                    .font(ts::CAPTION)
                     .color(theme.text_secondary)
                     .wrap(),
             );
         }
     }
-    let mut actions = row().gap(8.0);
-    if entry.setup_step == ProviderSetupStep::PasteOAuthCode {
-        actions = actions.child(
-            Button::new("Kod gönder")
-                .variant(ButtonVariant::Submit)
-                .disabled(disabled)
-                .on_press({
-                    let rail_id = rail_id.clone();
-                    move |st: &mut AppState| {
-                        st.request_provider_login(&rail_id, ProviderLoginAction::SubmitCode)
-                    }
-                })
-                .build(kit),
-        );
-    }
-    actions = actions
+    let actions = row()
+        .key(format!("provider-login-actions-{}", entry.id))
+        .gap(8.0)
         .child(
             Button::new("Durumu sorgula")
-                .variant(ButtonVariant::Outline)
+                .variant(ButtonVariant::GhostMuted)
                 .disabled(disabled)
                 .on_press({
                     let rail_id = rail_id.clone();
@@ -124,7 +326,7 @@ fn pending_login(
         )
         .child(
             Button::new("Girişi iptal et")
-                .variant(ButtonVariant::Ghost)
+                .variant(ButtonVariant::GhostFaint)
                 .disabled(disabled)
                 .on_press({
                     let rail_id = rail_id.clone();
@@ -284,6 +486,11 @@ fn setup_section(
     disabled: bool,
 ) -> El {
     let rail_id = entry.id.clone();
+    // A running background install owns the CTA zone whichever step
+    // the card is on (install on a missing CLI, update on a ready one).
+    if let Some(job) = s.provider_install_jobs.get(&entry.id) {
+        return installing_block(s, kit, theme, entry, job);
+    }
     let pending = s
         .provider_login_sessions
         .get(&entry.id)
@@ -291,71 +498,91 @@ fn setup_section(
         .unwrap_or(false);
     match entry.setup_step {
         ProviderSetupStep::Ready => {
+            // Primary row: test (Submit), models (Ghost), and the CLI
+            // update (Outline) when the daemon offers one — either a
+            // known newer release, or an upgrade command on an
+            // installed CLI whose latest version is unknown (the
+            // Antigravity case: no version feed, reinstall updates).
+            let show_update = entry.update_available
+                || (entry.update_command.is_some()
+                    && entry.install_state == ProviderInstallState::Installed);
+            let mut primary = row()
+                .key(format!("provider-ready-row-{}", entry.id))
+                .gap(8.0)
+                .child(
+                    Button::new("Bağlantıyı test et")
+                        .variant(ButtonVariant::Submit)
+                        .disabled(disabled)
+                        .on_press({
+                            let rail_id = rail_id.clone();
+                            move |st: &mut AppState| st.request_provider_test(&rail_id)
+                        })
+                        .build(kit),
+                )
+                .child(
+                    Button::new(if s.provider_models_open.contains(&entry.id) {
+                        "Modelleri gizle"
+                    } else {
+                        "Modeller"
+                    })
+                    .variant(ButtonVariant::Ghost)
+                    .disabled(disabled)
+                    .on_press({
+                        let rail_id = rail_id.clone();
+                        move |st: &mut AppState| st.request_provider_models(&rail_id)
+                    })
+                    .build(kit),
+                );
+            let manual_update =
+                show_update && entry.install_kind == Some(ProviderInstallKind::ManualOnly);
+            if show_update && !manual_update {
+                primary = primary.child(
+                    Button::new("CLI güncelle")
+                        .variant(ButtonVariant::Outline)
+                        .icon(&icons::REFRESH)
+                        .disabled(disabled)
+                        .on_press({
+                            let rail_id = rail_id.clone();
+                            move |st: &mut AppState| {
+                                st.request_provider_install(
+                                    &rail_id,
+                                    ProviderInstallAction::Update,
+                                )
+                            }
+                        })
+                        .build(kit),
+                );
+            }
             let mut out = col()
                 .key(format!("provider-ready-{}", entry.id))
                 .w_full()
                 .gap(8.0)
-                .child(
-                    row()
-                        .gap(8.0)
-                        .child(
-                            Button::new("Bağlantıyı test et")
-                                .variant(ButtonVariant::Submit)
-                                .disabled(disabled)
-                                .on_press({
-                                    let rail_id = rail_id.clone();
-                                    move |st: &mut AppState| st.request_provider_test(&rail_id)
-                                })
-                                .build(kit),
-                        )
-                        .child(
-                            Button::new(if s.provider_models_open.contains(&entry.id) {
-                                "Modelleri gizle"
-                            } else {
-                                "Modeller"
-                            })
-                            .variant(ButtonVariant::Ghost)
-                            .disabled(disabled)
-                            .on_press({
-                                let rail_id = rail_id.clone();
-                                move |st: &mut AppState| st.request_provider_models(&rail_id)
-                            })
-                            .build(kit),
-                        ),
-                );
-            // An installed CLI with a newer upstream release gets its
-            // update action here too (previously only the meta line
-            // announced the new version, with nothing to press).
-            if entry.update_available {
-                match entry.install_kind {
-                    Some(ProviderInstallKind::Automatic) => {
-                        out = out.child(
-                            Button::new("CLI güncelle")
-                                .variant(ButtonVariant::Ghost)
-                                .disabled(disabled)
-                                .on_press({
-                                    let rail_id = rail_id.clone();
-                                    move |st: &mut AppState| {
-                                        st.request_provider_install(
-                                            &rail_id,
-                                            ProviderInstallAction::Update,
-                                        )
-                                    }
-                                })
-                                .build(kit),
-                        );
-                    }
-                    Some(ProviderInstallKind::ManualOnly) => {
-                        if let Some(cmd) = &entry.update_command {
-                            out = out.child(mono_block(theme, cmd));
-                        }
-                    }
-                    None => {}
+                .child(primary);
+            // A manual-only update has nothing to press: show its
+            // command instead (same honest fallback as install).
+            if manual_update {
+                if let Some(cmd) = &entry.update_command {
+                    out = out.child(mono_block(theme, cmd));
                 }
             }
             // API-key providers keep their key controls on the Ready
-            // card (masked preview, değiştir, sil).
-            if entry.auth_kind == ProviderAuthKind::ApiKey && entry.vault_key_name.is_some() {
+            // card (masked preview, değiştir, sil). OpenCode is the
+            // optional-key exception: no key still lists the free
+            // models, so its controls ride along with that caption.
+            let is_opencode = entry.id == "acp_opencode";
+            if (entry.auth_kind == ProviderAuthKind::ApiKey || is_opencode)
+                && entry.vault_key_name.is_some()
+            {
+                if is_opencode {
+                    out = out.child(
+                        text(
+                            "API anahtarı isteğe bağlı — yokken ücretsiz modeller görünür; Zen/Go için anahtar ekleyin.",
+                        )
+                        .font(ts::CAPTION)
+                        .color(theme.text_faint)
+                        .wrap(),
+                    );
+                }
                 out = out.child(vault_key_controls(s, kit, theme, entry, disabled));
             }
             out
@@ -368,6 +595,7 @@ fn setup_section(
                     out = out.child(
                         Button::new(if is_update { "CLI güncelle" } else { "CLI kur" })
                             .variant(ButtonVariant::Submit)
+                            .control_size(ControlSize::Large)
                             .disabled(disabled)
                             .on_press({
                                 let rail_id = rail_id.clone();
@@ -382,19 +610,20 @@ fn setup_section(
                                     )
                                 }
                             })
-                            .build(kit),
+                            .build(kit)
+                            .w_full(),
                     );
                 }
                 Some(ProviderInstallKind::ManualOnly) => {
-                    if let Some(cmd) = &entry.install_command {
-                        out = out.child(mono_block(theme, cmd));
-                    }
                     out = out.child(
                         text("Bu komutu daemon makinesinde terminalde çalıştırın.")
                             .font(ts::LABEL)
                             .color(theme.text_secondary)
                             .wrap(),
                     );
+                    if let Some(cmd) = &entry.install_command {
+                        out = out.child(labeled_mono(theme, "Kurulum komutu", cmd));
+                    }
                 }
                 None => {}
             }
@@ -440,55 +669,13 @@ fn setup_section(
                     );
                 }
             }
-            if entry.setup_step == ProviderSetupStep::PasteOAuthCode
+            // Pre-login code entry (the pending session carries the
+            // same field in its zone 2, so it must not render twice).
+            if !pending
+                && entry.setup_step == ProviderSetupStep::PasteOAuthCode
                 && s.provider_code_target.as_deref() == Some(entry.id.as_str())
             {
-                out = out
-                    .child(
-                        TextInput::new(&s.provider_code_edit)
-                            .width(None)
-                            .placeholder("Yetkilendirme kodunu yapıştırın")
-                            .label("Yetkilendirme kodu")
-                            .secure()
-                            .revealed(s.provider_code_visible)
-                            // Task-11: the model accessor makes the editor focusable
-                            // (Rune focuses a text field only with `input.access`,
-                            // focus/query.rs:191); `.key` gives it a readable node key.
-                            .on_edit(|st: &mut AppState| &mut st.provider_code_edit)
-                            .build(kit)
-                            .key("provider-code-input"),
-                    )
-                    .child(
-                        row().gap(8.0).child(
-                            Button::new("Kodu gönder")
-                                .variant(ButtonVariant::Submit)
-                                .disabled(disabled)
-                                .on_press({
-                                    let rail_id = rail_id.clone();
-                                    move |st: &mut AppState| {
-                                        st.request_provider_login(
-                                            &rail_id,
-                                            ProviderLoginAction::SubmitCode,
-                                        )
-                                    }
-                                })
-                                .build(kit),
-                        )
-                        .child(
-                            Button::new("Vazgeç")
-                                .variant(ButtonVariant::Ghost)
-                                .on_press(|st: &mut AppState| st.close_provider_code_input())
-                                .build(kit),
-                        )
-                        .child(
-                            Button::new(if s.provider_code_visible { "Gizle" } else { "Göster" })
-                                .variant(ButtonVariant::Ghost)
-                                .on_press(|st: &mut AppState| {
-                                    st.provider_code_visible = !st.provider_code_visible;
-                                })
-                                .build(kit),
-                        ),
-                    );
+                out = out.child(provider_code_input_block(s, kit, entry, disabled));
             }
             out
         }
@@ -564,7 +751,7 @@ fn manual_models_block(
             let mut checkbox = el()
                 .key(format!("provider-custom-model-check-{entry_id}-{cid}"))
                 .size(16.0, 16.0)
-                .radius(4.0)
+                .radius(radius::ROW)
                 .border(1.0, if visible { theme.accent } else { theme.border })
                 .fill(if visible {
                     theme.selected_fill
@@ -703,6 +890,9 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
     let (dot_color, pill_label) = status_pill(s, theme, entry);
     let (ident_fill, ident_ink) = s.selected_bot_profile().map(crate::bot_list::bot_identity_pair)
         .unwrap_or((theme.accent, theme.accent_fg));
+    // Missing-CLI hero: the big inset tile marks the card as the one
+    // that needs an install before anything else matters.
+    let is_missing = entry.install_state == ProviderInstallState::Missing;
     let mut out = col()
         .key(format!("provider-card-{}", entry.id))
         .role("group")
@@ -713,7 +903,6 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
         .radius(radius::CARD)
         .fill(theme.card)
         .border(1.0, theme.border)
-        .shadow(4.0, 16.0, theme.shadow_color())
         .child(
             row()
                 .key(format!("provider-head-{}", entry.id))
@@ -725,11 +914,11 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
                         .key(format!("provider-icon-{}", entry.id))
                         .role("img")
                         .label(entry.label.clone())
-                        .size(36.0, 36.0)
-                        .radius(radius::CARD)
-                        .fill(if entry.available && !disabled { ident_fill } else { theme.inset })
+                        .size(if is_missing { 52.0 } else { 36.0 }, if is_missing { 52.0 } else { 36.0 })
+                        .radius(if is_missing { radius::SHEET } else { radius::CARD })
+                        .fill(if is_missing || !(entry.available && !disabled) { theme.inset } else { ident_fill })
                         .center()
-                        .child(icon(provider_icon(entry), 19.0).color(if entry.available && !disabled { ident_ink } else { theme.text_secondary })),
+                        .child(icon(provider_icon(entry), if is_missing { 24.0 } else { 19.0 }).color(if is_missing { theme.text_secondary } else if entry.available && !disabled { ident_ink } else { theme.text_secondary })),
                 )
                 .child(
                     col()
@@ -762,88 +951,182 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
         );
     if let Some(detail) = entry.status_detail.as_ref().filter(|d| !d.is_empty()) {
         out = out.child(
-            text(detail.clone()).font(ts::BODY).color(theme.text_secondary).wrap(),
+            if is_missing {
+                text(detail.clone()).font(ts::LABEL).color(theme.text_secondary).wrap()
+            } else {
+                text(detail.clone()).font(ts::BODY).color(theme.text_secondary).wrap()
+            },
         );
+    }
+    if is_missing {
+        out = out.child(Divider::horizontal().build(kit));
     }
     let mut meta = col().key(format!("provider-meta-{}", entry.id)).w_full().gap(2.0);
-    meta = meta.child(
-        text(format!("Kimlik: {}", auth_label(entry.auth_kind)))
-            .font(ts::CAPTION)
-            .color(theme.text_faint),
-    );
-    if let Some(model) = &entry.default_model {
+    if is_missing {
+        // Hero meta collapses to one middot line: what this is, what
+        // it would run by default, and the CLI version if one were
+        // somehow already known.
+        let mut parts: Vec<String> = vec![auth_label(entry.auth_kind).to_string()];
+        if let Some(model) = &entry.default_model {
+            parts.push(model.clone());
+        }
+        if let Some(version) = &entry.cli_version {
+            parts.push(version.clone());
+        }
         meta = meta.child(
-            text(format!("Varsayılan model: {model}"))
+            text(parts.join(" · "))
                 .font(ts::CAPTION)
                 .color(theme.text_faint)
                 .truncate(),
         );
-    }
-    if let Some(base_url) = &entry.default_base_url {
+    } else {
         meta = meta.child(
-            text(base_url.clone())
-                .font(ts::CAPTION)
-                .color(theme.text_faint)
-                .truncate(),
-        );
-    }
-    if let Some(version) = &entry.cli_version {
-        let suffix = match &entry.latest_cli_version {
-            Some(latest) if entry.update_available => format!(" · yeni sürüm: {latest}"),
-            _ => String::new(),
-        };
-        meta = meta.child(
-            text(format!("CLI: {version}{suffix}"))
+            text(format!("Kimlik: {}", auth_label(entry.auth_kind)))
                 .font(ts::CAPTION)
                 .color(theme.text_faint),
         );
-    }
-    if let Some(key_name) = &entry.vault_key_name {
-        let state = if entry.has_vault_key { "kayıtlı" } else { "eksik" };
-        let masked = match &entry.vault_key_masked_preview {
-            Some(m) if entry.has_vault_key && !m.is_empty() => format!(" · {m}"),
-            _ => String::new(),
-        };
-        meta = meta.child(
-            text(format!("Vault anahtarı: {key_name} ({state}{masked})"))
-                .font(ts::CAPTION)
-                .color(theme.text_faint),
-        );
+        if let Some(model) = &entry.default_model {
+            meta = meta.child(
+                text(format!("Varsayılan model: {model}"))
+                    .font(ts::CAPTION)
+                    .color(theme.text_faint)
+                    .truncate(),
+            );
+        }
+        if let Some(base_url) = &entry.default_base_url {
+            meta = meta.child(
+                text(base_url.clone())
+                    .font(ts::CAPTION)
+                    .color(theme.text_faint)
+                    .truncate(),
+            );
+        }
+        if let Some(version) = &entry.cli_version {
+            meta = if entry.update_available {
+                if let Some(latest) = &entry.latest_cli_version {
+                    // The "yeni" badge pattern (accent outline, MICRO),
+                    // carrying the incoming version next to the CLI line.
+                    meta.child(
+                        row()
+                            .key(format!("provider-meta-cli-{}", entry.id))
+                            .gap(6.0)
+                            .center_y()
+                            .child(
+                                text(format!("CLI: {version}"))
+                                    .font(ts::CAPTION)
+                                    .color(theme.text_faint),
+                            )
+                            .child(
+                                el()
+                                    .key(format!("provider-meta-new-{}", entry.id))
+                                    .h(18.0)
+                                    .px(6.0)
+                                    .radius(radius::ROW)
+                                    .border(1.0, theme.accent)
+                                    .center()
+                                    .child(
+                                        text(format!("yeni sürüm: {latest}"))
+                                            .font(ts::MICRO)
+                                            .color(theme.accent),
+                                    ),
+                            ),
+                    )
+                } else {
+                    meta.child(
+                        text(format!("CLI: {version}"))
+                            .font(ts::CAPTION)
+                            .color(theme.text_faint),
+                    )
+                }
+            } else {
+                meta.child(
+                    text(format!("CLI: {version}"))
+                        .font(ts::CAPTION)
+                        .color(theme.text_faint),
+                )
+            };
+        }
+        if let Some(key_name) = &entry.vault_key_name {
+            let state = if entry.has_vault_key { "kayıtlı" } else { "eksik" };
+            let masked = match &entry.vault_key_masked_preview {
+                Some(m) if entry.has_vault_key && !m.is_empty() => format!(" · {m}"),
+                _ => String::new(),
+            };
+            meta = meta.child(
+                text(format!("Vault anahtarı: {key_name} ({state}{masked})"))
+                    .font(ts::CAPTION)
+                    .color(theme.text_faint),
+            );
+        }
     }
     out = out.child(meta).child(setup_section(s, kit, theme, entry, disabled));
 
     if let Some(err) = s.provider_errors.get(&entry.id) {
-        out = out.child(
-            text(err.clone()).role("alert").font(ts::BODY).color(theme.danger).wrap(),
-        );
+        // The install result strip below already carries the install
+        // error verbatim; showing it twice would read as two failures.
+        let dup_of_result = s
+            .provider_install_results
+            .get(&entry.id)
+            .and_then(|r| r.error.as_deref())
+            == Some(err.as_str());
+        if !dup_of_result {
+            out = out.child(
+                text(err.clone()).role("alert").font(ts::BODY).color(theme.danger).wrap(),
+            );
+        }
     }
     if let Some(result) = s.provider_install_results.get(&entry.id) {
+        // Tinted result strip on the kit's status role (hue in the
+        // fill edge and icon, ink stays the text ink), then the
+        // labeled output tail under it.
+        let role = if result.ok { &kit.c.success } else { &kit.c.danger };
+        let msg = if result.ok {
+            "Kurulum tamamlandı.".to_string()
+        } else {
+            result
+                .error
+                .clone()
+                .or_else(|| result.detail.clone())
+                .unwrap_or_else(|| "Kurulum başarısız oldu.".to_string())
+        };
         let mut block = col()
             .key(format!("provider-install-result-{}", entry.id))
             .w_full()
-            .gap(4.0);
-        if result.ok {
-            block = block.child(
-                text("Kurulum tamamlandı.").role("status")
-                    .font(ts::BODY)
-                    .color(theme.success)
-                    .wrap(),
+            .gap(8.0)
+            .child(
+                row()
+                    .key(format!("provider-install-result-strip-{}", entry.id))
+                    .role(if result.ok { "status" } else { "alert" })
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .px(10.0)
+                    .py(8.0)
+                    .radius(radius::ROW)
+                    .fill(role.bg)
+                    .border(1.0, role.border)
+                    .child(
+                        icon(if result.ok { &icons::CHECK } else { &icons::CIRCLE_X }, 14.0)
+                            .color(role.icon),
+                    )
+                    .child(
+                        col()
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .child(
+                                text(msg)
+                                    .font(ts::LABEL)
+                                    .color(role.fg)
+                                    .wrap(),
+                            ),
+                    ),
             );
-        } else {
-            let err = result
-                .error
-                .clone()
-                .unwrap_or_else(|| "Kurulum başarısız oldu.".to_string());
-            block = block.child(text(err).role("alert").font(ts::BODY).color(theme.danger).wrap());
-        }
         if let Some(cmd) = &result.command {
             block = block.child(mono_block(theme, cmd));
         }
         if let Some(output) = &result.output {
-            let all: Vec<&str> = output.lines().collect();
-            let start = all.len().saturating_sub(10);
-            if start < all.len() {
-                block = block.child(mono_block(theme, &all[start..].join("\n")));
+            if !output.trim().is_empty() {
+                block = block.child(labeled_mono(theme, "Çıktı", &last_lines(output, 10)));
             }
         }
         out = out.child(block);
@@ -1228,7 +1511,7 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
                         let mut checkbox = el()
                             .key(format!("provider-model-check-{}-{}", entry.id, model.id))
                             .size(16.0, 16.0)
-                            .radius(4.0)
+                            .radius(radius::ROW)
                             .border(1.0, if visible { theme.accent } else { theme.border })
                             .fill(if visible {
                                 theme.selected_fill
@@ -1288,30 +1571,34 @@ fn card(s: &AppState, kit: &Kit, theme: &UiTheme, entry: &ProviderCatalogEntry) 
                                     .child(text("yeni").font(ts::MICRO).color(theme.accent)),
                             );
                         }
+                        let pin_label = if pinned {
+                            format!("Pinlemeyi kaldır: {pin_model}")
+                        } else {
+                            format!("Pinle: {pin_model}")
+                        };
                         row_el = row_el.child(
                             el()
                                 .key(format!("provider-model-pin-{}-{}", entry.id, model.id))
                                 .role("button")
-                                .label(if pinned {
-                                    format!("Pinlemeyi kaldır: {pin_model}")
-                                } else {
-                                    format!("Pinle: {pin_model}")
-                                })
+                                .label(pin_label.clone())
+                                .help(pin_label)
                                 .focusable(true)
                                 .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
-                                .h(24.0)
-                                .px(8.0)
+                                .size(hit::SM, hit::SM)
                                 .radius(radius::ROW)
-                                .border(1.0, if pinned { theme.accent } else { theme.border })
+                                .fill(with_alpha(theme.text, 0.0))
+                                .hover(theme.hover_fill)
+                                .token_hover_motion(mot::hover(), mot::hover())
                                 .center()
                                 .on_press(move |st: &mut AppState| {
                                     st.toggle_header_pinned_model(&pin_entry, &pin_model);
                                 })
                                 .child(
-                                    text(if pinned { "Pinli" } else { "Pinle" })
-                                        .font(ts::CAPTION)
-                                        .color(if pinned { theme.accent } else { theme.text_secondary })
-                                        .truncate(),
+                                    icon(
+                                        if pinned { &icons::STAR } else { &icons::STAR_OUTLINE },
+                                        16.0,
+                                    )
+                                    .color(if pinned { theme.accent } else { theme.text_secondary }),
                                 ),
                         );
                         block = block.child(row_el);
@@ -1350,6 +1637,75 @@ fn centered_pane(key: &str, body: El) -> El {
         .min_h(0.0)
         .center()
         .child(body)
+}
+
+/// First-load placeholder: skeleton rows in the same 760 measure the
+/// real list will occupy, so the pane does not jump when the catalog
+/// lands. The loading words ride in the status label (the skeletons
+/// themselves are hidden from assistive technology).
+fn loading_pane(kit: &Kit, theme: &UiTheme) -> El {
+    let mut rows = col()
+        .key("providers-loading-content")
+        .w_full()
+        .max_w(CONTENT_WIDTH)
+        .px(16.0)
+        .py(12.0)
+        .gap(12.0);
+    for i in 0..3 {
+        rows = rows.child(
+            row()
+                .key(format!("providers-loading-row-{i}"))
+                .w_full()
+                .gap(10.0)
+                .center_y()
+                .child(
+                    Skeleton::new()
+                        .size(36.0, 36.0)
+                        .radius(radius::CARD)
+                        .color(theme.raised)
+                        .build(kit),
+                )
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .child(
+                            Skeleton::new()
+                                .width(180.0)
+                                .height(14.0)
+                                .radius(radius::ROW)
+                                .color(theme.raised)
+                                .build(kit),
+                        )
+                        .child(
+                            Skeleton::new()
+                                .width(260.0)
+                                .height(14.0)
+                                .radius(radius::ROW)
+                                .color(theme.raised)
+                                .build(kit),
+                        ),
+                )
+                .child(
+                    Skeleton::new()
+                        .width(88.0)
+                        .height(22.0)
+                        .radius(radius::CARD)
+                        .color(theme.raised)
+                        .build(kit),
+                ),
+        );
+    }
+    col()
+        .key("providers-loading")
+        .role("status")
+        .label("Sağlayıcılar yükleniyor…")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .center()
+        .child(rows)
 }
 
 pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
@@ -1418,17 +1774,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .child(Divider::horizontal().build(kit));
 
     if s.providers_loading && s.providers.is_empty() {
-        root = root.child(centered_pane(
-            "providers-loading",
-            col()
-                .gap(8.0)
-                .center()
-                .child(
-                    text("Sağlayıcılar yükleniyor…")
-                        .font(ts::BODY)
-                        .color(theme.text_secondary),
-                ),
-        ));
+        root = root.child(loading_pane(kit, theme));
     } else if s.providers.is_empty() {
         if let Some(err) = &s.providers_error {
             root = root.child(centered_pane(
@@ -1475,28 +1821,19 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         } else {
             // Not requested yet (poll trigger fires on the next frame);
             // show the same honest loading state instead of a flash of empty.
-            root = root.child(centered_pane(
-                "providers-loading",
-                col()
-                    .gap(8.0)
-                    .center()
-                    .child(
-                        text("Sağlayıcılar yükleniyor…")
-                            .font(ts::BODY)
-                            .color(theme.text_secondary),
-                    ),
-            ));
+            root = root.child(loading_pane(kit, theme));
         }
     } else {
+        // Settings measure (settings.rs): the scroll column centers a
+        // max-760 content column, so cards hold the reading measure at
+        // any window width instead of stretching edge to edge.
         let mut list = col()
-            .key("providers-list")
+            .key("providers-content")
             .w_full()
-            .grow(1.0)
-            .min_h(0.0)
+            .max_w(CONTENT_WIDTH)
             .px(16.0)
             .py(12.0)
-            .gap(12.0)
-            .scroll(ScrollSpec::default());
+            .gap(12.0);
         if let Some(err) = &s.providers_error {
             list = list.child(
                 row()
@@ -1521,7 +1858,21 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         for entry in &s.providers {
             list = list.child(card(s, kit, theme, entry));
         }
-        root = root.child(list);
+        root = root.child(
+            col()
+                .key("providers-list")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(
+                    col()
+                        .key("providers-center")
+                        .w_full()
+                        .center()
+                        .child(list),
+                ),
+        );
     }
     root
 }

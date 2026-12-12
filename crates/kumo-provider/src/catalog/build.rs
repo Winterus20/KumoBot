@@ -1,5 +1,6 @@
 use kumo_proto::{
-    AcpPreset, ProviderAuthKind, ProviderCatalogEntry, ProviderKind, ProviderSetupStep,
+    AcpPreset, ProviderAuthKind, ProviderCatalogEntry, ProviderInstallState, ProviderKind,
+    ProviderSetupStep,
 };
 use kumo_security::Vault;
 
@@ -171,6 +172,7 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             latest_cli_version: None,
             update_available: false,
             update_command: None,
+            install_state: ProviderInstallState::default(),
         },
         ProviderCatalogEntry {
             setup_step: ProviderSetupStep::default(),
@@ -193,6 +195,7 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             latest_cli_version: None,
             update_available: false,
             update_command: None,
+            install_state: ProviderInstallState::default(),
         },
         ProviderCatalogEntry {
             setup_step: ProviderSetupStep::default(),
@@ -218,6 +221,7 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             latest_cli_version: None,
             update_available: false,
             update_command: None,
+            install_state: ProviderInstallState::default(),
         },
         ProviderCatalogEntry {
             setup_step: ProviderSetupStep::default(),
@@ -240,6 +244,7 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             latest_cli_version: None,
             update_available: false,
             update_command: None,
+            install_state: ProviderInstallState::default(),
         },
         ProviderCatalogEntry {
             setup_step: ProviderSetupStep::default(),
@@ -271,6 +276,7 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             latest_cli_version: None,
             update_available: false,
             update_command: None,
+            install_state: ProviderInstallState::default(),
         },
         ProviderCatalogEntry {
             setup_step: ProviderSetupStep::default(),
@@ -297,6 +303,7 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
             latest_cli_version: None,
             update_available: false,
             update_command: None,
+            install_state: ProviderInstallState::default(),
         },
     ];
 
@@ -311,18 +318,22 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
     // update_command. Rails without a spec (API-key/SDK) are skipped.
     for entry in &mut entries {
         let Some(spec) = crate::install::install_spec(&entry.id) else {
+            // No installable CLI dependency: nothing for the UI to install.
+            entry.install_state = ProviderInstallState::NotRequired;
             continue;
         };
         if !spec.is_installed() {
+            entry.install_state = ProviderInstallState::Missing;
             continue;
         }
+        entry.install_state = ProviderInstallState::Installed;
         if entry.cli_version.is_none() {
             entry.cli_version = cli_version(spec.binary);
         }
         entry.latest_cli_version = latest_cli_version(&entry.id).await;
         let installed_version = entry.cli_version.clone();
         let latest_version = entry.latest_cli_version.clone();
-        if let (Some(installed), Some(latest)) = (installed_version, latest_version) {
+        if let (Some(installed), Some(latest)) = (installed_version.clone(), latest_version.clone()) {
             if version_is_newer(&installed, &latest) {
                 let update_command = spec
                     .upgrade_command
@@ -333,6 +344,17 @@ pub async fn build_provider_catalog(vault: &Vault) -> Vec<ProviderCatalogEntry> 
                 entry.install_command = Some(update_command.clone());
                 entry.update_command = Some(update_command);
             }
+        } else if entry.id == "acp_antigravity" && latest_version.is_none() {
+            // Antigravity has no machine-readable latest version, so an
+            // update can never be detected by comparison; still advertise
+            // the (re)install command that performs the update in place,
+            // without claiming an update is known to be available. OpenCode
+            // keeps its existing behaviour (no command when unknown).
+            entry.update_command = Some(
+                spec.upgrade_command
+                    .clone()
+                    .unwrap_or_else(|| spec.command_display.clone()),
+            );
         }
     }
 

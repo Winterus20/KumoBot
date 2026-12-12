@@ -154,3 +154,51 @@ async fn migration_v3_applies_once_and_reruns_are_noops() {
         .unwrap();
     assert_eq!(applied_after, crate::schema::MIGRATIONS.len() as i64);
 }
+
+#[tokio::test]
+async fn migration_v17_creates_ui_prefs_and_roundtrips() {
+    let db = Db::open_in_memory().unwrap();
+
+    let (max_version, has_ui_prefs): (i64, i64) = db
+        .with_conn_sync(|conn| {
+            let version: i64 =
+                conn.query_row("SELECT MAX(version) FROM schema_migrations", [], |r| {
+                    r.get(0)
+                })?;
+            let has_table: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'ui_prefs'",
+                [],
+                |r| r.get(0),
+            )?;
+            Ok((version, has_table))
+        })
+        .unwrap();
+    assert_eq!(max_version, 17);
+    assert_eq!(has_ui_prefs, 1);
+
+    // Unset scope/key reads back as None, then set/get round-trips and
+    // re-setting the same key upserts instead of conflicting.
+    assert_eq!(
+        db.get_ui_pref("global", "header_model_prefs").await.unwrap(),
+        None
+    );
+    db.set_ui_pref("global", "header_model_prefs", r#"{"visible":{}}"#)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.get_ui_pref("global", "header_model_prefs").await.unwrap().as_deref(),
+        Some(r#"{"visible":{}}"#)
+    );
+    db.set_ui_pref("global", "header_model_prefs", r#"{"visible":{"a":["m1"]}}"#)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.get_ui_pref("global", "header_model_prefs").await.unwrap().as_deref(),
+        Some(r#"{"visible":{"a":["m1"]}}"#)
+    );
+    // Scopes are independent namespaces.
+    assert_eq!(
+        db.get_ui_pref("other", "header_model_prefs").await.unwrap(),
+        None
+    );
+}

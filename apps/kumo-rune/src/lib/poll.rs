@@ -144,6 +144,12 @@ pub(super) fn poll_app(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
     if s.tab == RailTab::Providers && s.ensure_providers_loaded() {
         changed = true;
     }
+    // Pending provider logins auto-poll their status (~4 s) so the
+    // device-flow code screen advances on its own; the manual
+    // "Durumu sorgula" button remains the fallback.
+    if s.tick_provider_login_polls(now) {
+        changed = true;
+    }
     // First entry to the Settings tab auto-loads Daemon/MCP/Vault once (task-26).
     if s.tab == RailTab::Settings && !s.settings_requested {
         s.ensure_settings_loaded();

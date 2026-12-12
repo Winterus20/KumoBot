@@ -59,6 +59,13 @@ mod tests {
         ProviderInstallKind::export_all(&cfg).unwrap();
         ProviderInstallRequest::export_all(&cfg).unwrap();
         ProviderInstallResponse::export_all(&cfg).unwrap();
+        ProviderInstallState::export_all(&cfg).unwrap();
+        ProviderInstallPhase::export_all(&cfg).unwrap();
+        ProviderInstallStatusAction::export_all(&cfg).unwrap();
+        ProviderInstallStatusRequest::export_all(&cfg).unwrap();
+        ProviderInstallStatusResponse::export_all(&cfg).unwrap();
+        ModelRef::export_all(&cfg).unwrap();
+        UiModelPrefs::export_all(&cfg).unwrap();
         BotAppearance::export_all(&cfg).unwrap();
         BotProfile::export_all(&cfg).unwrap();
         CreateBotRequest::export_all(&cfg).unwrap();

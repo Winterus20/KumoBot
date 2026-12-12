@@ -6,6 +6,11 @@ import type { ProviderSetupStep } from "./ProviderSetupStep";
  */
 export type ProviderInstallResponse = { ok: boolean, 
 /**
+ * Background job session id, set only when the request asked for a
+ * background start; poll it via `POST /api/providers/install/status`.
+ */
+session_id?: string, 
+/**
  * `true` once the binary resolves on the daemon's `PATH` after the attempt.
  */
 installed: boolean, 
