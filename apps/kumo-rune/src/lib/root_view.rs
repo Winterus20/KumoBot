@@ -209,6 +209,19 @@ fn computer_takeover_toggle(s: &AppState, theme: &UiTheme, win_w: f32, win_h: f3
     if s.tab != RailTab::Chat || !s.computer_takeover_toggle_visible(bot_id) {
         return None;
     }
+    // The live-frame overlay carries the same pill bottom-center of
+    // the computer screen while the İş panel shows a fresh frame;
+    // the window pill stands down then so exactly one Devral shows.
+    if s.right_panel_open
+        && s.right_panel_tab == 1
+        && s.computer_frames.contains_key(bot_id)
+        && !crate::computer_labels::frame_image_closed(
+            s.computer_frame_state(bot_id),
+            s.computer_frame_age_ms(bot_id),
+        )
+    {
+        return None;
+    }
     // While a takeover is in flight the pill shows the flight's own
     // direction and takes no press: a second click can never send a
     // second Take (the state seam refuses it too).
