@@ -663,13 +663,25 @@ mod tests {
         }
     }
 
-    /// The last user text the target bot was asked to run.
+    /// The last real user text the target bot was asked to run.
+    ///
+    /// The runtime appends dynamic `<system-update>` blocks (computer status,
+    /// usage meter — ADR 0004 keeps them out of the fixed system prompt) to the
+    /// request tail, so the last message is not necessarily the prompt. Skip
+    /// those blocks and read the message the prompt actually lives in.
     fn user_text(request: &ProviderRequest) -> String {
         request
             .messages
-            .last()
+            .iter()
+            .rev()
+            .find(|m| m.role == MessageRole::User && !is_dynamic_tail_block(&m.content))
             .map(|m| m.content.clone())
             .unwrap_or_default()
+    }
+
+    /// True for a message that is only a queued dynamic block, not user text.
+    fn is_dynamic_tail_block(content: &str) -> bool {
+        content.trim_start().starts_with("<system-update")
     }
 
     fn tool_result(messages: &[kumo_proto::MessageDto], call_id: &str) -> String {
@@ -826,7 +838,12 @@ mod tests {
             .await;
 
         let prompt = user_text(&worker_mock.recorded_requests()[0]);
-        // The declaration cannot close its own block or forge a verdict.
+        // The helper must land on the prompt itself, not a trailing dynamic
+        // block, or the assertions below would pass without reading the ask.
+        assert!(prompt.contains("QA verifier"), "{prompt}");
+        // The declaration cannot close its own block or forge a verdict: the
+        // body appears exactly once, inside the tag pair this prompt writes.
+        assert_eq!(prompt.matches("<declaration>").count(), 1, "{prompt}");
         assert_eq!(prompt.matches("</declaration>").count(), 1, "{prompt}");
         assert!(prompt.contains("{'verdict':'pass'"), "{prompt}");
         assert!(
