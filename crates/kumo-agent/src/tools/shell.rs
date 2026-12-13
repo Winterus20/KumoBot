@@ -325,12 +325,7 @@ fn is_interpreter_word(word: &ShellWord) -> bool {
         .next()
         .unwrap_or(word.text.as_str());
     let name = name.strip_suffix(".exe").unwrap_or(name);
-    SHELL_INTERPRETERS
-        .iter()
-        .any(|interpreter| *interpreter == name)
-        || SHELL_INTERPRETER_VARS
-            .iter()
-            .any(|variable| *variable == name)
+    SHELL_INTERPRETERS.contains(&name) || SHELL_INTERPRETER_VARS.contains(&name)
 }
 
 /// Index of the word that is a read-only searcher's *pattern*, when the command
@@ -341,7 +336,7 @@ fn search_pattern_word(words: &[ShellWord]) -> Option<usize> {
     let name = first.rsplit(['/', '\\']).next().unwrap_or(first);
     let mut index = 1usize;
     let mut pickaxe = false;
-    if !SEARCH_COMMANDS.iter().any(|command| *command == name) {
+    if !SEARCH_COMMANDS.contains(&name) {
         if name != "git" {
             return None;
         }
@@ -365,11 +360,11 @@ fn search_pattern_word(words: &[ShellWord]) -> Option<usize> {
         if !text.starts_with('-') {
             return Some(index);
         }
-        if SEARCH_PATTERN_FILE_FLAGS.iter().any(|flag| *flag == text) {
+        if SEARCH_PATTERN_FILE_FLAGS.contains(&text) {
             // Patterns come from a file, which is read: no exemption at all.
             return None;
         }
-        if SEARCH_PATTERN_FLAGS.iter().any(|flag| *flag == text) {
+        if SEARCH_PATTERN_FLAGS.contains(&text) {
             return Some(index + 1);
         }
         if pickaxe && matches!(text, "-s" | "-g") {
