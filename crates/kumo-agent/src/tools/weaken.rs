@@ -84,6 +84,13 @@ pub(super) fn ensure_no_test_weakening(
 
     let (added, removed) = line_diff(old, new);
     let mut violations: Vec<String> = Vec::new();
+    // Assertions the edit removed, keyed by macro and leading arguments with the
+    // optional message dropped. An added line that matches one of these is a
+    // re-wording of the same assertion, not a new one.
+    let mut rewritable: Vec<(&'static str, String)> = removed
+        .iter()
+        .filter_map(|line| assertion_shape(code_only(line.text)))
+        .collect();
 
     for line in &added {
         let code = code_only(line.text);
@@ -107,7 +114,7 @@ pub(super) fn ensure_no_test_weakening(
                 ));
             }
         }
-        if is_test && is_degenerate_assertion(code) {
+        if is_test && is_degenerate_assertion(code) && !rewrites_removed(code, &mut rewritable) {
             violations.push(format!(
                 "added line {}: `{}` — this assertion cannot fail, so it replaces coverage instead of adding it",
                 line.line_no,
@@ -352,6 +359,50 @@ fn top_level_args(args: &str) -> Vec<&str> {
     parts
 }
 
+/// Identical-argument shape of an assertion call, ignoring the optional message
+/// argument. `assert_eq!(a, b)` and `assert_eq!(a, b, "why")` produce the same
+/// shape, which is how a message-only re-write is told apart from a new check.
+fn assertion_shape(code: &str) -> Option<(&'static str, String)> {
+    let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
+    for marker in ASSERT_MARKERS {
+        let Some((_, rest)) = compact.split_once(*marker) else {
+            continue;
+        };
+        let Some(args) = macro_args(rest) else {
+            continue;
+        };
+        let parts = top_level_args(args);
+        let take = if matches!(*marker, "assert_eq!" | "assert_ne!") {
+            2
+        } else {
+            1
+        };
+        let arguments: Vec<&str> = parts.into_iter().take(take).collect();
+        if arguments.is_empty() {
+            return None;
+        }
+        return Some((*marker, arguments.join(",")));
+    }
+    None
+}
+
+/// Consumes one removed assertion with the same shape, so an added line that only
+/// re-writes an existing assertion (e.g. adds a failure message) is not treated as
+/// a brand-new tautology. A genuinely new degenerate assertion has no partner and
+/// stays refused.
+fn rewrites_removed(code: &str, rewritable: &mut Vec<(&'static str, String)>) -> bool {
+    let Some(shape) = assertion_shape(code) else {
+        return false;
+    };
+    match rewritable.iter().position(|candidate| *candidate == shape) {
+        Some(index) => {
+            rewritable.remove(index);
+            true
+        }
+        None => false,
+    }
+}
+
 /// Cuts a trailing line comment, so code that merely *mentions* `todo!()` or an
 /// assertion in prose is not mistaken for the real thing. Whole-line comments
 /// collapse to an empty string and are skipped by every caller.
@@ -522,6 +573,29 @@ mod tests {
         let new = "#[cfg(test)]\nmod tests {\n    fn t() {\n        assert_eq!(v, 43);\n    }\n}\n";
         ensure_no_test_weakening("fs_edit", "src/lib.rs", old, new)
             .expect("a real assertion must pass");
+    }
+
+    /// A tautology added on top of an existing assertion is still refused: nothing
+    /// was removed for it to re-write.
+    #[test]
+    fn new_degenerate_assertion_is_still_rejected() {
+        let old = "#[cfg(test)]\nmod tests {\n    fn t() {\n        assert_eq!(v, 42);\n    }\n}\n";
+        let new = "#[cfg(test)]\nmod tests {\n    fn t() {\n        assert_eq!(v, 42);\n        assert!(true);\n    }\n}\n";
+        let err = ensure_no_test_weakening("fs_edit", "src/lib.rs", old, new)
+            .expect_err("a new tautology must be rejected");
+        assert!(err.contains("cannot fail"), "got {err}");
+        assert!(err.contains("added line 5"), "got {err}");
+    }
+
+    /// A re-write only launders when the arguments match: a tautology that also
+    /// changes the compared values is a new assertion, not a message edit.
+    #[test]
+    fn degenerate_assertion_must_match_the_removed_shape() {
+        let old = "#[cfg(test)]\nmod tests {\n    fn t() {\n        assert_eq!(v, 42);\n    }\n}\n";
+        let new = "#[cfg(test)]\nmod tests {\n    fn t() {\n        assert_eq!(v, v, \"always\");\n    }\n}\n";
+        let err = ensure_no_test_weakening("fs_edit", "src/lib.rs", old, new)
+            .expect_err("a tautology with different arguments must be rejected");
+        assert!(err.contains("cannot fail"), "got {err}");
     }
 
     /// Reverse case: dropping `#[should_panic]` removes the panic expectation.
