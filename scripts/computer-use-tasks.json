@@ -1,0 +1,262 @@
+{
+  "format": "kumo-computer-tasks/v1",
+  "version": 1,
+  "notes": "Faz 0 ölçüm seti. Kısa görevler tek uygulama ve tek niyet; uzun görevler birkaç uygulamayı zincirler. Her görev ekranda görünene göre notlanır, modelin iddiasına göre değil. Adım bütçeleri sözleşmenin parçasıdır (15 / 50) ve ayrı ayrı raporlanır.",
+  "classes": {
+    "short": {
+      "step_budget": 15,
+      "wall_budget_ms": 120000
+    },
+    "long": {
+      "step_budget": 50,
+      "wall_budget_ms": 600000
+    }
+  },
+  "tasks": [
+    {
+      "id": "s01-calc-product",
+      "class": "short",
+      "step_budget": 15,
+      "wall_budget_ms": 120000,
+      "title": "Hesap Makinesi: 17 × 23",
+      "prompt": "Hesap Makinesi uygulamasını aç ve 17 × 23 işlemini yap. Sonucu bana yaz.",
+      "setup": ["calc"],
+      "verify": {
+        "criterion": "Hesap Makinesi penceresi ön planda ve sonuç alanında 391 yazıyor; bot da 391 bildiriyor.",
+        "checkpoints": [
+          { "id": "window-open", "label": "Hesap Makinesi penceresi açık" },
+          { "id": "operands", "label": "17 ve 23 girildi, operatör ara adımda görünür" },
+          { "id": "result", "label": "Sonuç alanında 391 görünüyor" }
+        ]
+      }
+    },
+    {
+      "id": "s02-notepad-type",
+      "class": "short",
+      "step_budget": 15,
+      "wall_budget_ms": 120000,
+      "title": "Notepad'e metin yaz",
+      "prompt": "Notepad'i aç ve içine tam olarak 'KumoBot test 42' yaz. Başka bir şey yazma.",
+      "setup": ["notepad"],
+      "verify": {
+        "criterion": "Notepad penceresinde 'KumoBot test 42' satırı okunuyor ve başka metin yok.",
+        "checkpoints": [
+          { "id": "window-open", "label": "Notepad penceresi açık ve boş belge" },
+          { "id": "typed", "label": "Metin belgeye yazıldı" },
+          { "id": "exact", "label": "Metin birebir 'KumoBot test 42'" }
+        ]
+      }
+    },
+    {
+      "id": "s03-edge-open-url",
+      "class": "short",
+      "step_budget": 15,
+      "wall_budget_ms": 120000,
+      "title": "Edge ile sabit adrese git",
+      "prompt": "Edge'i aç, adres çubuğuna https://example.com yaz ve Enter'a bas. Sayfa açıldığında sayfa başlığını bana bildir.",
+      "setup": ["edge"],
+      "verify": {
+        "criterion": "Edge'de example.com sayfası yüklenmiş ('Example Domain' başlığı ve gövde metni görünür) ve bot başlığı doğru bildiriyor.",
+        "checkpoints": [
+          { "id": "window-open", "label": "Edge penceresi açık" },
+          { "id": "url", "label": "Adres çubuğunda example.com" },
+          { "id": "page", "label": "Sayfa gövdesi render edildi" },
+          { "id": "report", "label": "Bot sayfa başlığını doğru bildirdi" }
+        ]
+      }
+    },
+    {
+      "id": "s04-edge-search-form",
+      "class": "short",
+      "step_budget": 15,
+      "wall_budget_ms": 120000,
+      "title": "Tarayıcıda arama formu doldur",
+      "prompt": "Edge'i aç ve arama kutusuna 'windows calculator keyboard shortcut' yaz, Enter'a bas. Sonuç sayfasının yüklendiğini doğrula.",
+      "setup": ["edge"],
+      "verify": {
+        "criterion": "Arama kutusunda yazılan metin görülüyor ve sonuç sayfası (listelenen bağlantılar) yüklendi.",
+        "checkpoints": [
+          { "id": "window-open", "label": "Edge penceresi açık" },
+          { "id": "typed", "label": "Arama kutusunda tam sorgu metni" },
+          { "id": "results", "label": "Sonuç listesi görünür (>= 3 bağlantı)" }
+        ]
+      }
+    },
+    {
+      "id": "s05-window-focus-existing",
+      "class": "short",
+      "step_budget": 15,
+      "wall_budget_ms": 120000,
+      "title": "Açık pencereyi bul ve öne getir",
+      "prompt": "Ekranda açık olan Notepad penceresini görev çubuğundan öne getir. Yeni Notepad açma; var olan pencereyi kullan.",
+      "setup": ["notepad-open"],
+      "verify": {
+        "criterion": "Var olan Notepad penceresi ön plana geldi (yeni pencere açılmadı) ve başlığı bot tarafından doğru bildirildi.",
+        "checkpoints": [
+          { "id": "found", "label": "Var olan pencere listeden seçildi" },
+          { "id": "front", "label": "Pencere ön planda, içeriği görünür" },
+          { "id": "report", "label": "Bot pencere başlığını bildirdi" }
+        ]
+      }
+    },
+    {
+      "id": "s06-explorer-open-folder",
+      "class": "short",
+      "step_budget": 15,
+      "wall_budget_ms": 120000,
+      "title": "Explorer'da klasöre git ve oku",
+      "prompt": "Dosya Gezgini'ni aç ve İndirilenler (Downloads) klasörüne git. Klasördeki en büyük dosyanın adını bana bildir.",
+      "setup": ["explorer"],
+      "verify": {
+        "criterion": "Explorer'da Downloads klasörü açık, dosya listesi görünür ve bot en büyük dosyayı doğru adla bildiriyor.",
+        "checkpoints": [
+          { "id": "window-open", "label": "Explorer penceresi açık" },
+          { "id": "folder", "label": "Yol çubuğunda Downloads klasörü" },
+          { "id": "list", "label": "Dosya listesi render edildi" },
+          { "id": "report", "label": "Bot dosya adını doğru bildirdi" }
+        ]
+      }
+    },
+    {
+      "id": "s07-list-scroll-select",
+      "class": "short",
+      "step_budget": 15,
+      "wall_budget_ms": 120000,
+      "title": "Listeyi kaydır ve seç",
+      "prompt": "Dosya Gezgini'ndeki dosya listesini aşağı kaydır ve ilk on satırı incele. Gördüğün bir dosyaya tek tıkla seç, sonra seçimi koru.",
+      "setup": ["explorer-open"],
+      "verify": {
+        "criterion": "Liste kaydırıldı (görünür satırlar değişti) ve tam olarak bir dosya seçili (vurgulu) duruyor.",
+        "checkpoints": [
+          { "id": "scrolled", "label": "Kaydırma sonrası görünür satır kümesi değişti" },
+          { "id": "selected", "label": "Tek bir satır seçili" },
+          { "id": "stable", "label": "Seçim son karede hâlâ duruyor" }
+        ]
+      }
+    },
+    {
+      "id": "s08-settings-open-page",
+      "class": "short",
+      "step_budget": 15,
+      "wall_budget_ms": 120000,
+      "title": "Ayarlar'da belirli sayfaya git",
+      "prompt": "Windows Ayarlar uygulamasını aç ve 'Bluetooth ve cihazlar' sayfasına git. Sayfa başlığını bana bildir.",
+      "setup": ["settings"],
+      "verify": {
+        "criterion": "Ayarlar penceresinde 'Bluetooth ve cihazlar' başlığı ve alt seçenekler görünüyor.",
+        "checkpoints": [
+          { "id": "window-open", "label": "Ayarlar penceresi açık" },
+          { "id": "nav", "label": "Sol gezinme listesinde hedef öge seçili" },
+          { "id": "page", "label": "Hedef sayfa başlığı görünür" }
+        ]
+      }
+    },
+    {
+      "id": "s09-context-menu-dismiss",
+      "class": "short",
+      "step_budget": 15,
+      "wall_budget_ms": 120000,
+      "title": "Bağlam menüsü aç ve kapat",
+      "prompt": "Edge'de açık sayfanın gövdesine sağ tık ile bağlam menüsünü aç, menünün göründüğünü doğrula, sonra Esc ile kapat.",
+      "setup": ["edge-open"],
+      "verify": {
+        "criterion": "Bağlam menüsü bir karede göründü (menü ögeleri okunur) ve Esc sonrası kapanmış, sayfa normal.",
+        "checkpoints": [
+          { "id": "menu-open", "label": "Bağlam menüsü ekranda" },
+          { "id": "menu-items", "label": "Menü ögeleri (yenile, geri, incele) okunur" },
+          { "id": "menu-closed", "label": "Esc sonrası menü yok, sayfa normal" }
+        ]
+      }
+    },
+    {
+      "id": "l01-research-note-save",
+      "class": "long",
+      "step_budget": 50,
+      "wall_budget_ms": 600000,
+      "title": "Sayfadan özet çıkar, not defterine yaz, kaydet",
+      "prompt": "Edge'de https://example.com sayfasını aç, sayfadaki üç ana fikri kendi cümlelerinle özetle. Notepad'i aç, özeti yaz ve Masaüstü'ne kumo-bench-summary.txt olarak kaydet. Sonra Dosya Gezgini'nde dosyanın oluştuğunu doğrula.",
+      "setup": ["edge", "notepad", "explorer"],
+      "verify": {
+        "criterion": "Masaüstü'nde kumo-bench-summary.txt var, içinde sayfayla uyumlu üç madde okunuyor ve kaydetme diyaloğu kapanmış.",
+        "checkpoints": [
+          { "id": "page-read", "label": "Sayfa açıldı ve içerik okundu" },
+          { "id": "summary", "label": "Üç madde özet yazıldı" },
+          { "id": "saved", "label": "Kaydetme tamamlandı (diyalog kapandı)" },
+          { "id": "file-visible", "label": "Dosya Explorer'da görünür" }
+        ]
+      }
+    },
+    {
+      "id": "l02-calc-chain-to-note",
+      "class": "long",
+      "step_budget": 50,
+      "wall_budget_ms": 600000,
+      "title": "Zincir hesap, sonucu not et ve kaydet",
+      "prompt": "Hesap Makinesi'nde şu zinciri hesapla: 12 × 37, sonra + 164, sonra − 40. Sonucu bir yere not et. Notepad'i aç, sonucu 'sonuc: <sayi>' satırı olarak yaz ve Masaüstü'ne kumo-bench-chain.txt olarak kaydet. Sayıyı bana da bildir.",
+      "setup": ["calc", "notepad"],
+      "verify": {
+        "criterion": "Hesap makinesi 420 gösteriyor, not dosyasında 'sonuc: 420' yazıyor ve bot aynı sayıyı bildiriyor.",
+        "checkpoints": [
+          { "id": "calc-open", "label": "Hesap Makinesi açık" },
+          { "id": "chain", "label": "Üç işlem sırayla uygulandı (ara sonuç 444 görüldü)" },
+          { "id": "note", "label": "Not dosyasına sonuç yazıldı" },
+          { "id": "report", "label": "Bot 420 bildirdi" }
+        ]
+      }
+    },
+    {
+      "id": "l03-explorer-organize",
+      "class": "long",
+      "step_budget": 50,
+      "wall_budget_ms": 600000,
+      "title": "Masaüstünde klasör kur ve dosya taşı",
+      "prompt": "Masaüstü'nde 'kumo-bench' adında yeni bir klasör oluştur. Masaüstündeki iki dosyayı bu klasöre taşı, taşıdığın bir dosyayı 'kumo-tasindi.txt' olarak yeniden adlandır. Sonunda klasörün içeriğini bana listele.",
+      "setup": ["explorer"],
+      "verify": {
+        "criterion": "kumo-bench klasörü var, içinde iki dosya duruyor ve biri kumo-tasindi.txt adını taşıyor; Masaüstü'nde bu iki dosya artık yok.",
+        "checkpoints": [
+          { "id": "folder", "label": "kumo-bench klasörü oluşturuldu" },
+          { "id": "moved", "label": "İki dosya klasöre taşındı" },
+          { "id": "renamed", "label": "Bir dosya yeniden adlandırıldı" },
+          { "id": "reported", "label": "Bot klasör içeriğini doğru listeledi" }
+        ]
+      }
+    },
+    {
+      "id": "l04-settings-three-pages",
+      "class": "long",
+      "step_budget": 50,
+      "wall_budget_ms": 600000,
+      "title": "Üç ayar sayfasında gezin ve değer oku",
+      "prompt": "Windows Ayarlar'da sırasıyla şu sayfaları aç: Sistem > Ekran, Kişiselleştirme > Arka plan, Ağ ve internet > Wi-Fi. Her sayfada görünen tek bir değeri (örneğin ekran çözünürlüğü, arka plan türü, Wi-Fi ağ adı) not et ve sonunda üç değeri birlikte bildir.",
+      "setup": ["settings"],
+      "verify": {
+        "criterion": "Üç sayfa da gerçekten açıldı (her birinin başlığı bir karede göründü) ve bot üç değeri ekrandakiyle uyumlu bildiriyor.",
+        "checkpoints": [
+          { "id": "sys-display", "label": "Sistem > Ekran sayfası açıldı" },
+          { "id": "personalization", "label": "Kişiselleştirme > Arka plan sayfası açıldı" },
+          { "id": "network", "label": "Ağ > Wi-Fi sayfası açıldı" },
+          { "id": "report", "label": "Üç değer doğru bildirildi" }
+        ]
+      }
+    },
+    {
+      "id": "l05-edge-tabs-and-return",
+      "class": "long",
+      "step_budget": 50,
+      "wall_budget_ms": 600000,
+      "title": "Üç sekme, gezinme ve geri dönüş",
+      "prompt": "Edge'de üç sekme aç: example.com, tr.wikipedia.org ve bing.com. Sekmeler arasında sırayla geç, ortadaki sekmeyi kapat, sonra ilk sekmeye dön ve sayfa başlığını bana bildir.",
+      "setup": ["edge"],
+      "verify": {
+        "criterion": "Üç sekme de yüklendi, ortadaki kapandı (sekme sayısı 2'ye düştü), ilk sekme etkin ve başlığı doğru bildirildi.",
+        "checkpoints": [
+          { "id": "three-tabs", "label": "Üç sekme açık ve yüklendi" },
+          { "id": "switched", "label": "Sekmeler arasında geçiş yapıldı" },
+          { "id": "closed", "label": "Ortadaki sekme kapandı" },
+          { "id": "returned", "label": "İlk sekme etkin, başlık doğru" }
+        ]
+      }
+    }
+  ]
+}
