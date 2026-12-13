@@ -49,15 +49,26 @@ pub(crate) enum ComputerActionGate {
 pub(crate) enum GateReason {
     /// Açık mode: nothing asks, everything is audited.
     OpenMode,
-    /// HerŞeyiSor + a read-only surface tool (proto Reading partition,
-    /// synthetic read, or the proto browser read partition).
+    /// Any mode + a read-only surface tool (proto Reading partition,
+    /// `computer-` synthetic read, or the proto browser read partition).
+    /// Owner decision: reads never ask, and their silent pass is what the
+    /// audit row exists for.
     ReadExempt,
-    /// Otomatik + no hard class + a `low` (or absent) risk claim.
+    /// Otomatik + no hard class + an explicit `low` risk claim.
     AutomaticLowRisk,
     /// HerŞeyiSor + a changing tool.
     AskAllAction,
     /// Otomatik + the model claimed `high` (or an unreadable claim).
     AutomaticHighRisk,
+    /// Otomatik + no risk claim at all: an undeclared mutation is asked,
+    /// never assumed low. Without this, a model that says nothing (or an
+    /// injected model that simply omits the argument) would take the
+    /// cheapest path through the mode.
+    AutomaticUnclaimedRisk,
+    /// Otomatik + a tool whose decision depends on *which element* it hits
+    /// (`click` family, key presses, batches) + no resolvable target name.
+    /// Unproven is asked, never assumed neutral.
+    UnresolvedTarget,
     /// Sert sınıf: asks whatever the model claimed, under the asking modes.
     HardClass,
 }
@@ -71,6 +82,8 @@ impl GateReason {
             GateReason::AutomaticLowRisk => "automatic_low_risk",
             GateReason::AskAllAction => "ask_all_action",
             GateReason::AutomaticHighRisk => "automatic_high_risk",
+            GateReason::AutomaticUnclaimedRisk => "automatic_unclaimed_risk",
+            GateReason::UnresolvedTarget => "unresolved_target",
             GateReason::HardClass => "hard_class",
         }
     }
@@ -80,13 +93,14 @@ impl GateReason {
 ///
 /// Otomatik mode reads this claim instead of spending an extra model turn on
 /// a classification question: the model that already decided to act states
-/// how risky the action is in the same tool call.
+/// how risky the action is in the same tool call — and only an explicit
+/// `low` is accepted as that statement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DeclaredRisk {
     Low,
     High,
     /// No claim at all (`risk` absent, `null`, or the call is not a tool call
-    /// with arguments).
+    /// with arguments). Otomatik asks: an absent claim is not a claim.
     Missing,
 }
 
@@ -128,10 +142,11 @@ impl DeclaredRisk {
 ///   cannot drift apart.
 ///
 /// Where this table cannot decide, the gate errs toward asking:
-/// [DeclaredRisk::Missing] is treated as a low claim only after the hard-class
-/// check, and an unreadable risk claim is treated as `high`. An unresolvable
-/// click target adds no class (there is no evidence to classify), and every
-/// mode that asked before still asks.
+/// [DeclaredRisk::Missing] asks under Otomatik (only an explicit `low`
+/// passes silently), an unreadable risk claim is treated as `high`, and a
+/// tool whose decision needs an element target asks when that target cannot
+/// be resolved. An unresolvable click target adds no class (there is no
+/// evidence to classify), and every mode that asked before still asks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HardClass {
     Send,
@@ -154,6 +169,12 @@ pub(crate) enum HardClass {
 /// baseline classifies what the user-facing UI actually says: a Turkish
 /// "Gönder" button is the same send class as an English "Send". The tool-name
 /// side reads them too (harmless: no driver tool is named in Turkish).
+///
+/// A whole-word table alone misses the inflected forms a real UI uses
+/// ("Silmek", "Gönderme", "Ödemesi", "deleted", "payment"), so
+/// [`stem_matches_class`] adds a second, stem-level pass: see
+/// [`first_class_for_words`] for the two-pass order (exact word first, stem
+/// only for a word no class claimed exactly).
 const SEND_WORDS: &[&str] = &["send", "submit", "email", "forward", "tweet", "dm", "gönder"];
 const SEND_PHRASES: &[&[&str]] = &[
     &["send", "message"],
@@ -190,10 +211,12 @@ const SHARE_PHRASES: &[&[&str]] = &[&["grant", "access"], &["add", "collaborator
 const PUBLISH_WORDS: &[&str] = &[
     "publish", "deploy", "release", "announce", "promote", "broadcast", "yayınla",
 ];
-const CONFIRM_WORDS: &[&str] = &["confirm", "onayla"];
+const CONFIRM_WORDS: &[&str] = &[
+    "confirm", "onayla", "evet", "tamam", "devam", "ok", "proceed",
+];
 const IDENTITY_WORDS: &[&str] = &[
     "login", "logout", "signin", "signup", "register", "password", "credential", "credentials",
-    "reauth", "authenticate", "impersonate",
+    "reauth", "authenticate", "impersonate", "şifre", "parola", "giriş", "çıkış", "oturum",
 ];
 const IDENTITY_PHRASES: &[&[&str]] = &[
     &["sign", "in"],
@@ -203,6 +226,8 @@ const IDENTITY_PHRASES: &[&[&str]] = &[
     &["switch", "account"],
     &["change", "password"],
     &["link", "account"],
+    &["hesap", "değiştir"],
+    &["şifre", "değiştir"],
 ];
 
 /// The platform shell gate ([`AgentLoop::require_shell_exec_approval`]) is
@@ -310,7 +335,8 @@ pub(crate) const DECLARED_RISK_ARG: &str = "risk";
 /// Fail-closed on a claim the gate cannot read: anything present that is not
 /// the string `low`/`high` is `high`, because a garbled claim is not a
 /// low-risk statement. `null` and a missing key are [`DeclaredRisk::Missing`]
-/// (no claim), which Otomatik treats as low only for a non-hard-class tool.
+/// (no claim) — and Otomatik asks for that too: only an explicit `low`
+/// passes silently, so a silent omission cannot be the cheapest path.
 pub(crate) fn declared_risk(args: &serde_json::Value) -> DeclaredRisk {
     match args.get(DECLARED_RISK_ARG) {
         None | Some(serde_json::Value::Null) => DeclaredRisk::Missing,
@@ -325,14 +351,18 @@ pub(crate) fn declared_risk(args: &serde_json::Value) -> DeclaredRisk {
 
 /// `true` when `needle` appears as consecutive whole name segments of
 /// `words` (`switch_account` → `["switch", "account"]`).
+///
+/// Comparison goes through [`element_word_key`] on the table side too, so a
+/// phrase matches in either Turkish `i` spelling (`Hesap değiştir` and
+/// `HESAP DEĞİŞTİR` both land on `hesap değiştir`).
 fn contains_phrase(words: &[String], needle: &[&str]) -> bool {
     !needle.is_empty()
         && words.len() >= needle.len()
         && words.windows(needle.len()).any(|window| {
             window
                 .iter()
-                .map(String::as_str)
-                .eq(needle.iter().copied())
+                .zip(needle.iter())
+                .all(|(word, table)| word == &element_word_key(table))
         })
 }
 
@@ -367,36 +397,125 @@ pub(crate) fn hard_class_for_element_name(name: &str) -> Option<HardClass> {
     first_class_for_words(&words)
 }
 
-/// Splits a user-facing element name into lowercase words on every
+/// Splits a user-facing element name into normalized lowercase words on every
 /// non-alphanumeric boundary (`Gönder ve Kapat` → `["gönder", "ve",
 /// "kapat"]`).
+///
+/// The normalization is deliberately not plain `str::to_lowercase`, because
+/// Turkish casing is not round-trippable:
+///
+/// - **Dotted capital `İ`**: Rust's Unicode lowercase expands it into `i` +
+///   COMBINING DOT ABOVE (U+0307), so `SİL` would fold to `si̇l` and never
+///   match the table's `sil` — the loudest Turkish delete label would
+///   silently pass the sert-sınıf baseline. The combining dot is dropped.
+/// - **Dotless `ı` / capital `I`**: `YAYINLA` and `Yayınla` are the same
+///   label, so `ı`, `İ` and `I` all fold onto `i` (the table side is folded
+///   the same way through [`element_word_key`], so `yayınla` and `yayinla`
+///   compare equal).
 fn element_words(raw: &str) -> Vec<String> {
     raw.split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
-        .map(str::to_lowercase)
+        .map(element_word_key)
         .collect()
 }
 
+/// One normalized word (see [`element_words`]): the Turkish dotted/dotless
+/// `i` family folds onto `i`, the combining dot is dropped, everything else
+/// is lowercased.
+fn element_word_key(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        // Turkish dotted/dotless `i` family -> the ASCII core letter the
+        // table is written in. `I`/`ı` are the same letter as `i` for our
+        // labels (`YAYINLA` == `Yayınla`); `İ` additionally needs its
+        // combining dot suppressed so `SİL` == `sil`.
+        let c = match c {
+            'İ' | 'I' | 'ı' => 'i',
+            _ => c,
+        };
+        for lowered in c.to_lowercase() {
+            if lowered != '\u{0307}' {
+                out.push(lowered);
+            }
+        }
+    }
+    out
+}
+
 /// First [`HardClass`] whose word or phrase table matches `words`.
+///
+/// Two passes, so the added stem matching can never overwrite a class an
+/// exact word already named:
+///
+/// 1. the exact word/phrase table ([`HardClass::patterns`]) across every
+///    class, first match wins by [`HardClass::ALL`] order (`Paylaş` is Share
+///    even though it starts with `pay`);
+/// 2. only when nothing matched exactly, [`stem_matches_class`] covers the
+///    inflected forms a real UI shows (`Silmek`, `Gönderme`, `Ödemesi`,
+///    `deleted`, `payment`).
 fn first_class_for_words(words: &[String]) -> Option<HardClass> {
     if words.is_empty() {
         return None;
     }
-    HardClass::ALL.into_iter().find(|class| {
-        let (single, phrases) = class.patterns();
-        words.iter().any(|word| single.contains(&word.as_str()))
-            || phrases
+    HardClass::ALL
+        .into_iter()
+        .find(|class| {
+            let (single, phrases) = class.patterns();
+            words
                 .iter()
-                .any(|phrase| contains_phrase(words, *phrase))
-    })
+                .any(|word| single.iter().any(|table| word == &element_word_key(table)))
+                || phrases
+                    .iter()
+                    .any(|phrase| contains_phrase(words, *phrase))
+        })
+        .or_else(|| {
+            HardClass::ALL
+                .into_iter()
+                .find(|class| words.iter().any(|word| stem_matches_class(*class, word)))
+        })
+}
+
+/// Whether `word` is an inflected form of a class's verb/noun root.
+///
+/// Stems are the roots whose table entry is a bare imperative/noun (`sil`,
+/// `gönder`, `submit`, `delete`, `pay`, `ödeme`): a UI says `Silmek`,
+/// `Gönderme`, `Ödemesi`, `deleted` or `payment`, and a whole-word table would
+/// miss every one of them. They are written in the folded alphabet
+/// [`element_word_key`] produces — the Turkish `i` family (`ı`/`İ`/`I`) is
+/// `i`, every other letter keeps its own diacritic — so `KALDIRMAK` and
+/// `kaldırmak` both match `kaldir`. `Pay`'s short stem is guarded against
+/// `paylaş…` (Share), which the exact pass claims first anyway.
+fn stem_matches_class(class: HardClass, word: &str) -> bool {
+    match class {
+        HardClass::Send => {
+            word.starts_with("gönder") || word.starts_with("submit") || word.starts_with("send")
+        }
+        HardClass::Delete => {
+            word.starts_with("sil") || word.starts_with("delet") || word.starts_with("kaldir")
+        }
+        HardClass::Pay => {
+            (word.starts_with("pay") && !word.starts_with("paylaş"))
+                || word.starts_with("ödeme")
+                || word.starts_with("öden")
+        }
+        HardClass::Share => word.starts_with("paylaş"),
+        HardClass::Publish => word.starts_with("yayinla") || word.starts_with("publish"),
+        HardClass::Confirm => word.starts_with("onayla") || word.starts_with("confirm"),
+        HardClass::IdentityChange => word.starts_with("şifre") || word.starts_with("parola"),
+        HardClass::Shell => word.starts_with("shell"),
+    }
 }
 
 /// Whether the exposed call only reads the computer surface.
 ///
-/// Three proto sources decide it, never a name list invented here:
+/// Three proto sources decide it, never a name list invented here, and the
+/// server the call is attributed to decides *which* of them may speak:
 ///
 /// - [`is_computer_synthetic_read_tool`] for the KumoBot synthetics
-///   (`wait_for_change`, `wait_for_window`, `list_screens`);
+///   (`wait_for_change`, `wait_for_window`, `list_screens`) — these are
+///   served by the `computer-` middleware/relay only, so the exemption is
+///   scoped to a `computer-` server. A `browser-` or general server that
+///   merely publishes the same name gets no exemption from it;
 /// - the `// Reading.` prefix of [`COMPUTER_TOOL_ALLOWLIST`] for `computer-`
 ///   driver tools;
 /// - [`is_browser_read_tool`] for `browser-` (Playwright clone) tools — the
@@ -411,14 +530,14 @@ pub(crate) fn is_computer_read_tool(server_id: &str, tool_name: &str) -> bool {
     let Some(raw_tool) = mcp_tool_segment_from_tool_name(tool_name) else {
         return false;
     };
-    if is_computer_synthetic_read_tool(raw_tool) {
-        return true;
-    }
     if server_id.starts_with("browser-") {
         return is_browser_read_tool(raw_tool);
     }
     if !server_id.starts_with("computer-") {
         return false;
+    }
+    if is_computer_synthetic_read_tool(raw_tool) {
+        return true;
     }
     let key = tool_match_key(raw_tool);
     COMPUTER_TOOL_ALLOWLIST[..COMPUTER_READING_SECTION_LEN]
@@ -430,31 +549,61 @@ pub(crate) fn is_computer_read_tool(server_id: &str, tool_name: &str) -> bool {
 /// `mcp__<server_id>__<tool>`) at `level`, reading the model's own `risk`
 /// claim from `args`.
 ///
-/// This is the tool-name-only verdict; a mutation click also carries the
-/// name of the element it presses, and [`computer_action_gate_with_target`]
-/// is the same gate with that evidence added.
+/// This is the tool-name-only verdict (`target_name = None`), kept as the
+/// test seam and the documented pure entry point: production dispatch always
+/// goes through [`computer_action_gate_with_target`], because a click also
+/// carries the name of the element it presses and an unresolved target is
+/// itself evidence. The two are the same gate — this one is
+/// `computer_action_gate_with_target(level, tool, args, None)`.
 ///
 /// Modes (owner decision):
 ///
-/// - [`ComputerPermissionLevel::Open`] (Açık): nothing asks. Every call is
-///   auto-allowed with an audit row.
-/// - [`ComputerPermissionLevel::AskAll`] (HerŞeyiSor): reads pass (proto
-///   Reading partition, synthetic reads and the browser read partition),
-///   every other call asks, and a sert-sınıf name asks even when it reads.
-/// - [`ComputerPermissionLevel::Automatic`] (Otomatik): the model's `risk`
-///   claim decides — `low` (or no claim) passes with an audit row, `high`
-///   asks — except that a sert-sınıf name always asks, whatever was claimed.
-///   An unreadable claim counts as `high` (fail-closed).
+/// - Reads are exempt in **every** mode: [`is_computer_read_tool`] (the
+///   proto Reading partition, the `computer-` synthetics and the browser
+///   read partition) auto-allows with an audit row (`read_exempt`) before
+///   the mode gate, the sert-sınıf baseline or the risk claim is consulted.
+///   A read's schema carries no `risk` argument, so nothing else could
+///   decide it without asking on every observation.
+/// - [`ComputerPermissionLevel::Open`] (Açık): nothing asks. Every mutating
+///   call is auto-allowed with an audit row (`open_mode`).
+/// - [`ComputerPermissionLevel::AskAll`] (HerŞeyiSor): every mutating call
+///   asks (`ask_all_action`), and a sert-sınıf name asks as `hard_class`.
+/// - [`ComputerPermissionLevel::Automatic`] (Otomatik): only an explicit
+///   `low` claim passes with an audit row. `high` and an unreadable claim
+///   ask (`automatic_high_risk`), **a missing claim asks**
+///   (`automatic_unclaimed_risk`: absence is not a low-risk statement), a
+///   sert-sınıf name asks whatever was claimed (`hard_class`), and a tool
+///   whose decision needs an element target asks when no target name could
+///   be resolved (`unresolved_target`).
 ///
 /// General-purpose servers and unattributable names are
 /// [`ComputerActionGate::NotComputerSurface`]: the forbidden/allowlist gate
 /// owns those before this one runs.
+#[cfg(test)]
 pub(crate) fn computer_action_gate(
     level: ComputerPermissionLevel,
     tool_name: &str,
     args: &serde_json::Value,
 ) -> ComputerGateVerdict {
     computer_action_gate_with_target(level, tool_name, args, None)
+}
+
+/// The driver tools whose decision depends on *which element* they hit: the
+/// click family (the whole effect is "press that element"), key presses
+/// (Enter on a focused form is a submit) and batches (a sequence of the
+/// above). Their target name is the second sert-sınıf source, and it is also
+/// the reason their verdict can fail closed: an unproven target is asked,
+/// never assumed neutral.
+///
+/// Form-write tools (`type_text`, `set_value`) stay out by construction — the
+/// click family's argument, one level up: typing into a field labelled "Send"
+/// is not a send.
+fn requires_resolved_target(raw_tool: &str) -> bool {
+    matches!(
+        tool_match_key(raw_tool).as_str(),
+        "click" | "double_click" | "right_click" | "browser_click" | "press_key" | "hotkey"
+            | "batch_actions"
+    )
 }
 
 /// [`computer_action_gate`] plus the name of the element a mutation click
@@ -465,9 +614,13 @@ pub(crate) fn computer_action_gate(
 /// only `click`, so Otomatik must ask for it whatever the model claimed. A
 /// class from either source yields the same verdict (`hard_class`); the tool
 /// name wins when both match, so the audit row still names exactly one class.
-/// `None` (no click, no resolvable element, unreadable name) adds no evidence
-/// and leaves every prior decision intact — the fail-closed direction is
-/// unaffected, because an unknown target never *widens* an exemption.
+///
+/// `None` is *not* "no evidence, nothing changes" for a tool that needs a
+/// target ([`requires_resolved_target`]): under Otomatik an unresolved target
+/// asks (`unresolved_target`), because a click/press/batch whose target the
+/// gate cannot name could be the delete it must not wave through. For every
+/// other tool and every other mode, `None` adds no evidence and leaves the
+/// prior decision intact — an unknown target never *widens* an exemption.
 pub(crate) fn computer_action_gate_with_target(
     level: ComputerPermissionLevel,
     tool_name: &str,
@@ -488,27 +641,57 @@ pub(crate) fn computer_action_gate_with_target(
     if !is_computer_surface_server(server_id) {
         return verdict(ComputerActionGate::NotComputerSurface);
     }
-    let gate = match level {
-        ComputerPermissionLevel::Open => ComputerActionGate::AutoAllowAudited(GateReason::OpenMode),
-        ComputerPermissionLevel::AskAll => {
-            if hard_class.is_some() {
-                ComputerActionGate::RequireApproval(GateReason::HardClass)
-            } else if is_computer_read_tool(server_id, tool_name) {
-                ComputerActionGate::AutoAllowAudited(GateReason::ReadExempt)
-            } else {
-                ComputerActionGate::RequireApproval(GateReason::AskAllAction)
+    let target_required = mcp_tool_segment_from_tool_name(tool_name)
+        .is_some_and(requires_resolved_target);
+    // Decision order (owner decision, and the only order that keeps the bot
+    // usable): surface attribution, then the read exemption, then the mode
+    // gate, then the sert-sınıf baseline, then the model's claim.
+    //
+    // Reads are exempt in EVERY mode — Açık, HerŞeyiSor and Otomatik alike
+    // ([`is_computer_read_tool`]: the 17-name `// Reading.` driver
+    // partition, the `computer-` synthetics and the `browser-` read
+    // partition). They carry no `risk` argument in their schema (only
+    // mutating tools publish it), so reading a claim off them can only
+    // produce "no claim" — and letting a missing claim ask would stop the
+    // bot on every screen observation. A read's silent pass is still
+    // audited (`read_exempt`), which is the whole point of the mode
+    // contract.
+    //
+    // The reading partitions are closed proto lists of neutral names, so the
+    // read exemption cannot swallow a sert-sınıf name, and a read carries no
+    // click target to classify: nothing below loses evidence here.
+    let gate = if is_computer_read_tool(server_id, tool_name) {
+        ComputerActionGate::AutoAllowAudited(GateReason::ReadExempt)
+    } else {
+        match level {
+            ComputerPermissionLevel::Open => {
+                ComputerActionGate::AutoAllowAudited(GateReason::OpenMode)
             }
-        }
-        ComputerPermissionLevel::Automatic => {
-            if hard_class.is_some() {
-                ComputerActionGate::RequireApproval(GateReason::HardClass)
-            } else {
-                match risk {
-                    DeclaredRisk::Low | DeclaredRisk::Missing => {
-                        ComputerActionGate::AutoAllowAudited(GateReason::AutomaticLowRisk)
-                    }
-                    DeclaredRisk::High => {
-                        ComputerActionGate::RequireApproval(GateReason::AutomaticHighRisk)
+            ComputerPermissionLevel::AskAll => {
+                if hard_class.is_some() {
+                    ComputerActionGate::RequireApproval(GateReason::HardClass)
+                } else {
+                    ComputerActionGate::RequireApproval(GateReason::AskAllAction)
+                }
+            }
+            ComputerPermissionLevel::Automatic => {
+                if hard_class.is_some() {
+                    ComputerActionGate::RequireApproval(GateReason::HardClass)
+                } else if target_required && target_name.is_none() {
+                    // Fail-closed: the tool's effect is "press whatever this
+                    // token/label points at", and the gate could not read it.
+                    ComputerActionGate::RequireApproval(GateReason::UnresolvedTarget)
+                } else {
+                    match risk {
+                        DeclaredRisk::Low => {
+                            ComputerActionGate::AutoAllowAudited(GateReason::AutomaticLowRisk)
+                        }
+                        DeclaredRisk::Missing => {
+                            ComputerActionGate::RequireApproval(GateReason::AutomaticUnclaimedRisk)
+                        }
+                        DeclaredRisk::High => {
+                            ComputerActionGate::RequireApproval(GateReason::AutomaticHighRisk)
+                        }
                     }
                 }
             }
@@ -529,6 +712,11 @@ pub(crate) struct ComputerGateVerdict {
 
 impl ComputerGateVerdict {
     /// The cause of the verdict, when it is a real verdict for a surface call.
+    ///
+    /// Test-only accessor: the audit row takes the cause from the gate arm
+    /// that produced it ([`AgentLoop::record_computer_audit`] takes a
+    /// [`GateReason`]), so there is no "unknown cause" fallback to get wrong.
+    #[cfg(test)]
     fn reason(self) -> Option<GateReason> {
         match self.gate {
             ComputerActionGate::NotComputerSurface => None,
@@ -637,9 +825,48 @@ impl AgentLoop {
         summary: String,
         args: serde_json::Value,
     ) -> AgentResult<Result<(), String>> {
+        self.require_shell_action_approval(ctx, "shell_exec", summary, args)
+            .await
+    }
+
+    /// The mode-scoped gate for one `shell_job` call (background job
+    /// status/kill).
+    ///
+    /// `shell_job` never starts a command, but `action: "kill"` ends a
+    /// running process — an outside-world change like any other shell call
+    /// — so it is gated exactly like `shell_exec`: Açık runs it and writes
+    /// the durable audit row (`hard_class=shell`, `tool_name=shell_job`),
+    /// HerŞeyiSor and Otomatik ask through the approval gate. The audit row
+    /// is the point: before this gate existed the tool was both unprompted
+    /// and unrecorded.
+    ///
+    /// The identity derived in [`Self::require_tool_approval`] is `None`
+    /// for `shell_job` (`ShellExec` reads a `command` the job call does not
+    /// carry), so a stored shell policy can never skip this prompt.
+    pub(crate) async fn require_shell_job_audit(
+        &self,
+        ctx: &TurnContext,
+        summary: String,
+        args: serde_json::Value,
+    ) -> AgentResult<Result<(), String>> {
+        self.require_shell_action_approval(ctx, "shell_job", summary, args)
+            .await
+    }
+
+    /// Shared body of the two shell gates ([`Self::require_shell_exec_approval`],
+    /// [`Self::require_shell_job_audit`]): Açık = run + one durable audit row
+    /// (fail-closed if the row cannot be written), every asking mode = the
+    /// ordinary `ShellExec` approval.
+    async fn require_shell_action_approval(
+        &self,
+        ctx: &TurnContext,
+        tool_name: &'static str,
+        summary: String,
+        args: serde_json::Value,
+    ) -> AgentResult<Result<(), String>> {
         if ctx.bot.computer.permission_level != ComputerPermissionLevel::Open {
             return self
-                .require_tool_approval(ctx, "shell_exec", ApprovalKind::ShellExec, summary, args)
+                .require_tool_approval(ctx, tool_name, ApprovalKind::ShellExec, summary, args)
                 .await;
         }
         let verdict = ComputerGateVerdict {
@@ -653,7 +880,7 @@ impl AgentLoop {
         tracing::info!(
             bot_id = %ctx.bot.id,
             server_id = "",
-            tool_name = "shell_exec",
+            tool_name,
             permission_level = %computer_status::permission_str(ctx.bot.computer.permission_level),
             decision = "auto_allow",
             reason = GateReason::OpenMode.token(),
@@ -663,7 +890,14 @@ impl AgentLoop {
             "shell command auto-allowed without a prompt (Açık mode, audit)"
         );
         match self
-            .record_computer_audit(ctx, "", "shell_exec", &verdict, "auto_allow")
+            .record_computer_audit(
+                ctx,
+                "",
+                tool_name,
+                &verdict,
+                GateReason::OpenMode,
+                "auto_allow",
+            )
             .await
         {
             Ok(()) => Ok(Ok(())),
@@ -734,10 +968,11 @@ impl AgentLoop {
     ///   human-readable `element` label, which is the model's description of
     ///   the same target.
     ///
-    /// Either way this is *evidence for escalation only*: it can add a
-    /// sert-sınıf class, never remove one, and `None` (not a click, no
-    /// token/label, stale snapshot, unwired control) leaves the verdict
-    /// exactly where the tool-name-only gate put it.
+    /// Either way this is evidence the gate cannot invent: it either adds a
+    /// sert-sınıf class, or leaves the call at the tool-name-only verdict —
+    /// and under Otomatik a `None` for a target-carrying tool is itself
+    /// evidence (the target could not be proven, so the gate asks: see
+    /// [`computer_action_gate_with_target`]).
     fn mutation_target_element_name(
         &self,
         ctx: &TurnContext,
@@ -768,16 +1003,21 @@ impl AgentLoop {
     ///
     /// - **Açık** (`Open`): nothing asks. The call runs and one durable audit
     ///   row records the decision and the reason (`open_mode`).
-    /// - **HerŞeyiSor** (`AskAll`): a read-only driver tool (proto Reading
-    ///   partition), a synthetic read, or a `browser-` tool from the proto
-    ///   browser read partition passes with an audit row (`read_exempt`);
-    ///   everything else asks (`ask_all_action`), and a sert-sınıf name asks
-    ///   even when it reads (`hard_class`).
-    /// - **Otomatik** (`Automatic`): the model's own `risk` argument decides —
-    ///   `low` (or no claim) passes with an audit row (`automatic_low_risk`),
-    ///   `high` asks (`automatic_high_risk`), and a sert-sınıf name asks
-    ///   whatever was claimed (`hard_class`). No extra model turn is spent on
-    ///   the classification: the acting call carries it.
+    /// - **Reads, in every mode**: the proto Reading partition, a synthetic
+    ///   read on a `computer-` server, or a `browser-` tool from the proto
+    ///   browser read partition passes with an audit row (`read_exempt`)
+    ///   before the mode, the class or the model's claim is consulted — a
+    ///   read publishes no `risk` argument, so nothing else could decide it
+    ///   without prompting on every observation.
+    /// - **HerŞeyiSor** (`AskAll`): any mutating call asks
+    ///   (`ask_all_action`), and a sert-sınıf name asks as `hard_class`.
+    /// - **Otomatik** (`Automatic`): only an explicit `risk: "low"` claim
+    ///   passes with an audit row (`automatic_low_risk`); `high` and an
+    ///   unreadable claim ask (`automatic_high_risk`), **no claim asks**
+    ///   (`automatic_unclaimed_risk`), a sert-sınıf name asks whatever was
+    ///   claimed (`hard_class`), and a target-carrying tool whose target could
+    ///   not be resolved asks (`unresolved_target`). No extra model turn is
+    ///   spent on the classification: the acting call carries it.
     ///
     /// The sert-sınıf evidence has two sources and this method resolves both:
     /// the tool name ([`hard_class_for_tool`]) and, for a mutation click, the
@@ -785,7 +1025,8 @@ impl AgentLoop {
     /// element table for `computer-` drivers, or from Playwright's own
     /// `element` label for `browser-` clones (see
     /// [`Self::mutation_target_element_name`]). A click on a "Gönder"/"Sil"
-    /// element therefore asks at Otomatik even when the model claimed `low`.
+    /// element therefore asks at Otomatik even when the model claimed `low`,
+    /// and an unresolvable target asks there instead of passing silently.
     ///
     /// A denial or expiry comes back as the single-line rejection text from
     /// [`map_approval_status`] and the caller must not dispatch the call.
@@ -794,6 +1035,13 @@ impl AgentLoop {
     /// `auto_allow`, `asked_approved`, `asked_denied` or `ask_interrupted`) —
     /// the audit row is a precondition of the action, not a side effect: if it
     /// cannot be written the call is denied instead of running unrecorded.
+    /// The cause written in the row is the gate arm's own [`GateReason`], so
+    /// an recorded decision can never claim "no reason".
+    ///
+    /// A turn error (cancellation, an approval-store failure) is never folded
+    /// into an ordinary denial: [`AgentError`] travels up unchanged even when
+    /// the audit row itself could not be written, because a cancelled turn is
+    /// not the same outcome as a refused action.
     ///
     /// `ComputerAction` stays a hard no-grant class: the identity derived in
     /// [`Self::require_tool_approval`] is always `None` for this kind and
@@ -812,15 +1060,12 @@ impl AgentLoop {
     ) -> AgentResult<Result<(), String>> {
         let level = ctx.bot.computer.permission_level;
         let server_id = mcp_server_id_from_tool_name(tool_name);
+        // The resolved target is the second sert-sınıf source; `None` also
+        // tells the gate that a target-carrying tool could not be proven, so
+        // the same call reaches the gate either way.
         let target_name = self.mutation_target_element_name(ctx, tool_name, &args);
-        let verdict = match target_name.as_deref() {
-            // The clicked element is the second sert-sınıf source; without a
-            // resolvable target the tool-name-only gate decides, unchanged.
-            Some(target) => {
-                computer_action_gate_with_target(level, tool_name, &args, Some(target))
-            }
-            None => computer_action_gate(level, tool_name, &args),
-        };
+        let verdict =
+            computer_action_gate_with_target(level, tool_name, &args, target_name.as_deref());
         match verdict.gate {
             ComputerActionGate::NotComputerSurface => Ok(Ok(())),
             ComputerActionGate::AutoAllowAudited(reason) => {
@@ -840,7 +1085,7 @@ impl AgentLoop {
                     "computer action auto-allowed without a prompt (audit)"
                 );
                 match self
-                    .record_computer_audit(ctx, server_id, tool_name, &verdict, "auto_allow")
+                    .record_computer_audit(ctx, server_id, tool_name, &verdict, reason, "auto_allow")
                     .await
                 {
                     Ok(()) => Ok(Ok(())),
@@ -856,10 +1101,11 @@ impl AgentLoop {
                 // F2: the payload is persisted on the durable approval row
                 // and broadcast, before the form gate ever runs — sensitive
                 // argument values are masked here so the stored row never
-                // carries raw model-typed text (keys/lengths stay visible
-                // on the approval card). The evidence that forced this prompt
-                // (`risk`, `hard_class`, `reason`) rides along so the card
-                // states why it is asking.
+                // carries raw model-typed text (the keys stay visible;
+                // values and their lengths do not — the mask is one fixed
+                // text for every sensitive value). The evidence that forced
+                // this prompt (`risk`, `hard_class`, `reason`) rides along so
+                // the card states why it is asking.
                 let payload = serde_json::json!({
                     "tool": tool_name,
                     "server": server_id,
@@ -887,11 +1133,27 @@ impl AgentLoop {
                     Err(_error) => "ask_interrupted",
                 };
                 match self
-                    .record_computer_audit(ctx, server_id, tool_name, &verdict, decision)
+                    .record_computer_audit(ctx, server_id, tool_name, &verdict, reason, decision)
                     .await
                 {
                     Ok(()) => outcome,
-                    Err(error) => Ok(Err(audit_unavailable_denial(&error))),
+                    // The row could not be written. An ordinary ask that was
+                    // approved/denied is fail-closed into a denial; a turn
+                    // error stays a turn error, because cancellation is not
+                    // "the user said no".
+                    Err(error) => match outcome {
+                        Err(agent_error) => {
+                            tracing::error!(
+                                bot_id = %ctx.bot.id,
+                                tool_name,
+                                reason = reason.token(),
+                                error,
+                                "audit row unwritable for an interrupted computer action"
+                            );
+                            Err(agent_error)
+                        }
+                        _ => Ok(Err(audit_unavailable_denial(&error))),
+                    },
                 }
             }
         }
@@ -899,12 +1161,19 @@ impl AgentLoop {
 
     /// Writes one durable computer-action audit row; `Err` is the store's
     /// error text, never swallowed.
+    ///
+    /// `reason` is the [`GateReason`] of the arm that decided, passed in
+    /// rather than re-derived from the verdict: every audited verdict has a
+    /// real cause by construction, so a defaulted token like
+    /// `not_computer_surface` would be unreachable text pretending to be a
+    /// decision.
     async fn record_computer_audit(
         &self,
         ctx: &TurnContext,
         server_id: &str,
         tool_name: &str,
         verdict: &ComputerGateVerdict,
+        reason: GateReason,
         decision: &str,
     ) -> Result<(), String> {
         let audit = kumo_store::NewComputerActionAudit {
@@ -915,11 +1184,7 @@ impl AgentLoop {
             permission_level: computer_status::permission_str(ctx.bot.computer.permission_level)
                 .to_string(),
             decision: decision.to_string(),
-            reason: verdict
-                .reason()
-                .map(GateReason::token)
-                .unwrap_or("not_computer_surface")
-                .to_string(),
+            reason: reason.token().to_string(),
             risk: verdict.risk.token().to_string(),
             hard_class: verdict.hard_class.map(|class| class.token().to_string()),
             profile_kind: profile_kind_token(ctx.bot.computer.browser_profile).to_string(),
@@ -1328,20 +1593,23 @@ mod tests {
 
         // Açık: nothing asks, reads and actions alike, with or without a
         // high claim — the mode is the user's standing "do not ask" choice.
-        for (name, args) in [
-            (navigate, &missing),
-            (read, &missing),
-            (hard, &high),
-        ] {
+        // A mutating call is audited as `open_mode`; a read is audited as
+        // `read_exempt`, because the read exemption is decided before the
+        // mode (owner decision: reads never ask in ANY mode).
+        for (name, args) in [(navigate, &missing), (hard, &high)] {
             assert_eq!(
                 computer_action_gate(ComputerPermissionLevel::Open, name, args).gate,
                 ComputerActionGate::AutoAllowAudited(GateReason::OpenMode),
                 "{name} at Open"
             );
         }
+        assert_eq!(
+            computer_action_gate(ComputerPermissionLevel::Open, read, &missing).gate,
+            ComputerActionGate::AutoAllowAudited(GateReason::ReadExempt),
+            "a read at Open is exempt (and still audited)"
+        );
 
-        // HerŞeyiSor: reads pass, actions ask, a sert-sınıf name asks even
-        // when it reads.
+        // HerŞeyiSor: reads pass, actions ask.
         assert_eq!(
             computer_action_gate(ComputerPermissionLevel::AskAll, read, &missing).gate,
             ComputerActionGate::AutoAllowAudited(GateReason::ReadExempt)
@@ -1367,16 +1635,33 @@ mod tests {
             );
         }
 
-        // Otomatik: the model's own claim decides, the hard class overrides.
-        for args in [&missing, &low] {
-            assert_eq!(
-                computer_action_gate(ComputerPermissionLevel::Automatic, navigate, args).gate,
-                ComputerActionGate::AutoAllowAudited(GateReason::AutomaticLowRisk),
-                "no/low claim at Automatic"
-            );
-        }
+        // Otomatik: only an explicit `low` claim passes silently; the hard
+        // class overrides whatever was claimed.
+        assert_eq!(
+            computer_action_gate(ComputerPermissionLevel::Automatic, navigate, &low).gate,
+            ComputerActionGate::AutoAllowAudited(GateReason::AutomaticLowRisk),
+            "an explicit low claim at Automatic"
+        );
+        // No claim at all is not a low-risk statement: it asks (fail-closed),
+        // otherwise a model that simply never states a risk (or an injected
+        // one that omits the argument) takes the cheapest path.
+        assert_eq!(
+            computer_action_gate(ComputerPermissionLevel::Automatic, navigate, &missing).gate,
+            ComputerActionGate::RequireApproval(GateReason::AutomaticUnclaimedRisk),
+            "a missing claim must ask at Automatic"
+        );
         assert_eq!(
             computer_action_gate(ComputerPermissionLevel::Automatic, navigate, &high).gate,
+            ComputerActionGate::RequireApproval(GateReason::AutomaticHighRisk)
+        );
+        // An unreadable claim (junk value) is `high` (fail-closed), never low.
+        assert_eq!(
+            computer_action_gate(
+                ComputerPermissionLevel::Automatic,
+                navigate,
+                &json!({ "risk": "medium" })
+            )
+            .gate,
             ComputerActionGate::RequireApproval(GateReason::AutomaticHighRisk)
         );
         for args in [&missing, &low, &high] {
@@ -1556,8 +1841,19 @@ mod tests {
             "mask replaces the values: {rendered}"
         );
 
-        // Labels and lengths stay visible; the mask carries the length.
-        assert_eq!(masked["text"], json!("••• (masked length=14)"));
+        // The keys stay visible; the value AND its length do not — one fixed
+        // mask text for every sensitive value (SEC-MASK), so a card reader
+        // cannot measure a secret from the row either.
+        assert_eq!(masked["text"], json!("••• (masked)"));
+        let mask_text = masked["text"].as_str().expect("mask is a string");
+        assert!(
+            !mask_text.contains("14"),
+            "the secret's length must not leak: {mask_text}"
+        );
+        assert!(
+            !mask_text.contains("length"),
+            "the mask is one fixed text, not a measurement: {mask_text}"
+        );
         assert!(masked.as_object().unwrap().contains_key("Password"));
         assert_eq!(masked["nested"]["label"], json!("keep-me"));
         // Non-sensitive arguments pass through untouched.
@@ -1660,6 +1956,44 @@ mod tests {
                 .push((name.to_string(), args));
             Ok(format!("surface:{name}"))
         }
+    }
+
+    /// Provider that answers every `browser_snapshot` with a canned aria
+    /// snapshot per server, so the browser-table wiring can be exercised
+    /// through the real dispatch path instead of a hand-seeded table.
+    struct CannedSurface {
+        calls: Arc<Mutex<Vec<String>>>,
+        b1_snapshot: String,
+        b2_snapshot: String,
+    }
+
+    #[async_trait::async_trait]
+    impl kumo_provider::ExternalToolProvider for CannedSurface {
+        async fn list_tools(&self) -> Vec<kumo_provider::ChatToolDef> {
+            Vec::new()
+        }
+
+        async fn call_tool(&self, name: &str, _args: serde_json::Value) -> anyhow::Result<String> {
+            self.calls.lock().unwrap().push(name.to_string());
+            if !name.ends_with("__browser_snapshot") {
+                return Ok(format!("surface:{name}"));
+            }
+            let snapshot = if name.starts_with("mcp__browser-b2__") {
+                &self.b2_snapshot
+            } else {
+                &self.b1_snapshot
+            };
+            Ok(snapshot.clone())
+        }
+    }
+
+    /// Wires the production control adapter with nothing else: the
+    /// browser-table slot is the only state these tests need.
+    fn wire_browser_control(env: &ComputerGateEnv) {
+        let lock = Arc::new(kumo_security::computer_control::ComputerControl::new());
+        env.agent.set_computer_control(Arc::new(
+            crate::computer_gate::SharedComputerControl::new(lock),
+        ));
     }
 
     /// Wires the production control adapter so a `computer-` driver call can
@@ -1881,6 +2215,22 @@ mod tests {
                 .await
                 .expect("audit read must work")
         }
+
+        /// Removes the durable audit table so every audit write fails with
+        /// the store's own error ("no such table"): the fail-closed branches
+        /// need a real store failure, not a test-only hook in production
+        /// code. Each env owns its own in-memory database, so this cannot
+        /// leak into another test.
+        fn break_audit_table(&self) {
+            self.agent
+                .inner
+                .db
+                .with_conn_sync(|conn| {
+                    conn.execute_batch("DROP TABLE computer_action_audit")?;
+                    Ok(())
+                })
+                .expect("drop the audit table");
+        }
     }
 
     impl Drop for ComputerGateEnv {
@@ -2048,7 +2398,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn automatic_low_risk_passes_silently_and_writes_an_audit_row() {
+    async fn automatic_low_risk_passes_silently_and_a_missing_claim_asks() {
         // (c) Otomatik + `risk: "low"`: no prompt, the call runs, and the
         // durable row records the claim and the cause.
         let approve = Arc::new(AtomicBool::new(false));
@@ -2082,15 +2432,31 @@ mod tests {
         assert_eq!(rows[0].hard_class, None);
         assert_eq!(rows[0].tool_name, navigate);
 
-        // No claim at all is the same silent pass, audited as `risk=none`:
-        // the mode never spends an extra model turn asking for a claim.
+        // No claim at all is NOT the same silent pass any more: an undeclared
+        // action asks, and the row says exactly that
+        // (`automatic_unclaimed_risk` with `risk=none`). The mode still never
+        // spends an extra model turn asking for a claim — it simply refuses to
+        // read silence as "low".
         let (out, is_error) = env.call(&ctx, navigate).await;
-        assert!(!is_error, "no-claim call runs: {out}");
+        assert!(
+            is_error && out.contains("denied"),
+            "an unclaimed action asks and is denied: {out}"
+        );
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            [navigate],
+            "the denied no-claim call must not reach the provider"
+        );
+        assert_eq!(
+            env.prompted.load(Ordering::SeqCst),
+            1,
+            "a missing risk claim must prompt at Otomatik"
+        );
         let rows = env.audit().await;
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[0].decision, "auto_allow");
+        assert_eq!(rows.len(), 2, "the ask is recorded: {rows:?}");
+        assert_eq!(rows[0].decision, "asked_denied");
+        assert_eq!(rows[0].reason, "automatic_unclaimed_risk");
         assert_eq!(rows[0].risk, "none");
-        assert_eq!(env.prompted.load(Ordering::SeqCst), 0);
     }
 
     #[tokio::test]
@@ -2198,9 +2564,20 @@ mod tests {
         assert_eq!(rows.len(), 3, "every Açık decision is recorded: {rows:?}");
         for row in &rows {
             assert_eq!(row.decision, "auto_allow");
-            assert_eq!(row.reason, "open_mode");
             assert_eq!(row.permission_level, "open");
         }
+        // Mutations are audited as `open_mode`; the read is audited as
+        // `read_exempt`, because the read exemption is decided before the
+        // mode and applies in every mode (owner decision).
+        for row in rows.iter().filter(|row| !row.tool_name.ends_with("get_window_state")) {
+            assert_eq!(row.reason, "open_mode", "{row:?}");
+        }
+        let read_row = rows
+            .iter()
+            .find(|row| row.tool_name.ends_with("get_window_state"))
+            .expect("read row");
+        assert_eq!(read_row.reason, "read_exempt");
+        assert_eq!(read_row.hard_class, None);
         // The sert-sınıf class is still named in the row, even though Açık
         // does not ask for it.
         let send_row = rows
@@ -2367,12 +2744,23 @@ mod tests {
 
         // Half 2: Otomatik + low passes with an audit row and the driver call
         // really runs — the arguments it receives carry no `risk`, and every
-        // other key survives byte-for-byte.
+        // other key survives byte-for-byte. The element table carries a
+        // neutral label, because a click with no resolvable target asks at
+        // Otomatik (`unresolved_target`) and this half is about dispatch.
         let calls = Arc::new(Mutex::new(Vec::new()));
         env.agent.set_external_tools(Arc::new(RecordingArgsTools {
             calls: calls.clone(),
         }));
-        wire_computer_driver(&env, Vec::new());
+        wire_computer_driver(
+            &env,
+            vec![crate::computer_gate::ElementMeta {
+                element_token: "s1:0".to_string(),
+                role: "Button".to_string(),
+                name: Some("Ara".to_string()),
+                is_password: false,
+                value: None,
+            }],
+        );
         let automatic = env.driver_ctx(ComputerPermissionLevel::Automatic);
         let (out, is_error) = env
             .call_with(
@@ -2406,6 +2794,352 @@ mod tests {
         assert_eq!(rows[0].risk, "low", "the gate still read the claim");
     }
 
+    #[tokio::test]
+    async fn browser_snapshot_fills_the_table_and_a_click_ref_resolves_through_it() {
+        // The browser gate can only classify a click if the snapshot's
+        // `ref -> name` table is recorded: a `browser-` call is not a
+        // `computer-` dispatch, so the dispatch arm in `tool_exec` is the
+        // writer. This test drives the real path (snapshot result -> table ->
+        // click target) instead of seeding the table by hand.
+        let approve = Arc::new(AtomicBool::new(false));
+        let env = ComputerGateEnv::new("browser_table", approve).await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        env.agent.set_external_tools(Arc::new(CannedSurface {
+            calls: calls.clone(),
+            b1_snapshot: "- button \"Sil\" [ref=e5]\n- textbox \"Ara\" [ref=e6]".to_string(),
+            b2_snapshot: "- button \"Ara\" [ref=e5]".to_string(),
+        }));
+        wire_browser_control(&env);
+        let ctx = env.ctx(ComputerPermissionLevel::Automatic);
+
+        let (out, is_error) = env.call(&ctx, "mcp__browser-b1__browser_snapshot").await;
+        assert!(!is_error, "a browser read runs at Otomatik: {out}");
+        let control = env.agent.computer_control().expect("control is wired");
+        let table = control
+            .browser_elements(&ctx.bot_id)
+            .expect("the snapshot must record a table");
+        assert_eq!(table.server_id, "browser-b1");
+        assert_eq!(
+            table
+                .elements
+                .iter()
+                .map(|element| (element.element_token.as_str(), element.name.as_deref()))
+                .collect::<Vec<_>>(),
+            vec![("e5", Some("Sil")), ("e6", Some("Ara"))]
+        );
+
+        // `e5` resolves to "Sil": a delete class, so Otomatik asks even with
+        // a `low` claim — the resolution, not the tool name, is what asked.
+        let result = env
+            .agent
+            .require_computer_action_approval(
+                &ctx,
+                "mcp__browser-b1__browser_click",
+                json!({ "ref": "e5", "risk": "low" }),
+            )
+            .await;
+        assert!(
+            matches!(&result, Ok(Err(denied)) if denied.contains("denied")),
+            "the delete ref asks: {result:?}"
+        );
+        let rows = env.audit().await;
+        assert_eq!(rows[0].reason, "hard_class");
+        assert_eq!(rows[0].hard_class.as_deref(), Some("delete"));
+
+        // `e6` resolves to "Ara": a neutral target, so the same mode passes
+        // with the same claim. Both directions prove the table is what
+        // decided, not a fallback.
+        let result = env
+            .agent
+            .require_computer_action_approval(
+                &ctx,
+                "mcp__browser-b1__browser_click",
+                json!({ "ref": "e6", "risk": "low" }),
+            )
+            .await;
+        assert!(
+            matches!(result, Ok(Ok(()))),
+            "the neutral resolved ref passes: {result:?}"
+        );
+        let rows = env.audit().await;
+        assert_eq!(rows[0].reason, "automatic_low_risk");
+        assert_eq!(rows[0].hard_class, None);
+        assert_eq!(
+            calls.lock().unwrap().as_slice(),
+            ["mcp__browser-b1__browser_snapshot"],
+            "only the read ran: both clicks were gate decisions"
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_navigation_invalidates_the_table_and_the_old_ref_asks() {
+        // A `ref` from the previous page must never resolve on the new one:
+        // navigation empties the slot, so the same ref asks (fail-closed)
+        // instead of resolving to a name the page no longer shows.
+        let approve = Arc::new(AtomicBool::new(false));
+        let env = ComputerGateEnv::new("browser_table_nav", approve).await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        env.agent.set_external_tools(Arc::new(CannedSurface {
+            calls: calls.clone(),
+            b1_snapshot: "- button \"Ara\" [ref=e5]".to_string(),
+            b2_snapshot: String::new(),
+        }));
+        wire_browser_control(&env);
+        let ctx = env.ctx(ComputerPermissionLevel::Automatic);
+        let click = "mcp__browser-b1__browser_click";
+
+        env.call(&ctx, "mcp__browser-b1__browser_snapshot").await;
+        // Before the navigation the neutral ref passes with a low claim.
+        let result = env
+            .agent
+            .require_computer_action_approval(&ctx, click, json!({ "ref": "e5", "risk": "low" }))
+            .await;
+        assert!(matches!(result, Ok(Ok(()))), "resolved ref passes: {result:?}");
+        let rows = env.audit().await;
+        assert_eq!(rows[0].reason, "automatic_low_risk");
+
+        // The navigation is a mutation at Otomatik: it carries its own claim.
+        let (out, is_error) = env
+            .call_with(
+                &ctx,
+                "mcp__browser-b1__browser_navigate",
+                json!({ "url": "https://example.invalid/", "risk": "low" }),
+            )
+            .await;
+        assert!(!is_error, "navigate runs: {out}");
+        let control = env.agent.computer_control().expect("control is wired");
+        let table = control
+            .browser_elements(&ctx.bot_id)
+            .expect("the slot stays server-scoped");
+        assert_eq!(table.server_id, "browser-b1");
+        assert!(
+            table.elements.is_empty(),
+            "a page change must invalidate every old ref: {table:?}"
+        );
+
+        // The old ref now proves nothing: it asks with `unresolved_target`.
+        let result = env
+            .agent
+            .require_computer_action_approval(&ctx, click, json!({ "ref": "e5", "risk": "low" }))
+            .await;
+        assert!(
+            matches!(&result, Ok(Err(denied)) if denied.contains("denied")),
+            "a stale ref asks: {result:?}"
+        );
+        let rows = env.audit().await;
+        assert_eq!(rows[0].reason, "unresolved_target");
+        assert_eq!(env.prompted.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unparseable_snapshot_leaves_no_table_and_the_ref_asks() {
+        // Fail-closed: a snapshot this parser cannot read records nothing,
+        // so the click has no name to classify and asks.
+        let approve = Arc::new(AtomicBool::new(false));
+        let env = ComputerGateEnv::new("browser_table_junk", approve).await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        env.agent.set_external_tools(Arc::new(CannedSurface {
+            calls: calls.clone(),
+            b1_snapshot: "snapshot unavailable: no elements here".to_string(),
+            b2_snapshot: String::new(),
+        }));
+        wire_browser_control(&env);
+        let ctx = env.ctx(ComputerPermissionLevel::Automatic);
+
+        let (out, is_error) = env.call(&ctx, "mcp__browser-b1__browser_snapshot").await;
+        assert!(!is_error, "the read itself succeeded: {out}");
+        let control = env.agent.computer_control().expect("control is wired");
+        let table = control
+            .browser_elements(&ctx.bot_id)
+            .expect("an empty table is still recorded");
+        assert!(
+            table.elements.is_empty(),
+            "nothing was provable, so nothing was recorded: {table:?}"
+        );
+
+        let result = env
+            .agent
+            .require_computer_action_approval(
+                &ctx,
+                "mcp__browser-b1__browser_click",
+                json!({ "ref": "e5", "risk": "low" }),
+            )
+            .await;
+        assert!(
+            matches!(&result, Ok(Err(denied)) if denied.contains("denied")),
+            "an unprovable ref asks: {result:?}"
+        );
+        let rows = env.audit().await;
+        assert_eq!(rows[0].reason, "unresolved_target");
+    }
+
+    #[tokio::test]
+    async fn browser_tables_are_scoped_to_their_own_server() {
+        // Two browser clones on one bot: the last table belongs to the server
+        // that produced it, so neither clone can resolve the other's `ref`s
+        // (the resolver filters by `server_id`).
+        let approve = Arc::new(AtomicBool::new(false));
+        let env = ComputerGateEnv::new("browser_table_scope", approve).await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        env.agent.set_external_tools(Arc::new(CannedSurface {
+            calls: calls.clone(),
+            b1_snapshot: "- button \"Sil\" [ref=e5]".to_string(),
+            b2_snapshot: "- button \"Ara\" [ref=e5]".to_string(),
+        }));
+        wire_browser_control(&env);
+        let mut ctx = env.ctx(ComputerPermissionLevel::Automatic);
+        ctx.bot.computer.mcp_servers = vec!["browser-b1".to_string(), "browser-b2".to_string()];
+
+        env.call(&ctx, "mcp__browser-b1__browser_snapshot").await;
+        env.call(&ctx, "mcp__browser-b2__browser_snapshot").await;
+        let control = env.agent.computer_control().expect("control is wired");
+        let table = control.browser_elements(&ctx.bot_id).expect("table");
+        assert_eq!(
+            table.server_id, "browser-b2",
+            "the slot names the server whose page it describes"
+        );
+
+        // b1's identical `ref` gets no name from b2's table: it asks.
+        let result = env
+            .agent
+            .require_computer_action_approval(
+                &ctx,
+                "mcp__browser-b1__browser_click",
+                json!({ "ref": "e5", "risk": "low" }),
+            )
+            .await;
+        assert!(
+            matches!(&result, Ok(Err(denied)) if denied.contains("denied")),
+            "another server's table must not resolve this ref: {result:?}"
+        );
+        let rows = env.audit().await;
+        assert_eq!(rows[0].reason, "unresolved_target");
+
+        // b2's own ref resolves (neutral "Ara"), so the claim carries it.
+        let result = env
+            .agent
+            .require_computer_action_approval(
+                &ctx,
+                "mcp__browser-b2__browser_click",
+                json!({ "ref": "e5", "risk": "low" }),
+            )
+            .await;
+        assert!(matches!(result, Ok(Ok(()))), "its own ref resolves: {result:?}");
+        let rows = env.audit().await;
+        assert_eq!(rows[0].reason, "automatic_low_risk");
+    }
+
+    #[tokio::test]
+    async fn browser_and_general_mcp_calls_keep_their_own_argument_hygiene() {
+        // `risk` is KumoBot's gate argument on every computer-surface tool
+        // schema now — the Playwright (`browser-`) clones included — so the
+        // strip cannot live only in the `computer-` driver arm. The gate, the
+        // card and the audit row read it from the ORIGINAL arguments; the
+        // provider must never receive it. A general-purpose MCP server is not
+        // ours to rewrite: its arguments go out byte-identical.
+        let approve = Arc::new(AtomicBool::new(false));
+        let env = ComputerGateEnv::new("arg_hygiene", approve).await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        env.agent.set_external_tools(Arc::new(RecordingArgsTools {
+            calls: calls.clone(),
+        }));
+        let browser_click = "mcp__browser-b1__browser_click";
+
+        // Half 1: HerŞeyiSor asks; the durable card keeps the claim (and the
+        // audit row records it).
+        let ask_all = env.ctx(ComputerPermissionLevel::AskAll);
+        let result = env
+            .agent
+            .require_computer_action_approval(
+                &ask_all,
+                browser_click,
+                json!({ "element": "Gönder", "ref": "s1e5", "risk": "low" }),
+            )
+            .await;
+        assert!(
+            matches!(&result, Ok(Err(denied)) if denied.contains("denied")),
+            "the harness denies the ask: {result:?}"
+        );
+        let stored = env.gate.list(None).await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].payload["risk"], json!("low"));
+        assert_eq!(stored[0].payload["arguments"]["risk"], json!("low"));
+        assert_eq!(stored[0].payload["arguments"]["element"], json!("Gönder"));
+        let rows = env.audit().await;
+        assert_eq!(rows[0].risk, "low");
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "a denied ask never reaches the provider"
+        );
+
+        // Half 2: Açık runs the same call; the provider copy carries no
+        // `risk`, while every other key survives — nested objects included
+        // (only the top level is KumoBot's).
+        let open = env.ctx(ComputerPermissionLevel::Open);
+        let (out, is_error) = env
+            .call_with(
+                &open,
+                browser_click,
+                json!({
+                    "element": "Gönder",
+                    "ref": "s1e5",
+                    "risk": "low",
+                    "nested": { "risk": "keep-me" },
+                }),
+            )
+            .await;
+        assert!(!is_error, "Açık runs the browser call: {out}");
+        let recorded = calls.lock().unwrap();
+        let click_args = recorded
+            .iter()
+            .find(|(name, _)| name == browser_click)
+            .map(|(_, args)| args.clone())
+            .unwrap_or_else(|| panic!("the browser provider was never called: {recorded:?}"));
+        assert!(
+            click_args.get("risk").is_none(),
+            "the claim must never reach the browser server: {click_args}"
+        );
+        assert_eq!(click_args["element"], json!("Gönder"));
+        assert_eq!(click_args["ref"], json!("s1e5"));
+        assert_eq!(
+            click_args["nested"]["risk"],
+            json!("keep-me"),
+            "only the top level is stripped: {click_args}"
+        );
+        assert_eq!(
+            click_args.as_object().unwrap().len(),
+            3,
+            "nothing else is added or dropped: {click_args}"
+        );
+        drop(recorded);
+        let rows = env.audit().await;
+        assert_eq!(rows[0].decision, "auto_allow");
+        assert_eq!(rows[0].reason, "open_mode");
+        assert_eq!(rows[0].risk, "low", "the gate still read the claim");
+
+        // Half 3: a general-purpose MCP server owns its own argument
+        // namespace — the `risk` field there is not KumoBot's and stays.
+        let (out, is_error) = env
+            .call_with(
+                &open,
+                "mcp__github__create_issue",
+                json!({ "title": "hi", "risk": "low" }),
+            )
+            .await;
+        assert!(!is_error, "a general MCP call runs ungated: {out}");
+        let recorded = calls.lock().unwrap();
+        let general_args = recorded
+            .iter()
+            .find(|(name, _)| name == "mcp__github__create_issue")
+            .map(|(_, args)| args.clone())
+            .unwrap_or_else(|| panic!("the general provider was never called: {recorded:?}"));
+        assert_eq!(
+            general_args,
+            json!({ "title": "hi", "risk": "low" }),
+            "a general MCP call's arguments are not ours to rewrite"
+        );
+    }
+
     #[test]
     fn element_names_carry_the_same_sert_sinif_classes_in_both_languages() {
         // The clicked element is the second sert-sınıf source. English and
@@ -2417,22 +3151,49 @@ mod tests {
             ("GÖNDER", Some(HardClass::Send)),
             ("Send", Some(HardClass::Send)),
             ("Submit order", Some(HardClass::Send)),
+            // Inflected forms the whole-word table would miss (stem pass).
+            ("Gönderme", Some(HardClass::Send)),
+            ("Send it", Some(HardClass::Send)),
             ("Sil", Some(HardClass::Delete)),
+            // The dotless-I trap: `str::to_lowercase` turns `İ` into
+            // `i` + U+0307, so `SİL` would never match `sil`. Pinned here.
+            ("SİL", Some(HardClass::Delete)),
+            ("SİL VE KAPAT", Some(HardClass::Delete)),
+            ("Silmek", Some(HardClass::Delete)),
             ("Delete account", Some(HardClass::Delete)),
+            ("Deleted", Some(HardClass::Delete)),
             ("Kaldır", Some(HardClass::Delete)),
             ("Öde", Some(HardClass::Pay)),
+            ("Ödemesi", Some(HardClass::Pay)),
             ("Pay now", Some(HardClass::Pay)),
+            ("Payment", Some(HardClass::Pay)),
             ("Checkout", Some(HardClass::Pay)),
+            // `pay` is a Pay stem, so `Paylaş` must keep its exact Share
+            // class instead of folding into Pay.
             ("Paylaş", Some(HardClass::Share)),
+            ("Paylaşım", Some(HardClass::Share)),
             ("Share", Some(HardClass::Share)),
             ("Yayınla", Some(HardClass::Publish)),
             ("Publish", Some(HardClass::Publish)),
             ("Onayla", Some(HardClass::Confirm)),
             ("Confirm", Some(HardClass::Confirm)),
+            ("Evet", Some(HardClass::Confirm)),
+            ("Tamam", Some(HardClass::Confirm)),
+            ("Devam", Some(HardClass::Confirm)),
+            ("Proceed", Some(HardClass::Confirm)),
+            ("ŞİFRE", Some(HardClass::IdentityChange)),
+            ("Şifre", Some(HardClass::IdentityChange)),
+            ("Parola", Some(HardClass::IdentityChange)),
+            ("Giriş", Some(HardClass::IdentityChange)),
+            ("Çıkış", Some(HardClass::IdentityChange)),
+            ("Oturum", Some(HardClass::IdentityChange)),
+            ("Hesap değiştir", Some(HardClass::IdentityChange)),
             ("Change password", Some(HardClass::IdentityChange)),
             ("Ara", None),
             ("Search", None),
             ("Kapat", None),
+            // `İPTAL` normalizes to `iptal` — not a confirm, not a class.
+            ("İPTAL", None),
             ("İptal", None),
             ("Cancel", None),
             ("Kaydet", None),
@@ -2454,13 +3215,21 @@ mod tests {
         let click = "mcp__computer-y__click";
         let low = json!({ "risk": "low" });
 
-        // The tool name alone proves no class: without the target the low
-        // claim would have passed, so the escalation below is the target's.
+        // The tool name alone proves no class, and this click carries no
+        // target evidence here: an unresolved target is asked for a
+        // target-carrying tool at Otomatik (fail-closed), which is exactly
+        // the case `unresolved_target` exists for.
         assert_eq!(
             computer_action_gate(ComputerPermissionLevel::Automatic, click, &low).gate,
-            ComputerActionGate::AutoAllowAudited(GateReason::AutomaticLowRisk)
+            ComputerActionGate::RequireApproval(GateReason::UnresolvedTarget)
         );
-        for (target, token) in [("Gönder", "send"), ("Sil", "delete")] {
+        for (target, token) in [
+            ("Gönder", "send"),
+            ("Sil", "delete"),
+            // The Turkish capital dotted-I trap: `SİL` is the same delete as
+            // `Sil`, not an unknown word.
+            ("SİL", "delete"),
+        ] {
             let verdict = computer_action_gate_with_target(
                 ComputerPermissionLevel::Automatic,
                 click,
@@ -2475,20 +3244,19 @@ mod tests {
             assert_eq!(verdict.hard_class.map(HardClass::token), Some(token));
             assert_eq!(verdict.risk, DeclaredRisk::Low, "the claim is recorded");
         }
-        // A neutral or unresolved target adds no evidence.
-        for target in [Some("Ara"), None] {
-            assert_eq!(
-                computer_action_gate_with_target(
-                    ComputerPermissionLevel::Automatic,
-                    click,
-                    &low,
-                    target,
-                )
-                .gate,
-                ComputerActionGate::AutoAllowAudited(GateReason::AutomaticLowRisk),
-                "{target:?} keeps the claim"
-            );
-        }
+        // A resolved, neutral target adds no class and keeps the claim;
+        // an unresolved one asks (see the gate test above).
+        assert_eq!(
+            computer_action_gate_with_target(
+                ComputerPermissionLevel::Automatic,
+                click,
+                &low,
+                Some("Ara"),
+            )
+            .gate,
+            ComputerActionGate::AutoAllowAudited(GateReason::AutomaticLowRisk),
+            "a neutral resolved target keeps the low claim"
+        );
         // Açık stays "ask nothing", even for a sert-sınıf target.
         assert_eq!(
             computer_action_gate_with_target(
@@ -2608,6 +3376,50 @@ mod tests {
             assert_eq!(row.permission_level, "ask_all");
             assert_eq!(row.decision, "asked_denied");
         }
+
+        // Deliberate behaviour difference, pinned: the read exemption is new
+        // (`read_exempt`), so a row that says `sor`/`siki` now lets a
+        // computer-surface *read* through without a prompt. A legacy bot
+        // therefore sees one prompt fewer per observation window — and the
+        // silent pass still leaves an audit row behind, so "it ran without
+        // asking" is provable.
+        let mut bugun = env.bot.clone();
+        bugun.computer = serde_json::from_str(
+            r#"{"mode":"computer","permission_level":"sor","mcp_servers":["computer-y"]}"#,
+        )
+        .unwrap();
+        let ctx = TurnContext {
+            bot_id: bugun.id.clone(),
+            bot: bugun,
+            turn_id: "turn_legacy_read".into(),
+            delegation_depth: 0,
+            cancel: crate::CancelToken::default(),
+            route_switches: Arc::new(Mutex::new(0)),
+        };
+        let before = env.audit().await.len();
+        let result = env
+            .agent
+            .require_computer_action_approval(
+                &ctx,
+                "mcp__computer-y__get_window_state",
+                json!({}),
+            )
+            .await;
+        assert!(
+            matches!(result, Ok(Ok(()))),
+            "a legacy `sor` bot reads without a prompt: {result:?}"
+        );
+        assert_eq!(
+            env.prompted.load(Ordering::SeqCst),
+            2,
+            "the legacy read must not add a prompt"
+        );
+        let rows = env.audit().await;
+        assert_eq!(rows.len(), before + 1, "the silent read pass is audited");
+        assert_eq!(rows[0].decision, "auto_allow");
+        assert_eq!(rows[0].reason, "read_exempt");
+        assert_eq!(rows[0].permission_level, "ask_all");
+        assert_eq!(rows[0].tool_name, "mcp__computer-y__get_window_state");
 
         // A row stored as `rahat` still reads as Açık (no asking), the
         // behaviour it had.
@@ -2916,5 +3728,507 @@ mod tests {
             "prompt approval runs: {result:?}"
         );
         assert_eq!(env.prompted.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn automatic_reads_pass_without_a_risk_claim() {
+        // Owner decision: reads are exempt in EVERY mode, Otomatik included —
+        // and it must be, because reading tools publish no `risk` argument
+        // (only mutating tools do). A "no claim asks" rule applied to them
+        // would prompt on every screen observation and stop the bot.
+        let no_claim = json!({});
+        for tool in [
+            "mcp__computer-y__get_window_state",
+            "mcp__computer-y__list_windows",
+            "mcp__computer-y__clipboard_read",
+            "mcp__computer-y__wait_for_change",
+            "mcp__browser-b1__browser_snapshot",
+            "mcp__browser-b1__browser_take_screenshot",
+        ] {
+            assert_eq!(
+                computer_action_gate(ComputerPermissionLevel::Automatic, tool, &no_claim).gate,
+                ComputerActionGate::AutoAllowAudited(GateReason::ReadExempt),
+                "{tool} is a read: it must never ask at Otomatik"
+            );
+        }
+        // A stray claim on a read (an undeclared field the model can still
+        // send) does not turn the exemption into a prompt: the read decision
+        // comes first, and the claim is still recorded for the audit row.
+        let verdict = computer_action_gate(
+            ComputerPermissionLevel::Automatic,
+            "mcp__computer-y__get_window_state",
+            &json!({ "risk": "high" }),
+        );
+        assert_eq!(
+            verdict.gate,
+            ComputerActionGate::AutoAllowAudited(GateReason::ReadExempt)
+        );
+        assert_eq!(
+            verdict.risk,
+            DeclaredRisk::High,
+            "the stray claim stays visible in the row"
+        );
+    }
+
+    #[test]
+    fn automatic_actions_without_a_claim_still_ask() {
+        // The exemption is about reads, never about the mode: a mutating call
+        // with no claim still asks at Otomatik.
+        let no_claim = json!({});
+        assert_eq!(
+            computer_action_gate(
+                ComputerPermissionLevel::Automatic,
+                "mcp__browser-b1__browser_navigate",
+                &no_claim,
+            )
+            .gate,
+            ComputerActionGate::RequireApproval(GateReason::AutomaticUnclaimedRisk)
+        );
+        // A click with a *resolved* neutral target isolates the claim rule
+        // from the unresolved-target rule: still asks without a claim, and
+        // passes with an explicit `low`.
+        assert_eq!(
+            computer_action_gate_with_target(
+                ComputerPermissionLevel::Automatic,
+                "mcp__computer-y__click",
+                &no_claim,
+                Some("Ara"),
+            )
+            .gate,
+            ComputerActionGate::RequireApproval(GateReason::AutomaticUnclaimedRisk)
+        );
+        assert_eq!(
+            computer_action_gate_with_target(
+                ComputerPermissionLevel::Automatic,
+                "mcp__computer-y__click",
+                &json!({ "risk": "low" }),
+                Some("Ara"),
+            )
+            .gate,
+            ComputerActionGate::AutoAllowAudited(GateReason::AutomaticLowRisk)
+        );
+    }
+
+    #[tokio::test]
+    async fn automatic_reads_are_audited_without_asking_anyone() {
+        // End to end: nobody is prompted, the read passes, and the silent
+        // pass leaves a `read_exempt` row behind — the same contract
+        // HerŞeyiSor has, now in every mode.
+        let approve = Arc::new(AtomicBool::new(false));
+        let env = ComputerGateEnv::new("automatic_reads", approve).await;
+        let ctx = env.ctx(ComputerPermissionLevel::Automatic);
+
+        for tool in [
+            "mcp__computer-y__get_window_state",
+            "mcp__browser-b1__browser_snapshot",
+            "mcp__computer-y__wait_for_change",
+        ] {
+            let result = env
+                .agent
+                .require_computer_action_approval(&ctx, tool, json!({}))
+                .await;
+            let passed = matches!(result, Ok(Ok(())));
+            assert!(passed, "{tool} passes at Otomatik: {result:?}");
+            assert_eq!(
+                env.prompted.load(Ordering::SeqCst),
+                0,
+                "{tool} must not prompt at Otomatik"
+            );
+        }
+
+        let rows = env.audit().await;
+        assert_eq!(rows.len(), 3, "every read pass is audited: {rows:?}");
+        for row in &rows {
+            assert_eq!(row.decision, "auto_allow");
+            assert_eq!(row.reason, "read_exempt");
+            assert_eq!(row.permission_level, "automatic");
+            assert_eq!(row.risk, "none");
+            assert_eq!(row.hard_class, None);
+        }
+        assert!(
+            env.gate.list(None).await.unwrap().is_empty(),
+            "a read exemption never creates an approval row"
+        );
+    }
+
+    #[test]
+    fn automatic_unresolved_target_asks_for_target_carrying_tools() {
+        // Item: an element-level baseline is only as wide as the tools whose
+        // target it can read. A tool whose whole effect is "press/press Enter
+        // on / batch that element" must not pass Otomatik on an unproven
+        // target: `None` asks (`unresolved_target`), a resolved neutral name
+        // keeps the low claim, and a resolved sert-sınıf name asks with its
+        // class.
+        let low = json!({ "risk": "low" });
+        let click = "mcp__computer-y__click";
+        let neutral = Some("Ara");
+
+        // Unresolved (no token, no label, stale/unwired control): asks.
+        assert_eq!(
+            computer_action_gate_with_target(
+                ComputerPermissionLevel::Automatic,
+                click,
+                &low,
+                None,
+            )
+            .gate,
+            ComputerActionGate::RequireApproval(GateReason::UnresolvedTarget),
+            "an unresolved click target must ask at Otomatik"
+        );
+        // The tool-name-only entry point is the same gate: same verdict.
+        assert_eq!(
+            computer_action_gate(ComputerPermissionLevel::Automatic, click, &low).gate,
+            ComputerActionGate::RequireApproval(GateReason::UnresolvedTarget)
+        );
+        // The whole target-carrying family, including the browser clone, the
+        // key presses and the batch synthesizer.
+        for tool in [
+            "mcp__computer-y__click",
+            "mcp__computer-y__double_click",
+            "mcp__computer-y__right_click",
+            "mcp__browser-b1__browser_click",
+            "mcp__computer-y__press_key",
+            "mcp__computer-y__hotkey",
+            "mcp__computer-y__batch_actions",
+        ] {
+            assert_eq!(
+                computer_action_gate(ComputerPermissionLevel::Automatic, tool, &low).gate,
+                ComputerActionGate::RequireApproval(GateReason::UnresolvedTarget),
+                "{tool} needs a resolved target"
+            );
+        }
+        // A tool that does not depend on a target keeps the low claim: a
+        // navigation's effect is in its arguments, not in an element name.
+        for tool in [
+            "mcp__browser-b1__browser_navigate",
+            "mcp__computer-y__type_text",
+            "mcp__computer-y__launch_app",
+        ] {
+            assert_eq!(
+                computer_action_gate(ComputerPermissionLevel::Automatic, tool, &low).gate,
+                ComputerActionGate::AutoAllowAudited(GateReason::AutomaticLowRisk),
+                "{tool} does not need a target"
+            );
+        }
+
+        // Resolved targets: neutral passes, sert-sınıf asks.
+        assert_eq!(
+            computer_action_gate_with_target(
+                ComputerPermissionLevel::Automatic,
+                click,
+                &low,
+                neutral,
+            )
+            .gate,
+            ComputerActionGate::AutoAllowAudited(GateReason::AutomaticLowRisk)
+        );
+        for target in ["SİL", "Gönder", "Ödeme"] {
+            assert_eq!(
+                computer_action_gate_with_target(
+                    ComputerPermissionLevel::Automatic,
+                    click,
+                    &low,
+                    Some(target),
+                )
+                .gate,
+                ComputerActionGate::RequireApproval(GateReason::HardClass),
+                "{target} asks with its class"
+            );
+        }
+        // Açık and HerŞeyiSor are untouched by this rule: Açık asks nothing,
+        // and HerŞeyiSor already asked for every mutation.
+        assert_eq!(
+            computer_action_gate(ComputerPermissionLevel::Open, click, &json!({})).gate,
+            ComputerActionGate::AutoAllowAudited(GateReason::OpenMode)
+        );
+        assert_eq!(
+            computer_action_gate(ComputerPermissionLevel::AskAll, click, &low).gate,
+            ComputerActionGate::RequireApproval(GateReason::AskAllAction)
+        );
+    }
+
+    #[test]
+    fn synthetic_read_exemption_is_scoped_to_the_computer_surface() {
+        // A KumoBot synthetic read is served by the `computer-`
+        // middleware/relay; the exemption must not travel with the name. A
+        // `browser-` or general server that publishes `wait_for_change` /
+        // `list_screens` gets no read pass from it.
+        for tool in ["wait_for_change", "wait_for_window", "list_screens"] {
+            assert!(
+                is_computer_read_tool("computer-y", &format!("mcp__computer-y__{tool}")),
+                "{tool} on a computer- server is a read"
+            );
+            assert!(
+                !is_computer_read_tool("browser-b1", &format!("mcp__browser-b1__{tool}")),
+                "{tool} on a browser- server is not proven a read"
+            );
+            assert!(
+                !is_computer_read_tool("github", &format!("mcp__github__{tool}")),
+                "{tool} on a general server is not proven a read"
+            );
+        }
+        // End to end through the gate: a browser- server's same-named
+        // synthetic now asks under HerŞeyiSor instead of passing.
+        assert_eq!(
+            computer_action_gate(
+                ComputerPermissionLevel::AskAll,
+                "mcp__browser-b1__wait_for_change",
+                &json!({}),
+            )
+            .gate,
+            ComputerActionGate::RequireApproval(GateReason::AskAllAction)
+        );
+        // A real browser read is still exempt, and so is the computer-
+        // synthetic read: the scoping narrows nothing else.
+        assert_eq!(
+            computer_action_gate(
+                ComputerPermissionLevel::AskAll,
+                "mcp__browser-b1__browser_snapshot",
+                &json!({}),
+            )
+            .gate,
+            ComputerActionGate::AutoAllowAudited(GateReason::ReadExempt)
+        );
+        assert_eq!(
+            computer_action_gate(
+                ComputerPermissionLevel::AskAll,
+                "mcp__computer-y__wait_for_change",
+                &json!({}),
+            )
+            .gate,
+            ComputerActionGate::AutoAllowAudited(GateReason::ReadExempt)
+        );
+    }
+
+    #[test]
+    fn every_gate_reason_names_a_real_audit_token() {
+        // Item: the audit row's `reason` used to fall back to the unreachable
+        // text `not_computer_surface`. The cause now comes from the gate arm
+        // itself, so every reachable cause has its own token — and no token
+        // is empty, duplicated or the old placeholder.
+        let reasons = [
+            GateReason::OpenMode,
+            GateReason::ReadExempt,
+            GateReason::AutomaticLowRisk,
+            GateReason::AskAllAction,
+            GateReason::AutomaticHighRisk,
+            GateReason::AutomaticUnclaimedRisk,
+            GateReason::UnresolvedTarget,
+            GateReason::HardClass,
+        ];
+        let tokens: Vec<&str> = reasons.iter().map(|reason| reason.token()).collect();
+        let mut unique = tokens.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), tokens.len(), "tokens: {tokens:?}");
+        assert!(
+            tokens.iter().all(|token| !token.is_empty()),
+            "tokens: {tokens:?}"
+        );
+        assert!(
+            !tokens.contains(&"not_computer_surface"),
+            "no unreachable placeholder cause: {tokens:?}"
+        );
+        assert_eq!(GateReason::AutomaticUnclaimedRisk.token(), "automatic_unclaimed_risk");
+        assert_eq!(GateReason::UnresolvedTarget.token(), "unresolved_target");
+    }
+
+    #[test]
+    fn audit_unavailable_denial_line_is_the_pinned_rejection_text() {
+        // The fail-closed text is model-visible and must stay one honest
+        // line: what happened (denied) and why (the audit record).
+        let line = audit_unavailable_denial("no such table: computer_action_audit");
+        assert_eq!(
+            line,
+            "computer action denied: the audit record could not be written \
+             (no such table: computer_action_audit)"
+        );
+        assert!(!line.contains('\n'), "one line, like every denial: {line}");
+    }
+
+    #[tokio::test]
+    async fn audit_write_failure_denies_the_silent_pass_instead_of_running_it() {
+        // The audit row is a precondition of every unasked decision. With the
+        // table gone the store fails for real ("no such table"), and the
+        // auto-allow branch must refuse the call rather than run it
+        // unrecorded — in Açık mode and in the shell gate alike.
+        let approve = Arc::new(AtomicBool::new(false));
+        let env = ComputerGateEnv::new("audit_unwritable", approve).await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        env.agent.set_external_tools(Arc::new(RecordingTools {
+            calls: calls.clone(),
+        }));
+        let navigate = "mcp__browser-b1__browser_navigate";
+        let ctx = env.ctx(ComputerPermissionLevel::Open);
+
+        // First prove the same call passes while the table exists, so the
+        // refusal below is the store failure and nothing else.
+        let (out, is_error) = env.call(&ctx, navigate).await;
+        assert!(!is_error, "audited pass: {out}");
+        assert_eq!(env.audit().await.len(), 1);
+
+        env.break_audit_table();
+
+        let (out, is_error) = env.call(&ctx, navigate).await;
+        assert!(is_error, "an unwritable audit must deny the call: {out}");
+        assert!(
+            out.starts_with("computer action denied: the audit record could not be written"),
+            "the pinned denial text: {out}"
+        );
+        assert!(!out.contains('\n'), "one line: {out}");
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "only the first (recorded) call reached the provider: {:?}",
+            calls.lock().unwrap()
+        );
+        assert_eq!(
+            env.prompted.load(Ordering::SeqCst),
+            0,
+            "Açık still asks nobody — it refuses instead"
+        );
+
+        // The shell gate (Açık, `shell_exec`) fails closed on the same rule.
+        let result = env
+            .agent
+            .require_shell_exec_approval(
+                &ctx,
+                "Run shell command: echo hi".to_string(),
+                json!({ "command": "echo hi" }),
+            )
+            .await;
+        assert!(
+            matches!(&result, Ok(Err(text)) if text.contains("audit record could not be written")),
+            "an unrecorded silent shell run is denied: {result:?}"
+        );
+
+        // And the builtin shell_job gate (Açık) too.
+        let result = env
+            .agent
+            .require_shell_job_audit(
+                &ctx,
+                "Background shell job 'job_1' (action: kill)".to_string(),
+                json!({ "job_id": "job_1", "action": "kill" }),
+            )
+            .await;
+        assert!(
+            matches!(&result, Ok(Err(text)) if text.contains("audit record could not be written")),
+            "an unrecorded shell_job is denied: {result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_write_failure_denies_an_answered_ask_but_keeps_it_a_denial() {
+        // The asking branch writes the outcome row after the user decided.
+        // When that write fails, an answered ask still cannot run: approved or
+        // denied, it comes back as the pinned denial text.
+        let env = ComputerGateEnv::new("audit_unwritable_ask", Arc::new(AtomicBool::new(true))).await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        env.agent.set_external_tools(Arc::new(RecordingTools {
+            calls: calls.clone(),
+        }));
+        let navigate = "mcp__browser-b1__browser_navigate";
+        let ctx = env.ctx(ComputerPermissionLevel::AskAll);
+
+        env.break_audit_table();
+        let (out, is_error) = env.call(&ctx, navigate).await;
+        assert!(
+            is_error && out.contains("audit record could not be written"),
+            "an approved-but-unrecorded action is denied: {out}"
+        );
+        assert!(
+            calls.lock().unwrap().is_empty(),
+            "the provider must never run: {:?}",
+            calls.lock().unwrap()
+        );
+        // The user really was asked (the approver approved), so this is the
+        // audit that failed — not a skipped prompt.
+        assert_eq!(env.prompted.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn cancelled_turn_stays_a_turn_error_even_when_the_audit_is_unwritable() {
+        // A cancelled turn is not "the user said no": the AgentError must
+        // travel up unchanged. The audit failure is logged, never turned into
+        // an ordinary tool denial that would hide the cancellation.
+        //
+        // The harness approver is silent here on purpose: a concurrent "deny"
+        // would race the cancel arm, and this test is about the cancellation
+        // path, not about who wins a prompt.
+        let env = ComputerGateEnv::new_silent("cancel_unwritable").await;
+        let ctx = env.ctx(ComputerPermissionLevel::AskAll);
+        ctx.cancel.cancel();
+        env.break_audit_table();
+
+        let result = env
+            .agent
+            .require_computer_action_approval(&ctx, "mcp__browser-b1__browser_navigate", json!({}))
+            .await;
+        match result {
+            Err(crate::AgentError::Cancelled(turn_id)) => {
+                assert_eq!(turn_id, ctx.turn_id, "the cancelled turn is named")
+            }
+            other => panic!("cancellation must stay an AgentError, got {other:?}"),
+        }
+        // The wait was interrupted, so the queued prompt is Expired — never
+        // approved, so the action could not have run.
+        let stored = env.gate.list(None).await.unwrap();
+        assert_eq!(stored.len(), 1, "the ask was created before cancellation");
+        assert_eq!(stored[0].status, ApprovalStatus::Expired);
+        assert_eq!(stored[0].decided_by.as_deref(), Some("cancelled"));
+    }
+
+    #[tokio::test]
+    async fn shell_job_asks_in_the_asking_modes_and_is_audited_in_open() {
+        // `shell_job` was the one shell-shaped tool with neither a prompt nor
+        // an audit row. It is now the sert-sınıf shell class like
+        // `shell_exec`: Açık runs it and records it, HerŞeyiSor/Otomatik ask.
+        let approve = Arc::new(AtomicBool::new(false));
+        let env = ComputerGateEnv::new("shell_job", approve).await;
+        let summary = "Background shell job 'job_1' (action: kill)".to_string();
+        let args = json!({ "job_id": "job_1", "action": "kill" });
+
+        let ctx = env.ctx(ComputerPermissionLevel::Open);
+        let result = env
+            .agent
+            .require_shell_job_audit(&ctx, summary.clone(), args.clone())
+            .await;
+        assert!(matches!(result, Ok(Ok(()))), "Açık never asks: {result:?}");
+        assert_eq!(env.prompted.load(Ordering::SeqCst), 0);
+        assert!(
+            env.gate.list(None).await.unwrap().is_empty(),
+            "Açık must not mint an approval row"
+        );
+        let rows = env.audit().await;
+        assert_eq!(rows.len(), 1, "the silent job call is recorded: {rows:?}");
+        assert_eq!(rows[0].decision, "auto_allow");
+        assert_eq!(rows[0].reason, "open_mode");
+        assert_eq!(rows[0].permission_level, "open");
+        assert_eq!(rows[0].server_id, "", "builtin gate marks an empty server");
+        assert_eq!(rows[0].tool_name, "shell_job");
+        assert_eq!(rows[0].hard_class.as_deref(), Some("shell"));
+        assert_eq!(rows[0].risk, "none");
+
+        // The asking modes keep the prompt, and the harness denies it.
+        for (level, expected_prompts) in [
+            (ComputerPermissionLevel::AskAll, 1),
+            (ComputerPermissionLevel::Automatic, 2),
+        ] {
+            let ctx = env.ctx(level);
+            let result = env
+                .agent
+                .require_shell_job_audit(&ctx, summary.clone(), args.clone())
+                .await;
+            assert!(
+                matches!(&result, Ok(Err(denied)) if denied.contains("denied")),
+                "{level:?} asks: {result:?}"
+            );
+            assert_eq!(env.prompted.load(Ordering::SeqCst), expected_prompts);
+            assert_eq!(
+                env.audit().await.len(),
+                1,
+                "{level:?} asks through the approval row, not the audit table"
+            );
+        }
     }
 }

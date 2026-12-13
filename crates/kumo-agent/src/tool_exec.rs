@@ -4,7 +4,10 @@ use super::support::{resolve_tool_timeout, split_result};
 use super::tools;
 use super::{AgentLoop, AgentResult, TurnContext};
 use kumo_bots::format_roster_update;
-use kumo_proto::{ApprovalKind, BotRole, HookDecision, HookPoint, ToolCallDto};
+use kumo_proto::{
+    is_computer_surface_server, mcp_server_id_from_tool_name, mcp_tool_segment_from_tool_name,
+    ApprovalKind, BotRole, HookDecision, HookPoint, ToolCallDto,
+};
 use kumo_provider::{ToolCallOutcome, ToolImageBlock};
 use serde_json::json;
 
@@ -202,10 +205,35 @@ impl AgentLoop {
                     Err(denial) => (denial, true),
                 }
             }
-            "shell_job" => split_result(
-                self.run_shell_job(ctx, &effective_args, tool_deadline)
-                    .await,
-            ),
+            "shell_job" => {
+                let job_id = effective_args
+                    .get("job_id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("<unknown>");
+                let action = effective_args
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("status");
+                // `shell_job` never starts a command, but `action: "kill"`
+                // ends a running process: it is the same sert-sınıf shell
+                // class, so it is gated exactly like `shell_exec` — Açık runs
+                // it and writes the durable audit row, HerŞeyiSor/Otomatik
+                // ask (see `policy::require_shell_job_audit`).
+                match self
+                    .require_shell_job_audit(
+                        ctx,
+                        format!("Background shell job '{job_id}' (action: {action})"),
+                        effective_args.clone(),
+                    )
+                    .await?
+                {
+                    Ok(()) => split_result(
+                        self.run_shell_job(ctx, &effective_args, tool_deadline)
+                            .await,
+                    ),
+                    Err(denial) => (denial, true),
+                }
+            }
             "recall_history" => {
                 let memory = self.inner.memory.clone();
                 let bot_id = ctx.bot_id.clone();
@@ -495,7 +523,31 @@ impl AgentLoop {
                                         }
                                     } else {
                                         let name = other.to_string();
-                                        let args = effective_args.clone();
+                                        // `risk` is KumoBot's gate argument,
+                                        // never an MCP argument — and every
+                                        // computer-surface tool schema now
+                                        // declares it, the `browser-` clones
+                                        // included. The `computer-` driver has
+                                        // its own arm above; this one strips the
+                                        // same top-level field from the other
+                                        // surface calls (`browser-`) with the
+                                        // same single rule, so no surface call
+                                        // ships a field the server would only
+                                        // have to ignore. Only the dispatch copy
+                                        // is stripped and only at the top level:
+                                        // the card and the audit row already
+                                        // read the original, and a
+                                        // general-purpose MCP server (no KumoBot
+                                        // surface) is not ours to rewrite.
+                                        let args = if mcp_server_id_from_tool_name(other)
+                                            .is_some_and(is_computer_surface_server)
+                                        {
+                                            super::computer_gate::driver_dispatch_args(
+                                                &effective_args,
+                                            )
+                                        } else {
+                                            effective_args.clone()
+                                        };
                                         let out = tools::with_tool_timeout(
                                             other,
                                             self.inner.config.tool_timeout,
@@ -513,6 +565,31 @@ impl AgentLoop {
                                             },
                                         )
                                         .await;
+                                        // A `browser-` read that carried an element
+                                        // tree is what the browser gate later resolves
+                                        // a click's `ref` from, and a page-changing
+                                        // call is what invalidates it. A `browser-`
+                                        // call is not a `computer-` dispatch, so this
+                                        // arm is the only writer of that slot (`browser_
+                                        // snapshot` fills it, navigation empties it,
+                                        // everything else leaves it alone). A failed
+                                        // call proves nothing and never touches it.
+                                        if let Some(server_id) = mcp_server_id_from_tool_name(other)
+                                        {
+                                            if let Some(raw_tool) =
+                                                mcp_tool_segment_from_tool_name(other)
+                                            {
+                                                if let Some(control) = self.computer_control() {
+                                                    super::browser_elements::note_browser_result(
+                                                        control.as_ref(),
+                                                        &ctx.bot_id,
+                                                        server_id,
+                                                        raw_tool,
+                                                        out.as_deref().ok(),
+                                                    );
+                                                }
+                                            }
+                                        }
                                         // A `browser-` surface call lands
                                         // here (the `computer-` driver has
                                         // its own arm above); general MCP

@@ -4029,8 +4029,9 @@ async fn computer_lifecycle_activates_on_tool_and_finishes_after_turn_releases_a
         .expect("bot exists");
 
     let calls = Arc::new(Mutex::new(Vec::new()));
-    env.agent
-        .set_external_tools(Arc::new(SurfaceExternalTools { calls }));
+    env.agent.set_external_tools(Arc::new(SurfaceExternalTools {
+        calls: calls.clone(),
+    }));
     let control = Arc::new(kumo_security::ComputerControl::new());
     env.agent
         .set_computer_control(Arc::new(super::computer_gate::SharedComputerControl::new(
@@ -4048,7 +4049,12 @@ async fn computer_lifecycle_activates_on_tool_and_finishes_after_turn_releases_a
     env.agent
         .register_provider(&env.bot_id, Arc::new(DoneProvider));
 
-    // Native computer tool call triggers activate_computer_session.
+    // Native computer tool call triggers activate_computer_session. The
+    // name must be one the model surface really exposes: a withheld
+    // driver-internal tool (`get_screen_size`) is refused by the
+    // surface gate before this arm ever runs, so it cannot prove
+    // activation (pinned by
+    // `withheld_driver_tool_is_refused_and_never_activates_the_computer_session`).
     let ctx = TurnContext {
         bot_id: updated.id.clone(),
         bot: updated,
@@ -4057,18 +4063,24 @@ async fn computer_lifecycle_activates_on_tool_and_finishes_after_turn_releases_a
         cancel: CancelToken::default(),
         route_switches: Arc::new(Mutex::new(0)),
     };
+    let visible_tool = "mcp__computer-b1__get_window_state";
     let _ = env
         .agent
         .execute_single_tool(
             &ctx,
             &kumo_proto::ToolCallDto {
                 id: "c1".into(),
-                name: "mcp__computer-b1__get_screen_size".into(),
+                name: visible_tool.into(),
                 arguments: json!({}),
             },
         )
         .await
         .expect("tool executes");
+    assert_eq!(
+        calls.lock().unwrap().as_slice(),
+        [visible_tool],
+        "the visible driver call must reach the provider, not be refused before it"
+    );
     assert_eq!(
         *activated.lock().unwrap(),
         vec![(env.bot_id.clone(), ComputerMode::Computer)]
@@ -4082,6 +4094,124 @@ async fn computer_lifecycle_activates_on_tool_and_finishes_after_turn_releases_a
     assert_eq!(
         *finished.lock().unwrap(),
         vec![(env.bot_id.clone(), ComputerMode::Computer, false)]
+    );
+}
+
+#[tokio::test]
+async fn withheld_driver_tool_is_refused_and_never_activates_the_computer_session() {
+    struct CountingLifecycle {
+        activated: Arc<Mutex<Vec<(String, ComputerMode)>>>,
+    }
+
+    impl crate::ComputerSessionLifecycle for CountingLifecycle {
+        fn activate_computer_session<'a>(
+            &'a self,
+            bot_id: &'a str,
+            mode: ComputerMode,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>
+        {
+            Box::pin(async move {
+                self.activated
+                    .lock()
+                    .unwrap()
+                    .push((bot_id.to_string(), mode));
+                Ok(())
+            })
+        }
+
+        fn finish_computer_turn<'a>(
+            &'a self,
+            _bot_id: &'a str,
+            _mode: ComputerMode,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+            Box::pin(async move {})
+        }
+    }
+
+    let env = AgentTestEnv::new("computer_withheld", AgentConfig::default()).await;
+    let updated = env
+        .agent
+        .inner
+        .bot_manager
+        .update_bot(
+            &env.bot_id,
+            kumo_proto::UpdateBotRequest {
+                computer: Some(ComputerConfig {
+                    mode: ComputerMode::Computer,
+                    mcp_servers: vec!["computer-b1".to_string()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("update bot")
+        .expect("bot exists");
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    env.agent.set_external_tools(Arc::new(SurfaceExternalTools {
+        calls: calls.clone(),
+    }));
+    let control = Arc::new(kumo_security::ComputerControl::new());
+    env.agent
+        .set_computer_control(Arc::new(super::computer_gate::SharedComputerControl::new(
+            control,
+        )));
+    let activated = Arc::new(Mutex::new(Vec::new()));
+    env.agent
+        .set_computer_lifecycle(Arc::new(CountingLifecycle {
+            activated: Arc::clone(&activated),
+        }));
+
+    // `get_screen_size` stays in the driver partition but is withheld from
+    // the model surface, so a call is refused by `computer_surface_denial`
+    // before the dispatch arm. Both facts are pinned here: the refusal text,
+    // and that no session activation / provider call happened.
+    let ctx = TurnContext {
+        bot_id: updated.id.clone(),
+        bot: updated,
+        turn_id: "turn_lc_withheld".into(),
+        delegation_depth: 0,
+        cancel: CancelToken::default(),
+        route_switches: Arc::new(Mutex::new(0)),
+    };
+    let withheld_tool = "mcp__computer-b1__get_screen_size";
+    let outcome = env
+        .agent
+        .execute_single_tool(
+            &ctx,
+            &kumo_proto::ToolCallDto {
+                id: "w1".into(),
+                name: withheld_tool.into(),
+                arguments: json!({}),
+            },
+        )
+        .await
+        .expect("tool executes");
+    assert!(
+        outcome.is_error,
+        "a withheld tool must be refused: {}",
+        outcome.text
+    );
+    assert!(
+        outcome.text.contains("not exposed to the model surface"),
+        "the refusal names the visibility decision: {}",
+        outcome.text
+    );
+    assert!(
+        outcome.text.contains("get_screen_size"),
+        "the refusal names the rejected tool: {}",
+        outcome.text
+    );
+    assert!(
+        calls.lock().unwrap().is_empty(),
+        "the provider must never be consulted: {:?}",
+        calls.lock().unwrap()
+    );
+    assert!(
+        activated.lock().unwrap().is_empty(),
+        "a refused tool must not activate a computer session: {:?}",
+        activated.lock().unwrap()
     );
 }
 
