@@ -1677,45 +1677,48 @@ mod tests {
     #[test]
     fn driver_resolution_order_env_pinned_path() {
         let home = temp_home("resolve");
+        // PATH probing is platform-shaped: Windows resolves the bare name via
+        // PATHEXT (`.EXE`), a case-sensitive filesystem needs the real file
+        // name. Keep the fixture honest on both.
+        let driver_file = if cfg!(windows) {
+            "cua-driver.exe"
+        } else {
+            "cua-driver"
+        };
         let env_bin = home.join("envdir").join("cua-driver.exe");
         let pinned = pinned_driver_path(&home);
         let path_dir = home.join("pathdir");
-        let path_bin = path_dir.join("cua-driver.exe");
+        let path_bin = path_dir.join(driver_file);
         write_file(&env_bin);
         write_file(&pinned);
         write_file(&path_bin);
         let path_var = std::env::join_paths([&path_dir]).unwrap();
         // Windows PATH lookup needs PATHEXT to see `cua-driver.exe`.
-        let path_ext = std::ffi::OsString::from(".EXE");
+        let path_ext_os = std::ffi::OsString::from(".EXE");
+        let path_ext = if cfg!(windows) {
+            Some(path_ext_os.as_os_str())
+        } else {
+            None
+        };
 
         // env wins over pinned and PATH.
         let got = resolve_driver_from(
             &home,
             Some(env_bin.to_string_lossy().as_ref()),
             Some(path_var.as_os_str()),
-            Some(path_ext.as_os_str()),
+            path_ext,
         );
         assert_eq!(got.source, Some(DriverSource::Env));
         assert_eq!(got.path.as_deref(), Some(env_bin.as_path()));
 
         // Empty env counts as unset: pinned wins over PATH.
-        let got = resolve_driver_from(
-            &home,
-            Some("  "),
-            Some(path_var.as_os_str()),
-            Some(path_ext.as_os_str()),
-        );
+        let got = resolve_driver_from(&home, Some("  "), Some(path_var.as_os_str()), path_ext);
         assert_eq!(got.source, Some(DriverSource::Pinned));
         assert_eq!(got.path.as_deref(), Some(pinned.as_path()));
 
         // No pinned file: PATH wins, identity unverified.
         std::fs::remove_file(&pinned).unwrap();
-        let got = resolve_driver_from(
-            &home,
-            None,
-            Some(path_var.as_os_str()),
-            Some(path_ext.as_os_str()),
-        );
+        let got = resolve_driver_from(&home, None, Some(path_var.as_os_str()), path_ext);
         assert_eq!(got.source, Some(DriverSource::Path));
         // `find_on_path` appends the PATHEXT entry verbatim (`.EXE` on
         // Windows), so the resolved name carries that case; compare
