@@ -192,12 +192,11 @@ pub(super) fn right_panel(
             .map(|m| (m.2, m.3))
             .unwrap_or((960, 540));
         let frame_height = crate::computer_card::frame_height_for_panel(width, src_w, src_h);
-        // Live-frame overlay (orbit lights / Devral pill / top-right
-        // exit): the panel owns the frame width and the poll clock.
+        // Live-frame overlay (Devral pill / top-right exit; the orbit
+        // lights live on the real desktop now): the panel owns the
+        // frame width.
         let frame_overlay = crate::computer_card::FrameOverlay {
             width: (width - 52.0).max(120.0),
-            phase_secs: s.last_poll_secs,
-            reduced_motion: s.effective_reduced_motion(),
         };
         let frame_stopped = s.computer_frame_poll_stopped.contains(&bot_id);
         let pending_takeover = s.computer_pending_takeover.get(&bot_id).copied();

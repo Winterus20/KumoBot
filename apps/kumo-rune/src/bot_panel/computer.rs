@@ -1,5 +1,6 @@
 //! "Bilgisayar" section of the bot tab: computer-use mode, permission
-//! level, browser profile, CAPTCHA policy and the MCP-server allowlist
+//! level, approval timeout, browser profile, CAPTCHA policy and the
+//! MCP-server allowlist
 //! (`ComputerConfig`, committed whole through
 //! `AppState::update_computer_config`). Chips and switches commit
 //! immediately (the provider_config selector pattern); there is no
@@ -208,6 +209,50 @@ pub(super) fn computer_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             .child(field_label("İzin seviyesi", theme))
             .child(level_row),
     );
+
+    // Approval timeout (O4): how long an "Önce sor"/"Sıkı" prompt may
+    // wait before it is denied automatically. Five picks in a 3+2
+    // segment (the CAPTCHA chunk pattern): indefinite first, then
+    // growing windows. `None` is the stored default, so an untouched
+    // config reads exactly as before this picker existed. The pick
+    // commits through the same whole-config draft path as every
+    // selector above.
+    let mut timeout_seg = col()
+        .key("bot-computer-approval-timeout-field")
+        .w_full()
+        .gap(6.0)
+        .child(field_label("Onay bekleme süresi", theme));
+    for (ri, chunk) in computer_labels::APPROVAL_TIMEOUT_OPTIONS
+        .chunks(3)
+        .enumerate()
+    {
+        let mut r = row()
+            .key(format!("bot-computer-approval-timeout-row-{ri}"))
+            .w_full()
+            .gap(6.0);
+        for value in chunk {
+            let v = *value;
+            let label = computer_labels::approval_timeout_label(v);
+            let slug = match v {
+                None => "suresiz".to_string(),
+                Some(secs) => format!("{secs}sn"),
+            };
+            r = r.child(chip(
+                format!("bot-computer-approval-timeout-{slug}"),
+                &label,
+                cfg.approval_timeout_secs == v,
+                theme,
+                move |st: &mut AppState| st.update_computer_config(|c| c.approval_timeout_secs = v),
+            ));
+        }
+        timeout_seg = timeout_seg.child(r);
+    }
+    out = out.child(timeout_seg);
+    out = out.child(note_line(
+        "bot-computer-approval-timeout-note",
+        "Süresiz: onay, sen karar verene kadar bekler. Süreli seçimde süre dolarsa işlem reddedilir. Bu süre yalnız Önce sor ve Sıkı izin seviyelerinde geçerlidir.",
+        theme,
+    ));
     // Honest limit (M3): the level is a stored setting this phase -- no
     // enforcement path reads it yet -- so the note promises nothing
     // beyond "saved now" and never claims that sends/payments re-ask.
@@ -386,6 +431,26 @@ mod tests {
         assert_eq!(
             computer_labels::permission_label(ComputerPermissionLevel::Siki),
             "Sıkı"
+        );
+    }
+
+    #[test]
+    fn approval_timeout_picks_offer_the_contracted_values() {
+        // The picker reads its values and labels from the one
+        // dictionary; pin the exact offer here so a silent edit to
+        // either surface shows up as a failing name, not a surprise.
+        let offered: Vec<String> = computer_labels::APPROVAL_TIMEOUT_OPTIONS
+            .into_iter()
+            .map(computer_labels::approval_timeout_label)
+            .collect();
+        assert_eq!(
+            offered,
+            vec!["Süresiz", "30 sn", "60 sn", "120 sn", "300 sn"]
+        );
+        assert_eq!(
+            computer_labels::APPROVAL_TIMEOUT_OPTIONS[0],
+            None,
+            "indefinite is the first pick — and the stored default"
         );
     }
 

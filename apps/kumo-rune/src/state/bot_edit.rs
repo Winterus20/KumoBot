@@ -597,6 +597,10 @@ mod computer_tests {
             vm_placement: VmPlacement::Cloud,
             mcp_servers: vec!["srv-a".to_string()],
             visual_input: false,
+            // Not surfaced as a stored default either: a finite value
+            // must ride along untouched when any surfaced field
+            // changes, exactly like vm_placement above.
+            approval_timeout_secs: Some(60),
         }
     }
 

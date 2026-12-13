@@ -40,6 +40,24 @@ pub(crate) fn permission_label(level: ComputerPermissionLevel) -> &'static str {
     }
 }
 
+/// Approval-wait picks the bot panel offers (seconds; `None` = wait
+/// until the user decides). The store accepts any finite value in
+/// `5..=3600`; these five are the choices the panel presents, in
+/// reading order (indefinite first, then growing windows).
+pub(crate) const APPROVAL_TIMEOUT_OPTIONS: [Option<u64>; 5] =
+    [None, Some(30), Some(60), Some(120), Some(300)];
+
+/// Approval-timeout pick text. A stored finite value outside the
+/// offered picks (written through another surface) still reads
+/// honestly as its seconds — no chip matches it, but the words stay
+/// true.
+pub(crate) fn approval_timeout_label(secs: Option<u64>) -> String {
+    match secs {
+        None => "Süresiz".to_string(),
+        Some(secs) => format!("{secs} sn"),
+    }
+}
+
 /// Browser-profile text. The possessive in "Gerçek profilim" is deliberate:
 /// the line names whose profile it is, since the bot may be driving it.
 pub(crate) fn profile_label(kind: BrowserProfileKind) -> &'static str {
@@ -464,6 +482,13 @@ mod tests {
             .collect()
     }
 
+    fn timeout_labels() -> Vec<String> {
+        APPROVAL_TIMEOUT_OPTIONS
+            .into_iter()
+            .map(approval_timeout_label)
+            .collect()
+    }
+
     fn session_labels() -> Vec<&'static str> {
         [
             ComputerSessionState::Off,
@@ -510,6 +535,10 @@ mod tests {
         assert_unique("profile", &profile_labels());
         assert_unique("captcha", &captcha_labels());
         assert_unique("vm placement", &placement_labels());
+        let timeouts = timeout_labels();
+        let timeout_refs: Vec<&str> = timeouts.iter().map(String::as_str).collect();
+        assert_unique("approval timeout", &timeout_refs);
+        assert_eq!(timeouts.len(), 5, "every offered timeout has a label");
         assert_unique("session state", &session_labels());
         let frames = frame_labels();
         let frames_ref: Vec<&str> = frames.iter().map(String::as_str).collect();
@@ -630,6 +659,8 @@ mod tests {
         // parked_label formats its count in, so it cannot sit in the
         // &'static list above — it joins as an owned line (count 1 is
         // the smallest honest sample).
+        lines.push(approval_timeout_label(None));
+        lines.push(approval_timeout_label(Some(300)));
         lines.push(parked_label(1));
         lines.push(SESSION_INFO_UNAVAILABLE_LINE.to_string());
         lines.push(AUTO_START_HINT.to_string());
@@ -785,6 +816,22 @@ mod tests {
         assert_eq!(frame_reason_label("frame too large"), "Kare çok büyük");
         // Unknown server tokens stay visible rather than vanishing.
         assert_eq!(frame_reason_label("some new reason"), "some new reason");
+    }
+
+    #[test]
+    fn approval_timeout_labels_name_the_wait_in_plain_words() {
+        assert_eq!(approval_timeout_label(None), "Süresiz");
+        assert_eq!(approval_timeout_label(Some(30)), "30 sn");
+        assert_eq!(approval_timeout_label(Some(60)), "60 sn");
+        assert_eq!(approval_timeout_label(Some(120)), "120 sn");
+        assert_eq!(approval_timeout_label(Some(300)), "300 sn");
+        // A stored value outside the offered picks still reads true.
+        assert_eq!(approval_timeout_label(Some(45)), "45 sn");
+        assert_eq!(
+            APPROVAL_TIMEOUT_OPTIONS,
+            [None, Some(30), Some(60), Some(120), Some(300)],
+            "the offered picks stay the contracted five, indefinite first"
+        );
     }
 
     #[test]

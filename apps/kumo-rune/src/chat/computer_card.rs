@@ -14,7 +14,7 @@ use rune::{col, el, row, text, El};
 
 use crate::computer_labels::{self, ComputerFrameState};
 use crate::state::AppState;
-use crate::theme::{hit, radius, ts, with_alpha, UiTheme, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH};
+use crate::theme::{hit, radius, ts, UiTheme, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH};
 
 /// Connection facts the card always shows, borrowed from the app state at
 /// render time: status text, last sync and the daemon health summary.
@@ -112,53 +112,16 @@ fn kv(label: &str, value: String, theme: &UiTheme) -> El {
     kv_inner(None, label, value, theme)
 }
 
-/// Live-frame overlay inputs the card cannot know by itself: the
+/// Live-frame overlay input the card cannot know by itself: the
 /// frame box width (the card draws `w_full`, so only the panel knows
-/// the points), the poll clock the orbit lights run on, and the
-/// reduced-motion answer. `None` (the plain card) draws the frame
-/// bare, exactly as before.
+/// the points; the takeover pill position is computed from it).
+/// `None` (the plain card) draws the frame bare, exactly as before.
+/// The orbit lights that used to lap this frame now run on the PC
+/// screen itself (desktop overlay process), so no poll clock or
+/// reduced-motion input crosses this seam any more.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct FrameOverlay {
     pub width: f32,
-    pub phase_secs: f64,
-    pub reduced_motion: bool,
-}
-
-/// Seconds for one full lap of the two orbit lights around the live
-/// frame while the bot drives.
-const ORBIT_PERIOD_SECS: f64 = 6.0;
-/// Orbit light core size: a square box at ROW radius draws the disc
-/// (DESIGN §5 — no fifth radius is invented for dots).
-const ORBIT_DOT: f32 = 10.0;
-/// Orbit halo size behind the core, drawn at low accent alpha.
-const ORBIT_HALO: f32 = 20.0;
-
-/// Point on the frame perimeter at `phase` of a lap (0 = top-left
-/// corner, clockwise: top edge, right edge, bottom edge, left
-/// edge). Pure so the orbit geometry is testable without a view.
-pub(crate) fn orbit_point(w: f32, h: f32, phase: f64) -> (f32, f32) {
-    if w <= 0.0 || h <= 0.0 {
-        return (0.0, 0.0);
-    }
-    let (w, h) = (f64::from(w), f64::from(h));
-    let perimeter = 2.0 * (w + h);
-    let d = phase.rem_euclid(1.0) * perimeter;
-    if d < w {
-        (d as f32, 0.0)
-    } else if d < w + h {
-        (w as f32, (d - w) as f32)
-    } else if d < 2.0 * w + h {
-        ((w - (d - w - h)) as f32, h as f32)
-    } else {
-        (0.0, (h - (d - 2.0 * w - h)) as f32)
-    }
-}
-
-/// The two orbit lights: half a lap apart, so one is always coming
-/// while the other goes.
-fn orbit_dots(w: f32, h: f32, phase_secs: f64) -> [(f32, f32); 2] {
-    let phase = phase_secs / ORBIT_PERIOD_SECS;
-    [orbit_point(w, h, phase), orbit_point(w, h, phase + 0.5)]
 }
 
 /// The takeover-toggle predicate the frame overlay shares with the
@@ -178,12 +141,12 @@ fn frame_takeover_shows(session: &ComputerSessionDto) -> bool {
         )
 }
 
-/// The live frame with its driving overlay: two lights lap the
-/// frame edges while the bot holds control (a takeover stops them
-/// — the holder is no longer the bot), the Devral pill sits
+/// The live frame with its driving overlay: the Devral pill sits
 /// bottom-center of the screen, and the ✕ at the top-right stops
 /// the session (the same Durdur action as the card button and Esc;
-/// the configured mode itself is untouched).
+/// the configured mode itself is untouched). No orbit lights draw
+/// on the in-app frame any more — they lap the PC screen itself
+/// from the desktop overlay process.
 fn frame_with_overlay(
     theme: &UiTheme,
     img: &rune::Image,
@@ -206,27 +169,6 @@ fn frame_with_overlay(
                 .radius(radius::ROW)
                 .pixels_fit(img.pixels(), rune::SurfaceFit::Fit),
         );
-    if session.holder == Some(ComputerControlHolder::Bot) && !overlay.reduced_motion {
-        for (i, (x, y)) in orbit_dots(w, frame_height, overlay.phase_secs)
-            .into_iter()
-            .enumerate()
-        {
-            wrap = wrap.child(
-                el().key(format!("panel-computer-orbit-halo-{i}"))
-                    .absolute(x - ORBIT_HALO / 2.0, y - ORBIT_HALO / 2.0)
-                    .size(ORBIT_HALO, ORBIT_HALO)
-                    .radius(radius::ROW)
-                    .fill(with_alpha(theme.accent, 0.35)),
-            );
-            wrap = wrap.child(
-                el().key(format!("panel-computer-orbit-{i}"))
-                    .absolute(x - ORBIT_DOT / 2.0, y - ORBIT_DOT / 2.0)
-                    .size(ORBIT_DOT, ORBIT_DOT)
-                    .radius(radius::ROW)
-                    .fill(theme.accent),
-            );
-        }
-    }
     // ✕ top-right: stops this session; the bot's mode stays as set.
     let bot_id = session.bot_id.clone();
     wrap = wrap.child(
@@ -326,10 +268,10 @@ pub(crate) fn computer_card(
     )
 }
 
-/// The same card with the live-frame overlay (orbit lights while the
-/// bot drives, the bottom-center Devral pill, the top-right exit).
-/// The panel passes the overlay because only it knows the frame
-/// width and the poll clock.
+/// The same card with the live-frame overlay (the bottom-center
+/// Devral pill, the top-right exit). The panel passes the overlay
+/// because only it knows the frame width. (Orbit lights moved to
+/// the desktop overlay process; they no longer draw here.)
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn computer_card_with_overlay(
     theme: &UiTheme,
@@ -634,41 +576,6 @@ mod tests {
     use super::*;
     use rune::{Cx, Env, Runtime};
 
-    /// A 300×100 frame has an 800 pt perimeter; the lap starts at the
-    /// top-left corner and runs clockwise.
-    #[test]
-    fn orbit_point_walks_the_perimeter_clockwise() {
-        assert_eq!(orbit_point(300.0, 100.0, 0.0), (0.0, 0.0));
-        assert_eq!(orbit_point(300.0, 100.0, 0.25), (200.0, 0.0), "top edge");
-        assert_eq!(orbit_point(300.0, 100.0, 0.375), (300.0, 0.0), "top-right");
-        assert_eq!(orbit_point(300.0, 100.0, 0.5), (300.0, 100.0), "right edge");
-        assert_eq!(
-            orbit_point(300.0, 100.0, 0.75),
-            (100.0, 100.0),
-            "bottom edge"
-        );
-        assert_eq!(
-            orbit_point(300.0, 100.0, 0.875),
-            (0.0, 100.0),
-            "bottom-left"
-        );
-        assert_eq!(
-            orbit_point(300.0, 100.0, 1.25),
-            orbit_point(300.0, 100.0, 0.25),
-            "phase wraps the lap"
-        );
-        assert_eq!(orbit_point(0.0, 100.0, 0.5), (0.0, 0.0), "degenerate frame");
-    }
-
-    #[test]
-    fn orbit_dots_stay_half_a_lap_apart() {
-        let [a, b] = orbit_dots(300.0, 100.0, 1.5);
-        let opposite = orbit_point(300.0, 100.0, 1.5 / ORBIT_PERIOD_SECS + 0.5);
-        assert_eq!(a, orbit_point(300.0, 100.0, 1.5 / ORBIT_PERIOD_SECS));
-        assert_eq!(b, opposite);
-        assert_ne!(a, b, "the two lights never ride together");
-    }
-
     fn dto(state: &str, holder: &str) -> ComputerSessionDto {
         serde_json::from_value(serde_json::json!({
             "bot_id": "bot-1",
@@ -705,9 +612,8 @@ mod tests {
     }
 
     /// The overlay card over poll-fed state: the session snapshot and
-    /// the decoded picture both read live AppState, the overlay
-    /// inputs (width, poll clock, reduced motion) come from the same
-    /// places the panel passes them.
+    /// the decoded picture both read live AppState; the overlay input
+    /// (width) comes from the same place the panel passes it.
     fn overlay_card_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         let theme = UiTheme::new(false);
         let session = s.computer_session("bot-1").cloned();
@@ -729,11 +635,7 @@ mod tests {
             None,
             false,
             None,
-            FrameOverlay {
-                width: 292.0,
-                phase_secs: 1.5,
-                reduced_motion: s.effective_reduced_motion(),
-            },
+            FrameOverlay { width: 292.0 },
         )
     }
 
@@ -766,13 +668,27 @@ mod tests {
     }
 
     #[test]
-    fn bot_driving_draws_orbit_lights_devral_pill_and_exit() {
+    fn bot_driving_shows_devral_pill_and_exit_without_orbit_lights() {
         let s = state_with_frame("bot_driving", "bot");
         let mut rt = Runtime::new(s, overlay_card_view, (600.0, 400.0), Env::new(true, 1.0));
         rt.frame(1.0 / 60.0);
         assert!(live_key(&rt, "panel-computer-frame-wrap"));
-        assert!(live_key(&rt, "panel-computer-orbit-0"), "first light laps");
-        assert!(live_key(&rt, "panel-computer-orbit-1"), "second light laps");
+        assert!(
+            !live_key(&rt, "panel-computer-orbit-0"),
+            "no orbit lights on the in-app frame (desktop overlay owns them)"
+        );
+        assert!(
+            !live_key(&rt, "panel-computer-orbit-1"),
+            "second light gone"
+        );
+        assert!(
+            !live_key(&rt, "panel-computer-orbit-halo-0"),
+            "no halo either"
+        );
+        assert!(
+            !live_key(&rt, "panel-computer-orbit-halo-1"),
+            "no second halo"
+        );
         assert!(
             live_key(&rt, "panel-computer-takeover"),
             "Devral pill sits on the screen"
@@ -783,28 +699,25 @@ mod tests {
     }
 
     #[test]
-    fn user_driving_stops_the_lights_and_the_pill_hands_back() {
+    fn user_driving_pill_hands_back_without_orbit_lights() {
         let s = state_with_frame("user_driving", "user");
-        let mut rt = Runtime::new(s, overlay_card_view, (600.0, 400.0), Env::new(true, 1.0));
-        rt.frame(1.0 / 60.0);
-        assert!(!live_key(&rt, "panel-computer-orbit-0"), "lights stop");
-        assert!(!live_key(&rt, "panel-computer-orbit-1"), "both lights stop");
-        assert!(live_key(&rt, "panel-computer-takeover"), "pill stays");
-        assert!(live_text(&rt, "Ajana geri ver"), "human-held hands back");
-        assert!(live_key(&rt, "panel-computer-exit"), "exit stays available");
-    }
-
-    #[test]
-    fn reduced_motion_draws_no_orbit_lights() {
-        let mut s = state_with_frame("bot_driving", "bot");
-        s.reduced_motion_system = true;
-        assert!(s.effective_reduced_motion());
         let mut rt = Runtime::new(s, overlay_card_view, (600.0, 400.0), Env::new(true, 1.0));
         rt.frame(1.0 / 60.0);
         assert!(
             !live_key(&rt, "panel-computer-orbit-0"),
-            "no motion, no lights"
+            "no orbit lights on the in-app frame"
         );
-        assert!(live_key(&rt, "panel-computer-takeover"), "controls remain");
+        assert!(!live_key(&rt, "panel-computer-orbit-1"), "both lights gone");
+        assert!(
+            !live_key(&rt, "panel-computer-orbit-halo-0"),
+            "no halo either"
+        );
+        assert!(
+            !live_key(&rt, "panel-computer-orbit-halo-1"),
+            "no second halo"
+        );
+        assert!(live_key(&rt, "panel-computer-takeover"), "pill stays");
+        assert!(live_text(&rt, "Ajana geri ver"), "human-held hands back");
+        assert!(live_key(&rt, "panel-computer-exit"), "exit stays available");
     }
 }
