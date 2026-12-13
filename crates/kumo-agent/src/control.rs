@@ -1,7 +1,7 @@
 //! AgentLoop construction, external/provider registration, per-bot route and
 //! system-update state, usage-meter refresh, and turn cancellation/status.
 
-use super::computer_gate::ComputerControlPort;
+use super::computer_gate::{ComputerControlPort, ComputerSessionLifecycle};
 use super::computer_status::{build_computer_status_update, computer_mode_suffix};
 use super::reroute::rail_target_for_bot;
 use super::support::{is_computer_block, is_usage_meter_block};
@@ -47,6 +47,7 @@ impl AgentLoop {
                 config,
                 external_tools: RwLock::new(None),
                 computer_control: RwLock::new(None),
+                computer_lifecycle: RwLock::new(None),
                 external_agents: RwLock::new(None),
                 custom_providers: RwLock::new(HashMap::new()),
                 system_updates: Mutex::new(HashMap::new()),
@@ -80,6 +81,40 @@ impl AgentLoop {
             .read()
             .ok()
             .and_then(|guard| guard.clone())
+    }
+
+    /// Wires the server-owned computer session lifecycle hook (auto-start on
+    /// tool activity and stand-down on turn completion).
+    pub fn set_computer_lifecycle(&self, lifecycle: Arc<dyn ComputerSessionLifecycle>) {
+        if let Ok(mut guard) = self.inner.computer_lifecycle.write() {
+            *guard = Some(lifecycle);
+        }
+    }
+
+    fn computer_lifecycle(&self) -> Option<Arc<dyn ComputerSessionLifecycle>> {
+        self.inner
+            .computer_lifecycle
+            .read()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    pub(crate) async fn notify_computer_activity(&self, bot_id: &str, mode: ComputerMode) {
+        if !matches!(mode, ComputerMode::Computer | ComputerMode::Vm) {
+            return;
+        }
+        if let Some(lifecycle) = self.computer_lifecycle() {
+            lifecycle.activate_computer_session(bot_id, mode).await;
+        }
+    }
+
+    pub(crate) async fn notify_computer_turn_finished(&self, bot_id: &str, mode: ComputerMode) {
+        if !matches!(mode, ComputerMode::Computer | ComputerMode::Vm) {
+            return;
+        }
+        if let Some(lifecycle) = self.computer_lifecycle() {
+            lifecycle.finish_computer_turn(bot_id, mode).await;
+        }
     }
 
     /// Whether an external tool provider (the MCP surface) is wired at
@@ -290,14 +325,10 @@ impl AgentLoop {
         if !matches!(bot.computer.mode, ComputerMode::Computer | ComputerMode::Vm) {
             return;
         }
-        if bot
-            .computer
-            .mcp_servers
-            .iter()
-            .any(|id| id.starts_with("computer-"))
-        {
-            return;
-        }
+        // Always run idempotent `ensure_computer_for_turn` instead of short-circuiting on
+        // the persisted `mcp_servers` allowlist: after a user `✕` stop removes the MCP
+        // clone from `McpManager`, `bot.computer.mcp_servers` still lists `computer-<id>`,
+        // and re-ensuring restores the live shim seamlessly on the next turn.
         let mgr = self
             .inner
             .external_agents

@@ -1280,15 +1280,15 @@ pub(crate) async fn client_worker_loop(
                             }
                         }
                     }
-                    // Computer session (Faz C §3): snapshot/start/
+                    // Computer session (Faz C §3): snapshot/
                     // takeover/stop answer with the session DTO (the
                     // takeover/stop responses carry it nested); the
                     // frame poll answers with bytes + headers, never
                     // parsed as JSON. Assumed C2 client surface:
-                    // get_computer_session / start_computer_session /
-                    // takeover_computer / stop_computer_session /
-                    // get_computer_frame (contract §3 names the frame
-                    // method and its types exactly).
+                    // get_computer_session / takeover_computer /
+                    // stop_computer_session / get_computer_frame
+                    // (contract §3 names the frame method and its
+                    // types exactly).
                     Some(UiCommand::LoadComputerSession { bot_id }) => {
                         match api.get_computer_session(&bot_id).await {
                             Ok(session) => {
@@ -1300,21 +1300,6 @@ pub(crate) async fn client_worker_loop(
                                     status: computer_error_status(&e),
                                     message: e.to_string(),
                                     op: ComputerSessionOp::Load,
-                                });
-                            }
-                        }
-                    }
-                    Some(UiCommand::StartComputerSession { bot_id }) => {
-                        match api.start_computer_session(&bot_id).await {
-                            Ok(session) => {
-                                let _ = ev_tx.send(ClientEvent::ComputerSessionLoaded(session));
-                            }
-                            Err(e) => {
-                                let _ = ev_tx.send(ClientEvent::ComputerSessionFailed {
-                                    bot_id,
-                                    status: computer_error_status(&e),
-                                    message: e.to_string(),
-                                    op: ComputerSessionOp::Start,
                                 });
                             }
                         }

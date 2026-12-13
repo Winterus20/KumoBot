@@ -70,7 +70,8 @@ Toplam 83 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 194 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 195 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-13** — [2026-12-13 — Bilgisayar Oturumu Bot-Tetiklemeli Otomatik Başlatma ve Ekran Üstü Devral / ✕](log/2026-12-13-computer-otomatik-baslatma.md)
 - **2026-12-13** — [2026-12-13 — Computer Use Middleware, Görünürlük Koruması ve Onay/Durum Senkronu](log/2026-12-13-computer-use-middleware-ve-senkron.md)
 - **2026-12-13** — [2026-12-13 — Canlı ekran overlay: orbit ışıkları, Devral hapı, sağ üst çıkış](log/2026-12-13-canli-ekran-overlay.md)
 - **2026-12-13** — [UI/UX ve Motion Overhaul (Dalga 1 + Dalga 2)](log/2026-12-13-ui-ux-motion-overhaul.md)
@@ -85,7 +86,6 @@ Toplam 194 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-12** — [2026-12-12 — Sağ panel overhaul (Bot ayarları + İş sekmeleri)](log/2026-12-12-sag-panel-overhaul.md)
 - **2026-12-12** — [Avatar hop / squash-stretch (2026-12-12)](log/2026-12-12-avatar-hop.md)
 - **2026-12-12** — [2026-12-12 — UI overhaul + beş denetçinin MAJOR/MINOR bulgularının düzeltmesi (toplu)](log/2026-12-12-ui-overhaul-ve-denetim-duzeltmeleri.md)
-- **2026-12-12** — [2026-12-12 — Çoklu sağlayıcı genişletmesi (araştırma + Faz 1/2 uygulama)](log/2026-12-12-provider-genisletme.md)
 <!-- END GENERATED:log -->
 
 ---

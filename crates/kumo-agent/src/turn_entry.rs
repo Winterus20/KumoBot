@@ -31,24 +31,29 @@ impl AgentLoop {
 
         let (bot, user_msg_id, turn_id, cancel) = self.prepare_turn(bot_id, user_text, &[]).await?;
 
+        let bot_mode = bot.computer.mode;
         let _active_guard = ActiveTurnGuard {
             bot_id: bot_id.to_string(),
             turn_id: turn_id.clone(),
             active_cancels: Arc::clone(&self.inner.active_cancels),
         };
 
-        self.execute_turn_loop(
-            TurnContext {
-                bot_id: bot_id.to_string(),
-                bot,
-                turn_id: turn_id.clone(),
-                delegation_depth,
-                cancel,
-                route_switches: Arc::new(Mutex::new(0)),
-            },
-            user_text,
-        )
-        .await?;
+        let result = self
+            .execute_turn_loop(
+                TurnContext {
+                    bot_id: bot_id.to_string(),
+                    bot,
+                    turn_id: turn_id.clone(),
+                    delegation_depth,
+                    cancel,
+                    route_switches: Arc::new(Mutex::new(0)),
+                },
+                user_text,
+            )
+            .await;
+        drop(_active_guard);
+        self.notify_computer_turn_finished(bot_id, bot_mode).await;
+        result?;
 
         Ok(SendMessageResponse {
             bot_id: bot_id.to_string(),
@@ -120,6 +125,7 @@ impl AgentLoop {
                     return;
                 }
             };
+            let bot_mode = bot.computer.mode;
             let _active_guard = ActiveTurnGuard {
                 bot_id: bot_owned.clone(),
                 turn_id: turn_id_owned.clone(),
@@ -153,6 +159,10 @@ impl AgentLoop {
                         .await;
                 }
             }
+            drop(_active_guard);
+            agent
+                .notify_computer_turn_finished(&bot_owned, bot_mode)
+                .await;
             drop(seq_guard);
         });
 

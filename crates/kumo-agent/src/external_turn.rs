@@ -7,7 +7,10 @@ use super::usage_meter::{MeterSource, TurnUsage};
 use super::{AgentError, AgentLoop, AgentResult, TurnContext};
 use chrono::Utc;
 use kumo_external::ExternalAgentEvent;
-use kumo_proto::{EventKind, HookDecision, HookPoint, MessageRole, ProviderKind, ToolCallDto};
+use kumo_proto::{
+    is_model_surface_tool_allowed, BotProfile, ComputerMode, EventKind, HookDecision, HookPoint,
+    MessageRole, ProviderKind, ToolCallDto,
+};
 use kumo_provider::ProviderError;
 use kumo_store::{NewMessage, QuotaObservation, QuotaView, UsageRecord};
 use serde_json::json;
@@ -231,7 +234,16 @@ impl AgentLoop {
                                     },
                                 )
                                 .await;
-                                let _ = &name;
+                                if is_computer_tool_activity(&ctx.bot, &name, &summary) {
+                                    if let Some(control) = self.computer_control() {
+                                        control.note_driver_ok(&ctx.bot_id);
+                                    }
+                                    self.notify_computer_activity(
+                                        &ctx.bot_id,
+                                        ctx.bot.computer.mode,
+                                    )
+                                    .await;
+                                }
                             }
                         }
                         Some(ExternalAgentEvent::ModelResolved { model }) => {
@@ -876,9 +888,108 @@ fn empty_external_turn_error(
     }))
 }
 
+fn contains_computer_server_prefix(haystack: &str) -> bool {
+    let lower = haystack.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    while let Some(idx) = rest.find("computer-") {
+        let after = &rest[idx + "computer-".len()..];
+        if after
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        {
+            return true;
+        }
+        rest = &rest[idx + "computer-".len()..];
+    }
+    false
+}
+
+/// Identifies whether an external `ToolActivity` event came from a computer-driver tool.
+pub(crate) fn is_computer_tool_activity(bot: &BotProfile, name: &str, summary: &str) -> bool {
+    if !matches!(bot.computer.mode, ComputerMode::Computer | ComputerMode::Vm) {
+        return false;
+    }
+    if contains_computer_server_prefix(name) || contains_computer_server_prefix(summary) {
+        return true;
+    }
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("thought") {
+        return false;
+    }
+    let stripped = if let Some(rest) = trimmed.strip_prefix("mcp__") {
+        rest.split_once("__").map(|(_, t)| t).unwrap_or(rest)
+    } else if let Some((_, tail)) = trimmed.rsplit_once('/') {
+        tail
+    } else if let Some((_, tail)) = trimmed.rsplit_once(':') {
+        tail
+    } else {
+        trimmed
+    };
+    is_model_surface_tool_allowed("computer-00000000", stripped.trim())
+}
+
 #[cfg(test)]
 mod tests {
-    use super::empty_external_turn_error;
+    use super::{empty_external_turn_error, is_computer_tool_activity};
+    use kumo_proto::{BotAppearance, BotProfile, BotRole, ComputerConfig, ProviderKind};
+
+    fn computer_bot(mode: kumo_proto::ComputerMode) -> BotProfile {
+        BotProfile {
+            id: "bot-1".to_string(),
+            name: "Alpha".to_string(),
+            role: BotRole::Primary,
+            provider: ProviderKind::CodexAppServer,
+            model: "auto".to_string(),
+            base_url: None,
+            provider_config: None,
+            system_prompt: String::new(),
+            is_primary: true,
+            enabled_plugins: Vec::new(),
+            max_delegation_depth: 1,
+            appearance: BotAppearance::default(),
+            computer: ComputerConfig {
+                mode,
+                ..Default::default()
+            },
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn computer_tool_activity_classifier_matches_driver_tools_only() {
+        let off = computer_bot(kumo_proto::ComputerMode::Off);
+        assert!(!is_computer_tool_activity(&off, "click", "click"));
+
+        let browser = computer_bot(kumo_proto::ComputerMode::Browser);
+        assert!(!is_computer_tool_activity(&browser, "click", "click"));
+
+        let comp = computer_bot(kumo_proto::ComputerMode::Computer);
+        assert!(is_computer_tool_activity(&comp, "click", "click"));
+        assert!(is_computer_tool_activity(
+            &comp,
+            "get_window_state",
+            "reading"
+        ));
+        assert!(is_computer_tool_activity(&comp, "batch_actions", "steps"));
+        assert!(is_computer_tool_activity(
+            &comp,
+            "computer-aabb1122/scroll",
+            "computer-aabb1122/scroll completed"
+        ));
+        assert!(is_computer_tool_activity(
+            &comp,
+            "mcp__computer-aabb1122__click",
+            ""
+        ));
+
+        assert!(!is_computer_tool_activity(&comp, "thought", "click"));
+        assert!(!is_computer_tool_activity(&comp, "command", "Running ls"));
+        assert!(!is_computer_tool_activity(&comp, "fileChange", "1 file"));
+        assert!(!is_computer_tool_activity(&comp, "webSearch", "query"));
+        assert!(!is_computer_tool_activity(&comp, "bash", "echo hi"));
+    }
 
     #[test]
     fn silent_empty_turn_is_an_error_not_a_blank_completion() {

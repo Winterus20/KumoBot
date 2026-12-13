@@ -296,6 +296,11 @@ pub(crate) fn frame_reason_label(reason: &str) -> String {
 /// session snapshot has landed yet (the GET has not answered).
 pub(crate) const SESSION_INFO_UNAVAILABLE_LINE: &str = "Oturum bilgisi alınamadı";
 
+/// Passive hint shown on the Bilgisayar card when computer mode is on
+/// and the session is idle/stopped (auto-starts on tool use).
+pub(crate) const AUTO_START_HINT: &str =
+    "Bot bilgisayar aracı kullandığında oturum otomatik başlar";
+
 /// The line for a PATH-resolved driver whose identity was not verified
 /// (Faz C §1.4 / O-7): shown, never silently trusted.
 pub(crate) const DRIVER_UNVERIFIED_LINE: &str = "Sürücü kimliği doğrulanmadı (PATH)";
@@ -627,6 +632,7 @@ mod tests {
         // the smallest honest sample).
         lines.push(parked_label(1));
         lines.push(SESSION_INFO_UNAVAILABLE_LINE.to_string());
+        lines.push(AUTO_START_HINT.to_string());
         lines.push(frame_reason_label("session not started"));
         lines.push(frame_reason_label("no bound window"));
         lines.push(frame_reason_label("timeout"));

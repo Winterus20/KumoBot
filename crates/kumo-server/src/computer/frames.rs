@@ -223,6 +223,7 @@ impl ComputerSessionManager {
     ) -> FrameFetch {
         let deadline = Instant::now() + FRAME_CAPTURE_TIMEOUT;
         self.sync_target_from_observation(bot_id).await;
+        self.sync_external_activity_for_frame(deps, bot_id).await;
         let arc = self.session_for(bot_id);
 
         // Phase 1 (short lock): gates, bound target, cache.

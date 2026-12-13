@@ -17,7 +17,10 @@ mod tests;
 
 pub use handlers::cleanup_unbound_uploads;
 
-pub use computer::{sweep_computer_sessions, ComputerSessionManager, ComputerSweepReport};
+pub use computer::{
+    activate_computer_session_for_bot, finish_computer_turn, sweep_computer_sessions,
+    ComputerSessionManager, ComputerSweepReport,
+};
 pub use handlers::{
     sweep_browser_clones, sweep_computer_clones, ApiError, BrowserCloneSweep, CancelBotResponse,
     ComputerCloneSweep, DeleteVaultKeyResponse,

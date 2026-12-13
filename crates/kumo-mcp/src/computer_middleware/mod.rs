@@ -338,7 +338,7 @@ impl ComputerMiddlewareState {
         })
     }
 
-    pub(super) fn resolve_window_for_args(&self, args: &Value) -> Option<(u32, i64)> {
+    pub(crate) fn resolve_window_for_args(&self, args: &Value) -> Option<(u32, i64)> {
         if let Some(target) = args.get("target").and_then(Value::as_object) {
             if target.get("kind").and_then(Value::as_str) == Some("window") {
                 if let (Some(pid), Some(wid)) = (

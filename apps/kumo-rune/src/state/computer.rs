@@ -72,6 +72,17 @@ impl AppState {
         })
     }
 
+    /// Whether the bottom-center floating overlay bar shows for `bot_id`:
+    /// either a live takeover-capable session OR a session that is
+    /// starting (so the user sees startup progress and can cancel via ✕).
+    pub fn computer_overlay_bar_visible(&self, bot_id: &str) -> bool {
+        self.computer_takeover_toggle_visible(bot_id)
+            || self
+                .computer_sessions
+                .get(bot_id)
+                .is_some_and(|s| s.state == ComputerSessionState::Starting)
+    }
+
     /// Frame freshness for the card, from server-reported ages only:
     /// the polled frame meta wins, then the DTO's own frame info, then
     /// "no frame yet". A stopped poll (three failures) reads Failed.
@@ -159,25 +170,6 @@ impl AppState {
         self.computer_last_session_poll
             .insert(bot_id.to_string(), self.last_poll_secs);
         self.send_command(UiCommand::LoadComputerSession {
-            bot_id: bot_id.to_string(),
-        });
-    }
-
-    /// Starts (or restarts) the session: the only path that may spawn
-    /// the driver (Faz C §1.6/§3). Clearing a stopped/disconnected
-    /// frame's error bookkeeping here keeps the restart honest — the
-    /// fresh session re-earns its own frame failures.
-    pub fn start_computer_session(&mut self, bot_id: &str) {
-        // Insert-guard (single-flight, the load pattern): a second
-        // press while a start is already in flight sends nothing.
-        if !self.computer_loading.insert(bot_id.to_string()) {
-            return;
-        }
-        self.computer_action_error.remove(bot_id);
-        self.computer_frame_errors.remove(bot_id);
-        self.computer_frame_poll_stopped.remove(bot_id);
-        self.computer_frame_in_flight.remove(bot_id);
-        self.send_command(UiCommand::StartComputerSession {
             bot_id: bot_id.to_string(),
         });
     }
@@ -843,22 +835,6 @@ mod tests {
     }
 
     #[test]
-    fn a_second_start_while_loading_sends_no_second_start() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut s = app_with(dto("bot-1", "off", "bot"));
-        s.cmd_tx = Some(tx);
-        s.start_computer_session("bot-1");
-        s.start_computer_session("bot-1");
-        let mut starts = 0;
-        while let Ok(cmd) = rx.try_recv() {
-            if matches!(cmd, UiCommand::StartComputerSession { .. }) {
-                starts += 1;
-            }
-        }
-        assert_eq!(starts, 1, "insert-guard: exactly one start in flight");
-    }
-
-    #[test]
     fn the_last_204_reason_is_kept_until_a_fresh_answer() {
         let mut s = app_with(dto("bot-1", "bot_driving", "bot"));
         s.apply_computer_frame_loaded(
@@ -888,7 +864,7 @@ mod tests {
             bot_id: "bot-1".to_string(),
             message: "driver unavailable: missing_binary".to_string(),
             status: Some(409),
-            op: ComputerSessionOp::Start,
+            op: ComputerSessionOp::Load,
         });
         assert_eq!(
             s.computer_action_error.get("bot-1").map(String::as_str),

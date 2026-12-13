@@ -19,7 +19,7 @@ mod turn_entry;
 mod turn_loop;
 pub mod usage_meter;
 
-pub use computer_gate::ComputerControlPort;
+pub use computer_gate::{ComputerControlPort, ComputerSessionLifecycle};
 pub use tools::{
     builtin_tool_defs, resolve_workspace_path, validate_tool_args, validate_tool_args_for,
 };
@@ -247,6 +247,7 @@ pub(crate) struct AgentLoopInner {
     /// wired one — computer-surface calls then fail closed (§7) while
     /// the tools stay advertised.
     pub(crate) computer_control: RwLock<Option<Arc<dyn ComputerControlPort>>>,
+    pub(crate) computer_lifecycle: RwLock<Option<Arc<dyn ComputerSessionLifecycle>>>,
     pub(crate) external_agents: RwLock<Option<ExternalAgentManager>>,
     pub(crate) custom_providers: RwLock<HashMap<String, Arc<dyn ModelProvider>>>,
     pub(crate) system_updates: Mutex<HashMap<String, VecDeque<String>>>,

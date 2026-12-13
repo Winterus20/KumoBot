@@ -6,4 +6,7 @@ pub mod driver;
 pub mod frames;
 pub mod session;
 
-pub use session::{sweep_computer_sessions, ComputerSessionManager, ComputerSweepReport};
+pub use session::{
+    activate_computer_session_for_bot, finish_computer_turn, sweep_computer_sessions,
+    ComputerSessionManager, ComputerSweepReport,
+};

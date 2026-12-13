@@ -597,50 +597,21 @@ fn computer_card_inner(
                     AppState::retry_computer_frame,
                 ));
             }
-            card = card.child(action_button(
-                "panel-computer-stop",
-                computer_labels::button::STOP,
-                theme,
-                &session.bot_id,
-                loading,
-                AppState::stop_computer_session,
-            ));
-            card = card.child(note_line(
-                "panel-computer-esc-hint",
-                computer_labels::button::STOP_ESC_HINT,
-                theme.text_faint,
-                theme,
-            ));
         }
-        // Başlat: mode on but the session was never started (or has no
-        // driver verdict yet) — the one path that may spawn it. Without
-        // this button an Off/NoDriver session is a dead end.
+        // Passive auto-start hint: mode on and session idle/stopped;
+        // the session starts automatically when the bot invokes a
+        // computer tool (no manual Start/Restart button).
         if effective_mode != ComputerMode::Off
             && matches!(
                 session.state,
-                ComputerSessionState::Off | ComputerSessionState::NoDriver
+                ComputerSessionState::Off | ComputerSessionState::Stopped
             )
         {
-            card = card.child(action_button(
-                "panel-computer-start",
-                computer_labels::button::START,
+            card = card.child(note_line(
+                "panel-computer-auto-start-hint",
+                computer_labels::AUTO_START_HINT,
+                theme.text_secondary,
                 theme,
-                &session.bot_id,
-                loading,
-                AppState::start_computer_session,
-            ));
-        }
-        if matches!(
-            session.state,
-            ComputerSessionState::Disconnected | ComputerSessionState::Stopped
-        ) {
-            card = card.child(action_button(
-                "panel-computer-restart",
-                computer_labels::button::RESTART,
-                theme,
-                &session.bot_id,
-                loading,
-                AppState::start_computer_session,
             ));
         }
     }

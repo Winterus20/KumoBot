@@ -332,8 +332,8 @@ fn poll_fed_card_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     )
 }
 
-/// Off session in Computer mode, poll-fed loading so the Başlat
-/// button's disabled/in-flight state follows live state.
+/// Off session in Computer mode: shows the passive auto-start hint
+/// instead of a manual Başlat button.
 fn off_card_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let theme = UiTheme::new(false);
     let session: ComputerSessionDto = serde_json::from_value(serde_json::json!({
@@ -367,7 +367,43 @@ fn off_card_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
     )
 }
 
-/// NoDriver session in Computer mode: Başlat must draw here too.
+/// Stopped session in Computer mode: draws the passive auto-start hint
+/// and no manual Yeniden başlat button.
+fn stopped_card_view(_s: &AppState, _cx: &mut Cx<AppState>) -> El {
+    let theme = UiTheme::new(false);
+    let session: ComputerSessionDto = serde_json::from_value(serde_json::json!({
+        "bot_id": "bot-1",
+        "server_id": "computer-aabbccdd",
+        "state": "stopped",
+        "mode": "computer",
+        "driver": { "available": true, "identity_verified": true },
+        "holder": "bot",
+        "frame": null,
+    }))
+    .expect("contract-shaped session DTO parses");
+    computer_card::computer_card(
+        &theme,
+        &ConnectionFacts {
+            status: "Bağlı",
+            last_sync: "12:40",
+            daemon: "ok · uptime 30 sn",
+        },
+        None,
+        Some(&session),
+        ComputerFrameState::Waiting,
+        None,
+        None,
+        computer_card::frame_height_for_panel(344.0, 960, 540),
+        false,
+        None,
+        None,
+        false,
+        None,
+    )
+}
+
+/// NoDriver session in Computer mode: draws its driver reason without
+/// a manual Başlat button.
 fn no_driver_card_view(_s: &AppState, _cx: &mut Cx<AppState>) -> El {
     let theme = UiTheme::new(false);
     let session: ComputerSessionDto = serde_json::from_value(serde_json::json!({
@@ -524,53 +560,56 @@ fn handing_back_flight_says_so_on_the_card() {
 }
 
 #[test]
-fn an_off_or_no_driver_session_draws_baslat_that_starts_once() {
-    // P0-1: mode on + Off/NoDriver must offer Başlat (the only path
-    // that may spawn the driver); a second click while in flight
-    // sends no second start.
-    for view in [off_card_view as fn(&AppState, &mut Cx<AppState>) -> El] {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut state = AppState::new();
-        state.cmd_tx = Some(tx);
-        let mut rt = Runtime::new(state, view, (600.0, 400.0), Env::new(true, 1.0));
+fn off_stopped_and_no_driver_draw_no_manual_start_or_restart() {
+    for (name, view, expects_hint) in [
+        (
+            "Off",
+            off_card_view as fn(&AppState, &mut Cx<AppState>) -> El,
+            true,
+        ),
+        (
+            "Stopped",
+            stopped_card_view as fn(&AppState, &mut Cx<AppState>) -> El,
+            true,
+        ),
+        (
+            "NoDriver",
+            no_driver_card_view as fn(&AppState, &mut Cx<AppState>) -> El,
+            false,
+        ),
+    ] {
+        let mut rt = Runtime::new(AppState::new(), view, (600.0, 400.0), Env::new(true, 1.0));
         rt.frame(1.0 / 60.0);
-        let start = find(&rt, "panel-computer-start");
-        assert!(live_text(&rt, button::START), "Başlat draws on Off");
-        click(&mut rt, centre(&start));
-        let mut starts = 0;
-        while let Ok(cmd) = rx.try_recv() {
-            if let crate::state::UiCommand::StartComputerSession { bot_id } = cmd {
-                assert_eq!(bot_id, "bot-1");
-                starts += 1;
-            }
-        }
-        assert_eq!(starts, 1, "the click sent exactly one start");
         assert!(
-            rt.state.computer_loading.contains("bot-1"),
-            "in flight after the press"
+            !live(&rt, "panel-computer-start"),
+            "{name} must not draw panel-computer-start"
         );
-        let start_again = find(&rt, "panel-computer-start");
-        click(&mut rt, centre(&start_again));
-        let mut starts = 0;
-        while let Ok(cmd) = rx.try_recv() {
-            if matches!(cmd, crate::state::UiCommand::StartComputerSession { .. }) {
-                starts += 1;
-            }
+        assert!(
+            !live(&rt, "panel-computer-restart"),
+            "{name} must not draw panel-computer-restart"
+        );
+        assert!(
+            !live_text(&rt, button::START),
+            "{name} must not draw Başlat"
+        );
+        assert!(
+            !live_text(&rt, button::RESTART),
+            "{name} must not draw Yeniden başlat"
+        );
+        if expects_hint {
+            find(&rt, "panel-computer-auto-start-hint");
+            assert!(
+                live_text(&rt, computer_labels::AUTO_START_HINT),
+                "{name} draws the passive auto-start hint"
+            );
+        } else {
+            find(&rt, "panel-computer-driver");
+            assert!(
+                !live(&rt, "panel-computer-auto-start-hint"),
+                "NoDriver draws the driver reason instead of auto-start hint"
+            );
         }
-        assert_eq!(starts, 0, "a press while loading sends no second start");
     }
-
-    // NoDriver draws Başlat beside its reason row.
-    let mut rt = Runtime::new(
-        AppState::new(),
-        no_driver_card_view,
-        (600.0, 400.0),
-        Env::new(true, 1.0),
-    );
-    rt.frame(1.0 / 60.0);
-    find(&rt, "panel-computer-start");
-    find(&rt, "panel-computer-driver");
-    assert!(live_text(&rt, button::START), "Başlat draws on NoDriver");
 }
 
 #[test]
@@ -654,15 +693,15 @@ fn a_session_draws_the_state_frame_and_stop_rows() {
         "the state row names the driver"
     );
     assert!(live_text(&rt, "canlı"), "a fresh frame says canlı");
-    // Faz C wired the handlers: Durdur draws (with its Esc hint);
-    // the Devral toggle lives bottom-center in root_view, not here.
-    find(&rt, "panel-computer-stop");
-    find(&rt, "panel-computer-esc-hint");
+    // Stop and takeover live on the live-frame overlay (panel-computer-exit /
+    // panel-computer-takeover) and the bottom-center floating bar
+    // (root_view.rs), not as redundant buttons on the card itself.
+    assert!(!live(&rt, "panel-computer-stop"));
+    assert!(!live(&rt, "panel-computer-start"));
+    assert!(!live(&rt, "panel-computer-restart"));
+    assert!(!live(&rt, "panel-computer-esc-hint"));
     for action in button::ALL {
-        if action == button::STOP {
-            continue;
-        }
-        assert!(!live_text(&rt, action), "no other card action: {action}");
+        assert!(!live_text(&rt, action), "no card action button: {action}");
     }
 }
 

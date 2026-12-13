@@ -187,21 +187,23 @@ pub(super) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     root.on_key_preview(palette_shortcut)
 }
 
-/// Bottom-center takeover toggle geometry (Faz C §4.1): a 188×44 pill
+/// Bottom-center overlay bar geometry (Faz C §4.1/§4.5): a 240×44
+/// bar (188 pt takeover pill + 8 pt gap + 44 pt `✕` stop button)
 /// centered horizontally, floating above the composer. Pure so the
 /// placement is testable without a running view. On a window narrower
-/// than the pill the width shrinks to the window instead of spilling
+/// than the bar the width shrinks to the window instead of spilling
 /// past the right edge: x centers the *shrunk* width, never negative.
 pub(super) fn takeover_toggle_pos(win_w: f32, win_h: f32) -> (f32, f32, f32) {
-    let w = 188.0_f32.min(win_w.max(0.0));
+    let w = 240.0_f32.min(win_w.max(0.0));
     (((win_w - w) / 2.0).max(0.0), (win_h - 84.0).max(0.0), w)
 }
 
-/// The one Devral/Ajana-geri-ver toggle (Faz C §4.1): a single keyed
-/// button at the bottom center of the screen, present only while the
-/// selected bot's session is live. The text comes from the dictionary
-/// (`computer_labels::button::takeover_label`) so the card, the
-/// overlay pointer layer and this button can never disagree.
+/// The bottom-center floating bar (Faz C §4.1/§4.5): carries both the
+/// keyed Devral/Ajana-geri-ver pill (or disabled "Başlatılıyor…" while
+/// starting) and the paired `✕` stop button, present only while the
+/// selected bot's session is live or starting. The text comes from the
+/// dictionary (`computer_labels`) so the card, the overlay pointer layer
+/// and this bar can never disagree.
 fn computer_takeover_toggle(s: &AppState, theme: &UiTheme, win_w: f32, win_h: f32) -> Option<El> {
     use crate::computer_labels::button::takeover_label;
     use crate::theme::{hit, radius, ts, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH};
@@ -209,7 +211,7 @@ fn computer_takeover_toggle(s: &AppState, theme: &UiTheme, win_w: f32, win_h: f3
 
     let bot_id = s.selected_bot.as_ref()?;
     let session = s.computer_session(bot_id)?;
-    if s.tab != RailTab::Chat || !s.computer_takeover_toggle_visible(bot_id) {
+    if s.tab != RailTab::Chat || !s.computer_overlay_bar_visible(bot_id) {
         return None;
     }
     // The live-frame overlay carries the same pill bottom-center of
@@ -225,20 +227,36 @@ fn computer_takeover_toggle(s: &AppState, theme: &UiTheme, win_w: f32, win_h: f3
     {
         return None;
     }
+    // During Starting, Devral stays disabled with "Başlatılıyor…" while
+    // the paired ✕ button remains enabled so the user can cancel startup.
     // While a takeover is in flight the pill shows the flight's own
     // direction and takes no press: a second click can never send a
     // second Take (the state seam refuses it too).
+    let is_starting = session.state == kumo_proto::ComputerSessionState::Starting;
     let pending = s.computer_pending_takeover.get(bot_id).copied();
-    let label = match pending {
-        Some(action) => crate::computer_labels::pending_takeover_line(action),
-        None => takeover_label(session.holder),
+    let (label, takeover_disabled) = if is_starting {
+        (
+            crate::computer_labels::session_state_label(kumo_proto::ComputerSessionState::Starting),
+            true,
+        )
+    } else {
+        let l = match pending {
+            Some(action) => crate::computer_labels::pending_takeover_line(action),
+            None => takeover_label(session.holder),
+        };
+        (l, pending.is_some())
     };
+    let loading = s.computer_loading.contains(bot_id);
     let (x, y, w) = takeover_toggle_pos(win_w, win_h);
-    let bot_id = bot_id.clone();
+    let stop_w = hit::MD.min(w);
+    let pill_w = (w - stop_w - 8.0).max(0.0);
+    let takeover_bot_id = bot_id.clone();
+    let stop_bot_id = bot_id.clone();
     let mut toggle = el()
         .key("computer-takeover-toggle")
-        .w(w)
+        .w(pill_w)
         .h(hit::MD)
+        .shrink_by(0.0)
         .role("button")
         .label(label.to_string())
         .focusable(true)
@@ -256,18 +274,53 @@ fn computer_takeover_toggle(s: &AppState, theme: &UiTheme, win_w: f32, win_h: f3
                 .combined(Transition::opacity())
                 .springs(mot::pair(mot::popover())),
         )
-        .disabled(pending.is_some())
+        .disabled(takeover_disabled)
         .center()
         .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring);
-    if pending.is_none() {
-        toggle = toggle.on_press(move |st: &mut AppState| st.toggle_computer_takeover(&bot_id));
+    if !takeover_disabled {
+        toggle =
+            toggle.on_press(move |st: &mut AppState| st.toggle_computer_takeover(&takeover_bot_id));
     }
     let pill = toggle.child(
         rune::text(label.to_string())
             .font(ts::LABEL)
             .color(theme.text),
     );
-    // The Esc hint rides under the pill too: Durdur's shortcut is only
+    let mut stop_btn = el()
+        .key("computer-stop-toggle")
+        .size(stop_w, hit::MD)
+        .shrink_by(0.0)
+        .role("button")
+        .label("Bilgisayar oturumunu durdur")
+        .help("Durdur (Esc)")
+        .focusable(true)
+        .radius(radius::CARD)
+        .fill(theme.overlay)
+        .border(1.0, theme.separator)
+        .shadow(0.0, 8.0, theme.shadow_color())
+        .hover(theme.hover_fill)
+        .hover_scale(1.04)
+        .press_scale(0.96)
+        .token_hover_motion(mot::hover(), mot::hover())
+        .token_press_motion(mot::press(), mot::press())
+        .transition(
+            Transition::offset(0.0, 12.0)
+                .combined(Transition::opacity())
+                .springs(mot::pair(mot::popover())),
+        )
+        .disabled(loading)
+        .center()
+        .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring);
+    if !loading {
+        stop_btn =
+            stop_btn.on_press(move |st: &mut AppState| st.stop_computer_session(&stop_bot_id));
+    }
+    let stop_btn = stop_btn.child(
+        rune::text("✕".to_string())
+            .font(ts::LABEL)
+            .color(theme.text),
+    );
+    // The Esc hint rides under the bar too: Durdur's shortcut is only
     // discoverable where the session is actually being driven.
     Some(
         rune::col()
@@ -275,7 +328,14 @@ fn computer_takeover_toggle(s: &AppState, theme: &UiTheme, win_w: f32, win_h: f3
             .absolute(x, y)
             .w(w)
             .gap(4.0)
-            .child(pill)
+            .child(
+                rune::row()
+                    .w(w)
+                    .gap(8.0)
+                    .center_y()
+                    .child(pill)
+                    .child(stop_btn),
+            )
             .child(
                 el().key("computer-takeover-esc-hint")
                     .w_full()
@@ -394,18 +454,18 @@ mod tests {
     #[test]
     fn takeover_toggle_is_bottom_center_on_a_normal_window() {
         let (x, y, w) = takeover_toggle_pos(1280.0, 800.0);
-        assert_eq!(x, (1280.0 - 188.0) / 2.0, "horizontally centered");
+        assert_eq!(x, (1280.0 - 240.0) / 2.0, "horizontally centered");
         assert_eq!(y, 800.0 - 84.0, "bottom-anchored above the composer");
-        assert_eq!(w, 188.0, "the full pill width on a normal window");
+        assert_eq!(w, 240.0, "the full bar width on a normal window");
     }
 
     #[test]
     fn takeover_toggle_clamps_inside_tiny_windows() {
         let (x, y, w) = takeover_toggle_pos(120.0, 60.0);
         assert_eq!((x, y), (0.0, 0.0), "never negative off-window");
-        assert_eq!(w, 120.0, "the pill shrinks to the window width");
+        assert_eq!(w, 120.0, "the bar shrinks to the window width");
         assert!(x + w <= 120.0, "no spill past the right edge");
-        for win_w in [0.0, 80.0, 187.0, 188.0, 189.0] {
+        for win_w in [0.0, 80.0, 187.0, 188.0, 239.0, 240.0, 241.0] {
             let (x, _, w) = takeover_toggle_pos(win_w, 800.0);
             assert!(x >= 0.0 && x + w <= win_w.max(0.0), "win {win_w}: {x}+{w}");
         }
@@ -558,5 +618,71 @@ mod tests {
             }
         }
         assert_eq!(takeovers, 1, "the pending press sent no second Take");
+    }
+
+    #[test]
+    fn stop_toggle_renders_beside_takeover_and_stops_once() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = stoppable_state();
+        state.cmd_tx = Some(tx);
+        let mut rt = Runtime::new(
+            state,
+            toggle_only_view,
+            (1280.0, 800.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(1.0 / 60.0);
+        let toggles: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.key.as_deref() == Some("computer-takeover-toggle"))
+            .collect();
+        let stops: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.key.as_deref() == Some("computer-stop-toggle"))
+            .collect();
+        assert_eq!(toggles.len(), 1, "takeover pill renders");
+        assert_eq!(stops.len(), 1, "exactly one stop toggle in the tree");
+        assert_eq!(
+            stops[0].label.as_deref(),
+            Some("Bilgisayar oturumunu durdur")
+        );
+        assert!(
+            stops[0].rect[0] >= toggles[0].rect[0] + toggles[0].rect[2],
+            "stop button sits beside the takeover pill"
+        );
+        let rect = stops[0].rect;
+        let centre = (rect[0] + rect[2] / 2.0, rect[1] + rect[3] / 2.0);
+        let click = |rt: &mut Runtime<AppState>| {
+            rt.pointer_move(centre.0, centre.1);
+            rt.pointer_down(centre.0, centre.1);
+            rt.pointer_up(centre.0, centre.1);
+            rt.frame(1.0 / 60.0);
+        };
+        click(&mut rt);
+        assert!(
+            rt.state.computer_loading.contains("bot-1"),
+            "loading marked after stop press"
+        );
+        let mut stops_sent = 0;
+        while let Ok(cmd) = rx.try_recv() {
+            if let crate::state::UiCommand::StopComputerSession { bot_id, .. } = cmd {
+                assert_eq!(bot_id, "bot-1");
+                stops_sent += 1;
+            }
+        }
+        assert_eq!(stops_sent, 1, "first click sends one StopComputerSession");
+        click(&mut rt);
+        let mut second_stops = 0;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, crate::state::UiCommand::StopComputerSession { .. }) {
+                second_stops += 1;
+            }
+        }
+        assert_eq!(
+            second_stops, 0,
+            "while loading, a second click refuses to send another stop"
+        );
     }
 }

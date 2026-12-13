@@ -588,15 +588,12 @@ pub enum UiCommand {
         bot_id: String,
     },
     // Computer session (Faz C §3 endpoints, state/computer.rs): session
-    // snapshot, start, the single Devral/Ajana-geri-ver toggle, stop
+    // snapshot, the single Devral/Ajana-geri-ver toggle, stop
     // (tur iptali + oturum kapatma sunucuda), and the 500 ms frame poll.
     // The worker answers ComputerSessionLoaded/Failed and
     // ComputerFrameLoaded/Failed; frame bytes ride the Loaded variant
     // only (never a DTO field, never an event envelope).
     LoadComputerSession {
-        bot_id: String,
-    },
-    StartComputerSession {
         bot_id: String,
     },
     ComputerTakeover {
@@ -621,7 +618,6 @@ pub enum UiCommand {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ComputerSessionOp {
     Load,
-    Start,
     Takeover,
     Stop,
 }

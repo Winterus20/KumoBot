@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use kumo_luau::LuauChannelMessage;
-use kumo_proto::EventEnvelope;
+use kumo_proto::{ComputerMode, EventEnvelope};
 use tokio::sync::{broadcast, mpsc};
 use tracing::{info, warn};
 
@@ -46,6 +46,39 @@ impl kumo_server::QuotaRefresher for ManagerQuotaRefresher {
     ) -> Pin<Box<dyn Future<Output = Vec<kumo_external::QuotaProbeResult>> + Send + '_>> {
         let manager = self.manager.clone();
         Box::pin(async move { manager.probe_all_rails().await })
+    }
+}
+
+/// Bridges `kumo_agent::ComputerSessionLifecycle` to `kumo_server`'s
+/// per-bot computer session manager so turns auto-activate warm sessions
+/// and stand them down on turn end.
+struct ServerComputerLifecycle {
+    state: AppState,
+}
+
+impl kumo_agent::ComputerSessionLifecycle for ServerComputerLifecycle {
+    fn activate_computer_session<'a>(
+        &'a self,
+        bot_id: &'a str,
+        mode: ComputerMode,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            if let Err(err) =
+                kumo_server::activate_computer_session_for_bot(&self.state, bot_id, mode).await
+            {
+                warn!(bot_id = %bot_id, error = %err, "auto-start computer session failed");
+            }
+        })
+    }
+
+    fn finish_computer_turn<'a>(
+        &'a self,
+        bot_id: &'a str,
+        mode: ComputerMode,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            kumo_server::finish_computer_turn(&self.state, bot_id, mode).await;
+        })
     }
 }
 /// Initialize SQLite, Vault, ApprovalGate, PluginManager, MemoryEngine, BotManager, McpManager,
@@ -233,6 +266,11 @@ pub async fn bootstrap_state(
         computer_control: Some(computer_control),
         computer_sessions,
     };
+    state
+        .agent_loop
+        .set_computer_lifecycle(Arc::new(ServerComputerLifecycle {
+            state: state.clone(),
+        }));
 
     let swept = kumo_server::cleanup_unbound_uploads(&state).await;
     if swept > 0 {

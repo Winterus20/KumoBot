@@ -232,6 +232,23 @@ pub trait ComputerControlPort: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Clearance> + Send + 'a>>;
 }
 
+/// Server-owned session lifecycle hook wired once by `kumod` so the
+/// agent loop automatically activates the computer session when a bot
+/// uses computer tools and stands it down when the turn ends.
+pub trait ComputerSessionLifecycle: Send + Sync {
+    fn activate_computer_session<'a>(
+        &'a self,
+        bot_id: &'a str,
+        mode: ComputerMode,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+
+    fn finish_computer_turn<'a>(
+        &'a self,
+        bot_id: &'a str,
+        mode: ComputerMode,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+}
+
 /// Per-bot gate-only ledger (§8 element table, §7 target kind): the
 /// shared lock's `Observation` carries pid/window/revision only, so the
 /// classification source for form writes lives here.

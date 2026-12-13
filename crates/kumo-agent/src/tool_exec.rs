@@ -413,6 +413,11 @@ impl AgentLoop {
                                                 // a confirmed vision capability,
                                                 // both resolved from the turn's
                                                 // bot snapshot.
+                                                self.notify_computer_activity(
+                                                    &ctx.bot_id,
+                                                    ctx.bot.computer.mode,
+                                                )
+                                                .await;
                                                 let outcome =
                                                     super::computer_gate::execute_computer_tool_call(
                                                         provider.as_ref(),

@@ -3942,3 +3942,143 @@ async fn computer_status_not_started_never_claims_holder_bot() {
         "ready driver must report holder=bot, got {drained:?}"
     );
 }
+
+#[tokio::test]
+async fn computer_lifecycle_activates_on_tool_and_finishes_after_turn_releases_active() {
+    struct RecordingLifecycle {
+        agent: AgentLoop,
+        activated: Arc<Mutex<Vec<(String, ComputerMode)>>>,
+        finished: Arc<Mutex<Vec<(String, ComputerMode, bool)>>>,
+    }
+
+    impl crate::ComputerSessionLifecycle for RecordingLifecycle {
+        fn activate_computer_session<'a>(
+            &'a self,
+            bot_id: &'a str,
+            mode: ComputerMode,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+            Box::pin(async move {
+                self.activated
+                    .lock()
+                    .unwrap()
+                    .push((bot_id.to_string(), mode));
+            })
+        }
+
+        fn finish_computer_turn<'a>(
+            &'a self,
+            bot_id: &'a str,
+            mode: ComputerMode,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+            Box::pin(async move {
+                let still_active = self.agent.is_turn_active(bot_id);
+                self.finished
+                    .lock()
+                    .unwrap()
+                    .push((bot_id.to_string(), mode, still_active));
+            })
+        }
+    }
+
+    struct DoneProvider;
+    #[async_trait]
+    impl ModelProvider for DoneProvider {
+        fn kind(&self) -> ProviderKind {
+            ProviderKind::OpenAiCompat
+        }
+        fn name(&self) -> &str {
+            "done"
+        }
+        async fn stream_chat(
+            &self,
+            _req: ProviderRequest,
+            tx: mpsc::Sender<ProviderStreamChunk>,
+        ) -> kumo_provider::ProviderResult<()> {
+            let _ = tx
+                .send(ProviderStreamChunk::TextDelta { text: "ok".into() })
+                .await;
+            let _ = tx
+                .send(ProviderStreamChunk::Done {
+                    stop_reason: Some("end_turn".into()),
+                })
+                .await;
+            Ok(())
+        }
+    }
+
+    let env = AgentTestEnv::new("computer_lifecycle", AgentConfig::default()).await;
+    let updated = env
+        .agent
+        .inner
+        .bot_manager
+        .update_bot(
+            &env.bot_id,
+            kumo_proto::UpdateBotRequest {
+                computer: Some(ComputerConfig {
+                    mode: ComputerMode::Computer,
+                    mcp_servers: vec!["computer-b1".to_string()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("update bot")
+        .expect("bot exists");
+
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    env.agent
+        .set_external_tools(Arc::new(SurfaceExternalTools { calls }));
+    let control = Arc::new(kumo_security::ComputerControl::new());
+    env.agent
+        .set_computer_control(Arc::new(super::computer_gate::SharedComputerControl::new(
+            control,
+        )));
+
+    let activated = Arc::new(Mutex::new(Vec::new()));
+    let finished = Arc::new(Mutex::new(Vec::new()));
+    env.agent
+        .set_computer_lifecycle(Arc::new(RecordingLifecycle {
+            agent: env.agent.clone(),
+            activated: Arc::clone(&activated),
+            finished: Arc::clone(&finished),
+        }));
+    env.agent
+        .register_provider(&env.bot_id, Arc::new(DoneProvider));
+
+    // Native computer tool call triggers activate_computer_session.
+    let ctx = TurnContext {
+        bot_id: updated.id.clone(),
+        bot: updated,
+        turn_id: "turn_lc_tool".into(),
+        delegation_depth: 0,
+        cancel: CancelToken::default(),
+        route_switches: Arc::new(Mutex::new(0)),
+    };
+    let _ = env
+        .agent
+        .execute_single_tool(
+            &ctx,
+            &kumo_proto::ToolCallDto {
+                id: "c1".into(),
+                name: "mcp__computer-b1__get_screen_size".into(),
+                arguments: json!({}),
+            },
+        )
+        .await
+        .expect("tool executes");
+    assert_eq!(
+        *activated.lock().unwrap(),
+        vec![(env.bot_id.clone(), ComputerMode::Computer)]
+    );
+
+    // Running a full turn invokes finish_computer_turn AFTER ActiveTurnGuard drops.
+    env.agent
+        .run_turn(&env.bot_id, "merhaba")
+        .await
+        .expect("turn");
+    assert_eq!(
+        *finished.lock().unwrap(),
+        vec![(env.bot_id.clone(), ComputerMode::Computer, false)]
+    );
+}

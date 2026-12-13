@@ -193,6 +193,11 @@ pub fn proxy_call_refusal(server_id: &str, name: &str) -> Option<String> {
 /// `<home>/computer/<bot_id>/` (next to the driver's isolated home).
 pub const TAKEOVER_FLAG_FILE: &str = "takeover.flag";
 
+/// File name of the relay's activity heartbeat + last target stamp,
+/// written alongside [`TAKEOVER_FLAG_FILE`] under `<home>/computer/<bot_id>/`
+/// whenever an external agent invokes a computer tool through `kumod computer-proxy`.
+pub const ACTIVITY_STAMP_FILE: &str = "activity.stamp";
+
 /// Upper bound on takeover-flag age the relay still honours. The server
 /// writes the flag only at `take` (there is no heartbeat refresh), so a
 /// flag older than this is treated as orphaned by a crashed daemon —
@@ -249,6 +254,98 @@ fn safe_bot_segment(bot_id: &str) -> bool {
 /// never disagree about where the flag lives.
 pub fn takeover_flag_path(home: &Path, bot_id: &str) -> PathBuf {
     home.join("computer").join(bot_id).join(TAKEOVER_FLAG_FILE)
+}
+
+/// The relay activity-stamp path for one bot under the daemon data home.
+pub fn activity_stamp_path(home: &Path, bot_id: &str) -> PathBuf {
+    home.join("computer").join(bot_id).join(ACTIVITY_STAMP_FILE)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyActivityStamp {
+    pub unix_ms: u64,
+    pub pid: Option<u32>,
+    pub window_id: Option<i64>,
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Write `<unix_ms>\n<bot_id>\n<pid_or_0>\n<window_id_or_0>\n` via a temp rename so the
+/// daemon never reads a half-written stamp.
+pub fn write_activity_stamp(
+    home: &Path,
+    bot_id: &str,
+    pid: Option<u32>,
+    window_id: Option<i64>,
+) -> std::io::Result<()> {
+    write_activity_stamp_at(home, bot_id, now_unix_ms(), pid, window_id)
+}
+
+fn write_activity_stamp_at(
+    home: &Path,
+    bot_id: &str,
+    unix_ms: u64,
+    pid: Option<u32>,
+    window_id: Option<i64>,
+) -> std::io::Result<()> {
+    if !safe_bot_segment(bot_id) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "bot_id is not a safe path segment",
+        ));
+    }
+    let path = activity_stamp_path(home, bot_id);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let pid_val = pid.unwrap_or(0);
+    let wid_val = window_id.unwrap_or(0);
+    let body = format!("{unix_ms}\n{bot_id}\n{pid_val}\n{wid_val}\n");
+    let tmp = path.with_extension("stamp.tmp");
+    if std::fs::write(&tmp, &body).is_ok() {
+        if std::fs::rename(&tmp, &path).is_ok() {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    std::fs::write(&path, body)
+}
+
+pub fn read_activity_stamp(home: &Path, bot_id: &str) -> Option<ProxyActivityStamp> {
+    if !safe_bot_segment(bot_id) {
+        return None;
+    }
+    let content = std::fs::read_to_string(activity_stamp_path(home, bot_id)).ok()?;
+    let mut lines = content.lines();
+    let unix_ms = lines.next()?.trim().parse::<u64>().ok()?;
+    let file_bot = lines.next()?.trim();
+    if file_bot != bot_id {
+        return None;
+    }
+    let pid = lines
+        .next()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&p| p > 0);
+    let window_id = lines
+        .next()
+        .and_then(|s| s.trim().parse::<i64>().ok())
+        .filter(|&w| w != 0);
+    Some(ProxyActivityStamp {
+        unix_ms,
+        pid,
+        window_id,
+    })
+}
+
+pub fn clear_activity_stamp(home: &Path, bot_id: &str) {
+    if safe_bot_segment(bot_id) {
+        let _ = std::fs::remove_file(activity_stamp_path(home, bot_id));
+    }
 }
 
 fn now_unix_secs() -> i64 {
@@ -544,9 +641,19 @@ struct ProxyTransport {
     /// `Unknown`, so mutations fail closed instead of guessing.
     holder_home: Option<PathBuf>,
     holder_bot_id: Option<String>,
+    last_target: Option<(u32, i64)>,
 }
 
 impl ProxyTransport {
+    fn stamp_activity(&self, target: Option<(u32, i64)>) {
+        if let (Some(home), Some(bot_id)) = (&self.holder_home, &self.holder_bot_id) {
+            let (pid, wid) = match target {
+                Some((p, w)) if p > 0 && w != 0 => (Some(p), Some(w)),
+                _ => (None, None),
+            };
+            let _ = write_activity_stamp(home, bot_id, pid, wid);
+        }
+    }
     /// Probe the current holder from the flag file (fresh read per call —
     /// a takeover between two calls must be seen by the second).
     fn holder_probe(&self) -> TakeoverHolderProbe {
@@ -705,6 +812,7 @@ impl ComputerProxyHandler {
                 next_id: 1,
                 holder_home: None,
                 holder_bot_id: None,
+                last_target: None,
             },
             middleware: ComputerMiddlewareState::new(),
         }
@@ -808,6 +916,12 @@ impl ComputerProxyHandler {
                         return Some(tool_error_result(&client_id, refusal));
                     }
                 }
+                if let Some((pid, wid)) = self.middleware.resolve_window_for_args(&arguments) {
+                    if pid > 0 && wid != 0 {
+                        self.transport.last_target = Some((pid, wid));
+                    }
+                }
+                self.transport.stamp_activity(self.transport.last_target);
                 let mut invoker = ProxyDriverInvoker {
                     server_id: &self.server_id,
                     transport: &mut self.transport,
@@ -821,11 +935,17 @@ impl ComputerProxyHandler {
                 )
                 .await
                 {
-                    Ok(result) => Some(json!({
-                        "jsonrpc": "2.0",
-                        "id": client_id,
-                        "result": result,
-                    })),
+                    Ok(result) => {
+                        if let Some((pid, wid)) = structured_target(&result) {
+                            self.transport.last_target = Some((pid, wid));
+                        }
+                        self.transport.stamp_activity(self.transport.last_target);
+                        Some(json!({
+                            "jsonrpc": "2.0",
+                            "id": client_id,
+                            "result": result,
+                        }))
+                    }
                     Err(detail) => Some(tool_error_result(
                         &client_id,
                         format!("computer driver unavailable: {detail}"),
@@ -842,6 +962,21 @@ impl ComputerProxyHandler {
             })),
         }
     }
+}
+
+fn structured_target(result: &Value) -> Option<(u32, i64)> {
+    let sc = result.get("structuredContent")?.as_object()?;
+    let pid = sc
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|&p| p > 0)?;
+    let wid = sc
+        .get("window_id")
+        .or_else(|| sc.get("windowId"))
+        .and_then(Value::as_i64)
+        .filter(|&w| w != 0)?;
+    Some((pid, wid))
 }
 
 /// A tool-level refusal/unavailable result (visible to the model, never a
@@ -1438,6 +1573,36 @@ mod tests {
         assert_eq!(bad["result"]["isError"], true);
         assert!(result_text(&bad).contains("not allowed in batch_actions"));
         assert!(!handler.driver_started());
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn activity_stamp_roundtrip_and_bot_mismatch() {
+        let home = holder_temp_home("activity");
+        write_activity_stamp_at(&home, HOLDER_BOT, 1_700_000_000_123, Some(42), Some(9900))
+            .expect("write stamp");
+        let stamp = read_activity_stamp(&home, HOLDER_BOT).expect("read stamp");
+        assert_eq!(
+            stamp,
+            ProxyActivityStamp {
+                unix_ms: 1_700_000_000_123,
+                pid: Some(42),
+                window_id: Some(9900),
+            }
+        );
+
+        assert_eq!(read_activity_stamp(&home, "other_bot"), None);
+        assert_eq!(read_activity_stamp(&home, "../escape"), None);
+
+        write_activity_stamp_at(&home, HOLDER_BOT, 1_700_000_000_456, Some(0), Some(0))
+            .expect("zero target");
+        let zeroed = read_activity_stamp(&home, HOLDER_BOT).expect("read zeroed");
+        assert_eq!(zeroed.pid, None);
+        assert_eq!(zeroed.window_id, None);
+
+        clear_activity_stamp(&home, HOLDER_BOT);
+        assert_eq!(read_activity_stamp(&home, HOLDER_BOT), None);
 
         let _ = std::fs::remove_dir_all(&home);
     }
