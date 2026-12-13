@@ -16,9 +16,11 @@ use kumo_proto::{
 };
 use serde::{Deserialize, Serialize};
 
+use std::path::PathBuf;
+
 use super::ApiError;
 use crate::computer::frames::{frame_response_headers, FrameFetch, FrameTargetKind};
-use crate::computer::session::{SessionDeps, TargetBindError};
+use crate::computer::session::{SessionDeps, TargetBindError, NARRATION_TAIL_MAX_CHARS};
 use crate::AppState;
 
 fn deps<'a>(state: &'a AppState) -> SessionDeps<'a> {
@@ -243,6 +245,97 @@ pub struct OverlayNarration {
     pub streaming: bool,
 }
 
+/// One parsed proxy caption stamp (`<home>/computer/<bot_id>/caption.stamp`):
+/// line 1 unix ms, line 2 streaming (`0`/`1`), the rest (possibly
+/// multi-line) the caption text. Written atomically by the proxy
+/// (temp + rename); a racing partial read just fails to parse.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CaptionStamp {
+    at_unix_ms: i64,
+    streaming: bool,
+    text: String,
+}
+
+fn caption_stamp_path(home: &std::path::Path, bot_id: &str) -> PathBuf {
+    home.join("computer").join(bot_id).join("caption.stamp")
+}
+
+fn parse_caption_stamp(content: &str) -> Option<CaptionStamp> {
+    let mut lines = content.lines();
+    let at_unix_ms: i64 = lines.next()?.trim().parse().ok()?;
+    let streaming = match lines.next()?.trim() {
+        "1" => true,
+        "0" => false,
+        _ => return None,
+    };
+    let text = lines.collect::<Vec<_>>().join("\n");
+    // An empty text is only meaningful as a finish stamp
+    // (`streaming=0`, written by the proxy at batch end): it closes
+    // the previous caption. An empty streaming stamp is malformed.
+    if text.is_empty() && streaming {
+        return None;
+    }
+    Some(CaptionStamp {
+        at_unix_ms,
+        streaming,
+        text,
+    })
+}
+
+fn read_caption_stamp(home: &std::path::Path, bot_id: &str) -> Option<CaptionStamp> {
+    let content = std::fs::read_to_string(caption_stamp_path(home, bot_id)).ok()?;
+    parse_caption_stamp(&content)
+}
+
+fn caption_tail(text: &str) -> String {
+    let count = text.chars().count();
+    if count <= NARRATION_TAIL_MAX_CHARS {
+        return text.to_string();
+    }
+    text.chars()
+        .skip(count - NARRATION_TAIL_MAX_CHARS)
+        .collect()
+}
+
+/// Overlay narration after adopting a proxy caption stamp: a stamp at
+/// least as new as the recorded narration (`>=`) replaces it; an older
+/// stamp never overwrites a fresher record. With no record yet, the
+/// stamp is the only narration source and wins by default.
+fn overlay_narration_with_caption_stamp(
+    existing: Option<OverlayNarration>,
+    stamp: Option<CaptionStamp>,
+) -> Option<OverlayNarration> {
+    let Some(stamp) = stamp else {
+        return existing;
+    };
+    match existing {
+        Some(existing) if stamp.at_unix_ms < existing.at_unix_ms => Some(existing),
+        Some(existing) => Some(OverlayNarration {
+            // Finish stamp (empty text): keep the last caption text
+            // visible during the bubble's fade-out window, just stop
+            // streaming so the bubble closes on schedule.
+            text: if stamp.text.is_empty() {
+                existing.text
+            } else {
+                caption_tail(&stamp.text)
+            },
+            at_unix_ms: stamp.at_unix_ms,
+            streaming: stamp.streaming,
+        }),
+        None => {
+            if stamp.text.is_empty() {
+                None
+            } else {
+                Some(OverlayNarration {
+                    text: caption_tail(&stamp.text),
+                    at_unix_ms: stamp.at_unix_ms,
+                    streaming: stamp.streaming,
+                })
+            }
+        }
+    }
+}
+
 /// `GET /api/bots/{id}/computer/overlay-state` response. `state` /
 /// `holder` serialize exactly like the session DTO's fields (same
 /// serde values, read off the snapshot DTO).
@@ -373,7 +466,7 @@ pub async fn get_overlay_state(
     } else {
         dto.state
     };
-    let narration = state
+    let recorded = state
         .computer_sessions
         .narration_for(&bot.id)
         .map(|n| OverlayNarration {
@@ -381,6 +474,14 @@ pub async fn get_overlay_state(
             at_unix_ms: n.at_unix_ms,
             streaming: n.streaming,
         });
+    // The proxy's batch caption stamp (when present and parseable)
+    // wins over the recorded narration whenever it is at least as
+    // new; a missing/corrupt stamp silently keeps the record.
+    let caption_stamp = match crate::handlers::resolve_data_home(&state).await {
+        Some(home) => read_caption_stamp(&home, &bot.id),
+        None => None,
+    };
+    let narration = overlay_narration_with_caption_stamp(recorded, caption_stamp);
     Ok(Json(OverlayStateResponse {
         state: serde_string(&effective_state),
         holder: serde_opt_string(&dto.holder),
@@ -721,6 +822,114 @@ mod tests {
             },
             created_at: String::new(),
         }
+    }
+
+    #[test]
+    fn caption_stamp_parses_meta_lines_and_multiline_text() {
+        let stamp = parse_caption_stamp("1700000000000\n1\nOpening the app\nthen clicking Save")
+            .expect("valid stamp parses");
+        assert_eq!(stamp.at_unix_ms, 1_700_000_000_000);
+        assert!(stamp.streaming);
+        assert_eq!(stamp.text, "Opening the app\nthen clicking Save");
+
+        let done = parse_caption_stamp("42\n0\nFinished").expect("valid stamp parses");
+        assert!(!done.streaming);
+
+        // Missing/corrupt/partial (racing atomic rename) content is
+        // ignored, never guessed at.
+        assert!(parse_caption_stamp("").is_none());
+        assert!(parse_caption_stamp("not-a-number\n1\ntext").is_none());
+        assert!(parse_caption_stamp("42\nmaybe\ntext").is_none());
+        assert!(parse_caption_stamp("42\n1").is_none());
+        assert!(parse_caption_stamp("42\n1\n").is_none());
+    }
+
+    #[test]
+    fn caption_stamp_adopt_ordering_newer_wins_older_never_overwrites() {
+        let recorded = |at: i64| {
+            Some(OverlayNarration {
+                text: "recorded narration".to_string(),
+                at_unix_ms: at,
+                streaming: true,
+            })
+        };
+        let stamp = |at: i64, streaming: bool| {
+            Some(CaptionStamp {
+                at_unix_ms: at,
+                streaming,
+                text: "batch caption".to_string(),
+            })
+        };
+
+        // Newer (and equal-age) stamps replace the record.
+        for at in [1001, 1000] {
+            let adopted = overlay_narration_with_caption_stamp(recorded(1000), stamp(at, false))
+                .expect("stamp adopted");
+            assert_eq!(adopted.text, "batch caption", "stamp at {at} wins");
+            assert_eq!(adopted.at_unix_ms, at);
+            assert!(!adopted.streaming);
+        }
+
+        // An older stamp never overwrites a fresher record.
+        let kept = overlay_narration_with_caption_stamp(recorded(1000), stamp(999, true))
+            .expect("record kept");
+        assert_eq!(kept.text, "recorded narration");
+        assert_eq!(kept.at_unix_ms, 1000);
+        assert!(kept.streaming);
+
+        // No stamp: the record stands. No record: the stamp shows.
+        let kept = overlay_narration_with_caption_stamp(recorded(1000), None)
+            .expect("record kept without stamp");
+        assert_eq!(kept.text, "recorded narration");
+        let adopted = overlay_narration_with_caption_stamp(None, stamp(5, true))
+            .expect("stamp is the only narration source");
+        assert_eq!(adopted.text, "batch caption");
+        assert!(overlay_narration_with_caption_stamp(None, None).is_none());
+    }
+
+    #[test]
+    fn caption_finish_stamp_closes_streaming_and_keeps_last_text() {
+        // Proxy batch-end stamp: streaming=0, empty text (`42\n0` and
+        // the trailing-newline form both occur from the writer).
+        for content in ["10\n0", "10\n0\n"] {
+            let finish = parse_caption_stamp(content).expect("finish stamp parses");
+            assert!(!finish.streaming, "finish stamp for {content:?}");
+            assert!(finish.text.is_empty());
+        }
+        let recorded = Some(OverlayNarration {
+            text: "Clicking Save".to_string(),
+            at_unix_ms: 5,
+            streaming: true,
+        });
+        let finish = parse_caption_stamp("10\n0\n").expect("finish stamp parses");
+        let adopted = overlay_narration_with_caption_stamp(recorded, Some(finish))
+            .expect("finish adopted over the streaming record");
+        assert_eq!(
+            adopted.text, "Clicking Save",
+            "last caption stays during fade-out"
+        );
+        assert_eq!(adopted.at_unix_ms, 10);
+        assert!(!adopted.streaming, "bubble can close on schedule");
+
+        // Nothing to finish without a record: stays absent.
+        let finish = parse_caption_stamp("10\n0\n").expect("finish stamp parses");
+        assert!(overlay_narration_with_caption_stamp(None, Some(finish)).is_none());
+    }
+
+    #[test]
+    fn caption_stamp_adopt_trims_defensively_to_400_chars() {
+        let long = "x".repeat(450) + "end";
+        let adopted = overlay_narration_with_caption_stamp(
+            None,
+            Some(CaptionStamp {
+                at_unix_ms: 7,
+                streaming: true,
+                text: long,
+            }),
+        )
+        .expect("stamp adopted");
+        assert_eq!(adopted.text.chars().count(), NARRATION_TAIL_MAX_CHARS);
+        assert!(adopted.text.ends_with("end"));
     }
 
     #[test]

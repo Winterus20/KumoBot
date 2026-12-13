@@ -9,9 +9,9 @@ use serde_json::{json, Map, Value};
 use super::visibility::{check_click_offscreen, execute_get_window_state};
 use super::win_focus::{self, ForegroundOutcome};
 use super::{
-    explicit_foreground_requested, is_background_unavailable, is_error_result,
-    is_foreground_unavailable, is_sensitive_form_element, prepend_text_note, result_text_joined,
-    rewrite_result_revisions, tool_error_payload, translate_outgoing_revision,
+    caption_for_publish, explicit_foreground_requested, is_background_unavailable, is_error_result,
+    is_foreground_unavailable, is_sensitive_form_element, prepend_text_note, publish_caption,
+    result_text_joined, rewrite_result_revisions, tool_error_payload, translate_outgoing_revision,
     ComputerMiddlewareState, RawDriverInvoker, BATCH_ALLOWED_TOOLS, DEFAULT_BATCH_STEP_DELAY_MS,
     DEFAULT_SCROLL_REPEAT_DELAY_MS, FOREGROUND_RETRY_SETTLE_MS, MAX_BATCH_EXPANDED_ACTIONS,
     MAX_BATCH_STEPS, MAX_REPEAT_COUNT, MAX_STEP_DELAY_MS,
@@ -679,6 +679,14 @@ pub(super) async fn execute_scroll(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
+    // KumoBot-only step caption: removed from the forwarded args here so
+    // the driver never sees it; published inside the loop after the
+    // takeover check passes (an invalid repeat/delay above returns
+    // before any publish).
+    let caption = base
+        .remove("caption")
+        .and_then(|v| v.as_str().and_then(caption_for_publish));
+
     let mut current_delivery = base
         .get("delivery_mode")
         .and_then(Value::as_str)
@@ -700,6 +708,9 @@ pub(super) async fn execute_scroll(
                     "requested_repeats": repeat,
                 })),
             ));
+        }
+        if idx == 0 {
+            publish_caption(invoker, caption.as_deref());
         }
 
         let mut step_args = base.clone();
@@ -862,6 +873,7 @@ struct ParsedBatchStep {
     args: Value,
     repeat: usize,
     delay_ms: u64,
+    caption: Option<String>,
 }
 
 /// Build the internal `get_window_state` arguments for a batch's
@@ -1028,18 +1040,37 @@ pub(super) async fn execute_batch_actions(
                 }
             },
         };
-        let step_args = step_obj.get("args").cloned().unwrap_or_else(|| json!({}));
+        let caption = match step_obj.get("caption") {
+            None => None,
+            Some(v) => match v.as_str() {
+                Some(s) => caption_for_publish(s),
+                None => {
+                    return Ok(tool_error_payload(
+                        format!("step {} invalid `caption` (expected string)", idx + 1),
+                        None,
+                    ));
+                }
+            },
+        };
+        let mut step_args = step_obj.get("args").cloned().unwrap_or_else(|| json!({}));
         if !step_args.is_object() {
             return Ok(tool_error_payload(
                 format!("step {} `args` must be a JSON object", idx + 1),
                 None,
             ));
         }
+        // A `caption` nested inside step args is never a driver argument:
+        // strip it so it cannot leak on forward (the step-level field
+        // above is the only publishable one).
+        if let Some(obj) = step_args.as_object_mut() {
+            obj.remove("caption");
+        }
         parsed_steps.push(ParsedBatchStep {
             tool: tool.to_string(),
             args: step_args,
             repeat,
             delay_ms: step_delay,
+            caption,
         });
     }
 
@@ -1131,6 +1162,11 @@ pub(super) async fn execute_batch_actions(
                 continue;
             }
 
+            // Both guards passed (and the takeover check at the loop top):
+            // publish the step caption immediately before the actual
+            // invoke so a refused step never narrates.
+            publish_caption(invoker, step.caption.as_deref());
+
             let mut call_args = eff_val;
             if let Some(win) = state.resolve_explicit_window_for_args(&call_args) {
                 if escalated_windows.contains(&win)
@@ -1214,6 +1250,11 @@ pub(super) async fn execute_batch_actions(
             }
         }
     }
+
+    // Batch finished (success, break-out refusal, or failed step alike —
+    // every path that reached the execution loop): finish the narration
+    // so the last step caption does not linger past the batch.
+    invoker.note_caption("");
 
     let mut obs_text: Option<String> = None;
     let mut obs_sc: Option<Value> = None;
@@ -1340,5 +1381,136 @@ mod tests {
 
         // No image blocks: empty.
         assert!(collect_observe_images(&[text]).is_empty());
+    }
+
+    /// Fake invoker recording forwarded calls and published captions
+    /// (`MockDriver` pattern from `tests.rs`, local to this module).
+    #[derive(Default)]
+    struct CaptionCapture {
+        calls: std::sync::Arc<std::sync::Mutex<Vec<(String, Value)>>>,
+        captions: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl CaptionCapture {
+        fn calls(&self) -> Vec<(String, Value)> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        fn captions(&self) -> Vec<String> {
+            self.captions.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl RawDriverInvoker for CaptionCapture {
+        async fn invoke_raw(&mut self, tool_name: &str, args: Value) -> Result<Value, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((tool_name.to_string(), args));
+            Ok(json!({
+                "content": [{ "type": "text", "text": "ok" }],
+                "isError": false
+            }))
+        }
+
+        fn check_takeover(&self, _tool_name: &str) -> Option<String> {
+            None
+        }
+
+        fn note_caption(&self, caption: &str) {
+            self.captions.lock().unwrap().push(caption.to_string());
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_publishes_step_captions_after_guards_and_finishes_at_end() {
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
+        let mut invoker = CaptionCapture::default();
+        let res = execute_batch_actions(
+            &mut state,
+            &mut invoker,
+            json!({
+                "delay_ms": 0,
+                "steps": [
+                    { "tool": "click", "args": { "x": 1, "y": 2 }, "caption": "Opening the menu" },
+                    { "tool": "scroll", "args": { "direction": "down", "caption": "leaked" }, "caption": "Scrolling down" }
+                ]
+            }),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["isError"], false, "{res}");
+        assert_eq!(
+            invoker.captions(),
+            vec![
+                "Opening the menu".to_string(),
+                "Scrolling down".to_string(),
+                "".to_string()
+            ],
+            "each step caption publishes once, then the batch finish"
+        );
+        let calls = invoker.calls();
+        assert_eq!(calls.len(), 2);
+        for (tool, args) in &calls {
+            assert!(
+                args.get("caption").is_none(),
+                "{tool}: the driver must never see `caption`: {args}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_refused_step_publishes_no_caption_but_still_finishes() {
+        // Coordinate-targeted `type_text` is refused by the form-safety
+        // guard: its caption must never publish, but the batch-end finish
+        // still fires so no earlier caption can linger.
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
+        let mut invoker = CaptionCapture::default();
+        let res = execute_batch_actions(
+            &mut state,
+            &mut invoker,
+            json!({
+                "delay_ms": 0,
+                "steps": [
+                    { "tool": "type_text", "args": { "x": 1, "y": 2, "text": "hi" }, "caption": "Typing hello" }
+                ]
+            }),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["isError"], true, "{res}");
+        assert_eq!(invoker.captions(), vec!["".to_string()]);
+        assert!(invoker.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn batch_rejects_non_string_caption() {
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
+        let mut invoker = CaptionCapture::default();
+        let res = execute_batch_actions(
+            &mut state,
+            &mut invoker,
+            json!({
+                "steps": [
+                    { "tool": "click", "args": {}, "caption": 42 }
+                ]
+            }),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["isError"], true, "{res}");
+        assert!(
+            res["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("invalid `caption`"),
+            "{res}"
+        );
+        assert!(invoker.captions().is_empty());
+        assert!(invoker.calls().is_empty());
     }
 }

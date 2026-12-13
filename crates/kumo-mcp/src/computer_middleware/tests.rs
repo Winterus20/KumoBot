@@ -560,7 +560,7 @@ fn augment_tools_list_adds_batch_actions_and_new_parameters() {
     });
     augment_tools_list_response(&mut resp, "computer-ccddeeff");
     let tools = resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 5);
+    assert_eq!(tools.len(), 7);
     assert!(tools.iter().any(|t| t["name"] == "batch_actions"));
     assert!(tools.iter().any(|t| t["name"] == "wait_for_change"));
     assert!(tools.iter().any(|t| t["name"] == "scroll_into_view"));

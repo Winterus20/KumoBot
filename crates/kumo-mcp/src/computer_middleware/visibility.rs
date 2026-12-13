@@ -558,14 +558,117 @@ fn compress_structural_wrappers(lines: Vec<String>) -> (Vec<String>, usize) {
     (out, dropped)
 }
 
+/// Interactive roles `compact` must never drop (normalized spelling).
+fn is_compact_interactive_role(normalized: &str) -> bool {
+    matches!(
+        normalized,
+        "button"
+            | "link"
+            | "edit"
+            | "combobox"
+            | "listitem"
+            | "menuitem"
+            | "tabitem"
+            | "checkbox"
+            | "radiobutton"
+            | "slider"
+    )
+}
+
+/// Decorative roles `compact` prunes when the row carries no action
+/// (normalized spelling).
+fn is_compact_decorative_role(normalized: &str) -> bool {
+    matches!(normalized, "statictext" | "text" | "image")
+}
+
+/// Whether a markdown tree line carries a non-empty `actions=[...]` segment
+/// (also matches the bracketed `[actions=[...]]` spelling).
+fn markdown_line_has_actions(line: &str) -> bool {
+    let Some(start) = line.find("actions=[") else {
+        return false;
+    };
+    let inner_start = start + "actions=[".len();
+    let Some(rel_end) = line[inner_start..].find(']') else {
+        return false;
+    };
+    line[inner_start..inner_start + rel_end]
+        .split(',')
+        .map(str::trim)
+        .map(|token| token.trim_matches('"'))
+        .any(|token| !token.is_empty())
+}
+
+/// Role token of a tree line: the token after `[<index>]`, or the first
+/// token after the leading `-` when the line carries no index.
+fn markdown_line_role_token(line: &str) -> Option<String> {
+    let trimmed = line.trim_start().strip_prefix("- ")?;
+    let trimmed = match trimmed.strip_prefix('[') {
+        Some(rest) => {
+            let end = rest.find(']')?;
+            rest[end + 1..].trim_start()
+        }
+        None => trimmed,
+    };
+    let token = trimmed.split_whitespace().next()?;
+    Some(
+        token
+            .trim_matches(|c: char| matches!(c, '"' | '[' | ']' | ',' | ':'))
+            .to_string(),
+    )
+}
+
+/// Whether a structured element carries any action (`actions` array with a
+/// non-empty entry, or a non-empty `actions` string).
+fn structured_element_has_actions(elem: &Value) -> bool {
+    match elem.get("actions") {
+        Some(Value::Array(actions)) => actions
+            .iter()
+            .any(|a| a.as_str().is_some_and(|s| !s.trim().is_empty())),
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        _ => false,
+    }
+}
+
+/// Map each indexed tree line to a stable container key: its nearest
+/// preceding tree line at a strictly smaller indent (by element index when
+/// that ancestor carries one, else by its indent depth; the root key when
+/// there is no ancestor). Used by the structured-elements compact prune so
+/// it groups siblings exactly like the markdown projection does.
+fn compact_ancestor_map(md: &str) -> HashMap<u64, String> {
+    let mut map = HashMap::new();
+    let mut stack: Vec<(usize, Option<u64>)> = Vec::new();
+    for line in md.lines() {
+        let Some(indent) = is_markdown_tree_line(line) else {
+            continue;
+        };
+        while stack.last().is_some_and(|(ind, _)| *ind >= indent) {
+            stack.pop();
+        }
+        let key = match stack.last() {
+            Some((_, Some(idx))) => format!("idx:{idx}"),
+            Some((ind, None)) => format!("indent:{ind}"),
+            None => "root".to_string(),
+        };
+        if let Some((_, idx)) = parse_markdown_element_index(line) {
+            map.insert(idx, key);
+        }
+        stack.push((
+            indent,
+            parse_markdown_element_index(line).map(|(_, idx)| idx),
+        ));
+    }
+    map
+}
+
 /// Annotate `[offscreen:<tag>]` markers on `tree_markdown` lines and optionally
-/// project to `Document` web content (`content_only`) or drop offscreen rows
-/// (`exclude_offscreen`).
+/// project to `Document` web content (`content_only`), drop offscreen rows
+/// (`exclude_offscreen`), or prune decorative rows (`compact`).
 pub fn annotate_and_project_markdown(
     md: &str,
     snapshot: &CachedSnapshot,
     content_only: bool,
     exclude_offscreen: bool,
+    compact: bool,
     max_elements: Option<usize>,
 ) -> String {
     let lines: Vec<&str> = md.lines().collect();
@@ -583,6 +686,25 @@ pub fn annotate_and_project_markdown(
     let mut kept_elements = 0usize;
     let mut truncated_by_cap = false;
     let mut last_line_kept = false;
+    // `compact` prune state: structured role lookup (index -> normalized
+    // role, mirroring the parse in `execute_get_window_state`), the indent
+    // stack giving each row its container, and the containers whose first
+    // decorative body row has already been kept.
+    let compact_roles: HashMap<u64, String> = if compact {
+        snapshot
+            .elements
+            .values()
+            .filter_map(|elem| {
+                elem.element_index
+                    .map(|idx| (idx, normalize_element_role(&elem.role)))
+            })
+            .collect()
+    } else {
+        HashMap::new()
+    };
+    let mut compact_stack: Vec<(usize, Option<u64>)> = Vec::new();
+    let mut compact_seen_containers: HashSet<String> = HashSet::new();
+    let mut compact_dropped = 0usize;
 
     for line in lines {
         let tree_indent = is_markdown_tree_line(line);
@@ -596,7 +718,8 @@ pub fn annotate_and_project_markdown(
         }
 
         let Some(indent) = tree_indent else {
-            if last_line_kept || !(content_only && has_doc || exclude_offscreen) {
+            let filtering_active = (content_only && has_doc) || exclude_offscreen || compact;
+            if last_line_kept || !filtering_active {
                 tree_out.push(line.to_string());
             }
             continue;
@@ -604,6 +727,24 @@ pub fn annotate_and_project_markdown(
 
         let parsed = parse_markdown_element_index(line);
         let idx_opt = parsed.map(|(_, idx)| idx);
+
+        // Container of this row for `compact`: the nearest preceding tree
+        // row at a strictly smaller indent, tracked over every tree row
+        // (including rows a filter below will drop) so the key stays stable.
+        let compact_container_key = if compact {
+            while compact_stack.last().is_some_and(|(ind, _)| *ind >= indent) {
+                compact_stack.pop();
+            }
+            let key = match compact_stack.last() {
+                Some((_, Some(idx))) => format!("idx:{idx}"),
+                Some((ind, None)) => format!("indent:{ind}"),
+                None => "root".to_string(),
+            };
+            compact_stack.push((indent, idx_opt));
+            key
+        } else {
+            String::new()
+        };
 
         if let Some(idx) = idx_opt {
             if snapshot.doc_indices.contains(&idx) {
@@ -639,7 +780,35 @@ pub fn annotate_and_project_markdown(
             continue;
         }
 
-        if content_only && has_doc {
+        // `compact`, same layer as `exclude_offscreen` (after the
+        // `content_only` projection above): drop actionless decorative
+        // `StaticText`/`Text`/`Image` rows, keeping the first such body
+        // row per container and every interactive / actionable row
+        // verbatim. Indices are never renumbered.
+        if compact {
+            let is_document_row = idx_opt.is_some_and(|i| snapshot.doc_indices.contains(&i));
+            if !is_document_row {
+                let role = idx_opt
+                    .and_then(|idx| compact_roles.get(&idx))
+                    .cloned()
+                    .or_else(|| markdown_line_role_token(line).map(|t| normalize_element_role(&t)))
+                    .unwrap_or_default();
+                let actionable = markdown_line_has_actions(line);
+                if !actionable
+                    && !is_compact_interactive_role(&role)
+                    && is_compact_decorative_role(&role)
+                {
+                    if compact_seen_containers.contains(&compact_container_key) {
+                        compact_dropped += 1;
+                        last_line_kept = false;
+                        continue;
+                    }
+                    compact_seen_containers.insert(compact_container_key.clone());
+                }
+            }
+        }
+
+        if (content_only && has_doc) || compact {
             if let Some(cap) = max_elements {
                 if idx_opt.is_some() && kept_elements >= cap {
                     truncated_by_cap = true;
@@ -698,6 +867,10 @@ pub fn annotate_and_project_markdown(
         headers.push(format!(
             "[exclude_offscreen: omitted {hidden_offscreen} offscreen web element(s)]"
         ));
+    }
+
+    if compact && compact_dropped > 0 {
+        headers.push(format!("[compact: {compact_dropped} rows dropped]"));
     }
 
     if compressed_wrappers > 0 {
@@ -779,6 +952,10 @@ pub(super) async fn execute_get_window_state(
         .remove("exclude_offscreen")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let compact = forwarded
+        .remove("compact")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
 
     let include_tree = forwarded
         .get("include_accessibility_tree")
@@ -801,7 +978,7 @@ pub(super) async fn execute_get_window_state(
     if include_tree && !full_output {
         forwarded.insert("tree_format".to_string(), json!("both"));
     }
-    if content_only && include_tree {
+    if (content_only || compact) && include_tree {
         let boosted_max = forwarded
             .get("max_elements")
             .and_then(Value::as_u64)
@@ -867,6 +1044,17 @@ pub(super) async fn execute_get_window_state(
             .unwrap_or_default()
             .to_string();
         capture_id_opt = capture_id_from_map(sc);
+        // Cloned before the mutable `elements` borrow below: the structured
+        // `compact` prune groups siblings by the same markdown ancestors
+        // the text projection uses, so both surfaces drop the same rows.
+        let tree_md_for_compact = if compact {
+            sc.get("tree_markdown")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        } else {
+            String::new()
+        };
 
         let mut parsed_elements: Option<(CachedSnapshot, Option<usize>, bool, Option<Rect>)> = None;
         if let Some(elements_arr) = sc.get_mut("elements").and_then(Value::as_array_mut) {
@@ -961,8 +1149,16 @@ pub(super) async fn execute_get_window_state(
             };
 
             let has_doc = !doc_indices.is_empty();
-            let filtered_count = if (content_only && has_doc) || exclude_offscreen {
-                elements_arr.retain(|elem| {
+            // Structured `compact` prune, mirroring the markdown layer:
+            // among the elements that survive the `content_only` /
+            // `exclude_offscreen` filters, drop actionless decorative
+            // rows beyond the first per container. Container keys come
+            // from the markdown ancestors; structured `parent_index`
+            // (then the last surviving non-candidate) is the fallback
+            // when the markdown carries no row for the element.
+            let compact_dropped_indices: HashSet<u64> = if compact {
+                let ancestor_map = compact_ancestor_map(&tree_md_for_compact);
+                let survives = |elem: &Value| -> bool {
                     let idx = elem.get("element_index").and_then(Value::as_u64);
                     let is_doc = idx.is_some_and(|i| doc_indices.contains(&i));
                     if content_only && has_doc {
@@ -984,8 +1180,77 @@ pub(super) async fn execute_get_window_state(
                         }
                     }
                     true
+                };
+                let mut seen: HashSet<String> = HashSet::new();
+                let mut dropped: HashSet<u64> = HashSet::new();
+                let mut last_non_candidate: Option<u64> = None;
+                for elem in elements_arr.iter() {
+                    if !survives(elem) {
+                        continue;
+                    }
+                    let idx = elem.get("element_index").and_then(Value::as_u64);
+                    let is_doc = idx.is_some_and(|i| doc_indices.contains(&i));
+                    let role = normalize_element_role(
+                        elem.get("role").and_then(Value::as_str).unwrap_or_default(),
+                    );
+                    let candidate = !is_doc
+                        && !is_compact_interactive_role(&role)
+                        && is_compact_decorative_role(&role)
+                        && !structured_element_has_actions(elem);
+                    if candidate {
+                        if let Some(i) = idx {
+                            let key = ancestor_map
+                                .get(&i)
+                                .cloned()
+                                .or_else(|| {
+                                    elem.get("parent_index")
+                                        .and_then(Value::as_u64)
+                                        .map(|p| format!("idx:{p}"))
+                                })
+                                .unwrap_or_else(|| match last_non_candidate {
+                                    Some(p) => format!("idx:{p}"),
+                                    None => "root".to_string(),
+                                });
+                            if !seen.insert(key) {
+                                dropped.insert(i);
+                            }
+                        }
+                    } else if let Some(i) = idx {
+                        last_non_candidate = Some(i);
+                    }
+                }
+                dropped
+            } else {
+                HashSet::new()
+            };
+            let filtered_count = if (content_only && has_doc) || exclude_offscreen || compact {
+                elements_arr.retain(|elem| {
+                    let idx = elem.get("element_index").and_then(Value::as_u64);
+                    if idx.is_some_and(|i| compact_dropped_indices.contains(&i)) {
+                        return false;
+                    }
+                    let is_doc = idx.is_some_and(|i| doc_indices.contains(&i));
+                    if content_only && has_doc {
+                        let in_web = is_doc
+                            || idx.is_some_and(|i| web_indices.contains(&i))
+                            || elem
+                                .get("in_web_content")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
+                        if !in_web {
+                            return false;
+                        }
+                    }
+                    if exclude_offscreen && !is_doc {
+                        if let Some(i) = idx {
+                            if index_to_offscreen.contains_key(&i) {
+                                return false;
+                            }
+                        }
+                    }
+                    true
                 });
-                if content_only && has_doc {
+                if (content_only && has_doc) || compact {
                     if let Some(cap) = requested_max_elements {
                         elements_arr.truncate(cap);
                     }
@@ -1019,6 +1284,7 @@ pub(super) async fn execute_get_window_state(
                     &snap,
                     content_only,
                     exclude_offscreen,
+                    compact,
                     requested_max_elements,
                 );
                 sc.insert("tree_markdown".to_string(), json!(projected_md));
@@ -1089,6 +1355,7 @@ pub(super) async fn execute_get_window_state(
                             snap,
                             content_only,
                             exclude_offscreen,
+                            compact,
                             requested_max_elements,
                         )
                     } else {
@@ -1425,7 +1692,8 @@ mod tests {
             "      - [4] Pane [actions=[invoke]]\n",
             "        - [5] Button \"Delete\" actions=[invoke]",
         );
-        let out = annotate_and_project_markdown(md, &fixture_snapshot(&[]), false, false, None);
+        let out =
+            annotate_and_project_markdown(md, &fixture_snapshot(&[]), false, false, false, None);
         assert_eq!(
             out,
             concat!(
@@ -1455,7 +1723,8 @@ mod tests {
             "        - [5] Group [actions=[expand, invoke]]\n",
             "          - [6] Button \"Delete\" actions=[invoke]",
         );
-        let out = annotate_and_project_markdown(md, &fixture_snapshot(&[]), false, false, None);
+        let out =
+            annotate_and_project_markdown(md, &fixture_snapshot(&[]), false, false, false, None);
         assert!(
             out.lines()
                 .any(|line| line == "  - [4] Group \"Panel\" actions=[invoke]"),
@@ -1491,6 +1760,7 @@ mod tests {
             &fixture_snapshot(&[(3, OffscreenReason::BelowViewport)]),
             false,
             false,
+            false,
             None,
         );
         assert!(
@@ -1512,13 +1782,254 @@ mod tests {
         for i in 0..200u64 {
             md.push_str(&format!("  - [{}] Button \"Row {i}\"\n", i + 2));
         }
-        let out = annotate_and_project_markdown(&md, &fixture_snapshot(&[]), false, false, None);
+        let out =
+            annotate_and_project_markdown(&md, &fixture_snapshot(&[]), false, false, false, None);
         assert_eq!(tree_row_count(&out), 201);
         assert!(
             out.contains(
                 "[output_hint: 201 tree line(s) survived; pass content_only: true (browsers) and/or a smaller max_elements to shrink the read]"
             ),
             "{out}"
+        );
+    }
+
+    /// Snapshot carrying structured roles for the `compact` fixtures
+    /// (the projector reads the role from here first, line token second).
+    fn compact_fixture_snapshot() -> CachedSnapshot {
+        let mut elements = HashMap::new();
+        for (index, role) in [
+            (1u64, "Document"),
+            (2, "Group"),
+            (3, "StaticText"),
+            (4, "StaticText"),
+            (5, "Image"),
+            (6, "Button"),
+            (7, "Group"),
+            (8, "StaticText"),
+            (9, "Text"),
+            (10, "Link"),
+        ] {
+            elements.insert(
+                format!("s1:{index}"),
+                CachedElement {
+                    element_token: format!("s1:{index}"),
+                    element_index: Some(index),
+                    role: role.to_string(),
+                    label: None,
+                    frame: None,
+                    in_web_content: index != 1,
+                    is_password: false,
+                    offscreen: None,
+                },
+            );
+        }
+        CachedSnapshot {
+            snapshot_id: "s1".to_string(),
+            pid: Some(2),
+            window_id: Some(1),
+            window_bounds: Some(Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 800.0,
+                h: 600.0,
+            }),
+            document_frame: None,
+            doc_indices: HashSet::from([1u64]),
+            web_indices: (2..=10).collect(),
+            index_to_offscreen: HashMap::new(),
+            elements,
+        }
+    }
+
+    const COMPACT_MD: &str = concat!(
+        "- [1] Document \"Home\" [value=\"https://x.com/\" id=RootWebArea]\n",
+        "  - [2] Group \"tweet1\"\n",
+        "    - [3] StaticText \"first body\"\n",
+        "    - [4] StaticText \"second decorative\"\n",
+        "    - [5] Image \"avatar\"\n",
+        "    - [6] Button \"Like\" actions=[invoke]\n",
+        "  - [7] Group \"tweet2\"\n",
+        "    - [8] StaticText \"other tweet body\"\n",
+        "    - [9] Text \"trailing noise\"\n",
+        "    - [10] Link \"Home link\" actions=[invoke]",
+    );
+
+    #[test]
+    fn compact_keeps_interactive_and_first_body_per_container() {
+        let out = annotate_and_project_markdown(
+            COMPACT_MD,
+            &compact_fixture_snapshot(),
+            false,
+            false,
+            true,
+            None,
+        );
+        // Document + interactive rows + first body per container survive.
+        for kept in [
+            "[1] Document",
+            "[3] StaticText \"first body\"",
+            "[6] Button",
+            "[8] StaticText \"other tweet body\"",
+            "[10] Link",
+        ] {
+            assert!(out.contains(kept), "missing {kept}: {out}");
+        }
+        // Later actionless decorative rows in the same containers go.
+        for dropped in ["[4] StaticText", "[5] Image", "[9] Text"] {
+            assert!(!out.contains(dropped), "not dropped {dropped}: {out}");
+        }
+        assert!(out.contains("[compact: 3 rows dropped]"), "{out}");
+        // Indices are never renumbered.
+        assert!(out.contains("[6] Button \"Like\""), "{out}");
+        assert!(out.contains("[10] Link"), "{out}");
+        assert_eq!(tree_row_count(&out), 7);
+    }
+
+    #[test]
+    fn compact_off_keeps_every_row() {
+        let out = annotate_and_project_markdown(
+            COMPACT_MD,
+            &compact_fixture_snapshot(),
+            false,
+            false,
+            false,
+            None,
+        );
+        assert_eq!(tree_row_count(&out), 10);
+        assert!(!out.contains("[compact:"), "{out}");
+        for kept in ["[4] StaticText", "[5] Image", "[9] Text"] {
+            assert!(out.contains(kept), "{out}");
+        }
+    }
+
+    #[test]
+    fn compact_keeps_actionable_decorative_rows() {
+        // An actionable StaticText is not decorative traffic: it survives
+        // even as the second body row, while the actionless third drops.
+        // No structured roles here either — the line-token fallback and
+        // the `actions=[...]` parse carry this case.
+        let md = concat!(
+            "- [1] Document \"Home\" [value=\"https://x.com/\" id=RootWebArea]\n",
+            "  - [2] StaticText \"first body\"\n",
+            "  - [3] StaticText \"actionable\" actions=[invoke]\n",
+            "  - [4] StaticText \"later decorative\"",
+        );
+        let out =
+            annotate_and_project_markdown(md, &fixture_snapshot(&[]), false, false, true, None);
+        assert!(out.contains("[2] StaticText \"first body\""), "{out}");
+        assert!(
+            out.contains("[3] StaticText \"actionable\" actions=[invoke]"),
+            "{out}"
+        );
+        assert!(!out.contains("[4] StaticText"), "{out}");
+        assert!(out.contains("[compact: 1 rows dropped]"), "{out}");
+    }
+
+    struct RecordingDriver {
+        response: Value,
+        calls: Vec<(String, Value)>,
+    }
+
+    #[async_trait]
+    impl RawDriverInvoker for RecordingDriver {
+        async fn invoke_raw(&mut self, tool_name: &str, args: Value) -> Result<Value, String> {
+            self.calls.push((tool_name.to_string(), args));
+            Ok(self.response.clone())
+        }
+
+        fn check_takeover(&self, _tool_name: &str) -> Option<String> {
+            None
+        }
+    }
+
+    fn compact_window_state_payload() -> Value {
+        json!({
+            "content": [{ "type": "text", "text": COMPACT_MD }],
+            "structuredContent": {
+                "pid": 2,
+                "window_id": 1,
+                "snapshot_id": "s1",
+                "ui_tree_revision": 1797123428894416u64,
+                "window_bounds": { "x": 0, "y": 0, "w": 800, "h": 600 },
+                "tree_format": "both",
+                "tree_markdown": COMPACT_MD,
+                "elements": [
+                    { "element_index": 1, "element_token": "s1:1", "role": "Document", "label": "Home", "frame": { "x": 0, "y": 0, "w": 800, "h": 600 } },
+                    { "element_index": 2, "element_token": "s1:2", "role": "Group", "label": "tweet1", "parent_index": 1, "frame": { "x": 0, "y": 0, "w": 800, "h": 200 } },
+                    { "element_index": 3, "element_token": "s1:3", "role": "StaticText", "label": "first body", "parent_index": 2, "frame": { "x": 0, "y": 0, "w": 800, "h": 40 } },
+                    { "element_index": 4, "element_token": "s1:4", "role": "StaticText", "label": "second decorative", "parent_index": 2, "frame": { "x": 0, "y": 40, "w": 800, "h": 40 } },
+                    { "element_index": 5, "element_token": "s1:5", "role": "Image", "label": "avatar", "parent_index": 2, "frame": { "x": 0, "y": 80, "w": 40, "h": 40 } },
+                    { "element_index": 6, "element_token": "s1:6", "role": "Button", "label": "Like", "actions": ["invoke"], "parent_index": 2, "frame": { "x": 0, "y": 120, "w": 80, "h": 30 } },
+                    { "element_index": 7, "element_token": "s1:7", "role": "Group", "label": "tweet2", "parent_index": 1, "frame": { "x": 0, "y": 200, "w": 800, "h": 200 } },
+                    { "element_index": 8, "element_token": "s1:8", "role": "StaticText", "label": "other tweet body", "parent_index": 7, "frame": { "x": 0, "y": 200, "w": 800, "h": 40 } },
+                    { "element_index": 9, "element_token": "s1:9", "role": "Text", "label": "trailing noise", "parent_index": 7, "frame": { "x": 0, "y": 240, "w": 800, "h": 40 } },
+                    { "element_index": 10, "element_token": "s1:10", "role": "Link", "label": "Home link", "actions": ["invoke"], "parent_index": 7, "frame": { "x": 0, "y": 280, "w": 80, "h": 30 } }
+                ]
+            },
+            "isError": false
+        })
+    }
+
+    #[tokio::test]
+    async fn compact_is_stripped_boosted_and_prunes_structured_consistently() {
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
+        let mut driver = RecordingDriver {
+            response: compact_window_state_payload(),
+            calls: Vec::new(),
+        };
+        let res = execute_get_window_state(
+            &mut state,
+            &mut driver,
+            json!({ "pid": 2, "window_id": 1, "compact": true, "max_elements": 100 }),
+            false,
+        )
+        .await
+        .unwrap();
+
+        // Forwarded without the KumoBot-only flag, walk budget boosted.
+        let forwarded = &driver.calls[0].1;
+        assert!(forwarded.get("compact").is_none(), "{forwarded}");
+        assert_eq!(forwarded["max_elements"], 1500);
+        assert_eq!(forwarded["timeout_ms"], 5000);
+
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("[compact: 3 rows dropped]"), "{text}");
+        assert!(!text.contains("[4] StaticText"), "{text}");
+
+        // Structured elements drop the same rows; the surviving cap is
+        // the caller's original `max_elements` (100, so no truncation here).
+        let indices: Vec<u64> = res["structuredContent"]["elements"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["element_index"].as_u64())
+            .collect();
+        assert_eq!(indices, vec![1, 2, 3, 6, 7, 8, 10]);
+        assert_eq!(res["structuredContent"]["returned_element_count"], 7);
+
+        // Without `compact` the same payload passes through untouched.
+        let mut state2 = ComputerMiddlewareState::new_for_mock_tests();
+        let mut driver2 = RecordingDriver {
+            response: compact_window_state_payload(),
+            calls: Vec::new(),
+        };
+        let res2 = execute_get_window_state(
+            &mut state2,
+            &mut driver2,
+            json!({ "pid": 2, "window_id": 1 }),
+            false,
+        )
+        .await
+        .unwrap();
+        let text2 = res2["content"][0]["text"].as_str().unwrap();
+        assert!(text2.contains("[4] StaticText"), "{text2}");
+        assert!(!text2.contains("[compact:"), "{text2}");
+        assert_eq!(
+            res2["structuredContent"]["elements"]
+                .as_array()
+                .unwrap()
+                .len(),
+            10
         );
     }
 }

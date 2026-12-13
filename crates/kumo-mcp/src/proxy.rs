@@ -203,6 +203,14 @@ pub const TAKEOVER_FLAG_FILE: &str = "takeover.flag";
 /// whenever an external agent invokes a computer tool through `kumod computer-proxy`.
 pub const ACTIVITY_STAMP_FILE: &str = "activity.stamp";
 
+/// File name of the relay's step-caption stamp, written alongside
+/// [`ACTIVITY_STAMP_FILE`] under `<home>/computer/<bot_id>/` whenever an
+/// external agent captions a computer action through `kumod computer-proxy`.
+/// Format: line 1 unix ms, line 2 streaming (`0`/`1`), the rest (possibly
+/// multi-line) the caption text. An empty caption writes `streaming=0`
+/// with no text lines (finish).
+pub const CAPTION_STAMP_FILE: &str = "caption.stamp";
+
 /// Upper bound on takeover-flag age the relay still honours. The server
 /// writes the flag only at `take` (there is no heartbeat refresh), so a
 /// flag older than this is treated as orphaned by a crashed daemon —
@@ -222,7 +230,7 @@ const TAKEOVER_FLAG_MAX_FUTURE_SKEW_SECS: i64 = 300;
 /// above the `// Actions.` section). Pinned by tests at the boundary
 /// names so an allowlist edit that shifts the sections fails loudly here
 /// instead of silently misclassifying tools.
-const COMPUTER_READING_SECTION_LEN: usize = 16;
+const COMPUTER_READING_SECTION_LEN: usize = 17;
 
 /// Who holds computer control, as far as the relay can prove from the
 /// takeover flag file. `Unknown` covers every *present-but-unverifiable*
@@ -264,6 +272,11 @@ pub fn takeover_flag_path(home: &Path, bot_id: &str) -> PathBuf {
 /// The relay activity-stamp path for one bot under the daemon data home.
 pub fn activity_stamp_path(home: &Path, bot_id: &str) -> PathBuf {
     home.join("computer").join(bot_id).join(ACTIVITY_STAMP_FILE)
+}
+
+/// The relay caption-stamp path for one bot under the daemon data home.
+pub fn caption_stamp_path(home: &Path, bot_id: &str) -> PathBuf {
+    home.join("computer").join(bot_id).join(CAPTION_STAMP_FILE)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -351,6 +364,46 @@ pub fn clear_activity_stamp(home: &Path, bot_id: &str) {
     if safe_bot_segment(bot_id) {
         let _ = std::fs::remove_file(activity_stamp_path(home, bot_id));
     }
+}
+
+/// Write `<unix_ms>\n<streaming>\n<caption text>` via a temp rename so the
+/// daemon never reads a half-written caption stamp (same discipline as
+/// [`write_activity_stamp`]). An empty caption writes `streaming=0` with
+/// no text lines — the finish stamp that supersedes any earlier caption.
+pub fn write_caption_stamp(home: &Path, bot_id: &str, caption: &str) -> std::io::Result<()> {
+    write_caption_stamp_at(home, bot_id, now_unix_ms(), caption)
+}
+
+fn write_caption_stamp_at(
+    home: &Path,
+    bot_id: &str,
+    unix_ms: u64,
+    caption: &str,
+) -> std::io::Result<()> {
+    if !safe_bot_segment(bot_id) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "bot_id is not a safe path segment",
+        ));
+    }
+    let path = caption_stamp_path(home, bot_id);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let streaming = if caption.is_empty() { 0 } else { 1 };
+    let body = if caption.is_empty() {
+        format!("{unix_ms}\n{streaming}\n")
+    } else {
+        format!("{unix_ms}\n{streaming}\n{caption}\n")
+    };
+    let tmp = path.with_extension("stamp.tmp");
+    if std::fs::write(&tmp, &body).is_ok() {
+        if std::fs::rename(&tmp, &path).is_ok() {
+            return Ok(());
+        }
+        let _ = std::fs::remove_file(&tmp);
+    }
+    std::fs::write(&path, body)
 }
 
 fn now_unix_secs() -> i64 {
@@ -797,6 +850,14 @@ impl RawDriverInvoker for ProxyDriverInvoker<'_> {
     fn check_takeover(&self, tool_name: &str) -> Option<String> {
         holder_gate_refusal(self.server_id, tool_name, self.transport.holder_probe())
     }
+
+    fn note_caption(&self, caption: &str) {
+        if let (Some(home), Some(bot_id)) =
+            (&self.transport.holder_home, &self.transport.holder_bot_id)
+        {
+            let _ = write_caption_stamp(home, bot_id, caption);
+        }
+    }
 }
 
 /// Stateful handler for one proxy process: answers `initialize` itself,
@@ -1229,7 +1290,9 @@ mod tests {
                 "get_window_state",
                 "batch_actions",
                 "wait_for_change",
-                "scroll_into_view"
+                "scroll_into_view",
+                "wait_for_window",
+                "list_screens"
             ]
         );
         let gws = tools
@@ -1443,10 +1506,10 @@ mod tests {
     fn mutation_classification_derives_from_proto_allowlist_sections() {
         // Boundary pin: the Reading/Actions split index must keep pointing
         // at the proto sections (last Reading name, first Actions name).
-        assert_eq!(COMPUTER_TOOL_ALLOWLIST.len(), 37);
+        assert_eq!(COMPUTER_TOOL_ALLOWLIST.len(), 39);
         assert_eq!(
             COMPUTER_TOOL_ALLOWLIST[COMPUTER_READING_SECTION_LEN - 1],
-            "parse_visual_regions"
+            "clipboard_read"
         );
         assert_eq!(
             COMPUTER_TOOL_ALLOWLIST[COMPUTER_READING_SECTION_LEN],
@@ -1469,6 +1532,7 @@ mod tests {
             "launch_app",
             "kill_app",
             "set_window_frame",
+            "clipboard_write",
             // Synthetic Actions tool (proxy synthetic shortcut).
             "scroll_into_view",
         ] {
@@ -1789,6 +1853,65 @@ mod tests {
 
         clear_activity_stamp(&home, HOLDER_BOT);
         assert_eq!(read_activity_stamp(&home, HOLDER_BOT), None);
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn caption_stamp_format_streaming_and_finish() {
+        let home = holder_temp_home("caption");
+        let bot = "bot_captionstamp01";
+
+        // Streaming caption (multi-line kept verbatim after the meta lines).
+        write_caption_stamp_at(
+            &home,
+            bot,
+            1_700_000_000_900,
+            "Opening the app\nthen clicking Save",
+        )
+        .expect("write caption stamp");
+        let content =
+            std::fs::read_to_string(caption_stamp_path(&home, bot)).expect("caption stamp exists");
+        let mut lines = content.lines();
+        assert_eq!(lines.next(), Some("1700000000900"));
+        assert_eq!(lines.next(), Some("1"));
+        assert_eq!(lines.next(), Some("Opening the app"));
+        assert_eq!(lines.next(), Some("then clicking Save"));
+        assert_eq!(lines.next(), None);
+
+        // Empty caption = finish: `streaming=0`, no text lines, still
+        // overwrites the previous stamp atomically.
+        write_caption_stamp_at(&home, bot, 1_700_000_001_000, "").expect("write finish stamp");
+        let content =
+            std::fs::read_to_string(caption_stamp_path(&home, bot)).expect("finish stamp exists");
+        let mut lines = content.lines();
+        assert_eq!(lines.next(), Some("1700000001000"));
+        assert_eq!(lines.next(), Some("0"));
+        assert_eq!(lines.next(), None);
+
+        // The invoker writes through the handler-known home/bot pair.
+        let mut transport = ProxyTransport {
+            driver_config: None,
+            driver: None,
+            next_id: 1,
+            holder_home: Some(home.clone()),
+            holder_bot_id: Some(bot.to_string()),
+            last_target: None,
+        };
+        let invoker = ProxyDriverInvoker {
+            server_id: "computer-captionstamp",
+            transport: &mut transport,
+        };
+        invoker.note_caption("via invoker");
+        let content =
+            std::fs::read_to_string(caption_stamp_path(&home, bot)).expect("invoker stamp exists");
+        let mut lines = content.lines();
+        assert!(lines.next().is_some_and(|s| s.parse::<u64>().is_ok()));
+        assert_eq!(lines.next(), Some("1"));
+        assert_eq!(lines.next(), Some("via invoker"));
+
+        // An unsafe bot segment is refused like every other stamp write.
+        assert!(write_caption_stamp_at(&home, "../escape", 1, "x").is_err());
 
         let _ = std::fs::remove_dir_all(&home);
     }

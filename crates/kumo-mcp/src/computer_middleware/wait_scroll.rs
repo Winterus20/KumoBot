@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::actions::execute_scroll;
+use super::actions::{collect_observe_images, execute_scroll};
 use super::visibility::execute_get_window_state;
 use super::{
     is_error_result, result_text_joined, tool_error_payload, CachedElement, CachedSnapshot,
@@ -84,7 +84,13 @@ fn window_url_of(result: &Value) -> Option<String> {
     document_element_field(result, &["value", "url"])
 }
 
-fn read_args(state: &ComputerMiddlewareState, args: &Value, pid: u32, window_id: i64) -> Value {
+fn read_args(
+    state: &ComputerMiddlewareState,
+    args: &Value,
+    pid: u32,
+    window_id: i64,
+    include_screenshot: bool,
+) -> Value {
     let explicit_content_only = args.get("content_only").and_then(Value::as_bool);
     let prior_web = state
         .latest_snapshot_for_window(Some(pid), Some(window_id))
@@ -93,7 +99,7 @@ fn read_args(state: &ComputerMiddlewareState, args: &Value, pid: u32, window_id:
     let mut out = json!({
         "pid": pid,
         "window_id": window_id,
-        "include_screenshot": false,
+        "include_screenshot": include_screenshot,
     });
     if content_only {
         out["content_only"] = json!(true);
@@ -110,6 +116,7 @@ async fn internal_read(
     orig_args: &Value,
     pid: u32,
     window_id: i64,
+    include_screenshot: bool,
     strip_injected_elements: bool,
 ) -> Result<Value, String> {
     // Holder gate before *every* internal read. These polls/observer
@@ -130,7 +137,7 @@ async fn internal_read(
             })),
         ));
     }
-    let args = read_args(state, orig_args, pid, window_id);
+    let args = read_args(state, orig_args, pid, window_id, include_screenshot);
     execute_get_window_state(state, invoker, args, strip_injected_elements).await
 }
 
@@ -220,6 +227,7 @@ pub(super) async fn execute_wait_for_change(
         &args,
         pid,
         window_id,
+        false,
         strip_injected_elements,
     )
     .await?;
@@ -252,6 +260,7 @@ pub(super) async fn execute_wait_for_change(
                 &args,
                 pid,
                 window_id,
+                false,
                 strip_injected_elements,
             )
             .await?;
@@ -343,6 +352,208 @@ pub(super) async fn execute_wait_for_change(
             .unwrap_or_default(),
         identity_note,
     );
+    Ok(json!({
+        "content": [{ "type": "text", "text": text }],
+        "structuredContent": structured,
+        "isError": false,
+    }))
+}
+
+/// One `list_windows` entry reduced to the fields `wait_for_window`
+/// matches and reports. Key aliases mirror `find_window_in_list_windows`
+/// in `actions.rs`; absent fields stay honest `None`.
+struct WindowEntry {
+    pid: Option<u32>,
+    window_id: Option<i64>,
+    title: Option<String>,
+    class_name: Option<String>,
+}
+
+fn window_id_value(value: Option<&Value>) -> Option<i64> {
+    value.and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_u64().map(|n| n as i64))
+            .filter(|&id| id != 0)
+    })
+}
+
+fn window_entry_of(w: &Value) -> WindowEntry {
+    let pick_str =
+        |keys: &[&str]| -> Option<String> { keys.iter().find_map(|key| non_empty_str(w.get(key))) };
+    WindowEntry {
+        pid: w
+            .get("pid")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok()),
+        window_id: window_id_value(
+            w.get("window_id")
+                .or_else(|| w.get("windowId"))
+                .or_else(|| w.get("hwnd"))
+                .or_else(|| w.get("hwmd")),
+        ),
+        title: pick_str(&["title", "window_title", "window_name"]),
+        class_name: pick_str(&["class_name", "className", "window_class", "class"]),
+    }
+}
+
+fn windows_of(result: &Value) -> Vec<&Value> {
+    let sc = result.get("structuredContent");
+    let windows = sc
+        .and_then(|s| {
+            s.get("windows")
+                .or_else(|| s.get("state").and_then(|state| state.get("windows")))
+        })
+        .or_else(|| result.get("windows"))
+        .and_then(Value::as_array);
+    windows.map(|arr| arr.iter().collect()).unwrap_or_default()
+}
+
+/// Poll the light `list_windows` read until a window matches every
+/// supplied filter (`pid` + `window_id` equality, `title_contains`
+/// substring, `class_name` exact — all ANDed); timeout is a normal
+/// `found: false` result. No baseline/cache: every match returns
+/// immediately.
+#[allow(dead_code)] // dispatch wiring lives in a sibling arm; removed there
+pub(super) async fn execute_wait_for_window(
+    state: &mut ComputerMiddlewareState,
+    invoker: &mut dyn RawDriverInvoker,
+    args: Value,
+    strip_injected_elements: bool,
+) -> Result<Value, String> {
+    // `list_windows` carries no snapshot/elements, so neither the
+    // middleware state nor the strip flag affects the poll.
+    let _ = (state, strip_injected_elements);
+    let timeout_ms = clamp_u64_arg(&args, "timeout_ms", 5000, 0, 30000);
+    // 250ms floor (same churn rationale as `wait_for_change`): each
+    // poll is a driver window enumeration.
+    let poll_ms = clamp_u64_arg(&args, "poll_ms", 500, 250, 2000);
+    let pid_filter = args
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    let window_id_filter = window_id_value(
+        args.get("window_id")
+            .or_else(|| args.get("windowId"))
+            .or_else(|| args.get("hwnd")),
+    );
+    let title_contains = args
+        .get("title_contains")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_ascii_lowercase());
+    let class_filter = args
+        .get("class_name")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let matches_filters = |entry: &WindowEntry| -> bool {
+        if let Some(pid) = pid_filter {
+            if entry.pid != Some(pid) {
+                return false;
+            }
+        }
+        if let Some(window_id) = window_id_filter {
+            if entry.window_id != Some(window_id) {
+                return false;
+            }
+        }
+        if let Some(needle) = title_contains.as_deref() {
+            match entry.title.as_deref() {
+                Some(title) if title.to_ascii_lowercase().contains(needle) => {}
+                _ => return false,
+            }
+        }
+        if let Some(class_name) = class_filter.as_deref() {
+            match entry.class_name.as_deref() {
+                Some(found) if found.trim() == class_name => {}
+                _ => return false,
+            }
+        }
+        true
+    };
+
+    let started = Instant::now();
+    let mut found: Vec<WindowEntry>;
+    loop {
+        // Holder gate before *every* poll, same pattern as
+        // `internal_read`: a native read must not execute while the
+        // user holds control.
+        if let Some(refusal) = invoker.check_takeover("list_windows") {
+            return Ok(tool_error_payload(
+                refusal,
+                Some(json!({
+                    "status": "refused",
+                    "error_code": "takeover",
+                    "tool": "list_windows",
+                    "found": false,
+                    "matches": [],
+                })),
+            ));
+        }
+        let res = invoker.invoke_raw("list_windows", json!({})).await?;
+        if is_error_result(&res) {
+            return Ok(res);
+        }
+        found = windows_of(&res)
+            .into_iter()
+            .map(window_entry_of)
+            .filter(|entry| matches_filters(entry))
+            .collect();
+        if !found.is_empty() {
+            break;
+        }
+        let elapsed = elapsed_ms(started);
+        if elapsed >= timeout_ms {
+            break;
+        }
+        let wait = poll_ms.min(timeout_ms - elapsed);
+        tokio::time::sleep(Duration::from_millis(wait)).await;
+    }
+
+    let waited_ms = elapsed_ms(started);
+    let matches: Vec<Value> = found
+        .iter()
+        .map(|entry| {
+            json!({
+                "pid": entry.pid,
+                "window_id": entry.window_id,
+                "title": entry.title,
+                "class_name": entry.class_name,
+            })
+        })
+        .collect();
+    let first = found.first();
+    let structured = json!({
+        "found": !found.is_empty(),
+        "pid": first.and_then(|e| e.pid).or(pid_filter),
+        "window_id": first.and_then(|e| e.window_id).or(window_id_filter),
+        "title": first.and_then(|e| e.title.clone()),
+        "class_name": first.and_then(|e| e.class_name.clone()),
+        "matches": matches,
+        "waited_ms": waited_ms,
+        "timeout_ms": timeout_ms,
+        "poll_ms": poll_ms,
+    });
+    let text = if let Some(entry) = first {
+        format!(
+            "wait_for_window: found pid={:?} window_id={:?} title \"{}\" class_name \"{}\" after {}ms (timeout {}ms, matches={})",
+            entry.pid,
+            entry.window_id,
+            entry.title.as_deref().unwrap_or_default(),
+            entry.class_name.as_deref().unwrap_or_default(),
+            waited_ms,
+            timeout_ms,
+            found.len(),
+        )
+    } else {
+        format!(
+            "wait_for_window: not found after {}ms (timeout {}ms, matches=0)",
+            waited_ms, timeout_ms,
+        )
+    };
     Ok(json!({
         "content": [{ "type": "text", "text": text }],
         "structuredContent": structured,
@@ -444,6 +655,21 @@ fn latest_snapshot_cloned(
         .cloned()
 }
 
+/// The single screenshot block (if any) to ride along with a
+/// `scroll_into_view` result: reuses the `batch_actions`
+/// `observe_after` collector (at most one image block within the
+/// base64 size cap) so the result payload stays bounded.
+fn final_screenshot_images(result: &Value, want_screenshot: bool) -> Vec<Value> {
+    if !want_screenshot {
+        return Vec::new();
+    }
+    result
+        .get("content")
+        .and_then(Value::as_array)
+        .map(|content| collect_observe_images(content))
+        .unwrap_or_default()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn scroll_structured(
     found: bool,
@@ -456,6 +682,7 @@ fn scroll_structured(
     window_id: i64,
     latest: Option<&Value>,
     ambiguous: bool,
+    has_screenshot: bool,
 ) -> Value {
     let mut structured = json!({
         "found": found,
@@ -467,6 +694,7 @@ fn scroll_structured(
         "direction": direction,
         "pid": pid,
         "window_id": window_id,
+        "has_screenshot": has_screenshot,
     });
     if let Some(rev) = latest.and_then(revision_of) {
         structured["ui_tree_revision"] = json!(rev);
@@ -494,6 +722,7 @@ pub(super) async fn execute_scroll_into_view(
                 "status": "refused",
                 "error_code": "missing_element_token",
                 "found": false,
+                "has_screenshot": false,
                 "scrolled": 0,
                 "still_offscreen": false,
             })),
@@ -501,6 +730,13 @@ pub(super) async fn execute_scroll_into_view(
     };
     let token = token.to_string();
     let max_scrolls = clamp_u64_arg(&args, "max_scrolls", 6, 1, 20) as usize;
+    // Final-read screenshot: absent flag defaults to requesting one on
+    // the final read only (loop reads stay screenshot-free);
+    // `include_screenshot: false` in args disables it entirely.
+    let want_screenshot = args
+        .get("include_screenshot")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
 
     let Some((snap, elem)) = state
         .element_for_token(&token)
@@ -515,6 +751,7 @@ pub(super) async fn execute_scroll_into_view(
                 "error_code": "element_token_not_found",
                 "element_token": token,
                 "found": false,
+                "has_screenshot": false,
                 "new_element_token": null,
                 "scrolled": 0,
                 "still_offscreen": false,
@@ -531,6 +768,7 @@ pub(super) async fn execute_scroll_into_view(
                 "error_code": "element_window_unknown",
                 "element_token": token,
                 "found": false,
+                "has_screenshot": false,
                 "new_element_token": null,
                 "scrolled": 0,
                 "still_offscreen": false,
@@ -540,13 +778,15 @@ pub(super) async fn execute_scroll_into_view(
 
     if elem.offscreen.is_none() {
         // Already visible: no scroll at all, one fresh read for the tree
-        // text and the current token.
+        // text and the current token. This read is the final read, so
+        // it carries the screenshot request (`want_screenshot`).
         let read = internal_read(
             state,
             invoker,
             &args,
             pid,
             window_id,
+            want_screenshot,
             strip_injected_elements,
         )
         .await?;
@@ -555,6 +795,7 @@ pub(super) async fn execute_scroll_into_view(
         }
         let after = latest_snapshot_cloned(state, pid, window_id);
         let (matched, ambiguous) = matched_cloned(after.as_ref(), &elem);
+        let images = final_screenshot_images(&read, want_screenshot);
         let structured = scroll_structured(
             matched.is_some(),
             matched.as_ref().map(|m| m.element_token.as_str()),
@@ -566,6 +807,7 @@ pub(super) async fn execute_scroll_into_view(
             window_id,
             Some(&read),
             ambiguous,
+            !images.is_empty(),
         );
         let text = format!(
             "scroll_into_view: already_visible (element_token={}{})\n\n{}",
@@ -582,8 +824,10 @@ pub(super) async fn execute_scroll_into_view(
             },
             result_text_joined(&read),
         );
+        let mut content = vec![json!({ "type": "text", "text": text })];
+        content.extend(images);
         return Ok(json!({
-            "content": [{ "type": "text", "text": text }],
+            "content": content,
             "structuredContent": structured,
             "isError": false,
         }));
@@ -592,12 +836,15 @@ pub(super) async fn execute_scroll_into_view(
     let reason = elem.offscreen.expect("offscreen checked above");
     let Some(mut direction) = reason.suggested_scroll().map(str::to_string) else {
         // Zero-size / outside-window: scrolling cannot fix this honestly.
+        // This read is the final read, so it carries the screenshot
+        // request (`want_screenshot`), same rule as already-visible.
         let read = internal_read(
             state,
             invoker,
             &args,
             pid,
             window_id,
+            want_screenshot,
             strip_injected_elements,
         )
         .await?;
@@ -606,6 +853,7 @@ pub(super) async fn execute_scroll_into_view(
         }
         let after = latest_snapshot_cloned(state, pid, window_id);
         let (matched, ambiguous) = matched_cloned(after.as_ref(), &elem);
+        let images = final_screenshot_images(&read, want_screenshot);
         let structured = scroll_structured(
             matched.is_some(),
             matched.as_ref().map(|m| m.element_token.as_str()),
@@ -617,6 +865,7 @@ pub(super) async fn execute_scroll_into_view(
             window_id,
             Some(&read),
             ambiguous,
+            !images.is_empty(),
         );
         let text = format!(
             "scroll_into_view: cannot scroll into view ({}); re-read and pick another target{}\n\n{}",
@@ -628,8 +877,10 @@ pub(super) async fn execute_scroll_into_view(
             },
             result_text_joined(&read),
         );
+        let mut content = vec![json!({ "type": "text", "text": text })];
+        content.extend(images);
         return Ok(json!({
-            "content": [{ "type": "text", "text": text }],
+            "content": content,
             "structuredContent": structured,
             "isError": false,
         }));
@@ -675,12 +926,16 @@ pub(super) async fn execute_scroll_into_view(
         remaining -= chunk;
         rounds_left -= 1;
 
+        // Loop reads only drive rematching, so they stay
+        // screenshot-free; the single screenshot rides on the final
+        // read after the loop (below).
         let read = internal_read(
             state,
             invoker,
             &args,
             pid,
             window_id,
+            false,
             strip_injected_elements,
         )
         .await?;
@@ -719,6 +974,36 @@ pub(super) async fn execute_scroll_into_view(
         }
     }
 
+    // Final read: the only screenshot-requesting read on the loop
+    // path. It also re-resolves the match against the freshest tree,
+    // so the reported token/revision and the attached image describe
+    // the same state the caller acts on next. Skipped entirely when
+    // the caller opted out (`include_screenshot: false`).
+    if want_screenshot {
+        let read = internal_read(
+            state,
+            invoker,
+            &args,
+            pid,
+            window_id,
+            true,
+            strip_injected_elements,
+        )
+        .await?;
+        if is_error_result(&read) {
+            return Ok(read);
+        }
+        let after = latest_snapshot_cloned(state, pid, window_id);
+        let (matched, ambiguous) = matched_cloned(after.as_ref(), &sought);
+        latest = Some(read);
+        matched_final = matched;
+        ambiguous_final = ambiguous;
+    }
+    let images = latest
+        .as_ref()
+        .map(|read| final_screenshot_images(read, want_screenshot))
+        .unwrap_or_default();
+
     let still_offscreen = matched_final
         .as_ref()
         .is_some_and(|m| m.offscreen.is_some());
@@ -733,6 +1018,7 @@ pub(super) async fn execute_scroll_into_view(
         window_id,
         latest.as_ref(),
         ambiguous_final,
+        !images.is_empty(),
     );
     let latest_text = latest.as_ref().map(result_text_joined).unwrap_or_default();
     let text = format!(
@@ -752,8 +1038,10 @@ pub(super) async fn execute_scroll_into_view(
         },
         latest_text,
     );
+    let mut content = vec![json!({ "type": "text", "text": text })];
+    content.extend(images);
     Ok(json!({
-        "content": [{ "type": "text", "text": text }],
+        "content": content,
         "structuredContent": structured,
         "isError": false,
     }))
@@ -926,6 +1214,33 @@ mod tests {
         }))
     }
 
+    /// Append a screenshot image block to a window payload, as a
+    /// driver read with `include_screenshot: true` would return one.
+    fn with_screenshot_image(mut payload: Value, data: &str) -> Value {
+        payload["content"]
+            .as_array_mut()
+            .expect("payload content array")
+            .push(json!({ "type": "image", "data": data, "mimeType": "image/png" }));
+        payload
+    }
+
+    fn window_entry_json(pid: u32, window_id: i64, title: &str, class_name: &str) -> Value {
+        json!({
+            "pid": pid,
+            "window_id": window_id,
+            "title": title,
+            "class_name": class_name,
+        })
+    }
+
+    fn list_windows_payload(windows: Vec<Value>) -> Result<Value, String> {
+        Ok(json!({
+            "content": [{ "type": "text", "text": "windows listed" }],
+            "structuredContent": { "windows": windows },
+            "isError": false
+        }))
+    }
+
     #[tokio::test]
     async fn wait_for_change_returns_early_on_revision_change() {
         let mut state = ComputerMiddlewareState::new_for_mock_tests();
@@ -1090,6 +1405,8 @@ mod tests {
             ok_text("scrolled 1"),
             ok_text("scrolled 2"),
             Ok(win_payload(2222222222222222, "b2", "T", 300.0)),
+            // Final screenshot read after the loop (freshest tree wins).
+            Ok(win_payload(3333333333333333, "b3", "T", 300.0)),
         ]);
         let _ = execute_computer_tool(
             &mut state,
@@ -1111,15 +1428,26 @@ mod tests {
         .unwrap();
         assert_eq!(res["isError"], false);
         assert_eq!(res["structuredContent"]["found"], true);
-        assert_eq!(res["structuredContent"]["new_element_token"], "b2:100");
+        assert_eq!(res["structuredContent"]["new_element_token"], "b3:100");
         assert_eq!(res["structuredContent"]["still_offscreen"], false);
-        // Round 1 chunk = ceil(6/3) = 2 repetitions, then one read.
+        // Round 1 chunk = ceil(6/3) = 2 repetitions, then one
+        // screenshot-free loop read plus the final screenshot read.
         assert_eq!(res["structuredContent"]["scrolled"], 2);
+        // The fixture final payload carries no image block, so the
+        // honest flag is false even though a screenshot was requested.
+        assert_eq!(res["structuredContent"]["has_screenshot"], false);
         let calls = driver.calls();
-        assert_eq!(calls.len(), 4, "seed + 2 scrolls + 1 read: {calls:?}");
+        assert_eq!(
+            calls.len(),
+            5,
+            "seed + 2 scrolls + loop read + final read: {calls:?}"
+        );
         assert_eq!(calls[1].0, "scroll");
         assert_eq!(calls[2].0, "scroll");
         assert_eq!(calls[3].0, "get_window_state");
+        assert_eq!(calls[3].1["include_screenshot"], false);
+        assert_eq!(calls[4].0, "get_window_state");
+        assert_eq!(calls[4].1["include_screenshot"], true);
         for (_, args) in &calls[1..3] {
             assert_eq!(args["direction"], "down");
             assert_eq!(args["amount"], 5);
@@ -1170,6 +1498,8 @@ mod tests {
             ok_text("scrolled 1"),
             ok_text("scrolled 2"),
             Ok(win_payload(2222222222222222, "a2", "T", 300.0)),
+            // Final screenshot read inside `scroll_into_view`.
+            Ok(win_payload(3333333333333333, "a3", "T", 300.0)),
             ok_text("clicked after scroll"),
         ]);
         let _ = execute_computer_tool(
@@ -1202,13 +1532,14 @@ mod tests {
                 "scroll",
                 "scroll",
                 "get_window_state",
+                "get_window_state",
                 "click"
             ],
             "{names:?}"
         );
-        let click_args = &calls[4].1;
-        assert_eq!(click_args["element_token"], "a2:100");
-        assert_eq!(click_args["ui_tree_revision"], 2222222222222222u64);
+        let click_args = &calls[5].1;
+        assert_eq!(click_args["element_token"], "a3:100");
+        assert_eq!(click_args["ui_tree_revision"], 3333333333333333u64);
         assert!(click_args.get("auto_scroll").is_none());
     }
 
@@ -1232,6 +1563,13 @@ mod tests {
                 2222222222222222,
                 "d2",
                 &[(101, 300.0), (102, 340.0)],
+            )),
+            // Final screenshot read: still two indistinguishable
+            // "Delete" buttons, so the rematch stays ambiguous.
+            Ok(dup_delete_payload(
+                3333333333333333,
+                "d3",
+                &[(103, 300.0), (104, 340.0)],
             )),
         ]);
         let _ = execute_computer_tool(
@@ -1266,7 +1604,13 @@ mod tests {
         let names: Vec<String> = driver.calls().iter().map(|(n, _)| n.clone()).collect();
         assert_eq!(
             names,
-            vec!["get_window_state", "scroll", "scroll", "get_window_state"],
+            vec![
+                "get_window_state",
+                "scroll",
+                "scroll",
+                "get_window_state",
+                "get_window_state"
+            ],
             "no click may be issued under ambiguity: {names:?}"
         );
     }
@@ -1305,9 +1649,10 @@ mod tests {
 
     #[tokio::test]
     async fn auto_scroll_holder_flip_before_final_click_blocks_click() {
-        // Seed read + 2 scrolls + fresh read execute under bot control
-        // (4 calls); the holder flips afterwards, so the pre-click
-        // gate must refuse and no click may be issued.
+        // Seed read + 2 scrolls + loop read execute under bot control
+        // (4 calls); the holder flips afterwards, so the final-read
+        // gate inside `scroll_into_view` refuses and no click (nor
+        // any further driver read) may be issued.
         let mut state = ComputerMiddlewareState::new_for_mock_tests();
         let mut driver = SeqDriver::with_responses(vec![
             Ok(win_payload(1111111111111111, "a1", "T", 1150.0)),
@@ -1386,5 +1731,241 @@ mod tests {
             "seed + first read (already changed, immediate return): {:?}",
             driver.calls()
         );
+    }
+
+    #[tokio::test]
+    async fn wait_for_window_finds_on_second_poll_with_all_filters_anded() {
+        // First poll carries only decoys: title matches but pid/class
+        // differ, and pid+class match but the title does not — every
+        // filter is ANDed, so neither may satisfy the wait.
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
+        let mut driver = SeqDriver::with_responses(vec![
+            list_windows_payload(vec![
+                window_entry_json(9999, 111, "My Document - Notepad", "OtherClass"),
+                window_entry_json(7700, 222, "Settings", "Notepad"),
+            ]),
+            list_windows_payload(vec![
+                window_entry_json(7700, 333, "My Document - Notepad", "Notepad"),
+                window_entry_json(7700, 444, "Another Document", "Notepad"),
+            ]),
+        ]);
+        let res = execute_wait_for_window(
+            &mut state,
+            &mut driver,
+            json!({
+                "title_contains": "document",
+                "class_name": "Notepad",
+                "pid": 7700,
+                "timeout_ms": 5000,
+                "poll_ms": 250,
+            }),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["isError"], false);
+        assert_eq!(res["structuredContent"]["found"], true);
+        assert_eq!(res["structuredContent"]["pid"], 7700);
+        assert_eq!(res["structuredContent"]["window_id"], 333);
+        assert_eq!(res["structuredContent"]["title"], "My Document - Notepad");
+        assert_eq!(res["structuredContent"]["class_name"], "Notepad");
+        let matches = res["structuredContent"]["matches"].as_array().unwrap();
+        assert_eq!(matches.len(), 2, "both entries of the matching poll");
+        assert_eq!(matches[1]["window_id"], 444);
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("wait_for_window: found"), "{text}");
+        let calls = driver.calls();
+        assert_eq!(calls.len(), 2, "first poll + one repoll: {calls:?}");
+        assert!(calls.iter().all(|(name, _)| name == "list_windows"));
+    }
+
+    #[tokio::test]
+    async fn wait_for_window_timeout_returns_found_false_not_error() {
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
+        let mut driver = SeqDriver::with_responses(vec![
+            list_windows_payload(vec![window_entry_json(1, 10, "Other", "OtherClass")]),
+            list_windows_payload(vec![]),
+            list_windows_payload(vec![]),
+            list_windows_payload(vec![]),
+        ]);
+        let res = execute_wait_for_window(
+            &mut state,
+            &mut driver,
+            json!({ "title_contains": "never", "timeout_ms": 700, "poll_ms": 250 }),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["isError"], false, "timeout is a normal result");
+        assert_eq!(res["structuredContent"]["found"], false);
+        assert_eq!(
+            res["structuredContent"]["matches"],
+            json!([]),
+            "no matches on timeout"
+        );
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("not found"), "{text}");
+        let calls = driver.calls();
+        assert_eq!(calls.len(), 4, "polls at 0/250/500/700ms: {calls:?}");
+        assert!(calls.iter().all(|(name, _)| name == "list_windows"));
+    }
+
+    #[tokio::test]
+    async fn wait_for_window_holder_flip_mid_wait_refuses_and_stops() {
+        // First poll executes (call 1); the holder flips before the
+        // second poll, so the pre-poll gate must refuse and stop.
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
+        let mut driver = SeqDriver::with_responses(vec![
+            list_windows_payload(vec![]),
+            list_windows_payload(vec![window_entry_json(7700, 1, "Doc", "Notepad")]),
+        ]);
+        driver.takeover_on_call = Some(1);
+        let res = execute_wait_for_window(
+            &mut state,
+            &mut driver,
+            json!({ "timeout_ms": 5000, "poll_ms": 250 }),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["isError"], true);
+        assert_eq!(res["structuredContent"]["error_code"], "takeover");
+        assert_eq!(res["structuredContent"]["found"], false);
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("user took control"), "{text}");
+        assert_eq!(
+            driver.calls().len(),
+            1,
+            "only the first poll executed; the repoll was gated: {:?}",
+            driver.calls()
+        );
+    }
+
+    #[tokio::test]
+    async fn scroll_into_view_final_read_attaches_screenshot_image() {
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
+        let mut driver = SeqDriver::with_responses(vec![
+            Ok(win_payload(1111111111111111, "s1", "T", 1150.0)),
+            ok_text("scrolled 1"),
+            ok_text("scrolled 2"),
+            Ok(win_payload(2222222222222222, "s2", "T", 300.0)),
+            Ok(with_screenshot_image(
+                win_payload(3333333333333333, "s3", "T", 300.0),
+                "AAAAbase64",
+            )),
+        ]);
+        let _ = execute_computer_tool(
+            &mut state,
+            &mut driver,
+            "get_window_state",
+            json!({ "pid": 7700, "window_id": 132144 }),
+            false,
+        )
+        .await
+        .unwrap();
+        let res = execute_computer_tool(
+            &mut state,
+            &mut driver,
+            "scroll_into_view",
+            json!({ "element_token": "s1:100", "max_scrolls": 6 }),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["isError"], false);
+        assert_eq!(res["structuredContent"]["has_screenshot"], true);
+        assert_eq!(res["structuredContent"]["new_element_token"], "s3:100");
+        let content = res["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2, "text + exactly one image block");
+        assert_eq!(content[1]["type"], "image");
+        assert_eq!(content[1]["data"], "AAAAbase64");
+        let calls = driver.calls();
+        assert_eq!(calls.len(), 5, "seed + 2 scrolls + loop + final: {calls:?}");
+        // Only the final read requests a screenshot.
+        assert_eq!(calls[3].1["include_screenshot"], false);
+        assert_eq!(calls[4].1["include_screenshot"], true);
+    }
+
+    #[tokio::test]
+    async fn scroll_into_view_include_screenshot_false_skips_final_read() {
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
+        let mut driver = SeqDriver::with_responses(vec![
+            Ok(win_payload(1111111111111111, "n1", "T", 1150.0)),
+            ok_text("scrolled 1"),
+            ok_text("scrolled 2"),
+            Ok(win_payload(2222222222222222, "n2", "T", 300.0)),
+        ]);
+        let _ = execute_computer_tool(
+            &mut state,
+            &mut driver,
+            "get_window_state",
+            json!({ "pid": 7700, "window_id": 132144 }),
+            false,
+        )
+        .await
+        .unwrap();
+        let res = execute_computer_tool(
+            &mut state,
+            &mut driver,
+            "scroll_into_view",
+            json!({
+                "element_token": "n1:100",
+                "max_scrolls": 6,
+                "include_screenshot": false,
+            }),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["isError"], false);
+        assert_eq!(res["structuredContent"]["has_screenshot"], false);
+        assert_eq!(res["structuredContent"]["new_element_token"], "n2:100");
+        assert_eq!(res["content"].as_array().unwrap().len(), 1, "text only");
+        let calls = driver.calls();
+        assert_eq!(
+            calls.len(),
+            4,
+            "seed + 2 scrolls + loop read, no final read: {calls:?}"
+        );
+        assert_eq!(calls[3].1["include_screenshot"], false);
+    }
+
+    #[tokio::test]
+    async fn scroll_into_view_already_visible_final_read_has_screenshot() {
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
+        let mut driver = SeqDriver::with_responses(vec![
+            Ok(win_payload(1111111111111111, "v1", "T", 300.0)),
+            Ok(with_screenshot_image(
+                win_payload(2222222222222222, "v2", "T", 300.0),
+                "BBBBbase64",
+            )),
+        ]);
+        let _ = execute_computer_tool(
+            &mut state,
+            &mut driver,
+            "get_window_state",
+            json!({ "pid": 7700, "window_id": 132144 }),
+            false,
+        )
+        .await
+        .unwrap();
+        let res = execute_computer_tool(
+            &mut state,
+            &mut driver,
+            "scroll_into_view",
+            json!({ "element_token": "v1:100" }),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["isError"], false);
+        assert_eq!(res["structuredContent"]["already_visible"], true);
+        assert_eq!(res["structuredContent"]["has_screenshot"], true);
+        let content = res["content"].as_array().unwrap();
+        assert_eq!(content.len(), 2, "text + exactly one image block");
+        assert_eq!(content[1]["data"], "BBBBbase64");
+        let calls = driver.calls();
+        assert_eq!(calls.len(), 2, "seed + the single final read: {calls:?}");
+        assert_eq!(calls[1].1["include_screenshot"], true);
     }
 }

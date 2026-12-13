@@ -1001,6 +1001,39 @@ impl ComputerSessionManager {
         }
     }
 
+    /// Replace whatever narration a bot currently shows with one
+    /// batch-step caption (the overlay's step narration for a batch
+    /// of computer tool calls). Unlike [`Self::note_narration`] this
+    /// REPLACES the tail instead of appending: each caption is a
+    /// complete step description, so the previous caption must not
+    /// mix into it. The stored `turn_id` is deliberately left
+    /// untouched, so the next streamed delta still resets the tail
+    /// when its turn changes (see `note_narration`). An empty caption
+    /// falls back to [`Self::finish_narration`]: streaming stops and
+    /// the last text is kept.
+    pub fn note_caption(&self, bot_id: &str, caption: &str) {
+        if caption.is_empty() {
+            self.finish_narration(bot_id);
+            return;
+        }
+        let mut guard = self
+            .narrations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let record = guard
+            .entry(bot_id.to_string())
+            .or_insert_with(|| NarrationRecord {
+                text_tail: String::new(),
+                at_unix_ms: 0,
+                streaming: false,
+                turn_id: String::new(),
+            });
+        record.text_tail = caption.to_string();
+        trim_tail_to_chars(&mut record.text_tail, NARRATION_TAIL_MAX_CHARS);
+        record.streaming = true;
+        record.at_unix_ms = now_unix_ms();
+    }
+
     /// The bot's latest narration snapshot, if any text was ever
     /// recorded for it.
     pub fn narration_for(&self, bot_id: &str) -> Option<NarrationSnapshot> {
@@ -3795,6 +3828,57 @@ mod tests {
         drop(manager);
         drop(fixture);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn note_caption_replaces_tail_and_keeps_turn_id() {
+        let manager = ComputerSessionManager::new(None);
+        manager.note_narration("bot_1", "turn-1", "Hello ");
+        manager.note_narration("bot_1", "turn-1", "world");
+        let before = manager.narration_for("bot_1").expect("narration recorded");
+
+        // A caption REPLACES the streamed tail (never appends to it).
+        manager.note_caption("bot_1", "Clicking the Save button");
+        let snap = manager.narration_for("bot_1").expect("caption recorded");
+        assert_eq!(snap.text, "Clicking the Save button");
+        assert!(snap.streaming);
+        assert!(snap.at_unix_ms >= before.at_unix_ms);
+
+        // The stored turn_id is untouched, so the next delta of the
+        // SAME turn appends to the caption tail ...
+        manager.note_narration("bot_1", "turn-1", "!");
+        assert_eq!(
+            manager.narration_for("bot_1").expect("caption kept").text,
+            "Clicking the Save button!"
+        );
+        // ... while a delta of a NEW turn still resets it.
+        manager.note_narration("bot_1", "turn-2", "Next turn");
+        assert_eq!(
+            manager.narration_for("bot_1").expect("new turn").text,
+            "Next turn"
+        );
+    }
+
+    #[test]
+    fn note_caption_trims_to_last_400_chars_and_empty_finishes() {
+        let manager = ComputerSessionManager::new(None);
+        let long = "a".repeat(500) + "tail";
+        manager.note_caption("bot_1", &long);
+        let snap = manager.narration_for("bot_1").expect("caption recorded");
+        assert_eq!(snap.text.chars().count(), NARRATION_TAIL_MAX_CHARS);
+        assert!(snap.text.ends_with("tail"));
+        assert!(snap.streaming);
+
+        // Empty caption = finish_narration: streaming stops, text kept.
+        manager.note_caption("bot_1", "");
+        let snap = manager.narration_for("bot_1").expect("tail survives");
+        assert_eq!(snap.text.chars().count(), NARRATION_TAIL_MAX_CHARS);
+        assert!(!snap.streaming);
+
+        // Empty caption with no record creates nothing (finish_narration
+        // never fabricates a record).
+        manager.note_caption("bot_2", "");
+        assert!(manager.narration_for("bot_2").is_none());
     }
 
     #[test]

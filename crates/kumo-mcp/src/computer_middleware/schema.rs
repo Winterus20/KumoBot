@@ -5,9 +5,14 @@ use kumo_proto::McpToolInfo;
 use serde_json::{json, Value};
 
 use super::{
-    BATCH_ALLOWED_TOOLS, DEFAULT_BATCH_STEP_DELAY_MS, MAX_BATCH_STEPS, MAX_REPEAT_COUNT,
-    MAX_STEP_DELAY_MS,
+    BATCH_ALLOWED_TOOLS, CAPTION_ACTION_TOOLS, DEFAULT_BATCH_STEP_DELAY_MS, MAX_BATCH_STEPS,
+    MAX_REPEAT_COUNT, MAX_STEP_DELAY_MS,
 };
+
+/// Schema description for the KumoBot-only optional `caption` parameter
+/// (single action tools and batch steps share the wording).
+const CAPTION_PARAM_DESCRIPTION: &str =
+    "short label shown next to the agent cursor while this step runs";
 
 /// Augment a single `cua-driver` tool's `description` and `inputSchema` in place.
 pub fn augment_computer_tool_schema(
@@ -24,7 +29,16 @@ pub fn augment_computer_tool_schema(
     if let (true, Some(obj)) = (
         matches!(
             tool_name,
-            "get_window_state" | "scroll" | "click" | "double_click" | "right_click"
+            "get_window_state"
+                | "scroll"
+                | "click"
+                | "double_click"
+                | "right_click"
+                | "drag"
+                | "type_text"
+                | "press_key"
+                | "hotkey"
+                | "set_value"
         ),
         input_schema.as_object_mut(),
     ) {
@@ -48,6 +62,16 @@ pub fn augment_computer_tool_schema(
             });
         }
 
+        if CAPTION_ACTION_TOOLS.contains(&tool_name) {
+            props.insert(
+                "caption".to_string(),
+                json!({
+                    "type": "string",
+                    "description": CAPTION_PARAM_DESCRIPTION,
+                }),
+            );
+        }
+
         if tool_name == "get_window_state" {
             props.insert(
                 "content_only".to_string(),
@@ -65,7 +89,15 @@ pub fn augment_computer_tool_schema(
                     "description": "When true, omits web elements whose center lies outside the Document viewport (e.g. scrolled above the toolbar or below the fold)."
                 }),
             );
-            let extra = "KUMOBOT ENHANCEMENTS: `ui_tree_revision` is a small monotonic counter (1, 2, 3...). Pass `content_only: true` on browsers to skip toolbar/bookmarks chrome and read web content directly; offscreen web elements are tagged `[offscreen:above_toolbar]` / `[offscreen:below]` (pass `exclude_offscreen: true` to omit them). Output is compressed: empty structural wrapper rows (a `Group`/`Pane` with no label, value or own action) are dropped and their children re-indented in place, keeping every index and `[offscreen:…]` tag, and a large surviving tree gains an `[output_hint: …]` line pointing at `content_only: true` and a smaller `max_elements`.";
+            props.insert(
+                "compact".to_string(),
+                json!({
+                    "type": "boolean",
+                    "default": false,
+                    "description": "Drop non-interactive decorative rows (dataless StaticText/Text/Image) inside the document to fit more content per read; the first body text per container is kept. Walk budget is boosted like content_only."
+                }),
+            );
+            let extra = "KUMOBOT ENHANCEMENTS: `ui_tree_revision` is a small monotonic counter (1, 2, 3...). Pass `content_only: true` on browsers to skip toolbar/bookmarks chrome and read web content directly; offscreen web elements are tagged `[offscreen:above_toolbar]` / `[offscreen:below]` (pass `exclude_offscreen: true` to omit them); pass `compact: true` to additionally drop non-interactive decorative `StaticText`/`Text`/`Image` rows inside the document (the first body text per container is kept). Output is compressed: empty structural wrapper rows (a `Group`/`Pane` with no label, value or own action) are dropped and their children re-indented in place, keeping every index and `[offscreen:…]` tag, and a large surviving tree gains an `[output_hint: …]` line pointing at `content_only: true` and a smaller `max_elements`.";
             updated_desc = Some(match updated_desc {
                 Some(d) if !d.trim().is_empty() => format!("{d}\n\n{extra}"),
                 _ => extra.to_string(),
@@ -113,6 +145,24 @@ pub fn augment_computer_tool_schema(
                 }),
             );
             let extra = "KUMOBOT ENHANCEMENTS: `auto_scroll: true` scrolls an offscreen `element_token` target into view before clicking (click is skipped if the target still cannot be found on-screen).";
+            updated_desc = Some(match updated_desc {
+                Some(d) if !d.trim().is_empty() => format!("{d}\n\n{extra}"),
+                _ => extra.to_string(),
+            });
+        }
+    }
+
+    // `type_text` foreground retry is unconditional middleware behaviour
+    // (`invoke_with_foreground_recovery`), so it is advertised in prose
+    // only: no KumoBot-only parameter is added for the driver to receive.
+    // Handled outside the `properties` guard so a bare driver schema
+    // still gains the note.
+    if tool_name == "type_text" {
+        let extra = "KUMOBOT ENHANCEMENTS: KumoBot automatically retries once with foreground delivery if the background delivery is unavailable; no need to set delivery_mode:foreground yourself.";
+        let already = updated_desc
+            .as_deref()
+            .is_some_and(|d| d.contains("automatically retries once with foreground"));
+        if !already {
             updated_desc = Some(match updated_desc {
                 Some(d) if !d.trim().is_empty() => format!("{d}\n\n{extra}"),
                 _ => extra.to_string(),
@@ -170,6 +220,10 @@ pub fn synthetic_batch_actions_tool_json() -> Value {
                                 "minimum": 0,
                                 "maximum": MAX_STEP_DELAY_MS,
                                 "description": "Override pause in milliseconds after each repetition of this step."
+                            },
+                            "caption": {
+                                "type": "string",
+                                "description": CAPTION_PARAM_DESCRIPTION
                             }
                         }
                     }
@@ -221,8 +275,42 @@ pub fn synthetic_scroll_into_view_tool_json() -> Value {
             "properties": {
                 "element_token": { "type": "string", "description": "Element token from the last `get_window_state` read." },
                 "max_scrolls": { "type": "integer", "minimum": 1, "maximum": 20, "default": 6, "description": "Maximum total scroll repetitions across re-read rounds (1-20, default 6)." },
+                "include_screenshot": { "type": "boolean", "default": true, "description": "Attach a screenshot to the final internal read (default true) so zoom keeps working; set false for text-only." },
                 "session": { "type": "string", "description": "Optional session label passed through to scrolls/reads." }
             }
+        }
+    })
+}
+
+/// JSON tool definition for `wait_for_window` (proxy `tools/list`).
+pub fn synthetic_wait_for_window_tool_json() -> Value {
+    json!({
+        "name": "wait_for_window",
+        "description": "Wait for a window matching every supplied filter to appear (e.g. a newly opened window or popup), polling `list_windows` internally without taking a tree walk or screenshot. Returns early on the first round with a match; on timeout returns normally with `found: false` (not an error). Filters are ANDed: `pid` and `window_id` match exactly, `title_contains` is a case-insensitive substring of the window title, and `class_name` matches the window class exactly. Omit a filter to match any value for it; with no filters the first listed window matches immediately.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+                "title_contains": { "type": "string", "description": "Case-insensitive substring the window title must contain; omit to match any title." },
+                "class_name": { "type": "string", "description": "Exact window class name (e.g. `Chrome_WidgetWin_1`); omit to match any class." },
+                "pid": { "type": "integer", "description": "Target process ID; omit to match any process." },
+                "window_id": { "type": "integer", "description": "Target HWND; omit to match any window." },
+                "timeout_ms": { "type": "integer", "minimum": 0, "maximum": 30000, "default": 5000, "description": "Maximum wait in milliseconds (0-30000, default 5000)." },
+                "poll_ms": { "type": "integer", "minimum": 250, "maximum": 2000, "default": 500, "description": "Poll interval in milliseconds (250-2000, default 500). The 250ms floor exists because every poll is a driver window enumeration." }
+            }
+        }
+    })
+}
+
+/// JSON tool definition for `list_screens` (proxy `tools/list`).
+pub fn synthetic_list_screens_tool_json() -> Value {
+    json!({
+        "name": "list_screens",
+        "description": "List every monitor with its origin, size, work area, primary flag, DPI and scale factor (all coordinates in the virtual-screen pixel space shared by the monitors). Check this before coordinate clicking on mixed-DPI multi-monitor setups so each target is addressed on the correct screen at the correct scale.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {}
         }
     })
 }
@@ -246,6 +334,16 @@ pub fn synthetic_scroll_into_view_mcp_info(server_id: &str) -> McpToolInfo {
     synthetic_mcp_info(server_id, &synthetic_scroll_into_view_tool_json())
 }
 
+/// `McpToolInfo` counterpart of `wait_for_window` for `McpManager`.
+pub fn synthetic_wait_for_window_mcp_info(server_id: &str) -> McpToolInfo {
+    synthetic_mcp_info(server_id, &synthetic_wait_for_window_tool_json())
+}
+
+/// `McpToolInfo` counterpart of `list_screens` for `McpManager`.
+pub fn synthetic_list_screens_mcp_info(server_id: &str) -> McpToolInfo {
+    synthetic_mcp_info(server_id, &synthetic_list_screens_tool_json())
+}
+
 /// Augment a full MCP `tools/list` JSON-RPC response for a `computer-` server.
 pub fn augment_tools_list_response(response: &mut Value, server_id: &str) {
     if !server_id.starts_with("computer-") {
@@ -261,6 +359,8 @@ pub fn augment_tools_list_response(response: &mut Value, server_id: &str) {
     let mut has_batch = false;
     let mut has_wait = false;
     let mut has_scroll_into_view = false;
+    let mut has_wait_for_window = false;
+    let mut has_list_screens = false;
     for tool in tools.iter_mut() {
         let Some(name) = tool.get("name").and_then(Value::as_str).map(str::to_string) else {
             continue;
@@ -275,6 +375,14 @@ pub fn augment_tools_list_response(response: &mut Value, server_id: &str) {
         }
         if name == "scroll_into_view" {
             has_scroll_into_view = true;
+            continue;
+        }
+        if name == "wait_for_window" {
+            has_wait_for_window = true;
+            continue;
+        }
+        if name == "list_screens" {
+            has_list_screens = true;
             continue;
         }
         let existing_desc = tool
@@ -310,6 +418,12 @@ pub fn augment_tools_list_response(response: &mut Value, server_id: &str) {
     }
     if !has_scroll_into_view {
         tools.push(synthetic_scroll_into_view_tool_json());
+    }
+    if !has_wait_for_window {
+        tools.push(synthetic_wait_for_window_tool_json());
+    }
+    if !has_list_screens {
+        tools.push(synthetic_list_screens_tool_json());
     }
 }
 
@@ -439,5 +553,157 @@ mod tests {
         assert_eq!(schema["properties"]["content_only"]["type"], "boolean");
         assert_eq!(schema["properties"]["exclude_offscreen"]["type"], "boolean");
         assert_eq!(schema["properties"]["pid"]["type"], "integer");
+    }
+
+    #[test]
+    fn augment_get_window_state_adds_compact_default_false() {
+        let mut schema = json!({ "type": "object", "properties": {} });
+        augment_computer_tool_schema("get_window_state", Some("Walk"), &mut schema);
+        let prop = &schema["properties"]["compact"];
+        assert_eq!(prop["type"], "boolean");
+        assert_eq!(prop["default"], false);
+        assert!(
+            prop["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("first body text per container is kept")),
+            "{prop}"
+        );
+    }
+
+    #[test]
+    fn augment_type_text_notes_foreground_retry_without_new_parameter() {
+        // Bare schema (no `properties` object): the note must still land,
+        // and no driver-visible parameter may be invented for it.
+        let mut schema = json!({ "type": "object" });
+        let desc = augment_computer_tool_schema("type_text", Some("Type"), &mut schema)
+            .unwrap_or_default();
+        assert!(
+            desc.contains(
+                "automatically retries once with foreground delivery if the background delivery is unavailable"
+            ),
+            "{desc}"
+        );
+        assert!(
+            desc.contains("no need to set delivery_mode:foreground yourself"),
+            "{desc}"
+        );
+        assert!(schema.get("properties").is_none_or(|p| p
+            .as_object()
+            .is_some_and(|o| !o.contains_key("foreground_fallback"))));
+    }
+
+    #[test]
+    fn synthetic_wait_for_window_and_list_screens_schemas_pin_defaults() {
+        let wait = synthetic_wait_for_window_tool_json();
+        assert_eq!(wait["name"], "wait_for_window");
+        let props = &wait["inputSchema"]["properties"];
+        assert_eq!(props["title_contains"]["type"], "string");
+        assert_eq!(props["class_name"]["type"], "string");
+        assert_eq!(props["pid"]["type"], "integer");
+        assert_eq!(props["window_id"]["type"], "integer");
+        assert_eq!(props["timeout_ms"]["default"], 5000);
+        assert_eq!(props["timeout_ms"]["minimum"], 0);
+        assert_eq!(props["timeout_ms"]["maximum"], 30000);
+        assert_eq!(props["poll_ms"]["default"], 500);
+        assert_eq!(props["poll_ms"]["minimum"], 250);
+        assert_eq!(props["poll_ms"]["maximum"], 2000);
+        assert!(
+            wait["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("popup")),
+            "{wait}"
+        );
+
+        let screens = synthetic_list_screens_tool_json();
+        assert_eq!(screens["name"], "list_screens");
+        assert_eq!(screens["inputSchema"]["properties"], json!({}));
+        assert!(
+            screens["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("mixed-DPI")),
+            "{screens}"
+        );
+
+        let info = synthetic_wait_for_window_mcp_info("computer-x");
+        assert_eq!(info.name, "wait_for_window");
+        let info = synthetic_list_screens_mcp_info("computer-x");
+        assert_eq!(info.name, "list_screens");
+
+        // `scroll_into_view` captions the final read's screenshot by default.
+        let scroll = synthetic_scroll_into_view_tool_json();
+        let shot = &scroll["inputSchema"]["properties"]["include_screenshot"];
+        assert_eq!(shot["type"], "boolean");
+        assert_eq!(shot["default"], true);
+    }
+
+    #[test]
+    fn augment_tools_list_adds_wait_for_window_and_list_screens() {
+        let mut resp = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "tools": [{
+                "name": "get_window_state",
+                "description": "Walk",
+                "inputSchema": { "type": "object", "properties": {} }
+            }] }
+        });
+        augment_tools_list_response(&mut resp, "computer-ccddeeff");
+        let tools = resp["result"]["tools"].as_array().unwrap();
+        for name in [
+            "batch_actions",
+            "wait_for_change",
+            "scroll_into_view",
+            "wait_for_window",
+            "list_screens",
+        ] {
+            assert!(tools.iter().any(|t| t["name"] == name), "{name} missing");
+        }
+        let count_before = tools.len();
+        // Idempotent: a second pass must not duplicate the synthetics.
+        augment_tools_list_response(&mut resp, "computer-ccddeeff");
+        assert_eq!(
+            resp["result"]["tools"].as_array().unwrap().len(),
+            count_before
+        );
+    }
+
+    #[test]
+    fn batch_step_schema_advertises_caption() {
+        let def = synthetic_batch_actions_tool_json();
+        let step_caption =
+            &def["inputSchema"]["properties"]["steps"]["items"]["properties"]["caption"];
+        assert_eq!(step_caption["type"], "string");
+        assert!(
+            step_caption["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("agent cursor")),
+            "step caption description must say where it is shown: {step_caption}"
+        );
+    }
+
+    #[test]
+    fn augment_adds_caption_to_action_tools_only() {
+        // Every tool that really DOES something gains the optional
+        // `caption` (including on a bare driver schema); pure reads and
+        // cursor motion do not.
+        for tool in CAPTION_ACTION_TOOLS {
+            let mut schema = json!({ "type": "object" });
+            augment_computer_tool_schema(tool, Some("Act"), &mut schema);
+            assert_eq!(
+                schema["properties"]["caption"]["type"], "string",
+                "{tool} must advertise `caption`"
+            );
+        }
+        for tool in ["get_window_state", "get_desktop_state", "move_cursor"] {
+            let mut schema = json!({
+                "type": "object",
+                "properties": { "pid": { "type": "integer" } }
+            });
+            augment_computer_tool_schema(tool, Some("Read"), &mut schema);
+            assert!(
+                schema["properties"].get("caption").is_none(),
+                "{tool} must not advertise `caption`"
+            );
+        }
     }
 }

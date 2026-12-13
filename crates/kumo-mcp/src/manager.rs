@@ -24,7 +24,8 @@ use kumo_provider::{ChatToolDef, ExternalToolProvider};
 use super::client::{call_output_from_result, McpClient};
 use super::computer_middleware::{
     augment_computer_tool_schema, execute_computer_tool, synthetic_batch_actions_mcp_info,
-    synthetic_scroll_into_view_mcp_info, synthetic_wait_for_change_mcp_info,
+    synthetic_list_screens_mcp_info, synthetic_scroll_into_view_mcp_info,
+    synthetic_wait_for_change_mcp_info, synthetic_wait_for_window_mcp_info,
     ComputerMiddlewareState, RawDriverInvoker,
 };
 use super::{McpError, McpResult};
@@ -32,6 +33,12 @@ use super::{McpError, McpResult};
 /// Optional holder-check callback wired by `kumod` (`(bot_id, tool_name) -> Option<refusal>`)
 /// so native `batch_actions` / `scroll` repeat loops abort immediately on user takeover.
 pub type ComputerHolderGuard = Arc<dyn Fn(&str, &str) -> Option<String> + Send + Sync>;
+
+/// Optional step-caption sink wired by `kumod` (`(bot_id, caption) -> ()`)
+/// so native single/batch computer calls narrate beside the agent cursor.
+/// An empty caption finishes the narration (see
+/// [`RawDriverInvoker::note_caption`]).
+pub type ComputerCaptionSink = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const COMPUTER_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
@@ -101,7 +108,13 @@ impl McpRegistry {
                     .insert(fqn, (server_id.clone(), tool.name.clone()));
             }
             if server_id.starts_with("computer-") {
-                for synthetic in ["batch_actions", "wait_for_change", "scroll_into_view"] {
+                for synthetic in [
+                    "batch_actions",
+                    "wait_for_change",
+                    "scroll_into_view",
+                    "wait_for_window",
+                    "list_screens",
+                ] {
                     let fqn = format_mcp_tool_name(server_id, synthetic);
                     self.tool_index
                         .insert(fqn, (server_id.clone(), synthetic.to_string()));
@@ -119,6 +132,7 @@ pub struct McpManager {
     computer_middleware:
         Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<ComputerMiddlewareState>>>>>,
     computer_holder_guard: Arc<std::sync::RwLock<Option<ComputerHolderGuard>>>,
+    computer_caption_sink: Arc<std::sync::RwLock<Option<ComputerCaptionSink>>>,
 }
 
 impl std::fmt::Debug for McpManager {
@@ -146,6 +160,7 @@ impl McpManager {
             request_timeout,
             computer_middleware: Arc::new(std::sync::Mutex::new(HashMap::new())),
             computer_holder_guard: Arc::new(std::sync::RwLock::new(None)),
+            computer_caption_sink: Arc::new(std::sync::RwLock::new(None)),
         }
     }
 
@@ -154,6 +169,15 @@ impl McpManager {
     pub fn set_computer_holder_guard(&self, guard: ComputerHolderGuard) {
         if let Ok(mut slot) = self.computer_holder_guard.write() {
             *slot = Some(guard);
+        }
+    }
+
+    /// Wire an optional step-caption sink used by the computer middleware
+    /// (`(bot_id, caption) -> ()`); an empty caption finishes the
+    /// narration.
+    pub fn set_computer_caption_sink(&self, sink: ComputerCaptionSink) {
+        if let Ok(mut slot) = self.computer_caption_sink.write() {
+            *slot = Some(sink);
         }
     }
 
@@ -435,6 +459,8 @@ impl McpManager {
                     synthetic_batch_actions_mcp_info(server_id),
                     synthetic_wait_for_change_mcp_info(server_id),
                     synthetic_scroll_into_view_mcp_info(server_id),
+                    synthetic_wait_for_window_mcp_info(server_id),
+                    synthetic_list_screens_mcp_info(server_id),
                 ] {
                     let fqn = format_mcp_tool_name(server_id, &info.name);
                     let description = match &info.description {
@@ -619,10 +645,16 @@ impl McpManager {
                 .read()
                 .ok()
                 .and_then(|g| g.clone());
+            let caption_sink = self
+                .computer_caption_sink
+                .read()
+                .ok()
+                .and_then(|s| s.clone());
             let mut invoker = McpClientInvoker {
                 client: &client,
                 bot_id: bot_id.as_deref(),
                 holder_guard: holder_guard.as_ref(),
+                caption_sink: caption_sink.as_ref(),
                 last_error: None,
             };
             match execute_computer_tool(&mut mw, &mut invoker, &raw_name, args, false).await {
@@ -748,6 +780,7 @@ struct McpClientInvoker<'a> {
     client: &'a McpClient,
     bot_id: Option<&'a str>,
     holder_guard: Option<&'a ComputerHolderGuard>,
+    caption_sink: Option<&'a ComputerCaptionSink>,
     last_error: Option<McpError>,
 }
 
@@ -769,6 +802,13 @@ impl RawDriverInvoker for McpClientInvoker<'_> {
             return None;
         };
         guard(bot_id, tool_name)
+    }
+
+    fn note_caption(&self, caption: &str) {
+        let (Some(bot_id), Some(sink)) = (self.bot_id, self.caption_sink) else {
+            return;
+        };
+        sink(bot_id, caption);
     }
 }
 
@@ -1155,19 +1195,25 @@ rl.on("line", (line) => {
     }
 
     #[tokio::test]
-    async fn computer_server_advertises_all_three_synthetics() {
+    async fn computer_server_advertises_all_five_synthetics() {
         // The mock driver advertises 4 raw tools; a `computer-` server adds
-        // the three KumoBot synthetics to both the advertised defs and the
+        // the five KumoBot synthetics to both the advertised defs and the
         // routing index (4 raw + batch_actions + wait_for_change +
-        // scroll_into_view = 7 advertised defs).
+        // scroll_into_view + wait_for_window + list_screens = 9 defs).
         let manager = McpManager::with_timeout(std::time::Duration::from_secs(5));
         manager
             .add_or_update_server(node_mock("computer-ccddeeff"))
             .await;
 
         let defs = manager.list_tool_defs().await;
-        assert_eq!(defs.len(), 7);
-        for synthetic in ["batch_actions", "wait_for_change", "scroll_into_view"] {
+        assert_eq!(defs.len(), 9);
+        for synthetic in [
+            "batch_actions",
+            "wait_for_change",
+            "scroll_into_view",
+            "wait_for_window",
+            "list_screens",
+        ] {
             let fqn = format_mcp_tool_name("computer-ccddeeff", synthetic);
             assert!(
                 defs.iter().any(|def| def.name == fqn),
@@ -1175,7 +1221,13 @@ rl.on("line", (line) => {
             );
         }
         let reg = manager.inner.read().await;
-        for synthetic in ["batch_actions", "wait_for_change", "scroll_into_view"] {
+        for synthetic in [
+            "batch_actions",
+            "wait_for_change",
+            "scroll_into_view",
+            "wait_for_window",
+            "list_screens",
+        ] {
             let fqn = format_mcp_tool_name("computer-ccddeeff", synthetic);
             assert_eq!(
                 reg.tool_index.get(&fqn),
