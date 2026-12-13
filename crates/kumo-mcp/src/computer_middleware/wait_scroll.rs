@@ -104,6 +104,11 @@ fn read_args(
     if content_only {
         out["content_only"] = json!(true);
     }
+    // `max_elements` is deliberately NOT forwarded from the caller: these
+    // reads exist to rematch the scrolled-to element by role/index/label,
+    // and a capped tree can drop exactly that row (a refusal would then be
+    // a false negative). The cap belongs on the caller's own read, which is
+    // where the model sees the output.
     if let Some(sess) = args.get("session").cloned() {
         out["session"] = sess;
     }
@@ -1207,6 +1212,81 @@ mod tests {
         })
     }
 
+    /// Large-page fixture: the shape a `get_window_state(max_elements:
+    /// 400)` read of a big web page produces — one `Document` plus
+    /// `rows` filler `StaticText` rows and the two buttons the scroll
+    /// tests target. The filler keeps the cached tree big (400+
+    /// elements), so a screenshot-less scroll has to work against a
+    /// real-sized cache instead of a 3-element toy tree.
+    fn big_tree_payload(raw_rev: u64, snap: &str, target_y: f64, rows: usize) -> Value {
+        let mut md = format!(
+            "window_id=132144 pid=7700 elements={} snapshot_id={snap} ui_tree_revision={raw_rev}\n\n\
+            - Window \"Edge\"\n\
+              - [97] Document \"Big Page\" [value=\"https://x.com/\" id=RootWebArea]\n\
+                - [99] Button \"Visible Post\"\n\
+                - [100] Button \"Below Fold\"",
+            rows + 3
+        );
+        let mut elements = vec![
+            json!({
+                "element_index": 97,
+                "element_token": format!("{snap}:97"),
+                "role": "Document",
+                "label": "Big Page",
+                "value": "https://x.com/",
+                "frame": { "x": 0, "y": 143, "w": 1920, "h": 877 }
+            }),
+            json!({
+                "element_index": 99,
+                "element_token": format!("{snap}:99"),
+                "role": "Button",
+                "label": "Visible Post",
+                "in_web_content": true,
+                "parent_index": 97,
+                "frame": { "x": 400, "y": 300, "w": 120, "h": 40 }
+            }),
+            json!({
+                "element_index": 100,
+                "element_token": format!("{snap}:100"),
+                "role": "Button",
+                "label": "Below Fold",
+                "in_web_content": true,
+                "parent_index": 97,
+                "frame": { "x": 400, "y": target_y, "w": 120, "h": 40 }
+            }),
+        ];
+        for i in 0..rows {
+            let idx = 200 + i;
+            md.push_str(&format!(
+                "\n                - [{idx}] StaticText \"Row {idx}\""
+            ));
+            elements.push(json!({
+                "element_index": idx,
+                "element_token": format!("{snap}:{idx}"),
+                "role": "StaticText",
+                "label": format!("Row {idx}"),
+                "in_web_content": true,
+                "parent_index": 97,
+                "frame": { "x": 400, "y": 360.0 + (i as f64) * 2.0, "w": 120, "h": 18 }
+            }));
+        }
+        json!({
+            "content": [{ "type": "text", "text": md.clone() }],
+            "structuredContent": {
+                "pid": 7700,
+                "window_id": 132144,
+                "snapshot_id": snap,
+                "ui_tree_revision": raw_rev,
+                "title": "Big Page",
+                "window_bounds": { "x": 0, "y": 0, "w": 1920, "h": 1020 },
+                "tree_format": "both",
+                "tree_markdown": md,
+                "elements": elements
+            },
+            "isError": false
+        })
+    }
+
     fn ok_text(text: &str) -> Result<Value, String> {
         Ok(json!({
             "content": [{ "type": "text", "text": text }],
@@ -1967,5 +2047,129 @@ mod tests {
         let calls = driver.calls();
         assert_eq!(calls.len(), 2, "seed + the single final read: {calls:?}");
         assert_eq!(calls[1].1["include_screenshot"], true);
+    }
+
+    /// Live big-page path: read a ~400-element tree, then scroll with
+    /// `include_screenshot: false` (text-only). The scroll must still
+    /// work on the big cache, the fresh token must be the rematched one,
+    /// and `has_screenshot: false` must be honest — no image block, no
+    /// final read asking for a frame.
+    #[tokio::test]
+    async fn scroll_into_view_scrolls_with_screenshots_disabled() {
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
+        let mut driver = SeqDriver::with_responses(vec![
+            Ok(big_tree_payload(1111111111111111, "big1", 1150.0, 397)),
+            ok_text("scrolled 1"),
+            ok_text("scrolled 2"),
+            Ok(big_tree_payload(2222222222222222, "big2", 300.0, 397)),
+        ]);
+        let _ = execute_computer_tool(
+            &mut state,
+            &mut driver,
+            "get_window_state",
+            json!({ "pid": 7700, "window_id": 132144, "max_elements": 400 }),
+            false,
+        )
+        .await
+        .unwrap();
+        let res = execute_computer_tool(
+            &mut state,
+            &mut driver,
+            "scroll_into_view",
+            json!({
+                "element_token": "big1:100",
+                "max_scrolls": 6,
+                "include_screenshot": false,
+            }),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["isError"], false);
+        assert_eq!(res["structuredContent"]["found"], true);
+        assert_eq!(res["structuredContent"]["already_visible"], false);
+        assert_eq!(res["structuredContent"]["scrolled"], 2);
+        assert_eq!(res["structuredContent"]["still_offscreen"], false);
+        assert_eq!(res["structuredContent"]["new_element_token"], "big2:100");
+        assert_eq!(
+            res["structuredContent"]["has_screenshot"], false,
+            "no frame was requested, so none may be claimed"
+        );
+        assert_eq!(
+            res["content"].as_array().unwrap().len(),
+            1,
+            "text only, no image block"
+        );
+        let calls = driver.calls();
+        assert_eq!(
+            calls.len(),
+            4,
+            "seed + 2 scrolls + loop read, no screenshot-bearing final read: {calls:?}"
+        );
+        assert_eq!(calls[1].0, "scroll");
+        assert_eq!(calls[2].0, "scroll");
+        assert_eq!(calls[3].0, "get_window_state");
+        assert_eq!(
+            calls[3].1["include_screenshot"], false,
+            "the loop read stays screenshot-free even on a big tree: {calls:?}"
+        );
+    }
+
+    /// Already-visible element with `include_screenshot: false`: no
+    /// scroll, one screenshot-free fresh read, fresh token, honest
+    /// `has_screenshot: false`, text unchanged.
+    #[tokio::test]
+    async fn scroll_into_view_already_visible_with_screenshots_disabled() {
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
+        let mut driver = SeqDriver::with_responses(vec![
+            Ok(big_tree_payload(1111111111111111, "vb1", 300.0, 397)),
+            Ok(big_tree_payload(2222222222222222, "vb2", 300.0, 397)),
+        ]);
+        let _ = execute_computer_tool(
+            &mut state,
+            &mut driver,
+            "get_window_state",
+            json!({ "pid": 7700, "window_id": 132144, "max_elements": 400 }),
+            false,
+        )
+        .await
+        .unwrap();
+        let res = execute_computer_tool(
+            &mut state,
+            &mut driver,
+            "scroll_into_view",
+            json!({ "element_token": "vb1:100", "include_screenshot": false }),
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res["isError"], false);
+        assert_eq!(res["structuredContent"]["already_visible"], true);
+        assert_eq!(res["structuredContent"]["found"], true);
+        assert_eq!(res["structuredContent"]["scrolled"], 0);
+        assert_eq!(res["structuredContent"]["new_element_token"], "vb2:100");
+        assert_eq!(res["structuredContent"]["still_offscreen"], false);
+        assert_eq!(
+            res["structuredContent"]["has_screenshot"], false,
+            "no frame was requested, so none may be claimed"
+        );
+        assert_eq!(
+            res["content"].as_array().unwrap().len(),
+            1,
+            "text only, no image block"
+        );
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            text.lines().next().unwrap(),
+            "scroll_into_view: already_visible (element_token=vb2:100)",
+            "the honest header keeps the existing wording: {text}"
+        );
+        let calls = driver.calls();
+        assert_eq!(
+            calls.len(),
+            2,
+            "seed + one screenshot-free fresh read: {calls:?}"
+        );
+        assert_eq!(calls[1].1["include_screenshot"], false);
     }
 }

@@ -372,10 +372,11 @@ pub(crate) fn target_is_uwp(kind: ComputerAppKind) -> bool {
 }
 
 /// Action button labels (no "Bırak", no "Take over", no "Hand back",
-/// no "Kontrol al"). The card already draws STOP (with its Esc hint),
-/// RETRY while the frame poll is stopped and RESTART on a disconnected
-/// or stopped session; the bottom-center toggle draws TAKE_OVER /
-/// HAND_BACK. Every drawn label has a real handler behind it.
+/// no "Kontrol al"). The card draws RETRY while the frame poll is
+/// stopped; the takeover pair (TAKE_OVER / HAND_BACK) and STOP are
+/// drawn by the system-wide desktop overlay, which reads no Rune
+/// label — they stay in the dictionary so the wording of the two
+/// systems cannot drift apart silently.
 pub(crate) mod button {
     pub(crate) const TAKE_OVER: &str = "Devral";
     pub(crate) const HAND_BACK: &str = "Ajana geri ver";
@@ -387,33 +388,15 @@ pub(crate) mod button {
     pub(crate) const LOGIN_DONE: &str = "Girişi tamamladım";
     pub(crate) const CANCEL: &str = "Vazgeç";
     pub(crate) const SEND_AND_FILL: &str = "Gönder ve doldur";
-    /// Esc hint under the Durdur button (Faz C §4.5): Esc stops only
-    /// while this window has focus; there is no global shortcut.
-    pub(crate) const STOP_ESC_HINT: &str = "Durdur (Esc — pencere odaktayken)";
 
-    /// The one bottom-center toggle's text for the current holder
-    /// (Faz C §4.1): "Devral" while the bot drives, "Ajana geri ver"
-    /// while the human holds. Never a modal, never auto-returned.
-    /// `None` (unwired, SEC-F4) reads neutral — the toggle's visibility
-    /// gate already hides it then, so this is only the total fallback.
-    pub(crate) fn takeover_label(
-        holder: Option<kumo_proto::ComputerControlHolder>,
-    ) -> &'static str {
-        match holder {
-            Some(kumo_proto::ComputerControlHolder::Bot) => TAKE_OVER,
-            Some(kumo_proto::ComputerControlHolder::User) => HAND_BACK,
-            None => super::CONTROL_UNWIRED_LINE,
-        }
-    }
-
-    /// Every action label in the dictionary, in the order the session
-    /// card introduces them. Drawn today: TAKE_OVER / HAND_BACK (the
-    /// bottom-center toggle) and START / STOP / RETRY / RESTART (the
-    /// card). OPEN_SCREEN, LOGIN_DONE, SEND_AND_FILL and CANCEL are
-    /// pre-registered for their Faz C surfaces and are not drawn yet;
-    /// they stay in ALL so the dictionary guards (uniqueness, banned
-    /// synonyms, the card tests' absence asserts) cover them before
-    /// any surface renders them.
+    /// Every action label in the dictionary, in the order the sessions
+    /// surfaces introduce them. Drawn in-app today: RETRY (the card).
+    /// TAKE_OVER / HAND_BACK / STOP belong to the desktop overlay;
+    /// START, OPEN_SCREEN, LOGIN_DONE, SEND_AND_FILL and CANCEL are
+    /// pre-registered for their Faz C surfaces. They all stay in ALL
+    /// so the dictionary guards (uniqueness, banned synonyms, the
+    /// card tests' absence asserts) cover them before any surface
+    /// renders them.
     pub(crate) const ALL: [&str; 10] = [
         OPEN_SCREEN,
         TAKE_OVER,
@@ -431,7 +414,6 @@ pub(crate) mod button {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kumo_proto::ComputerControlHolder;
     use std::collections::HashSet;
 
     fn mode_labels() -> Vec<&'static str> {
@@ -649,9 +631,6 @@ mod tests {
             HANDING_BACK_LINE,
             UWP_LINE,
             FOREGROUND_LINE,
-            button::STOP_ESC_HINT,
-            button::takeover_label(Some(ComputerControlHolder::Bot)),
-            button::takeover_label(Some(ComputerControlHolder::User)),
         ]
         .into_iter()
         .map(str::to_string)
@@ -674,19 +653,11 @@ mod tests {
     #[test]
     fn driver_reason_and_status_lines_are_unique_and_non_empty() {
         let lines = extra_lines();
-        // The takeover pair must read as the two dictionary actions.
-        assert!(lines.iter().any(|l| l == "Devral"));
-        assert!(lines.iter().any(|l| l == "Ajana geri ver"));
         let mut seen = HashSet::new();
         for line in &lines {
             assert!(!line.is_empty(), "a status line must not be empty");
             assert!(seen.insert(line.as_str()), "status line {line:?} repeats");
         }
-        assert_eq!(
-            button::STOP_ESC_HINT,
-            "Durdur (Esc — pencere odaktayken)",
-            "the Esc hint names its focus condition (Faz C §4.5)"
-        );
         assert_eq!(TAKEOVER_WAITING_LINE, "Devralındı, bot bekliyor");
     }
 
@@ -835,17 +806,13 @@ mod tests {
     }
 
     #[test]
-    fn takeover_button_text_toggles_with_the_holder() {
-        assert_eq!(
-            button::takeover_label(Some(ComputerControlHolder::Bot)),
-            "Devral"
-        );
-        assert_eq!(
-            button::takeover_label(Some(ComputerControlHolder::User)),
-            "Ajana geri ver"
-        );
-        // Unwired (`None`): neutral text, never a fabricated holder action.
-        assert_eq!(button::takeover_label(None), CONTROL_UNWIRED_LINE);
+    fn takeover_pair_stays_in_the_shared_dictionary() {
+        // The pair is drawn by the desktop overlay, but the wording is
+        // owned here so the two surfaces cannot drift apart silently.
+        assert_eq!(button::TAKE_OVER, "Devral");
+        assert_eq!(button::HAND_BACK, "Ajana geri ver");
+        assert!(button::ALL.contains(&button::TAKE_OVER));
+        assert!(button::ALL.contains(&button::HAND_BACK));
         assert_eq!(CONTROL_UNWIRED_LINE, "Kontrol bağlı değil");
     }
 }

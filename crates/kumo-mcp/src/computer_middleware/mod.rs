@@ -825,6 +825,120 @@ fn append_perception_hint(result: &mut Value) {
     }
 }
 
+/// Driver tool whose payload travels in `structuredContent.text` while the
+/// text layer only carries the driver sentence.
+const CLIPBOARD_READ_TOOL: &str = "clipboard_read";
+
+/// Cap on the clipboard excerpt appended to the text layer, in characters.
+/// A clipboard can hold megabytes; the text layer stays a readable digest
+/// and the untouched `structuredContent.text` remains the full payload.
+const MAX_CLIPBOARD_TEXT_CHARS: usize = 4000;
+
+/// Whether a `clipboard_read` caller asked for the clipboard text itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ClipboardTextAsk {
+    /// The forwarded tool is not `clipboard_read` (write/sibling untouched).
+    NotAClipboardRead,
+    /// `include_text` was passed with this value.
+    Explicit(bool),
+    /// `include_text` was omitted: resolve against the driver's own wording
+    /// ("text requested" in the result text), i.e. the documented default
+    /// the driver already applied.
+    Unspecified,
+}
+
+/// Read the clipboard-text request off the *caller's* arguments (before
+/// forwarding), so the text layer decision never depends on driver prose
+/// when the caller was explicit.
+pub(super) fn clipboard_text_ask(tool_name: &str, args: &Value) -> ClipboardTextAsk {
+    if !tool_name.eq_ignore_ascii_case(CLIPBOARD_READ_TOOL) {
+        return ClipboardTextAsk::NotAClipboardRead;
+    }
+    match args.get("include_text").and_then(Value::as_bool) {
+        Some(value) => ClipboardTextAsk::Explicit(value),
+        None => ClipboardTextAsk::Unspecified,
+    }
+}
+
+/// Surface the clipboard payload in the text layer of a `clipboard_read`
+/// result.
+///
+/// The driver answers `clipboard_read` with a status sentence in
+/// `content[].text` (`Clipboard read succeeded (N available type(s); text
+/// requested)`) and puts the actual string in `structuredContent.text`.
+/// Models read the text layer first, so without this transform the content
+/// costs an extra turn. The excerpt is bounded by
+/// [`MAX_CLIPBOARD_TEXT_CHARS`], truncation is stated, binary/image-only
+/// reads (no `text` key) are left byte-identical, and an already embedded
+/// payload is never appended twice. `structuredContent` is never modified,
+/// and the payload is never logged.
+pub(super) fn augment_clipboard_text_layer(result: &mut Value, ask: ClipboardTextAsk) {
+    if is_error_result(result) {
+        return;
+    }
+    match ask {
+        ClipboardTextAsk::NotAClipboardRead | ClipboardTextAsk::Explicit(false) => return,
+        ClipboardTextAsk::Explicit(true) | ClipboardTextAsk::Unspecified => {}
+    }
+    // Only the driver-proven payload key: `structuredContent.text`. Sibling
+    // shapes (`content`, `data.text`, `items[].text`) have no fixture
+    // evidence, so nothing is guessed.
+    let Some(payload) = result
+        .get("structuredContent")
+        .and_then(|sc| sc.get("text"))
+        .and_then(Value::as_str)
+    else {
+        return;
+    };
+    if payload.is_empty() {
+        return;
+    }
+    let existing = result_text_joined(result);
+    if ask == ClipboardTextAsk::Unspecified
+        && !existing.to_ascii_lowercase().contains("text requested")
+    {
+        // The caller said nothing and the driver did not claim to return
+        // text: keep the driver message as the only text.
+        return;
+    }
+    let total_chars = payload.chars().count();
+    let excerpt: String = payload.chars().take(MAX_CLIPBOARD_TEXT_CHARS).collect();
+    if existing.contains(&excerpt) {
+        // Idempotent: the driver (or an earlier pass) already embedded it.
+        return;
+    }
+    let mut block = format!("\n\n--- clipboard text ({total_chars} chars) ---\n{excerpt}");
+    if total_chars > MAX_CLIPBOARD_TEXT_CHARS {
+        block.push_str(&format!(
+            "\n…[truncated: {} chars]",
+            total_chars - MAX_CLIPBOARD_TEXT_CHARS
+        ));
+    }
+    let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) else {
+        return;
+    };
+    if let Some(first_text) = content
+        .iter_mut()
+        .find(|item| item.get("type").and_then(Value::as_str) == Some("text"))
+    {
+        let current = first_text
+            .get("text")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let joined = if current.is_empty() {
+            block.trim_start_matches('\n').to_string()
+        } else {
+            format!("{current}{block}")
+        };
+        first_text["text"] = Value::String(joined);
+        return;
+    }
+    content.push(json!({
+        "type": "text",
+        "text": block.trim_start_matches('\n'),
+    }));
+}
+
 /// Click-family path with optional `auto_scroll`: when the cached target
 /// is offscreen/obscured, run `scroll_into_view` first and forward the
 /// click with the rematched token + fresh revision; when the rematch
@@ -1088,7 +1202,15 @@ pub async fn execute_computer_tool(
             if CAPTION_ACTION_TOOLS.contains(&tool_name) {
                 publish_caption(invoker, caption.as_deref());
             }
-            invoke_with_foreground_recovery(state, invoker, tool_name, args).await
+            // Resolved from the caller's args before forwarding; the
+            // clipboard excerpt is attached after the driver answers
+            // (post revision rewrite) so clipboard text is never
+            // reinterpreted as a `ui_tree_revision` number.
+            let clipboard_ask = clipboard_text_ask(tool_name, &args);
+            let mut result =
+                invoke_with_foreground_recovery(state, invoker, tool_name, args).await?;
+            augment_clipboard_text_layer(&mut result, clipboard_ask);
+            Ok(result)
         }
     }
 }

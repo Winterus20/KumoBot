@@ -1,5 +1,6 @@
 //! Computer-session state (Faz C §3/§4/§5): the proto snapshot per bot,
-//! the Devral/Ajana-geri-ver toggle and Durdur actions, and the live
+//! the takeover/stop state seam (the in-app controls are gone; the
+//! system-wide desktop overlay owns them) and the live
 //! frame poll. State changes arrive two ways and land in the same place
 //! (`apply_computer_session`): the `ComputerSessionChanged` envelope
 //! (state/events.rs) and the GET/start/takeover/stop responses the
@@ -42,9 +43,11 @@ impl AppState {
         self.computer_sessions.get(bot_id)
     }
 
-    /// Whether the selected bot's session can be stopped right now
-    /// (Esc and the card's Durdur button share this gate): any active,
-    /// starting, pending, or transiently disconnected session.
+    /// Whether the selected bot's session can be stopped right now: any
+    /// active, starting, pending, or transiently disconnected session.
+    /// The desktop overlay's stop `✕` and hardware `Esc` answer to the
+    /// same state machine on the server; this gate guards the state
+    /// seam's own stop request.
     pub fn computer_session_stoppable(&self, bot_id: &str) -> bool {
         self.computer_sessions.get(bot_id).is_some_and(|s| {
             matches!(
@@ -59,41 +62,6 @@ impl AppState {
                     | ComputerSessionState::Disconnected
             )
         })
-    }
-
-    /// Whether the bottom-center Devral toggle shows for `bot_id`:
-    /// a live session the human could take over or hand back. Off,
-    /// stopped, disconnected and driverless sessions have no toggle —
-    /// there is nothing to hand over.
-    pub fn computer_takeover_toggle_visible(&self, bot_id: &str) -> bool {
-        self.computer_sessions.get(bot_id).is_some_and(|s| {
-            // Unwired (`holder: None`, SEC-F4): there is no holder to
-            // take from or hand back to — the toggle stays hidden.
-            s.holder.is_some()
-                && matches!(
-                    s.state,
-                    ComputerSessionState::Ready
-                        | ComputerSessionState::BotDriving
-                        | ComputerSessionState::UserDriving
-                        | ComputerSessionState::BotWaiting
-                        | ComputerSessionState::LoginPending
-                        | ComputerSessionState::ApprovalPending
-                )
-        })
-    }
-
-    /// Whether the bottom-center floating overlay bar shows for `bot_id`:
-    /// a live takeover-capable session, a session that is starting, or
-    /// a transiently disconnected session (so the user still sees status
-    /// and can cancel/stop via ✕).
-    pub fn computer_overlay_bar_visible(&self, bot_id: &str) -> bool {
-        self.computer_takeover_toggle_visible(bot_id)
-            || self.computer_sessions.get(bot_id).is_some_and(|s| {
-                matches!(
-                    s.state,
-                    ComputerSessionState::Starting | ComputerSessionState::Disconnected
-                )
-            })
     }
 
     /// Frame freshness for the card, from server-reported ages only:
@@ -188,9 +156,11 @@ impl AppState {
         });
     }
 
-    /// The one Devral/Ajana-geri-ver toggle (Faz C §4.1): bot-held →
-    /// take, human-held → hand back, always with a fresh request id
-    /// (the server's replay key). No auto-return exists anywhere.
+    /// The takeover seam (Faz C §4.1): bot-held → take, human-held →
+    /// hand back, always with a fresh request id (the server's replay
+    /// key). No auto-return exists anywhere. The in-app buttons that
+    /// used to press this are gone (the desktop overlay owns both
+    /// controls); the seam stays the app's one state-machine path.
     pub fn toggle_computer_takeover(&mut self, bot_id: &str) {
         // Single-flight at the state seam: a press while a flight is
         // pending never sends a second takeover (the toggle also
@@ -221,10 +191,11 @@ impl AppState {
     }
 
     /// Durdur (Faz C §4.5): stops the session (which cancels the bot
-    /// turn server-side). Esc reaches this only while the Rune window
-    /// has focus (root_view's key path); the card button always works.
+    /// turn server-side). The stop controls are the desktop overlay's
+    /// (`✕` and hardware `Esc` in its lock module), so no in-app button
+    /// or key calls this any more; the state seam stays here.
     /// Tracked in `computer_stopping` (separate from `computer_loading`
-    /// so periodic 2 s session GET polls never block stop or Esc).
+    /// so periodic 2 s session GET polls never block the stop).
     pub fn stop_computer_session(&mut self, bot_id: &str) {
         if !self.computer_session_stoppable(bot_id) {
             return;
@@ -536,8 +507,9 @@ mod tests {
             "the landed snapshot clears the pending marker"
         );
         assert_eq!(
-            computer_labels::button::takeover_label(Some(ComputerControlHolder::User)),
-            "Ajana geri ver"
+            computer_labels::button::HAND_BACK,
+            "Ajana geri ver",
+            "the dictionary keeps the overlay's wording"
         );
         s.toggle_computer_takeover("bot-1");
         assert_eq!(
@@ -572,7 +544,6 @@ mod tests {
             !s.computer_session_stoppable("bot-1"),
             "a driverless session cannot be stopped into existence"
         );
-        assert!(!s.computer_takeover_toggle_visible("bot-1"));
     }
 
     #[test]
@@ -797,10 +768,10 @@ mod tests {
     }
 
     #[test]
-    fn unwired_holder_hides_the_toggle_and_sends_no_takeover() {
-        // SEC-F4: `holder: None` (unwired) proves no holder — the
-        // toggle must not offer Devral/Ajana-geri-ver against a
-        // fabricated Bot, and a stray press sends nothing.
+    fn unwired_holder_refuses_a_takeover_press() {
+        // SEC-F4: `holder: None` (unwired) proves no holder — a stray
+        // takeover press must not fabricate a Bot holder, and it sends
+        // nothing to the server.
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let mut raw = serde_json::to_value(dto("bot-1", "ready", "bot")).unwrap();
         raw["holder"] = serde_json::Value::Null;
@@ -808,10 +779,6 @@ mod tests {
         assert_eq!(session.holder, None);
         let mut s = app_with(session);
         s.cmd_tx = Some(tx);
-        assert!(
-            !s.computer_takeover_toggle_visible("bot-1"),
-            "no holder, no toggle"
-        );
         s.toggle_computer_takeover("bot-1");
         assert!(
             s.computer_pending_takeover.is_empty(),
@@ -977,16 +944,12 @@ mod tests {
     }
 
     #[test]
-    fn starting_and_disconnected_are_stoppable_and_keep_overlay_bar() {
+    fn starting_and_disconnected_are_stoppable() {
         for state in ["starting", "disconnected"] {
             let s = app_with(dto("bot-1", state, "bot"));
             assert!(
                 s.computer_session_stoppable("bot-1"),
                 "{state} must be stoppable"
-            );
-            assert!(
-                s.computer_overlay_bar_visible("bot-1"),
-                "{state} must keep the overlay bar visible"
             );
         }
         for state in ["off", "stopped", "no_driver"] {
@@ -994,10 +957,6 @@ mod tests {
             assert!(
                 !s.computer_session_stoppable("bot-1"),
                 "{state} must not be stoppable"
-            );
-            assert!(
-                !s.computer_overlay_bar_visible("bot-1"),
-                "{state} must hide the overlay bar"
             );
         }
     }

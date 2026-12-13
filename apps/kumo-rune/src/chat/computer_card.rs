@@ -4,7 +4,10 @@
 //! and frame rows. The frame area is absent, not empty, without a live
 //! session: no preview placeholder, no live dot. Every visible word
 //! comes from `computer_labels` (the one dictionary); every button
-//! calls a real `state/computer.rs` action.
+//! calls a real `state/computer.rs` action. The card is status only:
+//! the takeover pair and the stop `✕` belong to the system-wide
+//! desktop overlay (`kumod computer-overlay`), so no in-app copy of
+//! them mounts here.
 
 use kumo_proto::{
     BotProfile, ComputerControlHolder, ComputerDriverSource, ComputerMode, ComputerSessionDto,
@@ -112,116 +115,6 @@ fn kv(label: &str, value: String, theme: &UiTheme) -> El {
     kv_inner(None, label, value, theme)
 }
 
-/// Live-frame overlay input the card cannot know by itself: the
-/// frame box width (the card draws `w_full`, so only the panel knows
-/// the points; the takeover pill position is computed from it).
-/// `None` (the plain card) draws the frame bare, exactly as before.
-/// The orbit lights that used to lap this frame now run on the PC
-/// screen itself (desktop overlay process), so no poll clock or
-/// reduced-motion input crosses this seam any more.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct FrameOverlay {
-    pub width: f32,
-}
-
-/// The takeover-toggle predicate the frame overlay shares with the
-/// window pill (`state/computer.rs`): a proven holder in a
-/// driving-capable state. Mirrored here because the card renders
-/// from the snapshot alone; the two must stay in lockstep.
-fn frame_takeover_shows(session: &ComputerSessionDto) -> bool {
-    session.holder.is_some()
-        && matches!(
-            session.state,
-            ComputerSessionState::Ready
-                | ComputerSessionState::BotDriving
-                | ComputerSessionState::UserDriving
-                | ComputerSessionState::BotWaiting
-                | ComputerSessionState::LoginPending
-                | ComputerSessionState::ApprovalPending
-        )
-}
-
-/// The live frame with its driving overlay: the Devral pill sits
-/// bottom-center of the screen, and the ✕ at the top-right stops
-/// the session (the same Durdur action as the card button and Esc;
-/// the configured mode itself is untouched). No orbit lights draw
-/// on the in-app frame any more — they lap the PC screen itself
-/// from the desktop overlay process.
-fn frame_with_overlay(
-    theme: &UiTheme,
-    img: &rune::Image,
-    overlay: FrameOverlay,
-    session: &ComputerSessionDto,
-    pending_takeover: Option<ComputerTakeoverAction>,
-    loading: bool,
-    frame_height: f32,
-) -> El {
-    let w = overlay.width.max(0.0);
-    let mut wrap = el()
-        .key("panel-computer-frame-wrap")
-        .w_full()
-        .h(frame_height)
-        .radius(radius::ROW)
-        .child(
-            el().key("panel-computer-frame-image")
-                .absolute(0.0, 0.0)
-                .size(w, frame_height)
-                .radius(radius::ROW)
-                .pixels_fit(img.pixels(), rune::SurfaceFit::Fit),
-        );
-    // ✕ top-right: stops this session; the bot's mode stays as set.
-    let bot_id = session.bot_id.clone();
-    wrap = wrap.child(
-        el().key("panel-computer-exit")
-            .role("button")
-            .label("Bilgisayar oturumunu durdur")
-            .focusable(true)
-            .disabled(loading)
-            .pin(None, Some(8.0), Some(8.0), None)
-            .size(hit::SM, hit::SM)
-            .radius(radius::ROW)
-            .fill(theme.overlay)
-            .border(1.0, theme.separator)
-            .shadow(0.0, 4.0, theme.shadow_color())
-            .hover(theme.hover_fill)
-            .center()
-            .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
-            .on_press(move |st: &mut AppState| st.stop_computer_session(&bot_id))
-            .child(text("✕".to_string()).font(ts::LABEL).color(theme.text)),
-    );
-    if frame_takeover_shows(session) {
-        let label = match pending_takeover {
-            Some(action) => computer_labels::pending_takeover_line(action),
-            None => computer_labels::button::takeover_label(session.holder),
-        };
-        let pill_w = 188.0_f32.min(w);
-        let x = ((w - pill_w) / 2.0).max(0.0);
-        let y = (frame_height - hit::MD - 10.0).max(0.0);
-        let bot_id = session.bot_id.clone();
-        let mut pill = el()
-            .key("panel-computer-takeover")
-            .role("button")
-            .label(label.to_string())
-            .focusable(true)
-            .absolute(x, y)
-            .w(pill_w)
-            .h(hit::MD)
-            .radius(radius::CARD)
-            .fill(theme.overlay)
-            .border(1.0, theme.separator)
-            .shadow(0.0, 8.0, theme.shadow_color())
-            .hover(theme.hover_fill)
-            .disabled(pending_takeover.is_some())
-            .center()
-            .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring);
-        if pending_takeover.is_none() {
-            pill = pill.on_press(move |st: &mut AppState| st.toggle_computer_takeover(&bot_id));
-        }
-        wrap = wrap.child(pill.child(text(label.to_string()).font(ts::LABEL).color(theme.text)));
-    }
-    wrap
-}
-
 /// The Bilgisayar card. `profile` is the selected bot's stored profile
 /// (`None` when no bot is selected, which keeps the card at the
 /// connection rows); `session` is the latest proto snapshot when one
@@ -234,6 +127,13 @@ fn frame_with_overlay(
 /// the session side catching up. `frame_height` comes from
 /// [`frame_height_for_panel`] at the call site, which knows the
 /// panel width the card is being drawn into.
+///
+/// The card carries status only: Devral / Ajana geri ver and the
+/// stop `✕` are the system-wide desktop overlay's controls
+/// (`kumod computer-overlay`), so the in-app frame draws bare. The
+/// one honest error surface in the app stays here
+/// (`panel-computer-action-error`), in addition to the session row's
+/// state text ("Bağlantı koptu" for `Disconnected`).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn computer_card(
     theme: &UiTheme,
@@ -249,80 +149,6 @@ pub(crate) fn computer_card(
     action_error: Option<&str>,
     loading: bool,
     driver_reason: Option<&str>,
-) -> El {
-    computer_card_inner(
-        theme,
-        facts,
-        profile,
-        session,
-        frame_state,
-        frame_age_ms,
-        frame_image,
-        frame_height,
-        frame_stopped,
-        pending_takeover,
-        action_error,
-        loading,
-        driver_reason,
-        None,
-    )
-}
-
-/// The same card with the live-frame overlay (the bottom-center
-/// Devral pill, the top-right exit). The panel passes the overlay
-/// because only it knows the frame width. (Orbit lights moved to
-/// the desktop overlay process; they no longer draw here.)
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn computer_card_with_overlay(
-    theme: &UiTheme,
-    facts: &ConnectionFacts<'_>,
-    profile: Option<&BotProfile>,
-    session: Option<&ComputerSessionDto>,
-    frame_state: ComputerFrameState,
-    frame_age_ms: Option<u64>,
-    frame_image: Option<&rune::Image>,
-    frame_height: f32,
-    frame_stopped: bool,
-    pending_takeover: Option<ComputerTakeoverAction>,
-    action_error: Option<&str>,
-    loading: bool,
-    driver_reason: Option<&str>,
-    overlay: FrameOverlay,
-) -> El {
-    computer_card_inner(
-        theme,
-        facts,
-        profile,
-        session,
-        frame_state,
-        frame_age_ms,
-        frame_image,
-        frame_height,
-        frame_stopped,
-        pending_takeover,
-        action_error,
-        loading,
-        driver_reason,
-        Some(overlay),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn computer_card_inner(
-    theme: &UiTheme,
-    facts: &ConnectionFacts<'_>,
-    profile: Option<&BotProfile>,
-    session: Option<&ComputerSessionDto>,
-    frame_state: ComputerFrameState,
-    frame_age_ms: Option<u64>,
-    frame_image: Option<&rune::Image>,
-    frame_height: f32,
-    frame_stopped: bool,
-    pending_takeover: Option<ComputerTakeoverAction>,
-    action_error: Option<&str>,
-    loading: bool,
-    driver_reason: Option<&str>,
-    overlay: Option<FrameOverlay>,
 ) -> El {
     let mut card = col()
         .key("panel-computer")
@@ -486,32 +312,19 @@ fn computer_card_inner(
             // decoded picture is still in RAM (Faz C §5.2): the server
             // no longer backs it, however fresh the label beside it
             // would look. `Fit` (contain) keeps the whole screen
-            // visible — `Fill` would crop the edges a takeover clicks.
+            // visible; the frame itself is bare — the takeover pill and
+            // the stop `✕` are the desktop overlay's, so nothing draws
+            // over the picture here.
             if let Some(img) = frame_image
                 .filter(|_| !computer_labels::frame_image_closed(frame_state, frame_age_ms))
             {
-                match overlay {
-                    Some(ov) => {
-                        card = card.child(frame_with_overlay(
-                            theme,
-                            img,
-                            ov,
-                            session,
-                            pending_takeover,
-                            loading,
-                            frame_height,
-                        ));
-                    }
-                    None => {
-                        card = card.child(
-                            el().key("panel-computer-frame-image")
-                                .w_full()
-                                .h(frame_height)
-                                .radius(radius::ROW)
-                                .pixels_fit(img.pixels(), rune::SurfaceFit::Fit),
-                        );
-                    }
-                }
+                card = card.child(
+                    el().key("panel-computer-frame-image")
+                        .w_full()
+                        .h(frame_height)
+                        .radius(radius::ROW)
+                        .pixels_fit(img.pixels(), rune::SurfaceFit::Fit),
+                );
             }
             // An endless Waiting names its last 204 reason (Turkish)
             // beside the wait instead of spinning silently.
@@ -611,13 +424,13 @@ mod tests {
         png
     }
 
-    /// The overlay card over poll-fed state: the session snapshot and
-    /// the decoded picture both read live AppState; the overlay input
-    /// (width) comes from the same place the panel passes it.
-    fn overlay_card_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
+    /// The card over poll-fed state: the session snapshot and the
+    /// decoded picture both read live AppState, exactly the arguments
+    /// the İş panel passes.
+    fn card_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         let theme = UiTheme::new(false);
         let session = s.computer_session("bot-1").cloned();
-        computer_card_with_overlay(
+        computer_card(
             &theme,
             &ConnectionFacts {
                 status: "Bağlı",
@@ -635,7 +448,6 @@ mod tests {
             None,
             false,
             None,
-            FrameOverlay { width: 292.0 },
         )
     }
 
@@ -667,57 +479,57 @@ mod tests {
             .any(|e| e.text.as_deref().is_some_and(|t| t.contains(needle)) && !e.exiting)
     }
 
+    /// The frame is status, not a control surface: the takeover pair
+    /// (Devral / Ajana geri ver) and the stop `✕` are drawn by the
+    /// system-wide desktop overlay process, never on the in-app picture.
+    /// A second pair here is the duplicate the user reported, so this
+    /// test pins their absence.
     #[test]
-    fn bot_driving_shows_devral_pill_and_exit_without_orbit_lights() {
+    fn a_live_frame_draws_bare_without_a_devral_pill_or_exit() {
         let s = state_with_frame("bot_driving", "bot");
-        let mut rt = Runtime::new(s, overlay_card_view, (600.0, 400.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(s, card_view, (600.0, 400.0), Env::new(true, 1.0));
         rt.frame(1.0 / 60.0);
-        assert!(live_key(&rt, "panel-computer-frame-wrap"));
+        assert!(live_key(&rt, "panel-computer-frame-image"), "picture draws");
         assert!(
-            !live_key(&rt, "panel-computer-orbit-0"),
-            "no orbit lights on the in-app frame (desktop overlay owns them)"
+            !live_key(&rt, "panel-computer-frame-wrap"),
+            "no overlay wrapper mounts over the picture"
         );
         assert!(
-            !live_key(&rt, "panel-computer-orbit-1"),
-            "second light gone"
+            !live_key(&rt, "panel-computer-takeover"),
+            "the in-app Devral pill is gone"
         );
         assert!(
-            !live_key(&rt, "panel-computer-orbit-halo-0"),
-            "no halo either"
+            !live_key(&rt, "panel-computer-exit"),
+            "the in-app stop ✕ is gone"
         );
-        assert!(
-            !live_key(&rt, "panel-computer-orbit-halo-1"),
-            "no second halo"
-        );
-        assert!(
-            live_key(&rt, "panel-computer-takeover"),
-            "Devral pill sits on the screen"
-        );
-        assert!(live_text(&rt, "Devral"), "bot-held reads Devral");
-        assert!(live_key(&rt, "panel-computer-exit"), "top-right exit draws");
-        assert!(live_text(&rt, "✕"), "exit glyph draws");
+        assert!(!live_text(&rt, "Devral"), "no Devral label");
+        assert!(!live_text(&rt, "Ajana geri ver"), "no hand-back label");
+        assert!(!live_text(&rt, "✕"), "no stop glyph");
+        for action in computer_labels::button::ALL {
+            assert!(
+                !live_text(&rt, action),
+                "the card draws no action button: {action}"
+            );
+        }
+        // Status stays honest: the connection rows and the session row
+        // keep naming the state the snapshot reports.
+        assert!(live_key(&rt, "panel-computer-session"), "session row stays");
+        assert!(live_text(&rt, "Bot sürüyor"), "the state row still speaks");
     }
 
+    /// Human-held control is a status fact, not a button: the Kontrol
+    /// row says who holds it, and nothing offers a hand-back press.
     #[test]
-    fn user_driving_pill_hands_back_without_orbit_lights() {
+    fn a_user_held_session_shows_the_control_row_without_a_pill() {
         let s = state_with_frame("user_driving", "user");
-        let mut rt = Runtime::new(s, overlay_card_view, (600.0, 400.0), Env::new(true, 1.0));
+        let mut rt = Runtime::new(s, card_view, (600.0, 400.0), Env::new(true, 1.0));
         rt.frame(1.0 / 60.0);
+        assert!(live_key(&rt, "panel-computer-control"), "control row stays");
         assert!(
-            !live_key(&rt, "panel-computer-orbit-0"),
-            "no orbit lights on the in-app frame"
+            live_text(&rt, computer_labels::TAKEOVER_WAITING_LINE),
+            "whoever holds control is still named"
         );
-        assert!(!live_key(&rt, "panel-computer-orbit-1"), "both lights gone");
-        assert!(
-            !live_key(&rt, "panel-computer-orbit-halo-0"),
-            "no halo either"
-        );
-        assert!(
-            !live_key(&rt, "panel-computer-orbit-halo-1"),
-            "no second halo"
-        );
-        assert!(live_key(&rt, "panel-computer-takeover"), "pill stays");
-        assert!(live_text(&rt, "Ajana geri ver"), "human-held hands back");
-        assert!(live_key(&rt, "panel-computer-exit"), "exit stays available");
+        assert!(!live_key(&rt, "panel-computer-takeover"), "no pill");
+        assert!(!live_key(&rt, "panel-computer-exit"), "no exit");
     }
 }

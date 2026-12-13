@@ -1132,6 +1132,247 @@ async fn read_tools_are_never_escalated_on_background_unavailable() {
     assert!(calls[0].1.get("delivery_mode").is_none());
 }
 
+/// Driver-shaped `clipboard_read` result: status sentence in the text
+/// layer, payload (when the driver returned one) in `structuredContent.text`.
+fn clipboard_read_result(message: &str, payload: Option<&str>) -> Value {
+    let mut sc = json!({
+        "types": ["Text", "UnicodeText", "HTML Format", "PNG"],
+        "has_text": payload.is_some(),
+    });
+    if let Some(text) = payload {
+        sc["text"] = json!(text);
+        sc["length"] = json!(text.chars().count());
+    }
+    json!({
+        "content": [{ "type": "text", "text": message }],
+        "structuredContent": sc,
+        "isError": false
+    })
+}
+
+const CLIPBOARD_TEXT_REQUESTED_MESSAGE: &str =
+    "Clipboard read succeeded (4 available type(s); text requested)";
+
+/// The model reads the text layer first: the requested clipboard string must
+/// be there, with a size marker, while `structuredContent` stays intact.
+#[tokio::test]
+async fn clipboard_read_text_layer_carries_the_clipboard_text() {
+    let payload = "merhaba dünya\nsecond line ✓";
+    let fixture = clipboard_read_result(CLIPBOARD_TEXT_REQUESTED_MESSAGE, Some(payload));
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![Ok(fixture.clone())]);
+
+    let res = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "clipboard_read",
+        json!({ "include_text": true }),
+        false,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res["isError"], false);
+    let text = res["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.starts_with(CLIPBOARD_TEXT_REQUESTED_MESSAGE),
+        "driver message must stay first: {text}"
+    );
+    assert!(text.contains(payload), "clipboard text missing: {text}");
+    assert!(
+        text.contains(&format!(
+            "--- clipboard text ({} chars) ---",
+            payload.chars().count()
+        )),
+        "size marker missing: {text}"
+    );
+    assert!(!text.contains("[truncated"), "short payload: {text}");
+    assert_eq!(
+        res["structuredContent"], fixture["structuredContent"],
+        "structuredContent must stay byte-identical"
+    );
+    assert_eq!(res["content"].as_array().unwrap().len(), 1);
+}
+
+/// No payload key, or `include_text: false`: the driver sentence is the
+/// whole text layer, byte for byte.
+#[tokio::test]
+async fn clipboard_read_without_payload_or_request_keeps_driver_message() {
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![
+        // `include_text: true` but a binary/image-only read (no `text` key).
+        Ok(clipboard_read_result(
+            "Clipboard read succeeded (4 available type(s); text requested)",
+            None,
+        )),
+        // Text payload present, but the caller opted out.
+        Ok(clipboard_read_result(
+            "Clipboard read succeeded (4 available type(s); text not requested)",
+            Some("secret-ish clipboard body"),
+        )),
+        // Argument omitted and the driver never claimed to return text.
+        Ok(clipboard_read_result(
+            "Clipboard read succeeded (4 available type(s); text not requested)",
+            None,
+        )),
+    ]);
+
+    for args in [
+        json!({ "include_text": true }),
+        json!({ "include_text": false }),
+        json!({}),
+    ] {
+        let res = execute_computer_tool(&mut state, &mut driver, "clipboard_read", args, false)
+            .await
+            .unwrap();
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert!(
+            !text.contains("--- clipboard text"),
+            "no clipboard block expected: {text}"
+        );
+        assert_eq!(res["content"].as_array().unwrap().len(), 1);
+    }
+}
+
+/// Missing `include_text` falls back to the driver's own wording: when it
+/// says "text requested" the payload is surfaced, matching call 1 above.
+#[tokio::test]
+async fn clipboard_read_unspecified_follows_driver_wording() {
+    let payload = "pano içeriği";
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![Ok(clipboard_read_result(
+        CLIPBOARD_TEXT_REQUESTED_MESSAGE,
+        Some(payload),
+    ))]);
+
+    let res = execute_computer_tool(&mut state, &mut driver, "clipboard_read", json!({}), false)
+        .await
+        .unwrap();
+    let text = res["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains(payload), "{text}");
+    assert!(
+        text.contains(&format!(
+            "--- clipboard text ({} chars) ---",
+            payload.chars().count()
+        )),
+        "{text}"
+    );
+}
+
+/// A driver that already embedded the payload gets no second copy, and the
+/// transform stays out of non-clipboard tools and error results.
+#[tokio::test]
+async fn clipboard_read_does_not_duplicate_already_embedded_text() {
+    let payload = "already echoed by the driver";
+    let embedded = clipboard_read_result(
+        &format!("Clipboard read succeeded (1 available type(s)): {payload}"),
+        Some(payload),
+    );
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![
+        Ok(embedded),
+        // Error result: never touched.
+        Ok(json!({
+            "content": [{ "type": "text", "text": "clipboard_unavailable: locked" }],
+            "structuredContent": { "text": "should not surface", "error_code": "clipboard_unavailable" },
+            "isError": true
+        })),
+        Ok(clipboard_read_result(
+            CLIPBOARD_TEXT_REQUESTED_MESSAGE,
+            Some("typed text"),
+        )),
+    ]);
+
+    let res = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "clipboard_read",
+        json!({ "include_text": true }),
+        false,
+    )
+    .await
+    .unwrap();
+    let text = res["content"][0]["text"].as_str().unwrap();
+    assert_eq!(text.matches(payload).count(), 1, "{text}");
+    assert!(!text.contains("--- clipboard text"), "{text}");
+
+    let res = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "clipboard_read",
+        json!({ "include_text": true }),
+        false,
+    )
+    .await
+    .unwrap();
+    let text = res["content"][0]["text"].as_str().unwrap();
+    assert_eq!(text, "clipboard_unavailable: locked", "{text}");
+
+    // Same payload on a non-clipboard tool stays in `structuredContent`.
+    let res = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "get_cursor_position",
+        json!({}),
+        false,
+    )
+    .await
+    .unwrap();
+    let text = res["content"][0]["text"].as_str().unwrap();
+    assert!(!text.contains("typed text"), "{text}");
+    assert_eq!(text, CLIPBOARD_TEXT_REQUESTED_MESSAGE, "{text}");
+}
+
+/// A payload above the bound is excerpted and the omission is stated.
+#[tokio::test]
+async fn clipboard_read_truncation_is_marked() {
+    let payload: String = "0123456789".repeat(500); // 5000 chars
+    let total = payload.chars().count();
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![Ok(clipboard_read_result(
+        CLIPBOARD_TEXT_REQUESTED_MESSAGE,
+        Some(payload.as_str()),
+    ))]);
+
+    let res = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "clipboard_read",
+        json!({ "include_text": true }),
+        false,
+    )
+    .await
+    .unwrap();
+    let text = res["content"][0]["text"].as_str().unwrap();
+    let header = format!("--- clipboard text ({total} chars) ---");
+    assert!(text.contains(&header), "{text}");
+    let body = &text[text.find(&header).unwrap() + header.len()..];
+    let excerpt = body
+        .split_once("\n…[truncated:")
+        .expect("truncation marker")
+        .0
+        .trim_start_matches('\n');
+    assert_eq!(excerpt.chars().count(), MAX_CLIPBOARD_TEXT_CHARS);
+    assert_eq!(excerpt, &payload[..MAX_CLIPBOARD_TEXT_CHARS]);
+    assert!(
+        body.contains(&format!(
+            "…[truncated: {} chars]",
+            total - MAX_CLIPBOARD_TEXT_CHARS
+        )),
+        "{body}"
+    );
+    assert!(
+        text.chars().count() < total,
+        "the text layer must stay bounded: {}",
+        text.chars().count()
+    );
+    assert_eq!(
+        res["structuredContent"]["text"].as_str().unwrap(),
+        payload,
+        "the full payload stays in structuredContent"
+    );
+}
+
 /// The no-token write refusal keeps the guard intact but states the
 /// exact one-line fix (token source + foreground follow-up).
 #[tokio::test]

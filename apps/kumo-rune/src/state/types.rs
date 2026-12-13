@@ -588,7 +588,8 @@ pub enum UiCommand {
         bot_id: String,
     },
     // Computer session (Faz C §3 endpoints, state/computer.rs): session
-    // snapshot, the single Devral/Ajana-geri-ver toggle, stop
+    // snapshot, the takeover/stop state seam (its controls are the
+    // desktop overlay's, not the app's), stop
     // (tur iptali + oturum kapatma sunucuda), and the 500 ms frame poll.
     // The worker answers ComputerSessionLoaded / ComputerTakeoverSettled /
     // ComputerStopSettled / ComputerSessionFailed and

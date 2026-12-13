@@ -1277,6 +1277,22 @@ mod tests {
                 ]
             }
         });
+        // The raw driver payload carries none of the KumoBot-only read
+        // controls (probed live: the bundled 0.73.7 shim advertises bare
+        // `{"type": "object"}` schemas), so the augmentation below is what
+        // adds them.
+        assert!(
+            raw["result"]["tools"][0]["inputSchema"]["properties"]
+                .get("content_only")
+                .is_none(),
+            "the pre-augmentation driver schema must not carry content_only"
+        );
+        assert!(
+            raw["result"]["tools"][0]["inputSchema"]["properties"]
+                .get("max_elements")
+                .is_none(),
+            "the pre-augmentation driver schema must not carry max_elements"
+        );
         let mut relayed = filter_tools_list_response(&raw, &server_id());
         augment_tools_list_response(&mut relayed, &server_id());
         let tools = relayed["result"]["tools"].as_array().expect("tools array");
@@ -1307,6 +1323,31 @@ mod tests {
         assert_eq!(
             gws["inputSchema"]["properties"]["content_only"]["default"],
             false
+        );
+        // The other three read-shaping controls must ride the relayed
+        // payload too, with documented defaults, or an external agent plans
+        // the same overflowing read the native surface is told to avoid.
+        for key in ["exclude_offscreen", "compact"] {
+            let prop = &gws["inputSchema"]["properties"][key];
+            assert_eq!(prop["type"], "boolean", "{key}: {prop}");
+            assert_eq!(prop["default"], false, "{key}: {prop}");
+            assert!(
+                prop["description"]
+                    .as_str()
+                    .is_some_and(|d| !d.trim().is_empty()),
+                "{key} must document itself: {prop}"
+            );
+        }
+        let cap = &gws["inputSchema"]["properties"]["max_elements"];
+        assert_eq!(cap["type"], "integer", "{cap}");
+        assert_eq!(cap["minimum"], 1, "{cap}");
+        assert_eq!(cap["maximum"], 5000, "{cap}");
+        assert_eq!(cap["default"], 250, "{cap}");
+        assert!(
+            gws["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("bookmarks") && d.contains("max_elements")),
+            "the relayed description must name chrome/bookmarks and the budget: {gws}"
         );
         // The synthetic batch tool carries the observe_screenshot option.
         let batch = tools

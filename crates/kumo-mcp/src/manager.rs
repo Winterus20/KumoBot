@@ -1102,12 +1102,43 @@ rl.on("line", (line) => {
 });
 "#;
 
+    /// Driver stub whose `get_window_state` ships the bare
+    /// `{"type": "object"}` schema the bundled 0.73.7 shim really
+    /// advertises (probed live over stdio `tools/list`), so the native
+    /// surface has to create the KumoBot-only params from nothing.
+    const GWS_MOCK_JS: &str = r#"
+const readline = require("readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  const reply = (id, result) =>
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
+  if (msg.method === "initialize") {
+    reply(msg.id, { protocolVersion: "2024-11-05", capabilities: { tools: {} },
+      serverInfo: { name: "gws-mock", version: "0.73.7" } });
+  } else if (msg.method === "tools/list") {
+    reply(msg.id, { tools: [
+      { name: "get_window_state", description: "Walk", inputSchema: { type: "object" } },
+      { name: "click", description: "ok", inputSchema: { type: "object" } },
+    ] });
+  } else if (msg.method === "tools/call") {
+    reply(msg.id, { content: [{ type: "text", text: "ok" }], isError: false });
+  }
+});
+"#;
+
     fn node_mock(id: &str) -> McpServerConfig {
+        node_mock_with(id, IMAGE_MOCK_JS)
+    }
+
+    fn node_mock_with(id: &str, script: &str) -> McpServerConfig {
         McpServerConfig {
             id: id.into(),
             name: format!("mock-{id}"),
             command: "node".into(),
-            args: vec!["-e".into(), IMAGE_MOCK_JS.into()],
+            args: vec!["-e".into(), script.into()],
             env: BTreeMap::new(),
             enabled: true,
         }
@@ -1191,6 +1222,57 @@ rl.on("line", (line) => {
             .await
             .expect("allowlisted click passes the gate");
         assert_eq!(clicked, "clicked");
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn native_tools_list_advertises_content_only_controls() {
+        // The native turn path hands the model `McpManager::list_tool_defs`
+        // (through `ExternalToolProvider::list_tools` → the bot tool
+        // collector). The driver stub advertises a bare
+        // `{"type": "object"}`, so every read-shaping param below proves the
+        // augmentation ran on THIS surface, not just on the relay payload.
+        let manager = McpManager::with_timeout(std::time::Duration::from_secs(5));
+        manager
+            .add_or_update_server(node_mock_with("computer-ccddeeff", GWS_MOCK_JS))
+            .await;
+
+        let defs = manager.list_tool_defs().await;
+        let fqn = format_mcp_tool_name("computer-ccddeeff", "get_window_state");
+        let def = defs
+            .iter()
+            .find(|def| def.name == fqn)
+            .unwrap_or_else(|| panic!("{fqn} must be advertised"));
+
+        for key in ["content_only", "exclude_offscreen", "compact"] {
+            let prop = &def.input_schema["properties"][key];
+            assert_eq!(prop["type"], "boolean", "{key}: {prop}");
+            assert_eq!(prop["default"], false, "{key}: {prop}");
+            assert!(
+                prop["description"]
+                    .as_str()
+                    .is_some_and(|d| !d.trim().is_empty()),
+                "{key} must document itself: {prop}"
+            );
+        }
+
+        let cap = &def.input_schema["properties"]["max_elements"];
+        assert_eq!(cap["type"], "integer", "{cap}");
+        assert_eq!(cap["minimum"], 1, "{cap}");
+        assert_eq!(
+            cap["maximum"],
+            crate::computer_middleware::MAX_DRIVER_ELEMENTS,
+            "{cap}"
+        );
+        assert_eq!(cap["default"], 250, "{cap}");
+
+        let desc = def.description.as_str();
+        assert!(
+            desc.contains("bookmarks") && desc.contains("Chromium-family"),
+            "the advertised description must say content_only skips browser chrome: {desc}"
+        );
+        assert!(desc.contains("max_elements"), "{desc}");
+        assert!(desc.contains("compact"), "{desc}");
         manager.shutdown_all().await;
     }
 

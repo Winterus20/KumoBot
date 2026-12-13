@@ -33,7 +33,8 @@ pub fn press() -> Spring {
     Spring::from_response(0.14, 0.78)
 }
 
-/// Floating surfaces: menus, command palette, and takeover pill transitions.
+/// Floating surfaces: menus and the command palette card. (The takeover
+/// pill is drawn by the desktop overlay process, outside Rune's springs.)
 pub fn popover() -> Spring {
     Spring::from_response(0.28, 0.82)
 }

@@ -693,9 +693,10 @@ fn a_session_draws_the_state_frame_and_stop_rows() {
         "the state row names the driver"
     );
     assert!(live_text(&rt, "canlı"), "a fresh frame says canlı");
-    // Stop and takeover live on the live-frame overlay (panel-computer-exit /
-    // panel-computer-takeover) and the bottom-center floating bar
-    // (root_view.rs), not as redundant buttons on the card itself.
+    // Stop and takeover are the system-wide desktop overlay's controls
+    // (`kumod computer-overlay`): the card draws status only, so no
+    // panel-computer-stop / -takeover / -exit / -esc-hint button may
+    // mount on it.
     assert!(!live(&rt, "panel-computer-stop"));
     assert!(!live(&rt, "panel-computer-start"));
     assert!(!live(&rt, "panel-computer-restart"));

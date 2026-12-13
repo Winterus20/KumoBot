@@ -6,7 +6,7 @@ use serde_json::{json, Value};
 
 use super::{
     BATCH_ALLOWED_TOOLS, CAPTION_ACTION_TOOLS, DEFAULT_BATCH_STEP_DELAY_MS, MAX_BATCH_STEPS,
-    MAX_REPEAT_COUNT, MAX_STEP_DELAY_MS,
+    MAX_DRIVER_ELEMENTS, MAX_REPEAT_COUNT, MAX_STEP_DELAY_MS,
 };
 
 /// Schema description for the KumoBot-only optional `caption` parameter
@@ -97,7 +97,22 @@ pub fn augment_computer_tool_schema(
                     "description": "Drop non-interactive decorative rows (dataless StaticText/Text/Image) inside the document to fit more content per read; the first body text per container is kept. Walk budget is boosted like content_only."
                 }),
             );
-            let extra = "KUMOBOT ENHANCEMENTS: `ui_tree_revision` is a small monotonic counter (1, 2, 3...). Pass `content_only: true` on browsers to skip toolbar/bookmarks chrome and read web content directly; offscreen web elements are tagged `[offscreen:above_toolbar]` / `[offscreen:below]` (pass `exclude_offscreen: true` to omit them); pass `compact: true` to additionally drop non-interactive decorative `StaticText`/`Text`/`Image` rows inside the document (the first body text per container is kept). Output is compressed: empty structural wrapper rows (a `Group`/`Pane` with no label, value or own action) are dropped and their children re-indented in place, keeping every index and `[offscreen:…]` tag, and a large surviving tree gains an `[output_hint: …]` line pointing at `content_only: true` and a smaller `max_elements`.";
+            // `max_elements` is the driver's own element budget, so it is
+            // advertised only when the driver schema carries no entry:
+            // additive, never re-defaulting a budget the driver documents
+            // itself. Without an entry the model has no way to plan a read
+            // size (`execute_get_window_state` assumes 250 when omitted and
+            // clamps the boosted budget to `MAX_DRIVER_ELEMENTS`).
+            props
+                .entry("max_elements".to_string())
+                .or_insert_with(|| json!({
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_DRIVER_ELEMENTS,
+                    "default": 250,
+                    "description": "Cap on tree elements walked/emitted (1-5000; the middleware assumes the driver walk budget of 250 when omitted). Pass a smaller cap (e.g. 100-200) to plan a shorter read instead of raising it: `content_only`/`compact` already boost the internal budget."
+                }));
+            let extra = "KUMOBOT ENHANCEMENTS: `ui_tree_revision` is a small monotonic counter (1, 2, 3...). Pass `content_only: true` on browsers to skip toolbar/bookmarks chrome and read web content directly (Chromium-family windows: tabs, extensions and bookmarks bar); offscreen web elements are tagged `[offscreen:above_toolbar]` / `[offscreen:below]` (pass `exclude_offscreen: true` to omit them); pass `compact: true` to additionally drop non-interactive decorative `StaticText`/`Text`/`Image` rows inside the document (the first body text per container is kept). `max_elements` caps the walked tree (1-5000), so a smaller cap is how you shrink a read. Output is compressed: empty structural wrapper rows (a `Group`/`Pane` with no label, value or own action) are dropped and their children re-indented in place, keeping every index and `[offscreen:…]` tag, and a large surviving tree gains an `[output_hint: …]` line pointing at `content_only: true` and a smaller `max_elements`.";
             updated_desc = Some(match updated_desc {
                 Some(d) if !d.trim().is_empty() => format!("{d}\n\n{extra}"),
                 _ => extra.to_string(),
@@ -568,6 +583,37 @@ mod tests {
                 .is_some_and(|d| d.contains("first body text per container is kept")),
             "{prop}"
         );
+    }
+
+    #[test]
+    fn augment_get_window_state_max_elements_documents_budget_without_clobbering() {
+        // The budget `get_window_state` really consumes is the driver's
+        // `max_elements`. A bare driver schema advertises none, leaving the
+        // model unable to plan a read size, so the augmentation must add a
+        // documented one.
+        let mut bare = json!({ "type": "object" });
+        augment_computer_tool_schema("get_window_state", Some("Walk"), &mut bare);
+        let prop = &bare["properties"]["max_elements"];
+        assert_eq!(prop["type"], "integer");
+        assert_eq!(prop["minimum"], 1);
+        assert_eq!(prop["maximum"], MAX_DRIVER_ELEMENTS);
+        assert_eq!(prop["default"], 250);
+        assert!(
+            prop["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("content_only") && d.contains("compact")),
+            "{prop}"
+        );
+
+        // A driver that documents its own budget keeps it: additive only,
+        // no re-defaulting.
+        let mut driver_doc = json!({
+            "type": "object",
+            "properties": { "max_elements": { "type": "integer", "default": 400 } }
+        });
+        augment_computer_tool_schema("get_window_state", Some("Walk"), &mut driver_doc);
+        assert_eq!(driver_doc["properties"]["max_elements"]["default"], 400);
+        assert_eq!(driver_doc["properties"]["content_only"]["default"], false);
     }
 
     #[test]
