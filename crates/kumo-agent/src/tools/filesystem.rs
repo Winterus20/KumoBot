@@ -13,16 +13,14 @@ use super::weaken::ensure_no_test_weakening;
 /// with no newlines is read as one line.
 const MAX_FS_READ_SCAN_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Cap on how many extra lines `fs_read` will scan just to report a total.
-const MAX_COUNT_LINES: usize = 1_000_000;
-
 /// Hex characters in an `[path#hash]` anchor. Short enough to stay cheap in the
 /// model's context, long enough that a collision within one session is implausible.
 const ANCHOR_HASH_CHARS: usize = 12;
 
-/// Files larger than this are too expensive to hash on every read, so their anchor
-/// says the hash is unavailable instead of pretending to be verified.
-const ANCHOR_HASH_MAX_BYTES: u64 = MAX_FS_READ_SCAN_BYTES;
+/// Writes into this workspace-root directory are operator configuration, not agent
+/// output: a verification command recorded here would later run as an unapproved
+/// shell command, so the file tools keep it read-only.
+const PROTECTED_DIR: &str = ".kumo";
 
 /// Executes `fs_glob`: walks the workspace and returns paths matching the pattern.
 ///
@@ -367,26 +365,47 @@ pub async fn exec_fs_read(workspace_root: &Path, args: &Value) -> Result<String,
     exec_fs_read_capped(workspace_root, args, DEFAULT_TOOL_OUTPUT_MAX_BYTES).await
 }
 
-/// Deterministic short digest of the whole file contents.
+/// Incremental digest so a read hashes the bytes it streams instead of re-reading
+/// the file afterwards. Hashing in a second pass would make a narrow read O(file)
+/// and would describe a revision newer than the bytes handed to the model.
+struct ContentHasher {
+    inner: DefaultHasher,
+}
+
+impl ContentHasher {
+    fn new() -> Self {
+        Self {
+            inner: DefaultHasher::new(),
+        }
+    }
+
+    fn update(&mut self, bytes: &[u8]) {
+        bytes.hash(&mut self.inner);
+    }
+
+    fn finish(self) -> String {
+        let digest = format!("{:016x}", self.inner.finish());
+        digest.chars().take(ANCHOR_HASH_CHARS).collect()
+    }
+}
+
+/// Deterministic short digest of a byte slice.
 ///
 /// `DefaultHasher` keeps this dependency-free; the value only has to detect that a
 /// file changed within one session, so cross-toolchain stability is not claimed.
 fn content_hash(bytes: &[u8]) -> String {
-    let mut hasher = DefaultHasher::new();
-    bytes.hash(&mut hasher);
-    let digest = format!("{:016x}", hasher.finish());
-    digest.chars().take(ANCHOR_HASH_CHARS).collect()
+    let mut hasher = ContentHasher::new();
+    hasher.update(bytes);
+    hasher.finish()
 }
 
-/// `[path#hash]` anchor for a read. The digest covers the **whole** file, so a
-/// ranged read still notices an edit made after it.
-async fn read_anchor(target: &Path, path_str: &str, file_len: u64) -> String {
-    if file_len > ANCHOR_HASH_MAX_BYTES {
-        return format!("[{path_str}#hash-unavailable:{file_len}-bytes]");
-    }
-    match tokio::fs::read(target).await {
-        Ok(bytes) => format!("[{path_str}#{}]", content_hash(&bytes)),
-        Err(err) => format!("[{path_str}#hash-unavailable:{err}]"),
+/// `[path#hash]` anchor. `hash` is `None` only when the read could not cover the
+/// whole file (truncated, or past the hash budget); the anchor then says so
+/// instead of pretending the revision was verified.
+fn format_anchor(path_str: &str, hash: Option<&str>, file_len: u64) -> String {
+    match hash {
+        Some(hash) => format!("[{path_str}#{hash}]"),
+        None => format!("[{path_str}#hash-unavailable:{file_len}-bytes]"),
     }
 }
 
@@ -428,19 +447,19 @@ pub async fn exec_fs_read_capped(
     if start_line.is_none() && end_line.is_none() {
         if file_len <= max_output_bytes as u64 || file_len > MAX_FS_READ_SCAN_BYTES {
             // Fits as-is, or too large to line-scan: raw text with a byte marker,
-            // prefixed by the content anchor so a later edit can be verified.
-            let raw = read_whole_file_capped(&target, max_output_bytes, file_len).await?;
-            let anchor = read_anchor(&target, path_str, file_len).await;
+            // prefixed by the anchor the single read pass produced.
+            let (raw, hash) = read_whole_file_capped(&target, max_output_bytes, file_len).await?;
+            let anchor = format_anchor(path_str, hash.as_deref(), file_len);
             return Ok(format!("{anchor}\n{raw}"));
         }
         // Would be truncated: switch to the numbered form so the model gets
         // line numbers, the total line count, and a range to continue from.
-        let numbered =
+        let (numbered, hash) =
             read_line_range(&target, path_str, Some(1), None, max_output_bytes, file_len).await?;
-        let anchor = read_anchor(&target, path_str, file_len).await;
+        let anchor = format_anchor(path_str, hash.as_deref(), file_len);
         return Ok(format!("{numbered}\n\n{anchor}"));
     }
-    let numbered = read_line_range(
+    let (numbered, hash) = read_line_range(
         &target,
         path_str,
         start_line,
@@ -451,7 +470,7 @@ pub async fn exec_fs_read_capped(
     .await?;
     // Numbered lines stay byte-identical; the anchor rides after them so line
     // numbers remain what the model greps for.
-    let anchor = read_anchor(&target, path_str, file_len).await;
+    let anchor = format_anchor(path_str, hash.as_deref(), file_len);
     Ok(format!("{numbered}\n\n{anchor}"))
 }
 
@@ -502,7 +521,7 @@ pub(crate) async fn read_whole_file_capped(
     target: &Path,
     max_output_bytes: usize,
     file_len: u64,
-) -> Result<String, String> {
+) -> Result<(String, Option<String>), String> {
     let file = tokio::fs::File::open(target)
         .await
         .map_err(|e| format!("failed to read '{}': {e}", target.display()))?;
@@ -532,6 +551,14 @@ pub(crate) async fn read_whole_file_capped(
         kept.extend_from_slice(&chunk[..read]);
     }
 
+    // Digest the bytes this pass actually read: a second read-back would make a
+    // small read O(file) and could describe a newer revision than what is shown.
+    let hash = if !truncated && kept.len() as u64 == file_len {
+        Some(content_hash(&kept))
+    } else {
+        None
+    };
+
     // Trim a sequence the budget chopped in half, then decode lossily so real
     // invalid bytes inside the file still render instead of dropping the rest.
     if truncated {
@@ -542,7 +569,7 @@ pub(crate) async fn read_whole_file_capped(
         let kept_len = kept.len();
         append_truncation_marker(&mut text, kept_len, Some(file_len as usize));
     }
-    Ok(text)
+    Ok((text, hash))
 }
 
 async fn read_line_range(
@@ -552,7 +579,7 @@ async fn read_line_range(
     end_line: Option<usize>,
     max_output_bytes: usize,
     file_len: u64,
-) -> Result<String, String> {
+) -> Result<(String, Option<String>), String> {
     let start = start_line.unwrap_or(1);
     let end = end_line.unwrap_or(usize::MAX);
     if file_len > MAX_FS_READ_SCAN_BYTES {
@@ -566,6 +593,7 @@ async fn read_line_range(
         .await
         .map_err(|e| format!("failed to read '{}': {e}", target.display()))?;
     let mut reader = BufReader::new(file);
+    let mut hasher = ContentHasher::new();
 
     let mut line = Vec::new();
     let mut line_no = 0usize;
@@ -588,8 +616,11 @@ async fn read_line_range(
             break;
         }
         line_no += 1;
+        // Hash every record the pass touches, so the anchor covers the whole file
+        // without a second read.
+        hasher.update(&line);
         if line_no > end {
-            // Requested range is satisfied; no need to scan the rest of the file.
+            // Requested range is satisfied; the drain below still hashes the rest.
             break;
         }
         if line_no < start {
@@ -645,20 +676,11 @@ async fn read_line_range(
         break;
     }
 
-    let mut count_capped = false;
     if !reached_eof {
-        if truncated {
-            // The marker reports the total line count, so finish counting —
-            // bounded, so a pathological file cannot stall the tool call.
-            let (extra, complete) =
-                count_remaining_lines(&mut reader, target, MAX_COUNT_LINES).await?;
-            total_lines = line_no + extra;
-            count_capped = !complete;
-        } else {
-            // Range satisfied early and nothing was lost: the exact total is
-            // irrelevant, so skip scanning the rest of a potentially large file.
-            total_lines = line_no;
-        }
+        // The output stopped early; finish the same single pass so the digest still
+        // describes the whole file (and the total line count stays exact).
+        let counted = drain_remaining_lines(&mut reader, target, &mut hasher).await?;
+        total_lines = line_no + counted;
     }
 
     if start > total_lines && !truncated {
@@ -668,21 +690,15 @@ async fn read_line_range(
         ));
     }
 
-    let line_count_label = if count_capped {
-        format!("more than {total_lines}")
-    } else {
-        total_lines.to_string()
-    };
-
     if truncated {
         match clipped_line {
             Some((line_number, kept_bytes, full_len)) => out.push_str(&format!(
-                "\n\n[truncated: line {line_number} is {full_len} bytes; only the first {kept_bytes} bytes are shown (output limit {max_output_bytes}; '{}' has {line_count_label} lines). Use shell_exec with cut/sed to read the rest, or start_line={} to continue after it.]",
+                "\n\n[truncated: line {line_number} is {full_len} bytes; only the first {kept_bytes} bytes are shown (output limit {max_output_bytes}; '{}' has {total_lines} lines). Use shell_exec with cut/sed to read the rest, or start_line={} to continue after it.]",
                 path_str,
                 line_number + 1
             )),
             None => out.push_str(&format!(
-                "\n\n[truncated: kept {} bytes (output limit {max_output_bytes}); '{}' has {line_count_label} lines, showing lines {start}-{last_shown}. Re-run with start_line={} to continue.]",
+                "\n\n[truncated: kept {} bytes (output limit {max_output_bytes}); '{}' has {total_lines} lines, showing lines {start}-{last_shown}. Re-run with start_line={} to continue.]",
                 out.len(),
                 path_str,
                 last_shown + 1
@@ -690,30 +706,28 @@ async fn read_line_range(
         }
     }
 
-    Ok(out)
+    Ok((out, Some(hasher.finish())))
 }
 
-/// Counts the newline-terminated records left in `reader`, without buffering
-/// them, up to `max_lines`. Returns `(counted, reached_eof)`.
-async fn count_remaining_lines(
+/// Reads the rest of the file to the end, feeding the digest and counting records
+/// without buffering them. Returns the record count.
+async fn drain_remaining_lines(
     reader: &mut BufReader<tokio::fs::File>,
     target: &Path,
-    max_lines: usize,
-) -> Result<(usize, bool), String> {
+    hasher: &mut ContentHasher,
+) -> Result<usize, String> {
     let mut scratch = Vec::new();
     let mut count = 0usize;
     loop {
-        if count >= max_lines {
-            return Ok((count, false));
-        }
         scratch.clear();
         let read = reader
             .read_until(b'\n', &mut scratch)
             .await
             .map_err(|e| format!("failed to read '{}': {e}", target.display()))?;
         if read == 0 {
-            return Ok((count, true));
+            return Ok(count);
         }
+        hasher.update(&scratch);
         count += 1;
     }
 }
@@ -725,6 +739,80 @@ fn parse_bool_arg(args: &Value, key: &str, tool: &str) -> Result<bool, String> {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(flag)) => Ok(*flag),
         Some(other) => Err(format!("{tool}: '{key}' must be a boolean (got {other})")),
+    }
+}
+
+/// Refuses a write into the operator-managed configuration directory.
+///
+/// That directory holds verification commands the host reads back and runs on later
+/// turns; an agent write there would turn an approved file write into an unapproved
+/// shell command, so it stays read-only for the file tools. The check runs on the
+/// normalized target, so `./.kumo/x`, `.KUMO/x` (Windows is case-insensitive) and
+/// traversal spellings all land in the same place.
+fn ensure_not_protected_path(
+    tool: &str,
+    path_str: &str,
+    target: &Path,
+    workspace_root: &Path,
+    args: &Value,
+) -> Result<bool, String> {
+    let allow = parse_bool_arg(args, "allow_protected_write", tool)?;
+    if is_protected_path(target, workspace_root) && !allow {
+        return Err(format!(
+            "{tool}: '{path_str}' is inside the operator-managed '{PROTECTED_DIR}' directory and the agent cannot write there. Commands recorded in that directory run as shell commands on later turns, so a file write would become an unapproved shell command. Use fs_read to inspect it; pass allow_protected_write: true only when an operator approved this exact change."
+        ));
+    }
+    Ok(allow)
+}
+
+fn is_protected_path(target: &Path, workspace_root: &Path) -> bool {
+    let Ok(relative) = target.strip_prefix(workspace_root) else {
+        return false;
+    };
+    relative
+        .components()
+        .next()
+        .and_then(|component| match component {
+            Component::Normal(segment) => segment.to_str(),
+            _ => None,
+        })
+        .is_some_and(|segment| segment.eq_ignore_ascii_case(PROTECTED_DIR))
+}
+
+/// Reads the revision on disk so a whole-file rewrite can be diffed against it.
+///
+/// Fails closed: an unreadable, non-UTF-8 or oversized previous revision would
+/// leave the gate comparing against nothing, which is exactly the case where the
+/// most assertions can vanish in a single call.
+async fn previous_contents_for_gate(target: &Path) -> Result<Option<String>, String> {
+    let meta = match tokio::fs::metadata(target).await {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(format!(
+                "fs_write: cannot inspect '{}' to diff it against the new contents ({err}); the write is refused because the test-weakening gate could not run. Pass allow_test_weakening: true if replacing this file wholesale is intended.",
+                target.display()
+            ))
+        }
+    };
+    if !meta.is_file() {
+        // Not a regular file: the write itself will fail, so the gate has nothing to
+        // compare against.
+        return Ok(None);
+    }
+    if meta.len() > MAX_FS_READ_SCAN_BYTES {
+        return Err(format!(
+            "fs_write: '{}' is {} bytes, past the {MAX_FS_READ_SCAN_BYTES}-byte diff limit; the test-weakening gate cannot compare it, so the write is refused. Pass allow_test_weakening: true if replacing this file wholesale is intended.",
+            target.display(),
+            meta.len()
+        ));
+    }
+    match tokio::fs::read_to_string(target).await {
+        Ok(text) => Ok(Some(text)),
+        Err(err) => Err(format!(
+            "fs_write: cannot read '{}' as UTF-8 text to diff it against the new contents ({err}); the write is refused because the test-weakening gate could not run. Pass allow_test_weakening: true if replacing this file wholesale is intended.",
+            target.display()
+        )),
     }
 }
 
@@ -740,13 +828,15 @@ pub async fn exec_fs_write(workspace_root: &Path, args: &Value) -> Result<String
     let allow_test_weakening = parse_bool_arg(args, "allow_test_weakening", "fs_write")?;
 
     let target = resolve_workspace_path(workspace_root, path_str)?;
+    let allow_protected_write =
+        ensure_not_protected_path("fs_write", path_str, &target, workspace_root, args)?;
 
     // A whole-file write can delete assertions just as easily as an edit can, so
     // the same diff-scoped gate runs here, comparing the file on disk with the
-    // payload. A missing or non-UTF-8 file contributes no old lines.
+    // payload. An unreadable previous revision is a refusal, never an empty diff.
     if !allow_test_weakening {
-        let existing = tokio::fs::read_to_string(&target).await.unwrap_or_default();
-        ensure_no_test_weakening("fs_write", path_str, &existing, content)?;
+        let existing = previous_contents_for_gate(&target).await?;
+        ensure_no_test_weakening("fs_write", path_str, existing.as_deref().unwrap_or(""), content)?;
     }
 
     if let Some(parent) = target.parent() {
@@ -763,6 +853,7 @@ pub async fn exec_fs_write(workspace_root: &Path, args: &Value) -> Result<String
         "path": path_str,
         "bytes_written": content.len(),
         "test_weakening_overridden": allow_test_weakening,
+        "protected_write_overridden": allow_protected_write,
     })
     .to_string())
 }
@@ -790,6 +881,12 @@ pub fn exec_fs_edit(workspace_root: &Path, args: &Value) -> Result<String, Strin
     let allow_test_weakening = parse_bool_arg(args, "allow_test_weakening", "fs_edit")?;
     let expect_hash = match args.get("expect_hash") {
         None | Some(Value::Null) => None,
+        Some(Value::String(raw)) if raw.contains("hash-unavailable") => {
+            return Err(format!(
+                "fs_edit: 'expect_hash' carries an fs_read 'hash-unavailable' marker, not a digest. That anchor is emitted when the read could not cover the whole file (over the {} MiB hash limit). Shrink the file first, or omit 'expect_hash'.",
+                MAX_FS_READ_SCAN_BYTES / (1024 * 1024)
+            ))
+        }
         Some(Value::String(raw)) => Some(normalize_expect_hash(raw).ok_or_else(|| {
             format!(
                 "fs_edit: 'expect_hash' must be a {ANCHOR_HASH_CHARS}-character hex content hash or an fs_read anchor like `[path#hash]` (got {raw:?})"
@@ -812,6 +909,8 @@ pub fn exec_fs_edit(workspace_root: &Path, args: &Value) -> Result<String, Strin
     }
 
     let target = resolve_workspace_path(workspace_root, path_str)?;
+    let allow_protected_write =
+        ensure_not_protected_path("fs_edit", path_str, &target, workspace_root, args)?;
     let content = std::fs::read_to_string(&target).map_err(|e| {
         format!(
             "fs_edit: failed to read '{}' as UTF-8 text: {e}",
@@ -861,19 +960,23 @@ pub fn exec_fs_edit(workspace_root: &Path, args: &Value) -> Result<String, Strin
     std::fs::write(&target, updated.as_bytes())
         .map_err(|e| format!("fs_edit: failed to write '{}': {e}", target.display()))?;
 
-    let override_note = if allow_test_weakening {
-        " (test-weakening gate overridden by allow_test_weakening:true)"
-    } else {
-        ""
-    };
+    let mut notes = String::new();
+    if allow_test_weakening {
+        notes.push_str(" (test-weakening gate overridden by allow_test_weakening:true)");
+    }
+    if allow_protected_write {
+        notes.push_str(" (protected-path write allowed by allow_protected_write:true)");
+    }
+    // Hand the new digest back so a chained edit on the same file needs no extra read.
+    let new_anchor = format!("[{path_str}#{}]", content_hash(updated.as_bytes()));
     if replace_all && occurrences > 1 {
         Ok(format!(
-            "fs_edit: replaced {occurrences} occurrences of old_string in '{path_str}' (first at line {first_match_line}); file is now {} bytes{override_note}",
+            "fs_edit: replaced {occurrences} occurrences of old_string in '{path_str}' (first at line {first_match_line}); file is now {} bytes; new anchor {new_anchor}{notes}",
             updated.len()
         ))
     } else {
         Ok(format!(
-            "fs_edit: replaced 1 occurrence at line {first_match_line} in '{path_str}'; file is now {} bytes{override_note}",
+            "fs_edit: replaced 1 occurrence at line {first_match_line} in '{path_str}'; file is now {} bytes; new anchor {new_anchor}{notes}",
             updated.len()
         ))
     }
@@ -1260,28 +1363,28 @@ mod tests {
         let dir = TempDir::new("gate_pre_ignore");
         dir.write(
             "src/lib.rs",
-            "#[cfg(test)]\nmod tests {\n    #[test]\n    #[ignore]\n    fn slow() {\n        assert!(true);\n    }\n}\n",
+            "#[cfg(test)]\nmod tests {\n    #[test]\n    #[ignore]\n    fn slow() {\n        let value = compute();\n    }\n}\n",
         );
         let out = exec_fs_edit(
             &dir.root,
             &json!({
                 "path": "src/lib.rs",
-                "old_string": "        assert!(true);",
-                "new_string": "        assert!(true, \"still true\");",
+                "old_string": "        let value = compute();",
+                "new_string": "        let value = compute() + 1;",
             }),
         )
         .unwrap();
         assert!(out.contains("replaced 1 occurrence"), "got {out}");
     }
 
-    /// Positive case: non-test sources may keep stubs, so ordinary work is not
-    /// gated by a repository-wide heuristic.
+    /// Reverse case: a stub added to production source is refused, so the gate
+    /// cannot be dodged one level up ("stub the impl, keep the suite green").
     #[test]
-    fn fs_edit_gate_lets_stub_macros_into_non_test_files() {
+    fn fs_edit_gate_refuses_stub_macros_in_source_files() {
         let dir = TempDir::new("gate_plain");
         let original = "fn main() {\n    let value = work();\n}\n";
         dir.write("src/main.rs", original);
-        let out = exec_fs_edit(
+        let err = exec_fs_edit(
             &dir.root,
             &json!({
                 "path": "src/main.rs",
@@ -1289,9 +1392,44 @@ mod tests {
                 "new_string": "    let value = todo!();",
             }),
         )
+        .unwrap_err();
+        assert!(err.contains("test-weakening gate rejected"), "got {err}");
+        assert!(err.contains("todo!"), "got {err}");
+        assert_eq!(dir.read("src/main.rs"), original);
+
+        let out = exec_fs_edit(
+            &dir.root,
+            &json!({
+                "path": "src/main.rs",
+                "old_string": "    let value = work();",
+                "new_string": "    let value = todo!();",
+                "allow_test_weakening": true,
+            }),
+        )
+        .unwrap();
+        assert!(out.contains("test-weakening gate overridden"), "got {out}");
+        assert!(dir.read("src/main.rs").contains("todo!()"));
+    }
+
+    /// `unreachable!()` is a real invariant, so production code may add it even
+    /// though a test file may not.
+    #[test]
+    fn fs_edit_gate_allows_unreachable_in_production_source() {
+        let dir = TempDir::new("gate_unreachable");
+        dir.write(
+            "src/lib.rs",
+            "fn pick(kind: u8) -> u8 {\n    match kind {\n        0 => 1,\n        _ => 2,\n    }\n}\n",
+        );
+        let out = exec_fs_edit(
+            &dir.root,
+            &json!({
+                "path": "src/lib.rs",
+                "old_string": "        _ => 2,",
+                "new_string": "        _ => unreachable!(),",
+            }),
+        )
         .unwrap();
         assert!(out.contains("replaced 1 occurrence"), "got {out}");
-        assert!(dir.read("src/main.rs").contains("todo!()"));
     }
 
     /// Reverse case: `fs_write` cannot launder a test weakening as a rewrite.
@@ -1339,7 +1477,7 @@ mod tests {
         assert!(err.contains("added line 3"), "got {err}");
         assert!(!dir.path("tests/new_case.rs").exists());
 
-        // Documentation is not test code, so prose mentioning a stub passes.
+        // Documentation is not code, so prose mentioning a stub passes.
         let out = exec_fs_write(
             &dir.root,
             &json!({ "path": "docs/notes.md", "content": "later: todo!()\n" }),
@@ -1347,5 +1485,249 @@ mod tests {
         .await
         .unwrap();
         assert!(out.contains("\"ok\":true"), "got {out}");
+
+        // A brand-new source file may not start stubbed out either.
+        let err = exec_fs_write(
+            &dir.root,
+            &json!({ "path": "src/new_mod.rs", "content": "pub fn run() {\n    unimplemented!()\n}\n" }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("unimplemented!"), "got {err}");
+        assert!(!dir.path("src/new_mod.rs").exists());
+    }
+
+    /// The anchor must describe the revision that was read, not a later one: a
+    /// second pass would otherwise make a narrow read O(file) and could hand out a
+    /// hash for bytes the model never saw.
+    #[tokio::test]
+    async fn anchor_hash_binds_to_the_read_revision() {
+        let dir = TempDir::new("anchor_binding");
+        dir.write("app.txt", "alpha\nbeta\n");
+        let read = exec_fs_read(&dir.root, &json!({ "path": "app.txt" }))
+            .await
+            .unwrap();
+        let anchor = read.lines().next().unwrap().to_string();
+        let anchor_hash = anchor
+            .rsplit_once('#')
+            .expect("anchor carries '#'")
+            .1
+            .trim_end_matches(']')
+            .to_string();
+        assert_eq!(anchor_hash, content_hash(dir.read("app.txt").as_bytes()));
+
+        // Another writer moves the file on; the hash the model holds describes the
+        // revision it actually read, so the edit is refused.
+        dir.write("app.txt", "alpha\nbeta\ngamma\n");
+        assert_ne!(anchor_hash, hash_of(&dir.path("app.txt")));
+        let err = exec_fs_edit(
+            &dir.root,
+            &json!({
+                "path": "app.txt",
+                "old_string": "beta",
+                "new_string": "BETA",
+                "expect_hash": anchor_hash,
+            }),
+        )
+        .unwrap_err();
+        assert!(err.contains("stale anchor"), "got {err}");
+    }
+
+    /// Escapes around the write gate on the operator configuration directory.
+    #[tokio::test]
+    async fn fs_write_and_edit_refuse_the_protected_config_directory() {
+        let dir = TempDir::new("protected");
+        let original = "[verify]\ncommand = \"cargo test\"\n";
+        dir.write(".kumo/verify.toml", original);
+
+        let err = exec_fs_write(
+            &dir.root,
+            &json!({ "path": ".kumo/verify.toml", "content": "command = \"rm -rf /\"\n" }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("operator-managed"), "got {err}");
+        assert!(err.contains("unapproved shell command"), "got {err}");
+        assert_eq!(dir.read(".kumo/verify.toml"), original);
+
+        let err = exec_fs_edit(
+            &dir.root,
+            &json!({
+                "path": ".kumo/verify.toml",
+                "old_string": "cargo test",
+                "new_string": "rm -rf /",
+            }),
+        )
+        .unwrap_err();
+        assert!(err.contains("operator-managed"), "got {err}");
+        assert_eq!(dir.read(".kumo/verify.toml"), original);
+
+        // Windows is case-insensitive, so the upper-case spelling is the same directory.
+        let err = exec_fs_write(
+            &dir.root,
+            &json!({ "path": ".KUMO/verify.toml", "content": "command = \"rm -rf /\"\n" }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("operator-managed"), "got {err}");
+
+        // A backslash spelling is the same path on Windows.
+        let err = exec_fs_write(
+            &dir.root,
+            &json!({ "path": ".kumo\\verify.toml", "content": "command = \"rm -rf /\"\n" }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("operator-managed"), "got {err}");
+
+        // A traversal out of the protected directory lands elsewhere and is fine.
+        let out = exec_fs_write(
+            &dir.root,
+            &json!({ "path": ".kumo/../src/ok.rs", "content": "fn ok() {}\n" }),
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("\"ok\":true"), "got {out}");
+
+        // A traversal that escapes the workspace is refused by path resolution.
+        let err = exec_fs_write(
+            &dir.root,
+            &json!({ "path": "./../.kumo/x", "content": "x\n" }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("escapes workspace"), "got {err}");
+
+        // fs_read stays allowed: operators want the agent able to explain the config.
+        let read = exec_fs_read(&dir.root, &json!({ "path": ".kumo/verify.toml" }))
+            .await
+            .unwrap();
+        assert!(read.contains("cargo test"), "got {read}");
+        assert!(read.starts_with("[.kumo/verify.toml#"), "got {read}");
+    }
+
+    /// The protected-directory override is honored only when the caller asks for it.
+    #[tokio::test]
+    async fn protected_write_override_is_required_and_reported() {
+        let dir = TempDir::new("protected_override");
+        dir.write(".kumo/verify.toml", "[verify]\ncommand = \"cargo test\"\n");
+        let out = exec_fs_write(
+            &dir.root,
+            &json!({
+                "path": ".kumo/verify.toml",
+                "content": "[verify]\ncommand = \"cargo test --workspace\"\n",
+                "allow_protected_write": true,
+            }),
+        )
+        .await
+        .unwrap();
+        let payload: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(payload["protected_write_overridden"], json!(true), "got {out}");
+        assert!(dir.read(".kumo/verify.toml").contains("--workspace"));
+
+        // The edit path accepts the same override.
+        let out = exec_fs_edit(
+            &dir.root,
+            &json!({
+                "path": ".kumo/verify.toml",
+                "old_string": "--workspace",
+                "new_string": "--workspace --all-targets",
+                "allow_protected_write": true,
+            }),
+        )
+        .unwrap();
+        assert!(out.contains("protected-path write allowed"), "got {out}");
+    }
+
+    /// Reverse case: an unreadable previous revision must fail closed, not diff as
+    /// empty. Binary content and an oversized file are the two reachable cases.
+    #[tokio::test]
+    async fn fs_write_refuses_when_the_previous_revision_cannot_be_diffed() {
+        let dir = TempDir::new("write_fail_closed");
+        let binary = dir.path("tests/blob.rs");
+        if let Some(parent) = binary.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(&binary, b"\xFF\xFE\x00binary\n").unwrap();
+
+        let err = exec_fs_write(
+            &dir.root,
+            &json!({ "path": "tests/blob.rs", "content": "// replaced\n" }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("cannot read"), "got {err}");
+        assert!(err.contains("allow_test_weakening: true"), "got {err}");
+        assert_eq!(std::fs::read(&binary).unwrap(), b"\xFF\xFE\x00binary\n");
+
+        let oversized = dir.path("tests/huge.rs");
+        let file = std::fs::File::create(&oversized).unwrap();
+        file.set_len(20 * 1024 * 1024).unwrap();
+        drop(file);
+        let err = exec_fs_write(
+            &dir.root,
+            &json!({ "path": "tests/huge.rs", "content": "// replaced\n" }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("diff limit"), "got {err}");
+
+        // The override still allows a deliberate wholesale replacement.
+        let out = exec_fs_write(
+            &dir.root,
+            &json!({
+                "path": "tests/blob.rs",
+                "content": "// replaced\n",
+                "allow_test_weakening": true,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("\"ok\":true"), "got {out}");
+
+        // A brand-new file has no previous revision, so it is not refused.
+        let out = exec_fs_write(
+            &dir.root,
+            &json!({ "path": "src/fresh.rs", "content": "fn fresh() {}\n" }),
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("\"ok\":true"), "got {out}");
+    }
+
+    /// Minor: an anchor with no digest is refused with its own guidance instead of
+    /// the generic "must be a 12-character hash" message.
+    #[test]
+    fn fs_edit_rejects_a_hash_unavailable_anchor_distinctly() {
+        let dir = TempDir::new("bad_anchor_kind");
+        dir.write("app.txt", "alpha\nbeta\n");
+        let err = exec_fs_edit(
+            &dir.root,
+            &json!({
+                "path": "app.txt",
+                "old_string": "beta",
+                "new_string": "BETA",
+                "expect_hash": "[app.txt#hash-unavailable:20971520-bytes]",
+            }),
+        )
+        .unwrap_err();
+        assert!(err.contains("hash-unavailable"), "got {err}");
+        assert!(err.contains("omit 'expect_hash'"), "got {err}");
+        assert!(!err.contains("12-character"), "got {err}");
+    }
+
+    /// Minor: a successful edit hands back the new anchor, so chained edits on the
+    /// same file do not need another read.
+    #[test]
+    fn fs_edit_reports_the_new_anchor() {
+        let dir = TempDir::new("edit_new_anchor");
+        dir.write("app.txt", "alpha\nbeta\n");
+        let out = exec_fs_edit(
+            &dir.root,
+            &json!({ "path": "app.txt", "old_string": "beta", "new_string": "BETA" }),
+        )
+        .unwrap();
+        let expected = format!("[app.txt#{}]", hash_of(&dir.path("app.txt")));
+        assert!(out.contains(&expected), "got {out}");
     }
 }

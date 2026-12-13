@@ -22,7 +22,7 @@ fn builtin_tool_defs_internal(include_fs_edit: bool) -> Vec<ChatToolDef> {
     let mut defs = vec![
         ChatToolDef {
             name: "fs_read".to_string(),
-            description: "Read a UTF-8 text file inside the workspace directory, optionally by line range. The output starts (raw form) or ends (numbered form) with a `[path#hash]` anchor over the whole file; pass that hash to `fs_edit` as `expect_hash` so an edit fails instead of landing on a revision you never read."
+            description: "Read a UTF-8 text file inside the workspace directory, optionally by line range. The output starts (raw form) or ends (numbered form) with a `[path#hash]` anchor computed from the same pass that produced the text; pass that hash to `fs_edit` as `expect_hash` so an edit fails instead of landing on a revision you never read. Anchors read `hash-unavailable` when the read could not cover the whole file."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -43,7 +43,8 @@ fn builtin_tool_defs_internal(include_fs_edit: bool) -> Vec<ChatToolDef> {
                 "properties": {
                     "path": { "type": "string", "description": "Relative path within workspace" },
                     "content": { "type": "string", "description": "Full UTF-8 file contents" },
-                    "allow_test_weakening": { "type": "boolean", "description": "Opt out of the test-weakening gate for this write: a test file may then lose assertions or gain #[ignore]/stub macros. Default false; the approval gate still applies." }
+                    "allow_test_weakening": { "type": "boolean", "description": "Opt out of the test-weakening gate for this write: a test file may then lose assertions or gain #[ignore]/stub macros, and production code may gain todo!/unimplemented! stubs. Default false; the flag is visible in the approval prompt." },
+                    "allow_protected_write": { "type": "boolean", "description": "Permit writing inside the operator-managed '.kumo' directory, which is read-only for the agent because commands recorded there later run as shell commands. Default false; requires an operator approval." }
                 },
                 "required": ["path", "content"],
                 // Closed shape: extra keys (a forged `tool_name`/`command`)
@@ -238,7 +239,7 @@ pub fn fs_edit_tool_def() -> ChatToolDef {
     ChatToolDef {
         name: "fs_edit".to_string(),
         description:
-            "Replace an exact snippet inside an existing UTF-8 file without rewriting the whole file (requires Approval Gate confirmation). Fails when `old_string` is not unique unless `replace_all` is true. Edits that weaken test code (new #[ignore], deleted assertions, removed #[should_panic], new todo!/unimplemented!/unreachable! stubs) are refused unless `allow_test_weakening` is true."
+            "Replace an exact snippet inside an existing UTF-8 file without rewriting the whole file (requires Approval Gate confirmation). Fails when `old_string` is not unique unless `replace_all` is true. Edits that weaken code are refused: new #[ignore]/cfg_attr(ignore), deleted assertions (including tautologies that replace them), a removed #[should_panic], and new todo!/unimplemented! stubs — in test files and in production sources. Writes inside the operator-managed '.kumo' directory are read-only for the agent."
                 .to_string(),
         input_schema: json!({
             "type": "object",
@@ -247,8 +248,9 @@ pub fn fs_edit_tool_def() -> ChatToolDef {
                 "old_string": { "type": "string", "description": "Exact text to replace; must occur exactly once unless replace_all is true" },
                 "new_string": { "type": "string", "description": "Replacement text; must differ from old_string" },
                 "replace_all": { "type": "boolean", "description": "Replace every occurrence instead of requiring a unique match (default false)" },
-                "expect_hash": { "type": "string", "description": "Content hash from an fs_read anchor ([path#hash]). When set, the edit is refused if the file changed since that read: `stale anchor: expected #..., current #... — re-read the file`" },
-                "allow_test_weakening": { "type": "boolean", "description": "Opt out of the test-weakening gate for this edit (default false). The approval gate still applies." }
+                "expect_hash": { "type": "string", "description": "Content hash from an fs_read anchor ([path#hash]), computed over the bytes that read returned. When set, the edit is refused if the file changed since that read: `stale anchor: expected #..., current #... — re-read the file`" },
+                "allow_test_weakening": { "type": "boolean", "description": "Opt out of the test-weakening gate for this edit (default false). The flag is visible in the approval prompt." },
+                "allow_protected_write": { "type": "boolean", "description": "Permit editing inside the operator-managed '.kumo' directory. Default false; requires an operator approval." }
             },
             "required": ["path", "old_string", "new_string"],
             "additionalProperties": false
