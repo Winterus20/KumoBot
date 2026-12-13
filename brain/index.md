@@ -52,17 +52,17 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. **Oturum başında tam m
 
 <!-- BEGIN GENERATED:research -->
 - [research/README.md](research/README.md) — araştırma standardı ve kök docs/ köprüsü; tam harita ve docs listesi orada.
-Toplam 89 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
-- [Harness Entegrasyon Araştırması](research/2026-12-13-harness-entegrasyon-arastirmasi.md)
-- [Computer Use — Tek Plan (2026-12-13 Karar Toplamı)](research/2026-12-13-computer-use-plan.md)
-- [Computer Use Planı Değerlendirmesi (2026-12-13)](research/2026-12-13-computer-use-plan-degerlendirme.md)
-- [Computer Use Kod Çalıştırma Güvenliği](research/2026-12-13-computer-use-kod-calistirma-guvenligi.md)
-- [Computer Use Araç Optimizasyonu (2026-12-13)](research/2026-12-13-computer-use-arac-optimizasyon.md)
-- [Computer Use Rakip Fark Analizi (2026-12-13)](research/2026-12-13-computer-use-rakip-fark-analizi.md)
-- [Faz D Spike Koşu Kitabı — S-D1..S-D4 (Admin Oturumu)](research/2026-12-13-faz-d-spike-runbook.md)
-- [OpenRouter Sağlayıcı Araştırması (KumoBot)](research/2026-12-12-provider-openrouter.md)
-- [Sağlayıcı ekranları UI/UX araştırması ve tasarım brief'i](research/2026-12-12-provider-ui-arastirma.md)
-- [OpenRouter Ori CLI — stdio ACP sunucu modu doğrulaması](research/2026-12-12-provider-ori-verify.md)
+Toplam 88 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+- [Harness Entegrasyon Planı](research/2026-12-13-harness-entegrasyon-plani.md)
+- [Reason (reason.bot) — Web Arayüzü UI Dili Araştırması](research/ui-2026-12-09/reason.md)
+- [Prompt Cache'ini Kırmadan Modele Kullanım ve Bütçe Göstermek](research/usage-meter-injection.md)
+- [Reason Machine mi, Reason (reason.bot) mi? — UI araştırması](research/ui-2026-12-09/reason-machine.md)
+- [Rakozo (Rakazo) ve MausBot — UI Dili Araştırması](research/ui-2026-12-09/rakozo-mausbot.md)
+- [OpenBot UI Dili Araştırması](research/ui-2026-12-09/openbot.md)
+- [Liquid Glass araştırması ve KumoBot için "AI slop olmadan cam" kural seti](research/ui-2026-12-09/liquid-glass.md)
+- [Grok ve GrokBot Arayüzleri — UI Dili Araştırması](research/ui-2026-12-09/grokbot.md)
+- [KumoBot Mevcut Web Arayüzü Denetimi — current-ui-audit](research/ui-2026-12-09/current-ui-audit.md)
+- [KumoBot Web Arayüzü Görsel Yenileme — Kodlama Planı](research/ui-2026-12-09/coding-plan.md)
 <!-- END GENERATED:research -->
 
 ---
@@ -70,22 +70,22 @@ Toplam 89 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 203 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
-- **2026-12-13** — [2026-12-13 — Harness Entegrasyon Araştırması (angelX / Nomos / Andorra Code)](log/2026-12-13-harness-entegrasyon-arastirmasi.md)
-- **2026-12-13** — [2026-12-13 — Computer Use: ikinci geri bildirim turu (pano metni, okuma bütçesi, tek Devr…](log/2026-12-13-computer-geri-bildirim-ikinci-tur.md)
-- **2026-12-13** — [2026-12-13 — Bot geri bildirim araçları (pano, compact, wait_for_window, list_screens, ca…](log/2026-12-13-bot-geri-bildirim-araclari.md)
-- **2026-12-13** — [2026-12-13 — Computer Use: Devral tıklaması, girdi kilidi ve pencere odağı](log/2026-12-13-computer-use-devral-kilit-odak.md)
+Toplam 204 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-13** — [2026-12-13 — Harness Entegrasyonu Uygulaması (7 paket, paralel)](log/2026-12-13-harness-entegrasyon-uygulamasi.md)
 - **2026-12-13** — [UI/UX ve Motion Overhaul (Dalga 1 + Dalga 2)](log/2026-12-13-ui-ux-motion-overhaul.md)
 - **2026-12-13** — [2026-12-13 — Overlay görünmezliği + DPI tıklama düzeltmesi (canlı doğrulamalı)](log/2026-12-13-overlay-gorunmezlik-dpi-duzeltme.md)
+- **2026-12-13** — [2026-12-13 — Harness Entegrasyon Araştırması (angelX / Nomos / Andorra Code)](log/2026-12-13-harness-entegrasyon-arastirmasi.md)
 - **2026-12-13** — [2026-12-13 — Masaüstü overlay genişlemesi: onay kartı, anlatım balonu, girdi kilidi, onay…](log/2026-12-13-desktop-overlay-onay-anlatim-kilit.md)
 - **2026-12-13** — [2026-12-13 — Computer Use Middleware, Görünürlük Koruması ve Onay/Durum Senkronu](log/2026-12-13-computer-use-middleware-ve-senkron.md)
 - **2026-12-13** — [2026-12-13 — Computer Use Wave 3 (Faz C artıkları + Faz D hazırlığı)](log/2026-12-13-computer-use-faz-d-hazirlik.md)
+- **2026-12-13** — [2026-12-13 — Computer Use: Devral tıklaması, girdi kilidi ve pencere odağı](log/2026-12-13-computer-use-devral-kilit-odak.md)
 - **2026-12-13** — [2026-12-13 — Computer-use araç iyileştirmeleri + sistem geneli overlay](log/2026-12-13-computer-use-arac-iyilestirmeleri-overlay.md)
 - **2026-12-13** — [2026-12-13 — Bilgisayar Oturumu Bot-Tetiklemeli Otomatik Başlatma ve Ekran Üstü Devral / ✕](log/2026-12-13-computer-otomatik-baslatma.md)
+- **2026-12-13** — [2026-12-13 — Computer Use: ikinci geri bildirim turu (pano metni, okuma bütçesi, tek Devr…](log/2026-12-13-computer-geri-bildirim-ikinci-tur.md)
 - **2026-12-13** — [2026-12-13 — Canlı ekran overlay: orbit ışıkları, Devral hapı, sağ üst çıkış](log/2026-12-13-canli-ekran-overlay.md)
 - **2026-12-13** — [2026-12-13 — Büyük Dosya Auditi ve Bölme Standardı](log/2026-12-13-buyuk-dosya-auditi.md)
+- **2026-12-13** — [2026-12-13 — Bot geri bildirim araçları (pano, compact, wait_for_window, list_screens, ca…](log/2026-12-13-bot-geri-bildirim-araclari.md)
 - **2026-12-12** — [2026-12-12 — UI overhaul + beş denetçinin MAJOR/MINOR bulgularının düzeltmesi (toplu)](log/2026-12-12-ui-overhaul-ve-denetim-duzeltmeleri.md)
-- **2026-12-12** — [2026-12-12 — Sessiz hatalar düzeltme paketi + sağlayıcı birleştirmesi](log/2026-12-12-sessiz-hatalar-provider-duzeltmeleri.md)
 <!-- END GENERATED:log -->
 
 ---
