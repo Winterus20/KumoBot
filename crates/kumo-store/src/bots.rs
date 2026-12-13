@@ -244,6 +244,18 @@ fn validate_computer_config(mut computer: ComputerConfig) -> StoreResult<Compute
         }
     }
     computer.mcp_servers = servers;
+
+    // O4: the approval wait is either indefinite (`None`) or a sane
+    // finite window — a zero/tiny value would auto-deny prompts before
+    // the user could read them, and an unbounded one is just `None`
+    // spelled expensively.
+    if let Some(secs) = computer.approval_timeout_secs {
+        if !(5..=3600).contains(&secs) {
+            return Err(StoreError::Validation(format!(
+                "computer approval_timeout_secs {secs} must be None or within 5..=3600"
+            )));
+        }
+    }
     Ok(computer)
 }
 
@@ -718,6 +730,7 @@ mod tests {
             vm_placement: VmPlacement::Vps,
             mcp_servers: vec!["playwright".into(), "vision".into()],
             visual_input: true,
+            approval_timeout_secs: Some(120),
         }
     }
 
@@ -750,6 +763,7 @@ mod tests {
                 vm_placement: VmPlacement::Local,
                 mcp_servers: Vec::new(),
                 visual_input: false,
+                approval_timeout_secs: None,
             }
         );
 
@@ -757,7 +771,7 @@ mod tests {
         let json = serialize_computer_config(&custom).unwrap();
         assert_eq!(
             json,
-            r#"{"mode":"browser","permission_level":"sor","browser_profile":"real","captcha_policy":"handback","vm_placement":"vps","mcp_servers":["playwright","vision"],"visual_input":true}"#
+            r#"{"mode":"browser","permission_level":"sor","browser_profile":"real","captcha_policy":"handback","vm_placement":"vps","mcp_servers":["playwright","vision"],"visual_input":true,"approval_timeout_secs":120}"#
         );
         assert_eq!(
             deserialize_computer_config(Some(&json)).unwrap(),
@@ -926,6 +940,40 @@ mod tests {
             normalized.mcp_servers,
             vec!["alpha".to_string(), "beta-1".to_string()]
         );
+    }
+
+    #[test]
+    fn computer_approval_timeout_secs_range_checked() {
+        // O4: indefinite (`None`) or a finite window — both bounds of
+        // the accepted range are inclusive.
+        for ok in [None, Some(5), Some(30), Some(3600)] {
+            let config = ComputerConfig {
+                approval_timeout_secs: ok,
+                ..Default::default()
+            };
+            assert_eq!(
+                validate_computer_config(config)
+                    .unwrap()
+                    .approval_timeout_secs,
+                ok,
+                "{ok:?} must be accepted unchanged"
+            );
+        }
+        // Zero/tiny values would auto-deny before the prompt could be
+        // read; anything past an hour is refused whole, like the
+        // malformed allowlist entries above.
+        for bad in [Some(0), Some(4), Some(3601), Some(u64::MAX)] {
+            let config = ComputerConfig {
+                approval_timeout_secs: bad,
+                ..Default::default()
+            };
+            let err = validate_computer_config(config)
+                .expect_err("out-of-range timeout must be rejected");
+            assert!(
+                matches!(err, StoreError::Validation(_)),
+                "range refusal is a Validation error: {err:?}"
+            );
+        }
     }
 
     #[tokio::test]

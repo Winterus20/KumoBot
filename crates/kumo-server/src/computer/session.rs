@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -20,8 +21,8 @@ use kumo_mcp::McpManager;
 use kumo_proto::{
     bound_computer_targets, ComputerAppKind, ComputerControlHolder, ComputerDriverStatus,
     ComputerDriverUnavailableReason, ComputerMode, ComputerSessionDto, ComputerSessionState,
-    ComputerTakeoverAction, ComputerTakeoverResponse, ComputerTargetInfo, McpServerStatus,
-    UpdateBotRequest,
+    ComputerTakeoverAction, ComputerTakeoverResponse, ComputerTargetInfo, EventEnvelope, EventKind,
+    McpServerStatus, UpdateBotRequest,
 };
 use kumo_security::ComputerControl;
 use kumo_store::Db;
@@ -123,6 +124,53 @@ pub fn fmt_rfc3339(t: SystemTime) -> String {
 
 pub fn now_rfc3339() -> String {
     fmt_rfc3339(SystemTime::now())
+}
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+/// Maximum narration tail kept per bot (in chars); the overlay only
+/// needs the latest assistant text, never the whole turn.
+pub const NARRATION_TAIL_MAX_CHARS: usize = 400;
+
+/// Wire-facing snapshot of one bot's latest narration (assistant text
+/// as streamed to chat clients), consumed by the overlay-state
+/// endpoint. `turn_id` stays internal to the manager.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NarrationSnapshot {
+    pub text: String,
+    pub at_unix_ms: i64,
+    pub streaming: bool,
+}
+
+/// Internal per-bot narration record: the tail, its last-update time,
+/// whether the turn is still streaming text, and the owning turn id
+/// (a changed turn id on the next delta resets the tail so a new
+/// turn's text never mixes with the previous turn's).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct NarrationRecord {
+    text_tail: String,
+    at_unix_ms: i64,
+    streaming: bool,
+    turn_id: String,
+}
+
+fn trim_tail_to_chars(s: &mut String, max_chars: usize) {
+    let count = s.chars().count();
+    if count <= max_chars {
+        return;
+    }
+    let drop = count - max_chars;
+    let byte_idx = s
+        .char_indices()
+        .nth(drop)
+        .map(|(i, _)| i)
+        .unwrap_or_else(|| s.len());
+    s.drain(..byte_idx);
 }
 
 fn instant_to_rfc3339(t: Instant) -> String {
@@ -502,6 +550,14 @@ pub struct ComputerSessionManager {
     /// Wired once by kumod bootstrap; `None` in tests/embeddings,
     /// where overlay spawn is a no-op (today's behavior).
     overlay_api_base: Arc<StdMutex<Option<String>>>,
+    /// Latest narration (streamed assistant text tail) per bot, fed by
+    /// the broadcast tap in [`Self::spawn_narration_tap`]. In-memory
+    /// only: a daemon restart loses it, and the overlay simply shows
+    /// no narration until the next text delta lands.
+    narrations: Arc<StdMutex<HashMap<String, NarrationRecord>>>,
+    /// One-shot guard so the narration tap task is spawned at most
+    /// once per manager instance, however often `build_router` runs.
+    narration_tap_started: Arc<AtomicBool>,
 }
 
 /// Whether `exe` is the real `kumod` binary (the only process the
@@ -521,6 +577,8 @@ impl ComputerSessionManager {
             shared_control: Arc::new(StdMutex::new(None)),
             overlay_processes: Arc::new(StdMutex::new(HashMap::new())),
             overlay_api_base: Arc::new(StdMutex::new(None)),
+            narrations: Arc::new(StdMutex::new(HashMap::new())),
+            narration_tap_started: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -823,6 +881,13 @@ impl ComputerSessionManager {
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.remove(bot_id);
         }
+        {
+            let mut guard = self
+                .narrations
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(bot_id);
+        }
         if let Some(control) = self.control_ref() {
             control.forget(bot_id);
         }
@@ -838,6 +903,121 @@ impl ComputerSessionManager {
         if let Some(control) = self.control_ref() {
             control.note_driver_ok(bot_id);
         }
+    }
+
+    /// Record one streamed assistant-text delta for the overlay's
+    /// narration line. A delta whose `turn_id` differs from the stored
+    /// record resets the tail first (turn start: the previous turn's
+    /// text must never mix into the new turn's narration). The tail is
+    /// trimmed to the last [`NARRATION_TAIL_MAX_CHARS`] chars and the
+    /// record is marked streaming until the turn/tool boundary in
+    /// [`Self::finish_narration`].
+    pub fn note_narration(&self, bot_id: &str, turn_id: &str, delta: &str) {
+        if delta.is_empty() {
+            return;
+        }
+        let mut guard = self
+            .narrations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let record = guard
+            .entry(bot_id.to_string())
+            .or_insert_with(|| NarrationRecord {
+                text_tail: String::new(),
+                at_unix_ms: 0,
+                streaming: false,
+                turn_id: String::new(),
+            });
+        if record.turn_id != turn_id {
+            record.text_tail.clear();
+            record.turn_id = turn_id.to_string();
+        }
+        record.text_tail.push_str(delta);
+        trim_tail_to_chars(&mut record.text_tail, NARRATION_TAIL_MAX_CHARS);
+        record.streaming = true;
+        record.at_unix_ms = now_unix_ms();
+    }
+
+    /// Mark a bot's narration as no longer streaming (tool-call
+    /// boundary or turn end). The tail and its timestamp are kept so
+    /// the overlay can still show the last text with
+    /// `streaming: false`. No record is created when none exists.
+    pub fn finish_narration(&self, bot_id: &str) {
+        let mut guard = self
+            .narrations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(record) = guard.get_mut(bot_id) {
+            record.streaming = false;
+        }
+    }
+
+    /// The bot's latest narration snapshot, if any text was ever
+    /// recorded for it.
+    pub fn narration_for(&self, bot_id: &str) -> Option<NarrationSnapshot> {
+        let guard = self
+            .narrations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.get(bot_id).map(|record| NarrationSnapshot {
+            text: record.text_tail.clone(),
+            at_unix_ms: record.at_unix_ms,
+            streaming: record.streaming,
+        })
+    }
+
+    /// Fold one broadcast event into the narration records. Only
+    /// assistant text deltas count as narration (tool-call text never
+    /// does); a tool-call start is the in-turn boundary that ends the
+    /// current text segment, and turn completed/cancelled/error end
+    /// streaming for good. Everything else is ignored.
+    pub fn note_event(&self, ev: &EventEnvelope) {
+        let Some(bot_id) = ev.bot_id.as_deref() else {
+            return;
+        };
+        match &ev.kind {
+            EventKind::TextDelta { turn_id, delta } => {
+                self.note_narration(bot_id, turn_id, delta);
+            }
+            EventKind::ToolCallStart { .. }
+            | EventKind::TurnCompleted { .. }
+            | EventKind::TurnCancelled { .. }
+            | EventKind::TurnError { .. } => {
+                self.finish_narration(bot_id);
+            }
+            _ => {}
+        }
+    }
+
+    /// Spawn the single server-side broadcast tap that feeds
+    /// [`Self::note_event`]: subscribes to the shared event broadcast
+    /// (the same `event_tx` the agent loop emits on and WS clients
+    /// consume) and folds every event into the narration records, so
+    /// narration is tracked whether or not any WS client is connected.
+    /// Idempotent per manager instance; a no-op outside a Tokio
+    /// runtime (the flag is reset so a later in-runtime call can retry).
+    pub fn spawn_narration_tap(&self, event_tx: &broadcast::Sender<EventEnvelope>) {
+        if self.narration_tap_started.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            self.narration_tap_started.store(false, Ordering::SeqCst);
+            return;
+        }
+        let mut rx = event_tx.subscribe();
+        let manager = self.clone();
+        tokio::spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(ev) => manager.note_event(&ev),
+                    // Ephemeral text deltas dropped under lag are lost;
+                    // the next delta re-marks streaming and refreshes
+                    // the tail, so no recovery path is needed here.
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
     }
 
     /// Bind the window a successful driver read just reported (first

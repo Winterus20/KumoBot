@@ -23,8 +23,8 @@ pub use bots::{
 };
 pub(crate) use bots::{clone_lock_for, resolve_data_home};
 pub use computer::{
-    computer_takeover, get_computer_frame, get_computer_session, set_computer_target,
-    start_computer_session, stop_computer_session,
+    computer_takeover, decide_overlay_approval, get_computer_frame, get_computer_session,
+    get_overlay_state, set_computer_target, start_computer_session, stop_computer_session,
 };
 pub use error::ApiError;
 pub use health::{api_not_found, get_health, list_events};

@@ -25,4 +25,13 @@ export type ComputerConfig = { mode: ComputerMode, permission_level: ComputerPer
  * görsel taşıdığında çalışır; her adımda sistematik ekran görüntüsü
  * eklenmez.
  */
-visual_input: boolean, };
+visual_input: boolean, 
+/**
+ * How long a `ComputerAction` approval (`Sor`/`Siki`) may wait for
+ * the user's decision before it is denied automatically (O4).
+ * `None` (the default) waits indefinitely — until the user decides
+ * or the turn is cancelled. A finite value is in seconds; the
+ * store accepts `5..=3600`. Applies only to computer-action
+ * approvals; other kinds keep the loop-wide wait timeout.
+ */
+approval_timeout_secs: number | null, };

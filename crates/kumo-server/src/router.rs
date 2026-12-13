@@ -38,6 +38,11 @@ pub(crate) fn build_router_with_static_dir(
 ) -> Router {
     let limits = state.server_limits.clone();
 
+    // Start the narration broadcast tap (assistant-text tail per bot for
+    // the computer overlay) exactly once per session manager; a no-op
+    // outside a Tokio runtime. See `ComputerSessionManager::spawn_narration_tap`.
+    state.computer_sessions.spawn_narration_tap(&state.event_tx);
+
     let api_router = Router::new()
         .route("/health", get(handlers::get_health))
         .route("/bots", get(handlers::list_bots).post(handlers::create_bot))
@@ -83,6 +88,14 @@ pub(crate) fn build_router_with_static_dir(
         .route(
             "/bots/{id}/computer/target",
             post(handlers::set_computer_target),
+        )
+        .route(
+            "/bots/{id}/computer/overlay-state",
+            get(handlers::get_overlay_state),
+        )
+        .route(
+            "/bots/{id}/computer/overlay-decision",
+            post(handlers::decide_overlay_approval),
         )
         .route("/events", get(handlers::list_events))
         .route("/approvals", get(handlers::list_approvals))

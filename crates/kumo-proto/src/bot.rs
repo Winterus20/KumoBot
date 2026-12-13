@@ -593,6 +593,14 @@ pub struct ComputerConfig {
     /// eklenmez.
     #[serde(default)]
     pub visual_input: bool,
+    /// How long a `ComputerAction` approval (`Sor`/`Siki`) may wait for
+    /// the user's decision before it is denied automatically (O4).
+    /// `None` (the default) waits indefinitely — until the user decides
+    /// or the turn is cancelled. A finite value is in seconds; the
+    /// store accepts `5..=3600`. Applies only to computer-action
+    /// approvals; other kinds keep the loop-wide wait timeout.
+    #[serde(default)]
+    pub approval_timeout_secs: Option<u64>,
 }
 
 impl Default for ComputerConfig {
@@ -605,6 +613,7 @@ impl Default for ComputerConfig {
             vm_placement: VmPlacement::Local,
             mcp_servers: Vec::new(),
             visual_input: false,
+            approval_timeout_secs: None,
         }
     }
 }
@@ -725,5 +734,25 @@ mod tests {
         // `permission_level` serde default already rides the enum's
         // `#[default] Rahat`, so no dedicated default fn is needed there.
         assert_eq!(off.permission_level, ComputerPermissionLevel::Rahat);
+    }
+
+    #[test]
+    fn computer_config_missing_approval_timeout_defaults_to_none() {
+        // Rows written before this field existed carry no
+        // `approval_timeout_secs`: the wait must stay indefinite
+        // (`None`), matching `ComputerConfig::default()`.
+        let bare: ComputerConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(bare.approval_timeout_secs, None);
+        assert_eq!(bare, ComputerConfig::default());
+
+        // Explicit `null` is the same indefinite wait.
+        let explicit_null: ComputerConfig =
+            serde_json::from_str(r#"{"approval_timeout_secs":null}"#).unwrap();
+        assert_eq!(explicit_null.approval_timeout_secs, None);
+
+        // A finite value round-trips as seconds.
+        let finite: ComputerConfig =
+            serde_json::from_str(r#"{"approval_timeout_secs":60}"#).unwrap();
+        assert_eq!(finite.approval_timeout_secs, Some(60));
     }
 }

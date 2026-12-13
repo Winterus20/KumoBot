@@ -4,9 +4,13 @@
 use super::{AgentError, AgentLoop, AgentResult, TurnContext};
 use kumo_proto::{
     is_computer_surface_server, mask_approval_payload_value, mcp_server_id_from_tool_name,
-    ApprovalKind, ApprovalStatus, BrowserProfileKind, ComputerPermissionLevel, EventKind,
+    ApprovalDecision, ApprovalKind, ApprovalStatus, BrowserProfileKind, ComputerPermissionLevel,
+    DecideApprovalRequest, EventKind,
 };
 use kumo_security::{pattern_matches, policy_candidate, ToolPolicyIdentity};
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Duration;
 use tokio::sync::broadcast;
 
 /// Gate verdict for one MCP tool call under a bot's computer permission level.
@@ -172,6 +176,10 @@ impl AgentLoop {
     /// stored policies are never consulted, so an "always" decision can
     /// never skip a later prompt (the server handler enforces the same
     /// rule a second time).
+    ///
+    /// The wait itself obeys the bot's `approval_timeout_secs` (O4):
+    /// `None` (the default) waits until the user decides; a finite
+    /// value auto-denies on expiry (see [`approval_wait_deadline`]).
     pub(crate) async fn require_computer_action_approval(
         &self,
         ctx: &TurnContext,
@@ -251,7 +259,26 @@ impl AgentLoop {
             }
         }
 
-        let deadline = tokio::time::sleep(self.inner.config.approval_wait_timeout);
+        // Wait deadline (O4): a `ComputerAction` prompt obeys the bot's
+        // own `approval_timeout_secs` from this turn's config snapshot
+        // (`ctx.bot` is frozen at turn start, so a mid-turn settings
+        // edit cannot move a wait already in flight) — `None` waits
+        // until the user decides or the turn is cancelled, a finite
+        // value auto-denies on expiry (deadline arm below). Every
+        // other kind keeps the loop-wide `approval_wait_timeout`.
+        let computer_timeout_secs = match kind {
+            ApprovalKind::ComputerAction => ctx.bot.computer.approval_timeout_secs,
+            _ => None,
+        };
+        let wait_deadline = approval_wait_deadline(
+            kind,
+            computer_timeout_secs,
+            self.inner.config.approval_wait_timeout,
+        );
+        let deadline: Pin<Box<dyn Future<Output = ()> + Send>> = match wait_deadline {
+            Some(d) => Box::pin(tokio::time::sleep(d)),
+            None => Box::pin(std::future::pending()),
+        };
         tokio::pin!(deadline);
 
         loop {
@@ -261,6 +288,27 @@ impl AgentLoop {
                     return Err(AgentError::Cancelled(ctx.turn_id.clone()));
                 }
                 _ = &mut deadline => {
+                    // O4 finite computer timeout: expiry is a denial,
+                    // recorded through the same atomic `decide` the
+                    // user path uses. If the user decided first (same
+                    // instant), this call comes back as an idempotent
+                    // replay and their decision stands — first winner
+                    // keeps the row, and a replay can never mint a
+                    // durable grant.
+                    if let Some(secs) = computer_timeout_secs {
+                        let denial = approval_timeout_denial(secs, &apr.id);
+                        match self.inner.approval_gate.decide(&apr.id, DecideApprovalRequest {
+                            decision: ApprovalDecision::Deny,
+                            decided_by: "approval_timeout".to_string(),
+                            reason: Some(format!("approval timed out after {secs} sn")),
+                            always: false,
+                        }).await {
+                            Ok(resp) if resp.idempotent_replay => {
+                                return Ok(map_approval_status(resp.approval.status, &apr.id));
+                            }
+                            _ => return Ok(Err(denial)),
+                        }
+                    }
                     let _ = self.inner.approval_gate.expire(&apr.id, "timeout").await;
                     return Ok(Err(format!("pending_approval:{} (timed out waiting for decision)", apr.id)));
                 }
@@ -288,6 +336,31 @@ impl AgentLoop {
             }
         }
     }
+}
+
+/// Effective wait deadline for one approval (O4). `None` means the
+/// wait has no deadline: it ends only on a user decision or turn
+/// cancellation. A `ComputerAction` prompt takes the bot's
+/// `approval_timeout_secs` snapshot (`None` = indefinite); every
+/// other kind keeps the loop-wide fallback unchanged, so shell/file
+/// approval behaviour cannot drift when a bot edits its computer
+/// settings.
+fn approval_wait_deadline(
+    kind: ApprovalKind,
+    computer_timeout_secs: Option<u64>,
+    fallback: Duration,
+) -> Option<Duration> {
+    match kind {
+        ApprovalKind::ComputerAction => computer_timeout_secs.map(Duration::from_secs),
+        _ => Some(fallback),
+    }
+}
+
+/// Model-visible one-liner when a finite computer-action approval
+/// wait expires: the action was denied, honestly and in one line
+/// like every other rejection text here.
+fn approval_timeout_denial(secs: u64, approval_id: &str) -> String {
+    format!("onay zaman aşımı ({secs} sn) — işlem reddedildi (approval_id={approval_id})")
 }
 
 fn map_approval_status(status: ApprovalStatus, approval_id: &str) -> Result<(), String> {
@@ -682,6 +755,18 @@ mod tests {
 
     impl ComputerGateEnv {
         async fn new(label: &str, approve: Arc<AtomicBool>) -> Self {
+            Self::build(label, approve, true).await
+        }
+
+        /// Same harness, but the approver only counts prompts and
+        /// never decides — the prompt stands until the gate's own
+        /// deadline (or the test) resolves it. The O4 timeout tests
+        /// need expiry, not a user click, to end the wait.
+        async fn new_silent(label: &str) -> Self {
+            Self::build(label, Arc::new(AtomicBool::new(false)), false).await
+        }
+
+        async fn build(label: &str, approve: Arc<AtomicBool>, respond: bool) -> Self {
             let dir = std::env::temp_dir().join(format!(
                 "kumo_agent_computer_gate_{label}_{}",
                 uuid::Uuid::new_v4().simple()
@@ -751,6 +836,9 @@ mod tests {
                     if let EventKind::ApprovalRequested { approval } = env.kind {
                         if approval.kind == ApprovalKind::ComputerAction {
                             approver_prompted.fetch_add(1, Ordering::SeqCst);
+                            if !respond {
+                                continue;
+                            }
                             let _ = approver_gate
                                 .decide(
                                     &approval.id,
@@ -1074,5 +1162,154 @@ mod tests {
             1,
             "the denied second call must not reach the provider"
         );
+    }
+
+    #[test]
+    fn approval_wait_deadline_maps_kinds_and_timeouts() {
+        let fallback = Duration::from_secs(300);
+        // ComputerAction: the bot's own snapshot rules — `None` is an
+        // indefinite wait (no deadline at all), a value is that many
+        // seconds.
+        assert_eq!(
+            approval_wait_deadline(ApprovalKind::ComputerAction, None, fallback),
+            None,
+            "indefinite computer wait has no deadline"
+        );
+        assert_eq!(
+            approval_wait_deadline(ApprovalKind::ComputerAction, Some(60), fallback),
+            Some(Duration::from_secs(60))
+        );
+        // Every other kind keeps the loop-wide fallback untouched,
+        // whatever the computer setting says.
+        for kind in [
+            ApprovalKind::ShellExec,
+            ApprovalKind::FsWrite,
+            ApprovalKind::PluginPermission,
+            ApprovalKind::Custom,
+        ] {
+            for secs in [None, Some(60)] {
+                assert_eq!(
+                    approval_wait_deadline(kind, secs, fallback),
+                    Some(fallback),
+                    "{kind:?} with computer timeout {secs:?} keeps the fallback"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn approval_timeout_denial_line_is_honest_and_single_line() {
+        let line = approval_timeout_denial(60, "apr_x");
+        assert_eq!(
+            line,
+            "onay zaman aşımı (60 sn) — işlem reddedildi (approval_id=apr_x)"
+        );
+        assert!(!line.contains('\n'), "one line, like every denial: {line}");
+    }
+
+    #[tokio::test]
+    async fn computer_action_approval_timeout_denies_and_records_the_decision() {
+        // O4 end to end: nobody answers the prompt, so the bot's own
+        // finite timeout ends the wait as a recorded denial — the
+        // caller gets the honest one-liner, never a dispatch.
+        let env = ComputerGateEnv::new_silent("timeout").await;
+        let mut ctx = env.ctx(ComputerPermissionLevel::Sor);
+        // 1 sn instead of the store minimum (5 sn): the gate takes the
+        // config snapshot as-is; range validation is the store's job.
+        ctx.bot.computer.approval_timeout_secs = Some(1);
+
+        let result = env
+            .agent
+            .require_computer_action_approval(&ctx, "mcp__browser-b1__browser_navigate", json!({}))
+            .await;
+        match &result {
+            Ok(Err(text)) => {
+                assert!(text.contains("zaman aşımı"), "honest timeout text: {text}");
+                assert!(text.contains("1 sn"), "the waited span is named: {text}");
+                assert!(text.contains("reddedildi"), "denied, not expired: {text}");
+                assert!(!text.contains('\n'), "one line: {text}");
+            }
+            other => panic!("timeout must resolve as a denial, got {other:?}"),
+        }
+        assert_eq!(env.prompted.load(Ordering::SeqCst), 1);
+
+        // The audit trail: one row, Denied (not Expired), decided by
+        // the timeout itself.
+        let stored = env.gate.list(None).await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].kind, ApprovalKind::ComputerAction);
+        assert_eq!(
+            stored[0].status,
+            ApprovalStatus::Denied,
+            "expiry records a denial through decide, not an expire"
+        );
+        assert_eq!(
+            stored[0].decided_by.as_deref(),
+            Some("approval_timeout"),
+            "the row names what denied it"
+        );
+    }
+
+    #[tokio::test]
+    async fn late_decision_after_approval_timeout_replays_the_denial() {
+        // First winner keeps the row: a user decision landing after
+        // the timeout is an idempotent replay of the denial — it can
+        // neither flip the outcome nor mint a durable grant.
+        let env = ComputerGateEnv::new_silent("timeout_replay").await;
+        let mut ctx = env.ctx(ComputerPermissionLevel::Sor);
+        ctx.bot.computer.approval_timeout_secs = Some(1);
+
+        let result = env
+            .agent
+            .require_computer_action_approval(&ctx, "mcp__browser-b1__browser_navigate", json!({}))
+            .await;
+        assert!(
+            matches!(&result, Ok(Err(text)) if text.contains("zaman aşımı")),
+            "the wait ended by timeout: {result:?}"
+        );
+
+        let stored = env.gate.list(None).await.unwrap();
+        let resp = env
+            .gate
+            .decide(
+                &stored[0].id,
+                DecideApprovalRequest {
+                    decision: kumo_proto::ApprovalDecision::Approve,
+                    decided_by: "late-user".into(),
+                    reason: None,
+                    always: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            resp.idempotent_replay,
+            "late decide replays the timeout denial"
+        );
+        assert_eq!(resp.approval.status, ApprovalStatus::Denied);
+        assert!(!resp.always, "a replay never creates a durable grant");
+        assert_eq!(
+            resp.approval.decided_by.as_deref(),
+            Some("approval_timeout")
+        );
+    }
+
+    #[tokio::test]
+    async fn finite_approval_timeout_still_allows_a_prompt_approval() {
+        // A finite timeout only bounds the wait; a decision inside
+        // the window resolves exactly as before.
+        let env = ComputerGateEnv::new("finite_ok", Arc::new(AtomicBool::new(true))).await;
+        let mut ctx = env.ctx(ComputerPermissionLevel::Sor);
+        ctx.bot.computer.approval_timeout_secs = Some(60);
+
+        let result = env
+            .agent
+            .require_computer_action_approval(&ctx, "mcp__browser-b1__browser_navigate", json!({}))
+            .await;
+        assert!(
+            matches!(result, Ok(Ok(()))),
+            "prompt approval runs: {result:?}"
+        );
+        assert_eq!(env.prompted.load(Ordering::SeqCst), 1);
     }
 }

@@ -9,10 +9,12 @@ use axum::http::{header, StatusCode};
 use axum::response::Response;
 use axum::Json;
 use kumo_proto::{
-    BotProfile, ComputerMode, ComputerStopRequest, ComputerStopResponse, ComputerTakeoverRequest,
-    ComputerTakeoverResponse, ComputerTargetRequest,
+    ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalStatus, BotProfile, ComputerMode,
+    ComputerSessionDto, ComputerSessionState, ComputerStopRequest, ComputerStopResponse,
+    ComputerTakeoverRequest, ComputerTakeoverResponse, ComputerTargetRequest,
+    DecideApprovalRequest,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use super::ApiError;
 use crate::computer::frames::{frame_response_headers, FrameFetch, FrameTargetKind};
@@ -217,5 +219,703 @@ pub async fn get_computer_frame(
                 .body(Body::from(bytes))
                 .map_err(|err| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, err.to_string()))
         }
+    }
+}
+
+/// One pending approval surfaced to the desktop overlay card.
+/// `deadline_unix_ms` is the record's creation time plus the bot's
+/// finite `computer.approval_timeout_secs`; `None` when the bot waits
+/// indefinitely (or the creation time cannot be parsed — the overlay
+/// then simply shows no countdown instead of a fabricated one).
+#[derive(Debug, Serialize)]
+pub struct OverlayPendingApproval {
+    pub id: String,
+    pub summary: String,
+    pub tool: String,
+    pub deadline_unix_ms: Option<i64>,
+}
+
+/// Latest streamed assistant text for the overlay narration line.
+#[derive(Debug, Serialize)]
+pub struct OverlayNarration {
+    pub text: String,
+    pub at_unix_ms: i64,
+    pub streaming: bool,
+}
+
+/// `GET /api/bots/{id}/computer/overlay-state` response. `state` /
+/// `holder` serialize exactly like the session DTO's fields (same
+/// serde values, read off the snapshot DTO).
+#[derive(Debug, Serialize)]
+pub struct OverlayStateResponse {
+    pub state: String,
+    pub holder: Option<String>,
+    pub pending_approval: Option<OverlayPendingApproval>,
+    pub narration: Option<OverlayNarration>,
+}
+
+fn serde_string<T: Serialize>(value: &T) -> String {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default()
+}
+
+fn serde_opt_string<T: Serialize>(value: &Option<T>) -> Option<String> {
+    serde_json::to_value(value)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+}
+
+/// A session counts as live for the overlay card once it was started
+/// and not stopped/disconnected since (the DTO's derived driving
+/// states included). `Starting` is not live yet.
+fn session_is_live(state: ComputerSessionState) -> bool {
+    matches!(
+        state,
+        ComputerSessionState::Ready
+            | ComputerSessionState::BotDriving
+            | ComputerSessionState::UserDriving
+            | ComputerSessionState::BotWaiting
+            | ComputerSessionState::ApprovalPending
+    )
+}
+
+fn single_line_summary(summary: &str) -> String {
+    let collapsed = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.chars().count() > 200 {
+        collapsed.chars().take(200).collect()
+    } else {
+        collapsed
+    }
+}
+
+/// Tool label for the overlay card: the gated payload's tool fields
+/// when present (computer gate payloads carry `tool`), else the
+/// approval kind's wire name.
+fn approval_tool_label(approval: &ApprovalRequest) -> String {
+    for key in ["tool_name", "tool"] {
+        if let Some(tool) = approval
+            .payload
+            .get(key)
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            return tool.to_string();
+        }
+    }
+    match approval.kind {
+        ApprovalKind::ComputerAction => "computer_action".to_string(),
+        ApprovalKind::ShellExec => "shell_exec".to_string(),
+        ApprovalKind::FsWrite => "fs_write".to_string(),
+        ApprovalKind::PluginPermission => "plugin_permission".to_string(),
+        ApprovalKind::Custom => "custom".to_string(),
+    }
+}
+
+/// The bot's oldest pending computer-action approval, but only while
+/// a live session runs in `Computer` mode — the desktop card exists
+/// only on the user's own desktop ("Bilgisayarım"), so Browser/Vm/Off
+/// modes and dead sessions always answer `None`.
+async fn pending_overlay_approval(
+    state: &AppState,
+    bot: &BotProfile,
+    dto: &ComputerSessionDto,
+) -> Option<OverlayPendingApproval> {
+    if bot.computer.mode != ComputerMode::Computer || !session_is_live(dto.state) {
+        return None;
+    }
+    let pending = state
+        .approval_gate
+        .list(Some(ApprovalStatus::Pending))
+        .await
+        .ok()?;
+    let approval = pending.into_iter().find(|a| {
+        a.bot_id.as_deref() == Some(bot.id.as_str()) && a.kind == ApprovalKind::ComputerAction
+    })?;
+    let deadline_unix_ms = bot.computer.approval_timeout_secs.and_then(|secs| {
+        parse_rfc3339_unix_ms(&approval.created_at)
+            .map(|created_ms| created_ms.saturating_add((secs as i64).saturating_mul(1_000)))
+    });
+    Some(OverlayPendingApproval {
+        id: approval.id.clone(),
+        summary: single_line_summary(&approval.summary),
+        tool: approval_tool_label(&approval),
+        deadline_unix_ms,
+    })
+}
+
+/// `GET /api/bots/{id}/computer/overlay-state` — session state/holder
+/// (identical derivation to `GET .../computer`), the pending
+/// computer-action approval while a live `Computer` session runs, and
+/// the latest narration tail. With no session the honest
+/// `Off`/`NoDriver` snapshot answers and both optional fields follow
+/// the same rules (pending `null`, narration = last recorded tail).
+pub async fn get_overlay_state(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<OverlayStateResponse>, ApiError> {
+    let bot = require_bot(&state, &id).await?;
+    let dto = state
+        .computer_sessions
+        .snapshot(&deps(&state), &bot.id, bot.computer.mode)
+        .await;
+    let pending_approval = pending_overlay_approval(&state, &bot, &dto).await;
+    let narration = state
+        .computer_sessions
+        .narration_for(&bot.id)
+        .map(|n| OverlayNarration {
+            text: n.text,
+            at_unix_ms: n.at_unix_ms,
+            streaming: n.streaming,
+        });
+    Ok(Json(OverlayStateResponse {
+        state: serde_string(&dto.state),
+        holder: serde_opt_string(&dto.holder),
+        pending_approval,
+        narration,
+    }))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OverlayDecisionRequest {
+    pub approval_id: String,
+    /// `"allow"` or `"deny"`; anything else is a 400.
+    pub decision: String,
+}
+
+#[derive(Debug, Serialize)]
+pub struct OverlayDecisionResponse {
+    pub approval_id: String,
+    /// The approval's status after the decision (`approved`/`denied`),
+    /// serialized exactly like the approval DTO's field.
+    pub status: String,
+}
+
+/// `POST /api/bots/{id}/computer/overlay-decision` — resolve a pending
+/// approval through the same gate path the chat card uses
+/// (`decide_with_evidence`, allow-once: the overlay never grants
+/// `always`). Bot scope is enforced here: an approval belonging to
+/// another bot (or none) answers 404 as if it did not exist for this
+/// bot. Already decided → 409 (the overlay card hides itself); the
+/// gate's own idempotent replay is also mapped to 409 so a lost race
+/// against the chat card never reports success twice.
+pub async fn decide_overlay_approval(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<OverlayDecisionRequest>,
+) -> Result<Json<OverlayDecisionResponse>, ApiError> {
+    let bot = require_bot(&state, &id).await?;
+    if req.approval_id.trim().is_empty() {
+        return Err(ApiError::bad_request("approval_id cannot be empty"));
+    }
+    let decision = match req.decision.as_str() {
+        "allow" => ApprovalDecision::Approve,
+        "deny" => ApprovalDecision::Deny,
+        other => {
+            return Err(ApiError::bad_request(format!(
+                "invalid decision '{other}'; expected 'allow' or 'deny'"
+            )));
+        }
+    };
+    let approval_id = req.approval_id.trim();
+    let approval = state
+        .approval_gate
+        .get(approval_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("approval '{approval_id}' not found")))?;
+    if approval.bot_id.as_deref() != Some(bot.id.as_str()) {
+        return Err(ApiError::not_found(format!(
+            "approval '{approval_id}' not found for bot '{}'",
+            bot.id
+        )));
+    }
+    if approval.status != ApprovalStatus::Pending {
+        return Err(ApiError::conflict("approval already decided"));
+    }
+    let outcome = state
+        .approval_gate
+        .decide_with_evidence(
+            approval_id,
+            DecideApprovalRequest {
+                decision,
+                decided_by: "computer-overlay".to_string(),
+                reason: None,
+                always: false,
+            },
+        )
+        .await?;
+    if outcome.response.idempotent_replay {
+        return Err(ApiError::conflict("approval already decided"));
+    }
+    Ok(Json(OverlayDecisionResponse {
+        approval_id: approval_id.to_string(),
+        status: serde_string(&outcome.response.approval.status),
+    }))
+}
+
+/// Parse an RFC3339 timestamp (`...Z` or `±HH:MM` offset, optional
+/// fractional seconds) to unix milliseconds. Returns `None` on any
+/// malformed input — callers treat that as "no deadline", never guess.
+fn parse_rfc3339_unix_ms(value: &str) -> Option<i64> {
+    let (date, time) = value.split_once(['T', ' '])?;
+    let mut d = date.split('-');
+    let year: i64 = d.next()?.parse().ok()?;
+    let month: i64 = d.next()?.parse().ok()?;
+    let day: i64 = d.next()?.parse().ok()?;
+    if d.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let (hms, offset_secs) = split_rfc3339_offset(time)?;
+    let mut t = hms.split(':');
+    let hour: i64 = t.next()?.parse().ok()?;
+    let minute: i64 = t.next()?.parse().ok()?;
+    let sec_part = t.next()?;
+    let (sec_s, frac_ms) = match sec_part.split_once('.') {
+        Some((s, frac)) => {
+            let mut digits = frac.to_string();
+            while digits.len() < 3 {
+                digits.push('0');
+            }
+            (s, digits[..3].parse::<i64>().ok()?)
+        }
+        None => (sec_part, 0),
+    };
+    let second: i64 = sec_s.parse().ok()?;
+    if hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    Some(((days * 86_400 + hour * 3_600 + minute * 60 + second - offset_secs) * 1_000) + frac_ms)
+}
+
+fn split_rfc3339_offset(time: &str) -> Option<(&str, i64)> {
+    if let Some(stripped) = time.strip_suffix('Z') {
+        return Some((stripped, 0));
+    }
+    let idx = time.rfind(['+', '-'])?;
+    let (hms, off) = time.split_at(idx);
+    let sign = if off.starts_with('-') { -1 } else { 1 };
+    let mut p = off[1..].split(':');
+    let oh: i64 = p.next()?.parse().ok()?;
+    let om: i64 = p.next().unwrap_or("0").parse().ok()?;
+    Some((hms, sign * (oh * 3_600 + om * 60)))
+}
+
+/// Days since the unix epoch for a civil date (Howard Hinnant's
+/// `days_from_civil`, the inverse of the formatter in `session.rs`).
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use kumo_agent::{AgentConfig, AgentLoop};
+    use kumo_bots::BotManager;
+    use kumo_external::ExternalAgentManager;
+    use kumo_hooks::PluginManager;
+    use kumo_mcp::McpManager;
+    use kumo_memory::{MemoryConfig, MemoryEngine};
+    use kumo_proto::{
+        BotRole, ComputerConfig, CreateBotRequest, EventEnvelope, EventKind, ProviderKind,
+    };
+    use kumo_provider::{ProviderInstallManager, ProviderLoginManager};
+    use kumo_security::{ApprovalGate, Vault};
+    use kumo_store::Db;
+    use serde_json::json;
+    use tokio::sync::broadcast;
+    use uuid::Uuid;
+
+    use crate::ServerLimits;
+
+    struct TestState {
+        state: AppState,
+        temp_dir: PathBuf,
+    }
+
+    // Mirrors the handlers/tests.rs + approvals.rs harness, trimmed to
+    // what the overlay endpoints need: real gate + bot manager over one
+    // in-memory store.
+    async fn setup_state() -> TestState {
+        let temp_dir =
+            std::env::temp_dir().join(format!("kumo_overlay_test_{}", Uuid::new_v4().simple()));
+        let plugins_dir = temp_dir.join("plugins");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+
+        let db = Db::open_in_memory().unwrap();
+        let vault = Vault::open(temp_dir.join("vault.json"), Some("test-master-key")).unwrap();
+        let (event_tx, _) = broadcast::channel::<EventEnvelope>(128);
+        let approval_gate = ApprovalGate::with_broadcaster(db.clone(), event_tx.clone());
+        let plugin_manager = PluginManager::new(
+            &plugins_dir,
+            db.clone(),
+            vault.clone(),
+            approval_gate.clone(),
+            event_tx.clone(),
+        );
+        let memory = MemoryEngine::new(
+            db.clone(),
+            plugin_manager.clone(),
+            event_tx.clone(),
+            MemoryConfig::default(),
+        );
+        let bot_manager = BotManager::new(db.clone(), event_tx.clone());
+        let mcp_manager = McpManager::new();
+        let external_agents =
+            ExternalAgentManager::new(vault.clone(), approval_gate.clone(), &temp_dir, db.clone());
+        let agent_loop = AgentLoop::new(
+            db.clone(),
+            vault.clone(),
+            approval_gate.clone(),
+            plugin_manager.clone(),
+            memory.clone(),
+            bot_manager.clone(),
+            event_tx.clone(),
+            &temp_dir,
+            AgentConfig::default(),
+        );
+        agent_loop.set_external_tools(Arc::new(mcp_manager.clone()));
+        agent_loop.set_external_agents(external_agents.clone());
+
+        let state = AppState {
+            db,
+            vault: vault.clone(),
+            approval_gate,
+            plugin_manager,
+            memory,
+            bot_manager,
+            agent_loop,
+            mcp_manager,
+            external_agents,
+            quota_prober: None,
+            provider_login: ProviderLoginManager::new(vault),
+            provider_install: ProviderInstallManager::new(),
+            event_tx,
+            started_at: Instant::now(),
+            server_limits: ServerLimits::default(),
+            computer_control: None,
+            computer_sessions: crate::computer::ComputerSessionManager::new(None),
+        };
+        TestState { state, temp_dir }
+    }
+
+    impl Drop for TestState {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.temp_dir);
+        }
+    }
+
+    async fn create_bot(
+        state: &AppState,
+        name: &str,
+        mode: ComputerMode,
+        approval_timeout_secs: Option<u64>,
+    ) -> BotProfile {
+        state
+            .bot_manager
+            .create_bot(CreateBotRequest {
+                computer: Some(ComputerConfig {
+                    mode,
+                    approval_timeout_secs,
+                    ..Default::default()
+                }),
+                name: name.to_string(),
+                role: Some(BotRole::Worker),
+                provider: ProviderKind::OpenAiCompat,
+                model: "test-v1".to_string(),
+                base_url: None,
+                provider_config: None,
+                system_prompt: "You are a test bot.".to_string(),
+                is_primary: Some(false),
+                enabled_plugins: Some(Vec::new()),
+                max_delegation_depth: Some(3),
+                appearance: None,
+            })
+            .await
+            .unwrap()
+    }
+
+    /// Fabricate a started (`Ready`, clone registered) session record —
+    /// the same stored shape a real `start` commit leaves behind.
+    async fn fabricate_live_session(state: &AppState, bot_id: &str) {
+        let arc = state.computer_sessions.session_for(bot_id);
+        let mut inner = arc.lock().await;
+        inner.state = ComputerSessionState::Ready;
+        inner.clone_active = true;
+    }
+
+    async fn request_computer_approval(
+        state: &AppState,
+        bot_id: &str,
+        summary: &str,
+    ) -> ApprovalRequest {
+        state
+            .approval_gate
+            .request_approval(
+                Some(bot_id.to_string()),
+                ApprovalKind::ComputerAction,
+                summary.to_string(),
+                json!({ "tool": "computer_click" }),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn overlay_state(
+        state: &AppState,
+        bot_id: &str,
+    ) -> Result<OverlayStateResponse, ApiError> {
+        let Json(resp) = get_overlay_state(State(state.clone()), Path(bot_id.to_string())).await?;
+        Ok(resp)
+    }
+
+    async fn overlay_decide(
+        state: &AppState,
+        bot_id: &str,
+        approval_id: &str,
+        decision: &str,
+    ) -> Result<OverlayDecisionResponse, ApiError> {
+        let Json(resp) = decide_overlay_approval(
+            State(state.clone()),
+            Path(bot_id.to_string()),
+            Json(OverlayDecisionRequest {
+                approval_id: approval_id.to_string(),
+                decision: decision.to_string(),
+            }),
+        )
+        .await?;
+        Ok(resp)
+    }
+
+    fn text_delta_envelope(bot_id: &str, turn_id: &str, delta: &str) -> EventEnvelope {
+        EventEnvelope {
+            event_id: 0,
+            bot_id: Some(bot_id.to_string()),
+            kind: EventKind::TextDelta {
+                turn_id: turn_id.to_string(),
+                delta: delta.to_string(),
+            },
+            created_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn rfc3339_parser_round_trips_known_timestamps() {
+        assert_eq!(parse_rfc3339_unix_ms("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(
+            parse_rfc3339_unix_ms("1970-01-01T00:00:01.500Z"),
+            Some(1500)
+        );
+        assert_eq!(parse_rfc3339_unix_ms("1970-01-01T01:00:00+01:00"), Some(0));
+        assert_eq!(parse_rfc3339_unix_ms("1969-12-31T19:00:00-05:00"), Some(0));
+        assert_eq!(parse_rfc3339_unix_ms("2026-13-01T00:00:00Z"), None);
+        assert_eq!(parse_rfc3339_unix_ms("not-a-date"), None);
+        assert_eq!(parse_rfc3339_unix_ms("2026-01-01"), None);
+    }
+
+    #[tokio::test]
+    async fn overlay_state_without_session_reports_off_and_no_pending() {
+        let h = setup_state().await;
+        let bot = create_bot(&h.state, "Idle", ComputerMode::Computer, Some(120)).await;
+        // A pending approval exists, but no live session: the card must
+        // stay empty and the state is the honest snapshot default.
+        request_computer_approval(&h.state, &bot.id, "Click the button").await;
+
+        let resp = overlay_state(&h.state, &bot.id).await.unwrap();
+        assert_eq!(resp.state, "off");
+        assert!(resp.pending_approval.is_none());
+        assert!(resp.narration.is_none());
+    }
+
+    #[tokio::test]
+    async fn overlay_state_live_computer_session_shows_pending_with_deadline() {
+        let h = setup_state().await;
+        let bot = create_bot(&h.state, "Live", ComputerMode::Computer, Some(120)).await;
+        fabricate_live_session(&h.state, &bot.id).await;
+        let apr = request_computer_approval(&h.state, &bot.id, "Click  the\nbutton").await;
+
+        let resp = overlay_state(&h.state, &bot.id).await.unwrap();
+        assert_eq!(resp.state, "ready");
+        let pending = resp
+            .pending_approval
+            .expect("live Computer session shows the approval");
+        assert_eq!(pending.id, apr.id);
+        assert_eq!(pending.summary, "Click the button");
+        assert_eq!(pending.tool, "computer_click");
+        let created_ms = parse_rfc3339_unix_ms(&apr.created_at).expect("created_at parses");
+        assert_eq!(
+            pending.deadline_unix_ms,
+            Some(created_ms + 120_000),
+            "deadline = created_at + approval_timeout_secs"
+        );
+    }
+
+    #[tokio::test]
+    async fn overlay_state_browser_mode_never_shows_pending() {
+        let h = setup_state().await;
+        let bot = create_bot(&h.state, "Browser", ComputerMode::Browser, Some(120)).await;
+        fabricate_live_session(&h.state, &bot.id).await;
+        request_computer_approval(&h.state, &bot.id, "Click the button").await;
+
+        let resp = overlay_state(&h.state, &bot.id).await.unwrap();
+        assert_eq!(
+            resp.state, "ready",
+            "the record is live; mode alone gates the card"
+        );
+        assert!(resp.pending_approval.is_none());
+    }
+
+    #[tokio::test]
+    async fn overlay_state_indefinite_timeout_has_no_deadline() {
+        let h = setup_state().await;
+        let bot = create_bot(&h.state, "Patient", ComputerMode::Computer, None).await;
+        fabricate_live_session(&h.state, &bot.id).await;
+        request_computer_approval(&h.state, &bot.id, "Click the button").await;
+
+        let resp = overlay_state(&h.state, &bot.id).await.unwrap();
+        let pending = resp.pending_approval.expect("approval still shows");
+        assert_eq!(pending.deadline_unix_ms, None);
+    }
+
+    #[tokio::test]
+    async fn overlay_state_narration_reflects_deltas_and_turn_end() {
+        let h = setup_state().await;
+        let bot = create_bot(&h.state, "Narrator", ComputerMode::Computer, None).await;
+        fabricate_live_session(&h.state, &bot.id).await;
+
+        // Streamed through the same broadcast-fold the tap applies.
+        h.state
+            .computer_sessions
+            .note_event(&text_delta_envelope(&bot.id, "turn-1", "Hello "));
+        h.state
+            .computer_sessions
+            .note_event(&text_delta_envelope(&bot.id, "turn-1", "world"));
+
+        let resp = overlay_state(&h.state, &bot.id).await.unwrap();
+        let narration = resp.narration.expect("deltas recorded a narration");
+        assert_eq!(narration.text, "Hello world");
+        assert!(narration.streaming);
+        assert!(narration.at_unix_ms > 0);
+
+        // Turn boundary (tool call / turn end) stops streaming but
+        // keeps the tail.
+        h.state.computer_sessions.finish_narration(&bot.id);
+        let resp = overlay_state(&h.state, &bot.id).await.unwrap();
+        let narration = resp.narration.expect("tail survives the boundary");
+        assert_eq!(narration.text, "Hello world");
+        assert!(!narration.streaming);
+
+        // A new turn's first delta resets the tail instead of mixing.
+        h.state
+            .computer_sessions
+            .note_event(&text_delta_envelope(&bot.id, "turn-2", "Next turn"));
+        let resp = overlay_state(&h.state, &bot.id).await.unwrap();
+        let narration = resp.narration.expect("new turn recorded");
+        assert_eq!(narration.text, "Next turn");
+        assert!(narration.streaming);
+    }
+
+    #[tokio::test]
+    async fn overlay_decision_allow_and_deny_reach_the_gate() {
+        let h = setup_state().await;
+        let bot = create_bot(&h.state, "Decider", ComputerMode::Computer, None).await;
+
+        let allow_apr = request_computer_approval(&h.state, &bot.id, "Click A").await;
+        let resp = overlay_decide(&h.state, &bot.id, &allow_apr.id, "allow")
+            .await
+            .unwrap();
+        assert_eq!(resp.approval_id, allow_apr.id);
+        assert_eq!(resp.status, "approved");
+        let stored = h
+            .state
+            .approval_gate
+            .get(&allow_apr.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, ApprovalStatus::Approved);
+
+        let deny_apr = request_computer_approval(&h.state, &bot.id, "Click B").await;
+        let resp = overlay_decide(&h.state, &bot.id, &deny_apr.id, "deny")
+            .await
+            .unwrap();
+        assert_eq!(resp.status, "denied");
+        let stored = h
+            .state
+            .approval_gate
+            .get(&deny_apr.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.status, ApprovalStatus::Denied);
+    }
+
+    #[tokio::test]
+    async fn overlay_decision_second_decision_conflicts() {
+        let h = setup_state().await;
+        let bot = create_bot(&h.state, "Twice", ComputerMode::Computer, None).await;
+        let apr = request_computer_approval(&h.state, &bot.id, "Click A").await;
+
+        overlay_decide(&h.state, &bot.id, &apr.id, "allow")
+            .await
+            .unwrap();
+        let err = overlay_decide(&h.state, &bot.id, &apr.id, "deny")
+            .await
+            .expect_err("an already-decided approval must conflict, not replay");
+        assert_eq!(err.status, StatusCode::CONFLICT);
+
+        // The first decision still stands.
+        let stored = h.state.approval_gate.get(&apr.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, ApprovalStatus::Approved);
+    }
+
+    #[tokio::test]
+    async fn overlay_decision_wrong_bot_and_unknown_id_are_not_found() {
+        let h = setup_state().await;
+        let bot_a = create_bot(&h.state, "A", ComputerMode::Computer, None).await;
+        let bot_b = create_bot(&h.state, "B", ComputerMode::Computer, None).await;
+        let apr = request_computer_approval(&h.state, &bot_a.id, "Click A").await;
+
+        // Another bot's approval id: rejected as not found for this bot,
+        // and the approval itself stays pending.
+        let err = overlay_decide(&h.state, &bot_b.id, &apr.id, "allow")
+            .await
+            .expect_err("cross-bot decision must be rejected");
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+        let stored = h.state.approval_gate.get(&apr.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, ApprovalStatus::Pending);
+
+        let err = overlay_decide(&h.state, &bot_a.id, "apr_does_not_exist", "allow")
+            .await
+            .expect_err("unknown approval must 404");
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn overlay_decision_invalid_decision_is_bad_request() {
+        let h = setup_state().await;
+        let bot = create_bot(&h.state, "Strict", ComputerMode::Computer, None).await;
+        let apr = request_computer_approval(&h.state, &bot.id, "Click A").await;
+
+        for bogus in ["maybe", "", "APPROVE", "allowed"] {
+            let err = overlay_decide(&h.state, &bot.id, &apr.id, bogus)
+                .await
+                .expect_err("only 'allow'/'deny' are decisions");
+            assert_eq!(err.status, StatusCode::BAD_REQUEST, "decision {bogus:?}");
+        }
+        let stored = h.state.approval_gate.get(&apr.id).await.unwrap().unwrap();
+        assert_eq!(stored.status, ApprovalStatus::Pending);
     }
 }
