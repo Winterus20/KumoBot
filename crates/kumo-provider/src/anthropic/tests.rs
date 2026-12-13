@@ -353,15 +353,8 @@ fn prompt_cache_off_emits_no_breakpoint_anywhere() {
         "cache off keeps the plain string system prefix"
     );
     assert!(body["tools"][0].get("cache_control").is_none());
-    assert_eq!(
-        body["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|m| m.get("cache_control").is_some())
-            .count(),
-        0
-    );
+    // No separate message-level check: the marker never lives on a message object, only on
+    // content blocks, and `cache_marker_count` above already walks every nested block.
 }
 
 /// The marker belongs to the block that closes the cacheable prefix: a text

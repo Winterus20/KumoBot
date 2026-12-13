@@ -196,8 +196,8 @@ impl ModelProvider for OpenAiCompatProvider {
 /// and the explicit breakpoint fields (`prompt_cache_options` / `prompt_cache_breakpoint` on
 /// content parts, `prompt_cache_key` on the body) are newer-model / first-party-only additions:
 /// sending them unconditionally turns an unknown field into a 400 on strict proxies and drops
-/// caching on every rail. So `ChatMessage::cache_control` shapes message content only and never
-/// adds a field to this body.
+/// caching on every rail. `ChatMessage::cache_control` is therefore ignored here: it neither
+/// reshapes message content nor adds a field to this body.
 pub fn build_openai_request_body(req: &ProviderRequest, send_stream_options: bool) -> Value {
     let mut messages = Vec::new();
     if !req.system_prompt.is_empty() {

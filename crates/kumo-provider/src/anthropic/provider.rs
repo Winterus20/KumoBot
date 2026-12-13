@@ -335,13 +335,16 @@ impl ModelProvider for AnthropicProvider {
 /// Build an Anthropic `/v1/messages` JSON payload, including the prompt-cache breakpoints
 /// (`cache_control: ephemeral`).
 ///
-/// Breakpoints are emitted only when `req.enable_prompt_cache` is set, and the request never
-/// carries more than three (Anthropic accepts at most four): one on the fixed system prefix,
-/// one on the last tool definition, and one on the message the context builder marked with
-/// `ChatMessage::cache_control`. That message marker follows the block that actually closes
-/// the cacheable prefix, so it survives the tool loop: a user/system text block, an assistant
-/// text block, the `tool_use` block that ends a tool-calling assistant turn, or the last block
-/// of the coalesced `tool_result` turn (the whole batch renders as one user turn).
+/// Breakpoints are emitted only when `req.enable_prompt_cache` is set. This builder does not
+/// clamp the count itself: it writes the system-prefix marker, the last-tool marker, and one
+/// marker per message whose `cache_control` hint is set. `apply_cache_breakpoint` in the memory
+/// crate marks exactly one message, so a request built from that context carries three markers —
+/// inside Anthropic's cap of four. A caller that hinted several messages would carry that many
+/// message markers too; nothing here silently drops or merges them. The message marker follows
+/// the block that actually closes the cacheable prefix, so it survives the tool loop: a
+/// user/system text block, an assistant text block, the `tool_use` block that ends a
+/// tool-calling assistant turn, or the last block of the coalesced `tool_result` turn (the whole
+/// batch renders as one user turn).
 pub fn build_anthropic_request_body(req: &ProviderRequest) -> Value {
     let mut messages: Vec<Value> = Vec::new();
     let mut pending_tool_results: Vec<Value> = Vec::new();
