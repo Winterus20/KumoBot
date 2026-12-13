@@ -70,7 +70,8 @@ Toplam 89 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 206 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 207 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-13** — [Global görev akışı: brief → paralel araştırma → plan tartışması → orkestrasyon → verifier…](log/2026-12-13-global-gorev-akisi-arastir-tartis-orkestre-dogrula-kapi.md)
 - **2026-12-13** — [Kapı ajanı: ağır doğrulama ana ajanın çağırdığı ayrı ajan; ana ajan büyük görevde yalnız …](log/2026-12-13-kapi-ajani-ve-ana-ajan-orkestrasyon.md)
 - **2026-12-13** — [Ucuz doğrulama subagent'ta, ağır doğrulama görev sonunda tek ajanda](log/2026-12-13-ucuz-katman-subagent-agir-katman-tek-ajan.md)
 - **2026-12-13** — [Subagent doğrulaması yalnız `cargo check` — ağır kapı tek zincire taşındı](log/2026-12-13-subagent-check-only-kapisi.md)
@@ -85,7 +86,6 @@ Toplam 206 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-13** — [2026-12-13 — Computer Use Wave 3 (Faz C artıkları + Faz D hazırlığı)](log/2026-12-13-computer-use-faz-d-hazirlik.md)
 - **2026-12-13** — [2026-12-13 — Computer-use araç iyileştirmeleri + sistem geneli overlay](log/2026-12-13-computer-use-arac-iyilestirmeleri-overlay.md)
 - **2026-12-13** — [2026-12-13 — Bilgisayar Oturumu Bot-Tetiklemeli Otomatik Başlatma ve Ekran Üstü Devral / ✕](log/2026-12-13-computer-otomatik-baslatma.md)
-- **2026-12-13** — [2026-12-13 — Canlı ekran overlay: orbit ışıkları, Devral hapı, sağ üst çıkış](log/2026-12-13-canli-ekran-overlay.md)
 <!-- END GENERATED:log -->
 
 ---
