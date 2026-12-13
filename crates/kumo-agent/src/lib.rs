@@ -18,6 +18,7 @@ mod tools;
 mod turn_entry;
 mod turn_loop;
 pub mod usage_meter;
+mod verify;
 
 pub use computer_gate::{ComputerControlPort, ComputerSessionLifecycle};
 pub use tools::{

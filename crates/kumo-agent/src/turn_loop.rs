@@ -37,6 +37,111 @@ pub(crate) fn turn_completed_usage(turn: &TurnUsage) -> Option<TurnUsageDto> {
     })
 }
 
+/// Default number of consecutive failing tool results on one target before
+/// the non-progress breaker closes the turn.
+pub(crate) const DEFAULT_MAX_NON_PROGRESS_FAILURES: usize = 3;
+/// Environment override for the non-progress threshold, so a workspace can
+/// retune it without a proto or config-plumbing change. Read once per turn;
+/// an unparsable value falls back to the default.
+pub(crate) const NON_PROGRESS_FAILURES_ENV: &str = "KUMO_MAX_NON_PROGRESS_FAILURES";
+
+/// Clamps the non-progress threshold into the range the loop can actually
+/// reach: below 2 a single transient failure would close the turn, and above
+/// `max_iterations` the breaker could never trip before the step limit.
+pub(crate) fn effective_non_progress_threshold(
+    requested: usize,
+    max_iterations: usize,
+) -> usize {
+    requested.clamp(2, max_iterations.max(2))
+}
+
+/// The threshold requested by the environment, before clamping.
+pub(crate) fn requested_non_progress_threshold() -> usize {
+    std::env::var(NON_PROGRESS_FAILURES_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_NON_PROGRESS_FAILURES)
+}
+
+/// Counts consecutive **failing** tool results per (tool, target) pair.
+///
+/// The identical-batch breaker above counts requests; this one counts
+/// outcomes, which is the signal a model stuck on one broken target emits:
+/// the same edit rejected the same way, the same command exiting non-zero
+/// again. A success on the same target is progress and clears its count, so a
+/// retry loop that starts working is never broken; a successful call on one
+/// target never hides repeated failures on another.
+#[derive(Debug, Default)]
+pub(crate) struct NonProgressTracker {
+    threshold: usize,
+    failures: HashMap<String, usize>,
+    tripped: Option<(String, usize)>,
+}
+
+impl NonProgressTracker {
+    pub(crate) fn new(threshold: usize) -> Self {
+        Self {
+            threshold: threshold.max(2),
+            ..Default::default()
+        }
+    }
+
+    /// Records one executed call's outcome. `is_error` is the tool's own
+    /// failure report (`ToolCallOutcome::is_error`), never a protocol-level
+    /// interrupt: synthetic stubs for calls that never ran are not progress
+    /// signals and must not be recorded here.
+    pub(crate) fn record(&mut self, tc: &ToolCallDto, is_error: bool) {
+        let key = failure_key(tc);
+        if !is_error {
+            self.failures.remove(&key);
+            return;
+        }
+        let count = self.failures.entry(key.clone()).or_insert(0);
+        *count += 1;
+        if self.threshold > 0 && *count >= self.threshold && self.tripped.is_none() {
+            self.tripped = Some((key, *count));
+        }
+    }
+
+    /// The trip, once: the target's key and how many failures it reached.
+    pub(crate) fn tripped(&self) -> Option<(&str, usize)> {
+        self.tripped
+            .as_ref()
+            .map(|(key, count)| (key.as_str(), *count))
+    }
+}
+
+/// Stable identity for a failed tool call: the tool plus the argument that
+/// names its target, so "the same edit keeps failing" is distinguishable from
+/// "several different edits failed once each".
+pub(crate) fn failure_key(tc: &ToolCallDto) -> String {
+    const TARGET_ARG_KEYS: &[&str] = &[
+        "path", "file", "file_path", "target", "command", "query", "pattern", "job_id", "url",
+        "name",
+    ];
+    for key in TARGET_ARG_KEYS {
+        if let Some(value) = tc
+            .arguments
+            .get(key)
+            .and_then(|value| value.as_str())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            return format!("{} {}={}", tc.name, key, clip_chars(value, 120));
+        }
+    }
+    let raw = serde_json::to_string(&tc.arguments).unwrap_or_default();
+    format!("{} args={}", tc.name, clip_chars(&raw, 120))
+}
+
+fn clip_chars(text: &str, max: usize) -> String {
+    let count = text.chars().count();
+    if count <= max {
+        return text.to_string();
+    }
+    text.chars().take(max).collect()
+}
+
 /// The persisted tool message for one executed call: text only, by
 /// construction (Faz D §4.2). Ephemeral images live solely in the
 /// turn-local side table below and never enter `NewMessage`, so the
@@ -181,6 +286,14 @@ impl AgentLoop {
                 .await;
         }
 
+        // Workspace verification receipt: scheduled only for a completed
+        // top-level turn, and only when the workspace opted in
+        // (`.kumo/verify.txt`). It runs on a spawned task, so the answer the
+        // user is waiting for is never held behind a test suite; the receipt
+        // is queued at the message tail of the next request (ADR 0004: the
+        // system-prompt prefix stays untouched).
+        self.schedule_verify_receipt(&ctx.bot_id, result.is_ok(), ctx.delegation_depth);
+
         result
     }
 
@@ -196,6 +309,14 @@ impl AgentLoop {
         let mut prev_call_signature: Option<String> = None;
         let mut consecutive_identical: usize = 0;
         let max_iterations = self.inner.config.max_iterations.max(1);
+        // Outcome-based breaker (companion to the identical-batch one below):
+        // repeated *failing* results on one target mean the model is retrying
+        // the same broken action, which the request signature cannot see when
+        // arguments drift by a character. The threshold is clamped against the
+        // iteration budget so the two limits never contradict each other.
+        let non_progress_threshold =
+            effective_non_progress_threshold(requested_non_progress_threshold(), max_iterations);
+        let mut non_progress = NonProgressTracker::new(non_progress_threshold);
         // Optional turn-level deadline. Off by default: a legitimate turn may run a long
         // build, and killing it for elapsed time punishes work that is progressing. Each
         // individual call still has its own limit, chosen by the model where it matters.
@@ -776,6 +897,9 @@ impl AgentLoop {
                         let message = tool_result_message(&ctx.bot_id, tc, &outcome);
                         let output = message.content_text.clone();
                         let is_error = outcome.is_error;
+                        // Only real outcomes count: a failure here is the
+                        // tool's own report, and a success is progress.
+                        non_progress.record(tc, is_error);
                         tool_results.push(message);
 
                         let preview: String = output.chars().take(280).collect();
@@ -845,6 +969,31 @@ impl AgentLoop {
                     return Err(AgentError::LoopBroken(err));
                 }
                 None => {}
+            }
+
+            // Non-progress trip is checked *after* the batch transaction, so
+            // every call in it already has a real result: the history stays
+            // structurally valid without a synthetic stub, and the model reads
+            // its own last error before the turn closes.
+            if let Some((key, count)) = non_progress.tripped() {
+                let err_msg = format!(
+                    "non-progress loop breaker tripped: `{key}` produced {count} consecutive failing tool results with no successful result in between"
+                );
+                self.push_system_update(
+                    &ctx.bot_id,
+                    format!(
+                        "<system-update type=\"loop_breaker\">\nturn closed after {count} consecutive failing results on `{key}`. Do not repeat that call unchanged: read the last error, change the target or the approach, or ask the user. A new turn starts from the persisted results above.\n</system-update>"
+                    ),
+                );
+                self.emit_persisted_event(
+                    Some(&ctx.bot_id),
+                    &EventKind::TurnError {
+                        turn_id: ctx.turn_id.clone(),
+                        error: err_msg.clone(),
+                    },
+                )
+                .await;
+                return Err(AgentError::LoopBroken(err_msg));
             }
 
             let _ = assistant_msg;
@@ -1092,8 +1241,7 @@ mod tests {
     }
 
     #[test]
-    fn text_path_unchanged_when_no_turn_images() {
-        // Yan tablo boşken iliştirme hiçbir şeyi değiştirmez (eski
+    fn text_path_unchanged_when_no_turn_images() {        // Yan tablo boşken iliştirme hiçbir şeyi değiştirmez (eski
         // metin yolu regresyonsuz).
         let messages = vec![ChatMessage::tool_result("c1", "tree")];
         let mut messages = messages;
@@ -1206,5 +1354,96 @@ mod tests {
             decoded[0].images[0].data_base64, "cGx1Z2luLWltYWdl",
             "plugin-supplied images are not overwritten"
         );
+    }
+
+    // ---- non-progress loop breaker -------------------------------------
+
+    fn call_on(name: &str, key: &str, value: &str) -> ToolCallDto {
+        ToolCallDto {
+            id: format!("call_{key}"),
+            name: name.to_string(),
+            arguments: serde_json::json!({ key: value }),
+        }
+    }
+
+    #[test]
+    fn non_progress_breaker_trips_after_threshold_failures_on_one_target() {
+        // Positive: the same failing edit three times closes the turn.
+        let mut tracker = NonProgressTracker::new(DEFAULT_MAX_NON_PROGRESS_FAILURES);
+        let call = call_on("fs_edit", "path", "src/lib.rs");
+        tracker.record(&call, true);
+        tracker.record(&call, true);
+        assert!(tracker.tripped().is_none(), "two failures are not a loop");
+        tracker.record(&call, true);
+        let (key, count) = tracker.tripped().expect("third failure trips");
+        assert_eq!(count, 3);
+        assert!(key.contains("fs_edit"), "key names the tool: {key}");
+        assert!(key.contains("src/lib.rs"), "key names the target: {key}");
+    }
+
+    #[test]
+    fn non_progress_breaker_never_trips_on_successful_or_mixed_results() {
+        // Reverse: progress (a success on the same target) resets the count,
+        // so two failures + success + two failures is not a loop.
+        let mut tracker = NonProgressTracker::new(DEFAULT_MAX_NON_PROGRESS_FAILURES);
+        let call = call_on("fs_edit", "path", "src/main.rs");
+        tracker.record(&call, true);
+        tracker.record(&call, true);
+        tracker.record(&call, false);
+        tracker.record(&call, true);
+        tracker.record(&call, true);
+        assert!(tracker.tripped().is_none());
+        assert!(
+            tracker.failures.is_empty() || tracker.failures.values().all(|count| *count < 3),
+            "no key may hold a tripping count"
+        );
+    }
+
+    #[test]
+    fn non_progress_breaker_keeps_distinct_targets_apart() {
+        // Reverse: three failures on three different files is three problems,
+        // not one stuck loop.
+        let mut tracker = NonProgressTracker::new(DEFAULT_MAX_NON_PROGRESS_FAILURES);
+        for path in ["a.rs", "b.rs", "c.rs"] {
+            tracker.record(&call_on("fs_edit", "path", path), true);
+        }
+        assert!(tracker.tripped().is_none());
+    }
+
+    #[test]
+    fn non_progress_threshold_stays_inside_the_iteration_budget() {
+        // A threshold of 1 would close the turn on a single transient failure;
+        // one above max_iterations could never be reached before the step limit.
+        assert_eq!(effective_non_progress_threshold(0, 25), 2);
+        assert_eq!(effective_non_progress_threshold(1, 25), 2);
+        assert_eq!(
+            effective_non_progress_threshold(DEFAULT_MAX_NON_PROGRESS_FAILURES, 25),
+            DEFAULT_MAX_NON_PROGRESS_FAILURES
+        );
+        assert_eq!(effective_non_progress_threshold(9, 5), 5);
+        assert_eq!(effective_non_progress_threshold(3, 1), 2);
+    }
+
+    #[test]
+    fn failure_key_prefers_the_named_target_and_falls_back_to_arguments() {
+        // A shell call is identified by its command; an MCP call with no
+        // known target argument still gets a stable, bounded key.
+        let shell = call_on("shell_exec", "command", "cargo test -p kumo-agent");
+        assert!(failure_key(&shell).starts_with("shell_exec command="));
+
+        let opaque = ToolCallDto {
+            id: "c_opaque".into(),
+            name: "mcp__server__tool".into(),
+            arguments: serde_json::json!({ "alpha": 1, "beta": "two" }),
+        };
+        let key = failure_key(&opaque);
+        assert!(key.starts_with("mcp__server__tool args="), "got {key}");
+        assert!(
+            key.chars().count() <= "mcp__server__tool args=".chars().count() + 120,
+            "the key stays bounded so it cannot flood the context"
+        );
+
+        let long = call_on("fs_edit", "path", &"x".repeat(400));
+        assert!(failure_key(&long).chars().count() <= "fs_edit path=".chars().count() + 120);
     }
 }
