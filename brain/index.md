@@ -59,10 +59,10 @@ Toplam 83 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 - [Sağlayıcı ekranları UI/UX araştırması ve tasarım brief'i](research/2026-12-12-provider-ui-arastirma.md)
 - [Kilo Code (Kilo) sağlayıcı araştırması](research/2026-12-12-provider-kilocode.md)
 - [Provider Araştırması: Grok (xAI) — 2026-12-12](research/2026-12-12-provider-grok.md)
-- [Grok Build CLI abonelik yolu — legal/ToS araştırması (2026-12-12)](research/2026-12-12-provider-grok-legal.md)
 - [Grok Build CLI: Abonelik Girişi ile Kullanım (2026-12-12)](research/2026-12-12-provider-grok-limits.md)
+- [Grok Build CLI abonelik yolu — legal/ToS araştırması (2026-12-12)](research/2026-12-12-provider-grok-legal.md)
 - [Saglayici Ekleme Plani — 6 Saglayici Sentezi (2026-12-12)](research/2026-12-12-provider-ekleme-plani.md)
-- [Codex Yolu — Legal/ToS Araştırması (KumoBot)](research/2026-12-12-provider-codex-legal.md)
+- [Provider Araştırması: Cursor — 2026-12-12](research/2026-12-12-provider-cursor.md)
 <!-- END GENERATED:research -->
 
 ---
@@ -70,7 +70,8 @@ Toplam 83 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 200 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 201 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-13** — [2026-12-13 — Bot geri bildirim araçları (pano, compact, wait_for_window, list_screens, ca…](log/2026-12-13-bot-geri-bildirim-araclari.md)
 - **2026-12-13** — [2026-12-13 — Computer Use: Devral tıklaması, girdi kilidi ve pencere odağı](log/2026-12-13-computer-use-devral-kilit-odak.md)
 - **2026-12-13** — [UI/UX ve Motion Overhaul (Dalga 1 + Dalga 2)](log/2026-12-13-ui-ux-motion-overhaul.md)
 - **2026-12-13** — [2026-12-13 — Overlay görünmezliği + DPI tıklama düzeltmesi (canlı doğrulamalı)](log/2026-12-13-overlay-gorunmezlik-dpi-duzeltme.md)
@@ -85,7 +86,6 @@ Toplam 200 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-12** — [2026-12-12 — Sessiz hatalar düzeltme paketi + sağlayıcı birleştirmesi](log/2026-12-12-sessiz-hatalar-provider-duzeltmeleri.md)
 - **2026-12-12** — [2026-12-12 — Sağ panel overhaul (Bot ayarları + İş sekmeleri)](log/2026-12-12-sag-panel-overhaul.md)
 - **2026-12-12** — [2026-12-12 — Sağlayıcı yaşam döngüsü: kurulum/güncelleme/giriş/model favorileri](log/2026-12-12-provider-lifecycle.md)
-- **2026-12-12** — [2026-12-12 — Çoklu sağlayıcı genişletmesi (araştırma + Faz 1/2 uygulama)](log/2026-12-12-provider-genisletme.md)
 <!-- END GENERATED:log -->
 
 ---
