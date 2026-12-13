@@ -27,7 +27,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use kumo_proto::{
-    format_mcp_tool_name, frame_fingerprint, is_model_surface_tool_allowed,
+    format_mcp_tool_name, frame_fingerprint, is_model_visible_computer_tool,
     mcp_server_id_from_tool_name, mcp_tool_segment_from_tool_name, ComputerMode,
 };
 use kumo_provider::{ExternalToolProvider, ToolCallOutcome, ToolCallPayload, ToolImageBlock};
@@ -1143,9 +1143,11 @@ pub(crate) async fn execute_computer_tool_call(
 
     // §1.7 defense in depth: the advertise filter and the surface gate
     // already refused this name, but the driver branch re-checks the
-    // proto allowlist so no dispatch path can reach the driver with a
-    // non-allowlisted tool (`run_script` must never pass).
-    if !is_model_surface_tool_allowed(server_id, raw_tool) {
+    // proto allowlist *and* the model-visibility mask so no dispatch
+    // path can reach the driver with a non-allowlisted (`run_script`
+    // must never pass) or model-withheld tool — the mask lives in one
+    // function so advertise, dispatch and this last check cannot drift.
+    if !is_model_visible_computer_tool(server_id, raw_tool) {
         return ToolCallOutcome::plain(
             format!("tool '{raw_tool}' is not exposed for computer use on server '{server_id}'"),
             true,
