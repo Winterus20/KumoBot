@@ -8,7 +8,9 @@ use serde_json::{json, Value};
 
 use crate::{ExternalError, ExternalResult};
 
-use super::command::{build_acp_command, build_os_command, normalize_absolute_cwd};
+use super::command::{
+    apply_allowlisted_env, build_acp_command, build_os_command, normalize_absolute_cwd,
+};
 use super::session::SessionNewParams;
 use super::transport::{AcpClient, ACP_HANDSHAKE_TIMEOUT};
 
@@ -20,39 +22,9 @@ pub async fn probe_acp_models(
     cwd: &Path,
     env: &BTreeMap<String, String>,
 ) -> ExternalResult<Vec<ProviderModelInfo>> {
-    let abs_cwd = normalize_absolute_cwd(cwd);
-    let (binary, args) = build_acp_command(preset, cfg)?;
-    let client = AcpClient::spawn(
-        format!("probe-{preset:?}"),
-        &binary,
-        &args,
-        Some(&abs_cwd),
-        env,
-        None,
-        None,
-        abs_cwd.clone(),
-    )
-    .await?;
-
-    let _init = client.initialize().await?;
-    let session = client
-        .session_new(&SessionNewParams::new(abs_cwd.clone()))
-        .await?;
-    client.terminate().await;
-
-    if !session.models.is_empty() {
-        return Ok(session.models);
-    }
-
-    if preset == AcpPreset::OpenCode {
-        if let Ok(cli_models) = probe_opencode_cli_models(&binary, &abs_cwd, env).await {
-            if !cli_models.is_empty() {
-                return Ok(cli_models);
-            }
-        }
-    }
-
-    Ok(session.models)
+    Ok(probe_acp_models_with_efforts(preset, cfg, cwd, env, None)
+        .await?
+        .0)
 }
 
 /// Probe real supported effort levels for a specific ACP model (`session/new` -> `session/set_config_option`).
@@ -63,11 +35,42 @@ pub async fn probe_acp_model_efforts(
     env: &BTreeMap<String, String>,
     model_id: &str,
 ) -> ExternalResult<ProviderModelInfo> {
+    let (_, probed) = probe_acp_models_with_efforts(preset, cfg, cwd, env, Some(model_id)).await?;
+    // The core always builds an entry when a model was named.
+    Ok(probed.expect("effort probe builds a model entry"))
+}
+
+/// Single-spawn probe: one ACP client answers both the model list and,
+/// when `effort_model` is named, that model's effort levels.
+///
+/// `session/new` already returns the full model list (with efforts only
+/// for the session's current model), and `session/set_config_option`
+/// on the same client/session returns the probed model's effort
+/// options — so the list and effort probes never need separate
+/// processes. Returns the list plus the probed model entry when one
+/// was requested. For `AcpPreset::OpenCode` list-only probes fall back
+/// to `opencode models` when `session/new` omits models.
+pub async fn probe_acp_models_with_efforts(
+    preset: AcpPreset,
+    cfg: Option<&ProviderConfig>,
+    cwd: &Path,
+    env: &BTreeMap<String, String>,
+    effort_model: Option<&str>,
+) -> ExternalResult<(Vec<ProviderModelInfo>, Option<ProviderModelInfo>)> {
     let abs_cwd = normalize_absolute_cwd(cwd);
-    let model_trimmed = model_id.trim();
     let (binary, args) = build_acp_command(preset, cfg)?;
+    let spawn_name = match effort_model {
+        Some(_) => format!("probe-effort-{preset:?}"),
+        None => format!("probe-{preset:?}"),
+    };
+    // The spawn receives `env` (vault injections + isolated-profile
+    // redirects from the manager) as the sanctioned overlay on the
+    // allowlisted child environment, and the session cwd itself as the
+    // reverse fs/terminal confinement root — a probe must see exactly
+    // the profile the turn path would see, confined to exactly the
+    // directory the session claims.
     let client = AcpClient::spawn(
-        format!("probe-effort-{preset:?}"),
+        spawn_name,
         &binary,
         &args,
         Some(&abs_cwd),
@@ -82,66 +85,95 @@ pub async fn probe_acp_model_efforts(
     let session = client
         .session_new(&SessionNewParams::new(abs_cwd.clone()))
         .await?;
-    let cfg_id = session.model_config_id.as_deref().unwrap_or("model");
 
-    let mut supported_efforts = Vec::new();
-    let mut default_effort = None;
+    let probed = match effort_model {
+        Some(model_id) => {
+            let model_trimmed = model_id.trim();
+            let cfg_id = session.model_config_id.as_deref().unwrap_or("model");
 
-    match client
-        .set_config_option(&session.session_id, cfg_id, model_trimmed)
-        .await
-    {
-        Ok(res) => {
-            if let Some(configs) = res.get("configOptions").and_then(|v| v.as_array()) {
-                let (_eid, efforts, def) = extract_effort_options_from_configs(configs);
-                supported_efforts = efforts;
-                default_effort = def;
+            let mut supported_efforts = Vec::new();
+            let mut default_effort = None;
+
+            match client
+                .set_config_option(&session.session_id, cfg_id, model_trimmed)
+                .await
+            {
+                Ok(res) => {
+                    if let Some(configs) = res.get("configOptions").and_then(|v| v.as_array()) {
+                        let (_eid, efforts, def) = extract_effort_options_from_configs(configs);
+                        supported_efforts = efforts;
+                        default_effort = def;
+                    }
+                }
+                Err(cfg_err) => {
+                    if let Err(model_err) = client
+                        .request(
+                            "session/set_model",
+                            json!({
+                                "sessionId": session.session_id,
+                                "modelId": model_trimmed,
+                            }),
+                            ACP_HANDSHAKE_TIMEOUT,
+                        )
+                        .await
+                    {
+                        // Both selection paths rejected the explicitly probed
+                        // model: fail the probe instead of attributing the
+                        // session-default model's efforts to this model.
+                        client.terminate().await;
+                        return Err(ExternalError::ProcessFailed {
+                            code: None,
+                            message: format!(
+                                "ACP probe: agent rejected model '{model_trimmed}' (session/set_config_option: {cfg_err}; session/set_model: {model_err})"
+                            ),
+                        });
+                    }
+                }
             }
+
+            let base_match = session.models.iter().find(|m| m.id == model_trimmed);
+            if supported_efforts.is_empty() {
+                if let Some(matched) = base_match {
+                    if !matched.supported_efforts.is_empty() {
+                        supported_efforts = matched.supported_efforts.clone();
+                        if default_effort.is_none() {
+                            default_effort = matched.default_effort.clone();
+                        }
+                    }
+                }
+            }
+
+            let is_free = base_match
+                .map(|m| m.is_free)
+                .unwrap_or_else(|| is_free_model_id(model_trimmed));
+
+            let supports_reasoning = !supported_efforts.is_empty();
+            Some(ProviderModelInfo {
+                id: model_trimmed.to_string(),
+                display_name: base_match.and_then(|m| m.display_name.clone()),
+                is_free,
+                context_window: None,
+                supported_efforts,
+                default_effort,
+                supports_reasoning,
+                ..Default::default()
+            })
         }
-        Err(_) => {
-            let _ = client
-                .request(
-                    "session/set_model",
-                    json!({
-                        "sessionId": session.session_id,
-                        "modelId": model_trimmed,
-                    }),
-                    ACP_HANDSHAKE_TIMEOUT,
-                )
-                .await;
-        }
-    }
+        None => None,
+    };
 
     client.terminate().await;
 
-    let base_match = session.models.into_iter().find(|m| m.id == model_trimmed);
-    if supported_efforts.is_empty() {
-        if let Some(ref matched) = base_match {
-            if !matched.supported_efforts.is_empty() {
-                supported_efforts = matched.supported_efforts.clone();
-                if default_effort.is_none() {
-                    default_effort = matched.default_effort.clone();
-                }
+    let mut models = session.models;
+    if models.is_empty() && effort_model.is_none() && preset == AcpPreset::OpenCode {
+        if let Ok(cli_models) = probe_opencode_cli_models(&binary, &abs_cwd, env).await {
+            if !cli_models.is_empty() {
+                models = cli_models;
             }
         }
     }
 
-    let lower = model_trimmed.to_ascii_lowercase();
-    let is_free = base_match.as_ref().map(|m| m.is_free).unwrap_or_else(|| {
-        lower.contains(":free") || lower.contains("-free") || lower.starts_with("opencode/")
-    });
-
-    let supports_reasoning = !supported_efforts.is_empty();
-    Ok(ProviderModelInfo {
-        id: model_trimmed.to_string(),
-        display_name: base_match.and_then(|m| m.display_name),
-        is_free,
-        context_window: None,
-        supported_efforts,
-        default_effort,
-        supports_reasoning,
-        ..Default::default()
-    })
+    Ok((models, probed))
 }
 
 async fn probe_opencode_cli_models(
@@ -151,7 +183,9 @@ async fn probe_opencode_cli_models(
 ) -> ExternalResult<Vec<ProviderModelInfo>> {
     let args = vec!["models".to_string()];
     let mut cmd = build_os_command(binary, &args);
-    cmd.envs(env);
+    // Same cleared, allowlisted environment as the ACP spawn itself:
+    // this fallback binary is still an ACP child of the daemon.
+    apply_allowlisted_env(&mut cmd, env);
     cmd.current_dir(cwd)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

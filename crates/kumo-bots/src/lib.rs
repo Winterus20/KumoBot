@@ -5,9 +5,9 @@ use thiserror::Error;
 
 mod delegation;
 mod manager;
-mod tools;
 #[cfg(test)]
 mod tests;
+mod tools;
 
 pub use delegation::{format_roster_update, validate_delegation};
 pub use manager::BotManager;

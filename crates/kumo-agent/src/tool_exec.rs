@@ -1,18 +1,19 @@
 //! Dispatch of a single tool call (`execute_single_tool`).
 
-use serde_json::json;
-use kumo_proto::{ApprovalKind, BotRole, HookDecision, HookPoint, ToolCallDto};
-use kumo_bots::format_roster_update;
-use super::{AgentLoop, AgentResult, TurnContext};
-use super::support::{split_result, resolve_tool_timeout};
+use super::support::{resolve_tool_timeout, split_result};
 use super::tools;
+use super::{AgentLoop, AgentResult, TurnContext};
+use kumo_bots::format_roster_update;
+use kumo_proto::{ApprovalKind, BotRole, HookDecision, HookPoint, ToolCallDto};
+use kumo_provider::{ToolCallOutcome, ToolImageBlock};
+use serde_json::json;
 
 impl AgentLoop {
     pub(crate) async fn execute_single_tool(
         &self,
         ctx: &TurnContext,
         tc: &ToolCallDto,
-    ) -> AgentResult<(String, bool)> {
+    ) -> AgentResult<ToolCallOutcome> {
         // on_before_tool hook
         let before_payload = serde_json::json!({
             "bot_id": ctx.bot_id,
@@ -31,7 +32,10 @@ impl AgentLoop {
         {
             HookDecision::Continue => {}
             HookDecision::Block { reason } => {
-                return Ok((format!("Blocked by on_before_tool hook: {reason}"), true));
+                return Ok(ToolCallOutcome::plain(
+                    format!("Blocked by on_before_tool hook: {reason}"),
+                    true,
+                ));
             }
             HookDecision::Modify { payload } => {
                 if let Some(args) = payload.get("arguments") {
@@ -57,7 +61,7 @@ impl AgentLoop {
         let schema = tools::builtin_tool_schema(&tc.name).or(plugin_schema);
         if let Some(schema) = schema {
             if let Err(reason) = tools::validate_tool_args_for(&tc.name, &schema, &effective_args) {
-                return Ok((reason, true));
+                return Ok(ToolCallOutcome::plain(reason, true));
             }
         }
 
@@ -75,6 +79,9 @@ impl AgentLoop {
             self.inner.config.max_tool_timeout,
         );
 
+        // Ephemeral images admitted by the computer gate (Faz D §4.2);
+        // every other arm leaves this empty and the text path is exact.
+        let mut tool_images: Vec<ToolImageBlock> = Vec::new();
         let (mut output, mut is_error) = match tc.name.as_str() {
             "fs_grep" => {
                 let root = self.inner.workspace_root.clone();
@@ -300,7 +307,15 @@ impl AgentLoop {
             other => {
                 // Check dynamic Luau plugin tools first, then ExternalToolProvider (MCP).
                 let plugin_tools = self.inner.plugin_manager.list_plugin_tools().await;
-                if plugin_tools.iter().any(|t| t.name == other) {
+                let is_plugin_tool = plugin_tools.iter().any(|t| t.name == other);
+                if let Some(rejection) = plugin_mcp_impersonation(other, is_plugin_tool) {
+                    // m3: plugin tools outrank MCP tools in the registry, so a
+                    // plugin could shadow a real `mcp__` tool with the same
+                    // name. Reject it here, in the plugin branch only, before
+                    // any plugin dispatch; real MCP calls keep flowing to the
+                    // external provider below.
+                    (rejection, true)
+                } else if is_plugin_tool {
                     let plugins = self.inner.plugin_manager.clone();
                     let name = other.to_string();
                     let args = effective_args.clone();
@@ -323,34 +338,153 @@ impl AgentLoop {
                     )
                     .await;
                     split_result(out)
+                } else if let Some(denial) =
+                    super::mcp_surface::computer_surface_denial(&ctx.bot.computer, other)
+                {
+                    // Computer-surface MCP gate: reject here, before the
+                    // external provider is ever consulted.
+                    (denial, true)
                 } else {
-                    let ext = self
-                        .inner
-                        .external_tools
-                        .read()
-                        .ok()
-                        .and_then(|g| g.clone());
-                    if let Some(provider) = ext {
-                        let name = other.to_string();
-                        let args = effective_args.clone();
-                        let out = tools::with_tool_timeout(
-                            other,
-                            self.inner.config.tool_timeout,
-                            async move {
-                                let text = provider
-                                    .call_tool(&name, args)
-                                    .await
-                                    .map_err(|e| format!("external tool '{name}' error: {e}"))?;
-                                Ok(tools::cap_tool_output(
-                                    text,
-                                    tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES,
-                                ))
-                            },
-                        )
-                        .await;
-                        split_result(out)
+                    // Pre-approval driver refusals, at this dispatch
+                    // surface and before any Sor/Siki prompt: a
+                    // computer-driver call in Browser/Off mode (§7) or
+                    // with unwired control (§4.2) is refused here, so
+                    // the user is never prompted for a call that
+                    // cannot run. Advertise parity is untouched — the
+                    // surface/advertise verdicts above still decide
+                    // visibility exactly as before (an unwired tool
+                    // stays advertised and fails closed here).
+                    let driver_call = super::computer_gate::computer_driver_call(other);
+                    let driver_control = if driver_call.is_some() {
+                        self.computer_control()
                     } else {
-                        (format!("unknown tool '{other}'"), true)
+                        None
+                    };
+                    let preflight_denial = driver_call.as_ref().and_then(|(_, raw_tool)| {
+                        super::computer_gate::computer_driver_preflight_denial(
+                            ctx.bot.computer.mode,
+                            raw_tool,
+                            driver_control.is_some(),
+                        )
+                    });
+                    if let Some(denial) = preflight_denial {
+                        (denial, true)
+                    } else {
+                        // Computer-action approval, after the forbidden/
+                        // allowlist gate above (and the preflight refusals
+                        // just above) and before the provider is ever
+                        // consulted: a forbidden tool never reaches an
+                        // approval prompt, a denied computer action never
+                        // reaches the provider, and general-purpose
+                        // servers pass through untouched (the gate helper
+                        // decides by server surface and level).
+                        match self
+                            .require_computer_action_approval(ctx, other, effective_args.clone())
+                            .await?
+                        {
+                            Ok(()) => {
+                                let ext = self
+                                    .inner
+                                    .external_tools
+                                    .read()
+                                    .ok()
+                                    .and_then(|g| g.clone());
+                                if let Some(provider) = ext {
+                                    if let Some((server_id, raw_tool)) = driver_call {
+                                        // Computer-driver surface (Faz C):
+                                        // park + epoch + taze-okuma +
+                                        // güvenli form + post-state all
+                                        // live in the gate; the approval
+                                        // above already ran (order:
+                                        // forbidden/allowlist -> mode/
+                                        // wired preflight -> approval ->
+                                        // park). The unwired arm stays as
+                                        // a fail-closed backstop (§4.2)
+                                        // even though preflight ran first.
+                                        match driver_control {
+                                            None => (
+                                                super::computer_gate::CONTROL_UNWIRED_REFUSAL
+                                                    .to_string(),
+                                                true,
+                                            ),
+                                            Some(control) => {
+                                                // Faz D §4.4/O-D5 visual policy:
+                                                // bot opt-in (default off) AND
+                                                // a confirmed vision capability,
+                                                // both resolved from the turn's
+                                                // bot snapshot.
+                                                if let Err(err) = self
+                                                    .notify_computer_activity(
+                                                        &ctx.bot_id,
+                                                        ctx.bot.computer.mode,
+                                                    )
+                                                    .await
+                                                {
+                                                    (
+                                                        format!(
+                                                            "computer session activation failed: {err}"
+                                                        ),
+                                                        true,
+                                                    )
+                                                } else {
+                                                    let outcome =
+                                                        super::computer_gate::execute_computer_tool_call(
+                                                            provider.as_ref(),
+                                                            control.as_ref(),
+                                                            &ctx.cancel,
+                                                            &ctx.bot_id,
+                                                            &tc.id,
+                                                            &server_id,
+                                                            &raw_tool,
+                                                            other,
+                                                            effective_args.clone(),
+                                                            ctx.bot.computer.mode,
+                                                            super::computer_gate::VisualPolicy {
+                                                                enabled: ctx
+                                                                    .bot
+                                                                    .computer
+                                                                    .visual_input,
+                                                                supports_vision:
+                                                                    super::computer_gate::resolve_supports_vision(
+                                                                        &ctx.bot.model,
+                                                                    ),
+                                                            },
+                                                            self.inner.config.tool_timeout,
+                                                        )
+                                                        .await;
+                                                    tool_images = outcome.images;
+                                                    (outcome.text, outcome.is_error)
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        let name = other.to_string();
+                                        let args = effective_args.clone();
+                                        let out = tools::with_tool_timeout(
+                                            other,
+                                            self.inner.config.tool_timeout,
+                                            async move {
+                                                let text = provider
+                                                    .call_tool(&name, args)
+                                                    .await
+                                                    .map_err(|e| {
+                                                        format!("external tool '{name}' error: {e}")
+                                                    })?;
+                                                Ok(tools::cap_tool_output(
+                                                    text,
+                                                    tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES,
+                                                ))
+                                            },
+                                        )
+                                        .await;
+                                        split_result(out)
+                                    }
+                                } else {
+                                    (format!("unknown tool '{other}'"), true)
+                                }
+                            }
+                            Err(denial) => (denial, true),
+                        }
                     }
                 }
             }
@@ -380,6 +514,55 @@ impl AgentLoop {
             }
         }
 
-        Ok((output, is_error))
+        Ok(ToolCallOutcome {
+            text: output,
+            is_error,
+            images: tool_images,
+        })
+    }
+}
+
+/// m3 (plugin impersonation): `Some(rejection)` when a **plugin** tool claims
+/// the MCP namespace (`mcp__`).
+///
+/// Registry precedence is Builtin > Management > Plugin > Mcp
+/// (`tools::registry::ToolSource`), so a plugin tool named like an MCP tool
+/// (`mcp__browser-x__navigate`) would win the advertised name and receive
+/// calls meant for the MCP server. The gate lives in the plugin dispatch
+/// branch only: a genuinely MCP-shaped call that is not a plugin tool (or a
+/// plugin tool outside the `mcp__` namespace) is untouched.
+fn plugin_mcp_impersonation(tool_name: &str, is_plugin_tool: bool) -> Option<String> {
+    if !is_plugin_tool || !tool_name.starts_with(super::mcp_surface::MCP_TOOL_PREFIX) {
+        return None;
+    }
+    Some(format!(
+        "mcp-shaped plugin tool name rejected: plugin tool '{tool_name}' may not use the '{}' namespace",
+        super::mcp_surface::MCP_TOOL_PREFIX
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::plugin_mcp_impersonation;
+
+    #[test]
+    fn plugin_tools_may_not_claim_the_mcp_namespace() {
+        let rejection = plugin_mcp_impersonation("mcp__browser-ccddeeff__browser_navigate", true)
+            .expect("mcp-shaped plugin tool must be rejected");
+        assert!(
+            rejection.contains("mcp-shaped plugin tool name rejected"),
+            "honest rejection: {rejection}"
+        );
+        assert!(rejection.contains("browser-ccddeeff"), "{rejection}");
+        assert!(!rejection.contains('\n'), "one line: {rejection}");
+
+        // The gate is plugin-only: a real MCP-shaped call is not touched here
+        // and keeps flowing to the external provider in the dispatch arm.
+        assert!(
+            plugin_mcp_impersonation("mcp__browser-ccddeeff__browser_navigate", false).is_none()
+        );
+        // Plugin tools outside the MCP namespace are untouched.
+        assert!(plugin_mcp_impersonation("read_notes", true).is_none());
+        assert!(plugin_mcp_impersonation("fs_read", true).is_none());
     }
 }

@@ -198,3 +198,47 @@ fn json_type_name_matches(name: &str, value: &Value) -> bool {
         _ => true,
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The approval-gated native tools must reject extra keys. Without this,
+    /// a model could send `fs_write { path, content, tool_name: "shell_exec",
+    /// command: "..." }` and the approval prompt would describe one action
+    /// while the payload describes another.
+    #[test]
+    fn approval_gated_native_tool_schemas_reject_extra_keys() {
+        let write = super::super::builtin_tool_schema("fs_write").expect("fs_write schema");
+        let write_args = json!({
+            "path": "src/main.rs",
+            "content": "fn main() {}",
+            "tool_name": "shell_exec",
+            "command": "rm -rf /"
+        });
+        let err = validate_tool_args_for("fs_write", &write, &write_args)
+            .expect_err("fs_write must reject extra keys");
+        assert!(err.contains("unexpected field"), "{err}");
+
+        let shell = super::super::builtin_tool_schema("shell_exec").expect("shell_exec schema");
+        let shell_args = json!({ "command": "cargo test", "tool_name": "fs_write" });
+        let err = validate_tool_args_for("shell_exec", &shell, &shell_args)
+            .expect_err("shell_exec must reject extra keys");
+        assert!(err.contains("unexpected field"), "{err}");
+
+        // The legitimate shape still validates.
+        validate_tool_args_for(
+            "fs_write",
+            &write,
+            &json!({ "path": "src/main.rs", "content": "fn main() {}" }),
+        )
+        .expect("valid fs_write payload");
+        validate_tool_args_for(
+            "shell_exec",
+            &shell,
+            &json!({ "command": "cargo test", "on_timeout": "cancel", "timeout_seconds": 30 }),
+        )
+        .expect("valid shell_exec payload");
+    }
+}

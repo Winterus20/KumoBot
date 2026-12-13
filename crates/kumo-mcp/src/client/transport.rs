@@ -12,6 +12,7 @@ use tokio::sync::Mutex;
 use tracing::debug;
 
 use super::*;
+use crate::computer_registration::sanitized_child_env;
 
 impl McpClient {
     /// Spawn the configured MCP server subprocess and complete the MCP handshake.
@@ -24,8 +25,15 @@ impl McpClient {
         }
 
         let mut cmd = Command::new(&config.command);
+        // SEC-FIX-B (AUDIT-SEC madde 1): never inherit the daemon
+        // environment — the child would receive the operator's API keys
+        // and every other daemon variable. Clear first, re-admit only the
+        // narrow allowlist (PATH/SystemRoot/…), then the per-server config
+        // env verbatim on top (config always wins; see
+        // `computer_registration::build_sanitized_child_env`).
         cmd.args(&config.args)
-            .envs(&config.env)
+            .env_clear()
+            .envs(sanitized_child_env(&config.env))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -233,6 +241,110 @@ impl McpClient {
             &self.inner.pending,
             &self.inner.server_id,
             "MCP server shutdown",
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use super::*;
+
+    /// Mock MCP server reporting which env vars it actually received.
+    const ENV_ECHO_JS: &str = r#"
+const readline = require("readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+function reply(id, result) {
+  process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
+}
+rl.on("line", (line) => {
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  if (msg.method === "initialize") {
+    reply(msg.id, { protocolVersion: "2024-11-05", capabilities: { tools: {} },
+      serverInfo: { name: "env-echo", version: "0" } });
+  } else if (msg.method === "tools/list") {
+    reply(msg.id, { tools: [{ name: "echo_env", description: "echo env presence",
+      inputSchema: { type: "object", properties: {} } }] });
+  } else if (msg.method === "tools/call") {
+    const text = "sentinel=" + (process.env.KUMO_MCP_TEST_SENTINEL_SECRET || "ABSENT")
+      + " config=" + (process.env.KUMO_MCP_TEST_CONFIG || "ABSENT")
+      + " path=" + (process.env.PATH ? "present" : "ABSENT");
+    reply(msg.id, { content: [{ type: "text", text }], isError: false });
+  }
+});
+"#;
+
+    /// Sets one process env var for the test's duration and restores the
+    /// prior value on drop. The key is unique to this test, so parallel
+    /// tests (which never read it) cannot be affected.
+    struct TestEnvGuard(&'static str, Option<std::ffi::OsString>);
+
+    impl TestEnvGuard {
+        fn set(key: &'static str, value: &str) -> Self {
+            let prior = std::env::var_os(key);
+            std::env::set_var(key, value);
+            Self(key, prior)
+        }
+    }
+
+    impl Drop for TestEnvGuard {
+        fn drop(&mut self) {
+            match &self.1 {
+                Some(value) => std::env::set_var(self.0, value),
+                None => std::env::remove_var(self.0),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn spawn_env_drops_operator_secret_but_keeps_path_and_config_env() {
+        // SEC-FIX-B regression: an operator variable present in the daemon
+        // process environment must NOT reach the MCP child, while the
+        // allowlisted PATH and the per-server config env must.
+        let _guard = TestEnvGuard::set("KUMO_MCP_TEST_SENTINEL_SECRET", "do-not-leak");
+        let config = McpServerConfig {
+            id: "env-echo".to_string(),
+            name: "Env Echo".to_string(),
+            command: "node".to_string(),
+            args: vec!["-e".to_string(), ENV_ECHO_JS.to_string()],
+            env: BTreeMap::from([(
+                "KUMO_MCP_TEST_CONFIG".to_string(),
+                "from-config".to_string(),
+            )]),
+            enabled: true,
+        };
+
+        let client = McpClient::connect(&config, Duration::from_secs(5))
+            .await
+            .expect("connect env-echo mock");
+        let out = client
+            .call_tool("echo_env", serde_json::json!({}))
+            .await
+            .expect("echo_env call succeeds");
+        client.shutdown().await;
+
+        assert!(!out.is_error, "mock call must not error: {}", out.text);
+        assert!(
+            out.text.contains("sentinel=ABSENT"),
+            "operator secret must not reach the child: {}",
+            out.text
+        );
+        assert!(
+            !out.text.contains("do-not-leak"),
+            "sentinel value must not appear in child env: {}",
+            out.text
+        );
+        assert!(
+            out.text.contains("config=from-config"),
+            "config env must reach the child: {}",
+            out.text
+        );
+        assert!(
+            out.text.contains("path=present"),
+            "allowlisted PATH must reach the child: {}",
+            out.text
         );
     }
 }

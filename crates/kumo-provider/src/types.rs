@@ -2,12 +2,12 @@ mod error;
 #[cfg(test)]
 mod tests;
 
-pub use error::{ProviderError, ProviderErrorClass, ProviderResult};
 #[allow(unused_imports)]
 pub(crate) use error::{
     classify_vendor_error, classify_vendor_error_fields, is_context_overflow, parse_retry_after,
     parse_retry_after_value, truncate_err,
 };
+pub use error::{ProviderError, ProviderErrorClass, ProviderResult};
 
 use std::collections::BTreeMap;
 
@@ -21,6 +21,12 @@ use tokio::sync::mpsc;
 pub struct ChatMessage {
     pub role: MessageRole,
     pub content: String,
+    /// Ephemeral image blocks attached to a tool result for the current
+    /// turn only (Faz D §4.2): never persisted to the store, so a later
+    /// turn rebuilds the message text-only. Empty on every stored
+    /// message; at most one block arrives from the computer gate.
+    #[serde(default)]
+    pub images: Vec<ToolImageBlock>,
     #[serde(default)]
     pub tool_calls: Vec<ToolCallDto>,
     pub tool_call_id: Option<String>,
@@ -34,6 +40,7 @@ impl ChatMessage {
         Self {
             role: MessageRole::User,
             content: content.into(),
+            images: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
             cache_control: false,
@@ -44,6 +51,7 @@ impl ChatMessage {
         Self {
             role: MessageRole::Assistant,
             content: content.into(),
+            images: Vec::new(),
             tool_calls,
             tool_call_id: None,
             cache_control: false,
@@ -54,6 +62,24 @@ impl ChatMessage {
         Self {
             role: MessageRole::Tool,
             content: content.into(),
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(tool_call_id.into()),
+            cache_control: false,
+        }
+    }
+
+    /// Tool result carrying ephemeral image blocks (Faz D §4.2): the
+    /// blocks ride this request only and are never written to the store.
+    pub fn tool_result_with_images(
+        tool_call_id: impl Into<String>,
+        content: impl Into<String>,
+        images: Vec<ToolImageBlock>,
+    ) -> Self {
+        Self {
+            role: MessageRole::Tool,
+            content: content.into(),
+            images,
             tool_calls: Vec::new(),
             tool_call_id: Some(tool_call_id.into()),
             cache_control: false,
@@ -64,6 +90,7 @@ impl ChatMessage {
         Self {
             role: MessageRole::System,
             content: content.into(),
+            images: Vec::new(),
             tool_calls: Vec::new(),
             tool_call_id: None,
             cache_control: false,
@@ -260,9 +287,133 @@ pub trait ModelProvider: Send + Sync {
     ) -> ProviderResult<()>;
 }
 
+/// One image block carried by a tool result (MCP `image` content).
+///
+/// Since Faz D the computer gate may forward one block to the model as
+/// an ephemeral `ChatMessage.images` entry (never persisted); every
+/// other path stays text-only. At most one block, at most 1 MiB of
+/// base64 — enforced by the producing side (`kumo-mcp`) and re-checked
+/// by the gate before forwarding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolImageBlock {
+    pub mime: String,
+    pub data_base64: String,
+}
+
+/// Full payload of an external tool call: text plus the machine-readable
+/// parts the plain [`ExternalToolProvider::call_tool`] string cannot carry.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCallPayload {
+    pub text: String,
+    pub is_error: bool,
+    /// At most one block, at most 1 MiB of base64 (empty on the text path).
+    #[serde(default)]
+    pub images: Vec<ToolImageBlock>,
+    /// The call's `structuredContent`, when the server sent one. This is
+    /// the source for driver revision/effect/delivery fields — never parse
+    /// them out of `text`.
+    #[serde(default)]
+    pub structured: Option<serde_json::Value>,
+}
+
+/// Model-visible outcome of one tool call inside the agent loop:
+/// text plus the ephemeral image blocks the gate admitted for this
+/// turn (Faz D §4.1/§4.2). `images` is empty on every text-only path;
+/// the turn loop keeps the blocks in a side table and never persists
+/// them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ToolCallOutcome {
+    pub text: String,
+    pub is_error: bool,
+    #[serde(default)]
+    pub images: Vec<ToolImageBlock>,
+}
+
+impl ToolCallOutcome {
+    /// Text-only outcome (refusals, builtins, ordinary tools).
+    pub fn plain(text: impl Into<String>, is_error: bool) -> Self {
+        Self {
+            text: text.into(),
+            is_error,
+            images: Vec::new(),
+        }
+    }
+}
+
 /// Pluggable external tool provider (implemented by `mcp::McpManager` without circular imports).
 #[async_trait]
 pub trait ExternalToolProvider: Send + Sync {
     async fn list_tools(&self) -> Vec<ChatToolDef>;
     async fn call_tool(&self, name: &str, args: serde_json::Value) -> anyhow::Result<String>;
+
+    /// Payload-returning call. The default wraps [`Self::call_tool`] into a
+    /// text-only payload, so existing implementations compile unchanged;
+    /// providers that can carry images/structured content (the MCP manager)
+    /// override it.
+    async fn call_tool_payload(
+        &self,
+        name: &str,
+        args: serde_json::Value,
+    ) -> anyhow::Result<ToolCallPayload> {
+        let text = self.call_tool(name, args).await?;
+        Ok(ToolCallPayload {
+            text,
+            is_error: false,
+            images: Vec::new(),
+            structured: None,
+        })
+    }
+}
+
+#[cfg(test)]
+mod payload_tests {
+    use super::*;
+
+    struct TextOnly;
+
+    #[async_trait]
+    impl ExternalToolProvider for TextOnly {
+        async fn list_tools(&self) -> Vec<ChatToolDef> {
+            Vec::new()
+        }
+
+        async fn call_tool(&self, name: &str, _args: serde_json::Value) -> anyhow::Result<String> {
+            Ok(format!("ran {name}"))
+        }
+    }
+
+    #[tokio::test]
+    async fn payload_method_defaults_to_call_tool() {
+        let payload = TextOnly
+            .call_tool_payload("echo", serde_json::json!({}))
+            .await
+            .expect("default payload wraps call_tool");
+        assert_eq!(payload.text, "ran echo");
+        assert!(!payload.is_error);
+        assert!(payload.images.is_empty());
+        assert_eq!(payload.structured, None);
+    }
+
+    #[test]
+    fn outcome_plain_carries_no_images() {
+        let outcome = ToolCallOutcome::plain("done", false);
+        assert_eq!(outcome.text, "done");
+        assert!(!outcome.is_error);
+        assert!(outcome.images.is_empty());
+    }
+
+    #[test]
+    fn legacy_chat_message_without_images_field_reads_as_text_only() {
+        // Messages serialized before the ephemeral-images field existed
+        // (hook payloads, stored JSON) must keep decoding: images
+        // defaults to empty and the text path is untouched.
+        let mut value = serde_json::to_value(ChatMessage::user("hi")).unwrap();
+        value
+            .as_object_mut()
+            .expect("message object")
+            .remove("images");
+        let decoded: ChatMessage = serde_json::from_value(value).unwrap();
+        assert_eq!(decoded.content, "hi");
+        assert!(decoded.images.is_empty());
+    }
 }

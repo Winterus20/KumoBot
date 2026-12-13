@@ -52,11 +52,7 @@ pub(super) fn render_form(
                 .build(kit),
         );
     if s.panels_busy {
-        submit_row = submit_row.child(
-            text("Gönderiliyor…")
-                .font(ts::CAPTION)
-                .color(theme.warning),
-        );
+        submit_row = submit_row.child(text("Gönderiliyor…").font(ts::CAPTION).color(theme.warning));
     }
     out.child(submit_row)
 }
@@ -101,18 +97,10 @@ fn field_el(
         .unwrap_or_default();
     let required_mark = if field.required { " *" } else { "" };
     let label_text = format!("{}{required_mark}", field.label);
-    let mut out = col()
-        .key(format!("sdui-field-{path}"))
-        .w_full()
-        .gap(6.0);
+    let mut out = col().key(format!("sdui-field-{path}")).w_full().gap(6.0);
 
     if is_bool_field(field) {
-        out = out.child(
-            text(label_text)
-                .font(ts::LABEL)
-                .color(theme.text)
-                .wrap(),
-        );
+        out = out.child(text(label_text).font(ts::LABEL).color(theme.text).wrap());
         let mut chips = row().gap(6.0);
         for (idx, (value, caption)) in [("true", "Evet"), ("false", "Hayır")].iter().enumerate() {
             chips = chips.child(option_chip(
@@ -138,9 +126,8 @@ fn field_el(
                 text_field = text_field.multiline();
             }
             let key2 = key.clone();
-            text_field = text_field.on_edit_opt(move |st: &mut AppState| {
-                st.form_edits.get_mut(&key2)
-            });
+            text_field =
+                text_field.on_edit_opt(move |st: &mut AppState| st.form_edits.get_mut(&key2));
             out = out.child(text_field.build(kit));
         }
         None => {
@@ -188,9 +175,12 @@ where
     } else {
         with_alpha(theme.text, 0.0)
     };
-    let ink = if selected { theme.accent } else { theme.text_secondary };
-    el()
-        .key(key.to_string())
+    let ink = if selected {
+        theme.accent
+    } else {
+        theme.text_secondary
+    };
+    el().key(key.to_string())
         .role("button")
         .label(caption.to_string())
         .focusable(true)

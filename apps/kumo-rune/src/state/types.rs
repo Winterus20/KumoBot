@@ -4,6 +4,10 @@
 
 use super::*;
 
+use kumo_proto::{
+    ComputerConfig, ComputerSessionDto, ComputerStopRequest, ComputerTakeoverRequest,
+};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionStatus {
     Connecting,
@@ -23,8 +27,8 @@ impl ConnectionStatus {
 
 /// Appearance preference (SettingsView parity: system/dark/light). The
 /// resolved light/dark choice is applied in main.rs view over
-/// cx.system_dark(); the preference itself is session-local (no
-/// persistence seam exists in the Rune slice yet).
+/// cx.system_dark(); the preference itself persists natively to
+/// cursor_dir/rune-prefs.json (Wave-2A; wasm keeps it in-session).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThemePref {
     System,
@@ -80,7 +84,6 @@ impl RailTab {
             RailTab::Settings => "Ayarlar",
         }
     }
-
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -107,7 +110,10 @@ pub struct ChatMsg {
     pub created_at: String,
     /// Some(error) when an optimistic send failed at the worker (HTTP
     /// error, e.g. daemon unreachable): the row renders an error chip and
-    /// the retry payload lives in AppState::failed_sends.
+    /// the retry payload lives in AppState::failed_sends. Assistant rows
+    /// reuse this slot for a turn error (see `set_turn_error`): the row
+    /// renders it as a separate danger-semantics line, never pasted into
+    /// the message text, and there is no retry payload for it.
     pub send_error: Option<String>,
     /// Ordered segments (thinking / text / tool in arrival order); the
     /// timeline renders these so the turn reads thinking -> text -> thinking
@@ -266,6 +272,35 @@ impl ChatMsg {
         self.segments = segments;
         self.text = final_text.to_string();
     }
+
+    /// Records a turn error on this assistant row without touching
+    /// `text`/`tools` (the segments-are-the-source rule above): the
+    /// error rides in `send_error` and the timeline renders it as its
+    /// own danger-semantics line. The stored line always carries the
+    /// problem and the fix on one line (design/spec.md §6); an empty or
+    /// whitespace-only error falls back to a generic Turkish sentence.
+    /// Finalizes the row (streaming ends here).
+    pub fn set_turn_error(&mut self, error: &str) {
+        let trimmed = error.trim();
+        self.send_error = Some(if trimmed.is_empty() {
+            "Yanıt alınamadı — tekrar göndermeyi deneyin.".to_string()
+        } else {
+            format!("{trimmed} — tekrar göndermeyi deneyin.")
+        });
+        self.streaming = false;
+    }
+
+    /// Notes an empty completed turn in place: when neither streamed
+    /// nor final text exists, a "(boş yanıt)" text segment records
+    /// that the turn produced no visible answer. Goes through
+    /// `append_text_delta`, so `text` and `segments` stay in sync; a
+    /// tools-only turn gains the note after its tool segments, and a
+    /// turn with real streamed text is left untouched.
+    pub fn note_empty_response(&mut self) {
+        if self.text.trim().is_empty() {
+            self.append_text_delta("(boş yanıt)");
+        }
+    }
 }
 
 /// Where a draft attachment's bytes come from: a platform file handle
@@ -410,60 +445,214 @@ impl PluginLogLevelFilter {
 /// No `Debug`: `FileHandle` (upload sources) does not implement it.
 #[derive(Clone)]
 pub enum UiCommand {
-    SendMessage { bot_id: String, content: String, attachment_ids: Vec<String> },
-    UploadDraftFile { local_id: String, filename: String, content_type: Option<String>, source: DraftSource },
-    CancelBot { bot_id: String },
-    DecideApproval { id: String, decision: ApprovalDecision, always: bool },
-    ClearChat { bot_id: String },
-    LoadBotMessages { bot_id: String },
+    SendMessage {
+        bot_id: String,
+        content: String,
+        attachment_ids: Vec<String>,
+    },
+    UploadDraftFile {
+        local_id: String,
+        filename: String,
+        content_type: Option<String>,
+        source: DraftSource,
+    },
+    CancelBot {
+        bot_id: String,
+    },
+    DecideApproval {
+        id: String,
+        decision: ApprovalDecision,
+        always: bool,
+    },
+    ClearChat {
+        bot_id: String,
+    },
+    LoadBotMessages {
+        bot_id: String,
+    },
     LoadBots,
     RefreshUsage,
     Reconnect,
     LoadPlugins,
-    ApprovePlugin { plugin_id: String },
-    ReloadPlugin { plugin_id: String },
-    UpdateAppearance { bot_id: String, appearance: BotAppearance },
+    ApprovePlugin {
+        plugin_id: String,
+    },
+    ReloadPlugin {
+        plugin_id: String,
+    },
+    UpdateAppearance {
+        bot_id: String,
+        appearance: BotAppearance,
+    },
     LoadPanels,
-    PanelAction { panel_id: String, action_id: String, payload: serde_json::Value },
+    PanelAction {
+        panel_id: String,
+        action_id: String,
+        payload: serde_json::Value,
+    },
     // Settings screen (Phase 3, D16): Daemon / MCP / Vault, executed against
     // KumoApiClient + KumoWsClient in main.rs (get_health / list_mcp_servers /
     // list_vault_keys / set_vault_key / delete_vault_key / set_base_url).
     LoadDaemonStatus,
-    SetDaemonBaseUrl { base_url: String },
+    SetDaemonBaseUrl {
+        base_url: String,
+    },
     ResetDaemonCursor,
     LoadMcpServers,
     LoadVaultKeys,
-    SetVaultKey { key_name: String, secret_value: String },
-    DeleteVaultKey { key_name: String },
+    SetVaultKey {
+        key_name: String,
+        secret_value: String,
+    },
+    DeleteVaultKey {
+        key_name: String,
+    },
+    // Settings > İzinler: durable tool policies per bot (`GET|DELETE
+    // /api/bots/{id}/tool-policies`); the worker answers
+    // ToolPoliciesLoaded / ToolPolicyRevoked.
+    LoadToolPolicies {
+        bot_id: String,
+    },
+    RevokeToolPolicy {
+        bot_id: String,
+        tool: String,
+        pattern: Option<String>,
+    },
     LoadProviders,
-    ProviderLogin { rail_id: String, action: ProviderLoginAction, session_id: Option<String>, auth_code: Option<String> },
-    InstallProvider { rail_id: String, action: ProviderInstallAction },
-    TestProvider { rail_id: String, provider: ProviderKind, acp_preset: Option<kumo_proto::AcpPreset>, base_url: Option<String>, model: Option<String> },
-    LoadProviderModels { rail_id: String, provider: ProviderKind, acp_preset: Option<kumo_proto::AcpPreset>, base_url: Option<String>, bot_id: Option<String>, model: Option<String>, open_models: bool },
-    SetProviderVaultKey { rail_id: String, key_name: String, secret_value: String },
-    DeleteProviderVaultKey { rail_id: String, key_name: String },
+    ProviderLogin {
+        rail_id: String,
+        action: ProviderLoginAction,
+        session_id: Option<String>,
+        auth_code: Option<String>,
+    },
+    ProviderLogout {
+        rail_id: String,
+    },
+    InstallProvider {
+        rail_id: String,
+        action: ProviderInstallAction,
+    },
+    CancelProviderInstall {
+        rail_id: String,
+    },
+    LoadUiModelPrefs,
+    SaveUiModelPrefs {
+        prefs: UiModelPrefs,
+    },
+    TestProvider {
+        rail_id: String,
+        provider: ProviderKind,
+        acp_preset: Option<kumo_proto::AcpPreset>,
+        base_url: Option<String>,
+        model: Option<String>,
+    },
+    LoadProviderModels {
+        rail_id: String,
+        provider: ProviderKind,
+        acp_preset: Option<kumo_proto::AcpPreset>,
+        base_url: Option<String>,
+        bot_id: Option<String>,
+        model: Option<String>,
+        open_models: bool,
+    },
+    SetProviderVaultKey {
+        rail_id: String,
+        key_name: String,
+        secret_value: String,
+    },
+    DeleteProviderVaultKey {
+        rail_id: String,
+        key_name: String,
+    },
     // Bot editor autosave (right panel, no Kaydet button): single-field
     // PATCH via kumo-client update_bot; primary switch-on goes through the
     // dedicated SetPrimaryBot command (POST /api/bots/{id}/primary).
-    UpdateBot { bot_id: String, request: Box<UpdateBotRequest> },
+    UpdateBot {
+        bot_id: String,
+        request: Box<UpdateBotRequest>,
+    },
     // Bot list "Yeni Bot" form (bot_create.rs): one-shot create via
     // kumo-client create_bot; the worker answers BotCreated/BotCreateFailed.
-    CreateBot { request: Box<CreateBotRequest> },
-    SetPrimaryBot { bot_id: String },
-    DeleteBot { bot_id: String, mode: BotDeleteMode },
+    CreateBot {
+        request: Box<CreateBotRequest>,
+    },
+    SetPrimaryBot {
+        bot_id: String,
+    },
+    DeleteBot {
+        bot_id: String,
+        mode: BotDeleteMode,
+    },
     LoadArchivedBots,
-    DeleteArchivedBot { bot_id: String },
+    DeleteArchivedBot {
+        bot_id: String,
+    },
+    // Computer session (Faz C §3 endpoints, state/computer.rs): session
+    // snapshot, the single Devral/Ajana-geri-ver toggle, stop
+    // (tur iptali + oturum kapatma sunucuda), and the 500 ms frame poll.
+    // The worker answers ComputerSessionLoaded / ComputerTakeoverSettled /
+    // ComputerStopSettled / ComputerSessionFailed and
+    // ComputerFrameLoaded/Failed; frame bytes ride the Loaded variant
+    // only (never a DTO field, never an event envelope).
+    LoadComputerSession {
+        bot_id: String,
+    },
+    ComputerTakeover {
+        bot_id: String,
+        request: ComputerTakeoverRequest,
+    },
+    StopComputerSession {
+        bot_id: String,
+        request: ComputerStopRequest,
+    },
+    PollComputerFrame {
+        bot_id: String,
+    },
+}
+
+/// Which computer-session command a `ComputerSessionFailed` answers.
+/// The failure arm must tell a queued GET poll apart from the
+/// takeover flight itself: only the takeover's own failure may
+/// clear `computer_pending_takeover` (state/events.rs), or a GET
+/// failure landing after the toggle press would re-arm it mid-flight
+/// and a second press could send a second Take.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComputerSessionOp {
+    Load,
+    Takeover,
+    Stop,
 }
 
 /// Events worker thread -> UI state (drained by poll_app in main.rs).
 #[derive(Debug, Clone)]
 pub enum ClientEvent {
     BotsLoaded(Vec<BotProfile>),
-    MessagesLoaded { bot_id: String, messages: Vec<MessageDto> },
-    UploadFinished { local_id: String, result: Result<AttachmentDto, String> },
-    TurnStarted { bot_id: String, turn_id: String },
-    SendFailed { bot_id: String, content: String, attachment_ids: Vec<String>, error: String },
+    MessagesLoaded {
+        bot_id: String,
+        messages: Vec<MessageDto>,
+    },
+    UploadFinished {
+        local_id: String,
+        result: Result<AttachmentDto, String>,
+    },
+    TurnStarted {
+        bot_id: String,
+        turn_id: String,
+    },
+    SendFailed {
+        bot_id: String,
+        content: String,
+        attachment_ids: Vec<String>,
+        error: String,
+    },
     Envelope(Box<EventEnvelope>),
+    /// The decide response's honest `policy_recorded` outcome, sent ahead of
+    /// the ApprovalResolved envelope (which clears the pending marker): false
+    /// means the always click stood as allow-once, never a standing rule.
+    ApprovalPolicyOutcome {
+        id: String,
+        policy_recorded: bool,
+    },
     WsStatus(ConnectionStatus),
     Failed(String),
     TelemetryLoaded(TelemetrySummary),
@@ -474,15 +663,29 @@ pub enum ClientEvent {
     BotUpdated(BotProfile),
     BotCreated(BotProfile),
     BotCreateFailed(String),
-    BotUpdateFailed { field: Option<String>, message: String },
-    BotDeleted { bot_id: String },
+    BotUpdateFailed {
+        field: Option<String>,
+        message: String,
+    },
+    BotDeleted {
+        bot_id: String,
+    },
     ArchivedBotsLoaded(Vec<ArchivedBotSummary>),
     ArchivedBotsFailed(String),
-    ArchivedBotDeleted { bot_id: String },
+    ArchivedBotDeleted {
+        bot_id: String,
+    },
     PanelsLoaded(Vec<UiPanel>),
-    PanelActionResult { panel_id: String, response: UiActionResponse },
+    PanelActionResult {
+        panel_id: String,
+        response: UiActionResponse,
+    },
     PanelsFailed(String),
-    DaemonStatusLoaded { health: Result<HealthResponse, String>, cursor: i64, base_url: String },
+    DaemonStatusLoaded {
+        health: Result<HealthResponse, String>,
+        cursor: i64,
+        base_url: String,
+    },
     DaemonHealth(HealthResponse),
     DaemonBaseUrlApplied(String),
     DaemonCursorReset,
@@ -490,14 +693,97 @@ pub enum ClientEvent {
     VaultKeysLoaded(Result<Vec<VaultKeyEntry>, String>),
     VaultKeySaved(Result<VaultKeyEntry, String>),
     VaultKeyDeleted(Result<String, String>),
+    ToolPoliciesLoaded {
+        bot_id: String,
+        result: Result<Vec<ToolPolicyDto>, String>,
+    },
+    /// Result of a revoke: `Ok(removed)` keeps "already gone" (0) apart
+    /// from a real revoke; the worker always follows with a list reload.
+    ToolPolicyRevoked(Result<usize, String>),
     ProvidersLoaded(Vec<ProviderCatalogEntry>),
     ProvidersFailed(String),
-    ProviderLoginDone { rail_id: String, response: ProviderLoginResponse },
-    ProviderInstallDone { rail_id: String, response: ProviderInstallResponse },
-    ProviderTestDone { rail_id: String, response: ProviderTestResponse },
-    ProviderModelsLoaded { rail_id: String, models: Vec<ProviderModelInfo>, open_models: bool },
-    ProviderVaultDone { rail_id: String, key_name: String, deleted: bool },
-    ProviderActionFailed { rail_id: Option<String>, message: String },
+    ProviderLoginDone {
+        rail_id: String,
+        response: ProviderLoginResponse,
+    },
+    ProviderLogoutDone {
+        rail_id: String,
+        response: ProviderLogoutResponse,
+    },
+    ProviderInstallProgress {
+        rail_id: String,
+        session_id: String,
+        phase: ProviderInstallPhase,
+        tail: String,
+    },
+    ProviderInstallDone {
+        rail_id: String,
+        response: ProviderInstallResponse,
+    },
+    /// Server header-model prefs load result: Some(prefs) on success
+    /// (possibly the empty default), None when the load failed and the
+    /// local prefs simply stay in charge (silent, best-effort sync).
+    UiModelPrefsLoaded(Option<UiModelPrefs>),
+    ProviderTestDone {
+        rail_id: String,
+        response: ProviderTestResponse,
+    },
+    ProviderModelsLoaded {
+        rail_id: String,
+        models: Vec<ProviderModelInfo>,
+        open_models: bool,
+    },
+    ProviderVaultDone {
+        rail_id: String,
+        key_name: String,
+        deleted: bool,
+    },
+    ProviderActionFailed {
+        rail_id: Option<String>,
+        message: String,
+    },
+    /// A computer session snapshot landed (GET responses and the
+    /// ComputerSessionChanged envelope funnel here through
+    /// `apply_computer_session`).
+    ComputerSessionLoaded(ComputerSessionDto),
+    /// A `POST .../computer/takeover` flight settled with `200 OK`
+    /// (including `applied: false` when another surface already flipped
+    /// the holder). Always clears `computer_pending_takeover` for `bot_id`.
+    ComputerTakeoverSettled {
+        bot_id: String,
+        session: ComputerSessionDto,
+    },
+    /// A `POST .../computer/stop` flight settled with `200 OK`. Always
+    /// clears `computer_stopping` for `bot_id`.
+    ComputerStopSettled {
+        bot_id: String,
+        session: ComputerSessionDto,
+    },
+    ComputerSessionFailed {
+        bot_id: String,
+        message: String,
+        /// HTTP status when the daemon answered (409 driver-token
+        /// family included); None for transport/decode failures. The
+        /// events arm uses it to pick the Turkish token mapping.
+        status: Option<u16>,
+        op: ComputerSessionOp,
+    },
+    /// One frame poll answer: bytes on 200, empty bytes on 204 (no
+    /// frame yet / cache age only), `driver_reason` from the header
+    /// when the server sent one. `seq` dedupes re-decodes.
+    ComputerFrameLoaded {
+        bot_id: String,
+        seq: u64,
+        age_ms: u64,
+        width: u32,
+        height: u32,
+        bytes: Vec<u8>,
+        driver_reason: Option<String>,
+    },
+    ComputerFrameFailed {
+        bot_id: String,
+        message: String,
+    },
 }
 
 /// Draft for the "Yeni Bot" create form (bot_create view + state).
@@ -561,7 +847,17 @@ pub struct BotEditState {
     pub acp_args_text: String,
     pub acp_agent: String,
     pub acp_effort: String,
-    pub acp_sandbox: bool,
+    /// Tri-state on purpose (capability defaults live server-side):
+    /// `None` = unset, "provider default applies" — it must round-trip
+    /// as `None`, never persist as `Some(false)`. For Codex a persisted
+    /// `Some(false)` would be read as an explicit sandbox-off choice
+    /// (danger-full-access) instead of the workspace-write default; a
+    /// full-access posture only ever follows an explicit user toggle.
+    pub acp_sandbox: Option<bool>,
+    /// Tri-state on purpose, same rule as `acp_sandbox`: `None` =
+    /// unset (the shared machine-wide CLI profile applies), `Some(true)`
+    /// = this bot's isolated profile directory.
+    pub acp_isolated_profile: Option<bool>,
     pub working_dir: String,
     pub advanced_open: bool,
     pub focused_field: Option<String>,
@@ -571,6 +867,18 @@ pub struct BotEditState {
     pub bot_pending_field: Option<String>,
     pub bot_pending_deadline: Option<Instant>,
     pub bot_id: Option<String>,
+    /// Computer ("Bilgisayar") draft: the section's chips/switches read
+    /// this copy, never the profile, so a server echo cannot rewind an
+    /// in-flight pick (same role the provider_config draft has). Seeded
+    /// by sync_bot_edit; every pick commits immediately (no text field,
+    /// so nothing debounces).
+    pub computer: ComputerConfig,
+    /// Pre-commit ComputerConfig snapshot. Commit_computer_config stores
+    /// the draft value here, and a BotUpdateFailed for the "computer"
+    /// key restores it: a rejected pick must not keep looking saved.
+    /// Survives same-bot syncs while the commit is pending and is
+    /// dropped by the next sync once it is not.
+    pub computer_rollback: Option<ComputerConfig>,
 }
 
 impl Default for BotEditState {
@@ -590,7 +898,8 @@ impl Default for BotEditState {
             acp_args_text: String::new(),
             acp_agent: String::new(),
             acp_effort: String::new(),
-            acp_sandbox: false,
+            acp_sandbox: None,
+            acp_isolated_profile: None,
             working_dir: String::new(),
             advanced_open: false,
             focused_field: None,
@@ -600,6 +909,8 @@ impl Default for BotEditState {
             bot_pending_field: None,
             bot_pending_deadline: None,
             bot_id: None,
+            computer: ComputerConfig::default(),
+            computer_rollback: None,
         }
     }
 }
@@ -618,6 +929,21 @@ pub struct HeaderModelGroup {
     pub models: Vec<ProviderModelInfo>,
 }
 
+/// One row of the model picker's provider rail: the pinned pane, the
+/// cross-provider result pane, or one provider. The rail is the picker's left
+/// column and the thing Tab/Alt+arrows step.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeaderRailEntry {
+    /// `#pinned`, `""` (all results) or the provider's catalog entry id.
+    pub id: String,
+    pub label: String,
+    /// Rows this entry currently lists (search and allowlist applied).
+    pub count: usize,
+    /// The bot's own provider: the rail marks it.
+    pub is_current: bool,
+    pub is_pinned: bool,
+}
+
 /// Dynamic effort choices for the header menu's effort row: the cached
 /// supported_efforts of the selected bot's current model plus the
 /// effective selection. The row renders only when this is Some.
@@ -632,6 +958,46 @@ pub struct HeaderEffort {
     pub uses_default: bool,
 }
 
+/// Live view of one background CLI install (providers screen): the
+/// daemon job session, its phase, and the installer's recent output.
+/// Created when the install is requested (session id still empty),
+/// updated by ProviderInstallProgress events, removed on the terminal
+/// ProviderInstallDone. `started_at` drives the honest elapsed clock;
+/// there is no percentage, because the daemon reports none.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderInstallJobView {
+    pub session_id: String,
+    pub phase: ProviderInstallPhase,
+    pub tail: String,
+    pub action: ProviderInstallAction,
+    pub started_at: Instant,
+}
+
+/// Last reported token usage of one bot's most recent turn, stored per
+/// bot in `AppState::last_turn_usage` and read by the composer token
+/// chip. `input` is the UNCACHED input bucket, not total prompt tokens:
+/// the provider layer splits a payload into `uncached_input` /
+/// `cache_read` / `cache_write` / `output` exactly once (Anthropic's
+/// `input_tokens` excludes cache, so uncached is the raw count;
+/// OpenAI-compatible `prompt_tokens` includes cache reads, so uncached
+/// is `prompt_tokens - cached_tokens`). Total input is therefore
+/// `input + cache_read + cache_write` when both cache axes are known —
+/// feeding a total into `input` alongside cache figures would
+/// double-count on the chip. `cache_read` / `cache_write` are each
+/// `Option` because that axis can be genuinely unknown (e.g.
+/// OpenAI-compatible APIs report no separate cache writes): unknown
+/// renders as "—", never as a fabricated 0. `estimated` mirrors the
+/// usage meter: true means the counts were derived locally rather than
+/// provider-reported.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LastTurnUsage {
+    pub input: u64,
+    pub cache_read: Option<u64>,
+    pub cache_write: Option<u64>,
+    pub estimated: bool,
+    pub output: u64,
+}
+
 /// Visibility chip of a provider card: which slice of the allowlist the
 /// card shows (the card's bulk actions operate on that slice).
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
@@ -642,3 +1008,12 @@ pub enum ProviderViewFilter {
     HiddenOnly,
 }
 
+/// Providers-screen rail filter chips (§3.1): every provider, ready
+/// ones only, or those still waiting on a step (install/login/key).
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProvidersStatusFilter {
+    #[default]
+    All,
+    Ready,
+    NeedsStep,
+}

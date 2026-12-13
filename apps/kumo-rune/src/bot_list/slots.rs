@@ -1,12 +1,22 @@
 use super::*;
 
-/// Still avatar slot for surfaces that must not move (header pill,
-/// message gutter, empty state): still renderer, no pointer handler,
-/// no live pose. Body/color/mood resolution uses the avatar line's
-/// resolve_* helpers over BotAppearance fields. No plate fill: the body
-/// floats on the surface behind it (the dark inset squircle was removed
-/// at user request, Grok/MausBot style); photo/initial tiles keep theirs.
-pub fn avatar_slot(bot: &BotProfile, s: &AppState, _theme: &UiTheme, size: f32) -> El {
+/// Chat-surface avatar slot (header pill, message gutter, empty state,
+/// presence row): renders the poll-ticked live pose
+/// (`AppState::live_poses`, produced by `tick_live_avatars` for the
+/// selected/busy bot) only when the caller asks for a live slot
+/// (`live`) and avatar motion is on; every other caller gets the still
+/// frame in the same box. The timeline gutter passes live only for the
+/// newest streaming row — finished messages render still so a whole
+/// transcript never breathes in peripheral vision — while the header
+/// pill, the presence row and the empty-state hero stay live.
+/// Deliberately NO pointer handler: these surfaces animate from the
+/// tick (Thinking/Working poses) but never gaze at the pointer;
+/// hover-gaze stays on the left-panel rows via `avatar_slot_pose`
+/// only. Body/color/mood resolution uses the avatar line's resolve_*
+/// helpers over BotAppearance fields. No plate fill: the body floats
+/// on the surface behind it (the dark inset squircle was removed at
+/// user request, Grok/MausBot style); photo/initial tiles keep theirs.
+pub fn avatar_slot(bot: &BotProfile, s: &AppState, _theme: &UiTheme, size: f32, live: bool) -> El {
     let body_id = if bot.appearance.body_id.is_empty() {
         None
     } else {
@@ -15,11 +25,11 @@ pub fn avatar_slot(bot: &BotProfile, s: &AppState, _theme: &UiTheme, size: f32) 
     let def = crate::avatar::definition::resolve_body(body_id);
     let hue = bot.appearance.hue.map(|h| h as f32);
     let rgb = crate::avatar::definition::resolve_body_color_ex(
-            bot.appearance.custom_color.as_deref(),
-            hue,
-            &def.id,
-            &bot.id,
-        );
+        bot.appearance.custom_color.as_deref(),
+        hue,
+        &def.id,
+        &bot.id,
+    );
     if slot_has_photo(bot) {
         if let Some(img) = s.photo_image(&bot.id) {
             return el()
@@ -32,13 +42,27 @@ pub fn avatar_slot(bot: &BotProfile, s: &AppState, _theme: &UiTheme, size: f32) 
     }
     let mood = crate::avatar::definition::AvatarMood::resolve(bot.appearance.mood.as_deref());
     let state = bot_avatar_state(bot, s);
-    el()
-        .key(format!("avatar-{}", bot.id))
+    // Live pose only on live slots and only when motion is on: the
+    // caller keeps finished rows still even while a pose is ticked for
+    // the bot. Reduced motion stops here too: `avatar_motion_off` is
+    // the combined OS + user-preference flag.
+    let body = match s.live_poses.get(&bot.id) {
+        Some(pose) if live && !s.avatar_motion_off() => crate::avatar::render::bot_avatar_live_el(
+            &def,
+            size,
+            rgb,
+            pose,
+            s.last_poll_secs,
+            false,
+        ),
+        _ => crate::avatar::render::bot_avatar_el(&def, size, rgb, state, mood),
+    };
+    el().key(format!("avatar-{}", bot.id))
         .size(size, size)
         // A squircle, not a circle: one radius token for every avatar size.
         .radius(radius::SHEET)
         .center()
-        .child(crate::avatar::render::bot_avatar_el(&def, size, rgb, state, mood))
+        .child(body)
 }
 
 /// The bot's identity colours as a readable (fill, ink) pair over its
@@ -87,23 +111,19 @@ fn slot_initial(bot: &BotProfile) -> String {
         .unwrap_or_else(|| "?".to_string())
 }
 
-fn slot_photo_tile(
-    bot: &BotProfile,
-    rgb: crate::avatar::color::Rgb,
-    size: f32,
-    key: String,
-) -> El {
-    el()
-        .key(key)
+fn slot_photo_tile(bot: &BotProfile, rgb: crate::avatar::color::Rgb, size: f32, key: String) -> El {
+    el().key(key)
         .size(size, size)
         .radius(radius::SHEET)
-        .fill(crate::avatar::color::to_rune_color(rgb))
+        .fill(crate::avatar::color::to_rune_color(
+            crate::avatar::color::matte(rgb),
+        ))
         .center()
         .child(
             text(slot_initial(bot))
                 .font(ts::TITLE)
                 .color(crate::avatar::color::to_rune_color(
-                    crate::avatar::color::auto_eye_color(rgb),
+                    crate::avatar::color::auto_eye_color(crate::avatar::color::matte(rgb)),
                 )),
         )
 }
@@ -120,11 +140,11 @@ pub fn avatar_slot_pose(bot: &BotProfile, s: &AppState, _theme: &UiTheme, size: 
     let def = crate::avatar::definition::resolve_body(body_id);
     let hue = bot.appearance.hue.map(|h| h as f32);
     let rgb = crate::avatar::definition::resolve_body_color_ex(
-            bot.appearance.custom_color.as_deref(),
-            hue,
-            &def.id,
-            &bot.id,
-        );
+        bot.appearance.custom_color.as_deref(),
+        hue,
+        &def.id,
+        &bot.id,
+    );
     if slot_has_photo(bot) {
         if let Some(img) = s.photo_image(&bot.id) {
             return el()
@@ -140,16 +160,21 @@ pub fn avatar_slot_pose(bot: &BotProfile, s: &AppState, _theme: &UiTheme, size: 
     // still reports hover+box — falling back to avatar_slot drops the
     // handler, and an idle bot could then never wake on hover.
     let body = match s.live_poses.get(&bot.id) {
-        Some(pose) if !s.avatar_motion_off() => {
-            crate::avatar::render::bot_avatar_live_el(&def, size, rgb, pose, s.last_poll_secs, false)
-        }
+        Some(pose) if !s.avatar_motion_off() => crate::avatar::render::bot_avatar_live_el(
+            &def,
+            size,
+            rgb,
+            pose,
+            s.last_poll_secs,
+            false,
+        ),
         _ => {
-            let mood = crate::avatar::definition::AvatarMood::resolve(bot.appearance.mood.as_deref());
+            let mood =
+                crate::avatar::definition::AvatarMood::resolve(bot.appearance.mood.as_deref());
             crate::avatar::render::bot_avatar_el(&def, size, rgb, bot_avatar_state(bot, s), mood)
         }
     };
-    el()
-        .key(format!("avatar-live-{}", bot.id))
+    el().key(format!("avatar-live-{}", bot.id))
         .size(size, size)
         .radius(radius::SHEET)
         .on_pointer_move_local({
@@ -176,9 +201,21 @@ pub fn bot_avatar_state(bot: &BotProfile, s: &AppState) -> AvatarState {
     let now = s.last_poll_secs;
     if s.pending_approval_count(Some(&bot.id)) > 0 {
         AvatarState::Waiting
-    } else if s.avatar_blocked_until.get(&bot.id).copied().unwrap_or(f64::NEG_INFINITY) > now {
+    } else if s
+        .avatar_blocked_until
+        .get(&bot.id)
+        .copied()
+        .unwrap_or(f64::NEG_INFINITY)
+        > now
+    {
         AvatarState::Blocked
-    } else if s.avatar_done_until.get(&bot.id).copied().unwrap_or(f64::NEG_INFINITY) > now {
+    } else if s
+        .avatar_done_until
+        .get(&bot.id)
+        .copied()
+        .unwrap_or(f64::NEG_INFINITY)
+        > now
+    {
         AvatarState::Done
     } else if s.is_bot_busy(&bot.id) {
         if s.messages.iter().any(|m| m.bot_id == bot.id && m.streaming) {
@@ -230,19 +267,23 @@ pub fn avatar_slot_live(
     let def = crate::avatar::definition::resolve_body(body_id);
     let hue = bot.appearance.hue.map(|h| h as f32);
     let rgb = crate::avatar::definition::resolve_body_color_ex(
-            bot.appearance.custom_color.as_deref(),
-            hue,
-            &def.id,
-            &bot.id,
-        );
+        bot.appearance.custom_color.as_deref(),
+        hue,
+        &def.id,
+        &bot.id,
+    );
     let mood = crate::avatar::definition::AvatarMood::resolve(bot.appearance.mood.as_deref());
     let pose = tick_live_avatar(live, bot_avatar_state(bot, s), mood, now_secs, dt_secs);
-    el()
-        .key(format!("avatar-live-{}", bot.id))
+    el().key(format!("avatar-live-{}", bot.id))
         .size(size, size)
         .radius(radius::SHEET)
         .center()
         .child(crate::avatar::render::bot_avatar_live_el(
-            &def, size, rgb, &pose, now_secs, live.reduced_motion,
+            &def,
+            size,
+            rgb,
+            &pose,
+            now_secs,
+            live.reduced_motion,
         ))
 }

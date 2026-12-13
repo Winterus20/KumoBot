@@ -1,0 +1,4053 @@
+//! Computer-use dispatch gate for `computer-` MCP servers (Faz C, C4).
+//!
+//! Order for one driver call (contract §1.7/§4/§6/§7/§8): tool allowlist
+//! (also enforced advertise-side in `mcp_surface` and again in the MCP
+//! manager) -> caller-side `ComputerAction` approval (done in `tool_exec`
+//! before this module runs) -> park while the user holds control
+//! (`wait_until_free`, outside the tool timeout) -> stale epoch /
+//! taze-okuma kilidi -> UWP hedef retti -> güvenli form ->
+//! `call_tool_payload` -> tek post-okuma ile post-state sınıflandırma.
+//!
+//! The gate consumes the C2 lock through [`ComputerControlPort`], a
+//! trait whose method surface mirrors the contract §4.2 shape.
+//! [`SharedComputerControl`] is the production adapter: park/epoch/
+//! observation/action/liveness delegate to the single shared
+//! `kumo_security::ComputerControl` instance the server also holds
+//! (§4.2 — one instance, never two), while the gate-only ledger the
+//! lock does not carry (element table + snapshot ids for §8, bound
+//! target kind for the §7 UWP row) lives beside it in the adapter.
+//!
+//! `snapshot_id` is never a change signal (the driver mints a new one on
+//! every read): the comparison key is `ui_tree_revision` from
+//! `structuredContent`, or the frame fingerprint on the desktop path.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use kumo_proto::{
+    format_mcp_tool_name, frame_fingerprint, is_model_surface_tool_allowed,
+    mcp_server_id_from_tool_name, mcp_tool_segment_from_tool_name, ComputerMode,
+};
+use kumo_provider::{ExternalToolProvider, ToolCallOutcome, ToolCallPayload, ToolImageBlock};
+use serde_json::Value;
+
+use super::tools;
+use super::CancelToken;
+
+/// Fail-closed refusal when no `ComputerControl` is wired (§4.2/§7).
+pub(crate) const CONTROL_UNWIRED_REFUSAL: &str = "computer control is not wired in this build";
+
+/// İlk mutasyon ret metni (§4.4 step 3).
+const FRESH_READ_REFUSAL: &str =
+    "control returned to the bot; read the current state first (get_window_state or get_desktop_state), then act";
+
+/// F3 son holder kontrolü ret metni: kontrol kullanıcıya geçti,
+/// çağrı (mutasyon da okuma da) çalıştırılmadı.
+const USER_TOOK_CONTROL_REFUSAL: &str = "user took control; the call was not executed";
+
+/// Hassas forma yazma ret metni (§8, gerçek sır hattı yokken).
+const SENSITIVE_REFUSAL: &str =
+    "refused: sensitive field writes need the bot's secret line ({{secret:...}} + allowlist); none is configured";
+
+/// Koordinat hedefli yazma ret metni (§8): metasız sınıflandırma yok.
+const COORDINATE_REFUSAL: &str =
+    "refused: coordinate-targeted text writes are not allowed (no element metadata to classify)";
+
+/// Token metası bulunamadı ret metni (§8 token çözümü).
+const META_MISSING_REFUSAL: &str =
+    "refused: element metadata not found for the target token (stale or unknown snapshot); \
+     read the current state first (get_window_state or get_desktop_state)";
+
+/// UWP/AppContainer hedef ret metni (§7 matrisi).
+const UWP_REFUSAL: &str =
+    "UWP/AppContainer targets are not supported in this slice (unmeasured); use a desktop app";
+
+/// Park sırasında iptal (§4.3): eylem çalıştırılmadı.
+const CANCELLED_REFUSAL: &str = "Durduruldu; eylem çalıştırılmadı";
+
+/// Park sırasında oturum durduruldu (§4.3/§4.5).
+const STOPPED_REFUSAL: &str = "Oturum durduruldu; eylem çalıştırılmadı";
+
+/// Post-okuma bütçesi (§6.2 step 3): tek okuma, 3 sn.
+const POST_READ_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Who currently drives the computer surface (mirrors proto
+/// `ComputerControlHolder`, C2 slice).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ComputerHolder {
+    #[default]
+    Bot,
+    User,
+}
+
+impl ComputerHolder {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            ComputerHolder::Bot => "bot",
+            ComputerHolder::User => "user",
+        }
+    }
+}
+
+/// Target application class (mirrors proto `ComputerAppKind`, C2 slice).
+/// `Uwp` = AppContainer/ölçülmemiş sınıf: mutasyon fail-closed (§7).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ComputerAppKind {
+    Desktop,
+    Uwp,
+    #[default]
+    Unknown,
+}
+
+/// Park clearance (mirrors contract §4.2 `Clearance`; cancellation is a
+/// local `select!` arm in the gate, never the lock's business).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Clearance {
+    Granted { epoch: u64 },
+    Stopped { generation: u64 },
+}
+
+/// Post-state classification (§6.2). All three classes are information,
+/// never failure by themselves (§6.3): `is_error` stays `false`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlOutcome {
+    Confirmed,
+    ObservedChanged,
+    Unverified,
+}
+
+impl ControlOutcome {
+    fn label(self) -> &'static str {
+        match self {
+            ControlOutcome::Confirmed => "confirmed",
+            ControlOutcome::ObservedChanged => "observed-changed",
+            ControlOutcome::Unverified => "unverified",
+        }
+    }
+}
+
+/// One recorded driver action (mirrors proto `ComputerLastAction` minus
+/// the server-stamped `at`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionRecord {
+    pub action_id: String,
+    pub tool: String,
+    pub outcome: ControlOutcome,
+    pub delivery: Option<String>,
+    pub detail: Option<String>,
+}
+
+/// Element metadata resolved from the pre-action read (§8). Mirrors the
+/// contract `ElementMeta`; `value` rides along for the `Confirmed`
+/// readback check (§6.2 step 4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElementMeta {
+    pub element_token: String,
+    pub role: String,
+    pub name: Option<String>,
+    pub is_password: bool,
+    pub value: Option<String>,
+}
+
+/// The last successful observation of one bot (mirrors contract
+/// `Observation` plus the element table the form rule classifies from).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ObservationRecord {
+    pub pid: Option<u32>,
+    pub window_id: Option<i64>,
+    pub ui_tree_revision: Option<u64>,
+    pub snapshot_id: Option<String>,
+    pub elements: Vec<ElementMeta>,
+    pub invalidated_snapshot_ids: Vec<String>,
+    /// Desktop-path change detector (§6.2): fingerprint of the last
+    /// desktop payload, computed by this gate at read time.
+    pub fingerprint: Option<u64>,
+    /// `true` when this record came from a desktop-scoped read
+    /// (`get_desktop_state`): it owns the desktop fingerprint baseline
+    /// and clears the taze-okuma flag through the lock's desktop path.
+    /// Window reads carry `false` and never touch the desktop baseline.
+    pub desktop: bool,
+    /// `true` when the read projected browser content (`content_only: true`
+    /// or `content_only_applied: true`), so subsequent mutation post-reads
+    /// preserve `content_only: true` instead of wiping web element tokens.
+    pub content_only: bool,
+}
+
+/// Form-target sensitivity (§8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sensitivity {
+    Normal,
+    Sensitive,
+}
+
+/// Name-pattern second signal (§8): only consulted as a supplement to
+/// the driver's own `is_password` flag, never instead of the pre-tree.
+/// Matched case-insensitively on the element name/label.
+const SENSITIVE_NAME_PATTERNS: &[&str] = &[
+    "password",
+    "şifre",
+    "parola",
+    "pin",
+    "cvv",
+    "kart numarası",
+    "card number",
+    "security code",
+];
+
+/// Classifies one pre-tree element (§8): the driver's `is_password`
+/// flag is authoritative; name patterns are the second signal.
+pub(crate) fn classify_form_target(meta: &ElementMeta) -> Sensitivity {
+    if meta.is_password {
+        return Sensitivity::Sensitive;
+    }
+    if let Some(name) = meta.name.as_deref() {
+        let lowered = name.to_lowercase();
+        if SENSITIVE_NAME_PATTERNS
+            .iter()
+            .any(|pattern| lowered.contains(pattern))
+        {
+            return Sensitivity::Sensitive;
+        }
+    }
+    Sensitivity::Normal
+}
+
+/// The §4.2 lock surface the gate consumes. Object-safe by construction
+/// (boxed future for the park wait, no async-fn-in-trait), so
+/// `Arc<dyn ComputerControlPort>` is the injected shape (§4.2 `Option`).
+pub trait ComputerControlPort: Send + Sync {
+    fn epoch(&self, bot_id: &str) -> u64;
+    fn holder(&self, bot_id: &str) -> ComputerHolder;
+    fn needs_fresh_read(&self, bot_id: &str) -> bool;
+    fn parked_calls(&self, bot_id: &str) -> u32;
+    fn observation(&self, bot_id: &str) -> Option<ObservationRecord>;
+    fn note_observation(&self, bot_id: &str, observation: ObservationRecord);
+    fn target_app_kind(&self, bot_id: &str) -> ComputerAppKind;
+    fn note_action(&self, bot_id: &str, action: ActionRecord);
+    fn note_driver_ok(&self, bot_id: &str);
+    fn park_started(&self, bot_id: &str);
+    fn park_ended(&self, bot_id: &str);
+    fn note_bound_target(&self, _bot_id: &str, _pid: u32, _window_id: i64) {}
+    fn wait_for_takeover<'a>(
+        &'a self,
+        _bot_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(std::future::pending())
+    }
+    fn wait_until_free<'a>(
+        &'a self,
+        bot_id: &'a str,
+        admitted_epoch: u64,
+    ) -> Pin<Box<dyn Future<Output = Clearance> + Send + 'a>>;
+}
+
+/// Server-owned session lifecycle hook wired once by `kumod` so the
+/// agent loop automatically activates the computer session when a bot
+/// uses computer tools and stands it down when the turn ends.
+pub trait ComputerSessionLifecycle: Send + Sync {
+    fn activate_computer_session<'a>(
+        &'a self,
+        bot_id: &'a str,
+        mode: ComputerMode,
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+    fn finish_computer_turn<'a>(
+        &'a self,
+        bot_id: &'a str,
+        mode: ComputerMode,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+}
+
+/// Per-bot gate-only ledger (§8 element table, §7 target kind): the
+/// shared lock's `Observation` carries pid/window/revision only, so the
+/// classification source for form writes lives here.
+#[derive(Default)]
+struct GateLedger {
+    snapshot_id: Option<String>,
+    elements: Vec<ElementMeta>,
+    invalidated_snapshot_ids: Vec<String>,
+    app_kind: ComputerAppKind,
+    last_read_desktop: bool,
+    content_only: bool,
+    holder_notify: Arc<tokio::sync::Notify>,
+}
+
+/// Production [`ComputerControlPort`] over the shared C2 lock. kumod
+/// wraps the one `Arc<ComputerControl>` it also keeps in server state
+/// (§4.2 single-instance rule) and injects it via
+/// `AgentLoop::set_computer_control`.
+pub struct SharedComputerControl {
+    lock: Arc<kumo_security::computer_control::ComputerControl>,
+    ledger: std::sync::Mutex<std::collections::HashMap<String, GateLedger>>,
+}
+
+impl SharedComputerControl {
+    pub fn new(lock: Arc<kumo_security::computer_control::ComputerControl>) -> Self {
+        Self {
+            lock,
+            ledger: std::sync::Mutex::new(std::collections::HashMap::new()),
+        }
+    }
+
+    /// Wakes any in-flight `wait_for_takeover` waiter on `bot_id` after the
+    /// shared lock's holder changed (called by `ComputerSessionManager` on
+    /// `apply_takeover` and `stop`).
+    pub fn notify_holder_changed(&self, bot_id: &str) {
+        let notify = {
+            let mut ledger = self.ledger_lock();
+            ledger
+                .entry(bot_id.to_string())
+                .or_default()
+                .holder_notify
+                .clone()
+        };
+        notify.notify_waiters();
+    }
+
+    /// Records the bound target's application kind (§7 UWP row), called
+    /// by the session layer when it binds/rebinds `session.target`
+    /// from the driver's `list_apps` output.
+    pub fn note_target_app_kind(&self, bot_id: &str, kind: kumo_proto::ComputerAppKind) {
+        let kind = match kind {
+            kumo_proto::ComputerAppKind::Desktop => ComputerAppKind::Desktop,
+            kumo_proto::ComputerAppKind::Uwp => ComputerAppKind::Uwp,
+            kumo_proto::ComputerAppKind::Unknown => ComputerAppKind::Unknown,
+        };
+        self.ledger_lock()
+            .entry(bot_id.to_string())
+            .or_default()
+            .app_kind = kind;
+    }
+
+    fn ledger_lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, GateLedger>> {
+        self.ledger
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl ComputerControlPort for SharedComputerControl {
+    fn epoch(&self, bot_id: &str) -> u64 {
+        self.lock.epoch(bot_id)
+    }
+
+    fn holder(&self, bot_id: &str) -> ComputerHolder {
+        match self.lock.holder(bot_id) {
+            kumo_proto::ComputerControlHolder::Bot => ComputerHolder::Bot,
+            kumo_proto::ComputerControlHolder::User => ComputerHolder::User,
+        }
+    }
+
+    fn needs_fresh_read(&self, bot_id: &str) -> bool {
+        self.lock.needs_fresh_read(bot_id)
+    }
+
+    fn parked_calls(&self, bot_id: &str) -> u32 {
+        self.lock.parked_calls(bot_id)
+    }
+
+    fn observation(&self, bot_id: &str) -> Option<ObservationRecord> {
+        let ledger = self.ledger_lock();
+        let ledger = ledger.get(bot_id);
+        // If the most recent read was desktop-scoped, never mix a stale
+        // window observation from `self.lock` with the desktop ledger:
+        // that would cause post-reads to inspect the old window instead of
+        // the desktop.
+        if ledger.is_some_and(|entry| entry.last_read_desktop) {
+            let entry = ledger.expect("checked is_some_and");
+            return Some(ObservationRecord {
+                pid: None,
+                window_id: None,
+                ui_tree_revision: None,
+                snapshot_id: entry.snapshot_id.clone(),
+                elements: entry.elements.clone(),
+                invalidated_snapshot_ids: entry.invalidated_snapshot_ids.clone(),
+                fingerprint: self.lock.desktop_fingerprint(bot_id),
+                desktop: true,
+                content_only: false,
+            });
+        }
+        let lock_observation = self.lock.observation(bot_id);
+        match (lock_observation, ledger) {
+            (None, None) => None,
+            (Some(lock_observation), ledger) => Some(ObservationRecord {
+                pid: Some(lock_observation.pid),
+                window_id: Some(lock_observation.window_id),
+                ui_tree_revision: Some(lock_observation.ui_tree_revision),
+                snapshot_id: ledger.and_then(|entry| entry.snapshot_id.clone()),
+                elements: ledger
+                    .map(|entry| entry.elements.clone())
+                    .unwrap_or_default(),
+                invalidated_snapshot_ids: ledger
+                    .map(|entry| entry.invalidated_snapshot_ids.clone())
+                    .unwrap_or_default(),
+                fingerprint: self.lock.desktop_fingerprint(bot_id),
+                desktop: false,
+                content_only: ledger.is_some_and(|entry| entry.content_only),
+            }),
+            (None, Some(ledger)) => Some(ObservationRecord {
+                pid: None,
+                window_id: None,
+                ui_tree_revision: None,
+                snapshot_id: ledger.snapshot_id.clone(),
+                elements: ledger.elements.clone(),
+                invalidated_snapshot_ids: ledger.invalidated_snapshot_ids.clone(),
+                fingerprint: self.lock.desktop_fingerprint(bot_id),
+                // Ledger-only entries arise from desktop reads (a window
+                // read writes both ledgers), so they are desktop-scoped.
+                desktop: true,
+                content_only: false,
+            }),
+        }
+    }
+
+    fn note_observation(&self, bot_id: &str, observation: ObservationRecord) {
+        {
+            let mut ledger = self.ledger_lock();
+            let entry = ledger.entry(bot_id.to_string()).or_default();
+            entry.snapshot_id = observation.snapshot_id.clone();
+            entry.elements = observation.elements.clone();
+            entry.invalidated_snapshot_ids = observation.invalidated_snapshot_ids.clone();
+            entry.last_read_desktop = observation.desktop;
+            entry.content_only = !observation.desktop && observation.content_only;
+        }
+        if observation.desktop {
+            // Desktop-scoped read (§4.4 lists `get_desktop_state` right
+            // beside `get_window_state`): `note_desktop_observation`
+            // stores the fingerprint baseline AND clears the fresh-read
+            // flag. Without this call a desktop-only flow would stay
+            // permanently locked after hand-back. A successful desktop
+            // read can also carry no comparable fingerprint (imageless
+            // payload, no stable structured fields): `note_desktop_ok`
+            // then clears the flag alone, leaving any existing baseline
+            // untouched instead of inventing one.
+            match observation.fingerprint {
+                Some(fingerprint) => self.lock.note_desktop_observation(bot_id, fingerprint),
+                None => self.lock.note_desktop_ok(bot_id),
+            }
+        }
+        // The lock's Observation is window-scoped (pid/window required):
+        // only window reads land there, and only those may clear the
+        // flag through this path. Window reads never write the desktop
+        // baseline (the `desktop` guard above), so a window read cannot
+        // silently move the desktop change detector.
+        if let (Some(pid), Some(window_id), Some(revision)) = (
+            observation.pid,
+            observation.window_id,
+            observation.ui_tree_revision,
+        ) {
+            self.lock.note_observation(
+                bot_id,
+                kumo_security::computer_control::Observation {
+                    pid,
+                    window_id,
+                    ui_tree_revision: revision,
+                    at: chrono::Utc::now(),
+                },
+            );
+        }
+    }
+
+    fn target_app_kind(&self, bot_id: &str) -> ComputerAppKind {
+        self.ledger_lock()
+            .get(bot_id)
+            .map(|entry| entry.app_kind)
+            .unwrap_or_default()
+    }
+
+    fn note_action(&self, bot_id: &str, action: ActionRecord) {
+        let outcome = match action.outcome {
+            ControlOutcome::Confirmed => kumo_proto::ComputerControlOutcome::Confirmed,
+            ControlOutcome::ObservedChanged => kumo_proto::ComputerControlOutcome::ObservedChanged,
+            ControlOutcome::Unverified => kumo_proto::ComputerControlOutcome::Unverified,
+        };
+        self.lock.note_action(
+            bot_id,
+            kumo_proto::ComputerLastAction {
+                action_id: action.action_id,
+                tool: action.tool,
+                outcome,
+                delivery: action.delivery,
+                at: chrono::Utc::now().to_rfc3339(),
+                detail: action.detail,
+            },
+        );
+    }
+
+    fn note_driver_ok(&self, bot_id: &str) {
+        self.lock.note_driver_ok(bot_id)
+    }
+
+    fn park_started(&self, _bot_id: &str) {
+        // The real lock counts parked calls inside `wait_until_free`
+        // itself (its own RAII guard); a second count here would
+        // double-report. Intentionally a no-op in the adapter.
+    }
+
+    fn park_ended(&self, _bot_id: &str) {
+        // See `park_started`: the lock's internal guard owns the count.
+    }
+
+    fn note_bound_target(&self, bot_id: &str, pid: u32, window_id: i64) {
+        if pid == 0 || window_id == 0 {
+            return;
+        }
+        // Never clear `needs_fresh_read` via `bring_to_front`: only update
+        // the bound target when no fresh read is pending.
+        if self.lock.needs_fresh_read(bot_id) {
+            return;
+        }
+        let same = self
+            .lock
+            .observation(bot_id)
+            .is_some_and(|obs| obs.pid == pid && obs.window_id == window_id);
+        if same {
+            return;
+        }
+        {
+            let mut ledger = self.ledger_lock();
+            let entry = ledger.entry(bot_id.to_string()).or_default();
+            entry.snapshot_id = None;
+            entry.elements.clear();
+            entry.invalidated_snapshot_ids.clear();
+            entry.last_read_desktop = false;
+            entry.content_only = false;
+        }
+        self.lock.note_observation(
+            bot_id,
+            kumo_security::computer_control::Observation {
+                pid,
+                window_id,
+                ui_tree_revision: 0,
+                at: chrono::Utc::now(),
+            },
+        );
+    }
+
+    fn wait_for_takeover<'a>(
+        &'a self,
+        bot_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            loop {
+                let notify = {
+                    let mut ledger = self.ledger_lock();
+                    ledger
+                        .entry(bot_id.to_string())
+                        .or_default()
+                        .holder_notify
+                        .clone()
+                };
+                if self.holder(bot_id) == ComputerHolder::User {
+                    return;
+                }
+                let mut notified = Box::pin(notify.notified());
+                let _ = notified.as_mut().enable();
+                if self.holder(bot_id) == ComputerHolder::User {
+                    return;
+                }
+                notified.await;
+            }
+        })
+    }
+
+    fn wait_until_free<'a>(
+        &'a self,
+        bot_id: &'a str,
+        admitted_epoch: u64,
+    ) -> Pin<Box<dyn Future<Output = Clearance> + Send + 'a>> {
+        Box::pin(async move {
+            match self.lock.wait_until_free(bot_id, admitted_epoch).await {
+                kumo_security::computer_control::Clearance::Granted { epoch } => {
+                    Clearance::Granted { epoch }
+                }
+                kumo_security::computer_control::Clearance::Stopped { generation } => {
+                    Clearance::Stopped { generation }
+                }
+            }
+        })
+    }
+}
+
+/// RAII park counter mirroring the contract `ParkedGuard` (§4.2): the
+/// count exists only while the call truly waits, and drops on every
+/// exit path (grant, cancel, stop).
+struct ParkGuard<'a>(&'a dyn ComputerControlPort, &'a str);
+
+impl Drop for ParkGuard<'_> {
+    fn drop(&mut self) {
+        self.0.park_ended(self.1);
+    }
+}
+
+/// Mutating driver tools (§6.1). Everything else (reads, cursor moves,
+/// agent-cursor setters, `bring_to_front`, session lifecycle) passes
+/// without a post-read and without the taze-okuma lock.
+pub(crate) fn is_mutation_tool(raw_tool: &str) -> bool {
+    matches!(
+        raw_tool,
+        "click"
+            | "double_click"
+            | "right_click"
+            | "drag"
+            | "scroll"
+            | "type_text"
+            | "press_key"
+            | "hotkey"
+            | "set_value"
+            | "invoke_menu"
+            | "launch_app"
+            | "kill_app"
+            | "set_window_frame"
+            | "batch_actions"
+            | "scroll_into_view"
+    )
+}
+
+/// Reads that clear the taze-okuma flag (§4.4 step 4).
+fn is_fresh_read_tool(raw_tool: &str) -> bool {
+    matches!(
+        raw_tool,
+        "get_window_state" | "get_desktop_state" | "verify_state" | "wait_for_change"
+    )
+}
+
+/// Text-writing tools the güvenli form kuralı governs (§8): only with an
+/// `element_token` target whose pre-tree metadata classifies Normal.
+fn is_form_write_tool(raw_tool: &str) -> bool {
+    matches!(raw_tool, "type_text" | "set_value")
+}
+
+/// The `(server_id, raw_tool)` pair of a `computer-` driver call, or
+/// `None` for every other tool (general MCP, `browser-` surface, builtin).
+pub(crate) fn computer_driver_call(tool_name: &str) -> Option<(String, String)> {
+    let server_id = mcp_server_id_from_tool_name(tool_name)?;
+    if !server_id.starts_with("computer-") {
+        return None;
+    }
+    let raw_tool = mcp_tool_segment_from_tool_name(tool_name)?;
+    Some((server_id.to_string(), raw_tool.to_string()))
+}
+
+/// One payload call under a timeout, errors phrased like the existing
+/// dispatch arm (`external tool '<name>' error: ...`).
+async fn call_payload(
+    provider: &dyn ExternalToolProvider,
+    exposed_name: &str,
+    args: Value,
+    timeout: Duration,
+) -> Result<ToolCallPayload, String> {
+    let name = exposed_name.to_string();
+    tools::with_tool_timeout(exposed_name, timeout, async move {
+        provider
+            .call_tool_payload(&name, args)
+            .await
+            .map_err(|e| format!("external tool '{name}' error: {e}"))
+    })
+    .await
+}
+
+/// Builds the observation record from one read payload. Revision,
+/// snapshot and element fields come from `structuredContent` (§1.8) —
+/// never parsed out of the text rendering. `snapshot_id` is recorded
+/// only so later `element_token`s can be resolved against it (§8); it is
+/// not a change signal.
+fn observation_from_payload(payload: &ToolCallPayload, desktop: bool) -> ObservationRecord {
+    let mut record = ObservationRecord {
+        // Only desktop reads carry a fingerprint: a window read's hash
+        // must never become (or overwrite) the desktop baseline.
+        fingerprint: if desktop {
+            desktop_fingerprint(payload)
+        } else {
+            None
+        },
+        desktop,
+        ..ObservationRecord::default()
+    };
+    let Some(structured) = payload.structured.as_ref() else {
+        return record;
+    };
+    // Top-level is the driver's shape (05a-fresh-state evidence); the
+    // nested `state` fallback covers wrappers that nest the same fields.
+    let field = |key: &str| {
+        structured
+            .get(key)
+            .or_else(|| structured.get("state").and_then(|state| state.get(key)))
+    };
+    record.pid = field("pid")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok());
+    record.window_id = field("window_id").and_then(Value::as_i64);
+    record.ui_tree_revision = field("ui_tree_revision").and_then(Value::as_u64);
+    record.content_only = !desktop
+        && field("content_only_applied")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    record.snapshot_id = field("snapshot_id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if let Some(invalidated) = field("invalidated_snapshot_ids").and_then(Value::as_array) {
+        record.invalidated_snapshot_ids = invalidated
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect();
+    }
+    if let Some(elements) = field("elements").and_then(Value::as_array) {
+        record.elements = elements
+            .iter()
+            .filter_map(|element| {
+                let element_token = element.get("element_token").and_then(Value::as_str)?;
+                Some(ElementMeta {
+                    element_token: element_token.to_string(),
+                    role: element
+                        .get("role")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string(),
+                    name: element
+                        .get("name")
+                        .or_else(|| element.get("label"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    is_password: element
+                        .get("is_password")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    value: element
+                        .get("value")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                })
+            })
+            .collect();
+    }
+    record
+}
+
+/// Drops per-read volatile identity keys before fingerprinting: the
+/// driver mints a fresh `snapshot_id` (and snapshot-prefixed element
+/// tokens) on every read, so hashing them would report a change on
+/// every desktop read even when the frame is identical.
+fn strip_fingerprint_volatile(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut filtered = serde_json::Map::new();
+            for (key, entry) in map {
+                if matches!(
+                    key.as_str(),
+                    "snapshot_id" | "element_token" | "invalidated_snapshot_ids"
+                ) {
+                    continue;
+                }
+                filtered.insert(key.clone(), strip_fingerprint_volatile(entry));
+            }
+            Value::Object(filtered)
+        }
+        Value::Array(items) => Value::Array(items.iter().map(strip_fingerprint_volatile).collect()),
+        other => other.clone(),
+    }
+}
+
+/// Desktop-path fingerprint (§6.2): FNV over the image blocks' base64
+/// text plus the stable structured fields — volatile per-read identity
+/// (`snapshot_id`, element tokens) is excluded, so the same frame
+/// fingerprints alike across reads and any visible change differs.
+/// `None` when the payload carries neither (nothing comparable,
+/// honestly `Unverified`).
+fn desktop_fingerprint(payload: &ToolCallPayload) -> Option<u64> {
+    let mut bytes: Vec<u8> = Vec::new();
+    for image in &payload.images {
+        bytes.extend_from_slice(image.data_base64.as_bytes());
+    }
+    if let Some(structured) = payload.structured.as_ref() {
+        let stable = strip_fingerprint_volatile(structured);
+        let empty = matches!(&stable, Value::Null)
+            || matches!(&stable, Value::Object(map) if map.is_empty());
+        if !empty {
+            if let Ok(text) = serde_json::to_string(&stable) {
+                bytes.extend_from_slice(text.as_bytes());
+            }
+        }
+    }
+    if bytes.is_empty() {
+        None
+    } else {
+        Some(frame_fingerprint(&bytes))
+    }
+}
+
+/// The index segment of an element token (`<snapshot>:<index>`), when
+/// the token carries one.
+fn token_index_suffix(token: &str) -> Option<&str> {
+    token.rsplit_once(':').map(|(_, suffix)| suffix)
+}
+
+/// `true` when the driver reported a value readback for this write
+/// (§6.2 step 4): `evidence[].kind == "value_readback"` on the mutation
+/// payload, or the written value visible on the target element in the
+/// post tree.
+///
+/// Post-tree identity is snapshot-independent on purpose: the driver
+/// mints a new snapshot on every read, so comparing the args token
+/// (old snapshot) with post tokens byte-for-byte can never match. The
+/// same element is instead identified by its index suffix plus the
+/// pre-tree role, with the written value itself carried in the post
+/// tree as the readback. A token without an index suffix falls back
+/// to an exact token match (a stable id, matched in the current tree).
+fn value_readback_visible(
+    mutation_payload: &ToolCallPayload,
+    pre: Option<&ObservationRecord>,
+    post: Option<&ObservationRecord>,
+    args: &Value,
+) -> bool {
+    if let Some(evidence) = mutation_payload
+        .structured
+        .as_ref()
+        .and_then(|s| s.get("evidence"))
+        .and_then(Value::as_array)
+    {
+        if evidence
+            .iter()
+            .any(|entry| entry.get("kind").and_then(Value::as_str) == Some("value_readback"))
+        {
+            return true;
+        }
+    }
+    let (Some(token), Some(written)) = (
+        args.get("element_token").and_then(Value::as_str),
+        args.get("text")
+            .or_else(|| args.get("value"))
+            .and_then(Value::as_str),
+    ) else {
+        return false;
+    };
+    let Some(post) = post else {
+        return false;
+    };
+    let target_role = pre
+        .and_then(|observation| resolve_element_meta(observation, token))
+        .map(|meta| meta.role.clone());
+    post.elements.iter().any(|element| {
+        if element.value.as_deref() != Some(written) {
+            return false;
+        }
+        let same_element = match token_index_suffix(token) {
+            Some(index) => token_index_suffix(&element.element_token) == Some(index),
+            None => element.element_token == token,
+        };
+        same_element
+            && target_role
+                .as_ref()
+                .is_none_or(|role| role.is_empty() || *role == element.role)
+    })
+}
+
+/// Resolves the pre-tree metadata for a form-write token (§8): the
+/// token must belong to the last observation's snapshot and must not be
+/// in its invalidated list. Any gap means "no metadata" -> fail-closed.
+fn resolve_element_meta<'a>(
+    observation: &'a ObservationRecord,
+    token: &str,
+) -> Option<&'a ElementMeta> {
+    // A token without ':' carries no snapshot to check; its exact match
+    // against the current observation's elements (below) is the gate.
+    // Snapshot-carrying tokens must additionally be current and not
+    // invalidated — a stale or invalidated prefix never resolves, even
+    // if an identical token string sits in the element list.
+    let token_snapshot = token.rsplit_once(':').map(|(snapshot, _)| snapshot);
+    if let Some(snapshot) = token_snapshot {
+        if observation
+            .invalidated_snapshot_ids
+            .iter()
+            .any(|invalidated| invalidated == snapshot)
+        {
+            return None;
+        }
+        if let Some(current) = observation.snapshot_id.as_deref() {
+            if current != snapshot {
+                return None;
+            }
+        }
+    }
+    observation
+        .elements
+        .iter()
+        .find(|element| element.element_token == token)
+}
+
+/// Pre-approval refusals for a computer-driver call: the §7 mode rule
+/// (the driver surface exists only in Bilgisayarım/Sanal Makine mode)
+/// and the §4.2 unwired-control refusal. `tool_exec` checks this at
+/// the dispatch surface BEFORE the Sor/Siki approval prompt, so the
+/// user is never prompted for a call that cannot run; this gate
+/// re-checks it (with `control_wired = true`, since it holds a live
+/// control) as defense in depth. Advertise parity is untouched: the
+/// surface/advertise verdicts in `mcp_surface` do not consult this.
+pub(crate) fn computer_driver_preflight_denial(
+    mode: ComputerMode,
+    raw_tool: &str,
+    control_wired: bool,
+) -> Option<String> {
+    match mode {
+        ComputerMode::Computer | ComputerMode::Vm => {
+            if control_wired {
+                None
+            } else {
+                Some(CONTROL_UNWIRED_REFUSAL.to_string())
+            }
+        }
+        ComputerMode::Browser => Some(format!(
+            "computer driver is only available in Bilgisayarım/Sanal Makine mode; \
+             this bot is in Browser mode (tool '{raw_tool}' rejected)"
+        )),
+        ComputerMode::Off => Some(format!("computer mode is Off (tool '{raw_tool}' rejected)")),
+    }
+}
+
+/// Visual-input policy for one gate call (Faz D §4.4, O-D5): the bot
+/// opt-in (`ComputerConfig.visual_input`, default off) AND the model
+/// vision capability must both pass — fail-closed, so `None`
+/// (unknown) never admits an image.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VisualPolicy {
+    pub enabled: bool,
+    pub supports_vision: Option<bool>,
+}
+
+impl VisualPolicy {
+    pub fn allows(self) -> bool {
+        self.enabled && self.supports_vision == Some(true)
+    }
+}
+
+/// Static vision-capability inference by model-id family, mirroring
+/// the `kumo-provider` catalog's fail-closed convention
+/// (`context_window_for` returns `None` for unknown families instead
+/// of guessing): well-known multimodal families read `Some(true)`,
+/// everything else — including unknown/proxied ids — reads `None`
+/// (unknown), which the gate treats as "no image, text only". The
+/// live per-model `supports_vision` from `/models` remains the
+/// source of truth when the agent grows a catalog handle; until
+/// then this inference is the gate's only signal, and the bot opt-in
+/// still defaults off.
+pub fn resolve_supports_vision(model_id: &str) -> Option<bool> {
+    let id = model_id.trim().to_ascii_lowercase();
+    let leaf = id.rsplit('/').next().unwrap_or(id.as_str());
+    if leaf.is_empty() {
+        return None;
+    }
+    // Embedding models are not chat models at all: a `gpt-4o-embedding`-style
+    // id must never inherit vision from its chat-family prefix (provider 400).
+    if leaf
+        .split(['-', '.', '_', ':'])
+        .any(|segment| segment == "embedding" || segment == "embeddings")
+    {
+        return None;
+    }
+    // Anchored family prefix + boundary only: a family name occurring
+    // anywhere else (`...-claude-paraphrase`, `my-gpt-4o-...`) proves
+    // nothing about the leaf's actual family.
+    if is_vision_claude(leaf)
+        || (family_prefix(leaf, "gemini")
+            && leaf
+                .get(7..)
+                .and_then(|rest| rest.chars().next())
+                .is_some_and(|c| c.is_ascii_digit()))
+        || family_prefix(leaf, "gpt-4o")
+        || family_prefix(leaf, "gpt-5")
+        || family_prefix(leaf, "chatgpt-4o")
+        // OpenAI reasoning families (`o1`, `o3`, `o4-mini`) are multimodal.
+        || family_prefix(leaf, "o1")
+        || family_prefix(leaf, "o3")
+        || family_prefix(leaf, "o4")
+    {
+        return Some(true);
+    }
+    None
+}
+
+/// `leaf == prefix`, or `prefix` immediately followed by a boundary
+/// character (`-`, `.`, `_`, `:` — e.g. the `:free` suffix some routers
+/// append). `gpt-4o-mini` matches `gpt-4o`; `gpt-4oops` does not.
+fn family_prefix(leaf: &str, prefix: &str) -> bool {
+    leaf == prefix
+        || leaf
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with(['-', '.', '_', ':']))
+}
+
+/// Vision-capable Claude generations only: `claude-3*` (`claude-3-5-sonnet`)
+/// and the named `claude-{sonnet,opus,haiku}-<gen>=4+` ids
+/// (`claude-sonnet-4-20250514`, `claude-opus-4-6`). The text-only Claude 2
+/// line (`claude-2.1`, `claude-instant-1.2`) and `claude-20...` digit runs
+/// stay unknown (fail-closed).
+fn is_vision_claude(leaf: &str) -> bool {
+    let Some(rest) = leaf.strip_prefix("claude-") else {
+        return false;
+    };
+    // Leading version number: one digit, then a boundary or end.
+    let digit_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if digit_len == 1 {
+        let generation = rest.as_bytes()[0] - b'0';
+        let after = &rest[1..];
+        return generation >= 3 && (after.is_empty() || after.starts_with(['-', '.', '_', ':']));
+    }
+    // Named family: `sonnet-4…`, `opus-4…`, `haiku-4…` (generation >= 4).
+    for family in ["sonnet", "opus", "haiku"] {
+        if let Some(after) = rest
+            .strip_prefix(family)
+            .and_then(|tail| tail.strip_prefix('-'))
+        {
+            let version_len = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if version_len > 0 {
+                if let Ok(generation) = after[..version_len].parse::<u32>() {
+                    let tail = &after[version_len..];
+                    if generation >= 4
+                        && (tail.is_empty() || tail.starts_with(['-', '.', '_', ':']))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Base64 length ceiling for one forwarded image block, mirroring the
+/// producing side's cap (`kumo-mcp` manager: at most one block, at
+/// most 1 MiB of base64).
+const MAX_VISUAL_INPUT_BASE64_LEN: usize = 1024 * 1024;
+
+/// Picks the image blocks of `payload` that may reach the model under
+/// `policy` (Faz D §4.4): at most one block, only when the policy
+/// allows, only within the size ceiling. An oversized block is
+/// dropped with an honest text note appended to `text`; a block the
+/// vision capability blocks is dropped silently for the text path
+/// (plus one WARN, §4.4) — the text itself is never altered.
+fn forwardable_images(
+    payload: &ToolCallPayload,
+    policy: VisualPolicy,
+    text: &mut String,
+) -> Vec<ToolImageBlock> {
+    let Some(image) = payload.images.first() else {
+        return Vec::new();
+    };
+    if !policy.allows() {
+        // Opt-in off is the user's standing choice (silent); an
+        // unconfirmed vision capability on an opted-in bot is the
+        // §4.4 WARN case.
+        if policy.enabled {
+            tracing::warn!(
+                mime = %image.mime,
+                "visual input dropped: model vision capability is not confirmed (fail-closed)"
+            );
+        }
+        return Vec::new();
+    }
+    if image.data_base64.len() > MAX_VISUAL_INPUT_BASE64_LEN {
+        text.push_str("\n[screenshot omitted: exceeds the 1 MiB visual-input limit]");
+        return Vec::new();
+    }
+    vec![image.clone()]
+}
+
+/// Executes one `computer-` driver call through the full gate and
+/// returns the model-visible [`ToolCallOutcome`] (text + admitted
+/// ephemeral images, Faz D §4.1). Approval has
+/// already happened in `tool_exec` (§4.3 park point sits immediately
+/// after the existing gate); the unwired/mode refusals were already
+/// checked there before approval (see
+/// [`computer_driver_preflight_denial`]) and are re-checked here.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_computer_tool_call(
+    provider: &dyn ExternalToolProvider,
+    control: &dyn ComputerControlPort,
+    cancel: &CancelToken,
+    bot_id: &str,
+    action_id: &str,
+    server_id: &str,
+    raw_tool: &str,
+    exposed_name: &str,
+    args: Value,
+    mode: ComputerMode,
+    visual_policy: VisualPolicy,
+    tool_timeout: Duration,
+) -> ToolCallOutcome {
+    // §7 mode rule, re-checked fail-closed (already enforced before
+    // approval in `tool_exec`; `control` here is wired by definition).
+    if let Some(denial) = computer_driver_preflight_denial(mode, raw_tool, true) {
+        return ToolCallOutcome::plain(denial, true);
+    }
+
+    // §1.7 defense in depth: the advertise filter and the surface gate
+    // already refused this name, but the driver branch re-checks the
+    // proto allowlist so no dispatch path can reach the driver with a
+    // non-allowlisted tool (`run_script` must never pass).
+    if !is_model_surface_tool_allowed(server_id, raw_tool) {
+        return ToolCallOutcome::plain(
+            format!("tool '{raw_tool}' is not exposed for computer use on server '{server_id}'"),
+            true,
+        );
+    }
+
+    let mutation = is_mutation_tool(raw_tool);
+
+    // A turn cancelled before this call must never dispatch, even when
+    // the bot already holds control (where `wait_until_free` is ready
+    // immediately and could otherwise win the race below).
+    if cancel.is_cancelled() {
+        return ToolCallOutcome::plain(CANCELLED_REFUSAL, true);
+    }
+
+    // §4.3 park: capture the epoch BEFORE waiting, then wait outside
+    // the tool timeout (devralma insanın kontrolü bırakmasına kadar
+    // sürer; araç zaman aşımına düşmez). The `ParkGuard` is scoped to
+    // the `select!` block only, so `parked_calls` counts exactly the
+    // waiting span — not the driver call or the post-read after it.
+    let admitted_epoch = control.epoch(bot_id);
+    let clearance = {
+        let _park_guard = if control.holder(bot_id) == ComputerHolder::User {
+            control.park_started(bot_id);
+            Some(ParkGuard(control, bot_id))
+        } else {
+            None
+        };
+        // `biased` + cancel-first: when both arms are ready (cancel set
+        // while the bot holds control), cancellation wins and the
+        // mutation never runs on a cancelled turn.
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return ToolCallOutcome::plain(CANCELLED_REFUSAL, true);
+            }
+            clearance = control.wait_until_free(bot_id, admitted_epoch) => clearance,
+        }
+    };
+    match clearance {
+        Clearance::Stopped { .. } => {
+            return ToolCallOutcome::plain(STOPPED_REFUSAL, true);
+        }
+        Clearance::Granted {
+            epoch: granted_epoch,
+        } => {
+            // §4.3 bayat eylem: the world changed while this call was
+            // admitted/parked (take + hand_back). A mutation must not
+            // fire on the stale picture; reads proceed and clear the
+            // flag (§4.4 step 4).
+            if granted_epoch != admitted_epoch && mutation {
+                return ToolCallOutcome::plain(FRESH_READ_REFUSAL, true);
+            }
+        }
+    }
+
+    // §4.4 taze-okuma kilidi: the first mutation after a hand-back is
+    // refused until a successful read lands. The flag stays set.
+    if mutation && control.needs_fresh_read(bot_id) {
+        return ToolCallOutcome::plain(FRESH_READ_REFUSAL, true);
+    }
+
+    // §7 UWP/AppContainer: unmeasured target class, mutations refused;
+    // reads stay free.
+    if mutation && control.target_app_kind(bot_id) == ComputerAppKind::Uwp {
+        return ToolCallOutcome::plain(UWP_REFUSAL, true);
+    }
+
+    // Pre-action observation (§6.2 step 0): the post-state comparison
+    // baseline and the form rule's classification source (§8 — the
+    // PRE tree, never the post tree).
+    let pre = control.observation(bot_id);
+
+    // §8 güvenli form: text writes only against an element_token whose
+    // pre-tree metadata classifies Normal. Coordinate writes carry no
+    // metadata, so they are refused outright in this slice.
+    if is_form_write_tool(raw_tool) {
+        let Some(token) = args.get("element_token").and_then(Value::as_str) else {
+            return ToolCallOutcome::plain(COORDINATE_REFUSAL, true);
+        };
+        let meta = pre
+            .as_ref()
+            .and_then(|observation| resolve_element_meta(observation, token));
+        let Some(meta) = meta else {
+            return ToolCallOutcome::plain(META_MISSING_REFUSAL, true);
+        };
+        if classify_form_target(meta) == Sensitivity::Sensitive {
+            return ToolCallOutcome::plain(SENSITIVE_REFUSAL, true);
+        }
+    }
+
+    // F3 (SEC-FINAL) son holder kontrolü: `wait_until_free` Granted
+    // döndükten sonra, sürücü dispatch'inden hemen önce kontrol hâlâ
+    // botta mı diye ucuzca yeniden bakılır. Bu pencerede kullanıcı
+    // kontrolü geri aldıysa çağrı gitmez; koşul koşulsuz olduğundan
+    // okuma araçları da reddedilir ve aynı metin onlar için de
+    // doğrudur (kullanıcı kontroldeyken çağrı çalıştırılmadı).
+    // Pencereyi daraltır, kapatmaz: bu kontrolden
+    // `call_payload` await'ine kadar kalan yarış belgeli olarak durur
+    // (dispatch kilit altında değildir).
+    if control.holder(bot_id) != ComputerHolder::Bot {
+        return ToolCallOutcome::plain(USER_TOOK_CONTROL_REFUSAL, true);
+    }
+
+    // Driver call (§6.2 step 1), inside the ordinary tool timeout, raced
+    // against cancellation and user takeover so clicking Devral mid-call
+    // aborts immediately instead of waiting up to `tool_timeout` (120 s).
+    let payload = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            return ToolCallOutcome::plain(CANCELLED_REFUSAL, true);
+        }
+        _ = control.wait_for_takeover(bot_id) => {
+            return ToolCallOutcome::plain(USER_TOOK_CONTROL_REFUSAL, true);
+        }
+        res = call_payload(provider, exposed_name, args.clone(), tool_timeout) => match res {
+            Ok(payload) => payload,
+            Err(error) => return ToolCallOutcome::plain(error, true),
+        },
+    };
+    if cancel.is_cancelled() {
+        return ToolCallOutcome::plain(CANCELLED_REFUSAL, true);
+    }
+    if control.holder(bot_id) != ComputerHolder::Bot {
+        return ToolCallOutcome::plain(USER_TOOK_CONTROL_REFUSAL, true);
+    }
+    if payload.is_error {
+        // Driver refusal (background_unavailable, window_minimized,
+        // bounded codes…): passed through verbatim (§4.6 kural 4),
+        // never retried, never escalated.
+        if mutation {
+            let detail = payload.text.lines().next().unwrap_or_default().to_string();
+            control.note_action(
+                bot_id,
+                ActionRecord {
+                    action_id: action_id.to_string(),
+                    tool: raw_tool.to_string(),
+                    outcome: ControlOutcome::Unverified,
+                    delivery: structured_delivery_mode(&payload),
+                    detail: Some(detail),
+                },
+            );
+        }
+        return ToolCallOutcome::plain(
+            tools::cap_tool_output(payload.text, tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES),
+            true,
+        );
+    }
+    control.note_driver_ok(bot_id);
+
+    let capped_text =
+        tools::cap_tool_output(payload.text.clone(), tools::DEFAULT_TOOL_OUTPUT_MAX_BYTES);
+
+    if !mutation {
+        // §6.2 step 2: reads pass through; a successful fresh read
+        // becomes the observation and clears the taze-okuma flag.
+        // `bring_to_front`: non-mutation — never clears `needs_fresh_read`,
+        // but updates the bound window target when foreground succeeded and
+        // respects `foreground_lock_blocked` verification errors.
+        if is_fresh_read_tool(raw_tool) {
+            let mut obs = observation_from_payload(&payload, raw_tool == "get_desktop_state");
+            if raw_tool == "get_window_state"
+                && args.get("content_only").and_then(Value::as_bool) == Some(true)
+            {
+                obs.content_only = true;
+            }
+            control.note_observation(bot_id, obs);
+        } else if raw_tool == "bring_to_front" {
+            if payload
+                .structured
+                .as_ref()
+                .and_then(|s| s.get("foreground_lock_blocked"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                return ToolCallOutcome::plain(capped_text, true);
+            }
+            if let Some((pid, window_id)) =
+                structured_window_target(&payload).or_else(|| args_window_target(&args))
+            {
+                control.note_bound_target(bot_id, pid, window_id);
+            }
+        }
+        // Faz D §4.4: a read tool that returned a screenshot forwards
+        // it (policy + size permitting) — the model's primary seeing
+        // path. Non-read tools never forward images.
+        let mut text = capped_text;
+        let images = if is_fresh_read_tool(raw_tool) {
+            forwardable_images(&payload, visual_policy, &mut text)
+        } else {
+            Vec::new()
+        };
+        return ToolCallOutcome {
+            text,
+            is_error: false,
+            images,
+        };
+    }
+
+    // Re-check right before firing the post-read: never issue a second
+    // driver call if the user took control or cancelled in the meantime.
+    if cancel.is_cancelled() {
+        return ToolCallOutcome::plain(CANCELLED_REFUSAL, true);
+    }
+    if control.holder(bot_id) != ComputerHolder::Bot {
+        return ToolCallOutcome::plain(USER_TOOK_CONTROL_REFUSAL, true);
+    }
+
+    // §6.2 step 3: exactly ONE post-read, never a mutation retry.
+    // For `launch_app`, resolve the newly launched window target from the
+    // driver's structured output (falling back to `get_desktop_state` when
+    // unknown), NEVER re-reading `pre`'s old window.
+    let window_target = if raw_tool == "launch_app" {
+        structured_window_target(&payload)
+    } else {
+        pre.as_ref().and_then(
+            |observation| match (observation.pid, observation.window_id) {
+                (Some(pid), Some(window_id)) => Some((pid, window_id)),
+                _ => None,
+            },
+        )
+    };
+    let preserve_content_only =
+        raw_tool != "launch_app" && pre.as_ref().is_some_and(|obs| obs.content_only);
+    // The window post-read asks for a screenshot exactly when the visual
+    // policy allows forwarding (§4.4): same single post-read, no second
+    // read. With `false` the driver returns no frame at all and the
+    // Unverified forwarding below could never fire on this (primary)
+    // path. The fetched frame is forwarded only on Unverified;
+    // Confirmed/ObservedChanged fetch-and-drop it (classified from the
+    // same payload, pixels never reach the model).
+    let (post_tool, post_args) = match window_target {
+        Some((pid, window_id)) => {
+            let mut post_args = serde_json::json!({
+                "pid": pid,
+                "window_id": window_id,
+                "include_screenshot": visual_policy.allows(),
+                "timeout_ms": 1000,
+            });
+            if preserve_content_only {
+                post_args["content_only"] = serde_json::json!(true);
+            }
+            ("get_window_state", post_args)
+        }
+        None => (
+            "get_desktop_state",
+            serde_json::json!({ "max_image_dimension": 480 }),
+        ),
+    };
+    let post_exposed = format_mcp_tool_name(server_id, post_tool);
+    let post_payload = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            return ToolCallOutcome::plain(CANCELLED_REFUSAL, true);
+        }
+        _ = control.wait_for_takeover(bot_id) => {
+            return ToolCallOutcome::plain(USER_TOOK_CONTROL_REFUSAL, true);
+        }
+        res = call_payload(provider, &post_exposed, post_args, POST_READ_TIMEOUT) => res
+            .ok()
+            .filter(|post| !post.is_error),
+    };
+    if cancel.is_cancelled() {
+        return ToolCallOutcome::plain(CANCELLED_REFUSAL, true);
+    }
+    if control.holder(bot_id) != ComputerHolder::Bot {
+        return ToolCallOutcome::plain(USER_TOOK_CONTROL_REFUSAL, true);
+    }
+    let post = post_payload
+        .as_ref()
+        .map(|payload| observation_from_payload(payload, post_tool == "get_desktop_state"));
+    if let Some(mut post_observation) = post.clone() {
+        if preserve_content_only && post_tool == "get_window_state" {
+            post_observation.content_only = true;
+        }
+        // §6.2 step 5: the post tree becomes the observation baseline.
+        // A desktop post carries no window identity; keep the pre
+        // window binding rather than forgetting which window is bound
+        // (except on `launch_app`, which should not keep an old app's bind).
+        if window_target.is_none() && raw_tool != "launch_app" {
+            if let Some(pre_observation) = pre.as_ref() {
+                if post_observation.pid.is_none() {
+                    post_observation.pid = pre_observation.pid;
+                }
+                if post_observation.window_id.is_none() {
+                    post_observation.window_id = pre_observation.window_id;
+                }
+                if post_observation.ui_tree_revision.is_none() {
+                    post_observation.ui_tree_revision = pre_observation.ui_tree_revision;
+                }
+            }
+        }
+        control.note_observation(bot_id, post_observation);
+    }
+
+    // §6.2 step 4: classify. Confirmed needs effect + value readback on
+    // a form write; ObservedChanged needs a revision move (window) or a
+    // fingerprint move (desktop); everything else is Unverified.
+    let effect = payload
+        .structured
+        .as_ref()
+        .and_then(|structured| structured.get("effect"))
+        .and_then(Value::as_str);
+    let (outcome, reason) = if effect == Some("confirmed")
+        && is_form_write_tool(raw_tool)
+        && value_readback_visible(&payload, pre.as_ref(), post.as_ref(), &args)
+    {
+        (ControlOutcome::Confirmed, "value_readback".to_string())
+    } else if let Some((old_revision, new_revision)) = match (&pre, &post) {
+        (Some(pre), Some(post)) => match (pre.ui_tree_revision, post.ui_tree_revision) {
+            (Some(old), Some(new)) if old != new => Some((old, new)),
+            _ => None,
+        },
+        _ => None,
+    } {
+        (
+            ControlOutcome::ObservedChanged,
+            format!("revision {old_revision}→{new_revision}"),
+        )
+    } else if window_target.is_none() {
+        match (&pre, &post) {
+            (Some(_), None) => (ControlOutcome::Unverified, "post-read failed".to_string()),
+            (Some(pre), Some(post)) => match (pre.fingerprint, post.fingerprint) {
+                (Some(old), Some(new)) if old != new => (
+                    ControlOutcome::ObservedChanged,
+                    format!("frame fingerprint {old}→{new}"),
+                ),
+                (Some(_), Some(_)) => (
+                    ControlOutcome::Unverified,
+                    "no visible frame change (fingerprint unchanged)".to_string(),
+                ),
+                _ => (
+                    ControlOutcome::Unverified,
+                    "post-read carried no comparable frame fingerprint".to_string(),
+                ),
+            },
+            _ => (
+                ControlOutcome::Unverified,
+                "no prior observation; read the state first".to_string(),
+            ),
+        }
+    } else if pre.is_none() {
+        (
+            ControlOutcome::Unverified,
+            "no prior observation; read the state first".to_string(),
+        )
+    } else if post.is_none() {
+        (ControlOutcome::Unverified, "post-read failed".to_string())
+    } else {
+        (
+            ControlOutcome::Unverified,
+            "no visible change (revision unchanged)".to_string(),
+        )
+    };
+
+    let mut text = format!("{capped_text}\npost-state: {} ({reason})", outcome.label());
+    if outcome == ControlOutcome::Unverified {
+        // §6.2 step 6: the driver's own hint survives, plus the honest
+        // "do not repeat blindly" line. Sent, not verified (§6.3).
+        if let Some(hint) = payload
+            .structured
+            .as_ref()
+            .and_then(|structured| structured.get("hint"))
+            .and_then(Value::as_str)
+        {
+            text.push_str(&format!("\n{hint}"));
+        }
+        text.push_str("\nDo not repeat this action blindly; read the state first.");
+    }
+
+    control.note_action(
+        bot_id,
+        ActionRecord {
+            action_id: action_id.to_string(),
+            tool: raw_tool.to_string(),
+            outcome,
+            delivery: structured_delivery_mode(&payload),
+            detail: Some(reason),
+        },
+    );
+
+    // Faz D §4.4: only an Unverified post-state forwards the post-read
+    // frame (one frame — the model's only "what happened?" answer);
+    // Confirmed/ObservedChanged keep the text line alone. The
+    // classification above already consumed the same post payload.
+    let images = if outcome == ControlOutcome::Unverified {
+        post_payload
+            .as_ref()
+            .map(|post| forwardable_images(post, visual_policy, &mut text))
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    ToolCallOutcome {
+        text,
+        is_error: false,
+        images,
+    }
+}
+
+/// `structuredContent.delivery.mode` (§4.6 kural 1): reported, never
+/// invented, never parsed out of text.
+fn structured_delivery_mode(payload: &ToolCallPayload) -> Option<String> {
+    payload
+        .structured
+        .as_ref()
+        .and_then(|structured| structured.get("delivery"))
+        .and_then(|delivery| delivery.get("mode"))
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+fn extract_pid_window(obj: &Value) -> Option<(u32, i64)> {
+    let pid = obj
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|p| *p != 0)?;
+    let window_id = obj
+        .get("window_id")
+        .and_then(Value::as_i64)
+        .filter(|w| *w != 0)?;
+    Some((pid, window_id))
+}
+
+fn structured_window_target(payload: &ToolCallPayload) -> Option<(u32, i64)> {
+    let structured = payload.structured.as_ref()?;
+    extract_pid_window(structured)
+        .or_else(|| structured.get("observation").and_then(extract_pid_window))
+        .or_else(|| structured.get("state").and_then(extract_pid_window))
+        .or_else(|| structured.get("window").and_then(extract_pid_window))
+}
+
+fn args_window_target(args: &Value) -> Option<(u32, i64)> {
+    extract_pid_window(args)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kumo_provider::{ChatToolDef, ToolCallOutcome, ToolImageBlock};
+    use std::collections::HashMap;
+    use std::sync::{Arc, Mutex};
+
+    const BOT: &str = "bot_gate";
+    const SERVER: &str = "computer-ccddeeff";
+
+    /// In-memory `ComputerControlPort` fake: holder/epoch/flag/park
+    /// counter + observation/action ledgers, `Notify`-parked like the
+    /// real lock.
+    #[derive(Default)]
+    struct FakeControl {
+        inner: Mutex<FakeInner>,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    #[derive(Default)]
+    struct FakeInner {
+        holder: ComputerHolder,
+        epoch: u64,
+        generation: u64,
+        needs_fresh_read: bool,
+        parked: u32,
+        observation: Option<ObservationRecord>,
+        app_kind: ComputerAppKind,
+        actions: Vec<ActionRecord>,
+        driver_ok: usize,
+        /// F3 test hook: when set, reading the observation (which the
+        /// gate does after the grant, before dispatch) simulates the
+        /// user taking control in exactly that window.
+        take_on_observation: bool,
+    }
+
+    impl FakeControl {
+        fn new() -> Self {
+            Self::default()
+        }
+
+        fn take(&self) {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.holder == ComputerHolder::Bot {
+                inner.holder = ComputerHolder::User;
+                inner.epoch += 1;
+            }
+            drop(inner);
+            self.notify.notify_waiters();
+        }
+
+        fn hand_back(&self) {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.holder == ComputerHolder::User {
+                inner.holder = ComputerHolder::Bot;
+                inner.epoch += 1;
+                inner.needs_fresh_read = true;
+            }
+            drop(inner);
+            self.notify.notify_waiters();
+        }
+
+        fn stop(&self) {
+            self.inner.lock().unwrap().generation += 1;
+            self.notify.notify_waiters();
+        }
+
+        fn seed(&self, observation: ObservationRecord) {
+            self.inner.lock().unwrap().observation = Some(observation);
+        }
+
+        fn actions(&self) -> Vec<ActionRecord> {
+            self.inner.lock().unwrap().actions.clone()
+        }
+    }
+
+    impl ComputerControlPort for FakeControl {
+        fn epoch(&self, _bot_id: &str) -> u64 {
+            self.inner.lock().unwrap().epoch
+        }
+
+        fn holder(&self, _bot_id: &str) -> ComputerHolder {
+            self.inner.lock().unwrap().holder
+        }
+
+        fn needs_fresh_read(&self, _bot_id: &str) -> bool {
+            self.inner.lock().unwrap().needs_fresh_read
+        }
+
+        fn parked_calls(&self, _bot_id: &str) -> u32 {
+            self.inner.lock().unwrap().parked
+        }
+
+        fn observation(&self, _bot_id: &str) -> Option<ObservationRecord> {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.take_on_observation {
+                // F3 test hook: the user takes over after the grant but
+                // before the driver call — epoch bump included, exactly
+                // like `take()`; only the late holder check can still
+                // refuse this call.
+                inner.holder = ComputerHolder::User;
+                inner.epoch += 1;
+            }
+            inner.observation.clone()
+        }
+
+        fn note_observation(&self, _bot_id: &str, observation: ObservationRecord) {
+            // Mirrors the production guard: the flag clears only on a
+            // desktop-scoped read (fingerprint or not) or a full window
+            // triple (pid + window_id + revision); anything else is
+            // stored but leaves the fresh-read lock armed.
+            let clears = observation.desktop
+                || (observation.pid.is_some()
+                    && observation.window_id.is_some()
+                    && observation.ui_tree_revision.is_some());
+            let mut inner = self.inner.lock().unwrap();
+            inner.observation = Some(observation);
+            if clears {
+                inner.needs_fresh_read = false;
+            }
+        }
+
+        fn target_app_kind(&self, _bot_id: &str) -> ComputerAppKind {
+            self.inner.lock().unwrap().app_kind
+        }
+
+        fn note_action(&self, _bot_id: &str, action: ActionRecord) {
+            self.inner.lock().unwrap().actions.push(action);
+        }
+
+        fn note_driver_ok(&self, _bot_id: &str) {
+            self.inner.lock().unwrap().driver_ok += 1;
+        }
+
+        fn park_started(&self, _bot_id: &str) {
+            self.inner.lock().unwrap().parked += 1;
+        }
+
+        fn park_ended(&self, _bot_id: &str) {
+            let mut inner = self.inner.lock().unwrap();
+            inner.parked = inner.parked.saturating_sub(1);
+        }
+
+        fn note_bound_target(&self, _bot_id: &str, pid: u32, window_id: i64) {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.needs_fresh_read || pid == 0 || window_id == 0 {
+                return;
+            }
+            if inner
+                .observation
+                .as_ref()
+                .is_some_and(|obs| obs.pid == Some(pid) && obs.window_id == Some(window_id))
+            {
+                return;
+            }
+            inner.observation = Some(ObservationRecord {
+                pid: Some(pid),
+                window_id: Some(window_id),
+                ui_tree_revision: Some(0),
+                ..ObservationRecord::default()
+            });
+        }
+
+        fn wait_for_takeover<'a>(
+            &'a self,
+            _bot_id: &'a str,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+            Box::pin(async move {
+                loop {
+                    if self.inner.lock().unwrap().holder == ComputerHolder::User {
+                        return;
+                    }
+                    let mut notified = Box::pin(self.notify.notified());
+                    let _ = notified.as_mut().enable();
+                    if self.inner.lock().unwrap().holder == ComputerHolder::User {
+                        return;
+                    }
+                    notified.await;
+                }
+            })
+        }
+
+        fn wait_until_free<'a>(
+            &'a self,
+            _bot_id: &'a str,
+            _admitted_epoch: u64,
+        ) -> Pin<Box<dyn Future<Output = Clearance> + Send + 'a>> {
+            Box::pin(async move {
+                // Sleep-poll keeps the fake free of Notify registration
+                // races; the real lock parks on its own notification.
+                loop {
+                    enum Decision {
+                        Granted(u64),
+                        Stopped(u64),
+                        Wait,
+                    }
+                    let decision = {
+                        let inner = self.inner.lock().unwrap();
+                        if inner.generation > 0 && inner.holder == ComputerHolder::User {
+                            Decision::Stopped(inner.generation)
+                        } else if inner.holder == ComputerHolder::Bot {
+                            Decision::Granted(inner.epoch)
+                        } else {
+                            Decision::Wait
+                        }
+                    };
+                    match decision {
+                        Decision::Granted(epoch) => return Clearance::Granted { epoch },
+                        Decision::Stopped(generation) => {
+                            return Clearance::Stopped { generation };
+                        }
+                        Decision::Wait => tokio::time::sleep(Duration::from_millis(2)).await,
+                    }
+                }
+            })
+        }
+    }
+
+    /// Scripted provider: rules matched by raw-tool suffix, every call
+    /// recorded by exposed name (and args, for screenshot-flag checks).
+    /// Honors `include_screenshot:false` like the real driver: such a
+    /// call returns a payload with no image blocks, so a gate that
+    /// asks for `false` can never be rescued by a scripted frame.
+    struct FakeProvider {
+        calls: Arc<Mutex<Vec<String>>>,
+        call_args: Arc<Mutex<Vec<(String, Value)>>>,
+        rules: Arc<HashMap<String, ToolCallPayload>>,
+    }
+
+    impl FakeProvider {
+        fn new(rules: Vec<(&str, ToolCallPayload)>) -> Self {
+            Self {
+                calls: Arc::new(Mutex::new(Vec::new())),
+                call_args: Arc::new(Mutex::new(Vec::new())),
+                rules: Arc::new(
+                    rules
+                        .into_iter()
+                        .map(|(tool, payload)| (tool.to_string(), payload))
+                        .collect(),
+                ),
+            }
+        }
+
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        /// The `include_screenshot` flag of the most recent call to
+        /// `raw_tool`, when the caller sent one at all.
+        fn screenshot_flag_for(&self, raw_tool: &str) -> Option<bool> {
+            self.call_args
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|(name, _)| name.rsplit("__").next() == Some(raw_tool))
+                .and_then(|(_, args)| args.get("include_screenshot").and_then(Value::as_bool))
+        }
+
+        fn payload_for(&self, name: &str, args: &Value) -> ToolCallPayload {
+            self.calls.lock().unwrap().push(name.to_string());
+            self.call_args
+                .lock()
+                .unwrap()
+                .push((name.to_string(), args.clone()));
+            let raw = name.rsplit("__").next().unwrap_or(name);
+            let mut payload = self
+                .rules
+                .get(raw)
+                .cloned()
+                .unwrap_or_else(|| ToolCallPayload {
+                    text: format!("ok:{raw}"),
+                    is_error: false,
+                    images: Vec::new(),
+                    structured: None,
+                });
+            if args.get("include_screenshot").and_then(Value::as_bool) == Some(false) {
+                payload.images.clear();
+            }
+            payload
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ExternalToolProvider for FakeProvider {
+        async fn list_tools(&self) -> Vec<ChatToolDef> {
+            Vec::new()
+        }
+
+        async fn call_tool(&self, name: &str, args: Value) -> anyhow::Result<String> {
+            Ok(self.payload_for(name, &args).text)
+        }
+
+        async fn call_tool_payload(
+            &self,
+            name: &str,
+            args: Value,
+        ) -> anyhow::Result<ToolCallPayload> {
+            Ok(self.payload_for(name, &args))
+        }
+    }
+
+    /// Provider that records the fake's parked count at driver-call
+    /// time, to pin the park guard's scope (#5).
+    struct ParkProbeProvider {
+        control: Arc<FakeControl>,
+        parked_at_call: Arc<Mutex<Vec<u32>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl ExternalToolProvider for ParkProbeProvider {
+        async fn list_tools(&self) -> Vec<ChatToolDef> {
+            Vec::new()
+        }
+
+        async fn call_tool(&self, _name: &str, _args: Value) -> anyhow::Result<String> {
+            Ok("ok".to_string())
+        }
+
+        async fn call_tool_payload(
+            &self,
+            name: &str,
+            _args: Value,
+        ) -> anyhow::Result<ToolCallPayload> {
+            self.parked_at_call
+                .lock()
+                .unwrap()
+                .push(self.control.parked_calls(BOT));
+            let _ = name;
+            Ok(payload("tree", Some(window_state_structured(7, "s7", ""))))
+        }
+    }
+
+    fn payload(text: &str, structured: Option<Value>) -> ToolCallPayload {
+        ToolCallPayload {
+            text: text.to_string(),
+            is_error: false,
+            images: Vec::new(),
+            structured,
+        }
+    }
+
+    fn window_observation(revision: u64, snapshot: &str, value: &str) -> ObservationRecord {
+        ObservationRecord {
+            pid: Some(42),
+            window_id: Some(1001),
+            ui_tree_revision: Some(revision),
+            snapshot_id: Some(snapshot.to_string()),
+            elements: vec![ElementMeta {
+                element_token: format!("{snapshot}:0"),
+                role: "Edit".to_string(),
+                name: Some("Notes".to_string()),
+                is_password: false,
+                value: Some(value.to_string()),
+            }],
+            invalidated_snapshot_ids: Vec::new(),
+            fingerprint: None,
+            desktop: false,
+            content_only: false,
+        }
+    }
+
+    fn window_state_structured(revision: u64, snapshot: &str, value: &str) -> Value {
+        serde_json::json!({
+            "pid": 42,
+            "window_id": 1001,
+            "ui_tree_revision": revision,
+            "snapshot_id": snapshot,
+            "invalidated_snapshot_ids": [],
+            "elements": [{
+                "element_token": format!("{snapshot}:0"),
+                "role": "Edit",
+                "label": "Notes",
+                "value": value,
+            }],
+        })
+    }
+
+    async fn run(
+        provider: &FakeProvider,
+        control: &FakeControl,
+        raw_tool: &str,
+        args: Value,
+    ) -> (String, bool) {
+        run_mode(provider, control, raw_tool, args, ComputerMode::Computer).await
+    }
+
+    /// Outcome-returning run (Faz D): existing tests keep the
+    /// `(String, bool)` helpers above; visual-input tests read the
+    /// full outcome.
+    async fn run_outcome(
+        provider: &FakeProvider,
+        control: &FakeControl,
+        raw_tool: &str,
+        args: Value,
+        policy: VisualPolicy,
+    ) -> ToolCallOutcome {
+        run_mode_outcome(
+            provider,
+            control,
+            raw_tool,
+            args,
+            ComputerMode::Computer,
+            policy,
+        )
+        .await
+    }
+
+    /// Runs one gate call against any control port (the production
+    /// [`SharedComputerControl`] adapter included).
+    async fn run_on(
+        provider: &FakeProvider,
+        control: &dyn ComputerControlPort,
+        raw_tool: &str,
+        args: Value,
+    ) -> (String, bool) {
+        let exposed = format_mcp_tool_name(SERVER, raw_tool);
+        let outcome = execute_computer_tool_call(
+            provider,
+            control,
+            &CancelToken::default(),
+            BOT,
+            "call_1",
+            SERVER,
+            raw_tool,
+            &exposed,
+            args,
+            ComputerMode::Computer,
+            VisualPolicy::default(),
+            Duration::from_secs(5),
+        )
+        .await;
+        (outcome.text, outcome.is_error)
+    }
+
+    /// One desktop payload: a frame image plus stable structured fields
+    /// and a per-read `snapshot_id` (which must never drive the
+    /// fingerprint).
+    fn desktop_payload(image_base64: &str, snapshot: &str) -> ToolCallPayload {
+        ToolCallPayload {
+            text: "desktop".to_string(),
+            is_error: false,
+            images: vec![ToolImageBlock {
+                mime: "image/png".to_string(),
+                data_base64: image_base64.to_string(),
+            }],
+            structured: Some(serde_json::json!({
+                "snapshot_id": snapshot,
+                "cursor": { "x": 10, "y": 20 },
+            })),
+        }
+    }
+
+    async fn run_mode(
+        provider: &FakeProvider,
+        control: &FakeControl,
+        raw_tool: &str,
+        args: Value,
+        mode: ComputerMode,
+    ) -> (String, bool) {
+        let outcome = run_mode_outcome(
+            provider,
+            control,
+            raw_tool,
+            args,
+            mode,
+            VisualPolicy::default(),
+        )
+        .await;
+        (outcome.text, outcome.is_error)
+    }
+
+    async fn run_mode_outcome(
+        provider: &FakeProvider,
+        control: &FakeControl,
+        raw_tool: &str,
+        args: Value,
+        mode: ComputerMode,
+        policy: VisualPolicy,
+    ) -> ToolCallOutcome {
+        let exposed = format_mcp_tool_name(SERVER, raw_tool);
+        execute_computer_tool_call(
+            provider,
+            control,
+            &CancelToken::default(),
+            BOT,
+            "call_1",
+            SERVER,
+            raw_tool,
+            &exposed,
+            args,
+            mode,
+            policy,
+            Duration::from_secs(5),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn paused_dispatch_waits_until_hand_back() {
+        // §10.3: take sonrası çağrı park eder; hand_back sonrası read devam eder.
+        let control = FakeControl::new();
+        control.take();
+        let provider = FakeProvider::new(vec![(
+            "get_window_state",
+            payload("tree", Some(window_state_structured(7, "s1", ""))),
+        )]);
+        let provider = Arc::new(provider);
+        let control = Arc::new(control);
+        let task = {
+            let provider = provider.clone();
+            let control = control.clone();
+            tokio::spawn(async move {
+                run(
+                    &provider,
+                    &control,
+                    "get_window_state",
+                    serde_json::json!({}),
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !task.is_finished(),
+            "the call must stay parked while the user holds control"
+        );
+        assert_eq!(
+            control.parked_calls(BOT),
+            1,
+            "parked_calls>0 is the DTO BotWaiting reason"
+        );
+        assert!(
+            provider.calls().is_empty(),
+            "driver must not be called while parked"
+        );
+
+        control.hand_back();
+        let (out, is_error) = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("parked call resumes after hand_back")
+            .expect("task panicked");
+        assert!(!is_error, "the read proceeds after hand_back: {out}");
+        assert_eq!(provider.calls().len(), 1);
+        assert_eq!(
+            control.parked_calls(BOT),
+            0,
+            "park counter drops after the wait"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_while_paused_reports_not_executed() {
+        let control = FakeControl::new();
+        control.take();
+        let provider = FakeProvider::new(vec![]);
+        let cancel = CancelToken::default();
+        let exposed = format_mcp_tool_name(SERVER, "click");
+        let pending = execute_computer_tool_call(
+            &provider,
+            &control,
+            &cancel,
+            BOT,
+            "call_1",
+            SERVER,
+            "click",
+            &exposed,
+            serde_json::json!({ "x": 1, "y": 2 }),
+            ComputerMode::Computer,
+            VisualPolicy::default(),
+            Duration::from_secs(5),
+        );
+        tokio::pin!(pending);
+        tokio::select! {
+            result = &mut pending => panic!("must stay parked, got {result:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+        }
+        cancel.cancel();
+        let ToolCallOutcome {
+            text: out,
+            is_error,
+            ..
+        } = pending.await;
+        assert!(is_error, "cancelled while parked is an honest error");
+        assert!(
+            out.contains("eylem çalıştırılmadı"),
+            "not-executed text: {out}"
+        );
+        assert!(provider.calls().is_empty(), "provider must see 0 calls");
+    }
+
+    #[tokio::test]
+    async fn stop_while_paused_reports_stopped() {
+        let control = Arc::new(FakeControl::new());
+        control.take();
+        let provider = Arc::new(FakeProvider::new(vec![]));
+        let task = {
+            let provider = provider.clone();
+            let control = control.clone();
+            tokio::spawn(
+                async move { run(&provider, &control, "click", serde_json::json!({})).await },
+            )
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        control.stop();
+        let (out, is_error) = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("stop wakes the parked call")
+            .expect("task panicked");
+        assert!(is_error, "stopped while parked is an honest error");
+        assert!(out.contains("Oturum durduruldu"), "stopped text: {out}");
+        assert!(provider.calls().is_empty(), "provider must see 0 calls");
+    }
+
+    #[tokio::test]
+    async fn first_mutation_after_hand_back_is_refused() {
+        // §4.4: needs_fresh_read varken click ret; başarılı read sonrası geçer.
+        let mut control = FakeControl::new();
+        control.inner = Mutex::new(FakeInner {
+            needs_fresh_read: true,
+            ..FakeInner::default()
+        });
+        let provider = FakeProvider::new(vec![
+            (
+                "get_window_state",
+                payload("tree", Some(window_state_structured(9, "s9", ""))),
+            ),
+            (
+                "click",
+                payload(
+                    "clicked",
+                    Some(serde_json::json!({ "effect": "unverifiable" })),
+                ),
+            ),
+        ]);
+
+        let (out, is_error) = run(&provider, &control, "click", serde_json::json!({})).await;
+        assert!(
+            is_error,
+            "first mutation after hand_back must be refused: {out}"
+        );
+        assert!(out.contains("read the current state first"), "{out}");
+        assert!(
+            provider.calls().is_empty(),
+            "refused mutation never dispatches"
+        );
+        assert!(
+            control.needs_fresh_read(BOT),
+            "the refusal keeps the flag set"
+        );
+
+        let (out, is_error) = run(
+            &provider,
+            &control,
+            "get_window_state",
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(!is_error, "the fresh read itself passes: {out}");
+        assert!(!control.needs_fresh_read(BOT), "read clears the flag");
+
+        let (out, is_error) = run(&provider, &control, "click", serde_json::json!({})).await;
+        assert!(!is_error, "mutation passes after the fresh read: {out}");
+        assert!(
+            out.contains("post-state:"),
+            "mutation is post-checked: {out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stale_epoch_mutation_is_refused_after_hand_back() {
+        // §4.3 bayat eylem: park sırasında epoch değiştiyse mutasyon ret alır.
+        let control = Arc::new(FakeControl::new());
+        control.take();
+        let provider = Arc::new(FakeProvider::new(vec![]));
+        let task = {
+            let provider = provider.clone();
+            let control = control.clone();
+            tokio::spawn(async move {
+                run(&provider, &control, "click", serde_json::json!({ "x": 1 })).await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        control.hand_back();
+        let (out, is_error) = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("hand_back wakes the parked call")
+            .expect("task panicked");
+        assert!(is_error, "stale-epoch mutation must be refused: {out}");
+        assert!(out.contains("read the current state first"), "{out}");
+        assert!(
+            provider.calls().is_empty(),
+            "stale mutation never dispatches"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_state_confirmed_on_value_readback() {
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let provider = FakeProvider::new(vec![
+            (
+                "type_text",
+                payload(
+                    "wrote",
+                    Some(serde_json::json!({
+                        "effect": "confirmed",
+                        "delivery": { "mode": "background" },
+                        "evidence": [{ "kind": "value_readback" }],
+                    })),
+                ),
+            ),
+            (
+                "get_window_state",
+                payload("tree", Some(window_state_structured(10, "s2", "hello"))),
+            ),
+        ]);
+        let (out, is_error) = run(
+            &provider,
+            &control,
+            "type_text",
+            serde_json::json!({ "element_token": "s1:0", "text": "hello" }),
+        )
+        .await;
+        assert!(!is_error, "sent action is not an error: {out}");
+        assert!(
+            out.contains("post-state: confirmed (value_readback)"),
+            "{out}"
+        );
+        let actions = control.actions();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].outcome, ControlOutcome::Confirmed);
+        assert_eq!(actions[0].delivery.as_deref(), Some("background"));
+    }
+
+    #[tokio::test]
+    async fn post_state_observed_changed_on_revision() {
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let provider = FakeProvider::new(vec![
+            (
+                "click",
+                payload(
+                    "clicked",
+                    Some(serde_json::json!({ "effect": "unverifiable" })),
+                ),
+            ),
+            // Same snapshot_id, moved revision: the revision is the signal.
+            (
+                "get_window_state",
+                payload("tree", Some(window_state_structured(11, "s1", ""))),
+            ),
+        ]);
+        let (out, is_error) = run(&provider, &control, "click", serde_json::json!({})).await;
+        assert!(!is_error, "{out}");
+        assert!(
+            out.contains("post-state: observed-changed (revision 10→11)"),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn snapshot_id_bump_is_not_observed_change() {
+        // §6.2 V-C0 düzeltmesi: yalnız snapshot_id değişti, revision aynı -> Unverified.
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let provider = FakeProvider::new(vec![
+            (
+                "click",
+                payload(
+                    "clicked",
+                    Some(serde_json::json!({ "effect": "unverifiable" })),
+                ),
+            ),
+            (
+                "get_window_state",
+                payload("tree", Some(window_state_structured(10, "s2", ""))),
+            ),
+        ]);
+        let (out, is_error) = run(&provider, &control, "click", serde_json::json!({})).await;
+        assert!(!is_error, "{out}");
+        assert!(
+            out.contains("post-state: unverified"),
+            "must not claim a change: {out}"
+        );
+        assert!(!out.contains("observed-changed"), "{out}");
+        assert!(
+            out.contains("Do not repeat this action blindly"),
+            "unverified carries the honest warning: {out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_state_reads_structured_json_not_text() {
+        // Metin revision'ın değiştiğini bağırsa da structured aynıysa
+        // sınıf Unverified kalır: kaynak structuredContent (§6.2 step 4).
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let provider = FakeProvider::new(vec![
+            (
+                "click",
+                payload(
+                    "clicked; ui_tree_revision now 99",
+                    Some(serde_json::json!({ "effect": "unverifiable" })),
+                ),
+            ),
+            (
+                "get_window_state",
+                payload(
+                    "tree ui_tree_revision: 99",
+                    Some(window_state_structured(10, "s2", "")),
+                ),
+            ),
+        ]);
+        let (out, is_error) = run(&provider, &control, "click", serde_json::json!({})).await;
+        assert!(!is_error, "{out}");
+        assert!(
+            out.contains("post-state: unverified"),
+            "text must not drive the class: {out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_state_unverified_never_retries() {
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let provider = FakeProvider::new(vec![
+            (
+                "click",
+                payload(
+                    "clicked",
+                    Some(serde_json::json!({
+                        "effect": "unverifiable",
+                        "hint": "a repeat can toggle or double-fire",
+                    })),
+                ),
+            ),
+            (
+                "get_window_state",
+                payload("tree", Some(window_state_structured(10, "s2", ""))),
+            ),
+        ]);
+        let (out, is_error) = run(&provider, &control, "click", serde_json::json!({})).await;
+        assert!(!is_error, "{out}");
+        let calls = provider.calls();
+        assert_eq!(
+            calls
+                .iter()
+                .filter(|name| name.ends_with("__click"))
+                .count(),
+            1,
+            "the mutation fires exactly once: {calls:?}"
+        );
+        assert_eq!(
+            calls.len(),
+            2,
+            "mutation + exactly one post-read: {calls:?}"
+        );
+        assert!(
+            out.contains("a repeat can toggle or double-fire"),
+            "driver hint survives: {out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_state_without_pre_observation_is_unverified() {
+        let control = FakeControl::new();
+        let provider = FakeProvider::new(vec![
+            (
+                "click",
+                payload(
+                    "clicked",
+                    Some(serde_json::json!({ "effect": "unverifiable" })),
+                ),
+            ),
+            ("get_desktop_state", payload("desktop", None)),
+        ]);
+        let (out, is_error) = run(&provider, &control, "click", serde_json::json!({})).await;
+        assert!(!is_error, "{out}");
+        assert!(out.contains("post-state: unverified"), "{out}");
+        assert!(
+            out.contains("read the state first"),
+            "honest next step: {out}"
+        );
+        let calls = provider.calls();
+        assert!(
+            calls
+                .iter()
+                .any(|name| name.ends_with("__get_desktop_state")),
+            "no window to re-read, so the desktop post-read runs: {calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn desktop_action_uses_frame_fingerprint() {
+        let before = ToolCallPayload {
+            text: "desktop".to_string(),
+            is_error: false,
+            images: vec![ToolImageBlock {
+                mime: "image/png".to_string(),
+                data_base64: "aW1nLWEtYnl0ZXM=".to_string(),
+            }],
+            structured: None,
+        };
+        let control = FakeControl::new();
+        control.seed(ObservationRecord {
+            fingerprint: desktop_fingerprint(&before),
+            ..ObservationRecord::default()
+        });
+        let after = ToolCallPayload {
+            text: "desktop".to_string(),
+            is_error: false,
+            images: vec![ToolImageBlock {
+                mime: "image/png".to_string(),
+                data_base64: "aW1nLWItYnl0ZXM=".to_string(),
+            }],
+            structured: None,
+        };
+        let provider = FakeProvider::new(vec![
+            (
+                "click",
+                payload(
+                    "clicked",
+                    Some(serde_json::json!({ "effect": "unverifiable" })),
+                ),
+            ),
+            ("get_desktop_state", after),
+        ]);
+        let (out, is_error) = run(&provider, &control, "click", serde_json::json!({})).await;
+        assert!(!is_error, "{out}");
+        assert!(
+            out.contains("post-state: observed-changed (frame fingerprint"),
+            "desktop change detector: {out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sensitive_form_write_is_refused() {
+        // §8: pre-ağaçta is_password:true -> ret, sürücü çağrısı yok, sır metinde yok.
+        let control = FakeControl::new();
+        let mut observation = window_observation(10, "s1", "");
+        observation.elements[0].is_password = true;
+        control.seed(observation);
+        let provider = FakeProvider::new(vec![]);
+        let (out, is_error) = run(
+            &provider,
+            &control,
+            "type_text",
+            serde_json::json!({ "element_token": "s1:0", "text": "hunter2-secret" }),
+        )
+        .await;
+        assert!(is_error, "sensitive write must be refused: {out}");
+        assert!(
+            out.contains("sensitive field writes need the bot's secret line"),
+            "{out}"
+        );
+        assert!(
+            provider.calls().is_empty(),
+            "driver must never see the write"
+        );
+        assert!(
+            !out.contains("hunter2"),
+            "the secret value never echoes: {out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn coordinate_text_write_is_refused() {
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let provider = FakeProvider::new(vec![]);
+        let (out, is_error) = run(
+            &provider,
+            &control,
+            "type_text",
+            serde_json::json!({ "x": 100, "y": 50, "text": "hello" }),
+        )
+        .await;
+        assert!(is_error, "coordinate write must be refused: {out}");
+        assert!(
+            out.contains("coordinate-targeted text writes are not allowed"),
+            "{out}"
+        );
+        assert!(
+            provider.calls().is_empty(),
+            "driver must never see the write"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_sensitive_form_write_passes() {
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let provider = FakeProvider::new(vec![
+            (
+                "set_value",
+                payload(
+                    "wrote",
+                    Some(serde_json::json!({
+                        "effect": "confirmed",
+                        "evidence": [{ "kind": "value_readback" }],
+                    })),
+                ),
+            ),
+            (
+                "get_window_state",
+                payload("tree", Some(window_state_structured(10, "s2", "hello"))),
+            ),
+        ]);
+        let (out, is_error) = run(
+            &provider,
+            &control,
+            "set_value",
+            serde_json::json!({ "element_token": "s1:0", "value": "hello" }),
+        )
+        .await;
+        assert!(!is_error, "non-sensitive token write passes: {out}");
+        assert!(out.contains("post-state: confirmed"), "{out}");
+        assert!(
+            provider
+                .calls()
+                .iter()
+                .any(|name| name.ends_with("__set_value")),
+            "the write reached the driver: {:?}",
+            provider.calls()
+        );
+    }
+
+    #[tokio::test]
+    async fn computer_tool_denylist_blocks_run_script() {
+        let control = FakeControl::new();
+        let provider = FakeProvider::new(vec![]);
+        for raw in [
+            "run_script",
+            "evaluate_script",
+            "execute_script",
+            "set_input_files",
+        ] {
+            let (out, is_error) = run(&provider, &control, raw, serde_json::json!({})).await;
+            assert!(is_error, "{raw} must be refused: {out}");
+            assert!(out.contains("not exposed for computer use"), "{raw}: {out}");
+        }
+        assert!(provider.calls().is_empty(), "denied tools never dispatch");
+    }
+
+    #[tokio::test]
+    async fn foreground_delivery_runs_when_gates_pass_and_still_enforces_safety() {
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let provider = FakeProvider::new(vec![
+            (
+                "click",
+                payload(
+                    "clicked fg",
+                    Some(serde_json::json!({ "delivery": { "mode": "foreground" } })),
+                ),
+            ),
+            (
+                "get_window_state",
+                payload("after1", Some(window_state_structured(11, "s2", ""))),
+            ),
+            (
+                "click",
+                payload(
+                    "clicked fg2",
+                    Some(serde_json::json!({ "delivery": { "mode": "foreground" } })),
+                ),
+            ),
+            (
+                "get_window_state",
+                payload("after2", Some(window_state_structured(12, "s3", ""))),
+            ),
+        ]);
+        for args in [
+            serde_json::json!({ "element_token": "s1:0", "delivery_mode": "foreground" }),
+            serde_json::json!({ "element_token": "s1:0", "foreground": true }),
+        ] {
+            let (out, is_error) = run(&provider, &control, "click", args).await;
+            assert!(!is_error, "foreground click must succeed when safe: {out}");
+        }
+        assert_eq!(provider.calls().len(), 4);
+
+        // Sensitive form writes with delivery_mode: "foreground" stay blocked.
+        let mut pwd_obs = window_observation(12, "s3", "");
+        pwd_obs.elements = vec![ElementMeta {
+            element_token: "s3:0".into(),
+            role: "Edit".into(),
+            name: Some("Password".into()),
+            is_password: true,
+            value: None,
+        }];
+        control.seed(pwd_obs);
+        let (out, is_error) = run(
+            &provider,
+            &control,
+            "type_text",
+            serde_json::json!({ "element_token": "s3:0", "text": "hunter2", "delivery_mode": "foreground" }),
+        )
+        .await;
+        assert!(
+            is_error,
+            "sensitive foreground write must stay blocked: {out}"
+        );
+        assert!(out.contains("sensitive field"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn batch_actions_is_gated_as_mutation() {
+        assert!(is_mutation_tool("batch_actions"));
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        control.take();
+        control.hand_back();
+        let provider = FakeProvider::new(vec![]);
+        let (out, is_error) = run(
+            &provider,
+            &control,
+            "batch_actions",
+            serde_json::json!({ "steps": [{ "tool": "scroll", "args": { "direction": "down" } }] }),
+        )
+        .await;
+        assert!(
+            is_error,
+            "batch_actions must require fresh read after hand-back: {out}"
+        );
+        assert!(out.contains("read the current state first"), "{out}");
+        assert!(provider.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn background_unavailable_is_passed_through() {
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let refusal = ToolCallPayload {
+            text: "refused: background_unavailable (foreground escalation recommended)".to_string(),
+            is_error: true,
+            images: Vec::new(),
+            structured: Some(serde_json::json!({ "status": "refused" })),
+        };
+        let provider = FakeProvider::new(vec![("click", refusal)]);
+        let (out, is_error) = run(&provider, &control, "click", serde_json::json!({})).await;
+        assert!(is_error, "a driver refusal stays an error: {out}");
+        assert!(
+            out.contains("background_unavailable"),
+            "refusal verbatim: {out}"
+        );
+        assert_eq!(
+            provider.calls().len(),
+            1,
+            "no retry, no post-read, no escalation"
+        );
+    }
+
+    #[tokio::test]
+    async fn uwp_target_mutation_is_refused() {
+        let mut control = FakeControl::new();
+        control.inner = Mutex::new(FakeInner {
+            app_kind: ComputerAppKind::Uwp,
+            ..FakeInner::default()
+        });
+        let provider = FakeProvider::new(vec![(
+            "get_window_state",
+            payload("tree", Some(window_state_structured(3, "s3", ""))),
+        )]);
+
+        let (out, is_error) = run(&provider, &control, "click", serde_json::json!({})).await;
+        assert!(is_error, "UWP mutation must be refused: {out}");
+        assert!(
+            out.contains("UWP/AppContainer targets are not supported"),
+            "{out}"
+        );
+        assert!(
+            provider.calls().is_empty(),
+            "refused mutation never dispatches"
+        );
+
+        let (out, is_error) = run(
+            &provider,
+            &control,
+            "get_window_state",
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(!is_error, "reads stay free on a UWP target: {out}");
+    }
+
+    #[tokio::test]
+    async fn computer_server_under_browser_mode_is_refused() {
+        let control = FakeControl::new();
+        let provider = FakeProvider::new(vec![]);
+        let (out, is_error) = run_mode(
+            &provider,
+            &control,
+            "click",
+            serde_json::json!({}),
+            ComputerMode::Browser,
+        )
+        .await;
+        assert!(is_error, "Browser mode must refuse the driver: {out}");
+        assert!(
+            out.contains("only available in Bilgisayarım/Sanal Makine mode"),
+            "{out}"
+        );
+        assert!(provider.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn allowlisted_tool_with_control_passes() {
+        let control = FakeControl::new();
+        let provider = FakeProvider::new(vec![("get_screen_size", payload("1920x1080", None))]);
+        let (out, is_error) = run(
+            &provider,
+            &control,
+            "get_screen_size",
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(!is_error, "happy path: {out}");
+        assert_eq!(out, "1920x1080");
+        assert_eq!(provider.calls().len(), 1, "reads dispatch exactly once");
+    }
+
+    #[test]
+    fn mutation_and_fresh_read_classification_matches_contract_lists() {
+        for tool in [
+            "click",
+            "double_click",
+            "right_click",
+            "drag",
+            "scroll",
+            "type_text",
+            "press_key",
+            "hotkey",
+            "set_value",
+            "invoke_menu",
+            "launch_app",
+            "kill_app",
+            "set_window_frame",
+        ] {
+            assert!(is_mutation_tool(tool), "{tool} is a §6.1 mutation");
+        }
+        for tool in [
+            "get_window_state",
+            "get_desktop_state",
+            "list_windows",
+            "move_cursor",
+            "bring_to_front",
+            "set_agent_cursor_enabled",
+            "start_session",
+        ] {
+            assert!(!is_mutation_tool(tool), "{tool} is not a mutation");
+        }
+        assert!(is_fresh_read_tool("get_window_state"));
+        assert!(is_fresh_read_tool("get_desktop_state"));
+        assert!(is_fresh_read_tool("verify_state"));
+        assert!(!is_fresh_read_tool("list_windows"));
+        // Lane C synthetics: scroll is a mutation, wait is a fresh read.
+        assert!(is_mutation_tool("scroll_into_view"));
+        assert!(!is_mutation_tool("wait_for_change"));
+        assert!(is_fresh_read_tool("wait_for_change"));
+        assert!(!is_fresh_read_tool("scroll_into_view"));
+    }
+
+    #[test]
+    fn sensitivity_uses_is_password_first_then_name_patterns() {
+        let password_meta = ElementMeta {
+            element_token: "s:0".to_string(),
+            role: "Edit".to_string(),
+            name: Some("Notes".to_string()),
+            is_password: true,
+            value: None,
+        };
+        assert_eq!(classify_form_target(&password_meta), Sensitivity::Sensitive);
+
+        let named_meta = ElementMeta {
+            name: Some("Şifre".to_string()),
+            is_password: false,
+            ..password_meta.clone()
+        };
+        assert_eq!(
+            classify_form_target(&named_meta),
+            Sensitivity::Sensitive,
+            "name pattern is the second signal"
+        );
+
+        let plain_meta = ElementMeta {
+            name: Some("Search".to_string()),
+            is_password: false,
+            ..password_meta
+        };
+        assert_eq!(classify_form_target(&plain_meta), Sensitivity::Normal);
+    }
+
+    #[tokio::test]
+    async fn desktop_fresh_read_clears_lock_through_production_adapter() {
+        // Kritik #1: take -> hand_back -> get_desktop_state -> mutasyon,
+        // üretim adaptörü (SharedComputerControl, FakeControl değil)
+        // üzerinden. Desktop okuma bayrağı temizlemezse mutasyonlar
+        // kalıcı kilitlenir.
+        let lock = Arc::new(kumo_security::computer_control::ComputerControl::new());
+        let control = SharedComputerControl::new(lock.clone());
+        lock.take(BOT, "r1");
+        lock.hand_back(BOT, "r2");
+        assert!(
+            control.needs_fresh_read(BOT),
+            "hand_back arms the fresh-read lock"
+        );
+
+        let provider = FakeProvider::new(vec![
+            ("get_desktop_state", desktop_payload("ZnJhbWUtYQ==", "d1")),
+            (
+                "click",
+                payload(
+                    "clicked",
+                    Some(serde_json::json!({ "effect": "unverifiable" })),
+                ),
+            ),
+        ]);
+
+        // Okumadan önce mutasyon ret alır, sürücü hiç çağrılmaz.
+        let (out, is_error) = run_on(&provider, &control, "click", serde_json::json!({})).await;
+        assert!(
+            is_error,
+            "mutation before a fresh desktop read is refused: {out}"
+        );
+        assert!(out.contains("read the current state first"), "{out}");
+        assert!(
+            provider.calls().is_empty(),
+            "refused mutation never dispatches"
+        );
+
+        // Masaüstü okuması bayrağı temizler ve baseline'ı yazar.
+        let (out, is_error) = run_on(
+            &provider,
+            &control,
+            "get_desktop_state",
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(!is_error, "desktop fresh read passes: {out}");
+        assert!(
+            !control.needs_fresh_read(BOT),
+            "desktop read must clear the flag via note_desktop_observation"
+        );
+        assert!(
+            lock.desktop_fingerprint(BOT).is_some_and(
+                |fp| Some(fp) == desktop_fingerprint(&desktop_payload("ZnJhbWUtYQ==", "d1"))
+            ),
+            "desktop baseline recorded"
+        );
+
+        // Artık mutasyon geçer (post-state sınıfı ne olursa olsun kapıdan geçti).
+        let (out, is_error) = run_on(&provider, &control, "click", serde_json::json!({})).await;
+        assert!(
+            !is_error,
+            "mutation passes after the desktop fresh read: {out}"
+        );
+        assert!(
+            provider
+                .calls()
+                .iter()
+                .any(|name| name.ends_with("__click")),
+            "the mutation reached the driver: {:?}",
+            provider.calls()
+        );
+    }
+
+    #[tokio::test]
+    async fn imageless_desktop_fresh_read_clears_lock_through_production_adapter() {
+        // #1 kenarı: take -> hand_back -> görüntüsüz desktop okuma
+        // (fingerprint None, window üçlüsü de yok) -> mutasyon geçer.
+        // Üretim adaptörü (SharedComputerControl) üzerinden.
+        let lock = Arc::new(kumo_security::computer_control::ComputerControl::new());
+        let control = SharedComputerControl::new(lock.clone());
+        lock.take(BOT, "r1");
+        lock.hand_back(BOT, "r2");
+        assert!(
+            control.needs_fresh_read(BOT),
+            "hand_back arms the fresh-read lock"
+        );
+        // Önceden yazılmış baseline, parmak izisiz okumayla bozulmamalı.
+        lock.note_desktop_fingerprint(BOT, 555);
+
+        let provider = FakeProvider::new(vec![
+            // Görüntüsüz + structured'sız başarılı desktop payload:
+            // fingerprint None, pid/window/revision da yok.
+            ("get_desktop_state", payload("desktop", None)),
+            (
+                "click",
+                payload(
+                    "clicked",
+                    Some(serde_json::json!({ "effect": "unverifiable" })),
+                ),
+            ),
+        ]);
+
+        let (out, is_error) = run_on(&provider, &control, "click", serde_json::json!({})).await;
+        assert!(
+            is_error,
+            "mutation before the imageless read is refused: {out}"
+        );
+        assert!(
+            provider.calls().is_empty(),
+            "refused mutation never dispatches"
+        );
+
+        let (out, is_error) = run_on(
+            &provider,
+            &control,
+            "get_desktop_state",
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(!is_error, "imageless desktop fresh read passes: {out}");
+        assert!(
+            !control.needs_fresh_read(BOT),
+            "a successful imageless desktop read must clear the flag"
+        );
+        assert_eq!(
+            lock.desktop_fingerprint(BOT),
+            Some(555),
+            "no fingerprint invented or overwritten by the imageless read"
+        );
+
+        let (out, is_error) = run_on(&provider, &control, "click", serde_json::json!({})).await;
+        assert!(
+            !is_error,
+            "mutation passes after the imageless desktop read: {out}"
+        );
+        assert!(
+            provider
+                .calls()
+                .iter()
+                .any(|name| name.ends_with("__click")),
+            "the mutation reached the driver: {:?}",
+            provider.calls()
+        );
+    }
+
+    #[test]
+    fn fake_control_flag_clearing_mirrors_production_guard() {
+        // #4: Fake, üretim guard'ını aynalar — desktop okuma (parmak izi
+        // olsun olmasın) veya tam window üçlüsü bayrağı temizler; eksik
+        // kayıt temizlemez.
+        let control = FakeControl::new();
+        control.inner.lock().unwrap().needs_fresh_read = true;
+
+        control.note_observation(
+            BOT,
+            ObservationRecord {
+                pid: Some(42),
+                ..ObservationRecord::default()
+            },
+        );
+        assert!(
+            control.needs_fresh_read(BOT),
+            "incomplete window record must not clear the flag"
+        );
+
+        control.note_observation(
+            BOT,
+            ObservationRecord {
+                desktop: true,
+                ..ObservationRecord::default()
+            },
+        );
+        assert!(
+            !control.needs_fresh_read(BOT),
+            "imageless desktop record clears like the production adapter"
+        );
+
+        control.inner.lock().unwrap().needs_fresh_read = true;
+        control.note_observation(
+            BOT,
+            ObservationRecord {
+                pid: Some(42),
+                window_id: Some(1001),
+                ui_tree_revision: Some(7),
+                ..ObservationRecord::default()
+            },
+        );
+        assert!(
+            !control.needs_fresh_read(BOT),
+            "full window triple clears like the production guard"
+        );
+    }
+
+    #[test]
+    fn desktop_fingerprint_ignores_snapshot_id_but_tracks_visual_change() {
+        // Orta #4: snapshot_id her okumada değişir; görüntü aynıysa
+        // parmak izi aynı kalmalı, kararlı alan/görüntü değişirse değişmeli.
+        let base = desktop_payload("aW1nLWEtYnl0ZXM=", "snap-1");
+        let same_frame = desktop_payload("aW1nLWEtYnl0ZXM=", "snap-2");
+        assert_eq!(
+            desktop_fingerprint(&base),
+            desktop_fingerprint(&same_frame),
+            "a snapshot bump alone is not a visible change"
+        );
+
+        let changed_frame = desktop_payload("aW1nLWItYnl0ZXM=", "snap-1");
+        assert_ne!(
+            desktop_fingerprint(&base),
+            desktop_fingerprint(&changed_frame),
+            "different frame bytes differ"
+        );
+
+        let mut moved_cursor = desktop_payload("aW1nLWEtYnl0ZXM=", "snap-1");
+        moved_cursor.structured = Some(serde_json::json!({
+            "snapshot_id": "snap-1",
+            "cursor": { "x": 99, "y": 20 },
+        }));
+        assert_ne!(
+            desktop_fingerprint(&base),
+            desktop_fingerprint(&moved_cursor),
+            "a stable structured field change still differs"
+        );
+    }
+
+    #[tokio::test]
+    async fn window_read_does_not_pollute_desktop_baseline() {
+        // Orta #4 (pencere-karışık senaryo): masaüstü baseline'ı yazıldıktan
+        // sonra bir pencere okuması onu bozamaz.
+        let lock = Arc::new(kumo_security::computer_control::ComputerControl::new());
+        let control = SharedComputerControl::new(lock.clone());
+        let provider = FakeProvider::new(vec![
+            (
+                "get_desktop_state",
+                desktop_payload("aW1nLWEtYnl0ZXM=", "d1"),
+            ),
+            (
+                "get_window_state",
+                payload("tree", Some(window_state_structured(5, "w1", ""))),
+            ),
+        ]);
+
+        let (out, is_error) = run_on(
+            &provider,
+            &control,
+            "get_desktop_state",
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(!is_error, "{out}");
+        let baseline = lock.desktop_fingerprint(BOT);
+        assert!(baseline.is_some(), "desktop read sets the baseline");
+
+        let (out, is_error) = run_on(
+            &provider,
+            &control,
+            "get_window_state",
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(!is_error, "{out}");
+        assert_eq!(
+            lock.desktop_fingerprint(BOT),
+            baseline,
+            "a window read must not overwrite the desktop baseline"
+        );
+        assert_eq!(
+            control.observation(BOT).and_then(|obs| obs.fingerprint),
+            baseline,
+            "the merged observation still reports the desktop baseline"
+        );
+    }
+
+    #[test]
+    fn adapter_window_observation_never_writes_desktop_fingerprint() {
+        // Adaptör koruması: pencere kaydının el ile taşınan fingerprint'i
+        // bile desktop baseline'ına yazılamaz; yalnız desktop dalı yazar.
+        let lock = Arc::new(kumo_security::computer_control::ComputerControl::new());
+        let control = SharedComputerControl::new(lock.clone());
+
+        control.note_observation(
+            BOT,
+            ObservationRecord {
+                fingerprint: Some(111),
+                desktop: true,
+                ..ObservationRecord::default()
+            },
+        );
+        assert_eq!(lock.desktop_fingerprint(BOT), Some(111));
+
+        control.note_observation(
+            BOT,
+            ObservationRecord {
+                pid: Some(42),
+                window_id: Some(1001),
+                ui_tree_revision: Some(7),
+                snapshot_id: Some("w1".to_string()),
+                fingerprint: Some(999),
+                desktop: false,
+                ..ObservationRecord::default()
+            },
+        );
+        assert_eq!(
+            lock.desktop_fingerprint(BOT),
+            Some(111),
+            "window observation must not move the desktop baseline"
+        );
+        let lock_observation = lock.observation(BOT).expect("window observation lands");
+        assert_eq!(lock_observation.ui_tree_revision, 7);
+        assert!(!control.needs_fresh_read(BOT));
+    }
+
+    #[tokio::test]
+    async fn post_state_confirmed_on_post_tree_readback_without_evidence() {
+        // Orta #3: evidence yok; post ağaç yeni snapshot (s2:0) ile yazılan
+        // değeri taşır. İndeks+rol eşleşmesi Confirmed vermeli — tam token
+        // karşılaştırması bu senaryoda hiç tutmazdı.
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let provider = FakeProvider::new(vec![
+            (
+                "type_text",
+                payload("wrote", Some(serde_json::json!({ "effect": "confirmed" }))),
+            ),
+            (
+                "get_window_state",
+                payload("tree", Some(window_state_structured(10, "s2", "hello"))),
+            ),
+        ]);
+        let (out, is_error) = run(
+            &provider,
+            &control,
+            "type_text",
+            serde_json::json!({ "element_token": "s1:0", "text": "hello" }),
+        )
+        .await;
+        assert!(!is_error, "{out}");
+        assert!(
+            out.contains("post-state: confirmed (value_readback)"),
+            "{out}"
+        );
+        let actions = control.actions();
+        assert_eq!(actions.len(), 1);
+        assert_eq!(actions[0].outcome, ControlOutcome::Confirmed);
+    }
+
+    #[tokio::test]
+    async fn value_readback_at_wrong_index_is_not_confirmed() {
+        // Orta #3 karşı senaryo: yazılan değer başka indekste görünürse
+        // Confirmed verilmez (revision hareketi ObservedChanged bırakır).
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let provider = FakeProvider::new(vec![
+            (
+                "type_text",
+                payload("wrote", Some(serde_json::json!({ "effect": "confirmed" }))),
+            ),
+            (
+                "get_window_state",
+                payload(
+                    "tree",
+                    Some(serde_json::json!({
+                        "pid": 42,
+                        "window_id": 1001,
+                        "ui_tree_revision": 11,
+                        "snapshot_id": "s2",
+                        "invalidated_snapshot_ids": [],
+                        "elements": [
+                            { "element_token": "s2:0", "role": "Edit", "label": "Notes", "value": "other" },
+                            { "element_token": "s2:1", "role": "Edit", "label": "Notes", "value": "hello" },
+                        ],
+                    })),
+                ),
+            ),
+        ]);
+        let (out, is_error) = run(
+            &provider,
+            &control,
+            "type_text",
+            serde_json::json!({ "element_token": "s1:0", "text": "hello" }),
+        )
+        .await;
+        assert!(!is_error, "{out}");
+        assert!(
+            out.contains("post-state: observed-changed"),
+            "wrong-index readback must not confirm: {out}"
+        );
+        assert!(!out.contains("post-state: confirmed"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn stale_or_invalidated_snapshot_token_is_refused_before_dispatch() {
+        // Küçük #9: yanlış snapshot ve invalidated token ret yolu —
+        // eleman listede dursa bile snapshot kontrolü tek başına reddetmeli,
+        // sürücü 0 çağrı görmeli.
+        // (a) Yanlış snapshot: eleman token'ı listede, snapshot_id güncelden farklı.
+        let control = FakeControl::new();
+        let mut observation = window_observation(10, "s1", "");
+        observation.snapshot_id = Some("s2".to_string());
+        control.seed(observation);
+        let provider = FakeProvider::new(vec![]);
+        let (out, is_error) = run(
+            &provider,
+            &control,
+            "type_text",
+            serde_json::json!({ "element_token": "s1:0", "text": "hello" }),
+        )
+        .await;
+        assert!(is_error, "stale snapshot token must be refused: {out}");
+        assert!(out.contains("element metadata not found"), "{out}");
+        assert!(provider.calls().is_empty(), "driver must see 0 calls");
+
+        // (b) Invalidated: snapshot güncel ama invalidated listesinde.
+        let control = FakeControl::new();
+        let mut observation = window_observation(10, "s1", "");
+        observation.invalidated_snapshot_ids = vec!["s1".to_string()];
+        control.seed(observation);
+        let provider = FakeProvider::new(vec![]);
+        let (out, is_error) = run(
+            &provider,
+            &control,
+            "type_text",
+            serde_json::json!({ "element_token": "s1:0", "text": "hello" }),
+        )
+        .await;
+        assert!(is_error, "invalidated token must be refused: {out}");
+        assert!(out.contains("element metadata not found"), "{out}");
+        assert!(provider.calls().is_empty(), "driver must see 0 calls");
+    }
+
+    #[tokio::test]
+    async fn token_without_snapshot_prefix_matches_current_element_exactly() {
+        // Küçük #9 karşı senaryo: ':' taşımayan token snapshot kontrolünü
+        // atlar; güncel ağaçtaki birebir eşleşmesi yeterli kapıdır.
+        let control = FakeControl::new();
+        let mut observation = window_observation(10, "s1", "");
+        observation.elements[0].element_token = "plain0".to_string();
+        control.seed(observation);
+        let provider = FakeProvider::new(vec![
+            (
+                "set_value",
+                payload(
+                    "wrote",
+                    Some(serde_json::json!({
+                        "effect": "confirmed",
+                        "evidence": [{ "kind": "value_readback" }],
+                    })),
+                ),
+            ),
+            (
+                "get_window_state",
+                payload("tree", Some(window_state_structured(10, "s2", "hello"))),
+            ),
+        ]);
+        let (out, is_error) = run(
+            &provider,
+            &control,
+            "set_value",
+            serde_json::json!({ "element_token": "plain0", "value": "hello" }),
+        )
+        .await;
+        assert!(
+            !is_error,
+            "prefix-less token in the current tree passes: {out}"
+        );
+        assert!(
+            provider
+                .calls()
+                .iter()
+                .any(|name| name.ends_with("__set_value")),
+            "the write reached the driver: {:?}",
+            provider.calls()
+        );
+    }
+
+    #[tokio::test]
+    async fn park_count_covers_only_the_wait_not_the_driver_call() {
+        // Orta #5: guard yalnız select bloğunu kapsar; sürücü çağrısı
+        // sırasında parked=0 olmalı.
+        let control = Arc::new(FakeControl::new());
+        control.take();
+        let parked_at_call = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(ParkProbeProvider {
+            control: control.clone(),
+            parked_at_call: parked_at_call.clone(),
+        });
+        let exposed = format_mcp_tool_name(SERVER, "get_window_state");
+        let task = {
+            let control = control.clone();
+            let provider = provider.clone();
+            tokio::spawn(async move {
+                execute_computer_tool_call(
+                    provider.as_ref(),
+                    control.as_ref(),
+                    &CancelToken::default(),
+                    BOT,
+                    "call_1",
+                    SERVER,
+                    "get_window_state",
+                    &exposed,
+                    serde_json::json!({}),
+                    ComputerMode::Computer,
+                    VisualPolicy::default(),
+                    Duration::from_secs(5),
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !task.is_finished(),
+            "the read stays parked while the user holds"
+        );
+        assert_eq!(
+            control.parked_calls(BOT),
+            1,
+            "the waiting span counts as parked"
+        );
+
+        control.hand_back();
+        let ToolCallOutcome {
+            text: out,
+            is_error,
+            ..
+        } = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("hand_back wakes the parked read")
+            .expect("task panicked");
+        assert!(!is_error, "{out}");
+        assert_eq!(
+            parked_at_call.lock().unwrap().as_slice(),
+            [0],
+            "the driver call itself is not parked"
+        );
+        assert_eq!(control.parked_calls(BOT), 0);
+    }
+
+    #[tokio::test]
+    async fn pre_cancelled_turn_never_runs_mutation_even_when_bot_holds() {
+        // Orta #6: bot tutarken cancel önceden set ise Granted yarışı
+        // mutasyonu çalıştırmamalı.
+        // Kapsam notu: bu test biased select! kolunu izole etmez; erken cancel kontrolünün dönüşünü doğrular.
+        let control = FakeControl::new();
+        let provider = FakeProvider::new(vec![]);
+        let cancel = CancelToken::default();
+        cancel.cancel();
+        let exposed = format_mcp_tool_name(SERVER, "click");
+        let ToolCallOutcome {
+            text: out,
+            is_error,
+            ..
+        } = tokio::time::timeout(
+            Duration::from_secs(2),
+            execute_computer_tool_call(
+                &provider,
+                &control,
+                &cancel,
+                BOT,
+                "call_1",
+                SERVER,
+                "click",
+                &exposed,
+                serde_json::json!({ "x": 1, "y": 2 }),
+                ComputerMode::Computer,
+                VisualPolicy::default(),
+                Duration::from_secs(5),
+            ),
+        )
+        .await
+        .expect("pre-cancelled call returns immediately, never parks or dispatches");
+        assert!(is_error, "cancelled turn is an honest error: {out}");
+        assert!(
+            out.contains("eylem çalıştırılmadı"),
+            "not-executed text: {out}"
+        );
+        assert!(provider.calls().is_empty(), "provider must see 0 calls");
+    }
+
+    #[tokio::test]
+    async fn desktop_post_read_failure_is_named_post_read_failed() {
+        // Küçük #12: masaüstü post-okuma hata dönerse sebep "post-read
+        // failed" olmalı; "no prior observation" yanıltıcı olurdu.
+        let control = FakeControl::new();
+        control.seed(ObservationRecord {
+            fingerprint: desktop_fingerprint(&desktop_payload("aW1nLWEtYnl0ZXM=", "d1")),
+            desktop: true,
+            ..ObservationRecord::default()
+        });
+        let failed = ToolCallPayload {
+            text: "refused: capture failed".to_string(),
+            is_error: true,
+            images: Vec::new(),
+            structured: None,
+        };
+        let provider = FakeProvider::new(vec![
+            (
+                "click",
+                payload(
+                    "clicked",
+                    Some(serde_json::json!({ "effect": "unverifiable" })),
+                ),
+            ),
+            ("get_desktop_state", failed),
+        ]);
+        let (out, is_error) = run(&provider, &control, "click", serde_json::json!({})).await;
+        assert!(!is_error, "{out}");
+        assert!(
+            out.contains("post-state: unverified (post-read failed)"),
+            "honest post-read failure reason: {out}"
+        );
+        assert!(!out.contains("no prior observation"), "{out}");
+        assert!(!out.contains("no frame fingerprint"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn holder_take_after_grant_refuses_before_dispatch() {
+        // F3 (SEC-FINAL): `wait_until_free` returns Granted while the bot
+        // holds control; the user then takes over before the driver
+        // call (simulated by the fake flipping the holder when the gate
+        // reads its pre-action observation — a point after the grant
+        // and before dispatch). admitted==granted and the fresh-read
+        // flag is clear, so only the final holder check can refuse:
+        // the mutation must not reach the driver.
+        let mut control = FakeControl::new();
+        control.inner = Mutex::new(FakeInner {
+            take_on_observation: true,
+            ..FakeInner::default()
+        });
+        let provider = FakeProvider::new(vec![(
+            "click",
+            payload(
+                "clicked",
+                Some(serde_json::json!({ "effect": "unverifiable" })),
+            ),
+        )]);
+
+        let (out, is_error) = run(
+            &provider,
+            &control,
+            "click",
+            serde_json::json!({ "x": 1, "y": 2 }),
+        )
+        .await;
+        assert!(is_error, "post-grant take must refuse the call: {out}");
+        assert!(
+            out.contains(USER_TOOK_CONTROL_REFUSAL),
+            "F3 refusal must say the user took control: {out}"
+        );
+        assert!(
+            !out.contains("control returned to the bot"),
+            "F3 refusal must not use the fresh-read text: {out}"
+        );
+        assert!(
+            provider.calls().is_empty(),
+            "the mutation never reaches the driver: {:?}",
+            provider.calls()
+        );
+        assert_eq!(
+            control.holder(BOT),
+            ComputerHolder::User,
+            "sanity: the take really happened before the refusal"
+        );
+    }
+
+    fn enabled_policy() -> VisualPolicy {
+        VisualPolicy {
+            enabled: true,
+            supports_vision: Some(true),
+        }
+    }
+
+    #[test]
+    fn visual_policy_requires_opt_in_and_confirmed_vision() {
+        // Faz D §4.4/O-D5: bot opt-in'i VE Some(true) yetenek şart;
+        // None (bilinmiyor) dahil öteki her kombinasyon fail-closed.
+        assert!(enabled_policy().allows());
+        assert!(!VisualPolicy::default().allows());
+        assert!(!VisualPolicy {
+            enabled: true,
+            supports_vision: None,
+        }
+        .allows());
+        assert!(!VisualPolicy {
+            enabled: true,
+            supports_vision: Some(false),
+        }
+        .allows());
+        assert!(!VisualPolicy {
+            enabled: false,
+            supports_vision: Some(true),
+        }
+        .allows());
+    }
+
+    #[test]
+    fn resolve_supports_vision_by_family_fail_closed_on_unknown() {
+        assert_eq!(
+            resolve_supports_vision("claude-sonnet-4-20250514"),
+            Some(true)
+        );
+        assert_eq!(
+            resolve_supports_vision("anthropic/claude-opus-4-6"),
+            Some(true)
+        );
+        assert_eq!(
+            resolve_supports_vision("claude-3-5-sonnet-20241022"),
+            Some(true)
+        );
+        assert_eq!(resolve_supports_vision("gpt-4o"), Some(true));
+        assert_eq!(resolve_supports_vision("gpt-4o-mini"), Some(true));
+        assert_eq!(resolve_supports_vision("gpt-5-codex"), Some(true));
+        assert_eq!(resolve_supports_vision("chatgpt-4o-latest"), Some(true));
+        assert_eq!(resolve_supports_vision("gemini-2.5-pro"), Some(true));
+        assert_eq!(resolve_supports_vision("o3-mini"), Some(true));
+        assert_eq!(resolve_supports_vision("deepseek-chat"), None);
+        assert_eq!(resolve_supports_vision("gpt-3.5-turbo"), None);
+        assert_eq!(resolve_supports_vision("totally-unknown"), None);
+        assert_eq!(resolve_supports_vision(""), None);
+    }
+
+    #[test]
+    fn resolve_supports_vision_rejects_unanchored_and_non_vision_ids() {
+        // A family name merely occurring inside the leaf proves nothing:
+        // paraphrase/proxy ids must stay unknown (fail-closed), or the
+        // provider 400s on images it cannot accept.
+        assert_eq!(resolve_supports_vision("foo-claude-paraphrase"), None);
+        assert_eq!(resolve_supports_vision("prefix-gpt-4o-alias"), None);
+        assert_eq!(resolve_supports_vision("xclaude-sonnet-4"), None);
+        // The text-only Claude 2 line (and instant) has no vision.
+        assert_eq!(resolve_supports_vision("claude-2.1"), None);
+        assert_eq!(resolve_supports_vision("claude-instant-1.2"), None);
+        assert_eq!(resolve_supports_vision("claude-2-sonnet"), None);
+        // Embedding models never inherit vision from a chat prefix.
+        assert_eq!(resolve_supports_vision("gpt-4o-embedding"), None);
+        assert_eq!(resolve_supports_vision("gemini-embedding-001"), None);
+        assert_eq!(resolve_supports_vision("text-embedding-3-small"), None);
+        assert_eq!(resolve_supports_vision("my-gpt-5-embedding"), None);
+    }
+
+    #[tokio::test]
+    async fn read_tool_image_reaches_outcome_when_policy_allows() {
+        // Faz D §4.4 satır 1: okuma aracı görseli (politika açıkken)
+        // araç çıktısı olarak modele gider; metin olduğu gibi kalır.
+        let control = FakeControl::new();
+        let provider = FakeProvider::new(vec![(
+            "get_desktop_state",
+            desktop_payload("ZnJhbWUtYQ==", "d1"),
+        )]);
+        let outcome = run_outcome(
+            &provider,
+            &control,
+            "get_desktop_state",
+            serde_json::json!({}),
+            enabled_policy(),
+        )
+        .await;
+        assert!(!outcome.is_error, "{outcome:?}");
+        assert_eq!(outcome.text, "desktop");
+        assert_eq!(outcome.images.len(), 1);
+        assert_eq!(outcome.images[0].mime, "image/png");
+        assert_eq!(outcome.images[0].data_base64, "ZnJhbWUtYQ==");
+    }
+
+    #[tokio::test]
+    async fn vision_unknown_model_gets_text_only() {
+        // Faz D §4.4 yetenek kapısı: supports_vision=None -> görsel
+        // hiç eklenmez, metin yolu birebir korunur.
+        let control = FakeControl::new();
+        let provider = FakeProvider::new(vec![(
+            "get_desktop_state",
+            desktop_payload("ZnJhbWUtYQ==", "d1"),
+        )]);
+        let outcome = run_outcome(
+            &provider,
+            &control,
+            "get_desktop_state",
+            serde_json::json!({}),
+            VisualPolicy {
+                enabled: true,
+                supports_vision: None,
+            },
+        )
+        .await;
+        assert!(!outcome.is_error, "{outcome:?}");
+        assert_eq!(outcome.text, "desktop");
+        assert!(outcome.images.is_empty(), "no image without vision");
+    }
+
+    #[tokio::test]
+    async fn read_tool_image_dropped_when_visual_input_disabled() {
+        // O-D5 varsayılanı kapalı: bot bayrağı kapalıyken vision'lı
+        // model bile görsel almaz.
+        let control = FakeControl::new();
+        let provider = FakeProvider::new(vec![(
+            "get_desktop_state",
+            desktop_payload("ZnJhbWUtYQ==", "d1"),
+        )]);
+        let outcome = run_outcome(
+            &provider,
+            &control,
+            "get_desktop_state",
+            serde_json::json!({}),
+            VisualPolicy {
+                enabled: false,
+                supports_vision: Some(true),
+            },
+        )
+        .await;
+        assert!(!outcome.is_error, "{outcome:?}");
+        assert_eq!(outcome.text, "desktop");
+        assert!(outcome.images.is_empty());
+    }
+
+    fn window_post_payload(
+        image_base64: &str,
+        revision: u64,
+        snapshot: &str,
+        value: &str,
+    ) -> ToolCallPayload {
+        ToolCallPayload {
+            text: "tree".to_string(),
+            is_error: false,
+            images: vec![ToolImageBlock {
+                mime: "image/png".to_string(),
+                data_base64: image_base64.to_string(),
+            }],
+            structured: Some(window_state_structured(revision, snapshot, value)),
+        }
+    }
+
+    #[tokio::test]
+    async fn unverified_post_read_image_reaches_outcome() {
+        // Faz D §4.4 satır 3: Unverified post-okuma karesi (1 kare)
+        // araç çıktısı olarak eklenir; sınıflandırma aynı payload'dan.
+        // The fake honors `include_screenshot`, so this only passes if
+        // the window post-read actually requested the frame — with
+        // `false` the driver (and the fake) would return no image.
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let provider = FakeProvider::new(vec![
+            (
+                "click",
+                payload(
+                    "clicked",
+                    Some(serde_json::json!({ "effect": "unverifiable" })),
+                ),
+            ),
+            (
+                "get_window_state",
+                window_post_payload("aW1nLWZyYW1l", 10, "s2", ""),
+            ),
+        ]);
+        let outcome = run_outcome(
+            &provider,
+            &control,
+            "click",
+            serde_json::json!({}),
+            enabled_policy(),
+        )
+        .await;
+        assert!(!outcome.is_error, "{outcome:?}");
+        assert!(
+            outcome.text.contains("post-state: unverified"),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            provider.screenshot_flag_for("get_window_state"),
+            Some(true),
+            "window post-read must request the frame when policy allows"
+        );
+        assert_eq!(outcome.images.len(), 1);
+        assert_eq!(outcome.images[0].data_base64, "aW1nLWZyYW1l");
+    }
+
+    #[tokio::test]
+    async fn unverified_post_read_has_no_frame_when_visual_policy_disabled() {
+        // Policy kapalıyken pencere post-read'i kare istemez
+        // (`include_screenshot:false`); dürüst sahte/sürücü görselsiz
+        // döner ve Unverified bile piksel taşımaz — metin yolu aynen.
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let provider = FakeProvider::new(vec![
+            (
+                "click",
+                payload(
+                    "clicked",
+                    Some(serde_json::json!({ "effect": "unverifiable" })),
+                ),
+            ),
+            (
+                "get_window_state",
+                window_post_payload("aW1nLWZyYW1l", 10, "s2", ""),
+            ),
+        ]);
+        let outcome = run_outcome(
+            &provider,
+            &control,
+            "click",
+            serde_json::json!({}),
+            VisualPolicy {
+                enabled: false,
+                supports_vision: Some(true),
+            },
+        )
+        .await;
+        assert!(!outcome.is_error, "{outcome:?}");
+        assert!(
+            outcome.text.contains("post-state: unverified"),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            provider.screenshot_flag_for("get_window_state"),
+            Some(false),
+            "window post-read must not request a frame when policy is off"
+        );
+        assert!(
+            outcome.images.is_empty(),
+            "no frame arrives when the post-read did not ask for one"
+        );
+    }
+
+    #[tokio::test]
+    async fn confirmed_mutation_drops_post_read_image() {
+        // Faz D §4.4 satır 2: Confirmed sonrası piksel taşınmaz,
+        // metin satırı yeterlidir.
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let provider = FakeProvider::new(vec![
+            (
+                "type_text",
+                payload(
+                    "wrote",
+                    Some(serde_json::json!({
+                        "effect": "confirmed",
+                        "evidence": [{ "kind": "value_readback" }],
+                    })),
+                ),
+            ),
+            (
+                "get_window_state",
+                window_post_payload("aW1nLWZyYW1l", 10, "s2", "hello"),
+            ),
+        ]);
+        let outcome = run_outcome(
+            &provider,
+            &control,
+            "type_text",
+            serde_json::json!({ "element_token": "s1:0", "text": "hello" }),
+            enabled_policy(),
+        )
+        .await;
+        assert!(!outcome.is_error, "{outcome:?}");
+        assert!(
+            outcome.text.contains("post-state: confirmed"),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            provider.screenshot_flag_for("get_window_state"),
+            Some(true),
+            "policy açıkken kare çekildi; düşürme iletimde olur"
+        );
+        assert!(outcome.images.is_empty(), "confirmed carries no frame");
+    }
+
+    #[tokio::test]
+    async fn observed_changed_drops_post_read_image() {
+        // Faz D §4.4 satır 2 (ObservedChanged varyantı): pencere
+        // post-read'i kare çeker ama revision hareketi ObservedChanged
+        // bırakırsa piksel modele gitmez; metin satırı yeterlidir.
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let provider = FakeProvider::new(vec![
+            (
+                "click",
+                payload(
+                    "clicked",
+                    Some(serde_json::json!({ "effect": "unverifiable" })),
+                ),
+            ),
+            (
+                "get_window_state",
+                window_post_payload("aW1nLWZyYW1l", 11, "s2", ""),
+            ),
+        ]);
+        let outcome = run_outcome(
+            &provider,
+            &control,
+            "click",
+            serde_json::json!({}),
+            enabled_policy(),
+        )
+        .await;
+        assert!(!outcome.is_error, "{outcome:?}");
+        assert!(
+            outcome.text.contains("post-state: observed-changed"),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            provider.screenshot_flag_for("get_window_state"),
+            Some(true),
+            "policy açıkken kare çekildi; düşürme iletimde olur"
+        );
+        assert!(
+            outcome.images.is_empty(),
+            "observed-changed carries no frame"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_post_read_image_is_dropped_with_note() {
+        // 1 MiB base64 tavanı aşılırsa blok düşürülür, metne dürüst
+        // not eklenir; sınıflandırma ve metin yolu bozulmaz.
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let oversized = "A".repeat(1024 * 1024 + 1);
+        let provider = FakeProvider::new(vec![
+            (
+                "click",
+                payload(
+                    "clicked",
+                    Some(serde_json::json!({ "effect": "unverifiable" })),
+                ),
+            ),
+            (
+                "get_window_state",
+                window_post_payload(&oversized, 10, "s2", ""),
+            ),
+        ]);
+        let outcome = run_outcome(
+            &provider,
+            &control,
+            "click",
+            serde_json::json!({}),
+            enabled_policy(),
+        )
+        .await;
+        assert!(!outcome.is_error, "{outcome:?}");
+        assert!(
+            outcome.text.contains("post-state: unverified"),
+            "{outcome:?}"
+        );
+        assert!(outcome.images.is_empty(), "oversized frame dropped");
+        assert!(
+            outcome.text.contains("[screenshot omitted"),
+            "honest drop note: {outcome:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn desktop_read_after_window_read_does_not_mix_stale_window_ids() {
+        let lock = Arc::new(kumo_security::computer_control::ComputerControl::new());
+        let control = SharedComputerControl::new(lock.clone());
+        let provider = FakeProvider::new(vec![
+            (
+                "get_window_state",
+                payload("tree", Some(window_state_structured(5, "w1", ""))),
+            ),
+            (
+                "get_desktop_state",
+                desktop_payload("aW1nLWEtYnl0ZXM=", "d1"),
+            ),
+        ]);
+
+        let (_, is_err) = run_on(
+            &provider,
+            &control,
+            "get_window_state",
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(!is_err);
+        let obs1 = control.observation(BOT).expect("window observation");
+        assert!(!obs1.desktop);
+        assert_eq!(obs1.pid, Some(42));
+        assert_eq!(obs1.window_id, Some(1001));
+
+        let (_, is_err) = run_on(
+            &provider,
+            &control,
+            "get_desktop_state",
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(!is_err);
+        let obs2 = control.observation(BOT).expect("desktop observation");
+        assert!(obs2.desktop);
+        assert_eq!(
+            obs2.pid, None,
+            "stale window pid must not leak into desktop"
+        );
+        assert_eq!(obs2.window_id, None);
+        assert_eq!(obs2.ui_tree_revision, None);
+        assert_eq!(obs2.snapshot_id.as_deref(), Some("d1"));
+    }
+
+    #[tokio::test]
+    async fn takeover_mid_call_aborts_waiting_and_skips_post_read() {
+        struct SlowClickProvider {
+            calls: Arc<Mutex<Vec<String>>>,
+        }
+        #[async_trait::async_trait]
+        impl ExternalToolProvider for SlowClickProvider {
+            async fn list_tools(&self) -> Vec<ChatToolDef> {
+                Vec::new()
+            }
+            async fn call_tool(&self, _name: &str, _args: Value) -> anyhow::Result<String> {
+                Ok("ok".into())
+            }
+            async fn call_tool_payload(
+                &self,
+                name: &str,
+                _args: Value,
+            ) -> anyhow::Result<ToolCallPayload> {
+                self.calls.lock().unwrap().push(name.to_string());
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(payload("ok", None))
+            }
+        }
+
+        let control = Arc::new(FakeControl::new());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(SlowClickProvider {
+            calls: calls.clone(),
+        });
+        let exposed = format_mcp_tool_name(SERVER, "click");
+        let task = {
+            let control = control.clone();
+            let provider = provider.clone();
+            tokio::spawn(async move {
+                execute_computer_tool_call(
+                    provider.as_ref(),
+                    control.as_ref(),
+                    &CancelToken::default(),
+                    BOT,
+                    "call_1",
+                    SERVER,
+                    "click",
+                    &exposed,
+                    serde_json::json!({ "x": 10, "y": 20 }),
+                    ComputerMode::Computer,
+                    VisualPolicy::default(),
+                    Duration::from_secs(30),
+                )
+                .await
+            })
+        };
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        control.take();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("mid-call takeover must wake and abort without waiting 30s")
+            .expect("task ok");
+        assert!(outcome.is_error);
+        assert!(outcome.text.contains(USER_TOOK_CONTROL_REFUSAL));
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "post-read must not run after takeover"
+        );
+    }
+
+    #[tokio::test]
+    async fn launch_app_post_read_uses_new_window_and_preserves_content_only_for_same_window() {
+        let control = FakeControl::new();
+        control.seed(ObservationRecord {
+            pid: Some(42),
+            window_id: Some(1001),
+            ui_tree_revision: Some(5),
+            content_only: true,
+            ..ObservationRecord::default()
+        });
+        let provider = FakeProvider::new(vec![
+            (
+                "click",
+                payload(
+                    "clicked",
+                    Some(serde_json::json!({ "effect": "unverifiable" })),
+                ),
+            ),
+            (
+                "launch_app",
+                payload(
+                    "launched",
+                    Some(serde_json::json!({ "pid": 99, "window_id": 2002 })),
+                ),
+            ),
+            (
+                "get_window_state",
+                payload("tree", Some(window_state_structured(8, "s2", ""))),
+            ),
+        ]);
+
+        let (_, is_err) = run(&provider, &control, "click", serde_json::json!({})).await;
+        assert!(!is_err);
+        let (_, click_post_args) = provider
+            .call_args
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(n, _)| n.ends_with("__get_window_state"))
+            .cloned()
+            .expect("post get_window_state");
+        assert_eq!(click_post_args["pid"], 42);
+        assert_eq!(click_post_args["content_only"], true);
+
+        let (_, is_err) = run(
+            &provider,
+            &control,
+            "launch_app",
+            serde_json::json!({ "app": "notepad.exe" }),
+        )
+        .await;
+        assert!(!is_err);
+        let (_, launch_post_args) = provider
+            .call_args
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(n, _)| n.ends_with("__get_window_state"))
+            .cloned()
+            .expect("launch post get_window_state");
+        assert_eq!(launch_post_args["pid"], 99);
+        assert_eq!(launch_post_args["window_id"], 2002);
+        assert!(launch_post_args.get("content_only").is_none());
+    }
+}

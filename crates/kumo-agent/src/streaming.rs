@@ -1,19 +1,15 @@
 //! Provider streaming with retry, and building/persisting complete tool-result
 //! sets for interrupted batches.
 
-use std::sync::Arc;
+use super::support::estimate_tokens;
+use super::{AgentError, AgentLoop, AgentResult, InterruptCause, TurnContext};
 use kumo_proto::{EventKind, MessageRole, ToolCallDto};
-use tokio::sync::mpsc;
 use kumo_provider::{
-    ModelProvider,
-    ProviderError,
-    ProviderRequest,
-    ProviderStreamChunk,
-    StreamAccumulator,
+    ModelProvider, ProviderError, ProviderRequest, ProviderStreamChunk, StreamAccumulator,
 };
 use kumo_store::NewMessage;
-use super::{AgentError, AgentLoop, AgentResult, TurnContext, InterruptCause};
-use super::support::estimate_tokens;
+use std::sync::Arc;
+use tokio::sync::mpsc;
 
 impl AgentLoop {
     /// Builds a complete tool-result set, filling a stub for every call that never ran.

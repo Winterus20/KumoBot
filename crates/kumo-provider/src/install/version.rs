@@ -25,14 +25,11 @@ pub async fn latest_cli_version(rail_id: &str) -> Option<String> {
         }
     }
 
-    let latest = match rail_id {
-        "acp_opencode" => fetch_opencode_latest_version().await,
-        // Antigravity has no reliable machine-readable latest-version
-        // source (the installer script carries no queryable version
-        // manifest), so the catalog leaves latest_cli_version as None and
-        // update_available stays false. The update action still works by
-        // rerunning the official installer.
-        _ => None,
+    let latest = match latest_version_source(rail_id) {
+        Some(LatestVersionSource::Npm(package)) => fetch_npm_latest_version(package).await,
+        Some(LatestVersionSource::Github(repo)) => fetch_github_latest_version(repo).await,
+        Some(LatestVersionSource::GrokPointer) => fetch_grok_latest_version().await,
+        None => None,
     };
 
     if let Some(version) = &latest {
@@ -43,11 +40,58 @@ pub async fn latest_cli_version(rail_id: &str) -> Option<String> {
     latest
 }
 
-/// Latest OpenCode release from the GitHub releases API (tag_name like
-/// v2.4.6), with a short 3s timeout so a slow network cannot stall the
-/// catalog listing.
-async fn fetch_opencode_latest_version() -> Option<String> {
-    let url = "https://api.github.com/repos/anomalyco/opencode/releases/latest";
+/// Where a rail's newest upstream version is read from. Every source here
+/// was verified against the live endpoint (2026-12-12); a rail without a
+/// verified machine-readable source maps to `None` and its
+/// `latest_cli_version` stays empty, so no update is ever advertised from
+/// a guessed feed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LatestVersionSource {
+    /// npm registry `latest` doc for the package (the same package the
+    /// rail's `InstallRecipe::Npm` installs).
+    Npm(&'static str),
+    /// GitHub releases API `releases/latest` for `owner/repo` (tag_name).
+    Github(&'static str),
+    /// Grok unified-feed pointer file (plain-text version), read by the
+    /// vendor installers themselves.
+    GrokPointer,
+}
+
+pub(crate) fn latest_version_source(rail_id: &str) -> Option<LatestVersionSource> {
+    match rail_id.trim() {
+        "acp_opencode" => Some(LatestVersionSource::Github("anomalyco/opencode")),
+        // Adapter releases are tagged like the adapter's own package
+        // version (v0.117.1 == package.json 0.117.1, verified 2026-12-12),
+        // which is what `claude-agent-acp --version` reports.
+        "acp_claude_code" => Some(LatestVersionSource::Github(
+            "agentclientprotocol/claude-agent-acp",
+        )),
+        "acp_commandcode" => Some(LatestVersionSource::Npm("command-code")),
+        "acp_kilocode" => Some(LatestVersionSource::Npm("@kilocode/cli")),
+        "cline" => Some(LatestVersionSource::Npm("cline")),
+        "codex_appserver" => Some(LatestVersionSource::Npm("@openai/codex")),
+        "acp_grok" => Some(LatestVersionSource::GrokPointer),
+        // Antigravity has no reliable machine-readable latest-version
+        // source (the installer script carries no queryable version
+        // manifest), so the catalog leaves latest_cli_version as None and
+        // update_available stays false. The update action still works by
+        // rerunning the official installer.
+        "acp_antigravity" => None,
+        // Cursor publishes no standalone latest-version pointer (verified
+        // 2026-12-12): both official installers snapshot-hardcode the
+        // release (e.g. 2026.12.10-bbb5732) instead of fetching one, so
+        // scraping the installer script would be a brittle guess. Skip
+        // until Cursor exposes a version manifest.
+        "cursor_acp" => None,
+        _ => None,
+    }
+}
+
+/// Latest release from a GitHub releases API `releases/latest` doc
+/// (tag_name like v2.4.6), with a short 3s timeout so a slow network cannot
+/// stall the catalog listing.
+async fn fetch_github_latest_version(repo: &str) -> Option<String> {
+    let url = format!("https://api.github.com/repos/{repo}/releases/latest");
     let response = crate::shared_client()
         .get(url)
         .timeout(Duration::from_secs(3))
@@ -58,7 +102,71 @@ async fn fetch_opencode_latest_version() -> Option<String> {
         return None;
     }
     let value: serde_json::Value = response.json().await.ok()?;
+    parse_github_latest_version(&value)
+}
+
+pub(crate) fn parse_github_latest_version(value: &serde_json::Value) -> Option<String> {
     parse_latest_cli_tag(value.get("tag_name")?.as_str()?)
+}
+
+/// Registry URL of a package's `latest` doc. Scoped names travel with the
+/// slash percent-encoded (`@kilocode%2Fcli`): the registry reads a bare
+/// slash as a path segment, not as part of the package name.
+pub(crate) fn npm_latest_url(package: &str) -> String {
+    let segment = package.replace('/', "%2F");
+    format!("https://registry.npmjs.org/{segment}/latest")
+}
+
+/// Latest version from the npm registry `latest` doc (`version` field),
+/// fetched with the same short timeout as the GitHub feed.
+async fn fetch_npm_latest_version(package: &str) -> Option<String> {
+    let response = crate::shared_client()
+        .get(npm_latest_url(package))
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body = response.text().await.ok()?;
+    parse_npm_latest_version(&body)
+}
+
+pub(crate) fn parse_npm_latest_version(body: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(body).ok()?;
+    parse_latest_cli_tag(value.get("version")?.as_str()?)
+}
+
+/// Grok unified-feed pointer read by the vendor installers: `install.sh`
+/// resolves the feed's `latest`, while the PowerShell installer reads
+/// `latest-windows` (only moved once that release's signed Windows builds
+/// are published), so the pointer name follows the platform.
+#[cfg(windows)]
+const GROK_LATEST_POINTER_URL: &str = "https://x.ai/cli/unified/latest-windows";
+#[cfg(not(windows))]
+const GROK_LATEST_POINTER_URL: &str = "https://x.ai/cli/unified/latest";
+
+async fn fetch_grok_latest_version() -> Option<String> {
+    let response = crate::shared_client()
+        .get(GROK_LATEST_POINTER_URL)
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    let body = response.text().await.ok()?;
+    parse_grok_latest_pointer(&body)
+}
+
+/// Parse a Grok pointer body the way the vendor installers do: first line
+/// only, whitespace stripped, then a plain dotted version.
+pub(crate) fn parse_grok_latest_pointer(body: &str) -> Option<String> {
+    let first_line = body.lines().next()?;
+    let compact: String = first_line.chars().filter(|c| !c.is_whitespace()).collect();
+    parse_latest_cli_tag(&compact)
 }
 
 /// Parse a release tag (v2.4.6 or 2.4.6) into a bare dotted-numeric

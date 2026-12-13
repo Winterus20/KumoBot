@@ -21,9 +21,11 @@ pub use auth_probe::{antigravity_signed_in, opencode_lists_models};
 pub use catalog::{
     build_provider_catalog, build_tokenharbor_provider, find_first_secret, is_external_provider,
     resolve_cli_binary, resolve_context_window, resolve_models_base_url,
-    vault_candidates_for_provider, DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_OPENAI_BASE_URL,
-    TOKENHARBOR_ANTHROPIC_BASE_URL, TOKENHARBOR_OPENAI_BASE_URL,
+    vault_candidates_for_openai_base, vault_candidates_for_provider, vault_key_for_openai_base,
+    DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_OPENAI_BASE_URL, TOKENHARBOR_ANTHROPIC_BASE_URL,
+    TOKENHARBOR_OPENAI_BASE_URL,
 };
+pub use install::{InstallJobError, InstallJobSnapshot, ProviderInstallManager};
 pub use login::{login_rail_allowed, setup_step_after_install, ProviderLoginManager};
 #[cfg(feature = "test-util")]
 pub use mock::{MockProvider, MockTurn};
@@ -38,7 +40,7 @@ pub use pricing::{
 pub use types::{
     ChatMessage, ChatToolDef, ExternalToolProvider, ModelProvider, ProviderError,
     ProviderErrorClass, ProviderRequest, ProviderResult, ProviderStreamChunk, ProviderUsage,
-    StreamAccumulator, ToolChoice,
+    StreamAccumulator, ToolCallOutcome, ToolCallPayload, ToolChoice, ToolImageBlock,
 };
 
 /// Timeout for establishing a TCP/TLS connection to a provider.
@@ -246,6 +248,7 @@ mod tests {
             messages: vec![ChatMessage {
                 role: MessageRole::User,
                 content: "Where did we deploy?".into(),
+                images: vec![],
                 tool_calls: vec![],
                 tool_call_id: None,
                 cache_control: false,

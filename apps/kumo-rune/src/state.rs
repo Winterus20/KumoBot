@@ -16,14 +16,18 @@ use std::path::PathBuf;
 use rune::time::Instant;
 
 use kumo_proto::{
-    AcpPreset, ApprovalDecision, ApprovalRequest, ApprovalStatus, ArchivedBotSummary, AttachmentDto,
-    BotAppearance, BotDeleteMode, BotProfile, BotRole, CreateBotRequest,
-    EventEnvelope, EventKind, HealthResponse, McpServerSummary, MessageDto, MessageRole, PluginLogEntry, PluginPermissions,
-    PluginStatus, PluginSummary, ProviderConfig, ProviderKind, UiActionResponse, UiBadgeTone, UiBlock,
-    ProviderUsageSummary, QuotaSummary, QuotaWindowSummary, TelemetrySummary, UiFormField,
-    UpdateBotRequest, UiPanel, VaultKeyEntry, ProviderCatalogEntry, ProviderInstallAction,
-    ProviderInstallResponse, ProviderLoginAction, ProviderLoginPhase, ProviderLoginResponse,
-    ProviderModelInfo, ProviderTestResponse, WireProtocol, APPEARANCE_IMAGE_MAX_CHARS,
+    AcpPreset, ApprovalDecision, ApprovalRequest, ApprovalStatus, ArchivedBotSummary,
+    AttachmentDto, BotAppearance, BotDeleteMode, BotProfile, BotRole, ComputerSessionDto,
+    ComputerStopRequest, ComputerTakeoverAction, ComputerTakeoverRequest, CreateBotRequest,
+    EventEnvelope, EventKind, HealthResponse, McpServerSummary, MessageDto, MessageRole, ModelRef,
+    PluginLogEntry, PluginPermissions, PluginStatus, PluginSummary, ProviderAuthKind,
+    ProviderCatalogEntry, ProviderConfig, ProviderInstallAction, ProviderInstallKind,
+    ProviderInstallPhase, ProviderInstallResponse, ProviderInstallState, ProviderKind,
+    ProviderLoginAction, ProviderLoginPhase, ProviderLoginResponse, ProviderLogoutResponse,
+    ProviderModelInfo, ProviderSetupStep, ProviderTestResponse, ProviderUsageSummary, QuotaSummary,
+    QuotaWindowSummary, TelemetrySummary, ToolPolicyDto, UiActionResponse, UiBadgeTone, UiBlock,
+    UiFormField, UiModelPrefs, UiPanel, UpdateBotRequest, VaultKeyEntry, WireProtocol,
+    APPEARANCE_IMAGE_MAX_CHARS,
 };
 use rune::{FileHandle, TextEdit};
 
@@ -37,35 +41,127 @@ pub(crate) use bot_create::bot_create_key;
 mod bot_edit;
 mod catalog;
 mod chat;
+mod computer;
 mod core;
 mod demo;
 mod draft;
 mod events;
 mod header;
 mod helpers;
+mod models_cache;
 mod palette;
 mod screens;
-mod tick;
-mod types;
 #[cfg(test)]
 mod tests;
+mod tick;
+mod types;
 
+pub use header::{PickerRow, PickerStateKind};
 pub use helpers::{
-    avatar_done_pulse, day_label, model_capability_suffix, model_context_suffix,
-    model_price_suffix, model_search_matches, panel_form_key, pose_changed, time_label,
+    avatar_done_pulse, day_label, fold_tr, human_model_label, human_model_name,
+    model_capability_label, model_capability_suffix, model_context_label, model_context_suffix,
+    model_price_label, model_price_suffix, model_row_meta, model_row_primary, model_search_matches,
+    model_search_matches_folded, normalized_search_text, panel_form_key, pose_changed, time_label,
 };
 pub use types::{
-    BotContextMenu, BotCreateState, BotEditState, ChatMsg, ClientEvent, ConnectionStatus,
-    DraftAttachStatus, DraftAttachment, DraftSource, FailedSend, HeaderEffort,
-    HeaderModelGroup, MsgSegment, PaletteAction, PaletteItem, PluginLogLevelFilter,
-    ProviderViewFilter, QueuedDraft, RailTab, ThemePref, TimelineItem, ToolLine,
-    UiCommand,
+    BotContextMenu, BotCreateState, BotEditState, ChatMsg, ClientEvent, ComputerSessionOp,
+    ConnectionStatus, DraftAttachStatus, DraftAttachment, DraftSource, FailedSend, HeaderEffort,
+    HeaderModelGroup, HeaderRailEntry, LastTurnUsage, MsgSegment, PaletteAction, PaletteItem,
+    PluginLogLevelFilter, ProviderInstallJobView, ProviderViewFilter, ProvidersStatusFilter,
+    QueuedDraft, RailTab, ThemePref, TimelineItem, ToolLine, UiCommand,
 };
 // Private helpers shared by the impl submodules (via their `super::*` glob).
 use helpers::{
-    collect_form_defaults, demo_bot, demo_panel, dto_to_msg, now_hhmm, now_stamp,
-    thought_summary,
+    collect_form_defaults, demo_bot, demo_panel, dto_to_msg, now_hhmm, now_stamp, thought_summary,
 };
+
+/// Locally persisted Rune behaviour/display prefs (native:
+/// cursor_dir/rune-prefs.json next to the avatar-motion pref; wasm
+/// keeps them in-session). Wave-2B binds the timeline/tick/composer
+/// readers to these fields; this wave owns the fields + persistence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunePrefs {
+    pub default_open_thinking: bool,    // default false
+    pub default_open_approval: bool,    // default false
+    pub avatar_gaze_enabled: bool,      // default true
+    pub chat_stick_bottom: bool,        // default true
+    pub send_shortcut_ctrl_enter: bool, // default false (Enter sends)
+}
+
+impl Default for RunePrefs {
+    fn default() -> Self {
+        Self {
+            default_open_thinking: false,
+            default_open_approval: false,
+            avatar_gaze_enabled: true,
+            chat_stick_bottom: true,
+            send_shortcut_ctrl_enter: false,
+        }
+    }
+}
+
+/// Settings screen left-nav section (default Appearance). The
+/// Providers section keeps its card behaviour: it pushes the
+/// full-screen providers screen instead of an inline pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SettingsSection {
+    #[default]
+    Appearance,
+    Shortcuts,
+    Providers,
+    Connection,
+    Mcp,
+    Vault,
+    Permissions,
+    Archive,
+}
+
+impl SettingsSection {
+    pub const ALL: [SettingsSection; 8] = [
+        SettingsSection::Appearance,
+        SettingsSection::Shortcuts,
+        SettingsSection::Providers,
+        SettingsSection::Connection,
+        SettingsSection::Mcp,
+        SettingsSection::Vault,
+        SettingsSection::Permissions,
+        SettingsSection::Archive,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Appearance => "Görünüm",
+            Self::Shortcuts => "Kısayollar",
+            Self::Providers => "Sağlayıcılar",
+            Self::Connection => "Bağlantı",
+            Self::Mcp => "MCP",
+            Self::Vault => "Vault",
+            Self::Permissions => "İzinler",
+            Self::Archive => "Arşiv",
+        }
+    }
+
+    /// Stable ASCII key for element keys (`settings-nav-<key>`).
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Appearance => "gorunum",
+            Self::Shortcuts => "kisayollar",
+            Self::Providers => "saglayicilar",
+            Self::Connection => "baglanti",
+            Self::Mcp => "mcp",
+            Self::Vault => "vault",
+            Self::Permissions => "izinler",
+            Self::Archive => "arsiv",
+        }
+    }
+}
+
+/// Last-persisted rune-prefs snapshot, in file order:
+/// (prefs, theme_pref, base_url, right_panel_width, sidebar_width,
+/// approval_mode_auto). The poll tick rewrites the file only when
+/// the live snapshot differs (and no panel drag is in flight), so
+/// drag-end / keyboard-step / composer-toggle writes land once.
+type RunePrefsSnapshot = (RunePrefs, ThemePref, String, f32, f32, bool);
 
 pub struct AppState {
     pub bots: Vec<BotProfile>,
@@ -98,8 +194,26 @@ pub struct AppState {
     pub preview_stamp: (usize, String, usize),
     pub busy_bot: Option<String>,
     pub busy_turn: Option<String>,
+    /// Busy-turn stamp keyed by bot: `(bot_id, turn_id, poll-clock
+    /// seconds)` (`last_poll_secs` basis, wasm-safe — never `Instant`)
+    /// when that bot's current turn started. `turn_id` is None between
+    /// send/drain and the first envelope that names the turn; a later
+    /// `TurnStarted`/delta for the same bot adopts that turn into the
+    /// stamp without moving the start second. Stamped on send /
+    /// `TurnStarted` / queue drain, cleared on complete/cancel/error —
+    /// each path only ever touches the stamp its own bot (and, once
+    /// bound, its own turn) owns: a second bot, or a second turn on the
+    /// same bot, restamps for itself, and one bot's (or turn's)
+    /// completion never feeds or clears another's clock. Drives the
+    /// presence row's elapsed label and the `worked_secs` fed into
+    /// turn completion.
+    pub busy_since: Option<(String, Option<String>, f64)>,
     pub approval_mode_auto: bool,
     pub worked_open: HashSet<String>,
+    /// Thinking blocks the user closed by hand while their turn was
+    /// still streaming (live-open would otherwise reopen them every
+    /// frame). Tri-state with `worked_open`: closed > open > live.
+    pub worked_closed: HashSet<String>,
     pub approval_details_open: HashSet<String>,
     pub clear_confirm_bot: Option<String>,
     /// Bot-row context menu (right-click on a bot row): bot + window-space
@@ -117,9 +231,19 @@ pub struct AppState {
     /// Keyboard cursor (flat row index) in the header model menu;
     /// mirrors palette_selected. Reset on open/search change.
     pub header_model_selected: usize,
-    /// Active capability filter in the header model menu
-    /// ("vision" / "tools" / "reasoning"); None shows all.
-    pub header_capability_filter: Option<String>,
+    /// Which rail row the header model menu shows: None resolves to the bot's
+    /// own provider (or the first row), a value is the provider entry id,
+    /// "#pinned" or "" (all search results).
+    pub header_rail_focus: Option<String>,
+    /// (entry_id, model_id) whose reasoning levels are being probed after a
+    /// pick: ACP lists only carry levels for the probed model, so a fresh
+    /// pick asks the daemon for its own before the menu may close.
+    pub header_model_effort_probe: Option<(String, String)>,
+    /// Whether the targeted probe load was actually sent for the pending
+    /// pick (an in-flight prefetch landing first forces the retry).
+    pub header_model_effort_probe_sent: bool,
+    /// Epoch ms when the pending probe was created (poll timeout guard).
+    pub header_model_effort_probe_since_ms: u64,
     /// Most-recent header/panel model picks, (entry_id, model_id),
     /// newest first (max 5): shortcut section in the header menu.
     pub header_recents: Vec<(String, String)>,
@@ -134,18 +258,41 @@ pub struct AppState {
     header_prefs_path: Option<PathBuf>,
     pub header_model_edit: TextEdit,
     pub header_model_query: String,
+    /// Debounced search text: typed into the menu search field, it
+    /// becomes the applied query only after ~200 ms of poll time with no
+    /// further keystroke (header_effective_model_query in state/header.rs).
+    pub header_model_pending_query: Option<String>,
+    /// Poll-clock seconds (`last_poll_secs` basis) when the pending
+    /// query was last written by the search field's on_change.
+    pub header_model_pending_since_poll: f64,
+    /// Cached header-model projection (groups, rail, counts, flat rows,
+    /// pinned set) built once per content change instead of per call.
+    /// RefCell because the view path borrows `&AppState`: one projection
+    /// serves the whole frame. Keyed by a content stamp (HeaderProjectionKey).
+    pub header_projection:
+        std::cell::RefCell<Option<(u64, std::sync::Arc<header::HeaderProjection>)>>,
+    /// Version of the cached projection (timeline_version pattern),
+    /// bumped on every rebuild and mirrored here by mutating header calls.
+    pub header_projection_version: u64,
     /// Per-provider-entry allowlist of model ids shown in the header
     /// model menu. No record for an entry means all its live models
     /// show. Persisted to header-menu-models.json (native only).
     pub header_visible_models: HashMap<String, HashSet<String>>,
     header_models_path: Option<PathBuf>,
     header_models_prefs_loaded: bool,
+    /// Server prefs sync (GET/PUT /api/ui/model-prefs): the load is
+    /// requested once after the local files land; saves are gated on
+    /// `header_prefs_server_loaded` (load returned) so an early toggle
+    /// cannot clobber the server with a not-yet-synced local set.
+    header_prefs_server_requested: bool,
+    pub header_prefs_server_loaded: bool,
     pub right_panel_open: bool,
     pub right_panel_tab: usize,
     /// Side-slot width of the chat right panel (pt), as the user left it with
     /// the panel's left-edge grip (`chat::right_panel`). Kept unclamped here:
     /// `chat::panel_width` clamps it to the drag limits and to the room the
-    /// chat column can spare at the current window size.
+    /// chat column can spare at the current window size. Persisted to
+    /// rune-prefs.json when the drag ends (poll snapshot check).
     pub right_panel_width: f32,
     /// True while the panel grip is held: the chat row drops its layout spring
     /// for the duration, otherwise every frame of the drag would be sprung and
@@ -156,7 +303,8 @@ pub struct AppState {
     /// the 260pt threshold expanded at the exact dragged width
     /// (selected-bot card + bot rows + search field), 80..480 while
     /// dragging. Kept unclamped here; `rail::sidebar_width` clamps
-    /// and `rail::snap_sidebar_width` snaps on release. Session-only,
+    /// and `rail::snap_sidebar_width` snaps on release. Persisted to
+    /// rune-prefs.json when the drag ends (poll snapshot check),
     /// like the right panel width.
     pub sidebar_width: f32,
     /// True while the rail grip is held: the root row drops its layout
@@ -245,15 +393,34 @@ pub struct AppState {
     /// on the poll thread, read immutably by slot rendering.
     pub photo_cache: Option<rune::ImageCache>,
     pub photo_images: HashMap<String, (usize, rune::Image)>,
+    /// Decoded thumbnails for image attachments, keyed by attachment id
+    /// (the upload id that becomes `AttachmentDto::id`); filled at send
+    /// time from the draft source bytes. Misses (server-loaded history,
+    /// undecodable files) fall back to the name+size label in the row.
+    pub attachment_thumbs: HashMap<String, rune::Image>,
     pub appearance_saving: bool,
     pub appearance_error: Option<String>,
     pub appearance_saved_note: Option<String>,
-    // Settings screen (task-26, D16): theme/mobile/compaction prefs are
-    // session-local; avatar_motion_enabled below persists natively.
+    // Settings screen (task-26, D16): theme_pref and the rune_prefs
+    // behaviour switches persist natively to cursor_dir/rune-prefs.json
+    // (loaded once by ensure_rune_prefs_loaded in poll, the
+    // avatar-motion pattern; wasm keeps them in-session).
+    // avatar_motion_enabled below persists the same way.
     // Daemon/MCP/Vault data lands via the ClientEvent settings variants.
     pub theme_pref: ThemePref,
-    pub mobile_preview: bool,
-    pub show_compaction: bool,
+    pub rune_prefs: RunePrefs,
+    pub rune_prefs_loaded: bool,
+    rune_prefs_path: Option<PathBuf>,
+    rune_prefs_saved: Option<RunePrefsSnapshot>,
+    /// Left-nav section of the Settings screen (default Görünüm).
+    pub settings_section: SettingsSection,
+    /// Narrow (<600pt) nav drawer: the section list collapses behind
+    /// the header "Bölümler" toggle instead of the wide side column.
+    pub settings_nav_open: bool,
+    /// Settings search buffer + landed query (same edit/on_change
+    /// pattern as the bot search; Escape is not bound here).
+    pub settings_search_edit: TextEdit,
+    pub settings_search_query: String,
     /// Avatar motion on/off (Settings > Appearance). Default on; persisted
     /// natively to cursor_dir/avatar-motion-prefs.json (the header-prefs
     /// pattern; wasm keeps it in-session), so `false` survives restarts.
@@ -273,6 +440,10 @@ pub struct AppState {
     pub mcp_loading: bool,
     pub mcp_expanded: HashSet<String>,
     pub vault_name_edit: TextEdit,
+    /// Vault list name-search buffer + landed query (filters
+    /// vault_keys by key name / provider hint in settings/vault.rs).
+    pub vault_query_edit: TextEdit,
+    pub vault_query: String,
     pub vault_secret_edit: TextEdit,
     pub vault_secret_visible: bool,
     pub vault_keys: Vec<VaultKeyEntry>,
@@ -281,6 +452,19 @@ pub struct AppState {
     pub vault_saving: bool,
     pub vault_loading: bool,
     pub vault_delete_confirm: Option<String>,
+    /// Settings > İzinler: durable `allow always` grants of the bot the
+    /// list belongs to (`tool_policies_bot` is the bot the rows were
+    /// fetched for, so a stale response for another bot never lands).
+    pub tool_policies: Vec<ToolPolicyDto>,
+    pub tool_policies_bot: Option<String>,
+    pub tool_policies_loading: bool,
+    pub tool_policies_error: Option<String>,
+    /// Transient success/info line of the last revoke ("İzin geri alındı."
+    /// / "İzin zaten kaldırılmıştı.").
+    pub tool_policies_note: Option<String>,
+    /// Row key of the revoke request in flight (single-flight like the
+    /// vault delete confirm so double presses cannot duplicate the call).
+    pub tool_policies_revoking: Option<String>,
     /// Rail id whose provider vault-key delete awaits confirmation
     /// (two-step pattern from the Settings vault list).
     pub provider_vault_delete_confirm: Option<String>,
@@ -293,12 +477,55 @@ pub struct AppState {
     pub providers_loading: bool,
     pub providers_loaded: bool,
     pub providers_error: Option<String>,
+    /// Providers-screen search buffer + landed query (same edit/on_change
+    /// pattern as the per-card model search; Escape clears).
+    pub providers_query_edit: TextEdit,
+    pub providers_query: String,
+    /// Rail status chips (Tümü/Hazır/Adım bekliyor).
+    pub providers_status_filter: ProvidersStatusFilter,
+    /// Selected rail entry id; None until the user picks one, so the
+    /// render-time default rule (in-progress first, else first ready)
+    /// keeps applying across catalog refreshes.
+    pub providers_selected: Option<String>,
+    /// Install jobs whose live output tail is unfolded (default folded).
+    pub providers_install_output_open: HashSet<String>,
+    /// Rail whose sign-out awaits the two-step confirmation row.
+    pub provider_logout_confirm: Option<String>,
+    /// Rail whose CLI removal awaits the two-step confirmation block
+    /// (providers screen, same arm/confirm pattern as sign-out).
+    pub provider_uninstall_confirm: Option<String>,
+    /// Last reported per-turn token usage per bot (fed by
+    /// TurnCompleted.usage in state/events.rs): bots with no reported
+    /// turn have no entry, and the composer token chip stays hidden.
+    pub last_turn_usage: HashMap<String, LastTurnUsage>,
     pub provider_busy: HashMap<String, &'static str>,
     pub provider_errors: HashMap<String, String>,
     pub provider_test_results: HashMap<String, ProviderTestResponse>,
     pub provider_login_sessions: HashMap<String, ProviderLoginResponse>,
+    /// Last login user-code copied to the clipboard (its copy button
+    /// shows the check state while the same code is on screen).
+    pub copied_login_code: Option<String>,
+    /// Last sign-out outcome per rail (rendered under the Ready card's
+    /// action row until the next provider action clears it).
+    pub provider_logout_results: HashMap<String, ProviderLogoutResponse>,
+    /// In-flight background CLI installs per rail: created at request
+    /// time (session still empty), filled by progress events from the
+    /// worker's install-status poll, cleared on the terminal result.
+    pub provider_install_jobs: HashMap<String, ProviderInstallJobView>,
+    /// Last auto-poll stamp (poll seconds) per pending login session;
+    /// the poll tick re-requests Status when a session is ~4 s stale.
+    pub provider_login_poll_at: HashMap<String, f64>,
     pub provider_install_results: HashMap<String, ProviderInstallResponse>,
     pub provider_models: HashMap<String, Vec<ProviderModelInfo>>,
+    /// When each cached list was fetched (epoch ms): the prefetch refreshes
+    /// only the lists that are missing or older than the cache TTL.
+    pub provider_models_fetched_ms: HashMap<String, u64>,
+    /// On-disk model-list cache (native only); None on wasm and until the
+    /// first poll arms it.
+    model_cache_path: Option<PathBuf>,
+    model_cache_loaded: bool,
+    model_cache_last_write_ms: u64,
+    model_cache_dirty: bool,
     pub provider_models_open: HashSet<String>,
     pub provider_code_edit: TextEdit,
     pub provider_code_target: Option<String>,
@@ -342,12 +569,47 @@ pub struct AppState {
     pub bot_delete_inflight: bool,
     pub archived_delete_confirm: Option<String>,
     pub archived_error: Option<String>,
+    // Computer session (Faz C, state/computer.rs): the latest proto
+    // snapshot per bot (GET poll + ComputerSessionChanged envelopes),
+    // the decoded live frame per bot (RAM only, never persisted), its
+    // (seq, age_ms, width, height) meta, and the poll bookkeeping the
+    // tick gates on. A frame older than the 10 s contract window or a
+    // session that stops showing frames drops the image here, so the
+    // card can never draw a picture the server no longer backs.
+    pub computer_sessions: HashMap<String, ComputerSessionDto>,
+    pub computer_loading: HashSet<String>,
+    pub computer_stopping: HashSet<String>,
+    pub computer_action_error: HashMap<String, String>,
+    pub computer_pending_takeover: HashMap<String, ComputerTakeoverAction>,
+    pub computer_frames: HashMap<String, rune::Image>,
+    pub computer_frame_meta: HashMap<String, (u64, u64, u32, u32)>,
+    pub computer_frame_errors: HashMap<String, u32>,
+    /// Last 204 frame reason per bot (raw server token, mapped to
+    /// Turkish at render from `computer_labels`), so an endless
+    /// Waiting row can say why no frame arrives.
+    pub computer_driver_reason: HashMap<String, String>,
+    pub computer_frame_poll_stopped: HashSet<String>,
+    pub computer_last_session_poll: HashMap<String, f64>,
+    pub computer_last_frame_poll: HashMap<String, f64>,
+    /// Bots with a frame poll in flight (single-flight, the session
+    /// poll's `computer_loading` pattern): no new poll is produced
+    /// until the answer lands, so a slow server cannot build an
+    /// unbounded command tail at 2 polls a second.
+    pub computer_frame_in_flight: HashSet<String>,
+    computer_image_cache: Option<rune::ImageCache>,
 }
 
 fn clear_edit(e: &mut TextEdit) {
     e.text.clear();
     e.anchor = 0;
     e.focus = 0;
+}
+
+/// Stable row key of one listed grant: `(tool, pattern)`. The unit
+/// separator keeps a tool name and a matcher containing `|` apart; a NULL
+/// pattern (grant covers every candidate) maps to the empty tail.
+pub fn tool_policy_key(tool: &str, pattern: Option<&str>) -> String {
+    format!("{tool}\u{1f}{}", pattern.unwrap_or(""))
 }
 
 fn edit_with(text: &str) -> TextEdit {

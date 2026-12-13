@@ -2412,6 +2412,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "kumo-computer"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "kumo-proto",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "kumo-external"
 version = "0.1.0"
 dependencies = [
@@ -2471,6 +2481,8 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
+ "base64 0.23.1",
+ "image",
  "kumo-proto",
  "kumo-provider",
  "serde_json",

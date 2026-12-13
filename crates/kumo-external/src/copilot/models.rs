@@ -29,6 +29,14 @@ pub(super) fn with_auto_model(mut models: Vec<ProviderModelInfo>) -> Vec<Provide
     models
 }
 
+/// GitHub installation tokens (`ghs_...`) are refused by the Copilot API,
+/// so they must never enter the HTTP catalogue chain. This mirrors the
+/// `gh auth token` rejection on the provider login path: the same token
+/// shape is skipped here instead of being sent to CAPI for a 401/403.
+pub(super) fn is_ghs_installation_token(token: &str) -> bool {
+    token.trim().starts_with("ghs_")
+}
+
 const COPILOT_CAPI_MODELS_URL: &str = "https://api.githubcopilot.com/models";
 
 pub(crate) fn parse_copilot_capi_models(body: &Value) -> Vec<ProviderModelInfo> {
@@ -64,6 +72,13 @@ pub(crate) fn parse_copilot_capi_models(body: &Value) -> Vec<ProviderModelInfo> 
                 continue;
             }
         }
+        // Entitlement filter, mirroring what the SDK runtime's own
+        // `models.list` applies: a model the account may not pick is not
+        // offered. Only an explicit `false` drops the model; when the
+        // field is absent the catalogue keeps its previous behaviour.
+        if let Some(false) = item.get("model_picker_enabled").and_then(|v| v.as_bool()) {
+            continue;
+        }
         if !seen.insert(id.to_string()) {
             continue;
         }
@@ -84,19 +99,37 @@ pub(crate) fn parse_copilot_capi_models(body: &Value) -> Vec<ProviderModelInfo> 
             .unwrap_or(false);
 
         let mut supported_efforts = Vec::new();
-        if let Some(arr) = item
-            .pointer("/capabilities/supports/reasoning_effort")
-            .and_then(|v| v.as_array())
-        {
-            for val in arr {
-                let Some(raw) = val.as_str() else {
-                    continue;
-                };
+        // reasoning_effort arrives as a list, a scalar level, or a bare bool
+        // across catalogue generations; accept all three, plus the separate
+        // thinking flag the SDK path honours.
+        let mut reasoning_flag = false;
+        match item.pointer("/capabilities/supports/reasoning_effort") {
+            Some(Value::Array(arr)) => {
+                for val in arr {
+                    let Some(raw) = val.as_str() else {
+                        continue;
+                    };
+                    let normalized = raw.trim().to_ascii_lowercase();
+                    if !normalized.is_empty() && !supported_efforts.contains(&normalized) {
+                        supported_efforts.push(normalized);
+                    }
+                }
+            }
+            Some(Value::Bool(enabled)) => reasoning_flag = *enabled,
+            Some(Value::String(raw)) => {
                 let normalized = raw.trim().to_ascii_lowercase();
-                if !normalized.is_empty() && !supported_efforts.contains(&normalized) {
+                if !normalized.is_empty() {
                     supported_efforts.push(normalized);
                 }
             }
+            _ => {}
+        }
+        if item
+            .pointer("/capabilities/supports/thinking")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            reasoning_flag = true;
         }
 
         let default_effort = item
@@ -113,7 +146,8 @@ pub(crate) fn parse_copilot_capi_models(body: &Value) -> Vec<ProviderModelInfo> 
             .pointer("/capabilities/supports/toolCalls")
             .or_else(|| item.pointer("/capabilities/supports/tool_calls"))
             .and_then(|v| v.as_bool());
-        let supports_reasoning = !supported_efforts.is_empty() || default_effort.is_some();
+        let supports_reasoning =
+            reasoning_flag || !supported_efforts.is_empty() || default_effort.is_some();
 
         models.push(ProviderModelInfo {
             id: id.to_string(),
@@ -136,6 +170,18 @@ pub(crate) fn parse_copilot_capi_models(body: &Value) -> Vec<ProviderModelInfo> 
 pub(super) async fn fetch_copilot_capi_models(
     token: &str,
 ) -> ExternalResult<Vec<ProviderModelInfo>> {
+    // Defence in depth for the catalogue chain (the token resolver in
+    // `manager.rs` already skips these): an installation token would only
+    // earn a 401/403 from CAPI, which must not mask the SDK fallback.
+    if is_ghs_installation_token(token) {
+        return Err(ExternalError::ProcessFailed {
+            code: None,
+            message:
+                "Copilot CAPI /models skipped: ghs_ installation tokens are rejected by the Copilot API"
+                    .to_string(),
+        });
+    }
+
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(15))
         .build()

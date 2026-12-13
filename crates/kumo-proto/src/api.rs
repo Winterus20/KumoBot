@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -141,6 +143,35 @@ pub struct ClearChatResponse {
     pub bot_id: String,
     pub archived_messages: u32,
     pub flushed_memories: u32,
+}
+
+/// A persisted model reference: catalog entry id plus model id within it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ModelRef {
+    pub entry_id: String,
+    pub model_id: String,
+}
+
+/// UI-only model picker preferences persisted by the daemon
+/// (`GET|PUT /api/ui/model-prefs`), shared across UI surfaces instead of
+/// living in one client's local storage.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct UiModelPrefs {
+    /// Visible model ids per catalog entry id.
+    #[serde(default)]
+    pub visible: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub pinned: Vec<ModelRef>,
+    #[serde(default)]
+    pub recents: Vec<ModelRef>,
+    /// Chosen reasoning effort per model id.
+    #[serde(default)]
+    pub efforts: BTreeMap<String, String>,
+    /// User-added model ids per catalog entry id.
+    #[serde(default)]
+    pub custom: BTreeMap<String, Vec<String>>,
 }
 
 /// Outcome of permanently deleting a bot's archived messages.

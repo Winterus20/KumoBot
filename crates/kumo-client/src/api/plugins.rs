@@ -7,20 +7,14 @@ impl KumoApiClient {
             .await
     }
 
-    pub async fn reload_plugin(
-        &self,
-        plugin_id: &str,
-    ) -> Result<PluginSummary, ClientError> {
+    pub async fn reload_plugin(&self, plugin_id: &str) -> Result<PluginSummary, ClientError> {
         let path = format!("/api/plugins/{}/reload", encode_path_segment(plugin_id));
         let empty = empty_object();
         self.request(Method::POST, &path, Some(&empty), DEFAULT_TIMEOUT)
             .await
     }
 
-    pub async fn approve_plugin(
-        &self,
-        plugin_id: &str,
-    ) -> Result<PluginSummary, ClientError> {
+    pub async fn approve_plugin(&self, plugin_id: &str) -> Result<PluginSummary, ClientError> {
         let path = format!("/api/plugins/{}/approve", encode_path_segment(plugin_id));
         let empty = empty_object();
         self.request(Method::POST, &path, Some(&empty), DEFAULT_TIMEOUT)
@@ -38,10 +32,7 @@ impl KumoApiClient {
         payload: &UiActionRequest,
     ) -> Result<UiActionResponse, ClientError> {
         let body = json_body(payload)?;
-        let path = format!(
-            "/api/ui/panels/{}/action",
-            encode_path_segment(panel_id)
-        );
+        let path = format!("/api/ui/panels/{}/action", encode_path_segment(panel_id));
         self.request(Method::POST, &path, Some(&body), DEFAULT_TIMEOUT)
             .await
     }

@@ -4,4 +4,20 @@ import type { ApprovalRequest } from "./ApprovalRequest";
 /**
  * Idempotent response returned after resolving an approval gate.
  */
-export type DecideApprovalResponse = { approval: ApprovalRequest, idempotent_replay: boolean, };
+export type DecideApprovalResponse = { approval: ApprovalRequest, idempotent_replay: boolean, 
+/**
+ * True only when *this* call actually transitioned the request to
+ * `Approved` while carrying `always: true` **and** the server recorded
+ * the durable tool policy. An always request whose policy cannot be
+ * written comes back `false`: the approval stands as allow-once.
+ * Replays always report `false`, which is what stops "approve once, then
+ * re-decide always" from creating a durable grant.
+ */
+always: boolean, 
+/**
+ * True only when this decision actually wrote a durable tool policy.
+ * Always decisions on actions outside the durable-grant path (external
+ * agents, plugin permissions, computer actions, missing bot) report
+ * `false` and must be shown as allow-once, never as a standing rule.
+ */
+policy_recorded: boolean, };

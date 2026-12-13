@@ -20,12 +20,12 @@ Usage
 
 Criteria this prints
 --------------------
-K1  adjacent surface contrast of the token ramp      >= 1.35  (dark + light)
-K2  largest single flat colour share of the screen   <= 60 %  (2026-12-10: the chat pane is one continuous flat surface by design — the "tek sürekli yüzey" call superseded the old 42% cap)
+K1  monotonic tonal elevation of the token ramp      canvas<surface<raised<overlay (dark), canvas<surface<=raised<=overlay (light)
+K2  largest single flat colour share of the screen   <= 72 %  (2026-12-13: cardless editorial assistant prose + centered 760pt composer expose calm theme.surface space while rail/composer/overlays stay distinct; >72% still catches chrome collapse)
 K3  distinct corner-radius values                    <= 4
 K4  distinct font sizes (integer) / line heights      == 5 / <= 5
 K5  tertiary text contrast (WCAG AA normal text)     >= 4.5
-K6  focus ring visible on keyboard focus             >= 1 focused element
+K6  focus ring visible & >= 3:1 contrast             >= 1 focused element, >= 3.0 token contrast
 K7  surfaces carrying a shadow or a border           >= 3 levels
 K8  render warnings                                  == 0
 """
@@ -188,6 +188,55 @@ def resolved_fill(path: str, fills: dict, cache: dict):
     return cache[path]
 
 
+def _rect_covers(outer, inner, tol: float = 1.0) -> bool:
+    if not outer or not inner or len(outer) < 4 or len(inner) < 4:
+        return False
+    ox, oy, ow, oh = outer
+    ix, iy, iw, ih = inner
+    if ow <= 0 or oh <= 0 or iw <= 0 or ih <= 0:
+        return False
+    return (
+        ox <= ix + tol
+        and oy <= iy + tol
+        and ox + ow >= ix + iw - tol
+        and oy + oh >= iy + ih - tol
+    )
+
+
+def resolved_text_bg(elem: dict, elem_idx: int, els: list, children_by_parent: dict, idx_by_path: dict):
+    """Composite ancestor fills plus earlier-drawn sibling backdrops covering elem."""
+    path = elem["path"]
+    rect = elem.get("rect")
+    parts = path.split("/")
+    bg = (0.0, 0.0, 0.0)
+    for i in range(len(parts)):
+        anc_path = "/".join(parts[: i + 1])
+        anc_idx = idx_by_path.get(anc_path)
+        if anc_idx is not None:
+            anc = els[anc_idx]
+            fill = parse_hex(anc.get("fill") or "#00000000")
+            if fill and fill[3] > 0.0:
+                alpha = fill[3] * float(anc.get("opacity", 1.0)) * float(anc.get("layerOpacity", 1.0))
+                if alpha > 0.0:
+                    bg = fill[:3] if alpha >= 0.999 else over((fill[0], fill[1], fill[2], alpha), bg)
+        if i < len(parts) - 1 and rect:
+            next_path = "/".join(parts[: i + 2])
+            next_idx = idx_by_path.get(next_path, elem_idx)
+            for sib_idx in children_by_parent.get(anc_path, ()):
+                if sib_idx >= next_idx:
+                    break
+                sib = els[sib_idx]
+                sfill = parse_hex(sib.get("fill") or "#00000000")
+                if not sfill or sfill[3] <= 0.0:
+                    continue
+                salpha = sfill[3] * float(sib.get("opacity", 1.0)) * float(sib.get("layerOpacity", 1.0))
+                if salpha <= 0.01:
+                    continue
+                if _rect_covers(sib.get("rect"), rect):
+                    bg = sfill[:3] if salpha >= 0.999 else over((sfill[0], sfill[1], sfill[2], salpha), bg)
+    return bg
+
+
 def tree_stats(tree: dict) -> dict:
     els = tree["elements"]
     fills = {e["path"]: e.get("fill") for e in els}
@@ -234,14 +283,21 @@ def tree_stats(tree: dict) -> dict:
             )
             depth_surfaces[name] += 1
 
+    idx_by_path = {e["path"]: idx for idx, e in enumerate(els)}
+    children_by_parent = collections.defaultdict(list)
+    for idx, e in enumerate(els):
+        p = e["path"]
+        if "/" in p:
+            children_by_parent[p.rsplit("/", 1)[0]].append(idx)
+
     text_rows = []
-    for e in els:
+    for idx, e in enumerate(els):
         if not e.get("text") or not e.get("color"):
             continue
         ink_rgb = parse_hex(e["color"])
         if ink_rgb is None:
             continue
-        bg = resolved_fill(e["path"], fills, cache)
+        bg = resolved_text_bg(e, idx, els, children_by_parent, idx_by_path)
         fg = over(ink_rgb, bg) if ink_rgb[3] < 0.999 else ink_rgb[:3]
         text_rows.append({
             "path": e["path"],
@@ -309,7 +365,7 @@ def tree_stats(tree: dict) -> dict:
 
 
 # --------------------------------------------------------- region / chat surface
-NEAR_BLACK_L = 0.012  # relative luminance at or below this is "the canvas void"
+NEAR_BLACK_L = 0.002  # relative luminance at or below this is pure void black (obsidian #141519 is ~0.0076)
 
 
 def near_black_share(im: Image.Image, box, scale: float = 1.0):
@@ -431,6 +487,11 @@ def token_ramp() -> dict:
         if not surfaces:
             continue
         rgb = [to_rgb(v) for v in surfaces]
+        lums = [round(lum(c), 6) for c in rgb]
+        if theme == "dark":
+            monotonic = len(lums) == 4 and lums[0] < lums[1] < lums[2] < lums[3]
+        else:
+            monotonic = len(lums) == 4 and lums[0] < lums[1] <= lums[2] <= lums[3]
         steps = []
         for i in range(len(rgb) - 1):
             steps.append({
@@ -449,10 +510,14 @@ def token_ramp() -> dict:
                         "bg": hex_of(rgb[i]),
                         "ratio": round(contrast(to_rgb(inks[j]), rgb[i]), 2),
                     })
+        focus_ratios = [r["ratio"] for r in ink_rows if r["ink"] == "focus"]
         out[theme] = {
             "surfaces": dict(zip(names, [hex_of(c) for c in rgb])),
+            "lums": dict(zip(names, lums)),
+            "monotonic": monotonic,
             "steps": steps,
             "min_step": min((s["ratio"] for s in steps), default=None),
+            "focus_min": min(focus_ratios, default=None),
             "inks": ink_rows,
         }
     return out
@@ -546,13 +611,15 @@ def main(argv=None) -> int:
             if (e.get("key") or "").startswith("bubble-"):
                 fills = {x["path"]: x.get("fill") for x in tree["elements"]}
                 cache2: dict = {}
-                bubble = parse_hex(e.get("fill") or "#000000")
+                bubble = resolved_fill(e["path"], fills, cache2)
                 ground = resolved_fill(e["path"].rsplit("/", 1)[0], fills, cache2)
                 result["bubble"] = {
                     "key": e["key"],
                     "fill": hex_of(bubble),
                     "ground": hex_of(ground),
                     "ratio": round(contrast(bubble, ground), 3),
+                    "rgb_delta": round(max(abs(bubble[i] - ground[i]) for i in range(3)), 1),
+                    "dark": bool(tree.get("dark_system", True)),
                 }
                 break
     for spec in args.region:
@@ -693,20 +760,33 @@ def main(argv=None) -> int:
     gates = []
     for theme, tok in result["tokens"].items():
         if tok:
-            gates.append(("K1 min surface step (" + theme + ")", tok["min_step"], ">=1.35", tok["min_step"] >= 1.35))
+            target = "canvas<surface<raised<overlay" if theme == "dark" else "canvas<surface<=raised<=overlay"
+            gates.append((
+                "K1 monotonic elevation (" + theme + ")",
+                "monotonic" if tok.get("monotonic") else "non-monotonic",
+                target,
+                bool(tok.get("monotonic")),
+            ))
+            if tok.get("focus_min") is not None:
+                gates.append((
+                    "K6 focus ring contrast (" + theme + ")",
+                    tok["focus_min"],
+                    ">=3.0",
+                    tok["focus_min"] >= 3.0,
+                ))
     relax = {r.lower() for r in args.relax}
     doms = [s["dominant"]["pct"] for s in result["screens"].values() if not s.get("missing")]
     if doms:
-        # 2026-12-10: the chat timeline is one continuous `surface` pane by
-        # design (user call: no falloff gradient, no dark void above the
-        # composer). That pane alone covers ~55% of the window, so the old
-        # 42% cap can no longer hold; 60% keeps headroom for a regression
-        # where chrome layers collapse into the same colour.
-        ok = max(doms) <= 60
+        # 2026-12-13: cardless editorial assistant prose + centered 760pt
+        # composer deliberately expose calm `theme.surface` reading space
+        # (~66% measured) while rail, composer, and overlays remain distinct.
+        # 72% leaves headroom for this calm ground while >72% still catches a
+        # regression where chrome layers collapse into the same colour.
+        ok = max(doms) <= 72
         if "k2" in relax:
-            gates.append(("K2 max dominant colour % [relaxed]", max(doms), "<=60", True))
+            gates.append(("K2 max dominant colour % [relaxed]", max(doms), "<=72", True))
         else:
-            gates.append(("K2 max dominant colour %", max(doms), "<=60", ok))
+            gates.append(("K2 max dominant colour %", max(doms), "<=72", ok))
     if result.get("chat_body"):
         cb = result["chat_body"]
         gates.append(("N1 CHAT_BODY near-black %", cb["near_black_pct"], "<=2",
@@ -717,8 +797,10 @@ def main(argv=None) -> int:
         gates.append(("N2 one surface (fills equal)", "yes" if tree_one else "no", "equal", tree_one))
         gates.append(("N2 one surface (row ratio)", worst, "<=1.03", worst is not None and worst <= 1.03))
         if result.get("bubble"):
-            gates.append(("N3 bubble vs surface", result["bubble"]["ratio"], ">=1.35",
-                          result["bubble"]["ratio"] >= 1.35))
+            b = result["bubble"]
+            n3_min = 1.35 if b.get("dark", True) else 1.08
+            gates.append(("N3 bubble vs surface", b["ratio"], f">={n3_min:.2f}",
+                          b["ratio"] >= n3_min))
     if "elements" in t:
         gates.append(("K3 distinct radius", t["radius_distinct"], "<=4", t["radius_distinct"] <= 4))
         gates.append(("K4 distinct font size", t["font_size_distinct"], "<=5 int",

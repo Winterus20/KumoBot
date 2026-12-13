@@ -28,8 +28,11 @@ impl AppState {
         self.appearance_body_id = profile.appearance.body_id.clone();
         self.appearance_hue = profile.appearance.hue;
         self.appearance_mood = profile.appearance.mood.clone();
-        self.appearance_image_edit.text =
-            profile.appearance.image_data_url.clone().unwrap_or_default();
+        self.appearance_image_edit.text = profile
+            .appearance
+            .image_data_url
+            .clone()
+            .unwrap_or_default();
         let end = self.appearance_image_edit.text.len();
         self.appearance_image_edit.anchor = end;
         self.appearance_image_edit.focus = end;
@@ -203,8 +206,14 @@ impl AppState {
     /// Avatar photo picked through the file dialog: read bytes, process
     /// into the bounded data URL, store it in the draft and commit now.
     pub fn set_appearance_photo_handles(&mut self, handles: &[FileHandle]) {
-        let Some(handle) = handles.first() else { return };
-        if handle.size().map(|s| s > crate::avatar::photo::MAX_PICK_BYTES as u64).unwrap_or(false) {
+        let Some(handle) = handles.first() else {
+            return;
+        };
+        if handle
+            .size()
+            .map(|s| s > crate::avatar::photo::MAX_PICK_BYTES as u64)
+            .unwrap_or(false)
+        {
             self.appearance_error = Some("Fotoğraf çok büyük (en fazla 32 MiB).".to_string());
             self.appearance_saved_note = None;
             return;

@@ -160,7 +160,10 @@ mod tests {
 
     #[test]
     fn normalize_trims_and_strips_trailing_slashes() {
-        assert_eq!(normalize_base_url("  http://127.0.0.1:8787// "), "http://127.0.0.1:8787");
+        assert_eq!(
+            normalize_base_url("  http://127.0.0.1:8787// "),
+            "http://127.0.0.1:8787"
+        );
         assert_eq!(normalize_base_url("http://a"), "http://a");
         assert_eq!(normalize_base_url(""), "");
         assert_eq!(normalize_base_url("   "), "");
@@ -170,7 +173,10 @@ mod tests {
     #[test]
     fn resolve_empty_uses_local_daemon_default() {
         assert_eq!(resolve_base_url(""), DEFAULT_LOCAL_BASE_URL);
-        assert_eq!(resolve_base_url(" https://tunnel.example.ts.net/ "), "https://tunnel.example.ts.net");
+        assert_eq!(
+            resolve_base_url(" https://tunnel.example.ts.net/ "),
+            "https://tunnel.example.ts.net"
+        );
     }
 
     #[test]
@@ -195,14 +201,8 @@ mod tests {
 
     #[test]
     fn ws_url_empty_base_targets_local_daemon_and_clamps_cursor() {
-        assert_eq!(
-            build_ws_url("", 5),
-            "ws://127.0.0.1:8787/ws?resume_from=5"
-        );
-        assert_eq!(
-            build_ws_url("http://h:1", -9),
-            "ws://h:1/ws?resume_from=0"
-        );
+        assert_eq!(build_ws_url("", 5), "ws://127.0.0.1:8787/ws?resume_from=5");
+        assert_eq!(build_ws_url("http://h:1", -9), "ws://h:1/ws?resume_from=0");
     }
 
     #[test]
@@ -226,7 +226,10 @@ mod tests {
         let settings = ConnectionSettings::default();
         let json = serde_json::to_string(&settings).unwrap();
         assert!(json.contains("\"activeProfileId\":\"local\""), "{json}");
-        assert!(json.contains("\"baseUrl\":\"https://kumo.example.ts.net\""), "{json}");
+        assert!(
+            json.contains("\"baseUrl\":\"https://kumo.example.ts.net\""),
+            "{json}"
+        );
         let decoded: ConnectionSettings = serde_json::from_str(&json).unwrap();
         assert_eq!(decoded, settings);
     }

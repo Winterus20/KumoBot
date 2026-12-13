@@ -12,4 +12,9 @@ rail_id: string,
 /**
  * Install a missing CLI or update the installed one (default: install).
  */
-action: ProviderInstallAction, };
+action: ProviderInstallAction, 
+/**
+ * Start the install as a background job and return immediately with a
+ * session id to poll via `POST /api/providers/install/status`.
+ */
+background: boolean, };

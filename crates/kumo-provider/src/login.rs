@@ -11,6 +11,7 @@ use kumo_proto::{
     ProviderSetupStep, SetVaultKeyRequest,
 };
 use serde_json::Value;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::Mutex;
 use uuid::Uuid;
@@ -23,25 +24,31 @@ use super::resolve_cli_binary;
 
 const SESSION_TTL: Duration = Duration::from_secs(15 * 60);
 const READ_IDLE_FAIL: Duration = Duration::from_secs(90);
+/// How long a submitted authorization code may take to answer. The token
+/// exchange itself needs under a second; this only covers a slow network.
+const SUBMIT_WAIT: Duration = Duration::from_secs(20);
 
 mod copilot;
+mod logout;
 mod prompts;
 mod session;
+
+pub use logout::sign_out_provider;
 #[cfg(test)]
 mod tests;
 
-use copilot::{
-    copilot_completed, copilot_oauth_client_id, gh_auth_token, poll_copilot_device_flow,
-    validate_copilot_token, COPILOT_DEVICE_CODE_URL,
-};
 #[cfg(test)]
 use copilot::{
     classify_copilot_token_poll, CopilotPoll, COPILOT_DEFAULT_OAUTH_CLIENT_ID,
     COPILOT_OAUTH_CLIENT_ID_ENV,
 };
-use prompts::{read_antigravity_prompts, read_opencode_prompts};
+use copilot::{
+    copilot_completed, copilot_oauth_client_id, gh_auth_token, poll_copilot_device_flow,
+    validate_copilot_token, COPILOT_DEVICE_CODE_URL,
+};
 #[cfg(test)]
-use prompts::{extract_url, parse_opencode_device_line, strip_ansi};
+use prompts::{antigravity_error_line, extract_url, parse_opencode_device_line, strip_ansi};
+use prompts::{read_antigravity_prompts, read_opencode_prompts};
 use session::LoginSession;
 
 /// Rails the login endpoint may manage. Everything else must use Vault/manual steps.
@@ -489,17 +496,16 @@ impl ProviderLoginManager {
             };
         };
 
-        // `agy --print` writes the Google OAuth prompt to stderr. A *piped*
-        // stdin makes this CLI exit immediately with a short "sign in" error
-        // (verified against agy 1.5.x); `/dev/null` stdin shows the URL and
-        // waits ~60s for the browser OAuth to complete. Paste-via-stdin is
-        // therefore unavailable without a PTY — the UI must open the URL and
-        // we poll `agy usage` until signed in.
+        // The CLI's own paste flow: `agy login --no-browser` prints the Google
+        // consent URL and then reads the authorization code (or the whole
+        // callback URL) from stdin, which is exactly what a daemon can drive.
+        // `agy --print hi` cannot: it hands the browser the redirect and has
+        // no code to give back, so a sign-in started that way never finished
+        // (and stdin=/dev/null only ever produced the paste prompt).
         let mut child = match Command::new(&binary)
-            .arg("--print")
-            .arg("hi")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
+            .args(["login", "--no-browser"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .spawn()
@@ -514,11 +520,13 @@ impl ProviderLoginManager {
                     user_code: None,
                     setup_step: ProviderSetupStep::PasteOAuthCode,
                     detail: None,
-                    error: Some(format!("failed to start agy login probe: {err}")),
+                    error: Some(format!("failed to start agy login: {err}")),
                 };
             }
         };
 
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
         let stderr = child.stderr.take();
         let session_id = Uuid::new_v4().to_string();
 
@@ -530,11 +538,8 @@ impl ProviderLoginManager {
             device_code: None,
             started_at: Instant::now(),
             child: Some(child),
-            agy_stdin: None,
-            detail: Some(
-                "Open the Google URL to finish sign-in. This CLI rejects piped stdin, so code paste is unavailable — complete the browser flow, then wait for Ready."
-                    .to_string(),
-            ),
+            agy_stdin: stdin,
+            detail: Some("Waiting for the Google authorization code for the URL above".to_string()),
             error: None,
         };
 
@@ -543,15 +548,15 @@ impl ProviderLoginManager {
             guard.insert(session_id.clone(), session);
         }
 
-        if let Some(err) = stderr {
+        if let (Some(out), Some(err)) = (stdout, stderr) {
             let mgr_sessions = Arc::clone(&self.sessions);
             let sid = session_id.clone();
             tokio::spawn(async move {
-                read_antigravity_prompts(mgr_sessions, sid, err).await;
+                read_antigravity_prompts(mgr_sessions, sid, out, err).await;
             });
         }
 
-        // Give the stderr reader a beat to catch the OAuth URL before the first
+        // Give the reader a beat to catch the OAuth URL before the first
         // status snapshot the UI sees.
         tokio::time::sleep(Duration::from_millis(400)).await;
         self.status("acp_antigravity", Some(session_id)).await
@@ -598,7 +603,9 @@ impl ProviderLoginManager {
             };
         }
 
-        session.refresh_completion().await;
+        // A user-visible status request may pay for the provider's own
+        // status probe; the background poll ticks do not.
+        session.refresh_completion(true).await;
 
         ProviderLoginResponse {
             ok: session.phase != ProviderLoginPhase::Failed,
@@ -683,23 +690,74 @@ impl ProviderLoginManager {
             };
         }
 
-        let _ = code;
-        // Honest limitation: `agy` aborts when stdin is a pipe, so the daemon
-        // starts login with stdin=/dev/null and cannot feed a pasted code
-        // without a PTY. The browser OAuth URL + `agy usage` poll is the path.
-        ProviderLoginResponse {
-            ok: false,
-            session_id: Some(session_id),
-            phase: ProviderLoginPhase::Pending,
-            authorization_url: session.authorization_url.clone(),
-            user_code: None,
-            setup_step: ProviderSetupStep::PasteOAuthCode,
-            detail: session.detail.clone(),
-            error: Some(
-                "Antigravity rejects piped stdin for code paste. Open the authorization URL in a browser; this session polls until `agy usage` succeeds."
-                    .to_string(),
-            ),
+        // `agy login --no-browser` reads exactly one line from stdin: the
+        // authorization code, or the whole callback URL (the CLI accepts
+        // either). Hand it over and close the pipe so the CLI stops waiting.
+        let Some(mut stdin) = session.agy_stdin.take() else {
+            let authorization_url = session.authorization_url.clone();
+            let detail = session.detail.clone();
+            return ProviderLoginResponse {
+                ok: false,
+                session_id: Some(session_id),
+                phase: ProviderLoginPhase::Pending,
+                authorization_url,
+                user_code: None,
+                setup_step: ProviderSetupStep::PasteOAuthCode,
+                detail,
+                error: Some(
+                    "The agy sign-in process is no longer waiting for a code; start sign-in again to get a fresh URL."
+                        .to_string(),
+                ),
+            };
+        };
+        if let Err(err) = stdin.write_all(format!("{code}\n").as_bytes()).await {
+            return ProviderLoginResponse {
+                ok: false,
+                session_id: Some(session_id),
+                phase: ProviderLoginPhase::Failed,
+                authorization_url: None,
+                user_code: None,
+                setup_step: ProviderSetupStep::PasteOAuthCode,
+                detail: None,
+                error: Some(format!("Could not hand the code to agy: {err}")),
+            };
         }
+        let _ = stdin.flush().await;
+        drop(stdin);
+        drop(guard);
+
+        // The token exchange answers in well under a second (measured 0.7 s
+        // for a rejected code), so wait for it here: the UI then shows the
+        // real verdict — signed in, or the CLI's own `Error: ...` line —
+        // instead of a spinner that resolves on the next poll tick.
+        let deadline = Instant::now() + SUBMIT_WAIT;
+        loop {
+            {
+                let mut guard = self.sessions.lock().await;
+                let Some(session) = guard.get_mut(&session_id) else {
+                    return ProviderLoginResponse {
+                        ok: false,
+                        session_id: Some(session_id),
+                        phase: ProviderLoginPhase::Failed,
+                        authorization_url: None,
+                        user_code: None,
+                        setup_step: ProviderSetupStep::PasteOAuthCode,
+                        detail: None,
+                        error: Some("login session not found or expired".to_string()),
+                    };
+                };
+                session.refresh_completion(false).await;
+                if session.phase != ProviderLoginPhase::Pending {
+                    break;
+                }
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+
+        self.status(rail_id, Some(session_id)).await
     }
 
     async fn cancel(&self, session_id: Option<String>) -> ProviderLoginResponse {

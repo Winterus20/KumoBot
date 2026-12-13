@@ -15,7 +15,15 @@ fn gorunum_body_picker_builds() {
 #[test]
 fn gorunum_preview_builds_for_preview_states() {
     let theme = test_theme();
-    for value in [None, Some(AvatarState::Idle), Some(AvatarState::Thinking), Some(AvatarState::Working), Some(AvatarState::Waiting), Some(AvatarState::Blocked), Some(AvatarState::Done)] {
+    for value in [
+        None,
+        Some(AvatarState::Idle),
+        Some(AvatarState::Thinking),
+        Some(AvatarState::Working),
+        Some(AvatarState::Waiting),
+        Some(AvatarState::Blocked),
+        Some(AvatarState::Done),
+    ] {
         let mut s = AppState::new();
         s.appearance_preview_state = value;
         s.last_poll_secs = 12.5;
@@ -30,22 +38,66 @@ fn gorunum_preview_builds_for_preview_states() {
 
 #[test]
 fn gorunum_preview_pose_deterministic() {
-    let a = preview_pose("bot-1", "cloud", AvatarState::Thinking, AvatarMood::Neutral, 3.0, false, None);
-    let b = preview_pose("bot-1", "cloud", AvatarState::Thinking, AvatarMood::Neutral, 3.0, false, None);
+    let a = preview_pose(
+        "bot-1",
+        "cloud",
+        AvatarState::Thinking,
+        AvatarMood::Neutral,
+        3.0,
+        false,
+        None,
+    );
+    let b = preview_pose(
+        "bot-1",
+        "cloud",
+        AvatarState::Thinking,
+        AvatarMood::Neutral,
+        3.0,
+        false,
+        None,
+    );
     assert_eq!(a, b);
     assert_eq!(a.dots, 1.0);
     assert_ne!(preview_seed("bot-1", "cloud"), preview_seed("bot-1", "cat"));
-    assert_ne!(preview_seed("bot-1", "cloud"), preview_seed("bot-2", "cloud"));
+    assert_ne!(
+        preview_seed("bot-1", "cloud"),
+        preview_seed("bot-2", "cloud")
+    );
 }
 
 /// Chip gaze weight is honoured: a half-weight sprung gaze (live follow
 /// mid-flight) blends halfway instead of snapping to the full look.
 #[test]
 fn gorunum_preview_pose_honours_gaze_weight() {
-    let full = preview_pose("bot-1", "cloud", AvatarState::Idle, AvatarMood::Neutral, 3.0, false, Some((1.0, 0.0, 1.0)));
-    let half = preview_pose("bot-1", "cloud", AvatarState::Idle, AvatarMood::Neutral, 3.0, false, Some((1.0, 0.0, 0.5)));
-    assert!((full.gaze_x - 0.85).abs() < 1e-6, "full weight reaches look share: {}", full.gaze_x);
-    assert!(half.gaze_x < full.gaze_x - 0.1, "half weight lags: {} vs {}", half.gaze_x, full.gaze_x);
+    let full = preview_pose(
+        "bot-1",
+        "cloud",
+        AvatarState::Idle,
+        AvatarMood::Neutral,
+        3.0,
+        false,
+        Some((1.0, 0.0, 1.0)),
+    );
+    let half = preview_pose(
+        "bot-1",
+        "cloud",
+        AvatarState::Idle,
+        AvatarMood::Neutral,
+        3.0,
+        false,
+        Some((1.0, 0.0, 0.5)),
+    );
+    assert!(
+        (full.gaze_x - 0.85).abs() < 1e-6,
+        "full weight reaches look share: {}",
+        full.gaze_x
+    );
+    assert!(
+        half.gaze_x < full.gaze_x - 0.1,
+        "half weight lags: {} vs {}",
+        half.gaze_x,
+        full.gaze_x
+    );
 }
 
 #[test]
@@ -55,7 +107,14 @@ fn gorunum_preview_state_chips_set_field() {
     assert_eq!(PREVIEW_STATE_CHIPS[0].1, None);
     let pinned: Vec<AvatarState> = PREVIEW_STATE_CHIPS.iter().filter_map(|(_, v)| *v).collect();
     assert_eq!(pinned.len(), 6);
-    for st in [AvatarState::Idle, AvatarState::Thinking, AvatarState::Working, AvatarState::Waiting, AvatarState::Blocked, AvatarState::Done] {
+    for st in [
+        AvatarState::Idle,
+        AvatarState::Thinking,
+        AvatarState::Working,
+        AvatarState::Waiting,
+        AvatarState::Blocked,
+        AvatarState::Done,
+    ] {
         assert!(pinned.contains(&st), "çip alanı {st:?} durumunu kapsamalı");
     }
     // Çip on_press yolu alanı yazar (kaydetmez); burada alan geçişi kilitlenir.
@@ -95,6 +154,9 @@ fn gorunum_shuffle_pick_stays_in_whitelist() {
         let pick = shuffle_pick("bot-x", i as f64 / 7.0);
         assert!(pick.body_id.is_empty() || APPEARANCE_BODY_IDS.contains(&pick.body_id.as_str()));
         assert!(pick.hue.is_none() || APPEARANCE_HUE_PRESETS.contains(&pick.hue.unwrap()));
-        assert!(matches!(pick.mood.as_deref(), Some("neutral") | Some("happy")));
+        assert!(matches!(
+            pick.mood.as_deref(),
+            Some("neutral") | Some("happy")
+        ));
     }
 }

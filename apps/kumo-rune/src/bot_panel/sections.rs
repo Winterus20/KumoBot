@@ -76,7 +76,10 @@ pub(super) fn plugins_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             &format!("bot-plugin-{}", plugin.id),
             &plugin.name,
             &plugin.id,
-            SwitchRowState { checked: enabled, disabled: false },
+            SwitchRowState {
+                checked: enabled,
+                disabled: false,
+            },
             kit,
             theme,
             move |st: &mut AppState| {
@@ -129,8 +132,7 @@ pub(super) fn delegation_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El
                         .build(kit),
                 )
                 .child(
-                    el()
-                        .key("bot-delegation-value")
+                    el().key("bot-delegation-value")
                         .grow(1.0)
                         .center()
                         .child(text(format!("{depth}")).font(ts::TITLE).color(theme.text)),
@@ -171,7 +173,13 @@ pub(super) fn danger_section(s: &AppState, kit: &Kit, theme: &UiTheme, profile: 
         .key("bot-danger")
         .w_full()
         .gap(10.0)
-        .child(text("Tehlikeli bölge").font(ts::TITLE).color(theme.danger));
+        .child(text("Tehlikeli bölge").font(ts::TITLE).color(theme.danger))
+        .child(
+            text("Bu bölüm geri alınamaz işlemler içerir; onay adımları sizi durdurur.")
+                .font(ts::LABEL)
+                .color(theme.text_secondary)
+                .wrap(),
+        );
     if let Some(err) = error_line(s, "delete", theme) {
         out = out.child(err);
     }

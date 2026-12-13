@@ -5,7 +5,7 @@ use kumo_security::Vault;
 
 use super::{
     fetch_bearer_text, get_f64, get_str, probe_result, remaining_from_used_pct, vault_key,
-    FetchOutcome, OPENCODE_GO_USAGE_URL, QuotaProbeResult, RAIL_OPENCODE,
+    FetchOutcome, QuotaProbeResult, OPENCODE_GO_USAGE_URL, RAIL_OPENCODE,
 };
 
 // OpenCode Go probe and parser.

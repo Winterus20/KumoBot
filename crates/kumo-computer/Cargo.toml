@@ -1,0 +1,14 @@
+[package]
+name = "kumo-computer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Computer-use VM supervisor surface for KumoBot (Phase D)"
+
+[dependencies]
+kumo-proto = { workspace = true }
+async-trait = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }

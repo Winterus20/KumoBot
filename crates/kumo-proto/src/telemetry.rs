@@ -67,6 +67,26 @@ pub struct ProviderUsageSummary {
     pub observed_at: Option<String>,
 }
 
+/// Token usage of a single completed turn, carried by `EventKind::TurnCompleted`.
+///
+/// Buckets mirror the normalized accounting the daemon records for the turn:
+/// `uncached_input` excludes both cache axes. `cache_read`/`cache_write` are
+/// measured counts reported by the accounting layer; when the provider
+/// exposed no cache axis the layer reports a measured zero, so the wire
+/// value cannot distinguish "unreported" from "zero" (the `Option` only
+/// guards against a layer that has no bucket at all). `estimated` is `true`
+/// when at least one call of the turn was derived locally because the
+/// provider reported no usage.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct TurnUsageDto {
+    pub uncached_input: u64,
+    pub cache_read: Option<u64>,
+    pub cache_write: Option<u64>,
+    pub output: u64,
+    pub estimated: bool,
+}
+
 /// Aggregated token usage and runtime telemetry exposed by `kumod`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[ts(export)]

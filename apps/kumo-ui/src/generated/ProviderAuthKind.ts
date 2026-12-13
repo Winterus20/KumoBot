@@ -3,4 +3,4 @@
 /**
  * Authentication mechanism expected by a provider catalog entry.
  */
-export type ProviderAuthKind = "api_key" | "acp_cli" | "copilot_sdk" | "none";
+export type ProviderAuthKind = "api_key" | "acp_cli" | "copilot_sdk" | "codex_app_server" | "none";

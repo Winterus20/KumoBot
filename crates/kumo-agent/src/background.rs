@@ -1,12 +1,12 @@
 //! History pruning, background shell jobs (exec/background/job/probe), and
 //! background-job system updates.
 
-use std::path::PathBuf;
-use std::time::Duration;
-use chrono::Utc;
-use super::{AgentLoop, AgentResult, TurnContext};
 use super::support::json_tool_result;
 use super::tools;
+use super::{AgentLoop, AgentResult, TurnContext};
+use chrono::Utc;
+use std::path::PathBuf;
+use std::time::Duration;
 
 impl AgentLoop {
     /// Deletes background-job rows and journal steps older than `retention`.

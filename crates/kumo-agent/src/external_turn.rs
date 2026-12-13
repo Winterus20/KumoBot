@@ -1,21 +1,25 @@
 //! External-agent (ACP/Copilot) turns and their terminal persistence.
 
-use serde_json::json;
-use chrono::Utc;
-use kumo_proto::{EventKind, HookDecision, HookPoint, MessageRole, ProviderKind, ToolCallDto};
-use tokio::sync::mpsc;
-use kumo_external::ExternalAgentEvent;
-use kumo_provider::ProviderError;
-use kumo_store::{NewMessage, QuotaObservation, QuotaView, UsageRecord};
+use super::reroute::rail_target_for_bot;
+use super::support::{estimate_tokens, turn_usage_json};
+use super::turn_loop::turn_completed_usage;
 use super::usage_meter::{MeterSource, TurnUsage};
 use super::{AgentError, AgentLoop, AgentResult, TurnContext};
-use super::reroute::rail_target_for_bot;
-use super::support::{turn_usage_json, estimate_tokens};
+use chrono::Utc;
+use kumo_external::ExternalAgentEvent;
+use kumo_proto::{
+    is_model_surface_tool_allowed, BotProfile, ComputerMode, EventKind, HookDecision, HookPoint,
+    MessageRole, ProviderKind, ToolCallDto,
+};
+use kumo_provider::ProviderError;
+use kumo_store::{NewMessage, QuotaObservation, QuotaView, UsageRecord};
+use serde_json::json;
+use tokio::sync::mpsc;
 
 impl AgentLoop {
     pub(crate) async fn execute_external_turn(
         &self,
-        ctx: TurnContext,
+        mut ctx: TurnContext,
         initial_user_text: &str,
     ) -> AgentResult<String> {
         if ctx.cancel.is_cancelled() {
@@ -54,7 +58,10 @@ impl AgentLoop {
                     MessageRole::Tool => "Tool",
                 };
                 let snippet: String = m.content_text.chars().take(600).collect();
-                let snippet = format!("{snippet}{}", kumo_memory::attachment_manifest(&m.attachments));
+                let snippet = format!(
+                    "{snippet}{}",
+                    kumo_memory::attachment_manifest(&m.attachments)
+                );
                 if !snippet.trim().is_empty() {
                     lines.push(format!("{role}: {snippet}"));
                 }
@@ -84,6 +91,12 @@ impl AgentLoop {
         // append at the tail, exactly like the native path does with message tails (the
         // previous turn's usage meter is what the agent sees here, so it stays one turn
         // behind and never accumulates).
+        // The computer block is refreshed from the turn-start profile snapshot
+        // before draining, so it rides the same tail (ahead of the usage
+        // meter); `Off` queues nothing and the prompt stays unchanged.
+        self.ensure_computer_bootstrapped(&ctx.bot_id, &mut ctx.bot)
+            .await;
+        self.push_computer_status_for(&ctx.bot_id, &ctx.bot);
         let queued_updates = self.drain_system_updates(&ctx.bot_id);
         let effective_prompt = if queued_updates.is_empty() {
             effective_prompt
@@ -91,12 +104,37 @@ impl AgentLoop {
             format!("{effective_prompt}\n\n{}", queued_updates.join("\n"))
         };
 
+        struct ExternalTurnGuard {
+            bot_id: String,
+            active: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+        }
+        impl Drop for ExternalTurnGuard {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.active.lock() {
+                    if let Some(count) = guard.get_mut(&self.bot_id) {
+                        if *count <= 1 {
+                            guard.remove(&self.bot_id);
+                        } else {
+                            *count -= 1;
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(mut guard) = self.inner.active_external_turns.lock() {
+            *guard.entry(ctx.bot_id.clone()).or_insert(0) += 1;
+        }
+        let _external_turn_guard = ExternalTurnGuard {
+            bot_id: ctx.bot_id.clone(),
+            active: std::sync::Arc::clone(&self.inner.active_external_turns),
+        };
+
         let (ext_tx, mut ext_rx) = mpsc::channel::<ExternalAgentEvent>(64);
         let bot_clone = ctx.bot.clone();
         let sid_clone = ctx.bot_id.clone();
         let mgr_for_task = mgr.clone();
         let prompt_for_task = effective_prompt.clone();
-        let ext_task = tokio::spawn(async move {
+        let mut ext_task = tokio::spawn(async move {
             mgr_for_task
                 .run_bot_turn(&bot_clone, &sid_clone, &prompt_for_task, ext_tx)
                 .await
@@ -136,13 +174,41 @@ impl AgentLoop {
                 biased;
                 _ = ctx.cancel.cancelled() => {
                     mgr.cancel_turn(&ctx.bot_id);
-                    ext_task.abort();
+                    if ctx.bot.provider == ProviderKind::CodexAppServer {
+                        // BLOCKER-2: give the interrupt a chance to land
+                        // (turn/completed interrupted) before aborting.
+                        // If it does not, the abort drops the run_turn
+                        // future, whose TurnCleanup guard still removes
+                        // the active record and terminates the whole
+                        // process tree instead of orphaning them.
+                        let grace = tokio::time::timeout(
+                            std::time::Duration::from_secs(10),
+                            &mut ext_task,
+                        )
+                        .await;
+                        if grace.is_err() {
+                            ext_task.abort();
+                            let _ = ext_task.await;
+                        }
+                    } else {
+                        ext_task.abort();
+                    }
                     return self.handle_cancellation(&ctx).await;
                 }
                 maybe_ev = ext_rx.recv() => {
                     match maybe_ev {
-                        Some(ExternalAgentEvent::OutputChunk { text, .. }) => {
-                            if !text.is_empty() {
+                        Some(ExternalAgentEvent::OutputChunk { stream, text }) => {
+                            if matches!(stream, kumo_external::OutputStream::Stderr) {
+                                // Child/tool stderr is diagnostic output,
+                                // never assistant text (MAJOR-7 defence
+                                // in depth): keep it out of the persisted
+                                // transcript.
+                                tracing::debug!(
+                                    bot_id = %ctx.bot_id,
+                                    %text,
+                                    "external stderr chunk kept out of transcript"
+                                );
+                            } else if !text.is_empty() {
                                 self.flush_thought(&ctx, &mut thought_buf, &mut tool_seq).await;
                                 assistant_text.push_str(&text);
                                 self.emit_ephemeral_event(
@@ -193,7 +259,21 @@ impl AgentLoop {
                                     },
                                 )
                                 .await;
-                                let _ = &name;
+                                if is_computer_tool_activity(&ctx.bot, &name, &summary) {
+                                    if let Some(control) = self.computer_control() {
+                                        control.note_driver_ok(&ctx.bot_id);
+                                    }
+                                    if let Err(err) = self
+                                        .notify_computer_activity(&ctx.bot_id, ctx.bot.computer.mode)
+                                        .await
+                                    {
+                                        tracing::warn!(
+                                            bot_id = %ctx.bot_id,
+                                            error = %err,
+                                            "auto-start computer session failed on external activity"
+                                        );
+                                    }
+                                }
                             }
                         }
                         Some(ExternalAgentEvent::ModelResolved { model }) => {
@@ -223,7 +303,18 @@ impl AgentLoop {
                             }
                             if let Some(n) = normalized {
                                 turn_usage.normalized.accumulate(&n);
-                                turn_usage.calls = turn_usage.calls.saturating_add(1);
+                                // Codex output-only usage events (no input
+                                // side at all) are meter telemetry, not a
+                                // completed call (MINOR-3).
+                                let input_side_empty = n.uncached_input == 0
+                                    && n.cache_read == 0
+                                    && n.cache_write == 0;
+                                if !(source == "codex_appserver"
+                                    && input_side_empty
+                                    && n.output > 0)
+                                {
+                                    turn_usage.calls = turn_usage.calls.saturating_add(1);
+                                }
                                 received_usage = true;
                             }
                             if ctx_used.is_some() {
@@ -413,8 +504,30 @@ impl AgentLoop {
                             );
                         }
                         Some(ExternalAgentEvent::Started { .. })
-                        | Some(ExternalAgentEvent::ApprovalNeeded { .. })
                         | Some(ExternalAgentEvent::Completed { .. }) => {}
+                        Some(ExternalAgentEvent::ApprovalNeeded { summary, .. }) => {
+                            tracing::debug!(
+                                bot_id = %ctx.bot_id,
+                                %summary,
+                                "external agent approval requested"
+                            );
+                        }
+                        Some(ExternalAgentEvent::ApprovalDeclined { summary, reason }) => {
+                            tracing::warn!(
+                                bot_id = %ctx.bot_id,
+                                %summary,
+                                reason = ?reason,
+                                "external approval request declined"
+                            );
+                            let detail = match reason.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+                                Some(r) => format!("{summary} ({r})"),
+                                None => summary,
+                            };
+                            self.push_system_update(
+                                &ctx.bot_id,
+                                format!("<system-update>Harici ajan onay istegi reddedildi: {detail}</system-update>"),
+                            );
+                        }
                         None => break,
                     }
                 }
@@ -425,7 +538,8 @@ impl AgentLoop {
             return self.handle_cancellation(&ctx).await;
         }
 
-        self.flush_thought(&ctx, &mut thought_buf, &mut tool_seq).await;
+        self.flush_thought(&ctx, &mut thought_buf, &mut tool_seq)
+            .await;
 
         match ext_task.await {
             Ok(Ok(())) => {}
@@ -444,10 +558,16 @@ impl AgentLoop {
             }
         }
 
-        if assistant_text.is_empty() {
-            if let Some(err_msg) = last_error {
-                return Err(AgentError::Provider(ProviderError::External(err_msg)));
-            }
+        // An externally-reported failure with no text is an error, and so
+        // is a turn that completed silently: no chunks, no tool activity,
+        // no error. Persisting an empty assistant message there would
+        // read as a successful blank answer (a hung prompt whose channel
+        // closes without a response ends exactly this way). Tool-only
+        // turns (tool_seq > 0) stay legitimate and are not touched.
+        if let Some(msg) =
+            empty_external_turn_error(assistant_text.is_empty(), tool_seq, last_error.as_deref())
+        {
+            return Err(AgentError::Provider(ProviderError::External(msg)));
         }
 
         // The Copilot runtime exposes a subscription quota snapshot over an
@@ -575,7 +695,12 @@ impl AgentLoop {
                 .db
                 .record_quota_observation(QuotaObservation {
                     bot_id: ctx.bot_id.clone(),
-                    provider: format!("{:?}", ctx.bot.provider),
+                    // Rail id, not the shared Debug kind name, so quota
+                    // reads (`provider_keys_for_rail`) match this row;
+                    // Debug fallback only for rail-less (Custom) bots.
+                    provider: rail_target_for_bot(&ctx.bot)
+                        .map(|t| t.rail_id.to_string())
+                        .unwrap_or_else(|| format!("{:?}", ctx.bot.provider)),
                     source: quota_source
                         .clone()
                         .unwrap_or_else(|| "agent_reported".to_string()),
@@ -759,15 +884,164 @@ impl AgentLoop {
             }
         }
 
+        // Token buckets ride along when the runtime reported them (or the
+        // local-estimate fallback above produced them, flagged `estimated`);
+        // a context-fill/quota-only turn reports `None` instead of a fake zero.
         self.emit_persisted_event(
             Some(&ctx.bot_id),
             &EventKind::TurnCompleted {
                 turn_id: ctx.turn_id.clone(),
                 message: assistant_msg,
+                usage: turn_completed_usage(&turn_usage),
             },
         )
         .await;
 
         Ok(assistant_text)
+    }
+}
+
+/// Decide whether a finished external turn must surface as an error
+/// instead of a silent empty completion. `tool_activity` counts tool,
+/// plan, compaction and thought flushes for the turn: a tool-only turn
+/// with no assistant text is legitimate and passes.
+fn empty_external_turn_error(
+    text_empty: bool,
+    tool_activity: usize,
+    last_error: Option<&str>,
+) -> Option<String> {
+    if !text_empty || tool_activity > 0 {
+        return None;
+    }
+    Some(last_error.map(str::to_string).unwrap_or_else(|| {
+        "external agent finished the turn without producing any output".to_string()
+    }))
+}
+
+fn contains_computer_server_prefix(haystack: &str) -> bool {
+    let lower = haystack.to_ascii_lowercase();
+    let mut rest = lower.as_str();
+    while let Some(idx) = rest.find("computer-") {
+        let after = &rest[idx + "computer-".len()..];
+        if after
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric())
+        {
+            return true;
+        }
+        rest = &rest[idx + "computer-".len()..];
+    }
+    false
+}
+
+/// Identifies whether an external `ToolActivity` event came from a computer-driver tool.
+pub(crate) fn is_computer_tool_activity(bot: &BotProfile, name: &str, summary: &str) -> bool {
+    if !matches!(bot.computer.mode, ComputerMode::Computer | ComputerMode::Vm) {
+        return false;
+    }
+    if contains_computer_server_prefix(name) || contains_computer_server_prefix(summary) {
+        return true;
+    }
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("thought") {
+        return false;
+    }
+    let stripped = if let Some(rest) = trimmed.strip_prefix("mcp__") {
+        rest.split_once("__").map(|(_, t)| t).unwrap_or(rest)
+    } else if let Some((_, tail)) = trimmed.rsplit_once('/') {
+        tail
+    } else if let Some((_, tail)) = trimmed.rsplit_once(':') {
+        tail
+    } else {
+        trimmed
+    };
+    is_model_surface_tool_allowed("computer-00000000", stripped.trim())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{empty_external_turn_error, is_computer_tool_activity};
+    use kumo_proto::{BotAppearance, BotProfile, BotRole, ComputerConfig, ProviderKind};
+
+    fn computer_bot(mode: kumo_proto::ComputerMode) -> BotProfile {
+        BotProfile {
+            id: "bot-1".to_string(),
+            name: "Alpha".to_string(),
+            role: BotRole::Primary,
+            provider: ProviderKind::CodexAppServer,
+            model: "auto".to_string(),
+            base_url: None,
+            provider_config: None,
+            system_prompt: String::new(),
+            is_primary: true,
+            enabled_plugins: Vec::new(),
+            max_delegation_depth: 1,
+            appearance: BotAppearance::default(),
+            computer: ComputerConfig {
+                mode,
+                ..Default::default()
+            },
+            created_at: String::new(),
+            updated_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn computer_tool_activity_classifier_matches_driver_tools_only() {
+        let off = computer_bot(kumo_proto::ComputerMode::Off);
+        assert!(!is_computer_tool_activity(&off, "click", "click"));
+
+        let browser = computer_bot(kumo_proto::ComputerMode::Browser);
+        assert!(!is_computer_tool_activity(&browser, "click", "click"));
+
+        let comp = computer_bot(kumo_proto::ComputerMode::Computer);
+        assert!(is_computer_tool_activity(&comp, "click", "click"));
+        assert!(is_computer_tool_activity(
+            &comp,
+            "get_window_state",
+            "reading"
+        ));
+        assert!(is_computer_tool_activity(&comp, "batch_actions", "steps"));
+        assert!(is_computer_tool_activity(
+            &comp,
+            "computer-aabb1122/scroll",
+            "computer-aabb1122/scroll completed"
+        ));
+        assert!(is_computer_tool_activity(
+            &comp,
+            "mcp__computer-aabb1122__click",
+            ""
+        ));
+
+        assert!(!is_computer_tool_activity(&comp, "thought", "click"));
+        assert!(!is_computer_tool_activity(&comp, "command", "Running ls"));
+        assert!(!is_computer_tool_activity(&comp, "fileChange", "1 file"));
+        assert!(!is_computer_tool_activity(&comp, "webSearch", "query"));
+        assert!(!is_computer_tool_activity(&comp, "bash", "echo hi"));
+    }
+
+    #[test]
+    fn silent_empty_turn_is_an_error_not_a_blank_completion() {
+        let err = empty_external_turn_error(true, 0, None).expect("silent empty turn must error");
+        assert!(err.contains("without producing"), "{err}");
+    }
+
+    #[test]
+    fn reported_failure_and_legit_shapes_keep_their_outcome() {
+        // Runner-reported failure, still empty: that message wins.
+        assert_eq!(
+            empty_external_turn_error(true, 0, Some("ACP 'session/prompt' timed out after 600s")),
+            Some("ACP 'session/prompt' timed out after 600s".to_string())
+        );
+        // Tool-only turn (tools ran, no final text): legitimate.
+        assert_eq!(empty_external_turn_error(true, 2, None), None);
+        // A thought flush counts as activity too.
+        assert_eq!(empty_external_turn_error(true, 1, None), None);
+        // Any assistant text: partial output stands even with a late error.
+        assert_eq!(
+            empty_external_turn_error(false, 0, Some("late error")),
+            None
+        );
     }
 }

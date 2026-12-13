@@ -86,7 +86,11 @@ impl LiveAvatar {
             state_since_secs: now_secs,
             follow: Follow::new(now_secs),
             pointer_gaze: None,
-            variants: vec![Variant { state, mood, weight: SpringTrack::resting(1.0, mot::row(), now_secs) }],
+            variants: vec![Variant {
+                state,
+                mood,
+                weight: SpringTrack::resting(1.0, mot::row(), now_secs),
+            }],
             reduced_motion: false,
             idle_rest: false,
             pop_at: None,
@@ -102,10 +106,18 @@ impl LiveAvatar {
         }
     }
 
-    pub fn seed(&self) -> u32 { self.seed }
-    pub fn state(&self) -> AvatarState { self.state }
-    pub fn mood(&self) -> AvatarMood { self.mood }
-    pub fn follow(&self) -> FollowState { self.follow.state() }
+    pub fn seed(&self) -> u32 {
+        self.seed
+    }
+    pub fn state(&self) -> AvatarState {
+        self.state
+    }
+    pub fn mood(&self) -> AvatarMood {
+        self.mood
+    }
+    pub fn follow(&self) -> FollowState {
+        self.follow.state()
+    }
 
     /// A look is still moving in or out.
     pub fn is_blending(&self) -> bool {
@@ -133,7 +145,11 @@ impl LiveAvatar {
                 variant.weight.retarget(0.0, now_secs);
             }
         }
-        match self.variants.iter().position(|v| v.state == state && v.mood == mood) {
+        match self
+            .variants
+            .iter()
+            .position(|v| v.state == state && v.mood == mood)
+        {
             Some(index) => {
                 let weight = &mut self.variants[index].weight;
                 if reduced {
@@ -152,7 +168,11 @@ impl LiveAvatar {
                 } else {
                     weight.retarget(1.0, now_secs);
                 }
-                self.variants.push(Variant { state, mood, weight });
+                self.variants.push(Variant {
+                    state,
+                    mood,
+                    weight,
+                });
             }
         }
     }
@@ -167,7 +187,12 @@ impl LiveAvatar {
 
     /// Normalized look target (-1..1) from a viewport pointer and the
     /// avatar element box (left, top, width, height), originating at the eyes.
-    pub fn gaze_for_pointer(&self, def: &AvatarDefinition, pointer: (f32, f32), box_: (f32, f32, f32, f32)) -> (f32, f32) {
+    pub fn gaze_for_pointer(
+        &self,
+        def: &AvatarDefinition,
+        pointer: (f32, f32),
+        box_: (f32, f32, f32, f32),
+    ) -> (f32, f32) {
         crate::avatar::follow::pointer_gaze(pointer, box_, (def.eyes.x / 100.0, def.eyes.y / 100.0))
     }
 
@@ -284,12 +309,20 @@ impl LiveAvatar {
         if e <= 0.0 {
             return target;
         }
-        let g = self.glance_dir.expect("envelope > 0 implies a glance direction");
+        let g = self
+            .glance_dir
+            .expect("envelope > 0 implies a glance direction");
         let base = target.unwrap_or((0.0, 0.0));
         Some((base.0 * (1.0 - e) + g.0 * e, base.1 * (1.0 - e) + g.1 * e))
     }
 
-    fn pose_at(&self, state: AvatarState, mood: AvatarMood, now_secs: f64, state_age: Option<f64>) -> Pose {
+    fn pose_at(
+        &self,
+        state: AvatarState,
+        mood: AvatarMood,
+        now_secs: f64,
+        state_age: Option<f64>,
+    ) -> Pose {
         compute_pose(&PoseInput {
             seed: self.seed,
             time_secs: now_secs,
@@ -313,7 +346,12 @@ impl LiveAvatar {
             .variants
             .iter()
             .enumerate()
-            .min_by(|a, b| a.1.weight.value().abs().total_cmp(&b.1.weight.value().abs()))
+            .min_by(|a, b| {
+                a.1.weight
+                    .value()
+                    .abs()
+                    .total_cmp(&b.1.weight.value().abs())
+            })
             .map(|(index, _)| index);
         if let Some(index) = faintest {
             if self.variants[index].weight.value().abs() <= VANISHED {
@@ -332,7 +370,12 @@ impl LiveAvatar {
             if weight <= 0.0 {
                 continue;
             }
-            let pose = self.pose_at(variant.state, variant.mood, now_secs, (variant.state == self.state).then_some(age));
+            let pose = self.pose_at(
+                variant.state,
+                variant.mood,
+                now_secs,
+                (variant.state == self.state).then_some(age),
+            );
             total += weight;
             mix = Some(match mix {
                 None => pose,
@@ -356,7 +399,8 @@ impl LiveAvatar {
             }
             variant.weight.sample(now_secs);
         }
-        self.variants.retain(|v| v.weight.target() > 0.0 || v.weight.value() > VANISHED);
+        self.variants
+            .retain(|v| v.weight.target() > 0.0 || v.weight.value() > VANISHED);
         let mut pose = self.presented(now_secs, age);
         if !self.reduced_motion {
             // Entry blink pulse: close 90ms, hold 32ms, reopen 68ms.
@@ -375,11 +419,23 @@ impl LiveAvatar {
                     self.hover_blink_at = None;
                 }
             }
-            // Selection pop: one 0.28s lift pulse from the stamp.
+            // Selection pop (click/select stamp): full squash-and-stretch
+            // hop — anticipation crouch, launch stretch, landing squash,
+            // damped settle — with a joy spike (happy eyes, wide smile)
+            // and a sparkle burst. Envelope: motion::hop_envelope.
             if let Some(t0) = self.pop_at {
                 let e = now_secs - t0;
-                if (0.0..0.28).contains(&e) {
-                    pose.lift += (core::f64::consts::PI * e / 0.28).sin() as f32;
+                let (squash, hop_dy, sparkle, joy) = crate::avatar::motion::hop_envelope(e);
+                if squash != 0.0 || hop_dy != 0.0 || sparkle != 0.0 || joy != 0.0 {
+                    pose.squash = (pose.squash + squash).clamp(-0.35, 0.45);
+                    pose.hop_dy += hop_dy;
+                    pose.sparkle = sparkle;
+                    pose.lift += joy * 0.55;
+                    pose.eyes.arc = pose
+                        .eyes
+                        .arc
+                        .max(joy * 0.9 * (1.0 - pose.eyes.slit.clamp(0.0, 1.0)));
+                    pose.mouth = (pose.mouth + joy * 0.5).clamp(0.0, 1.0);
                 }
             }
         }
@@ -398,14 +454,27 @@ mod tests {
         let mut live = LiveAvatar::new("cloud", AvatarMood::Neutral, 0.0);
         live.set_mood(AvatarMood::Happy, 1.0);
         let early = live.step(FRAME as f32, 1.05);
-        assert!(early.eyes.arc > 0.0 && early.eyes.arc < 0.9, "arc={}", early.eyes.arc);
+        assert!(
+            early.eyes.arc > 0.0 && early.eyes.arc < 0.9,
+            "arc={}",
+            early.eyes.arc
+        );
         assert!(live.is_blending());
         let mid = live.step(FRAME as f32, 1.21);
-        assert!(mid.eyes.arc > early.eyes.arc, "{} → {}", early.eyes.arc, mid.eyes.arc);
+        assert!(
+            mid.eyes.arc > early.eyes.arc,
+            "{} → {}",
+            early.eyes.arc,
+            mid.eyes.arc
+        );
         assert!(mid.eyes.arc <= 1.0, "arc={}", mid.eyes.arc);
         // mot::row() settles in ~0.68 s; nothing of the old 420 ms constant is left.
         let last = live.step(FRAME as f32, 1.4);
-        assert!(last.eyes.arc > mid.eyes.arc && last.eyes.arc <= 1.0, "arc={}", last.eyes.arc);
+        assert!(
+            last.eyes.arc > mid.eyes.arc && last.eyes.arc <= 1.0,
+            "arc={}",
+            last.eyes.arc
+        );
         let done = live.step(FRAME as f32, 1.8);
         assert_eq!(done.eyes.arc, 1.0);
         assert!(!live.is_blending());
@@ -471,14 +540,67 @@ mod tests {
             delta = pose.dots - previous.dots;
             previous = pose;
         }
-        assert!(previous.dots > 0.05 && previous.dots < 0.99, "mid-flight dots={}", previous.dots);
+        assert!(
+            previous.dots > 0.05 && previous.dots < 0.99,
+            "mid-flight dots={}",
+            previous.dots
+        );
         assert!(delta > 0.0, "still rising: {}", delta);
 
         live.set_state(AvatarState::Blocked, now);
         let after = live.step(FRAME as f32, now + FRAME);
         let carried = after.dots - previous.dots;
-        assert!(carried > 0.0, "momentum kept: {} → {} (Δ {})", previous.dots, after.dots, carried);
-        assert!(carried <= delta * 2.0, "no cliff: Δ {} vs before {}", carried, delta);
+        assert!(
+            carried > 0.0,
+            "momentum kept: {} → {} (Δ {})",
+            previous.dots,
+            after.dots,
+            carried
+        );
+        assert!(
+            carried <= delta * 2.0,
+            "no cliff: Δ {} vs before {}",
+            carried,
+            delta
+        );
+    }
+    #[test]
+    fn pop_drives_squash_hop_and_sparkles() {
+        let mut live = LiveAvatar::new("cloud", AvatarMood::Neutral, 0.0);
+        live.pop_at = Some(2.0);
+        let crouch = live.step(0.016, 2.06);
+        assert!(
+            crouch.squash < -0.08,
+            "anticipation crouch: {}",
+            crouch.squash
+        );
+        let launch = live.step(0.016, 2.25);
+        assert!(
+            launch.squash > 0.08 && launch.hop_dy < -2.0,
+            "launch: {} {}",
+            launch.squash,
+            launch.hop_dy
+        );
+        assert!(
+            launch.sparkle > 0.0 && launch.sparkle < 1.0,
+            "sparkle burst: {}",
+            launch.sparkle
+        );
+        assert!(launch.eyes.arc > 0.3, "joy eyes: {}", launch.eyes.arc);
+        let settled = live.step(0.016, 3.2);
+        assert_eq!(settled.squash, 0.0);
+        assert_eq!(settled.hop_dy, 0.0);
+        assert_eq!(settled.sparkle, 0.0);
+    }
+    #[test]
+    fn pop_is_ignored_under_reduced_motion() {
+        let mut live = LiveAvatar::new("cloud", AvatarMood::Neutral, 0.0);
+        live.reduced_motion = true;
+        live.pop_at = Some(2.0);
+        let p = live.step(0.016, 2.25);
+        assert_eq!(p.squash, 0.0);
+        assert_eq!(p.hop_dy, 0.0);
+        assert_eq!(p.sparkle, 0.0);
     }
     #[test]
     fn hover_entry_blinks_once_shortly_after() {
@@ -486,7 +608,11 @@ mod tests {
         live.note_follow(true, 10.0);
         let delay = 0.25 + f64::from(noise(live.seed(), 31)) * 0.45;
         let before = live.step(0.016, 10.0 + delay - 0.03);
-        assert!(before.blink < 0.5, "no entry blink before its time: {}", before.blink);
+        assert!(
+            before.blink < 0.5,
+            "no entry blink before its time: {}",
+            before.blink
+        );
         let during = live.step(0.016, 10.0 + delay + 0.10);
         assert!(during.blink > 0.9, "entry blink closes: {}", during.blink);
     }
@@ -500,22 +626,42 @@ mod tests {
         let mut t = 0.0;
         while t <= 3.2 {
             let p = live.step(0.016, t);
-            if t > 1.7 && t < 1.95 { steady = (p.gaze_x, p.gaze_y); }
-            if t >= 1.95 { max_dev = max_dev.max((p.gaze_x - steady.0).abs().max((p.gaze_y - steady.1).abs())); }
+            if t > 1.7 && t < 1.95 {
+                steady = (p.gaze_x, p.gaze_y);
+            }
+            if t >= 1.95 {
+                max_dev = max_dev.max((p.gaze_x - steady.0).abs().max((p.gaze_y - steady.1).abs()));
+            }
             t += 0.05;
         }
-        assert!(max_dev > 0.12, "glance deviates from steady gaze: dev={max_dev} steady={steady:?}");
+        assert!(
+            max_dev > 0.12,
+            "glance deviates from steady gaze: dev={max_dev} steady={steady:?}"
+        );
     }
 
     #[test]
-    fn selection_pop_lifts_once() {
+    fn selection_pop_hops_once() {
         let mut live = LiveAvatar::new("cloud", AvatarMood::Neutral, 0.0);
         live.idle_rest = true;
         live.pop_at = Some(5.0);
-        let p = live.step(0.016, 5.14);
-        assert!(p.lift > 0.8, "pop peak: {}", p.lift);
-        let p2 = live.step(0.016, 5.5);
+        let crouch = live.step(0.016, 5.06);
+        assert!(
+            crouch.squash < 0.0,
+            "anticipation crouch: {}",
+            crouch.squash
+        );
+        let p = live.step(0.016, 5.28);
+        assert!(p.lift > 0.4, "pop peak lift: {}", p.lift);
+        assert!(
+            p.squash > 0.1 && p.hop_dy < -2.0,
+            "launch stretch: {} {}",
+            p.squash,
+            p.hop_dy
+        );
+        let p2 = live.step(0.016, 6.1);
         assert_eq!(p2.lift, 0.0, "pop expired");
+        assert_eq!(p2.squash, 0.0);
     }
 
     #[test]
@@ -525,16 +671,28 @@ mod tests {
         let same = LiveAvatar::new_for_bot("bot-a", "cloud", AvatarMood::Happy, 5.0);
         let other_body = LiveAvatar::new_for_bot("bot-a", "ghost", AvatarMood::Neutral, 0.0);
         assert_ne!(a.seed(), b.seed(), "same body, different bot must separate");
-        assert_ne!(a.seed(), other_body.seed(), "same bot, different body must separate");
+        assert_ne!(
+            a.seed(),
+            other_body.seed(),
+            "same bot, different body must separate"
+        );
         assert_eq!(a.seed(), same.seed(), "seed depends only on bot+body");
-        assert_eq!(a.seed(), hash_string("bot-a") ^ hash_string("cloud"), "locked formula");
+        assert_eq!(
+            a.seed(),
+            hash_string("bot-a") ^ hash_string("cloud"),
+            "locked formula"
+        );
     }
     #[test]
     fn new_is_backward_compatible_with_empty_bot() {
         let legacy = LiveAvatar::new("cloud", AvatarMood::Neutral, 0.0);
         let empty_bot = LiveAvatar::new_for_bot("", "cloud", AvatarMood::Neutral, 0.0);
         assert_eq!(legacy.seed(), empty_bot.seed());
-        assert_eq!(legacy.seed(), hash_string("") ^ hash_string("cloud"), "locked formula");
+        assert_eq!(
+            legacy.seed(),
+            hash_string("") ^ hash_string("cloud"),
+            "locked formula"
+        );
         assert_eq!(legacy.state(), AvatarState::Idle);
     }
     #[test]
@@ -542,7 +700,11 @@ mod tests {
         let mut live = LiveAvatar::new_for_bot("bot-a", "cloud", AvatarMood::Neutral, 10.0);
         live.set_state(AvatarState::Done, 10.0);
         let early = live.step(FRAME as f32, 10.8);
-        assert!(early.ribbon_done > 0.4 && early.ribbon_done <= 1.0, "ribbon_done={}", early.ribbon_done);
+        assert!(
+            early.ribbon_done > 0.4 && early.ribbon_done <= 1.0,
+            "ribbon_done={}",
+            early.ribbon_done
+        );
         let late = live.step(FRAME as f32, 20.0);
         assert_eq!(late.ribbon_done, 0.0, "age 10 s must have faded");
         assert!(late.mouth.is_finite() && (0.0..=1.0).contains(&late.mouth));
@@ -575,9 +737,15 @@ mod tests {
             prev = t;
         }
         assert!(cancelled_at.is_some(), "glance must have been cancelled");
-        assert!(max_step < 0.2, "no target jump on cancel: max step {max_step}");
+        assert!(
+            max_step < 0.2,
+            "no target jump on cancel: max step {max_step}"
+        );
         // Fade finished: the target is the plain pointer gaze again.
-        assert!((prev.0 - 0.65).abs() < 1e-6 && prev.1.abs() < 1e-6, "settled on pointer: {prev:?}");
+        assert!(
+            (prev.0 - 0.65).abs() < 1e-6 && prev.1.abs() < 1e-6,
+            "settled on pointer: {prev:?}"
+        );
     }
     /// Rapid retargets past MAX_VARIANTS never drop a variant that still
     /// carries visible weight (dropping one popped the mix in one frame).
@@ -585,7 +753,12 @@ mod tests {
     fn variant_cap_never_drops_visible_weight() {
         let mut live = LiveAvatar::new("cloud", AvatarMood::Neutral, 0.0);
         let mut now = 0.0;
-        for state in [AvatarState::Thinking, AvatarState::Working, AvatarState::Blocked, AvatarState::Done] {
+        for state in [
+            AvatarState::Thinking,
+            AvatarState::Working,
+            AvatarState::Blocked,
+            AvatarState::Done,
+        ] {
             live.set_state(state, now);
             now += 0.05;
             live.step(FRAME as f32, now);
@@ -598,7 +771,12 @@ mod tests {
         // Once faded, step reaps the dead variants again.
         live.step(FRAME as f32, now + 2.0);
         live.step(FRAME as f32, now + 2.5);
-        assert_eq!(live.variants.len(), 1, "only the current look remains: {}", live.variants.len());
+        assert_eq!(
+            live.variants.len(),
+            1,
+            "only the current look remains: {}",
+            live.variants.len()
+        );
     }
     #[test]
     fn live_reduced_zeroes_lift_and_ribbons() {

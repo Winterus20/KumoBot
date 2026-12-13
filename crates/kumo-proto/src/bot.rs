@@ -20,6 +20,7 @@ pub enum ProviderKind {
     TokenHarbor,
     AcpExternal,
     CopilotSdk,
+    CodexAppServer,
 }
 
 /// Wire protocol used by dual-protocol gateways such as TokenHarbor.
@@ -39,6 +40,16 @@ pub enum AcpPreset {
     #[serde(rename = "opencode")]
     OpenCode,
     Antigravity,
+    #[serde(rename = "commandcode")]
+    CommandCode,
+    Cline,
+    ClaudeCode,
+    #[serde(rename = "kilocode")]
+    KiloCode,
+    #[serde(rename = "grok")]
+    Grok,
+    #[serde(rename = "cursor")]
+    Cursor,
     Custom,
 }
 
@@ -60,6 +71,13 @@ pub struct ProviderConfig {
     pub acp_effort: Option<String>,
     #[serde(default)]
     pub acp_sandbox: Option<bool>,
+    /// Bot-scoped CLI profile isolation for ACP/external agents.
+    /// `None` or `Some(false)` = the shared machine-wide profile (today's
+    /// behaviour); `Some(true)` = a per-bot config directory under the
+    /// daemon data dir, so the bot does not see the user's global CLI
+    /// settings or history. Ignored by agents without a profile redirect.
+    #[serde(default)]
+    pub acp_isolated_profile: Option<bool>,
     #[serde(default)]
     pub working_dir: Option<String>,
 }
@@ -72,6 +90,7 @@ pub enum ProviderAuthKind {
     ApiKey,
     AcpCli,
     CopilotSdk,
+    CodexAppServer,
     None,
 }
 
@@ -130,6 +149,23 @@ pub enum ProviderInstallAction {
     Install,
     /// Update an installed CLI to the newest upstream release.
     Update,
+    /// Remove an installed CLI from this host.
+    Uninstall,
+}
+
+/// Whether a provider CLI that can be installed is present on this host.
+///
+/// `NotRequired` for rails with no installable CLI dependency (API-key and
+/// compiled-in SDK providers); the other two distinguish a missing binary
+/// the UI can offer to install from one that is already resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ProviderInstallState {
+    #[default]
+    NotRequired,
+    Installed,
+    Missing,
 }
 
 /// How the daemon can install a provider's missing CLI dependency.
@@ -186,6 +222,15 @@ pub struct ProviderCatalogEntry {
     /// Human-readable update command, shown verbatim in the UI.
     #[serde(default)]
     pub update_command: Option<String>,
+    /// Human-readable uninstall command, shown verbatim in the UI;
+    /// `None` when the CLI is not installed or the daemon has no
+    /// unattended removal path for it (manual-only rails).
+    #[serde(default)]
+    pub uninstall_command: Option<String>,
+    /// Whether this rail's CLI dependency is installed, missing, or none
+    /// is required (see [`ProviderInstallState`]).
+    #[serde(default)]
+    pub install_state: ProviderInstallState,
 }
 
 /// Model metadata discovered from a provider's live endpoint or CLI handshake.
@@ -256,6 +301,10 @@ pub struct ProviderInstallRequest {
     /// Install a missing CLI or update the installed one (default: install).
     #[serde(default)]
     pub action: ProviderInstallAction,
+    /// Start the install as a background job and return immediately with a
+    /// session id to poll via `POST /api/providers/install/status`.
+    #[serde(default)]
+    pub background: bool,
 }
 
 /// Result of an attempted CLI/SDK installation.
@@ -263,6 +312,11 @@ pub struct ProviderInstallRequest {
 #[ts(export)]
 pub struct ProviderInstallResponse {
     pub ok: bool,
+    /// Background job session id, set only when the request asked for a
+    /// background start; poll it via `POST /api/providers/install/status`.
+    #[serde(default)]
+    #[ts(optional)]
+    pub session_id: Option<String>,
     /// `true` once the binary resolves on the daemon's `PATH` after the attempt.
     pub installed: bool,
     /// Command the daemon actually ran, for auditability.
@@ -272,6 +326,61 @@ pub struct ProviderInstallResponse {
     pub detail: Option<String>,
     pub error: Option<String>,
     /// What the UI should do immediately after a successful install.
+    #[serde(default)]
+    pub next_step: ProviderSetupStep,
+}
+
+/// Phase of a background provider install session returned to the UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ProviderInstallPhase {
+    #[default]
+    Pending,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+}
+
+/// Action for `POST /api/providers/install/status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ProviderInstallStatusAction {
+    /// Poll an in-flight install session without changing it.
+    #[default]
+    Status,
+    /// Terminate the install process and mark the session cancelled.
+    Cancel,
+}
+
+/// Request payload for `POST /api/providers/install/status`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProviderInstallStatusRequest {
+    pub rail_id: String,
+    pub session_id: String,
+    #[serde(default)]
+    pub action: ProviderInstallStatusAction,
+}
+
+/// Snapshot of a background provider install session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProviderInstallStatusResponse {
+    /// `true` only once the install completed successfully.
+    pub ok: bool,
+    pub session_id: Option<String>,
+    pub phase: ProviderInstallPhase,
+    /// Bounded tail of the installer's cleaned stdout/stderr so far.
+    pub tail_output: Option<String>,
+    pub detail: Option<String>,
+    pub error: Option<String>,
+    /// Whether the CLI binary resolves on the daemon's `PATH` right now.
+    pub installed: bool,
+    pub cli_version: Option<String>,
+    /// What the UI should do next (meaningful once the job finishes).
     #[serde(default)]
     pub next_step: ProviderSetupStep,
 }
@@ -302,6 +411,26 @@ pub struct ProviderLoginResponse {
     pub user_code: Option<String>,
     pub setup_step: ProviderSetupStep,
     pub detail: Option<String>,
+    pub error: Option<String>,
+}
+
+/// Request payload for `POST /api/providers/logout`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProviderLogoutRequest {
+    pub rail_id: String,
+}
+
+/// Result of a provider account sign-out (`POST /api/providers/logout`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ProviderLogoutResponse {
+    pub ok: bool,
+    #[serde(default)]
+    #[ts(optional)]
+    pub detail: Option<String>,
+    #[serde(default)]
+    #[ts(optional)]
     pub error: Option<String>,
 }
 
@@ -370,6 +499,125 @@ pub const APPEARANCE_BODY_IDS: &[&str] = &[
 /// Maximum accepted length of `image_data_url` (≈512 KiB of payload).
 pub const APPEARANCE_IMAGE_MAX_CHARS: usize = 512 * 1024;
 
+/// Whether a bot may act through a browser, the host computer, or a VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ComputerMode {
+    #[default]
+    Off,
+    Browser,
+    Computer,
+    Vm,
+}
+
+/// How readily a bot must ask before a computer action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ComputerPermissionLevel {
+    #[default]
+    Rahat,
+    Sor,
+    Siki,
+}
+
+/// Which browser profile computer use drives.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum BrowserProfileKind {
+    #[default]
+    Isolated,
+    Real,
+}
+
+/// What to do when a captcha blocks computer use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum CaptchaPolicy {
+    #[default]
+    Try,
+    Handback,
+    Never,
+}
+
+/// Where a computer-use VM runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum VmPlacement {
+    #[default]
+    Local,
+    Vps,
+    Cloud,
+}
+
+/// Serde default for a missing `mode`: deliberately `Computer`, unlike
+/// [`ComputerMode::default`] (`Off`), so a bare deserialize matches
+/// [`ComputerConfig::default`].
+fn default_computer_mode() -> ComputerMode {
+    ComputerMode::Computer
+}
+
+/// Computer-use configuration stored on a bot profile.
+///
+/// Every field defaults individually, so `{}` (rows written before this
+/// config existed) deserializes to the all-default configuration.
+/// The default mode is `Computer` with permission `Rahat` by user
+/// decision: new bots and bots with no stored computer config start
+/// with computer use on. A stored `"off"` always wins — the default
+/// never silently rewrites an explicit user choice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[ts(export)]
+pub struct ComputerConfig {
+    #[serde(default = "default_computer_mode")]
+    pub mode: ComputerMode,
+    #[serde(default)]
+    pub permission_level: ComputerPermissionLevel,
+    #[serde(default)]
+    pub browser_profile: BrowserProfileKind,
+    #[serde(default)]
+    pub captcha_policy: CaptchaPolicy,
+    #[serde(default)]
+    pub vm_placement: VmPlacement,
+    #[serde(default)]
+    pub mcp_servers: Vec<String>,
+    /// Faz D görsel girdi opt-in'i (O-D5): açıkken okuma araçlarının ve
+    /// doğrulanamayan mutasyonların ekran görüntüsü modele görsel blok
+    /// olarak gider — ancak modelin vision yeteneği `Some(true)` ise
+    /// (fail-closed yetenek kapısı ayrıca uygulanır). Varsayılan kapalı:
+    /// görsel girdi yalnız bu bayrak açıkken ve yalnız araç çıktısı
+    /// görsel taşıdığında çalışır; her adımda sistematik ekran görüntüsü
+    /// eklenmez.
+    #[serde(default)]
+    pub visual_input: bool,
+    /// How long a `ComputerAction` approval (`Sor`/`Siki`) may wait for
+    /// the user's decision before it is denied automatically (O4).
+    /// `None` (the default) waits indefinitely — until the user decides
+    /// or the turn is cancelled. A finite value is in seconds; the
+    /// store accepts `5..=3600`. Applies only to computer-action
+    /// approvals; other kinds keep the loop-wide wait timeout.
+    #[serde(default)]
+    pub approval_timeout_secs: Option<u64>,
+}
+
+impl Default for ComputerConfig {
+    fn default() -> Self {
+        Self {
+            mode: ComputerMode::Computer,
+            permission_level: ComputerPermissionLevel::Rahat,
+            browser_profile: BrowserProfileKind::Isolated,
+            captcha_policy: CaptchaPolicy::Try,
+            vm_placement: VmPlacement::Local,
+            mcp_servers: Vec::new(),
+            visual_input: false,
+            approval_timeout_secs: None,
+        }
+    }
+}
+
 /// Persisted bot profile configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
@@ -388,6 +636,8 @@ pub struct BotProfile {
     pub max_delegation_depth: u32,
     #[serde(default)]
     pub appearance: BotAppearance,
+    #[serde(default)]
+    pub computer: ComputerConfig,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -409,6 +659,8 @@ pub struct CreateBotRequest {
     pub max_delegation_depth: Option<u32>,
     #[serde(default)]
     pub appearance: Option<BotAppearance>,
+    #[serde(default)]
+    pub computer: Option<ComputerConfig>,
 }
 
 /// Payload for partially updating an existing bot profile.
@@ -428,6 +680,8 @@ pub struct UpdateBotRequest {
     pub max_delegation_depth: Option<u32>,
     #[serde(default)]
     pub appearance: Option<BotAppearance>,
+    #[serde(default)]
+    pub computer: Option<ComputerConfig>,
 }
 
 /// How a bot is deleted: archived (soft-delete, messages kept) or complete (hard delete).
@@ -459,4 +713,46 @@ pub struct ArchivedBotSummary {
     pub name: String,
     pub deleted_at: String,
     pub archived_messages: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computer_config_missing_mode_defaults_to_computer_explicit_off_wins() {
+        // Bare PATCH-style payload: no `mode` field reaches serde, so it
+        // must land on `Computer` — matching `ComputerConfig::default()`.
+        let missing: ComputerConfig =
+            serde_json::from_str(r#"{"permission_level":"sor"}"#).unwrap();
+        assert_eq!(missing.mode, ComputerMode::Computer);
+        assert_eq!(missing.permission_level, ComputerPermissionLevel::Sor);
+
+        // Explicit `"off"` always wins over the serde default.
+        let off: ComputerConfig = serde_json::from_str(r#"{"mode":"off"}"#).unwrap();
+        assert_eq!(off.mode, ComputerMode::Off);
+        // `permission_level` serde default already rides the enum's
+        // `#[default] Rahat`, so no dedicated default fn is needed there.
+        assert_eq!(off.permission_level, ComputerPermissionLevel::Rahat);
+    }
+
+    #[test]
+    fn computer_config_missing_approval_timeout_defaults_to_none() {
+        // Rows written before this field existed carry no
+        // `approval_timeout_secs`: the wait must stay indefinite
+        // (`None`), matching `ComputerConfig::default()`.
+        let bare: ComputerConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(bare.approval_timeout_secs, None);
+        assert_eq!(bare, ComputerConfig::default());
+
+        // Explicit `null` is the same indefinite wait.
+        let explicit_null: ComputerConfig =
+            serde_json::from_str(r#"{"approval_timeout_secs":null}"#).unwrap();
+        assert_eq!(explicit_null.approval_timeout_secs, None);
+
+        // A finite value round-trips as seconds.
+        let finite: ComputerConfig =
+            serde_json::from_str(r#"{"approval_timeout_secs":60}"#).unwrap();
+        assert_eq!(finite.approval_timeout_secs, Some(60));
+    }
 }

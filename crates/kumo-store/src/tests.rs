@@ -19,6 +19,7 @@ mod usage;
 async fn setup_bot(db: &Db) -> BotProfile {
     let bot = db
         .create_bot(CreateBotRequest {
+            computer: None,
             name: "Kumo Prime".into(),
             role: Some(BotRole::Primary),
             provider: ProviderKind::Anthropic,

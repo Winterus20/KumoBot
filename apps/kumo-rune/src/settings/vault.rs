@@ -15,11 +15,7 @@ fn vault_delete_controls(entry: &VaultKeyEntry, s: &AppState, kit: &Kit, theme: 
             .key(format!("vault-delete-confirm-{}", entry.key_name))
             .gap(6.0)
             .center_y()
-            .child(
-                text("Silinsin mi?")
-                    .font(ts::LABEL)
-                    .color(theme.danger),
-            )
+            .child(text("Silinsin mi?").font(ts::LABEL).color(theme.danger))
             .child(
                 Button::new("Sil")
                     .variant(ButtonVariant::Danger)
@@ -58,8 +54,8 @@ fn vault_row(entry: &VaultKeyEntry, s: &AppState, kit: &Kit, theme: &UiTheme) ->
     let mut out = col()
         .key(format!("vault-{}", entry.key_name))
         .w_full()
-        .gap(4.0)
-        .padding(10.0)
+        .gap(6.0)
+        .padding(12.0)
         .radius(radius::ROW)
         .fill(theme.inset)
         .border(1.0, theme.border)
@@ -72,6 +68,7 @@ fn vault_row(entry: &VaultKeyEntry, s: &AppState, kit: &Kit, theme: &UiTheme) ->
                 .child(
                     col()
                         .grow(1.0)
+                        .min_w(0.0)
                         .gap(2.0)
                         .child(
                             text(entry.key_name.clone())
@@ -86,7 +83,7 @@ fn vault_row(entry: &VaultKeyEntry, s: &AppState, kit: &Kit, theme: &UiTheme) ->
                                 .truncate(),
                         ),
                 )
-                .child(vault_delete_controls(entry, s, kit, theme)),
+                .child(vault_delete_controls(entry, s, kit, theme).shrink_by(0.0)),
         );
     if !meta_parts.is_empty() {
         out = out.child(
@@ -100,13 +97,19 @@ fn vault_row(entry: &VaultKeyEntry, s: &AppState, kit: &Kit, theme: &UiTheme) ->
 }
 
 pub(super) fn vault_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
-    let save_label = if s.vault_saving { "Kaydediliyor…" } else { "Kaydet" };
+    let save_label = if s.vault_saving {
+        "Kaydediliyor…"
+    } else {
+        "Kaydet"
+    };
     let mut out = card("settings-vault", theme)
-        .child(section_header(
+        .child(section_header_with_icon(
+            &icons::APPROVALS,
             "Vault anahtarları",
             "Şifreli kasada saklanır; değer yalnızca ağ sınırında enjekte edilir.",
             theme,
         ))
+        .child(card_divider("settings-vault-header-divider", theme))
         .child(
             col()
                 .key("vault-name-field")
@@ -138,49 +141,63 @@ pub(super) fn vault_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                         .w_full()
                         .gap(8.0)
                         .center_y()
-                        .child(col().grow(1.0).child(field_shell(
-                            "vault-secret-shell",
-                            theme,
-                            TextInput::new(&s.vault_secret_edit)
-                                .width(None)
-                                .plain()
-                                .placeholder("Gizli değer")
-                                .label("Gizli değer")
-                                .secure()
-                                .revealed(s.vault_secret_visible)
-                                // Focus only: the accessor hands Rune the same field the
-                                // constructor already borrows, so the masked value is
-                                // never read, logged or exposed here.
-                                .on_edit(|st: &mut AppState| &mut st.vault_secret_edit)
-                                .on_submit(|st: &mut AppState, _tx: &mut rune::Tx| {
-                                    st.save_vault_key()
-                                })
-                                .build(kit)
-                                .key("vault-secret-input"),
-                        )))
                         .child(
-                            Button::new(if s.vault_secret_visible { "Gizle" } else { "Göster" })
-                                .variant(ButtonVariant::Ghost)
-                                .on_press(|st: &mut AppState| {
-                                    st.vault_secret_visible = !st.vault_secret_visible;
-                                })
-                                .build(kit),
+                            col().grow(1.0).min_w(0.0).child(field_shell(
+                                "vault-secret-shell",
+                                theme,
+                                TextInput::new(&s.vault_secret_edit)
+                                    .width(None)
+                                    .plain()
+                                    .placeholder("Gizli değer")
+                                    .label("Gizli değer")
+                                    .secure()
+                                    .revealed(s.vault_secret_visible)
+                                    // Focus only: the accessor hands Rune the same field the
+                                    // constructor already borrows, so the masked value is
+                                    // never read, logged or exposed here.
+                                    .on_edit(|st: &mut AppState| &mut st.vault_secret_edit)
+                                    .on_submit(|st: &mut AppState, _tx: &mut rune::Tx| {
+                                        // The reload queues behind SetVaultKey in
+                                        // the single worker loop, so the provider
+                                        // catalog reads the post-save state and a
+                                        // card needing this key flips to Hazır
+                                        // without a manual refresh.
+                                        st.save_vault_key();
+                                        st.refresh_providers();
+                                    })
+                                    .build(kit)
+                                    .key("vault-secret-input"),
+                            )),
+                        )
+                        .child(
+                            Button::new(if s.vault_secret_visible {
+                                "Gizle"
+                            } else {
+                                "Göster"
+                            })
+                            .variant(ButtonVariant::Ghost)
+                            .on_press(|st: &mut AppState| {
+                                st.vault_secret_visible = !st.vault_secret_visible;
+                            })
+                            .build(kit)
+                            .shrink_by(0.0),
                         ),
                 ),
         )
         .child(
             Button::new(save_label)
                 .variant(ButtonVariant::Submit)
-                .on_press(|st: &mut AppState| st.save_vault_key())
+                .on_press(|st: &mut AppState| {
+                    // Queued behind SetVaultKey in the worker loop: the
+                    // catalog reload lands after the save, so provider
+                    // cards pick up the new key immediately.
+                    st.save_vault_key();
+                    st.refresh_providers();
+                })
                 .build(kit),
         );
     if let Some(e) = &s.vault_error {
-        out = out.child(
-            text(e.clone())
-                .font(ts::LABEL)
-                .color(theme.danger)
-                .wrap(),
-        );
+        out = out.child(text(e.clone()).font(ts::LABEL).color(theme.danger).wrap());
     }
     if let Some(note) = &s.vault_saved_note {
         out = out.child(
@@ -190,45 +207,91 @@ pub(super) fn vault_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .wrap(),
         );
     }
-    out = out.child(
-        row()
-            .key("vault-list-header")
-            .w_full()
-            .gap(8.0)
-            .center_y()
-            .child(
-                col().grow(1.0).child(
-                    text("Kayıtlı anahtarlar")
-                        .font(ts::LABEL)
-                        .color(theme.text_secondary),
+    out = out
+        .child(card_divider("settings-vault-list-divider", theme))
+        .child(
+            row()
+                .key("vault-list-header")
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    col().grow(1.0).min_w(0.0).child(
+                        text("Kayıtlı anahtarlar")
+                            .font(ts::LABEL)
+                            .color(theme.text_secondary),
+                    ),
+                )
+                .child(
+                    Button::new("Yenile")
+                        .variant(ButtonVariant::Ghost)
+                        .on_press(|st: &mut AppState| {
+                            st.vault_loading = true;
+                            st.send_command(UiCommand::LoadVaultKeys);
+                        })
+                        .build(kit)
+                        .shrink_by(0.0),
                 ),
-            )
-            .child(
-                Button::new("Yenile")
-                    .variant(ButtonVariant::Ghost)
-                    .on_press(|st: &mut AppState| {
-                        st.vault_loading = true;
-                        st.send_command(UiCommand::LoadVaultKeys);
-                    })
-                    .build(kit),
-            ),
-    );
-    if s.vault_loading && s.vault_keys.is_empty() {
-        out = out.child(
-            text("Vault anahtarları yükleniyor…")
-                .font(ts::LABEL)
-                .color(theme.text_secondary),
         );
+    if s.vault_loading && s.vault_keys.is_empty() {
+        out = out.child(empty_note(
+            "vault-loading-note",
+            "Vault anahtarları yükleniyor…",
+            theme,
+        ));
     }
     if !s.vault_loading && s.vault_keys.is_empty() {
-        out = out.child(
-            text("Henüz kayıtlı anahtar yok.")
-                .font(ts::LABEL)
-                .color(theme.text_secondary),
-        );
+        out = out.child(empty_note(
+            "vault-empty-note",
+            "Henüz kayıtlı anahtar yok.",
+            theme,
+        ));
     }
+    // Name search over the saved list (key name + provider hint, the
+    // only meta the server sends — there is no bot-usage field).
+    out = out.child(
+        col()
+            .key("vault-search-field")
+            .w_full()
+            .gap(6.0)
+            .child(field_label("Kayıtlı anahtarlarda ara", theme))
+            .child(field_shell(
+                "vault-search-shell",
+                theme,
+                TextInput::new(&s.vault_query_edit)
+                    .width(None)
+                    .plain()
+                    .leading_icon(&icons::MAGNIFYING_GLASS)
+                    .placeholder("Anahtar ara…")
+                    .label("Anahtar ara")
+                    .on_edit(|st: &mut AppState| &mut st.vault_query_edit)
+                    .on_change(|st: &mut AppState, _tx: &mut rune::Tx| {
+                        st.vault_query = st.vault_query_edit.text.clone();
+                    })
+                    .build(kit)
+                    .key("vault-search-input"),
+            )),
+    );
+    let query = fold_tr(s.vault_query.trim());
+    let mut visible = 0usize;
     for entry in &s.vault_keys {
-        out = out.child(vault_row(entry, s, kit, theme));
+        let matches = query.is_empty()
+            || fold_tr(&entry.key_name).contains(&query)
+            || entry
+                .provider_hint
+                .as_deref()
+                .is_some_and(|hint| fold_tr(hint).contains(&query));
+        if matches {
+            visible += 1;
+            out = out.child(vault_row(entry, s, kit, theme));
+        }
+    }
+    if !query.is_empty() && !s.vault_keys.is_empty() && visible == 0 {
+        out = out.child(empty_note(
+            "vault-search-empty",
+            "Aramayla eşleşen anahtar yok.",
+            theme,
+        ));
     }
     out
 }

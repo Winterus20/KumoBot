@@ -68,7 +68,7 @@ fn catalog_entry(
     provider: ProviderKind,
     available: bool,
 ) -> ProviderCatalogEntry {
-    use kumo_proto::{ProviderAuthKind, ProviderSetupStep};
+    use kumo_proto::{ProviderAuthKind, ProviderInstallState, ProviderSetupStep};
     ProviderCatalogEntry {
         setup_step: ProviderSetupStep::Ready,
         device_sign_in_available: false,
@@ -90,6 +90,8 @@ fn catalog_entry(
         latest_cli_version: None,
         update_available: false,
         update_command: None,
+        uninstall_command: None,
+        install_state: ProviderInstallState::NotRequired,
     }
 }
 
@@ -125,12 +127,27 @@ fn header_model_info_with_efforts(
 fn header_menu_state() -> AppState {
     let mut s = AppState::new();
     s.load_demo(); // bot-1: OpenAiCompat / "demo-model"
+                   // The demo seeds a full provider catalog + pins/recents for the
+                   // snapshots; this fixture replaces the catalog wholesale, so it
+                   // also resets the seeded prefs to the pre-menu baseline.
+    s.providers_loaded = false;
+    s.providers_loading = false;
+    s.header_pinned_models.clear();
+    s.header_recents.clear();
+    s.provider_models.remove("acp_opencode");
+    s.provider_models.remove("open_ai_compat");
     s.providers = vec![
         catalog_entry("openai-compat", "OpenAI", ProviderKind::OpenAiCompat, true),
         catalog_entry("copilot", "Copilot", ProviderKind::CopilotSdk, true),
     ];
-    s.provider_models
-        .insert("openai-compat".to_string(), vec![header_model_info_with_efforts("gpt-x", &["low", "high"], Some("low"))]);
+    s.provider_models.insert(
+        "openai-compat".to_string(),
+        vec![header_model_info_with_efforts(
+            "gpt-x",
+            &["low", "high"],
+            Some("low"),
+        )],
+    );
     s
 }
 
@@ -154,9 +171,12 @@ fn header_model_groups_pin_current_and_filter() {
 #[test]
 fn header_model_toggle_loads_and_select_applies() {
     let mut s = header_menu_state();
+    // A landed list carries its fetch stamp (ProviderModelsLoaded writes one);
+    // a fresh cache is what the picker draws without asking the provider.
+    s.stamp_provider_models_fetched("openai-compat");
     s.toggle_header_model_menu();
     assert!(s.header_model_menu_open);
-    // Available + uncached entries start loading; cached ones skip.
+    // Entries with no fresh list start loading; fresh ones skip.
     assert!(s.provider_busy_label("copilot").is_some());
     assert!(s.provider_busy_label("openai-compat").is_none());
 
@@ -239,7 +259,10 @@ fn header_effort_reads_current_model_list_from_cache() {
     // No stored effort anywhere: the model default shows selected
     // (the value backends apply while acp_effort is unset).
     let effort = s.header_effort().expect("effort row");
-    assert_eq!(effort.supported, vec!["low".to_string(), "high".to_string()]);
+    assert_eq!(
+        effort.supported,
+        vec!["low".to_string(), "high".to_string()]
+    );
     assert_eq!(effort.selected.as_deref(), Some("low"));
 
     // Stored provider_config effort wins when still supported.
@@ -289,11 +312,11 @@ fn header_model_change_applies_default_effort() {
     );
     assert_eq!(s.bot_edit.bot_pending_field.as_deref(), Some("model"));
 
-    // A cached model with an empty effort list leaves the stored
-    // effort untouched (bot panel parity).
+    // A cached model with an empty effort list clears the stored effort:
+    // the previous model's level must not ride into the new model config.
     s.bot_edit.acp_effort = "high".to_string();
     s.select_header_model("copilot", "plain-model");
-    assert_eq!(s.bot_edit.acp_effort, "high");
+    assert_eq!(s.bot_edit.acp_effort, "");
 }
 
 #[test]
@@ -303,10 +326,7 @@ fn panel_model_change_applies_default_effort() {
     s.bot_edit.model = "gpt-x".to_string();
     s.bot_edit_commit("model");
     assert_eq!(s.bot_edit.acp_effort, "low");
-    assert_eq!(
-        s.provider_config_draft().acp_effort.as_deref(),
-        Some("low")
-    );
+    assert_eq!(s.provider_config_draft().acp_effort.as_deref(), Some("low"));
     assert_eq!(s.bot_edit.bot_pending_field.as_deref(), Some("model"));
 
     // A cached model with an empty effort list leaves it untouched.
@@ -325,6 +345,10 @@ fn header_menu_open_loads_catalog_then_queues_models() {
     let mut s = AppState::new();
     s.load_demo();
     s.providers = Vec::new();
+    // Demo seeds a loaded catalog; this test starts from not-loaded.
+    s.providers_loaded = false;
+    s.header_pinned_models.clear();
+    s.header_recents.clear();
     s.toggle_header_model_menu();
     assert!(s.header_model_menu_open);
     assert!(s.providers_loading);
@@ -356,9 +380,508 @@ fn header_keyboard_cursor_moves_and_activates() {
     assert_eq!(s.header_model_selected, 0);
     s.header_model_move(true);
     s.header_model_activate_selected();
-    assert!(!s.header_model_menu_open);
+    // gpt-x reports effort levels, so the menu stays open for the level pick
+    // (the default was applied to the draft either way).
+    assert!(s.header_model_menu_open);
     assert_eq!(s.bot_edit.model, "gpt-x");
     assert_eq!(s.bot_edit.acp_effort, "low");
+}
+
+#[test]
+fn header_pick_with_levels_stays_open_and_levels_land_on_the_new_model() {
+    let mut s = header_menu_state();
+    s.toggle_header_model_menu();
+    s.select_header_model("openai-compat", "gpt-x");
+    assert!(
+        s.header_model_menu_open,
+        "a model with levels keeps the menu open"
+    );
+    assert_eq!(s.bot_edit.model, "gpt-x");
+    // The effort row follows the draft, not the still-saved profile model.
+    let effort = s.header_effort().expect("levels of the picked model");
+    assert_eq!(
+        effort.supported,
+        vec!["low".to_string(), "high".to_string()]
+    );
+    assert_eq!(effort.selected.as_deref(), Some("low"));
+    s.select_header_effort("high");
+    assert_eq!(s.bot_edit.acp_effort, "high");
+    assert_eq!(
+        s.header_effort_memory
+            .get("openai-compat:gpt-x")
+            .map(|v| v.as_str()),
+        Some("high"),
+        "memory keys on the picked model, not the previous one"
+    );
+}
+
+#[test]
+fn header_pick_without_levels_closes_the_menu() {
+    let mut s = header_menu_state();
+    s.provider_models.insert(
+        "copilot".to_string(),
+        vec![header_model_info("plain-model")],
+    );
+    s.toggle_header_model_menu();
+    s.select_header_model("copilot", "plain-model");
+    assert!(!s.header_model_menu_open);
+    assert_eq!(s.bot_edit.model, "plain-model");
+}
+
+#[test]
+fn header_acp_pick_probes_levels_then_applies_to_the_picked_model() {
+    let mut s = header_menu_state();
+    s.providers.push(catalog_entry(
+        "acp-opencode",
+        "OpenCode",
+        ProviderKind::AcpExternal,
+        true,
+    ));
+    s.provider_models.insert(
+        "acp-opencode".to_string(),
+        vec![header_model_info("oc-plain")],
+    );
+    // Fresh cache: the toggle prefetch queue skips it, so the pick own
+    // probe is the load that goes out (the busy test re-marks it after).
+    s.stamp_provider_models_fetched("acp-opencode");
+    s.toggle_header_model_menu();
+    s.select_header_model("acp-opencode", "oc-plain");
+    assert!(
+        s.header_model_menu_open,
+        "unknown ACP levels keep the menu open"
+    );
+    assert_eq!(
+        s.header_model_effort_probe,
+        Some(("acp-opencode".to_string(), "oc-plain".to_string()))
+    );
+    assert!(s.header_model_effort_probe_sent, "the probe load went out");
+    assert!(s.provider_busy_label("acp-opencode").is_some());
+    // The probed list lands: levels appear, the default is applied, and the
+    // menu stays open for the level pick.
+    s.apply_client_event(ClientEvent::ProviderModelsLoaded {
+        rail_id: "acp-opencode".to_string(),
+        models: vec![header_model_info_with_efforts(
+            "oc-plain",
+            &["low", "high"],
+            Some("low"),
+        )],
+        open_models: false,
+    });
+    assert!(s.header_model_menu_open);
+    assert!(s.header_model_effort_probe.is_none());
+    let effort = s.header_effort().expect("probed levels");
+    assert_eq!(effort.selected.as_deref(), Some("low"));
+    s.select_header_effort("high");
+    assert_eq!(s.bot_edit.acp_effort, "high");
+    assert_eq!(
+        s.header_effort_memory
+            .get("acp-opencode:oc-plain")
+            .map(|v| v.as_str()),
+        Some("high")
+    );
+}
+
+#[test]
+fn header_acp_probe_landing_without_levels_closes_the_menu() {
+    let mut s = header_menu_state();
+    s.providers.push(catalog_entry(
+        "acp-opencode",
+        "OpenCode",
+        ProviderKind::AcpExternal,
+        true,
+    ));
+    s.provider_models.insert(
+        "acp-opencode".to_string(),
+        vec![header_model_info("oc-plain")],
+    );
+    // Fresh cache: the toggle prefetch queue skips it, so the pick own
+    // probe is the load that goes out (the busy test re-marks it after).
+    s.stamp_provider_models_fetched("acp-opencode");
+    s.toggle_header_model_menu();
+    s.select_header_model("acp-opencode", "oc-plain");
+    assert!(s.header_model_menu_open);
+    s.apply_client_event(ClientEvent::ProviderModelsLoaded {
+        rail_id: "acp-opencode".to_string(),
+        models: vec![header_model_info("oc-plain")],
+        open_models: false,
+    });
+    assert!(!s.header_model_menu_open, "probed and level-less: close");
+    assert!(s.header_model_effort_probe.is_none());
+}
+
+#[test]
+fn header_acp_probe_defers_while_prefetch_in_flight() {
+    let mut s = header_menu_state();
+    s.providers.push(catalog_entry(
+        "acp-opencode",
+        "OpenCode",
+        ProviderKind::AcpExternal,
+        true,
+    ));
+    s.provider_models.insert(
+        "acp-opencode".to_string(),
+        vec![header_model_info("oc-plain")],
+    );
+    // Fresh cache: the toggle prefetch queue skips it, so the pick own
+    // probe is the load that goes out (the busy test re-marks it after).
+    s.stamp_provider_models_fetched("acp-opencode");
+    s.provider_busy
+        .insert("acp-opencode".to_string(), "Modeller yükleniyor…");
+    s.toggle_header_model_menu();
+    s.select_header_model("acp-opencode", "oc-plain");
+    assert!(s.header_model_menu_open);
+    assert!(
+        !s.header_model_effort_probe_sent,
+        "busy rail defers the probe"
+    );
+    // The prefetch lands without levels: the probe fires now.
+    s.apply_client_event(ClientEvent::ProviderModelsLoaded {
+        rail_id: "acp-opencode".to_string(),
+        models: vec![header_model_info("oc-plain")],
+        open_models: false,
+    });
+    assert!(s.header_model_menu_open);
+    assert!(s.header_model_effort_probe_sent);
+    assert!(s.provider_busy_label("acp-opencode").is_some());
+    // The targeted probe lands with levels.
+    s.apply_client_event(ClientEvent::ProviderModelsLoaded {
+        rail_id: "acp-opencode".to_string(),
+        models: vec![header_model_info_with_efforts(
+            "oc-plain",
+            &["low", "high"],
+            Some("low"),
+        )],
+        open_models: false,
+    });
+    assert!(s.header_model_menu_open);
+    assert!(s.header_model_effort_probe.is_none());
+    assert!(s.header_effort().is_some());
+}
+
+#[test]
+fn header_pick_a_then_b_stale_probe_cannot_poison() {
+    let mut s = header_menu_state();
+    s.providers.push(catalog_entry(
+        "acp-opencode",
+        "OpenCode",
+        ProviderKind::AcpExternal,
+        true,
+    ));
+    s.provider_models.insert(
+        "acp-opencode".to_string(),
+        vec![
+            header_model_info("oc-a"),
+            header_model_info_with_efforts("oc-b", &["low", "high"], Some("low")),
+        ],
+    );
+    s.stamp_provider_models_fetched("acp-opencode");
+    s.toggle_header_model_menu();
+    s.select_header_model("acp-opencode", "oc-a");
+    assert!(s.header_model_effort_probe.is_some(), "A probe in flight");
+    // B (levels already cached) replaces the pick before A lands.
+    s.select_header_model("acp-opencode", "oc-b");
+    assert!(s.header_model_menu_open);
+    assert!(
+        s.header_model_effort_probe.is_none(),
+        "pick B resets the probe"
+    );
+    assert_eq!(s.bot_edit.acp_effort, "low");
+    // A enriched landing (full list, A default high) must not touch B.
+    s.apply_client_event(ClientEvent::ProviderModelsLoaded {
+        rail_id: "acp-opencode".to_string(),
+        models: vec![
+            header_model_info_with_efforts("oc-a", &["low", "high"], Some("high")),
+            header_model_info_with_efforts("oc-b", &["low", "high"], Some("low")),
+        ],
+        open_models: false,
+    });
+    assert!(s.header_model_menu_open, "stale landing must not close B");
+    assert_eq!(
+        s.bot_edit.acp_effort, "low",
+        "A default must not overwrite B"
+    );
+    s.select_header_effort("high");
+    assert_eq!(
+        s.header_effort_memory
+            .get("acp-opencode:oc-b")
+            .map(|v| v.as_str()),
+        Some("high")
+    );
+}
+
+#[test]
+fn header_free_search_only_free_models() {
+    let mut s = header_menu_state();
+    let mut free_one = header_model_info("free-one");
+    free_one.is_free = true;
+    s.provider_models.insert(
+        "openai-compat".to_string(),
+        vec![
+            free_one,
+            header_model_info("freebie-pro"),
+            header_model_info("plain"),
+        ],
+    );
+    s.header_model_query = "free".to_string();
+    let groups = s.header_model_groups();
+    let openai = groups
+        .iter()
+        .find(|g| g.entry_id == "openai-compat")
+        .expect("group");
+    let ids: Vec<&str> = openai.models.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        vec!["free-one"],
+        "paid names containing free must not leak"
+    );
+    s.toggle_header_pinned_model("openai-compat", "freebie-pro");
+    s.toggle_header_pinned_model("openai-compat", "free-one");
+    let pinned = s.header_pinned_rows();
+    assert_eq!(pinned.len(), 1);
+    assert_eq!(pinned[0].1, "free-one");
+}
+
+#[test]
+fn turkish_fold_search_matches() {
+    assert!(model_search_matches("ırmak-1", None, "I"));
+    assert!(model_search_matches("istanbul-1", None, "İ"));
+    assert!(model_search_matches("gpt-5", None, "GPT"));
+    assert!(!model_search_matches("gpt-5", None, "xyz"));
+}
+
+#[test]
+fn copilot_kind_levels_end_to_end() {
+    let mut s = header_menu_state();
+    s.provider_models.insert(
+        "copilot".to_string(),
+        vec![header_model_info_with_efforts(
+            "copilot-think",
+            &["low", "high"],
+            Some("low"),
+        )],
+    );
+    s.toggle_header_model_menu();
+    s.select_header_model("copilot", "copilot-think");
+    assert!(s.header_model_menu_open, "cached levels keep the menu open");
+    s.select_header_effort("high");
+    assert_eq!(s.bot_edit.acp_effort, "high");
+    assert_eq!(
+        s.header_effort_memory
+            .get("copilot:copilot-think")
+            .map(|v| v.as_str()),
+        Some("high")
+    );
+}
+
+#[test]
+fn provider_model_cache_edges() {
+    let mut s = AppState::new();
+    s.apply_provider_model_cache("{not json");
+    assert!(
+        s.provider_models.is_empty(),
+        "corrupt document loads nothing"
+    );
+    s.apply_provider_model_cache(
+        r#"{"version":99,"entries":{"e1":{"fetched_ms":1,"models":[{"id":"m1","is_free":false}]}}}"#,
+    );
+    assert!(s.provider_models.is_empty(), "newer schema is left alone");
+    s.apply_provider_model_cache(
+        r#"{"version":1,"entries":{"e1":{"models":[{"id":"m1","is_free":false}]}}}"#,
+    );
+    assert!(
+        s.provider_models.contains_key("e1"),
+        "stamp-less entry still loads"
+    );
+    assert!(s.provider_models_stale("e1"), "stamp 0 counts as stale");
+    let future = super::helpers::epoch_ms() + 3_600_000;
+    s.provider_models_fetched_ms
+        .insert("e1".to_string(), future);
+    assert!(
+        s.provider_models_stale("e1"),
+        "a future stamp is not fresh forever"
+    );
+    s.apply_client_event(ClientEvent::ProviderModelsLoaded {
+        rail_id: "e2".to_string(),
+        models: Vec::new(),
+        open_models: false,
+    });
+    assert!(
+        s.provider_models_stale("e2"),
+        "an empty landing earns no freshness"
+    );
+}
+
+#[test]
+fn header_probe_sends_targeted_load_payload() {
+    let mut s = header_menu_state();
+    s.providers.push(catalog_entry(
+        "acp-opencode",
+        "OpenCode",
+        ProviderKind::AcpExternal,
+        true,
+    ));
+    s.provider_models.insert(
+        "acp-opencode".to_string(),
+        vec![header_model_info("oc-plain")],
+    );
+    s.stamp_provider_models_fetched("acp-opencode");
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    s.cmd_tx = Some(tx);
+    s.toggle_header_model_menu();
+    while rx.try_recv().is_ok() {}
+    s.select_header_model("acp-opencode", "oc-plain");
+    // The pick commits config/model first; the probe load comes after them.
+    loop {
+        match rx.try_recv() {
+            Ok(UiCommand::LoadProviderModels {
+                rail_id,
+                provider,
+                model,
+                open_models,
+                ..
+            }) => {
+                assert_eq!(rail_id, "acp-opencode");
+                assert_eq!(provider, ProviderKind::AcpExternal);
+                assert_eq!(model.as_deref(), Some("oc-plain"));
+                assert!(!open_models);
+                break;
+            }
+            Ok(_) => continue,
+            Err(e) => panic!("probe command never sent: {e}"),
+        }
+    }
+}
+
+#[test]
+fn header_probe_failure_rules() {
+    let fixture = || {
+        let mut s = header_menu_state();
+        s.providers.push(catalog_entry(
+            "acp-opencode",
+            "OpenCode",
+            ProviderKind::AcpExternal,
+            true,
+        ));
+        s.provider_models.insert(
+            "acp-opencode".to_string(),
+            vec![header_model_info("oc-plain")],
+        );
+        s.stamp_provider_models_fetched("acp-opencode");
+        s
+    };
+    // Sent probe fails: the probe is marked failed and the menu stays
+    // open on its failure line; retry re-arms it (the timeout pattern).
+    let mut s = fixture();
+    s.toggle_header_model_menu();
+    s.select_header_model("acp-opencode", "oc-plain");
+    assert!(s.header_model_effort_probe_sent);
+    s.apply_client_event(ClientEvent::ProviderActionFailed {
+        rail_id: Some("acp-opencode".to_string()),
+        message: "boom".to_string(),
+    });
+    assert!(
+        s.header_model_menu_open,
+        "a failed probe keeps the menu open"
+    );
+    assert_eq!(
+        s.header_model_effort_probe,
+        Some(("acp-opencode".to_string(), "oc-plain".to_string())),
+        "the failed probe is retained, not dropped"
+    );
+    assert!(
+        s.header_effort_probe_failed(),
+        "the probe is marked failed (clock at its sentinel)"
+    );
+    assert_eq!(
+        s.provider_errors.get("acp-opencode").map(String::as_str),
+        Some("boom"),
+        "the daemon error still lands on the rail"
+    );
+    assert!(
+        s.retry_header_effort_probe(),
+        "retry accepts a daemon-failed probe"
+    );
+    assert!(
+        !s.header_effort_probe_failed(),
+        "retry clears the failure state"
+    );
+    assert!(
+        s.header_model_effort_probe_sent,
+        "the retried load went out on the free rail"
+    );
+    assert!(s.header_model_menu_open, "retry keeps the menu open");
+    // Deferred probe (prefetch held the rail): failure re-queues it.
+    let mut s = fixture();
+    s.provider_busy
+        .insert("acp-opencode".to_string(), "Modeller yükleniyor…");
+    s.toggle_header_model_menu();
+    s.select_header_model("acp-opencode", "oc-plain");
+    assert!(!s.header_model_effort_probe_sent);
+    s.apply_client_event(ClientEvent::ProviderActionFailed {
+        rail_id: Some("acp-opencode".to_string()),
+        message: "boom".to_string(),
+    });
+    assert!(s.header_model_menu_open);
+    assert!(s.header_model_effort_probe_sent, "deferred probe re-queued");
+}
+
+#[test]
+fn header_logout_clears_cached_models() {
+    let mut s = header_menu_state();
+    s.stamp_provider_models_fetched("copilot");
+    assert!(
+        s.provider_models.contains_key("copilot")
+            || s.provider_models_fetched_ms.contains_key("copilot")
+    );
+    s.apply_client_event(ClientEvent::ProviderLogoutDone {
+        rail_id: "copilot".to_string(),
+        response: ProviderLogoutResponse {
+            ok: true,
+            detail: None,
+            error: None,
+        },
+    });
+    assert!(!s.provider_models.contains_key("copilot"));
+    assert!(!s.provider_models_fetched_ms.contains_key("copilot"));
+}
+
+#[test]
+fn header_pick_survives_partial_bot_echo() {
+    let mut s = header_menu_state();
+    s.providers.push(catalog_entry(
+        "acp-opencode",
+        "OpenCode",
+        ProviderKind::AcpExternal,
+        true,
+    ));
+    s.provider_models.insert(
+        "acp-opencode".to_string(),
+        vec![header_model_info("oc-plain")],
+    );
+    s.stamp_provider_models_fetched("acp-opencode");
+    s.toggle_header_model_menu();
+    s.select_header_model("acp-opencode", "oc-plain");
+    assert_eq!(s.bot_edit.model, "oc-plain");
+    // Partial echo: provider_config landed, model still the old one.
+    let mut echo = s.bots[0].clone();
+    echo.provider_config = Some(ProviderConfig {
+        acp_preset: Some(AcpPreset::OpenCode),
+        ..Default::default()
+    });
+    s.apply_client_event(ClientEvent::BotUpdated(echo));
+    assert_eq!(
+        s.bot_edit.model, "oc-plain",
+        "draft must not rewind to the old model"
+    );
+    assert_eq!(s.bot_edit.provider, ProviderKind::AcpExternal);
+}
+
+#[test]
+fn header_counts_include_pinned_only_provider() {
+    let mut s = header_menu_state();
+    s.toggle_header_pinned_model("openai-compat", "demo-model");
+    s.toggle_header_pinned_model("openai-compat", "gpt-x");
+    assert_eq!(s.header_model_counts(), (2, 1));
 }
 
 #[test]
@@ -385,29 +908,30 @@ fn panel_effort_chips_select_draft_effort() {
 }
 
 #[test]
-fn header_filter_custom_and_sections() {
+fn header_custom_model_and_pinned_rail_pane() {
     let mut s = header_menu_state();
-    s.provider_models.get_mut("openai-compat").unwrap()[0].supports_vision = Some(true);
     assert!(s.add_header_custom_model("openai-compat", "my-model"));
     assert!(!s.add_header_custom_model("openai-compat", "my-model"));
-    s.header_capability_filter = Some("vision".to_string());
-    let groups = s.header_model_groups();
-    let ids: Vec<&str> = groups[0].models.iter().map(|m| m.id.as_str()).collect();
-    // Pinned current row stays; the vision model stays; the custom
-    // model (capability unreported) drops out under the filter.
-    assert_eq!(ids, vec!["demo-model", "gpt-x"]);
-    s.header_capability_filter = None;
-    s.toggle_header_pinned_model("openai-compat", "gpt-x");
-    s.record_header_recent("copilot", "mai-code-2-flash");
-    let sections = s.header_menu_sections();
-    assert_eq!(sections.len(), 2);
-    assert_eq!(sections[0].0, "Sabitlenenler");
-    assert_eq!(sections[1].0, "Son kullanılanlar");
-    let flat = s.header_model_flat_rows();
-    assert_eq!(flat[0], ("openai-compat".to_string(), "gpt-x".to_string()));
-    assert_eq!(flat[1].1, "mai-code-2-flash");
     let groups = s.header_model_groups();
     assert!(groups[0].models.iter().any(|m| m.id == "my-model"));
+
+    // Pinning moves the model out of its provider pane into the pinned pane,
+    // which becomes the rail's first row.
+    s.toggle_header_pinned_model("openai-compat", "gpt-x");
+    let rail = s.header_rail();
+    assert_eq!(rail[0].label, "Sabitlenenler");
+    assert_eq!(rail[0].count, 1);
+    assert!(rail.iter().any(|e| e.id == "openai-compat"));
+    s.header_rail_focus = Some("#pinned".to_string());
+    assert_eq!(
+        s.header_pane_rows(),
+        vec![("openai-compat".to_string(), "gpt-x".to_string())]
+    );
+    // The provider pane no longer carries the pinned row.
+    s.header_rail_focus = Some("openai-compat".to_string());
+    let ids: Vec<String> = s.header_pane_rows().into_iter().map(|r| r.1).collect();
+    assert!(!ids.contains(&"gpt-x".to_string()));
+    assert!(ids.contains(&"my-model".to_string()));
 }
 
 #[test]
@@ -571,28 +1095,28 @@ fn bulk_restore_tracks_snapshot_and_single_toggle_clears() {
     let mut s = provider_card_state();
     // A bulk action snapshots the pre-action record (None here).
     s.hide_view_header_models("openai-compat");
-    let snapshot = s
-        .bulk_restore
-        .get("openai-compat")
-        .expect("undo snapshot");
+    let snapshot = s.bulk_restore.get("openai-compat").expect("undo snapshot");
     assert!(snapshot.is_none());
     // A single toggle clears this card's strip.
     s.toggle_header_visible_model("openai-compat", "gpt-5");
     assert!(!s.bulk_restore.contains_key("openai-compat"));
     // Bulk again with a record: undo restores the exact pre-action set.
     s.hide_view_header_models("openai-compat");
-    let snapshot = s
-        .bulk_restore
-        .get("openai-compat")
-        .expect("undo snapshot");
+    let snapshot = s.bulk_restore.get("openai-compat").expect("undo snapshot");
     let restored = snapshot.clone().expect("record snapshot");
     assert!(restored.contains("gpt-5"));
     assert!(!restored.contains("plain-chat"));
     s.undo_last_bulk_header_models("openai-compat");
-    assert_eq!(s.header_visible_models.get("openai-compat"), Some(&restored));
+    assert_eq!(
+        s.header_visible_models.get("openai-compat"),
+        Some(&restored)
+    );
     // Undo without a pending snapshot leaves the record alone.
     s.undo_last_bulk_header_models("openai-compat");
-    assert_eq!(s.header_visible_models.get("openai-compat"), Some(&restored));
+    assert_eq!(
+        s.header_visible_models.get("openai-compat"),
+        Some(&restored)
+    );
 }
 
 #[test]
@@ -706,6 +1230,101 @@ fn header_menu_search_uses_shared_alias_matcher() {
 }
 
 #[test]
+fn provider_model_cache_roundtrip_restores_lists_and_stamps() {
+    let mut source = header_menu_state();
+    source.provider_models.insert(
+        "copilot".to_string(),
+        vec![
+            ProviderModelInfo {
+                id: "mai-code-2-flash".to_string(),
+                display_name: Some("MAI Code 2 Flash".to_string()),
+                is_free: true,
+                context_window: Some(128_000),
+                supports_vision: Some(true),
+                ..Default::default()
+            },
+            header_model_info("plain-model"),
+        ],
+    );
+    source.stamp_provider_models_fetched("copilot");
+    let doc = source.provider_model_cache_json();
+
+    let mut restored = AppState::new();
+    restored.apply_provider_model_cache(&doc.to_string());
+    let models = restored
+        .provider_models
+        .get("copilot")
+        .expect("cached list");
+    assert_eq!(models.len(), 2);
+    assert_eq!(models[0].display_name.as_deref(), Some("MAI Code 2 Flash"));
+    assert!(models[0].is_free);
+    assert_eq!(models[0].context_window, Some(128_000));
+    // Fresh from the file: the prefetch must not refetch it.
+    assert!(!restored.provider_models_stale("copilot"));
+
+    // A stamp older than the TTL marks the list for a background refresh;
+    // rows stay on screen meanwhile.
+    restored
+        .provider_models_fetched_ms
+        .insert("copilot".to_string(), 1);
+    assert!(restored.provider_models_stale("copilot"));
+    assert!(restored.provider_models_stale("never-fetched"));
+}
+
+#[test]
+fn providers_loaded_prefetches_models_without_the_menu_open() {
+    let mut s = AppState::new();
+    s.load_demo();
+    s.providers = Vec::new();
+    s.provider_models.clear();
+    s.provider_models_fetched_ms.clear();
+    s.providers_loaded = false;
+    s.header_model_menu_open = false;
+    s.apply_client_event(ClientEvent::ProvidersLoaded(vec![
+        catalog_entry("openai-compat", "OpenAI", ProviderKind::OpenAiCompat, true),
+        catalog_entry("copilot", "Copilot", ProviderKind::CopilotSdk, true),
+    ]));
+    // The catalog alone starts the prefetch: opening the picker later finds
+    // rows or a request already in flight.
+    assert!(s.provider_busy_label("openai-compat").is_some());
+    assert!(s.provider_busy_label("copilot").is_some());
+
+    // A fresh cached list is not fetched again.
+    let mut s = header_menu_state();
+    s.stamp_provider_models_fetched("openai-compat");
+    s.provider_busy.clear();
+    s.queue_header_model_loads();
+    assert!(s.provider_busy_label("openai-compat").is_none());
+    assert!(s.provider_busy_label("copilot").is_some());
+}
+
+#[test]
+fn header_menu_provider_name_search_keeps_the_whole_group() {
+    let mut s = header_menu_state();
+    // A provider's own name is a legitimate query: it keeps that group's rows
+    // instead of dropping the group whose head matched.
+    s.header_model_query = "openai".to_string();
+    let groups = s.header_model_groups();
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].entry_id, "openai-compat");
+    assert_eq!(groups[0].models.len(), 2);
+}
+
+#[test]
+fn header_menu_counts_match_the_rows_and_clear_restores_them() {
+    let mut s = header_menu_state();
+    // demo-model (the bot's, pinned at the top of its own group) + gpt-x.
+    assert_eq!(s.header_model_counts(), (2, 1));
+    s.header_model_query = "eşleşmeyen".to_string();
+    assert_eq!(s.header_model_counts(), (0, 0));
+    s.clear_header_model_search();
+    assert!(s.header_model_query.is_empty());
+    assert!(s.header_rail_focus.is_none());
+    assert!(s.header_model_edit.text.is_empty());
+    assert_eq!(s.header_model_counts(), (2, 1));
+}
+
+#[test]
 fn header_effort_pick_saves_and_keeps_menu_open() {
     let mut s = header_menu_state();
     s.provider_models.insert(
@@ -784,6 +1403,344 @@ fn send_failed_marks_message_and_retry_clears() {
     let msg = s.messages.iter().find(|m| m.id == "local-1").unwrap();
     assert_eq!(msg.send_error, None);
     assert_eq!(s.busy_bot.as_deref(), Some("bot-1"));
+}
+
+#[test]
+fn send_failed_without_matching_row_mints_row_and_drains_queue() {
+    let mut s = AppState::new();
+    s.load_demo();
+    s.messages.clear();
+    s.timeline.clear();
+    // One draft waits behind the busy bot-1 turn.
+    s.queue.push(QueuedDraft {
+        text: "sıradaki".to_string(),
+        attachments: Vec::new(),
+    });
+    s.busy_bot = Some("bot-1".to_string());
+    s.busy_turn = None;
+    s.busy_since = None;
+
+    // The failed content has no optimistic row to mark (history was
+    // replaced): a local row must be minted so the failure stays
+    // visible and retryable, and the freed bot drains the queue.
+    s.apply_client_event(ClientEvent::SendFailed {
+        bot_id: "bot-1".to_string(),
+        content: "kaybolan".to_string(),
+        attachment_ids: vec!["a1".to_string()],
+        error: "daemon kapalı".to_string(),
+    });
+    let failed_row = s
+        .messages
+        .iter()
+        .find(|m| m.text == "kaybolan")
+        .expect("minted visible row for the unmatched failure");
+    assert_eq!(failed_row.role, MessageRole::User);
+    assert_eq!(failed_row.send_error.as_deref(), Some("daemon kapalı"));
+    assert_eq!(s.failed_sends.len(), 1);
+    assert_eq!(
+        s.failed_sends[0].message_id.as_deref(),
+        Some(failed_row.id.as_str())
+    );
+    assert_eq!(s.failed_sends[0].attachment_ids, vec!["a1".to_string()]);
+    // Drain parity: the queued draft was promoted and re-binds busy.
+    assert!(s.queue.is_empty(), "queue advanced after the failed send");
+    assert!(s.messages.iter().any(|m| m.text == "sıradaki"));
+    assert_eq!(s.busy_bot.as_deref(), Some("bot-1"));
+}
+
+#[test]
+fn orphan_failed_send_retries_by_index() {
+    let mut s = AppState::new();
+    s.load_demo();
+    s.failed_sends.push(FailedSend {
+        bot_id: "bot-1".to_string(),
+        content: "yetim".to_string(),
+        attachment_ids: Vec::new(),
+        error: "daemon kapalı".to_string(),
+        message_id: None,
+    });
+    s.retry_failed_send_at(0);
+    assert!(s.failed_sends.is_empty());
+    assert_eq!(s.busy_bot.as_deref(), Some("bot-1"));
+    // Out-of-range index is a no-op, never a panic.
+    s.retry_failed_send_at(9);
+    assert_eq!(s.busy_bot.as_deref(), Some("bot-1"));
+}
+
+#[test]
+fn pre_delta_turn_error_mints_assistant_error_row() {
+    let mut s = AppState::new();
+    s.load_demo();
+    s.messages.clear();
+    s.timeline.clear();
+    s.busy_bot = Some("bot-1".to_string());
+    s.busy_turn = Some("turn-err".to_string());
+    s.busy_since = None;
+
+    // No delta ever created a streaming row for turn-err: the error
+    // must still land on a visible assistant row.
+    s.apply_client_event(ClientEvent::Envelope(Box::new(EventEnvelope {
+        event_id: 7,
+        bot_id: Some("bot-1".to_string()),
+        kind: EventKind::TurnError {
+            turn_id: "turn-err".to_string(),
+            error: "sağlayıcı cevap vermedi".to_string(),
+        },
+        created_at: String::new(),
+    })));
+    let m = s
+        .messages
+        .iter()
+        .find(|m| m.turn_id.as_deref() == Some("turn-err"))
+        .expect("turn error row minted before the first token");
+    assert_eq!(m.role, MessageRole::Assistant);
+    assert!(!m.streaming);
+    assert!(
+        m.text.is_empty(),
+        "error is not pasted into the answer text"
+    );
+    let err = m.send_error.as_deref().expect("turn error recorded");
+    assert!(
+        err.contains("sağlayıcı cevap vermedi"),
+        "problem on the line: {err}"
+    );
+    assert!(
+        err.contains("tekrar göndermeyi deneyin"),
+        "fix on the same line: {err}"
+    );
+    assert_eq!(s.busy_bot, None, "terminal error cleared the busy triple");
+
+    // Whitespace-only error -> generic Turkish sentence.
+    let mut s = AppState::new();
+    s.load_demo();
+    s.messages.clear();
+    s.apply_client_event(ClientEvent::Envelope(Box::new(EventEnvelope {
+        event_id: 8,
+        bot_id: Some("bot-1".to_string()),
+        kind: EventKind::TurnError {
+            turn_id: "turn-blank".to_string(),
+            error: "   ".to_string(),
+        },
+        created_at: String::new(),
+    })));
+    let m = s
+        .messages
+        .iter()
+        .find(|m| m.turn_id.as_deref() == Some("turn-blank"))
+        .expect("blank-error row minted");
+    assert_eq!(
+        m.send_error.as_deref(),
+        Some("Yanıt alınamadı — tekrar göndermeyi deneyin.")
+    );
+}
+
+#[test]
+fn empty_turn_completed_notes_empty_response() {
+    // Live path, nothing streamed at all.
+    let mut s = AppState::new();
+    s.load_demo();
+    s.messages.clear();
+    s.timeline.clear();
+    s.apply_turn_completed("bot-1", "turn-empty", "", None, None);
+    let m = s
+        .messages
+        .iter()
+        .find(|m| m.turn_id.as_deref() == Some("turn-empty"))
+        .expect("empty completion row");
+    assert_eq!(m.text, "(boş yanıt)");
+    assert_eq!(
+        m.segments,
+        vec![MsgSegment::Text("(boş yanıt)".to_string())]
+    );
+    assert!(!m.streaming);
+
+    // Tools-only turn: the note lands after the tool segments.
+    let mut s = AppState::new();
+    s.load_demo();
+    s.messages.clear();
+    s.apply_tool_start("bot-1", "turn-tools", "webfetch", "https://ornek.test");
+    s.apply_turn_completed("bot-1", "turn-tools", "", None, None);
+    let m = s
+        .messages
+        .iter()
+        .find(|m| m.turn_id.as_deref() == Some("turn-tools"))
+        .expect("tools-only completion row");
+    assert_eq!(m.text, "(boş yanıt)");
+    assert_eq!(m.tools.len(), 1);
+    assert_eq!(m.tools[0].name, "webfetch");
+
+    // Streamed text survives an empty final (no note appended).
+    let mut s = AppState::new();
+    s.load_demo();
+    s.messages.clear();
+    s.apply_text_delta("bot-1", "turn-live", "merhaba");
+    s.apply_turn_completed("bot-1", "turn-live", "", None, None);
+    let m = s
+        .messages
+        .iter()
+        .find(|m| m.turn_id.as_deref() == Some("turn-live"))
+        .expect("live completion row");
+    assert_eq!(m.text, "merhaba");
+
+    // DTO path (no live row): the stored empty completion gets the
+    // same note.
+    let mut s = AppState::new();
+    s.load_demo();
+    s.messages.clear();
+    s.timeline.clear();
+    s.apply_envelope(EventEnvelope {
+        event_id: 11,
+        bot_id: Some("bot-1".to_string()),
+        kind: EventKind::TurnCompleted {
+            turn_id: "turn-dto".to_string(),
+            usage: None,
+            message: MessageDto {
+                id: "m-dto".to_string(),
+                bot_id: "bot-1".to_string(),
+                role: MessageRole::Assistant,
+                content_text: String::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                token_count: 0,
+                is_pruned: false,
+                raw_artifact_path: None,
+                attachments: Vec::new(),
+                created_at: "2026-12-12T10:00:00".to_string(),
+            },
+        },
+        created_at: String::new(),
+    });
+    let m = s
+        .messages
+        .iter()
+        .find(|m| m.id == "m-dto")
+        .expect("dto row");
+    assert_eq!(m.text, "(boş yanıt)");
+}
+
+#[test]
+fn failed_decide_rolls_back_pending_and_snapshot_restores_live() {
+    let mut s = avatar_test_state();
+    s.last_poll_secs = 50.0;
+    push_test_approval(&mut s, "a1", "bot-1", ApprovalStatus::Pending);
+    s.decide_approval("a1", ApprovalDecision::Deny, true);
+    assert_eq!(s.approvals[0].status, ApprovalStatus::Denied);
+    assert!(
+        s.approval_mode_auto,
+        "always flipped the mode optimistically"
+    );
+    assert!(s.avatar_blocked_until.contains_key("bot-1"));
+
+    // The decide call fails (generic Failed at this layer): the card
+    // returns to Pending, the mode flip and Blocked stamp revert,
+    // and the failure message stays visible.
+    s.apply_client_event(ClientEvent::Failed("onay kaydedilemedi".to_string()));
+    assert_eq!(s.approvals[0].status, ApprovalStatus::Pending);
+    assert!(s.approvals[0].decided_at.is_none());
+    assert!(s.approvals[0].decided_by.is_none());
+    assert!(!s.approval_mode_auto, "pre-flip mode restored");
+    assert!(!s.avatar_blocked_until.contains_key("bot-1"));
+    assert_eq!(s.connection, ConnectionStatus::Offline);
+    assert!(
+        s.bench_note
+            .as_deref()
+            .is_some_and(|n| n.contains("onay kaydedilemedi")),
+        "failure message visible, not discarded: {:?}",
+        s.bench_note
+    );
+
+    // A successful snapshot proves the transport again: Live returns
+    // without a WsStatus transition and the Hata note clears.
+    s.apply_client_event(ClientEvent::BotsLoaded(vec![demo_bot(
+        "bot-1", "Alpha", true,
+    )]));
+    assert_eq!(s.connection, ConnectionStatus::Live);
+    assert!(s.bench_note.is_none());
+}
+
+#[test]
+fn confirmed_approval_survives_generic_failure() {
+    let mut s = avatar_test_state();
+    push_test_approval(&mut s, "a1", "bot-1", ApprovalStatus::Pending);
+    s.decide_approval("a1", ApprovalDecision::Approve, false);
+    // Server confirms: the pending marker is gone from here on.
+    let mut resolved = s.approvals[0].clone();
+    resolved.status = ApprovalStatus::Approved;
+    s.apply_approval(resolved);
+    s.apply_client_event(ClientEvent::Failed("ağ hatası".to_string()));
+    assert_eq!(s.approvals[0].status, ApprovalStatus::Approved);
+}
+
+#[test]
+fn turn_model_resolved_notes_substitution_and_survives_completion() {
+    let resolved_env = |turn_id: &str, requested: &str, resolved: &str| {
+        ClientEvent::Envelope(Box::new(EventEnvelope {
+            event_id: 21,
+            bot_id: Some("bot-1".to_string()),
+            kind: EventKind::TurnModelResolved {
+                turn_id: turn_id.to_string(),
+                requested_model: requested.to_string(),
+                resolved_model: resolved.to_string(),
+            },
+            created_at: String::new(),
+        }))
+    };
+
+    // Substitution on a live streaming row: note lands on the row…
+    let mut s = AppState::new();
+    s.load_demo();
+    s.messages.clear();
+    s.timeline.clear();
+    s.apply_text_delta("bot-1", "turn-m", "merhaba");
+    s.apply_client_event(resolved_env("turn-m", "gpt-secilmis", "gpt-gercek"));
+    let m = s
+        .messages
+        .iter()
+        .find(|m| m.turn_id.as_deref() == Some("turn-m"))
+        .expect("streaming row");
+    assert_eq!(
+        m.summary.as_deref(),
+        Some("Seçilen gpt-secilmis yerine gpt-gercek kullanıldı")
+    );
+    // …and its own TurnCompleted (summary: None) must not wipe it.
+    s.apply_turn_completed("bot-1", "turn-m", "merhaba", None, None);
+    let m = s
+        .messages
+        .iter()
+        .find(|m| m.turn_id.as_deref() == Some("turn-m"))
+        .expect("completed row");
+    assert_eq!(
+        m.summary.as_deref(),
+        Some("Seçilen gpt-secilmis yerine gpt-gercek kullanıldı")
+    );
+
+    // Opaque `auto` selection resolving before any delta: the row is
+    // minted for the note and the wording names the resolution.
+    let mut s = AppState::new();
+    s.load_demo();
+    s.messages.clear();
+    s.apply_client_event(resolved_env("turn-auto", "auto", "claude-x"));
+    let m = s
+        .messages
+        .iter()
+        .find(|m| m.turn_id.as_deref() == Some("turn-auto"))
+        .expect("row minted for the auto-resolution note");
+    assert_eq!(
+        m.summary.as_deref(),
+        Some("Otomatik seçim claude-x modeline çözümlendi")
+    );
+
+    // Pinned model resolving to itself: no note, no minted row.
+    let mut s = AppState::new();
+    s.load_demo();
+    s.messages.clear();
+    s.apply_client_event(resolved_env("turn-same", "gpt-x", "gpt-x"));
+    assert!(
+        s.messages
+            .iter()
+            .all(|m| m.turn_id.as_deref() != Some("turn-same")),
+        "self-resolution must not mint a row"
+    );
 }
 
 #[test]
@@ -891,17 +1848,32 @@ fn done_pulse_on_busy_to_idle_edge() {
     s.tick_live_avatars(21.0);
     assert_eq!(s.avatar_done_until["bot-1"], 25.0);
     let bot1 = s.bots[0].clone();
-    assert_eq!(crate::bot_list::bot_avatar_state(&bot1, &s), AvatarState::Done);
+    assert_eq!(
+        crate::bot_list::bot_avatar_state(&bot1, &s),
+        AvatarState::Done
+    );
     // After expiry the bot is Idle and the stamp is not refreshed.
     s.tick_live_avatars(26.0);
-    assert_eq!(crate::bot_list::bot_avatar_state(&bot1, &s), AvatarState::Idle);
+    assert_eq!(
+        crate::bot_list::bot_avatar_state(&bot1, &s),
+        AvatarState::Idle
+    );
     s.tick_live_avatars(27.0);
     assert_eq!(s.avatar_done_until["bot-1"], 25.0);
     // Pure edge helper.
-    assert!(avatar_done_pulse(Some(AvatarState::Working), AvatarState::Idle));
-    assert!(!avatar_done_pulse(Some(AvatarState::Idle), AvatarState::Idle));
+    assert!(avatar_done_pulse(
+        Some(AvatarState::Working),
+        AvatarState::Idle
+    ));
+    assert!(!avatar_done_pulse(
+        Some(AvatarState::Idle),
+        AvatarState::Idle
+    ));
     assert!(!avatar_done_pulse(None, AvatarState::Idle));
-    assert!(!avatar_done_pulse(Some(AvatarState::Thinking), AvatarState::Done));
+    assert!(!avatar_done_pulse(
+        Some(AvatarState::Thinking),
+        AvatarState::Done
+    ));
 }
 
 #[test]
@@ -996,16 +1968,24 @@ fn tick_covers_busy_and_approval_bots() {
 fn hovered_idle_bot_ticks_and_follows_pointer() {
     let mut s = avatar_test_state();
     // bot-2 idle, not selected/busy: only the hover wakes it.
-    s.avatar_boxes.insert("bot-2".to_string(), (100.0, 100.0, 52.0, 52.0));
+    s.avatar_boxes
+        .insert("bot-2".to_string(), (100.0, 100.0, 52.0, 52.0));
     s.avatar_hover_bot = Some("bot-2".to_string());
     s.pointer_window = Some((150.0, 126.0));
     s.tick_live_avatars(40.0);
-    assert!(s.live_poses.contains_key("bot-2"), "hovered idle bot ticked");
+    assert!(
+        s.live_poses.contains_key("bot-2"),
+        "hovered idle bot ticked"
+    );
     for i in 1..=20 {
         s.tick_live_avatars(40.0 + f64::from(i) * 0.05);
     }
     let pose = s.live_poses["bot-2"];
-    assert!(pose.gaze_x > 0.15, "gaze follows pointer right: {}", pose.gaze_x);
+    assert!(
+        pose.gaze_x > 0.15,
+        "gaze follows pointer right: {}",
+        pose.gaze_x
+    );
     assert!(
         pose.gaze_y.abs() < 0.35,
         "pointer level with the eyes: {}",
@@ -1016,13 +1996,17 @@ fn hovered_idle_bot_ticks_and_follows_pointer() {
 #[test]
 fn pointer_leaving_reach_clears_hover_and_eases_back() {
     let mut s = avatar_test_state();
-    s.avatar_boxes.insert("bot-2".to_string(), (100.0, 100.0, 52.0, 52.0));
+    s.avatar_boxes
+        .insert("bot-2".to_string(), (100.0, 100.0, 52.0, 52.0));
     s.avatar_hover_bot = Some("bot-2".to_string());
     s.pointer_window = Some((150.0, 126.0));
     for i in 0..=20 {
         s.tick_live_avatars(40.0 + f64::from(i) * 0.05);
     }
-    assert!(s.live_avatars["bot-2"].follow().attention > 0.5, "following");
+    assert!(
+        s.live_avatars["bot-2"].follow().attention > 0.5,
+        "following"
+    );
     s.pointer_window = Some((900.0, 900.0));
     s.tick_live_avatars(41.1);
     assert_eq!(s.avatar_hover_bot, None, "hover cleared outside 2x reach");
@@ -1049,14 +2033,22 @@ fn idle_unhovered_bot_rests_still() {
 fn appearance_tab_selected_bot_follows_pointer() {
     let mut s = avatar_test_state();
     s.appearance_bot_id = Some("bot-1".to_string());
-    s.avatar_boxes.insert("bot-1".to_string(), (100.0, 100.0, 104.0, 104.0));
+    s.avatar_boxes
+        .insert("bot-1".to_string(), (100.0, 100.0, 104.0, 104.0));
     s.pointer_window = Some((200.0, 148.0));
     for i in 0..=20 {
         s.tick_live_avatars(40.0 + f64::from(i) * 0.05);
     }
     let pose = s.live_poses["bot-1"];
-    assert!(pose.gaze_x > 0.2, "appearance preview gazes at pointer: {}", pose.gaze_x);
-    assert!(!s.live_avatars["bot-1"].idle_rest, "preview bot never rests in its tab");
+    assert!(
+        pose.gaze_x > 0.2,
+        "appearance preview gazes at pointer: {}",
+        pose.gaze_x
+    );
+    assert!(
+        !s.live_avatars["bot-1"].idle_rest,
+        "preview bot never rests in its tab"
+    );
 }
 
 #[test]
@@ -1065,7 +2057,10 @@ fn composer_draft_parks_per_bot() {
     s.select_bot("bot-1");
     s.draft.text = "birinci bot taslağı".to_string();
     s.select_bot("bot-2");
-    assert!(s.draft.text.is_empty(), "bot-2 starts with its own empty draft");
+    assert!(
+        s.draft.text.is_empty(),
+        "bot-2 starts with its own empty draft"
+    );
     s.draft.text = "ikinci bot taslağı".to_string();
     s.select_bot("bot-1");
     assert_eq!(s.draft.text, "birinci bot taslağı", "bot-1 draft restored");
@@ -1076,9 +2071,15 @@ fn composer_draft_parks_per_bot() {
     assert_eq!(s.draft.text, "ikinci bot taslağı");
     // Clearing bot-2 drops its draft everywhere; bot-1 keeps its own.
     s.clear_chat("bot-2");
-    assert!(s.draft.text.is_empty(), "selected bot draft cleared with its chat");
+    assert!(
+        s.draft.text.is_empty(),
+        "selected bot draft cleared with its chat"
+    );
     s.select_bot("bot-1");
-    assert_eq!(s.draft.text, "birinci bot taslağı", "other bot draft survives");
+    assert_eq!(
+        s.draft.text, "birinci bot taslağı",
+        "other bot draft survives"
+    );
 }
 
 #[test]
@@ -1086,12 +2087,21 @@ fn select_bot_stamps_avatar_pop() {
     let mut s = avatar_test_state();
     s.last_poll_secs = 40.0;
     s.select_bot("bot-2");
-    s.tick_live_avatars(40.1);
+    s.tick_live_avatars(40.06);
     let pose = s.live_poses["bot-2"];
-    assert!(pose.lift > 0.3, "selection pop lifts: {}", pose.lift);
-    s.tick_live_avatars(40.7);
+    assert!(
+        pose.squash < -0.05,
+        "hop anticipation crouch: {}",
+        pose.squash
+    );
+    s.tick_live_avatars(40.35);
+    let pose = s.live_poses["bot-2"];
+    assert!(pose.lift > 0.3, "selection pop launch lift: {}", pose.lift);
+    assert!(pose.hop_dy < -2.0, "airborne: {}", pose.hop_dy);
+    s.tick_live_avatars(41.1);
     let pose = s.live_poses["bot-2"];
     assert_eq!(pose.lift, 0.0, "pop expires into idle rest");
+    assert_eq!(pose.squash, 0.0);
 }
 
 #[test]
@@ -1102,7 +2112,10 @@ fn denied_approval_stamps_blocked_six_seconds() {
     s.decide_approval("a1", ApprovalDecision::Deny, false);
     assert_eq!(s.avatar_blocked_until["bot-1"], 56.0);
     let bot1 = s.bots[0].clone();
-    assert_eq!(crate::bot_list::bot_avatar_state(&bot1, &s), AvatarState::Blocked);
+    assert_eq!(
+        crate::bot_list::bot_avatar_state(&bot1, &s),
+        AvatarState::Blocked
+    );
     // Approve path stamps nothing.
     push_test_approval(&mut s, "a2", "bot-1", ApprovalStatus::Pending);
     s.decide_approval("a2", ApprovalDecision::Approve, false);
@@ -1135,6 +2148,12 @@ fn pose_changed_epsilon_covers_new_fields() {
     let mut d = a;
     d.lift = 0.01;
     assert!(pose_changed(&a, &d));
+    let mut e = a;
+    e.squash = 0.01;
+    assert!(pose_changed(&a, &e), "hop squash participates");
+    let mut f = a;
+    f.sparkle = 0.01;
+    assert!(pose_changed(&a, &f), "sparkle participates");
 }
 
 /// Sub-EPS drift must accumulate against the presented (committed) pose,
@@ -1161,7 +2180,10 @@ fn slow_pose_drift_commits_against_presented_frame() {
     let i = first_commit.expect("drift accumulates past EPS within 0.2 s");
     assert!(i >= 2, "first sub-EPS polls must not commit: tick {i}");
     let presented = s.live_poses["bot-1"];
-    assert!(pose_changed(&committed, &presented), "presented pose actually moved");
+    assert!(
+        pose_changed(&committed, &presented),
+        "presented pose actually moved"
+    );
     assert_eq!(presented.blink, 0.0, "no blink inside the window");
 }
 
@@ -1191,32 +2213,58 @@ fn bot_create_submit_validates_base_url_and_guards_double_submit() {
     s.bot_create_text("base_url", "https://api.example.com/v1".to_string());
     assert!(s.submit_bot_create());
     assert!(s.bot_create.submitting);
-    assert!(!s.submit_bot_create(), "second submit while in flight is a no-op");
+    assert!(
+        !s.submit_bot_create(),
+        "second submit while in flight is a no-op"
+    );
 }
 
 #[test]
 fn deterministic_appearance_is_stable_for_same_name() {
     use crate::state::bot_create::deterministic_appearance;
-    assert_eq!(deterministic_appearance("Alpha"), deterministic_appearance("Alpha"));
-    assert_eq!(deterministic_appearance("  Alpha  "), deterministic_appearance("Alpha"));
+    assert_eq!(
+        deterministic_appearance("Alpha"),
+        deterministic_appearance("Alpha")
+    );
+    assert_eq!(
+        deterministic_appearance("  Alpha  "),
+        deterministic_appearance("Alpha")
+    );
     // Empty (or whitespace-only) names hash stably too: the same
     // fallback pick every time, never a panic or a random body.
     assert_eq!(deterministic_appearance(""), deterministic_appearance(""));
-    assert_eq!(deterministic_appearance("   "), deterministic_appearance(""));
+    assert_eq!(
+        deterministic_appearance("   "),
+        deterministic_appearance("")
+    );
 }
 
 #[test]
 fn deterministic_appearance_varies_body_and_stays_in_catalog() {
     use crate::state::bot_create::deterministic_appearance;
     use std::collections::HashSet;
-    let names = ["Alpha", "Beta", "Gamma", "Delta", "Nova", "Atlas", "Lyra", "Orion"];
-    let bodies: HashSet<&str> = names.iter().map(|n| deterministic_appearance(n).0).collect();
-    assert!(bodies.len() >= 3, "expected varied bodies over 8 names, got {bodies:?}");
+    let names = [
+        "Alpha", "Beta", "Gamma", "Delta", "Nova", "Atlas", "Lyra", "Orion",
+    ];
+    let bodies: HashSet<&str> = names
+        .iter()
+        .map(|n| deterministic_appearance(n).0)
+        .collect();
+    assert!(
+        bodies.len() >= 3,
+        "expected varied bodies over 8 names, got {bodies:?}"
+    );
     for name in names.iter().chain([""].iter()) {
         let (body, hue) = deterministic_appearance(name);
-        assert!(kumo_proto::APPEARANCE_BODY_IDS.contains(&body), "{body} not in catalog");
+        assert!(
+            kumo_proto::APPEARANCE_BODY_IDS.contains(&body),
+            "{body} not in catalog"
+        );
         if let Some(h) = hue {
-            assert!(kumo_proto::APPEARANCE_HUE_PRESETS.contains(&h), "hue {h} not a preset");
+            assert!(
+                kumo_proto::APPEARANCE_HUE_PRESETS.contains(&h),
+                "hue {h} not a preset"
+            );
         }
     }
 }
@@ -1231,7 +2279,11 @@ fn deterministic_appearance_uses_token_palette_slots() {
     assert_eq!(deterministic_appearance("Atlas").1, Some(320), "pink slot");
     assert_eq!(deterministic_appearance("Alpha").1, Some(55), "orange slot");
     assert_eq!(deterministic_appearance("Gamma").1, Some(145), "green slot");
-    assert_eq!(deterministic_appearance("Beta").1, None, "graphite slot has no hue");
+    assert_eq!(
+        deterministic_appearance("Beta").1,
+        None,
+        "graphite slot has no hue"
+    );
 }
 
 #[test]
@@ -1256,12 +2308,18 @@ fn apply_deterministic_appearance_fills_only_unset_fields() {
     assert_eq!(a.body_id, "cat");
     assert_eq!(a.hue, Some(205));
     // Explicit body only: body kept, hue filled.
-    let mut a = BotAppearance { body_id: "cat".to_string(), ..BotAppearance::default() };
+    let mut a = BotAppearance {
+        body_id: "cat".to_string(),
+        ..BotAppearance::default()
+    };
     apply_deterministic_appearance("Alpha", &mut a);
     assert_eq!(a.body_id, "cat");
     assert_eq!(a.hue, Some(55));
     // Explicit hue only: hue kept, body filled.
-    let mut a = BotAppearance { hue: Some(205), ..BotAppearance::default() };
+    let mut a = BotAppearance {
+        hue: Some(205),
+        ..BotAppearance::default()
+    };
     apply_deterministic_appearance("Alpha", &mut a);
     assert_eq!(a.body_id, "chat");
     assert_eq!(a.hue, Some(205));
@@ -1296,7 +2354,10 @@ fn bot_create_submit_assigns_deterministic_appearance_to_profile() {
         panic!("expected a CreateBot command");
     };
     assert_eq!(request.name, "Alpha");
-    let appearance = request.appearance.clone().expect("appearance assigned at submit");
+    let appearance = request
+        .appearance
+        .clone()
+        .expect("appearance assigned at submit");
     assert_eq!(appearance.body_id, "chat");
     assert_eq!(appearance.hue, Some(55));
     // The profile the server echoes back (store persists
@@ -1346,11 +2407,7 @@ fn header_initiated_load_does_not_open_provider_card() {
 fn pinned_section_hides_allowlist_hidden_model_but_keeps_pin_record() {
     let mut s = provider_card_state();
     s.toggle_header_pinned_model("openai-compat", "plain-chat");
-    let shown = |s: &AppState| {
-        s.header_menu_sections()
-            .iter()
-            .any(|(_, rows)| rows.iter().any(|r| r.1 == "plain-chat"))
-    };
+    let shown = |s: &AppState| s.header_pinned_rows().iter().any(|r| r.1 == "plain-chat");
     assert!(shown(&s));
     s.toggle_header_visible_model("openai-compat", "plain-chat");
     assert!(!shown(&s), "hidden model leaves the shortcut sections");
@@ -1372,7 +2429,10 @@ fn manual_model_toggle_hides_and_restores_via_allowlist() {
     s.toggle_header_visible_model("openai-compat", "my-model:latest");
     assert!(!s.header_model_visible("openai-compat", "my-model:latest"));
     let groups = s.header_model_groups();
-    let group = groups.iter().find(|g| g.entry_id == "openai-compat").unwrap();
+    let group = groups
+        .iter()
+        .find(|g| g.entry_id == "openai-compat")
+        .unwrap();
     assert!(!group.models.iter().any(|m| m.id == "my-model:latest"));
     // Toggling back completes the full universe again: record drops.
     s.toggle_header_visible_model("openai-compat", "my-model:latest");
@@ -1385,11 +2445,18 @@ fn effort_without_default_uses_default_chip_and_clear_restores_it() {
     let mut s = header_menu_state();
     s.provider_models.insert(
         "openai-compat".to_string(),
-        vec![header_model_info_with_efforts("demo-model", &["low", "high"], None)],
+        vec![header_model_info_with_efforts(
+            "demo-model",
+            &["low", "high"],
+            None,
+        )],
     );
     let effort = s.header_effort().expect("effort row");
     assert_eq!(effort.selected, None);
-    assert!(effort.uses_default, "no stored effort + no default = default chip");
+    assert!(
+        effort.uses_default,
+        "no stored effort + no default = default chip"
+    );
 
     s.select_header_effort("high");
     assert_eq!(s.bot_edit.acp_effort, "high");
@@ -1503,4 +2570,132 @@ fn thought_fragments_split_by_tool_or_text_stay_separate_segments() {
     assert_eq!(m.text, "Merhaba!");
     assert_eq!(m.segments.len(), 6);
     assert_eq!(m.segments[5], MsgSegment::Text("!".to_string()));
+}
+
+#[test]
+fn computer_commit_failure_rolls_the_draft_back_to_the_committed_value() {
+    // B1: a rejected computer commit must stop looking saved. The draft
+    // returns to the pre-commit snapshot and the error lands under the
+    // "computer" key (the section's error line reads exactly that key).
+    let mut s = AppState::new();
+    s.load_demo();
+    let bot_id = s.selected_bot.clone().expect("demo bot selected");
+    s.bots
+        .iter_mut()
+        .find(|b| b.id == bot_id)
+        .expect("selected profile")
+        .computer
+        .mode = kumo_proto::ComputerMode::Browser;
+    s.sync_bot_edit();
+    assert_eq!(
+        s.computer_config_draft().mode,
+        kumo_proto::ComputerMode::Browser,
+        "draft seeded from the committed profile"
+    );
+
+    // One pick commits immediately (no text field, so no debounce) and
+    // snapshots the pre-commit value for the failure rollback.
+    s.update_computer_config(|c| c.mode = kumo_proto::ComputerMode::Vm);
+    assert_eq!(s.computer_config_draft().mode, kumo_proto::ComputerMode::Vm);
+    assert_eq!(s.bot_edit.bot_pending_field.as_deref(), Some("computer"));
+    assert_eq!(
+        s.selected_bot_profile().expect("profile").computer.mode,
+        kumo_proto::ComputerMode::Browser,
+        "no optimistic profile write"
+    );
+
+    s.apply_client_event(ClientEvent::BotUpdateFailed {
+        field: Some("computer".to_string()),
+        message: "kaydedilemedi".to_string(),
+    });
+    assert_eq!(
+        s.computer_config_draft().mode,
+        kumo_proto::ComputerMode::Browser,
+        "failed pick rolled back to the pre-commit snapshot"
+    );
+    assert_eq!(
+        s.bot_edit.field_errors.get("computer").map(String::as_str),
+        Some("kaydedilemedi"),
+        "the section's error slot carries the failure"
+    );
+    assert!(
+        !s.bot_edit.field_errors.contains_key("provider_config"),
+        "a computer failure is not misrouted into the provider_config slot"
+    );
+    assert!(
+        s.bot_edit.bot_pending_field.is_none(),
+        "pending commit cleared"
+    );
+    assert!(s.bot_edit.computer_rollback.is_none(), "snapshot consumed");
+}
+
+#[test]
+fn computer_pick_survives_a_partial_bot_echo() {
+    // M1: a rapid sequence of toggles must not be rewound by an echo
+    // that answers an earlier request and carries the old config.
+    let mut s = AppState::new();
+    s.load_demo();
+    let bot_id = s.selected_bot.clone().expect("demo bot selected");
+    let mut committed = s.selected_bot_profile().expect("profile").computer.clone();
+    committed.mode = kumo_proto::ComputerMode::Browser;
+    s.bots
+        .iter_mut()
+        .find(|b| b.id == bot_id)
+        .expect("selected profile")
+        .computer = committed.clone();
+    s.sync_bot_edit();
+    assert_eq!(s.computer_config_draft(), committed);
+
+    // The pick moves the draft only; the profile keeps the server's
+    // committed copy until the echo lands.
+    s.update_computer_config(|c| c.mode = kumo_proto::ComputerMode::Computer);
+    assert_eq!(
+        s.computer_config_draft().mode,
+        kumo_proto::ComputerMode::Computer
+    );
+    assert_eq!(
+        s.selected_bot_profile().expect("profile").computer.mode,
+        kumo_proto::ComputerMode::Browser,
+        "profile is not written optimistically"
+    );
+
+    // Partial echo answering an earlier request (other field changed,
+    // computer still old): the pending pick owns the draft.
+    let mut partial = s.selected_bot_profile().expect("profile").clone();
+    partial.name = "Yeni ad".to_string();
+    s.apply_client_event(ClientEvent::BotUpdated(partial));
+    assert_eq!(
+        s.computer_config_draft().mode,
+        kumo_proto::ComputerMode::Computer,
+        "pending pick survives the partial echo"
+    );
+    assert_eq!(s.bot_edit.name, "Yeni ad", "other fields adopt the echo");
+
+    // The computer echo lands with the committed config: the draft
+    // settles and the rollback snapshot is dropped.
+    let mut echo = s.selected_bot_profile().expect("profile").clone();
+    echo.computer = s.computer_config_draft();
+    s.apply_client_event(ClientEvent::BotUpdated(echo));
+    assert!(
+        s.bot_edit.bot_pending_field.is_none(),
+        "echo settles the commit"
+    );
+    assert!(
+        s.bot_edit.computer_rollback.is_none(),
+        "settled commit drops the snapshot"
+    );
+    assert_eq!(
+        s.computer_config_draft().mode,
+        kumo_proto::ComputerMode::Computer
+    );
+
+    // A later, non-pending echo seeds the draft from the profile again.
+    let mut later = s.selected_bot_profile().expect("profile").clone();
+    later.computer.mode = kumo_proto::ComputerMode::Off;
+    s.apply_client_event(ClientEvent::BotUpdated(later));
+    assert_eq!(
+        s.computer_config_draft().mode,
+        kumo_proto::ComputerMode::Off,
+        "no pending commit: the echo seeds the draft"
+    );
 }

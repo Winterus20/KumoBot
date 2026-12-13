@@ -3,4 +3,4 @@
 /**
  * Supported built-in ACP (Agent Client Protocol) CLI presets.
  */
-export type AcpPreset = "opencode" | "antigravity" | "custom";
+export type AcpPreset = "opencode" | "antigravity" | "commandcode" | "cline" | "claude_code" | "kilocode" | "grok" | "cursor" | "custom";

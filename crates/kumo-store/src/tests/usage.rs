@@ -6,6 +6,7 @@ async fn usage_records_are_bot_isolated_and_track_unknown_and_estimated_rows() {
     let bot_a = setup_bot(&db).await;
     let bot_b = db
         .create_bot(CreateBotRequest {
+            computer: None,
             name: "Second Bot".into(),
             role: Some(BotRole::Worker),
             provider: ProviderKind::Anthropic,
@@ -85,6 +86,7 @@ async fn cache_creation_tokens_round_trip_through_bot_and_global_totals() {
     let bot = setup_bot(&db).await;
     let other_bot = db
         .create_bot(CreateBotRequest {
+            computer: None,
             name: "Other Bot".into(),
             role: Some(BotRole::Worker),
             provider: ProviderKind::Anthropic,

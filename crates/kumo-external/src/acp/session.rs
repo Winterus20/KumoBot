@@ -15,13 +15,48 @@ use super::transport::{
 };
 
 /// Parsed initialize response: negotiated version, advertised agent
-/// capabilities, authentication methods, and the raw result object.
+/// capabilities, session capabilities (load/resume/close gates),
+/// authentication methods, and the raw result object.
 #[derive(Debug, Clone, Default)]
 pub struct InitializeInfo {
     pub protocol_version: u64,
     pub agent_capabilities: Value,
+    /// `agentCapabilities.sessionCapabilities` verbatim. A capability is
+    /// advertised when its key is present and non-null: the schema's `{}`
+    /// means supported, omitted/`null` means unsupported.
+    pub session_capabilities: Value,
     pub auth_methods: Vec<Value>,
     pub raw: Value,
+}
+
+impl InitializeInfo {
+    /// ACP v1 gates `session/load` on the top-level `loadSession` boolean
+    /// (`sessionCapabilities` does not carry it yet; the schema notes the
+    /// two will be unified in a future version).
+    pub fn supports_load_session(&self) -> bool {
+        self.agent_capabilities
+            .get("loadSession")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    /// `sessionCapabilities.resume` advertised (present object, not null).
+    /// `session/resume` re-attaches a session without replaying history.
+    pub fn supports_session_resume(&self) -> bool {
+        self.session_capability("resume")
+    }
+
+    /// `sessionCapabilities.close` advertised (present object, not null).
+    /// Calling `session/close` without it is a protocol violation.
+    pub fn supports_session_close(&self) -> bool {
+        self.session_capability("close")
+    }
+
+    fn session_capability(&self, name: &str) -> bool {
+        self.session_capabilities
+            .get(name)
+            .is_some_and(|value| !value.is_null())
+    }
 }
 
 /// Operating modes advertised by the agent for one session.
@@ -95,6 +130,18 @@ pub struct PromptOutcome {
     pub usage: Option<Value>,
 }
 
+impl PromptOutcome {
+    /// True when the agent finished the turn normally (`end_turn`).
+    pub fn is_end_turn(&self) -> bool {
+        self.stop_reason.as_deref() == Some("end_turn")
+    }
+
+    /// True when the turn ended because it was cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        self.stop_reason.as_deref() == Some("cancelled")
+    }
+}
+
 pub(super) fn parse_initialize_info(res: Value) -> InitializeInfo {
     let protocol_version = res
         .get("protocolVersion")
@@ -102,6 +149,10 @@ pub(super) fn parse_initialize_info(res: Value) -> InitializeInfo {
         .unwrap_or(0);
     let agent_capabilities = res
         .get("agentCapabilities")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let session_capabilities = agent_capabilities
+        .get("sessionCapabilities")
         .cloned()
         .unwrap_or_else(|| json!({}));
     let auth_methods = res
@@ -112,9 +163,28 @@ pub(super) fn parse_initialize_info(res: Value) -> InitializeInfo {
     InitializeInfo {
         protocol_version,
         agent_capabilities,
+        session_capabilities,
         auth_methods,
         raw: res,
     }
+}
+
+/// Method id of an advertised auth method the client should drive via the
+/// `authenticate` request, if any. Terminal-type methods are excluded: they
+/// run an interactive login command through the client's terminal capability
+/// (`auth.terminal`) and must never be sent to `authenticate`. Methods with
+/// no `type` predate the typed variants and are agent-type by default.
+pub(super) fn authenticatable_auth_method_id(method: &Value) -> Option<String> {
+    let method_type = method.get("type").and_then(|v| v.as_str()).map(str::trim);
+    if matches!(method_type, Some(t) if t.eq_ignore_ascii_case("terminal")) {
+        return None;
+    }
+    method
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
 }
 
 fn parse_mode_item(item: &Value) -> Option<AcpModeInfo> {
@@ -252,7 +322,12 @@ impl AcpClient {
                 ACP_HANDSHAKE_TIMEOUT,
             )
             .await?;
-        Ok(parse_initialize_info(res))
+        let info = parse_initialize_info(res);
+        // Authenticate before any session/prompt traffic: callers drop the
+        // returned InitializeInfo, so the dead `authenticate` seam must be
+        // driven from inside this handshake, not by each call site.
+        self.authenticate_advertised_methods(&info).await;
+        Ok(info)
     }
 
     pub async fn session_new(&self, params: &SessionNewParams) -> ExternalResult<AcpSessionInfo> {
@@ -407,6 +482,29 @@ impl AcpClient {
         .await
     }
 
+    /// Drive the first advertised non-terminal auth method, if any.
+    /// Best-effort: an already-authenticated agent (cached token) or a
+    /// method that needs variables may reject `authenticate`; the following
+    /// `session/new`/`session/prompt` then surfaces the agent's own auth
+    /// error instead of failing this handshake. Terminal methods are
+    /// skipped (see `authenticatable_auth_method_id`).
+    async fn authenticate_advertised_methods(&self, info: &InitializeInfo) {
+        for method in &info.auth_methods {
+            let Some(method_id) = authenticatable_auth_method_id(method) else {
+                continue;
+            };
+            match self.authenticate(&method_id).await {
+                Ok(_) => {
+                    debug!(acp = %self.inner.label, method_id = %method_id, "ACP authenticate succeeded");
+                    return;
+                }
+                Err(err) => {
+                    warn!(acp = %self.inner.label, method_id = %method_id, error = %err, "ACP authenticate rejected; trying next advertised method");
+                }
+            }
+        }
+    }
+
     pub async fn set_config_option(
         &self,
         session_id: &str,
@@ -421,12 +519,17 @@ impl AcpClient {
         .await
     }
 
+    /// Apply the requested model/effort to the session. Returns non-fatal
+    /// warnings for settings the agent ignored. An explicitly requested
+    /// model that the agent rejects through both `session/set_config_option`
+    /// and `session/set_model` is fatal: the turn must not silently continue
+    /// on the session-default model the user did not ask for.
     pub async fn configure_session(
         &self,
         info: &AcpSessionInfo,
         model: &str,
         effort: Option<&str>,
-    ) -> Vec<String> {
+    ) -> ExternalResult<Vec<String>> {
         let mut warnings: Vec<String> = Vec::new();
         let model_trimmed = model.trim();
         if !model_trimmed.is_empty()
@@ -447,22 +550,34 @@ impl AcpClient {
                     )
                     .await
                 {
-                    warn!(acp = %self.inner.label, model = %model_trimmed, error = %fallback_err, "ACP agent ignored model selection; continuing with session default");
-                    warnings.push(format!("Model '{model_trimmed}' seçimi ACP ajanı tarafından yok sayıldı; oturum varsayılanı kullanıldı."));
+                    return Err(ExternalError::ProcessFailed {
+                        code: None,
+                        message: format!(
+                            "ACP agent rejected model '{model_trimmed}' (session/set_config_option: {err}; session/set_model: {fallback_err}); refusing to continue on the session default model"
+                        ),
+                    });
                 }
             }
         }
         if let Some(eff) = effort.map(str::trim).filter(|s| !s.is_empty()) {
-            if let Some(cfg_id) = info.effort_config_id.as_deref() {
-                if let Err(err) = self.set_config_option(&info.session_id, cfg_id, eff).await {
-                    warn!(acp = %self.inner.label, error = %err, "ACP agent ignored effort setting");
+            match info.effort_config_id.as_deref() {
+                Some(cfg_id) => {
+                    if let Err(err) = self.set_config_option(&info.session_id, cfg_id, eff).await {
+                        warn!(acp = %self.inner.label, error = %err, "ACP agent ignored effort setting");
+                        warnings.push(format!(
+                            "Effort '{eff}' ayarı ACP ajanı tarafından yok sayıldı."
+                        ));
+                    }
+                }
+                None => {
+                    warn!(acp = %self.inner.label, effort = %eff, "ACP agent advertises no effort config option; requested effort cannot be applied");
                     warnings.push(format!(
-                        "Effort '{eff}' ayarı ACP ajanı tarafından yok sayıldı."
+                        "Effort '{eff}' istendi ancak ACP ajanı effort config seçeneği sunmuyor; oturum varsayılanı kullanıldı."
                     ));
                 }
             }
         }
-        warnings
+        Ok(warnings)
     }
 
     pub async fn prompt_blocks(
@@ -528,16 +643,90 @@ mod tests {
 
     #[test]
     fn parse_initialize_info_extracts_version_capabilities_and_auth_methods() {
-        let res = json!({ "protocolVersion": 1, "agentCapabilities": { "loadSession": true }, "authMethods": [{ "id": "agent-login", "name": "Agent login" }], "agentInfo": { "name": "mock" } });
+        let res = json!({
+            "protocolVersion": 1,
+            "agentCapabilities": {
+                "loadSession": true,
+                "sessionCapabilities": { "close": {}, "resume": {} }
+            },
+            "authMethods": [{ "id": "agent-login", "name": "Agent login" }],
+            "agentInfo": { "name": "mock" }
+        });
         let info = parse_initialize_info(res.clone());
         assert_eq!(info.protocol_version, 1);
         assert_eq!(info.agent_capabilities["loadSession"], json!(true));
+        assert_eq!(
+            info.session_capabilities,
+            json!({ "close": {}, "resume": {} })
+        );
+        assert!(info.supports_load_session());
+        assert!(info.supports_session_resume());
+        assert!(info.supports_session_close());
         assert_eq!(info.auth_methods.len(), 1);
         assert_eq!(info.auth_methods[0]["id"], json!("agent-login"));
         assert_eq!(info.raw, res);
+
+        // No capabilities block: every optional lifecycle method stays off,
+        // so load/resume/close are never attempted.
         let bare = parse_initialize_info(json!({ "protocolVersion": 1 }));
         assert!(bare.auth_methods.is_empty());
         assert_eq!(bare.agent_capabilities, json!({}));
+        assert_eq!(bare.session_capabilities, json!({}));
+        assert!(!bare.supports_load_session());
+        assert!(!bare.supports_session_resume());
+        assert!(!bare.supports_session_close());
+
+        // Null capability entries mean unsupported (schema: omitted/null =
+        // not advertised, `{}` = supported).
+        let null_caps = parse_initialize_info(json!({
+            "protocolVersion": 1,
+            "agentCapabilities": { "sessionCapabilities": { "resume": null, "close": null } }
+        }));
+        assert!(!null_caps.supports_session_resume());
+        assert!(!null_caps.supports_session_close());
+    }
+
+    #[test]
+    fn authenticatable_auth_method_id_skips_terminal_methods_and_blank_ids() {
+        // Terminal methods run an interactive login command; they must never
+        // be sent to `authenticate` (OpenCode/Antigravity login shape).
+        assert_eq!(
+            authenticatable_auth_method_id(&json!({ "id": "opencode-login", "type": "terminal" })),
+            None
+        );
+        assert_eq!(
+            authenticatable_auth_method_id(&json!({ "id": "agy-login", "type": " Terminal " })),
+            None
+        );
+        // Agent-type and legacy untyped methods are driven via `authenticate`.
+        assert_eq!(
+            authenticatable_auth_method_id(&json!({ "id": "api-key-login", "type": "agent" })),
+            Some("api-key-login".to_string())
+        );
+        assert_eq!(
+            authenticatable_auth_method_id(&json!({ "id": "agent-login", "name": "Agent login" })),
+            Some("agent-login".to_string())
+        );
+        // No usable id: nothing to call.
+        assert_eq!(
+            authenticatable_auth_method_id(&json!({ "type": "agent" })),
+            None
+        );
+        assert_eq!(authenticatable_auth_method_id(&json!({ "id": "  " })), None);
+        assert_eq!(authenticatable_auth_method_id(&json!("agent-login")), None);
+    }
+
+    #[test]
+    fn prompt_outcome_marks_end_turn_and_cancelled() {
+        let ended = parse_prompt_outcome(&json!({ "stopReason": "end_turn" }));
+        assert!(ended.is_end_turn());
+        assert!(!ended.is_cancelled());
+        let cancelled = parse_prompt_outcome(&json!({ "stopReason": "cancelled" }));
+        assert!(!cancelled.is_end_turn());
+        assert!(cancelled.is_cancelled());
+        let unknown = parse_prompt_outcome(&json!({}));
+        assert!(!unknown.is_end_turn());
+        assert!(!unknown.is_cancelled());
     }
 
     #[test]

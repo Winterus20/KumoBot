@@ -37,8 +37,7 @@ fn deterministic_pick(name: &str) -> (&'static str, Option<u16>, Option<&'static
     let hash = crate::avatar::definition::hash_string(name.trim());
     let body_id =
         kumo_proto::APPEARANCE_BODY_IDS[(hash as usize) % kumo_proto::APPEARANCE_BODY_IDS.len()];
-    let (_slot, hue, custom_color) =
-        BOT_COLOR_PALETTE[(hash as usize) % BOT_COLOR_PALETTE.len()];
+    let (_slot, hue, custom_color) = BOT_COLOR_PALETTE[(hash as usize) % BOT_COLOR_PALETTE.len()];
     (body_id, hue, custom_color)
 }
 
@@ -107,7 +106,8 @@ impl AppState {
     /// Close the form and drop the draft (cancel button, success path).
     pub fn close_bot_create(&mut self) {
         self.bot_create = BotCreateState::default();
-        self.form_edits.retain(|key, _| !key.starts_with("bot-create:"));
+        self.form_edits
+            .retain(|key, _| !key.starts_with("bot-create:"));
     }
 
     pub(crate) fn bot_create_value(&self, field: &str) -> String {
@@ -141,9 +141,9 @@ impl AppState {
             "model" if self.bot_create.model.trim().is_empty() => {
                 Some("Model boş olamaz.".to_string())
             }
-            "base_url" if !Self::bot_base_url_is_valid(&self.bot_create.base_url) => Some(
-                "Base URL http:// veya https:// ile başlamalı ve host içermeli.".to_string(),
-            ),
+            "base_url" if !Self::bot_base_url_is_valid(&self.bot_create.base_url) => {
+                Some("Base URL http:// veya https:// ile başlamalı ve host içermeli.".to_string())
+            }
             _ => None,
         }
     }
@@ -189,9 +189,12 @@ impl AppState {
             enabled_plugins: None,
             max_delegation_depth: None,
             appearance: Some(appearance),
+            computer: None,
         };
         self.bot_create.submitting = true;
-        self.send_command(UiCommand::CreateBot { request: Box::new(request) });
+        self.send_command(UiCommand::CreateBot {
+            request: Box::new(request),
+        });
         true
     }
 

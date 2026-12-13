@@ -1,19 +1,16 @@
 //! `switch_model` execution/verification and `bot_delegate` sub-turns.
 
+use super::control::BotRoute;
+use super::reroute::{
+    codex_rail_available, parse_rail_target, provider_config_for_target, rail_target_for_bot,
+    route_switch_block, vault_candidates_for_target, RailTarget, ALL_RAIL_TARGETS,
+};
+use super::{AgentError, AgentLoop, TurnContext};
+use kumo_bots::validate_delegation;
+use kumo_proto::{AcpPreset, ApprovalKind, MessageRole, ProviderKind};
+use kumo_provider::{fetch_anthropic_models, fetch_openai_models};
 use serde_json::json;
 use std::time::Duration;
-use kumo_proto::{AcpPreset, ApprovalKind, MessageRole, ProviderKind};
-use kumo_bots::validate_delegation;
-use kumo_provider::{fetch_anthropic_models, fetch_openai_models};
-use super::{AgentError, AgentLoop, TurnContext};
-use super::reroute::{
-    RailTarget,
-    rail_target_for_bot,
-    parse_rail_target,
-    vault_candidates_for_target,
-    provider_config_for_target,
-    route_switch_block,
-};
 
 impl AgentLoop {
     /// Executes `switch_model`.
@@ -47,10 +44,16 @@ impl AgentLoop {
             .filter(|s| !s.is_empty())
         {
             Some(raw) => parse_rail_target(raw, &ctx.bot).ok_or_else(|| {
-                format!(
-                    "switch_model: unknown provider '{raw}'; use one of token_harbor, acp_opencode, acp_antigravity, copilot_sdk, open_ai_compat, anthropic"
-                )
+                let rails = ALL_RAIL_TARGETS
+                    .iter()
+                    .map(|t| t.rail_id)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("switch_model: unknown provider '{raw}'; use one of {rails}")
             })?,
+            // No provider and no current rail (e.g. a Custom-preset bot):
+            // a model-only switch has no target to resolve, so it fails
+            // honestly instead of inventing a rail. Accepted behavior.
             None => current
                 .ok_or_else(|| "switch_model: cannot determine the current rail".to_string())?,
         };
@@ -81,11 +84,24 @@ impl AgentLoop {
                 target.rail_id
             ));
         }
+        // Rail availability gates acceptance (MAJOR-6): the Codex rail runs
+        // on the user's own binary + sign-in (ADR 0006 — no Vault key), so
+        // both are verified here the same way API-key rails verify a stored
+        // key; otherwise the switch succeeds and the next model call dies
+        // on spawn/login.
+        if target.kind == ProviderKind::CodexAppServer && !codex_rail_available() {
+            return Err(
+                "switch_model refused: codex rail is not available (codex binary missing or not signed in via 'codex login')"
+                    .to_string(),
+            );
+        }
         let warning = self
             .verify_switch_model_listed(&target, &model, secret.as_deref())
             .await;
-        let same_rail =
-            current.is_some_and(|c| c.kind == target.kind && c.acp_preset == target.acp_preset);
+        // Same rail means the same rail id: kind+preset would wrongly
+        // treat two OpenAI-compat rails (e.g. openrouter -> open_ai_compat)
+        // as one and skip approval for a real rail change.
+        let same_rail = current.is_some_and(|c| c.rail_id == target.rail_id);
         if !same_rail {
             match self
                 .require_tool_approval(
@@ -130,7 +146,40 @@ impl AgentLoop {
             *guard += 1;
             *guard
         };
-        self.set_bot_route(&ctx.bot_id, routed.clone());
+        // Provenance is the DB profile at switch time, not `ctx.bot` (which
+        // may already carry a turn-start route overlay) and never the
+        // mutated `routed` copy. A load failure falls back to the turn
+        // snapshot rather than refusing the switch. The fallback snapshot
+        // may already carry that overlay, so the recorded provenance may
+        // equal the overlay's routing instead of the DB routing; the next
+        // DB write then reads as a routing divergence and drops this route
+        // early (conservative, but logged below instead of silent).
+        let provenance_source = match self.inner.db.get_bot(&ctx.bot_id).await {
+            Ok(Some(bot)) => bot,
+            Ok(None) => {
+                tracing::warn!(
+                    bot_id = %ctx.bot_id,
+                    "get_bot returned no profile at switch time; falling back to the \
+                     turn snapshot for route provenance (it may carry a route overlay, \
+                     so this route may drop early at the next DB write)"
+                );
+                ctx.bot.clone()
+            }
+            Err(err) => {
+                tracing::warn!(
+                    bot_id = %ctx.bot_id,
+                    error = ?err,
+                    "get_bot failed at switch time; falling back to the turn snapshot \
+                     for route provenance (it may carry a route overlay, so this route \
+                     may drop early at the next DB write)"
+                );
+                ctx.bot.clone()
+            }
+        };
+        self.set_bot_route(
+            &ctx.bot_id,
+            BotRoute::with_provenance(routed.clone(), &provenance_source),
+        );
         let from_rail = current.map(|c| c.rail_id).unwrap_or("unknown");
         self.push_system_update(
             &ctx.bot_id,
@@ -197,6 +246,22 @@ impl AgentLoop {
                     match mgr {
                         Some(mgr) => mgr
                             .list_copilot_models()
+                            .await
+                            .ok()
+                            .map(|models| models.into_iter().map(|m| m.id).collect::<Vec<_>>()),
+                        None => None,
+                    }
+                }
+                ProviderKind::CodexAppServer => {
+                    let mgr = self
+                        .inner
+                        .external_agents
+                        .read()
+                        .ok()
+                        .and_then(|g| g.clone());
+                    match mgr {
+                        Some(mgr) => mgr
+                            .list_codex_models()
                             .await
                             .ok()
                             .map(|models| models.into_iter().map(|m| m.id).collect::<Vec<_>>()),

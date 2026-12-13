@@ -9,7 +9,11 @@ pub use provider::{build_openai_request_body, OpenAiCompatProvider};
 pub use sse::OpenAiSseParser;
 
 #[cfg(test)]
-pub(crate) use models::{extract_openai_capabilities, extract_pricing_micro};
+pub(crate) use models::{
+    extract_openai_capabilities, extract_pricing_micro, item_supports_chat_endpoint,
+};
+#[cfg(test)]
+pub(crate) use provider::base_url_extra_headers;
 
 #[cfg(test)]
 #[allow(unused_imports)]

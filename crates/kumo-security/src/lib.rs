@@ -1,9 +1,17 @@
 //! Encrypted secret vault and idempotent approval gate.
 
 mod approval;
+pub mod computer_control;
 mod vault;
 
-pub use approval::ApprovalGate;
+pub use approval::{
+    pattern_matches, policy_candidate, ApprovalDecisionOutcome, ApprovalGate, PolicyEvidence,
+    ToolPolicyIdentity,
+};
+pub use computer_control::{
+    classify_form_target, Clearance, ComputerControl, ElementMeta, Observation, Sensitivity,
+    TakeoverChange,
+};
 use thiserror::Error;
 pub use vault::Vault;
 
@@ -205,6 +213,7 @@ mod tests {
                     decision: ApprovalDecision::Approve,
                     decided_by: "web_ui".into(),
                     reason: None,
+                    always: false,
                 },
             )
             .await
@@ -221,6 +230,7 @@ mod tests {
                     decision: ApprovalDecision::Deny,
                     decided_by: "telegram".into(),
                     reason: Some("late click".into()),
+                    always: false,
                 },
             )
             .await

@@ -1,0 +1,29 @@
+{
+ "events": [
+  {
+   "t": 0.3,
+   "type": "tap",
+   "key": "rail-Ayarlar"
+  },
+  {
+   "t": 1.2,
+   "type": "tap",
+   "key": "settings-open-providers"
+  },
+  {
+   "t": 2.0,
+   "type": "tap",
+   "key": "provider-rail-acp_opencode"
+  },
+  {
+   "t": 2.6,
+   "type": "tap",
+   "key": "provider-models-toggle-acp_opencode"
+  },
+  {
+   "t": 3.4,
+   "type": "mark",
+   "name": "providers-models"
+  }
+ ]
+}

@@ -107,9 +107,10 @@ impl Db {
 
     /// Atomically appends an assistant message together with every tool result it declared.
     ///
-    /// The assistant row, all tool rows, and the `bots.updated_at` bump commit in a single
-    /// SQLite transaction, so a cancelled/errored turn can never leave an assistant message whose
-    /// `tool_calls` have no matching `tool` rows (which providers reject with HTTP 400).
+    /// The assistant row and all tool rows commit in a single SQLite transaction;
+    /// `bots.updated_at` does not move here. So a cancelled/errored turn can never leave an
+    /// assistant message whose `tool_calls` have no matching `tool` rows (which providers
+    /// reject with HTTP 400).
     ///
     /// Every tool result must name one of `assistant.tool_calls` by `tool_call_id`, and callers
     /// must supply one result (a stub is fine) per declared call. Either violation is rejected

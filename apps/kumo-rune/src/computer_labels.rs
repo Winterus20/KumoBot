@@ -1,0 +1,851 @@
+//! The one dictionary for computer-use wording (U1 slice): mode, permission,
+//! browser profile, CAPTCHA policy, VM placement, session state, frame
+//! freshness and the action buttons. Every surface (the Bot tab picker,
+//! the right panel's Bilgisayar card, the future overlay and rail badge)
+//! reads its visible text here; a label typed twice is the bug this file
+//! exists to prevent.
+//!
+//! Banned synonyms ("Bırak", "Take over", "Hand back", "Kontrol al"):
+//! the takeover pair is "Devral" / "Ajana geri ver" everywhere, and the
+//! unit test at the bottom keeps the old names out of the dictionary.
+//!
+//! Frame freshness thresholds (3 s live, 10 s gone) are interpreted here
+//! from the server-reported frame age (`frame_state_for_age`); the age
+//! itself never comes from a local clock, so a stale label can only say
+//! what the server measured ("Son kare N sn önce").
+
+use kumo_proto::{
+    BrowserProfileKind, CaptchaPolicy, ComputerAppKind, ComputerMode, ComputerPermissionLevel,
+    ComputerSessionState, ComputerTakeoverAction, VmPlacement,
+};
+
+/// Mode pick text. "Bilgisayarım" is the host machine, "Sanal Makine" the
+/// isolated VM; both are nouns the user picks, not states.
+pub(crate) fn mode_label(mode: ComputerMode) -> &'static str {
+    match mode {
+        ComputerMode::Off => "Kapalı",
+        ComputerMode::Browser => "Tarayıcı",
+        ComputerMode::Computer => "Bilgisayarım",
+        ComputerMode::Vm => "Sanal Makine",
+    }
+}
+
+/// Permission-level text. "Önce sor" (not the bare imperative "Sor") reads
+/// as an offer, in line with the other two level names.
+pub(crate) fn permission_label(level: ComputerPermissionLevel) -> &'static str {
+    match level {
+        ComputerPermissionLevel::Rahat => "Rahat",
+        ComputerPermissionLevel::Sor => "Önce sor",
+        ComputerPermissionLevel::Siki => "Sıkı",
+    }
+}
+
+/// Approval-wait picks the bot panel offers (seconds; `None` = wait
+/// until the user decides). The store accepts any finite value in
+/// `5..=3600`; these five are the choices the panel presents, in
+/// reading order (indefinite first, then growing windows).
+pub(crate) const APPROVAL_TIMEOUT_OPTIONS: [Option<u64>; 5] =
+    [None, Some(30), Some(60), Some(120), Some(300)];
+
+/// Approval-timeout pick text. A stored finite value outside the
+/// offered picks (written through another surface) still reads
+/// honestly as its seconds — no chip matches it, but the words stay
+/// true.
+pub(crate) fn approval_timeout_label(secs: Option<u64>) -> String {
+    match secs {
+        None => "Süresiz".to_string(),
+        Some(secs) => format!("{secs} sn"),
+    }
+}
+
+/// Browser-profile text. The possessive in "Gerçek profilim" is deliberate:
+/// the line names whose profile it is, since the bot may be driving it.
+pub(crate) fn profile_label(kind: BrowserProfileKind) -> &'static str {
+    match kind {
+        BrowserProfileKind::Isolated => "İzole profil",
+        BrowserProfileKind::Real => "Gerçek profilim",
+    }
+}
+
+/// CAPTCHA policy text ("Bana devret" is handing the challenge to the user).
+pub(crate) fn captcha_label(policy: CaptchaPolicy) -> &'static str {
+    match policy {
+        CaptchaPolicy::Try => "Bot denesin",
+        CaptchaPolicy::Handback => "Bana devret",
+        CaptchaPolicy::Never => "Hiç dokunma",
+    }
+}
+
+/// VM placement names (the Bot tab shows them as one read-only line until
+/// the placement picker lands).
+pub(crate) fn vm_placement_label(placement: VmPlacement) -> &'static str {
+    match placement {
+        VmPlacement::Local => "Bu makinede",
+        VmPlacement::Vps => "Kendi VPS'im",
+        VmPlacement::Cloud => "Bulut",
+    }
+}
+
+/// Whether a proto session state has a picture to show. An off, stopped,
+/// disconnected or driverless session has no frame area at all; the card
+/// must not draw an empty preview for it. The state type itself is the
+/// proto enum (Faz C §2.2): the 11 variants and the labels below stay in
+/// lockstep (`proto_session_labels_match_the_dictionary`).
+pub(crate) fn session_shows_frame(state: ComputerSessionState) -> bool {
+    matches!(
+        state,
+        ComputerSessionState::Starting
+            | ComputerSessionState::Ready
+            | ComputerSessionState::BotDriving
+            | ComputerSessionState::UserDriving
+            | ComputerSessionState::BotWaiting
+            | ComputerSessionState::LoginPending
+            | ComputerSessionState::ApprovalPending
+    )
+}
+
+pub(crate) fn session_state_label(state: ComputerSessionState) -> &'static str {
+    match state {
+        ComputerSessionState::Off => "Kapalı",
+        ComputerSessionState::Starting => "Başlatılıyor…",
+        ComputerSessionState::Ready => "Hazır",
+        ComputerSessionState::BotDriving => "Bot sürüyor",
+        ComputerSessionState::UserDriving => "Sen sürüyorsun",
+        ComputerSessionState::BotWaiting => "Bot bekliyor",
+        ComputerSessionState::LoginPending => "Giriş bekliyor",
+        ComputerSessionState::ApprovalPending => "Onay bekliyor",
+        ComputerSessionState::Stopped => "Durduruldu",
+        ComputerSessionState::Disconnected => "Bağlantı koptu",
+        ComputerSessionState::NoDriver => "Sürücü yok",
+    }
+}
+
+/// Freshness of the last screen frame. `Stale` carries the age in seconds;
+/// the backend decides when a frame turns stale (3 s slow, 10 s disconnected).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ComputerFrameState {
+    #[default]
+    Waiting,
+    Live,
+    Stale {
+        seconds: u64,
+    },
+    Failed,
+}
+
+/// Frame line text. "canlı" stays lowercase: it is a status word inside a
+/// row ("Kare   canlı"), not a sentence.
+pub(crate) fn frame_label(frame: ComputerFrameState) -> String {
+    match frame {
+        ComputerFrameState::Waiting => "İlk kare bekleniyor…".to_string(),
+        ComputerFrameState::Live => "canlı".to_string(),
+        ComputerFrameState::Stale { seconds } => format!("Son kare {seconds} sn önce"),
+        ComputerFrameState::Failed => "Kare çözülemedi".to_string(),
+    }
+}
+
+/// Frame freshness thresholds (Faz C §5.2): a frame up to 3 s old reads
+/// "canlı", older than 3 s carries its real age, and past 10 s it is no
+/// frame at all (the session side reports Disconnected, the frame area
+/// closes). The age itself always comes from the server (`age_ms`); these
+/// are the only two numbers the UI interprets.
+pub(crate) const FRAME_LIVE_MAX_MS: u64 = 3_000;
+pub(crate) const FRAME_STALE_MAX_MS: u64 = 10_000;
+
+/// Classifies a server-reported frame age. `None` (no frame captured yet)
+/// and an age past the stale window both read as `Waiting`: past 10 s the
+/// honest text is the session's "Bağlantı koptu", never a fake "canlı".
+pub(crate) fn frame_state_for_age(age_ms: Option<u64>) -> ComputerFrameState {
+    match age_ms {
+        Some(age) if age <= FRAME_LIVE_MAX_MS => ComputerFrameState::Live,
+        Some(age) if age <= FRAME_STALE_MAX_MS => ComputerFrameState::Stale {
+            seconds: age / 1_000,
+        },
+        _ => ComputerFrameState::Waiting,
+    }
+}
+
+/// Whether the decoded picture must stay hidden even though one exists:
+/// past the 10 s stale window the frame state reads `Waiting` (no frame),
+/// so a still-decoded image behind it is a picture the server no longer
+/// backs (Faz C §5.2). The card gates the image on this alone — the
+/// session-side Disconnected may lag a whole session-poll beat behind.
+/// `Failed` (poll stopped after three failures) closes too: its label
+/// carries no age, and the meta age is frozen at the last success, so
+/// the picture could pass for current. Hiding is not deleting — the
+/// RAM picture stays, and a successful retry reopens it with a fresh
+/// server age.
+pub(crate) fn frame_image_closed(state: ComputerFrameState, age_ms: Option<u64>) -> bool {
+    state == ComputerFrameState::Failed
+        || (state == ComputerFrameState::Waiting
+            && age_ms.is_some_and(|age| age > FRAME_STALE_MAX_MS))
+}
+
+/// Why the driver is missing (proto `ComputerDriverUnavailableReason`).
+/// The mode pick stays selectable either way (Faz C §7.1): this line is
+/// the reason shown next to it, and the server's one-line `detail` rides
+/// after it when present.
+pub(crate) fn driver_reason_label(
+    reason: kumo_proto::ComputerDriverUnavailableReason,
+) -> &'static str {
+    use kumo_proto::ComputerDriverUnavailableReason as Reason;
+    match reason {
+        Reason::MissingBinary => "Sürücü yok: kurulu değil",
+        Reason::UnsupportedVersion => "Sürücü sürümü desteklenmiyor",
+        Reason::UnsupportedPlatform => "Bu platformda sürücü yok",
+        Reason::Incompatible => "Sürücü uyumsuz",
+        Reason::SpawnFailed => "Sürücü başlatılamadı",
+        Reason::HandshakeFailed => "Sürücüye bağlanılamadı",
+        Reason::NotStarted => "Sürücü başlatılmadı",
+    }
+}
+
+/// Turkish text for one server driver-reason token (`driver.rs`
+/// `reason_token`: the snake-case names inside 409 messages). The
+/// error line maps the token instead of printing the raw English.
+pub(crate) fn driver_token_label(token: &str) -> Option<&'static str> {
+    match token.trim().to_ascii_lowercase().as_str() {
+        "missing_binary" => Some("Sürücü bulunamadı"),
+        "unsupported_version" => Some("Sürücü sürümü desteklenmiyor"),
+        "unsupported_platform" => Some("Bu platformda sürücü yok"),
+        "incompatible" => Some("Sürücü uyumsuz"),
+        "spawn_failed" => Some("Sürücü başlatılamadı"),
+        "handshake_failed" => Some("Sürücüye bağlanılamadı"),
+        "not_started" => Some("Sürücü başlatılmadı"),
+        "disconnected" => Some("Bağlantı koptu"),
+        _ => None,
+    }
+}
+
+/// The action-error line for one computer-session failure: a 409
+/// driver-token message becomes its Turkish token line (single,
+/// consistent with the NoDriver DTO's reason — never the raw English
+/// token beside it); known server phrases map too; anything else
+/// (transport/decode text) passes through trimmed.
+pub(crate) fn computer_action_error_label(message: &str, status: Option<u16>) -> String {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return "Bilgisayar eylemi başarısız oldu.".to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let driver_family = status == Some(409)
+        || lower.contains("driver unavailable")
+        || lower.starts_with("incompatible driver");
+    if driver_family {
+        // Trailing detail after the last ':' rides along only when it
+        // is not itself the token (the plain token case has none).
+        let detail = trimmed.rsplit_once(':').map(|(_, after)| after.trim());
+        let with_detail = |label: &'static str| match detail {
+            Some(d)
+                if !d.is_empty()
+                    && driver_token_label(d).is_none()
+                    && !d.eq_ignore_ascii_case(trimmed) =>
+            {
+                format!("{label} — {d}")
+            }
+            _ => label.to_string(),
+        };
+        if lower.starts_with("incompatible driver") {
+            return with_detail("Sürücü uyumsuz");
+        }
+        if lower.contains("unsupported version") {
+            let at = lower.find("unsupported version").expect("checked above");
+            let version = trimmed[at + "unsupported version".len()..].trim();
+            return if version.is_empty() {
+                "Sürücü sürümü desteklenmiyor".to_string()
+            } else {
+                format!("Sürücü sürümü desteklenmiyor — {version}")
+            };
+        }
+        for token in [
+            "missing_binary",
+            "unsupported_version",
+            "unsupported_platform",
+            "incompatible",
+            "spawn_failed",
+            "handshake_failed",
+            "not_started",
+            "disconnected",
+        ] {
+            if lower.contains(token) {
+                return with_detail(driver_token_label(token).expect("listed token"));
+            }
+        }
+    }
+    for (needle, label) in [
+        ("computer mode is off", "Bilgisayar modu kapalı"),
+        (
+            "computer mode is browser",
+            "Tarayıcı modunda sürücü kullanılamaz",
+        ),
+        ("start timed out", "Başlatma zaman aşımı"),
+        ("start cancelled", "Başlatma iptal edildi"),
+        (
+            "could not allowlist",
+            "Sürücü sunucusu izin listesine eklenemedi",
+        ),
+    ] {
+        if lower.contains(needle) {
+            return label.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Turkish text for the last 204 frame reason (`X-Kumo-Driver-Reason`
+/// tokens from the server frame path). Unknown reasons keep their
+/// own text — a new server token stays visible instead of vanishing.
+pub(crate) fn frame_reason_label(reason: &str) -> String {
+    let token = reason.trim().to_ascii_lowercase();
+    match token.as_str() {
+        "session not started" | "session_not_started" | "not_started" => {
+            "Oturum başlamadı".to_string()
+        }
+        "no bound window" => "Bağlı pencere yok".to_string(),
+        "timeout" => "Zaman aşımı".to_string(),
+        "frame too large" => "Kare çok büyük".to_string(),
+        _ => driver_token_label(&token)
+            .map(str::to_string)
+            .unwrap_or_else(|| reason.trim().to_string()),
+    }
+}
+
+/// Shown in place of the session row while the mode is on but no
+/// session snapshot has landed yet (the GET has not answered).
+pub(crate) const SESSION_INFO_UNAVAILABLE_LINE: &str = "Oturum bilgisi alınamadı";
+
+/// Passive hint shown on the Bilgisayar card when computer mode is on
+/// and the session is idle/stopped (auto-starts on tool use).
+pub(crate) const AUTO_START_HINT: &str =
+    "Bot bilgisayar aracı kullandığında oturum otomatik başlar";
+
+/// The line for a PATH-resolved driver whose identity was not verified
+/// (Faz C §1.4 / O-7): shown, never silently trusted.
+pub(crate) const DRIVER_UNVERIFIED_LINE: &str = "Sürücü kimliği doğrulanmadı (PATH)";
+
+/// Shown while the human holds the control (Faz C §7, Devralındı row).
+pub(crate) const TAKEOVER_WAITING_LINE: &str = "Devralındı, bot bekliyor";
+
+/// Shown on the same "Kontrol" row when no control lock is wired
+/// (`holder: None`, SEC-F4): neither side holds anything, so the row
+/// says so instead of naming a fabricated holder.
+pub(crate) const CONTROL_UNWIRED_LINE: &str = "Kontrol bağlı değil";
+
+/// Shown after a hand-back until the bot's first fresh read lands
+/// (Faz C §4.4): the first mutation after a takeover is refused.
+pub(crate) const NEEDS_FRESH_READ_LINE: &str = "İlk okuma bekleniyor";
+
+/// Shown while a takeover request is in flight (Faz C §4.1 mitigation):
+/// a click already delivered may still land; the label says so.
+pub(crate) const TAKING_OVER_LINE: &str = "Devralınıyor…";
+
+/// Shown while a hand-back request is in flight — the mirror of
+/// [`TAKING_OVER_LINE`]: pending direction must never collapse into one
+/// word, or a hand-back flight reads as a takeover.
+pub(crate) const HANDING_BACK_LINE: &str = "Ajana geri veriliyor…";
+
+/// The pending-flight line for one takeover action.
+pub(crate) fn pending_takeover_line(action: ComputerTakeoverAction) -> &'static str {
+    match action {
+        ComputerTakeoverAction::Take => TAKING_OVER_LINE,
+        ComputerTakeoverAction::HandBack => HANDING_BACK_LINE,
+    }
+}
+
+/// Parked-call line while the human holds the control (Faz C §4.1/§4.3):
+/// `parked_calls` rides along so the wait is counted, not guessed.
+pub(crate) fn parked_label(count: u32) -> String {
+    format!("Son eylem tamamlanıyor ({count} bekliyor)")
+}
+
+/// UWP/AppContainer target line (Faz C §7): the class is unmeasured, so
+/// mutations there are refused fail-closed and the card says why.
+pub(crate) const UWP_LINE: &str = "UWP desteklenmiyor (ölçülmedi)";
+
+/// Foreground-delivery line (Faz C §4.6): the driver delivered in the
+/// foreground against our settings; the card shows it, never hides it.
+pub(crate) const FOREGROUND_LINE: &str = "Ön plana çıktı (sürücü)";
+
+/// Whether a bound target is the unsupported UWP class.
+pub(crate) fn target_is_uwp(kind: ComputerAppKind) -> bool {
+    kind == ComputerAppKind::Uwp
+}
+
+/// Action button labels (no "Bırak", no "Take over", no "Hand back",
+/// no "Kontrol al"). The card already draws STOP (with its Esc hint),
+/// RETRY while the frame poll is stopped and RESTART on a disconnected
+/// or stopped session; the bottom-center toggle draws TAKE_OVER /
+/// HAND_BACK. Every drawn label has a real handler behind it.
+pub(crate) mod button {
+    pub(crate) const TAKE_OVER: &str = "Devral";
+    pub(crate) const HAND_BACK: &str = "Ajana geri ver";
+    pub(crate) const STOP: &str = "Durdur";
+    pub(crate) const START: &str = "Başlat";
+    pub(crate) const RETRY: &str = "Yeniden dene";
+    pub(crate) const RESTART: &str = "Yeniden başlat";
+    pub(crate) const OPEN_SCREEN: &str = "Ekranı aç";
+    pub(crate) const LOGIN_DONE: &str = "Girişi tamamladım";
+    pub(crate) const CANCEL: &str = "Vazgeç";
+    pub(crate) const SEND_AND_FILL: &str = "Gönder ve doldur";
+    /// Esc hint under the Durdur button (Faz C §4.5): Esc stops only
+    /// while this window has focus; there is no global shortcut.
+    pub(crate) const STOP_ESC_HINT: &str = "Durdur (Esc — pencere odaktayken)";
+
+    /// The one bottom-center toggle's text for the current holder
+    /// (Faz C §4.1): "Devral" while the bot drives, "Ajana geri ver"
+    /// while the human holds. Never a modal, never auto-returned.
+    /// `None` (unwired, SEC-F4) reads neutral — the toggle's visibility
+    /// gate already hides it then, so this is only the total fallback.
+    pub(crate) fn takeover_label(
+        holder: Option<kumo_proto::ComputerControlHolder>,
+    ) -> &'static str {
+        match holder {
+            Some(kumo_proto::ComputerControlHolder::Bot) => TAKE_OVER,
+            Some(kumo_proto::ComputerControlHolder::User) => HAND_BACK,
+            None => super::CONTROL_UNWIRED_LINE,
+        }
+    }
+
+    /// Every action label in the dictionary, in the order the session
+    /// card introduces them. Drawn today: TAKE_OVER / HAND_BACK (the
+    /// bottom-center toggle) and START / STOP / RETRY / RESTART (the
+    /// card). OPEN_SCREEN, LOGIN_DONE, SEND_AND_FILL and CANCEL are
+    /// pre-registered for their Faz C surfaces and are not drawn yet;
+    /// they stay in ALL so the dictionary guards (uniqueness, banned
+    /// synonyms, the card tests' absence asserts) cover them before
+    /// any surface renders them.
+    pub(crate) const ALL: [&str; 10] = [
+        OPEN_SCREEN,
+        TAKE_OVER,
+        HAND_BACK,
+        STOP,
+        START,
+        LOGIN_DONE,
+        SEND_AND_FILL,
+        RETRY,
+        RESTART,
+        CANCEL,
+    ];
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kumo_proto::ComputerControlHolder;
+    use std::collections::HashSet;
+
+    fn mode_labels() -> Vec<&'static str> {
+        [
+            ComputerMode::Off,
+            ComputerMode::Browser,
+            ComputerMode::Computer,
+            ComputerMode::Vm,
+        ]
+        .into_iter()
+        .map(mode_label)
+        .collect()
+    }
+
+    fn permission_labels() -> Vec<&'static str> {
+        [
+            ComputerPermissionLevel::Rahat,
+            ComputerPermissionLevel::Sor,
+            ComputerPermissionLevel::Siki,
+        ]
+        .into_iter()
+        .map(permission_label)
+        .collect()
+    }
+
+    fn profile_labels() -> Vec<&'static str> {
+        [BrowserProfileKind::Isolated, BrowserProfileKind::Real]
+            .into_iter()
+            .map(profile_label)
+            .collect()
+    }
+
+    fn captcha_labels() -> Vec<&'static str> {
+        [
+            CaptchaPolicy::Try,
+            CaptchaPolicy::Handback,
+            CaptchaPolicy::Never,
+        ]
+        .into_iter()
+        .map(captcha_label)
+        .collect()
+    }
+
+    fn placement_labels() -> Vec<&'static str> {
+        [VmPlacement::Local, VmPlacement::Vps, VmPlacement::Cloud]
+            .into_iter()
+            .map(vm_placement_label)
+            .collect()
+    }
+
+    fn timeout_labels() -> Vec<String> {
+        APPROVAL_TIMEOUT_OPTIONS
+            .into_iter()
+            .map(approval_timeout_label)
+            .collect()
+    }
+
+    fn session_labels() -> Vec<&'static str> {
+        [
+            ComputerSessionState::Off,
+            ComputerSessionState::Starting,
+            ComputerSessionState::Ready,
+            ComputerSessionState::BotDriving,
+            ComputerSessionState::UserDriving,
+            ComputerSessionState::BotWaiting,
+            ComputerSessionState::LoginPending,
+            ComputerSessionState::ApprovalPending,
+            ComputerSessionState::Stopped,
+            ComputerSessionState::Disconnected,
+            ComputerSessionState::NoDriver,
+        ]
+        .into_iter()
+        .map(session_state_label)
+        .collect()
+    }
+
+    fn frame_labels() -> Vec<String> {
+        [
+            ComputerFrameState::Waiting,
+            ComputerFrameState::Live,
+            ComputerFrameState::Stale { seconds: 4 },
+            ComputerFrameState::Failed,
+        ]
+        .into_iter()
+        .map(frame_label)
+        .collect()
+    }
+
+    fn assert_unique(group: &str, labels: &[&str]) {
+        let mut seen = HashSet::new();
+        for label in labels {
+            assert!(!label.is_empty(), "{group} has an empty label");
+            assert!(seen.insert(*label), "{group} repeats the label {label}");
+        }
+    }
+
+    #[test]
+    fn every_group_is_non_empty_and_unique() {
+        assert_unique("mode", &mode_labels());
+        assert_unique("permission", &permission_labels());
+        assert_unique("profile", &profile_labels());
+        assert_unique("captcha", &captcha_labels());
+        assert_unique("vm placement", &placement_labels());
+        let timeouts = timeout_labels();
+        let timeout_refs: Vec<&str> = timeouts.iter().map(String::as_str).collect();
+        assert_unique("approval timeout", &timeout_refs);
+        assert_eq!(timeouts.len(), 5, "every offered timeout has a label");
+        assert_unique("session state", &session_labels());
+        let frames = frame_labels();
+        let frames_ref: Vec<&str> = frames.iter().map(String::as_str).collect();
+        assert_unique("frame", &frames_ref);
+        assert_unique("button", &button::ALL);
+        assert_eq!(mode_labels().len(), 4, "every mode has a label");
+        assert_eq!(
+            session_labels().len(),
+            11,
+            "every session state has a label"
+        );
+        assert_eq!(button::ALL.len(), 10, "every action has a label");
+    }
+
+    #[test]
+    fn no_banned_synonym_survives_anywhere_in_the_dictionary() {
+        // The takeover pair is Devral / Ajana geri ver. The old names are
+        // banned outright: two names for one action teach nothing.
+        const BANNED: [&str; 4] = ["Bırak", "Take over", "Hand back", "Kontrol al"];
+        let mut all: Vec<String> = mode_labels()
+            .into_iter()
+            .chain(permission_labels())
+            .chain(profile_labels())
+            .chain(captcha_labels())
+            .chain(placement_labels())
+            .chain(session_labels())
+            .map(str::to_string)
+            .collect();
+        all.extend(frame_labels());
+        all.extend(button::ALL.iter().copied().map(str::to_string));
+        all.extend(extra_lines().iter().map(|s| s.to_string()));
+        for label in &all {
+            let lowered = label.to_lowercase();
+            for banned in BANNED {
+                assert!(
+                    !lowered.contains(&banned.to_lowercase()),
+                    "label {label:?} carries the banned synonym {banned:?}"
+                );
+            }
+        }
+        assert!(
+            all.iter().any(|label| label == "Devral"),
+            "the takeover action is named Devral"
+        );
+        assert!(
+            all.iter().any(|label| label == "Ajana geri ver"),
+            "handing control back is named Ajana geri ver"
+        );
+    }
+
+    #[test]
+    fn frame_labels_say_freshness_in_plain_words() {
+        assert_eq!(
+            frame_label(ComputerFrameState::Waiting),
+            "İlk kare bekleniyor…",
+            "no frame yet is said, not drawn as an empty preview"
+        );
+        assert_eq!(frame_label(ComputerFrameState::Live), "canlı");
+        assert_eq!(
+            frame_label(ComputerFrameState::Stale { seconds: 4 }),
+            "Son kare 4 sn önce",
+            "staleness carries the real age"
+        );
+        assert_eq!(frame_label(ComputerFrameState::Failed), "Kare çözülemedi");
+    }
+
+    #[test]
+    fn a_frame_area_exists_only_while_a_session_can_show_one() {
+        for ended in [
+            ComputerSessionState::Off,
+            ComputerSessionState::Stopped,
+            ComputerSessionState::Disconnected,
+            ComputerSessionState::NoDriver,
+        ] {
+            assert!(
+                !session_shows_frame(ended),
+                "{ended:?} must not own a frame area"
+            );
+        }
+        for active in [
+            ComputerSessionState::Starting,
+            ComputerSessionState::Ready,
+            ComputerSessionState::BotDriving,
+            ComputerSessionState::UserDriving,
+            ComputerSessionState::BotWaiting,
+            ComputerSessionState::LoginPending,
+            ComputerSessionState::ApprovalPending,
+        ] {
+            assert!(session_shows_frame(active), "{active:?} has a frame area");
+        }
+    }
+
+    fn extra_lines() -> Vec<String> {
+        use kumo_proto::ComputerDriverUnavailableReason as Reason;
+        let mut lines: Vec<String> = [
+            driver_reason_label(Reason::MissingBinary),
+            driver_reason_label(Reason::UnsupportedVersion),
+            driver_reason_label(Reason::UnsupportedPlatform),
+            driver_reason_label(Reason::Incompatible),
+            driver_reason_label(Reason::SpawnFailed),
+            driver_reason_label(Reason::HandshakeFailed),
+            driver_reason_label(Reason::NotStarted),
+            DRIVER_UNVERIFIED_LINE,
+            TAKEOVER_WAITING_LINE,
+            CONTROL_UNWIRED_LINE,
+            NEEDS_FRESH_READ_LINE,
+            TAKING_OVER_LINE,
+            HANDING_BACK_LINE,
+            UWP_LINE,
+            FOREGROUND_LINE,
+            button::STOP_ESC_HINT,
+            button::takeover_label(Some(ComputerControlHolder::Bot)),
+            button::takeover_label(Some(ComputerControlHolder::User)),
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        // parked_label formats its count in, so it cannot sit in the
+        // &'static list above — it joins as an owned line (count 1 is
+        // the smallest honest sample).
+        lines.push(approval_timeout_label(None));
+        lines.push(approval_timeout_label(Some(300)));
+        lines.push(parked_label(1));
+        lines.push(SESSION_INFO_UNAVAILABLE_LINE.to_string());
+        lines.push(AUTO_START_HINT.to_string());
+        lines.push(frame_reason_label("session not started"));
+        lines.push(frame_reason_label("no bound window"));
+        lines.push(frame_reason_label("timeout"));
+        lines.push(frame_reason_label("frame too large"));
+        lines
+    }
+
+    #[test]
+    fn driver_reason_and_status_lines_are_unique_and_non_empty() {
+        let lines = extra_lines();
+        // The takeover pair must read as the two dictionary actions.
+        assert!(lines.iter().any(|l| l == "Devral"));
+        assert!(lines.iter().any(|l| l == "Ajana geri ver"));
+        let mut seen = HashSet::new();
+        for line in &lines {
+            assert!(!line.is_empty(), "a status line must not be empty");
+            assert!(seen.insert(line.as_str()), "status line {line:?} repeats");
+        }
+        assert_eq!(
+            button::STOP_ESC_HINT,
+            "Durdur (Esc — pencere odaktayken)",
+            "the Esc hint names its focus condition (Faz C §4.5)"
+        );
+        assert_eq!(TAKEOVER_WAITING_LINE, "Devralındı, bot bekliyor");
+    }
+
+    #[test]
+    fn frame_age_thresholds_match_the_contract_table() {
+        assert_eq!(frame_state_for_age(None), ComputerFrameState::Waiting);
+        assert_eq!(
+            frame_state_for_age(Some(0)),
+            ComputerFrameState::Live,
+            "a just-captured frame is canlı"
+        );
+        assert_eq!(
+            frame_state_for_age(Some(FRAME_LIVE_MAX_MS)),
+            ComputerFrameState::Live,
+            "exactly 3 sn still reads canlı"
+        );
+        assert_eq!(
+            frame_state_for_age(Some(4_000)),
+            ComputerFrameState::Stale { seconds: 4 },
+            "4 sn renders its real age (Faz C §10.4)"
+        );
+        assert_eq!(
+            frame_state_for_age(Some(FRAME_STALE_MAX_MS)),
+            ComputerFrameState::Stale { seconds: 10 }
+        );
+        assert_eq!(
+            frame_state_for_age(Some(11_000)),
+            ComputerFrameState::Waiting,
+            "past 10 sn the frame is gone, never fake-live (Faz C §5.2)"
+        );
+    }
+
+    #[test]
+    fn pending_lines_keep_the_takeover_direction() {
+        assert_eq!(
+            pending_takeover_line(ComputerTakeoverAction::Take),
+            "Devralınıyor…"
+        );
+        assert_eq!(
+            pending_takeover_line(ComputerTakeoverAction::HandBack),
+            "Ajana geri veriliyor…",
+            "a hand-back flight never reads as a takeover"
+        );
+        assert_ne!(TAKING_OVER_LINE, HANDING_BACK_LINE);
+        assert_eq!(parked_label(1), "Son eylem tamamlanıyor (1 bekliyor)");
+    }
+
+    #[test]
+    fn frame_image_closes_past_the_stale_window_and_on_failure() {
+        // Past 10 s the state reads Waiting and the picture must go with
+        // it, even before the session side reports Disconnected.
+        assert!(frame_image_closed(
+            ComputerFrameState::Waiting,
+            Some(FRAME_STALE_MAX_MS + 1)
+        ));
+        assert!(!frame_image_closed(
+            ComputerFrameState::Waiting,
+            Some(FRAME_STALE_MAX_MS)
+        ));
+        assert!(!frame_image_closed(
+            ComputerFrameState::Stale { seconds: 10 },
+            Some(FRAME_STALE_MAX_MS)
+        ));
+        assert!(!frame_image_closed(ComputerFrameState::Waiting, None));
+        assert!(!frame_image_closed(ComputerFrameState::Live, Some(11_000)));
+        // A stopped poll (Failed) closes at any age: the label carries
+        // no age and the meta age is frozen at the last success, so
+        // the picture must not sit beside "Kare çözülemedi" looking
+        // current. The RAM picture stays; a retry success reopens it.
+        assert!(frame_image_closed(ComputerFrameState::Failed, Some(120)));
+        assert!(frame_image_closed(ComputerFrameState::Failed, None));
+    }
+
+    #[test]
+    fn start_label_is_the_card_start_action() {
+        assert_eq!(button::START, "Başlat");
+        assert!(button::ALL.contains(&button::START));
+    }
+
+    #[test]
+    fn driver_tokens_map_to_turkish_error_lines() {
+        // The 409 fail-start message becomes ONE Turkish line — the
+        // raw "driver unavailable: missing_binary" never sits beside
+        // the DTO's Turkish NoDriver reason.
+        assert_eq!(
+            computer_action_error_label("driver unavailable: missing_binary", Some(409)),
+            "Sürücü bulunamadı"
+        );
+        assert_eq!(
+            computer_action_error_label(
+                "driver unavailable: handshake_failed: connection refused",
+                Some(409)
+            ),
+            "Sürücüye bağlanılamadı — connection refused"
+        );
+        assert_eq!(
+            computer_action_error_label("incompatible driver: protocol mismatch", Some(409)),
+            "Sürücü uyumsuz — protocol mismatch"
+        );
+        assert_eq!(
+            computer_action_error_label("driver unavailable: unsupported version 0.1", Some(409)),
+            "Sürücü sürümü desteklenmiyor — 0.1"
+        );
+        assert_eq!(
+            computer_action_error_label("start timed out", Some(409)),
+            "Başlatma zaman aşımı"
+        );
+        // Non-409 transport text passes through untouched.
+        assert_eq!(
+            computer_action_error_label("transport error: refused", None),
+            "transport error: refused"
+        );
+        assert_eq!(
+            computer_action_error_label("  ", Some(409)),
+            "Bilgisayar eylemi başarısız oldu."
+        );
+    }
+
+    #[test]
+    fn frame_204_reasons_map_to_turkish() {
+        assert_eq!(
+            frame_reason_label("session not started"),
+            "Oturum başlamadı"
+        );
+        assert_eq!(frame_reason_label("no bound window"), "Bağlı pencere yok");
+        assert_eq!(frame_reason_label("timeout"), "Zaman aşımı");
+        assert_eq!(frame_reason_label("frame too large"), "Kare çok büyük");
+        // Unknown server tokens stay visible rather than vanishing.
+        assert_eq!(frame_reason_label("some new reason"), "some new reason");
+    }
+
+    #[test]
+    fn approval_timeout_labels_name_the_wait_in_plain_words() {
+        assert_eq!(approval_timeout_label(None), "Süresiz");
+        assert_eq!(approval_timeout_label(Some(30)), "30 sn");
+        assert_eq!(approval_timeout_label(Some(60)), "60 sn");
+        assert_eq!(approval_timeout_label(Some(120)), "120 sn");
+        assert_eq!(approval_timeout_label(Some(300)), "300 sn");
+        // A stored value outside the offered picks still reads true.
+        assert_eq!(approval_timeout_label(Some(45)), "45 sn");
+        assert_eq!(
+            APPROVAL_TIMEOUT_OPTIONS,
+            [None, Some(30), Some(60), Some(120), Some(300)],
+            "the offered picks stay the contracted five, indefinite first"
+        );
+    }
+
+    #[test]
+    fn takeover_button_text_toggles_with_the_holder() {
+        assert_eq!(
+            button::takeover_label(Some(ComputerControlHolder::Bot)),
+            "Devral"
+        );
+        assert_eq!(
+            button::takeover_label(Some(ComputerControlHolder::User)),
+            "Ajana geri ver"
+        );
+        // Unwired (`None`): neutral text, never a fabricated holder action.
+        assert_eq!(button::takeover_label(None), CONTROL_UNWIRED_LINE);
+        assert_eq!(CONTROL_UNWIRED_LINE, "Kontrol bağlı değil");
+    }
+}

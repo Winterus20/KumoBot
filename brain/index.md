@@ -34,6 +34,7 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. **Oturum başında tam m
 | [0003](decisions/0003-security-vault-secret-boundary-and-approvals.md) | Yetki Manifesti, Luau İzolasyonu, Ağ Sınırında Sır Enjeksiyonu ve Onay Kapısı | `accepted` | 2026-12-07 | `security`, `luau`, `core`, `deploy` |
 | [0004](decisions/0004-prompt-cache-integrity-and-sqlite-raw-memory.md) | Prompt Cache Prefix Bütünlüğü ve SQLite Ham Geçmiş Hafızası | `accepted` | 2026-12-07 | `memory`, `core`, `provider`, `bots` |
 | [0005](decisions/0005-react-ui-retirement-rune-single-ui.md) | React UI ve Tauri'nin Kalıcı Emekliliği: Tek UI Rune (Native + Wasm) | `accepted` | 2026-12-11 | `ui` |
+| [0006](decisions/0006-codex-app-server-stdout-exception.md) | Codex app-server için stdio MCP/ACP kuralına istisna | `` |  |  |
 <!-- END GENERATED:decisions -->
 
 ---
@@ -51,17 +52,17 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. **Oturum başında tam m
 
 <!-- BEGIN GENERATED:research -->
 - [research/README.md](research/README.md) — araştırma standardı ve kök docs/ köprüsü; tam harita ve docs listesi orada.
-Toplam 54 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
-- [Kumo Rune yerel frontend denetimi — 2026-12-11](research/2026-12-11-yerel-frontend-audit.md)
-- [OpenCode bağlantısı: ACP stdio mu, server/SDK mı? (2026-12-11)](research/2026-12-11-opencode-acp-vs-server.md)
-- [Frontend İlham Siteleri — Kumo Rune Sentezi (2026-12-11)](research/2026-12-11-frontend-ilham-sentez.md)
-- [Görsel Rakip Karşılaştırması — Neden Rakipler Güzel, Bizimki Vasat Görünüyor (2…](research/2026-12-11-gorsel-rakip-karsilastirma.md)
-- [Component Adayları — B Grubu (2026-12-11)](research/2026-12-11-component-adaylari-b-grubu.md)
-- [Component Adayları — A Grubu (2026-12-11)](research/2026-12-11-component-adaylari-a-grubu.md)
-- [Frontend İlham — B Grubu (2026-12-11)](research/2026-12-11-frontend-ilham-b-grubu.md)
-- [Frontend İlhamı — A Grubu (2026-12-11)](research/2026-12-11-frontend-ilham-a-grubu.md)
-- [Component Adayları — Kısa Liste (2026-12-11)](research/2026-12-11-component-adaylari.md)
-- [Provider Model Kartı — Toplu Seçim ve Arama Planı](research/2026-12-11-provider-model-toplu-secim-arama-plani.md)
+Toplam 83 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+- [Computer Use Master Planı](research/2026-12-12-computer-use-master-plan.md)
+- [Faz D Spike Koşu Kitabı — S-D1..S-D4 (Admin Oturumu)](research/2026-12-13-faz-d-spike-runbook.md)
+- [Faz D Kontratı](research/2026-12-12-computer-use-faz-d-kontrat.md)
+- [Faz C Kontratı](research/2026-12-12-computer-use-faz-c-kontrat.md)
+- [R1 — Açık risk ölçümleri: cua-driver kaynaklı riskler](research/2026-12-12-computer-use-risk-kapanisi.md)
+- [R2 — İç Risklerin Kapanış Planı](research/2026-12-12-ic-riskler-kapanis-plani.md)
+- [Araştırma: Genel Tarama — Rakip Durumu ve "Alabileceklerimiz" (2026-12-12)](research/2026-12-12-genel-tarama-rakip-onerileri.md)
+- [Araştırma: Ayarlar overhaul (2026-12-12)](research/2026-12-12-ayarlar-overhaul-arastirmasi.md)
+- [Araştırma: "Bot çalışıyor" görünürlüğü + genel UI/UX (2026-12-12)](research/2026-12-12-calisma-gorunurlugu-rakip-arastirmasi.md)
+- [Provider catalog boot smoke — 2026-12-12](research/2026-12-12-provider-boot-smoke.md)
 <!-- END GENERATED:research -->
 
 ---
@@ -69,22 +70,22 @@ Toplam 54 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 170 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
-- **2026-12-12** — [2026-12-12 — Branch durumu yeniden doğrulandı (düzeltme mevcut)](log/2026-12-12-branch-durumu-yeniden-dogrulama.md)
-- **2026-12-12** — [2026-12-12 — Branch birleşme durumu netleştirildi (PR #24 kapatıldı)](log/2026-12-12-branch-birlesme.md)
-- **2026-12-12** — [2026-12-12 — GitHub kapanışı (PR #25 merge + v0.1.0-pre-alpha.8)](log/2026-12-12-github-kapanis.md)
-- **2026-12-12** — [2026-12-12 — UI akıcılık hissi araştırması (panel + sohbet kaydırma)](log/2026-12-12-ui-akicilik-arastirmasi.md)
-- **2026-12-12** — [2026-12-12 — Kaydırma akıcılığı: önizleme önbelleği](log/2026-12-12-kaydirma-akisligi-onbellek.md)
-- **2026-12-12** — [2026-12-12 — UI akıcılık düzeltmesi (panel yayı, tekerlek eğrisi, poll işi)](log/2026-12-12-akicilik-duzeltmesi.md)
-- **2026-12-11** — [İkon butonlar + bot satırı sağ-tık temizleme menüsü (2026-12-11)](log/2026-12-11-ui-icons-context-menu.md)
-- **2026-12-11** — [2026-12-11 — Tool Card v3: sentetik çıktı kutuları gizlendi](log/2026-12-11-tool-card-v3.md)
-- **2026-12-11** — [2026-12-11 — Timeline görüntü düzeltmesi: sıralı segmentler](log/2026-12-11-tool-card-duzeltme.md)
-- **2026-12-11** — [2026-12-11 — Tool Call Card timeline'a uyarlandı](log/2026-12-11-tool-call-card.md)
-- **2026-12-11** — [Subagent entegrasyonları: kontur 3D + yeni bot görünümü (2026-12-11)](log/2026-12-11-subagent-integrations.md)
-- **2026-12-11** — [2026-12-11 — Sol panel tek ray (Grok/MausBot deseni)](log/2026-12-11-sol-panel-rail.md)
-- **2026-12-11** — [2026-12-11 — Sol panel kenardan sürüklenebilir genişletme](log/2026-12-11-sol-panel-genisletme.md)
-- **2026-12-11** — [2026-12-11 — Sohbet sekmesi kalktı; her bot kendi sohbeti](log/2026-12-11-sohbet-sekmesi-kalkti.md)
-- **2026-12-11** — [Sohbet ölçüsü 1080 geniş ölçü (2026-12-11)](log/2026-12-11-sohbet-olcusu-1080.md)
+Toplam 200 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-13** — [2026-12-13 — Computer Use: Devral tıklaması, girdi kilidi ve pencere odağı](log/2026-12-13-computer-use-devral-kilit-odak.md)
+- **2026-12-13** — [2026-12-13 — Overlay görünmezliği + DPI tıklama düzeltmesi (canlı doğrulamalı)](log/2026-12-13-overlay-gorunmezlik-dpi-duzeltme.md)
+- **2026-12-13** — [2026-12-13 — Masaüstü overlay genişlemesi: onay kartı, anlatım balonu, girdi kilidi, onay…](log/2026-12-13-desktop-overlay-onay-anlatim-kilit.md)
+- **2026-12-13** — [2026-12-13 — Büyük Dosya Auditi ve Bölme Standardı](log/2026-12-13-buyuk-dosya-auditi.md)
+- **2026-12-13** — [2026-12-13 — Computer-use araç iyileştirmeleri + sistem geneli overlay](log/2026-12-13-computer-use-arac-iyilestirmeleri-overlay.md)
+- **2026-12-13** — [2026-12-13 — Bilgisayar Oturumu Bot-Tetiklemeli Otomatik Başlatma ve Ekran Üstü Devral / ✕](log/2026-12-13-computer-otomatik-baslatma.md)
+- **2026-12-13** — [2026-12-13 — Computer Use Middleware, Görünürlük Koruması ve Onay/Durum Senkronu](log/2026-12-13-computer-use-middleware-ve-senkron.md)
+- **2026-12-13** — [2026-12-13 — Canlı ekran overlay: orbit ışıkları, Devral hapı, sağ üst çıkış](log/2026-12-13-canli-ekran-overlay.md)
+- **2026-12-13** — [UI/UX ve Motion Overhaul (Dalga 1 + Dalga 2)](log/2026-12-13-ui-ux-motion-overhaul.md)
+- **2026-12-13** — [2026-12-13 — Computer Use Wave 3 (Faz C artıkları + Faz D hazırlığı)](log/2026-12-13-computer-use-faz-d-hazirlik.md)
+- **2026-12-12** — [2026-12-12 — Computer Use Wave 2 (Faz C, standard tier)](log/2026-12-12-computer-use-faz-c.md)
+- **2026-12-12** — [2026-12-12 — Computer Use Wave 1 (Faz B kalıntıları + risk düzeltmeleri)](log/2026-12-12-computer-use-wave1.md)
+- **2026-12-12** — [2026-12-12 — Computer Use uygulaması (Faz 0 kapanışı + Faz A)](log/2026-12-12-computer-use-uygulama.md)
+- **2026-12-12** — [2026-12-12 — CLI kaldırma, izole profil, token çipi](log/2026-12-12-kaldirma-izolasyon-token-cipi.md)
+- **2026-12-12** — [2026-12-12 — Sessiz hatalar düzeltme paketi + sağlayıcı birleştirmesi](log/2026-12-12-sessiz-hatalar-provider-duzeltmeleri.md)
 <!-- END GENERATED:log -->
 
 ---

@@ -5,12 +5,10 @@ use kumo_proto::{
 };
 
 impl KumoApiClient {
-    pub async fn list_memories(
-        &self,
-        bot_id: &str,
-    ) -> Result<Vec<MemoryItemDto>, ClientError> {
+    pub async fn list_memories(&self, bot_id: &str) -> Result<Vec<MemoryItemDto>, ClientError> {
         let path = Self::bot_path(bot_id, "/memories");
-        self.request(Method::GET, &path, None, DEFAULT_TIMEOUT).await
+        self.request(Method::GET, &path, None, DEFAULT_TIMEOUT)
+            .await
     }
 
     pub async fn set_memory_pinned(
@@ -27,7 +25,10 @@ impl KumoApiClient {
     /// Polling fallback for the live stream: events after `since`
     /// (api.ts `listEvents`, 30 s timeout).
     pub async fn list_events(&self, since: i64) -> Result<Vec<EventEnvelope>, ClientError> {
-        let path = format!("/api/events?since={}", encode_path_segment(&since.to_string()));
+        let path = format!(
+            "/api/events?since={}",
+            encode_path_segment(&since.to_string())
+        );
         self.request(Method::GET, &path, None, EVENTS_TIMEOUT).await
     }
 
@@ -42,10 +43,7 @@ impl KumoApiClient {
         payload: &DecideApprovalRequest,
     ) -> Result<DecideApprovalResponse, ClientError> {
         let body = json_body(payload)?;
-        let path = format!(
-            "/api/approvals/{}/decide",
-            encode_path_segment(approval_id)
-        );
+        let path = format!("/api/approvals/{}/decide", encode_path_segment(approval_id));
         self.request(Method::POST, &path, Some(&body), DEFAULT_TIMEOUT)
             .await
     }

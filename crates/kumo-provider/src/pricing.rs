@@ -193,12 +193,16 @@ pub fn normalize_inclusive_both(
 ///
 /// Matching is case-insensitive and works for bare ids (`claude-sonnet-5-5`), dotted
 /// ids (`claude-sonnet-5.5`) and vendor-prefixed ids (`anthropic/claude-sonnet-5-5`).
-/// `:free` model ids are genuinely free. ACP, Copilot SDK and any
-/// unrecognized model have no verified price and never get a guessed number.
+/// `:free` and `/free` model ids are genuinely free — the catalog's
+/// OpenRouter free default is `openrouter/free` (m13). Subscription
+/// runtimes (ACP, Copilot SDK, Codex) and any unrecognized model have no
+/// verified price and never get a guessed number.
 pub fn price_for(provider: ProviderKind, model: &str) -> Option<ModelPrice> {
     match provider {
         // Subscription-quota runtimes bill in requests/credits, not USD per token.
-        ProviderKind::AcpExternal | ProviderKind::CopilotSdk => return None,
+        ProviderKind::AcpExternal | ProviderKind::CopilotSdk | ProviderKind::CodexAppServer => {
+            return None
+        }
         ProviderKind::OpenAiCompat | ProviderKind::Anthropic | ProviderKind::TokenHarbor => {}
     }
 
@@ -206,7 +210,7 @@ pub fn price_for(provider: ProviderKind, model: &str) -> Option<ModelPrice> {
     if normalized_id.is_empty() {
         return None;
     }
-    if normalized_id.ends_with(":free") {
+    if normalized_id.ends_with(":free") || normalized_id.ends_with("/free") {
         return Some(ModelPrice::free());
     }
 
@@ -413,6 +417,26 @@ mod tests {
     fn subscription_runtimes_never_get_a_dollar_price() {
         assert!(price_for(ProviderKind::CopilotSdk, "claude-sonnet-4-6").is_none());
         assert!(price_for(ProviderKind::AcpExternal, "gemini-4-neon").is_none());
+        // Codex is a subscription runtime too; without this assert the
+        // early-return arm could silently regress into the priced tables
+        // and bill a quota rail per token (m13).
+        assert!(price_for(ProviderKind::CodexAppServer, "claude-sonnet-4-6").is_none());
+    }
+
+    #[test]
+    fn free_suffix_counts_in_colon_and_slash_styles() {
+        // The catalog's OpenRouter free default is `openrouter/free` (slash
+        // style), while OpenAI-style ids use `:free` (m13).
+        assert_eq!(
+            price_for(ProviderKind::OpenAiCompat, "openrouter/free"),
+            Some(ModelPrice::free())
+        );
+        assert_eq!(
+            price_for(ProviderKind::Anthropic, "vendor/claude-opus:free"),
+            Some(ModelPrice::free())
+        );
+        // An id that merely contains "free" stays unpriced, not zero.
+        assert!(price_for(ProviderKind::OpenAiCompat, "openrouter-free-tier-pro").is_none());
     }
 
     #[test]

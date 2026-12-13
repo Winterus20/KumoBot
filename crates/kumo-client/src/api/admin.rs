@@ -24,8 +24,13 @@ impl KumoApiClient {
         payload: &SetVaultKeyRequest,
     ) -> Result<VaultKeyEntry, ClientError> {
         let body = json_body(payload)?;
-        self.request(Method::POST, "/api/vault/keys", Some(&body), DEFAULT_TIMEOUT)
-            .await
+        self.request(
+            Method::POST,
+            "/api/vault/keys",
+            Some(&body),
+            DEFAULT_TIMEOUT,
+        )
+        .await
     }
 
     pub async fn delete_vault_key(
@@ -50,7 +55,12 @@ impl KumoApiClient {
     /// api.ts `refreshTelemetryUsage`: POST with no body, result discarded.
     /// (The daemon also returns a fresh summary; call `get_telemetry` for it.)
     pub async fn refresh_telemetry_usage(&self) -> Result<(), ClientError> {
-        self.request_unit(Method::POST, "/api/telemetry/refresh", None, DEFAULT_TIMEOUT)
-            .await
+        self.request_unit(
+            Method::POST,
+            "/api/telemetry/refresh",
+            None,
+            DEFAULT_TIMEOUT,
+        )
+        .await
     }
 }

@@ -1,6 +1,5 @@
 //! `kumo.*` Luau Host API bindings (`on`, `tool`, `kv`, `memory`, `http`, `channel`, `ui`, `log`).
 
-
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};

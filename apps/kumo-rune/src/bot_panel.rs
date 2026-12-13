@@ -1,6 +1,7 @@
 //! Bot tab (right panel, tab 0): the selected bot's autosave form --
 //! Profil, Sağlayıcı+Model, Gelişmiş (provider-kind provider_config),
-//! Sistem promptu, Eklentiler, Delegasyon derinliği, Görünüm (embedded
+//! Sistem promptu, Eklentiler, Delegasyon derinliği, Bilgisayar
+//! (computer-use config incl. the MCP allowlist), Görünüm (embedded
 //! gorunum_editoru section) and the Tehlikeli bölge delete flow.
 //! There is no Kaydet button anywhere: text fields debounce-commit
 //! (~700 ms, state.rs tick_bot_edit driven by poll_app) and commit on
@@ -21,21 +22,22 @@
 
 use kumo_proto::{AcpPreset, BotDeleteMode, BotProfile, BotRole, ProviderKind, WireProtocol};
 use rune::{col, el, icon, row, text, El, ScrollSpec, TextEdit};
-use rune_kit::{Button, ButtonVariant, Divider, Kit, Switch, TextArea, TextInput};
+use rune_kit::{Button, ButtonVariant, Kit, Switch, TextArea, TextInput};
 
 use crate::gorunum_editoru;
 use crate::icons;
 use crate::mot;
 use crate::state::AppState;
-use crate::theme::{hit, radius, ts, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH, UiTheme};
+use crate::theme::{hit, radius, ts, UiTheme, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH};
 
+mod computer;
 mod provider;
 mod sections;
 
+use computer::computer_section;
 use provider::{advanced_section, provider_section};
 use sections::{
-    appearance_section, danger_section, delegation_section, plugins_section,
-    system_prompt_section,
+    appearance_section, danger_section, delegation_section, plugins_section, system_prompt_section,
 };
 
 /// Text fields mirrored between BotEditState strings and form_edits.
@@ -106,7 +108,7 @@ pub(crate) fn ensure_bot_edits(s: &mut AppState) -> bool {
 
 fn section_header(title: &str, desc: &str, theme: &UiTheme) -> El {
     col()
-        .gap(2.0)
+        .gap(3.0)
         .child(text(title.to_string()).font(ts::TITLE).color(theme.text))
         .child(
             text(desc.to_string())
@@ -114,6 +116,10 @@ fn section_header(title: &str, desc: &str, theme: &UiTheme) -> El {
                 .color(theme.text_secondary)
                 .wrap(),
         )
+}
+
+fn section_divider(theme: &UiTheme) -> El {
+    el().w_full().h(1.0).fill(theme.separator)
 }
 
 pub(crate) fn field_label(label: &str, theme: &UiTheme) -> El {
@@ -203,27 +209,38 @@ pub(crate) fn chip(
         theme.inset
     };
     let ink = if selected {
-        theme.accent
+        theme.text
     } else {
         theme.text_secondary
     };
     let border = if selected { theme.accent } else { theme.border };
-    el()
-        .key(key)
+    el().key(key)
         .role("button")
         .label(label.to_string())
         .focusable(true)
         .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
-        .h(30.0)
-        .px(10.0)
+        .h(hit::SM)
+        .px(12.0)
         .radius(radius::ROW)
         .fill(fill)
         .border(1.0, border)
         .hover(theme.hover_fill)
+        .hover_border(if selected {
+            theme.accent
+        } else {
+            theme.border_strong
+        })
+        .press_scale(0.96)
         .token_hover_motion(mot::hover(), mot::hover())
+        .token_press_motion(mot::press(), mot::press())
         .center()
         .on_press(on_press)
-        .child(text(label.to_string()).font(ts::LABEL).color(ink).truncate())
+        .child(
+            text(label.to_string())
+                .font(ts::LABEL)
+                .color(ink)
+                .truncate(),
+        )
 }
 
 /// A labelled single-line text field bound to one BotEditState string:
@@ -285,6 +302,7 @@ pub(crate) fn provider_kind_label(kind: ProviderKind) -> &'static str {
         ProviderKind::TokenHarbor => "TokenHarbor",
         ProviderKind::AcpExternal => "ACP harici",
         ProviderKind::CopilotSdk => "Copilot SDK",
+        ProviderKind::CodexAppServer => "Codex uygulama sunucusu",
     }
 }
 
@@ -305,7 +323,7 @@ fn profile_section(
     let mut out = col()
         .key("bot-profile")
         .w_full()
-        .gap(12.0)
+        .gap(14.0)
         .child(section_header(
             "Profil",
             "Ad, rol ve birincil bot anahtarı. Değişiklikler anında kaydedilir.",
@@ -351,7 +369,10 @@ fn profile_section(
         } else {
             "Bu botu birincil yapar."
         },
-        SwitchRowState { checked: is_primary, disabled: is_primary },
+        SwitchRowState {
+            checked: is_primary,
+            disabled: is_primary,
+        },
         kit,
         theme,
         |st: &mut AppState| st.bot_edit_commit("primary"),
@@ -369,13 +390,8 @@ fn select_provider(st: &mut AppState, kind: ProviderKind, preset: Option<AcpPres
     st.bot_edit_commit("provider");
 }
 
-
 pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
-    let mut content = col()
-        .key("bot-panel-content")
-        .w_full()
-        .gap(18.0)
-        .py(4.0);
+    let mut content = col().key("bot-panel-content").w_full().gap(16.0).py(6.0);
     match s.selected_bot_profile().cloned() {
         None => {
             content = content.child(
@@ -389,13 +405,21 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             let bot_id = profile.id.clone();
             content = content
                 .child(profile_section(s, kit, theme, &bot_id, &profile))
+                .child(section_divider(theme))
                 .child(provider_section(s, kit, theme, &bot_id))
+                .child(section_divider(theme))
                 .child(advanced_section(s, kit, theme, &bot_id))
+                .child(section_divider(theme))
                 .child(system_prompt_section(s, kit, theme, &bot_id))
+                .child(section_divider(theme))
                 .child(plugins_section(s, kit, theme))
+                .child(section_divider(theme))
                 .child(delegation_section(s, kit, theme))
+                .child(section_divider(theme))
+                .child(computer_section(s, kit, theme))
+                .child(section_divider(theme))
                 .child(appearance_section(s, kit, theme))
-                .child(Divider::horizontal().build(kit))
+                .child(section_divider(theme))
                 .child(danger_section(s, kit, theme, &profile));
         }
     }

@@ -39,7 +39,11 @@ impl AppState {
         self.panels_busy = true;
         self.panel_error = None;
         self.panel_notice = None;
-        self.send_command(UiCommand::PanelAction { panel_id, action_id, payload });
+        self.send_command(UiCommand::PanelAction {
+            panel_id,
+            action_id,
+            payload,
+        });
     }
 
     /// Create a TextEdit for every form field in every loaded panel that
@@ -51,7 +55,9 @@ impl AppState {
             collect_form_defaults(&panel.id, &panel.blocks, &mut pending);
         }
         for (key, default) in pending {
-            self.form_edits.entry(key).or_insert_with(|| TextEdit::new(default));
+            self.form_edits
+                .entry(key)
+                .or_insert_with(|| TextEdit::new(default));
         }
     }
 
@@ -92,6 +98,61 @@ impl AppState {
         }
     }
 
+    /// Select a Settings pane. The İzinler pane lists the selected bot's
+    /// durable grants, so entering it (and only it) fires the fetch; an
+    /// already-loaded list for the same bot is not refetched.
+    pub fn open_settings_section(&mut self, section: SettingsSection) {
+        self.settings_section = section;
+        if section == SettingsSection::Permissions {
+            self.request_tool_policies_load(false);
+        }
+    }
+
+    /// Fetch the selected bot's durable tool policies. `force` re-fetches
+    /// even when the list already belongs to the same bot (the Yenile
+    /// button); a no-op while a request for that bot is in flight.
+    pub fn request_tool_policies_load(&mut self, force: bool) {
+        let Some(bot_id) = self.selected_bot.clone() else {
+            self.tool_policies.clear();
+            self.tool_policies_bot = None;
+            self.tool_policies_loading = false;
+            self.tool_policies_error = None;
+            return;
+        };
+        if !force
+            && self.tool_policies_bot.as_deref() == Some(bot_id.as_str())
+            && (self.tool_policies_loading || self.tool_policies_error.is_none())
+        {
+            return;
+        }
+        self.tool_policies_bot = Some(bot_id.clone());
+        self.tool_policies_loading = true;
+        self.tool_policies_error = None;
+        self.tool_policies_note = None;
+        self.tool_policies_revoking = None;
+        self.send_command(UiCommand::LoadToolPolicies { bot_id });
+    }
+
+    /// Revoke one listed grant. The row key is `tool_policy_key`; the
+    /// request carries the original `(tool, pattern)` pair, never an
+    /// index into the rendered list.
+    pub fn revoke_tool_policy(&mut self, tool: &str, pattern: Option<&str>) {
+        let Some(bot_id) = self.tool_policies_bot.clone() else {
+            return;
+        };
+        if self.tool_policies_revoking.is_some() {
+            return;
+        }
+        self.tool_policies_revoking = Some(tool_policy_key(tool, pattern));
+        self.tool_policies_error = None;
+        self.tool_policies_note = None;
+        self.send_command(UiCommand::RevokeToolPolicy {
+            bot_id,
+            tool: tool.to_string(),
+            pattern: pattern.map(str::to_string),
+        });
+    }
+
     pub fn apply_daemon_base_url(&mut self) {
         let base_url = self.daemon_base_url_edit.text.trim().to_string();
         if base_url.is_empty() {
@@ -116,7 +177,10 @@ impl AppState {
         self.vault_saving = true;
         self.vault_error = None;
         self.vault_saved_note = None;
-        self.send_command(UiCommand::SetVaultKey { key_name, secret_value });
+        self.send_command(UiCommand::SetVaultKey {
+            key_name,
+            secret_value,
+        });
     }
 
     pub fn toggle_mcp_expanded(&mut self, id: &str) {

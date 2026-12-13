@@ -143,6 +143,16 @@ Avatar, BotList satırında 52px, header hapında 28px ve boş durumda 64px kapt
 - Durağan yedek: canlı motor eşdeğeri bulunamazsa aynı kaplarda durağan SVG yolu gösterilir ve fark listesi §4 kabulü gereği rapora yazılır. Kap ölçüleri her iki durumda da aynıdır; sohbet yerleşimi avatar motoruna bağımlı değişmez.
 - Avatarın hareketi konuşmanın odak bandında değildir. Azaltılmış hareket açıkken avatar devinimsiz son duruşunda kalır.
 
+### 3.11 Sağlayıcılar (liste + detay)
+
+760 ölçüsünde iki bölge: solda 248'lik durum gruplu ray (Sürüyor, Hazır, Kurulum gerekli, Giriş gerekli, Anahtar gerekli, Kullanılamıyor — boş grup basılmaz), sağda seçili sağlayıcının tek detay paneli (CARD + raised + hairline). Ray satırı 52 yüksekliğindedir: 36'lık simge karosu, ad ve durum metni (nokta metinsiz yalnız kalmaz). Liste üstünde TR-duyarlı arama + Tümü/Hazır/Adım bekliyor çipleri (32) durur; başlık alt satırı grup sayılarını özetler.
+
+- Varsayılan seçim: dokunulmamış seçim sürendeki işe, yoksa ilk Hazır'a, yoksa ilk satıra düşer.
+- Detayda en fazla bir Submit; isteğe bağlı eylem tam genişlik olamaz. Anahtar formu (VaultToken) detayda açıktır; göz ikonu göster/gizle konuşur; hata alan altında, sonuçlar tek şeritte.
+- Kurulum sürerken çıktı katlıdır (son satır görünür); cihaz girişinde kod karosu sola dayalı + kopya ikonu, ayrıca "durumu sorgula" düğmesi yoktur (yoklama otomatik).
+- Modeller detay içinde: etiketli yetenek/liste filtreleri (32 çipler, tekrar basış kaldırır), toplu satır, iki satırlı model satırları (sohbet menüsü dili), 360 tavanlı iç kaydırma, manuel modeller ayrı başlık altında.
+- Bot paneli seçici aynı durum sözlüğünden beslenir: "{Ad} — {sonraki adım}" + gerekçe ikinci satırda.
+
 ## 4. Tipografi
 
 Tipografi bu ürünün kişiliğini taşır; süslü başlıklar kullanılmaz. Aile Windows-native kalır: arayüz metni Segoe UI, kod ve araç çıktısı Cascadia Mono. Rune tarafında aile adının hangi alanla bağlanacağı ui hattınca doğrulanır; tasarım hattı uygulama fontu gömülmesini önermez (Reason uygulamasında da sistem sans'ı kullanılması birincil kanıtla belgelenmiştir).

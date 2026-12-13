@@ -33,6 +33,7 @@ impl MemoryTestEnv {
 
         let bot = db
             .create_bot(CreateBotRequest {
+                computer: None,
                 name: "MemBot".into(),
                 role: Some(BotRole::Primary),
                 provider: ProviderKind::OpenAiCompat,
@@ -232,8 +233,7 @@ async fn compaction_runs_before_hook_uses_fixed_template_and_advances_cursor() {
             MessageRole::Assistant
         };
         let content = if i == 0 {
-            "Remember that production port is 8787 and database is wal_mode_primary."
-                .to_string()
+            "Remember that production port is 8787 and database is wal_mode_primary.".to_string()
         } else {
             format!("Turn message number {i}")
         };
@@ -610,8 +610,7 @@ async fn tier1_elision_keeps_most_recent_three_tool_results() {
         .iter()
         .rposition(|m| m.elided)
         .expect("at least one result was elided");
-    let restored = total
-        + message_tokens(&"x".repeat(4_000), &messages[last_elided].tool_calls)
+    let restored = total + message_tokens(&"x".repeat(4_000), &messages[last_elided].tool_calls)
         - message_tokens(
             &messages[last_elided].content,
             &messages[last_elided].tool_calls,
@@ -925,8 +924,7 @@ async fn tier3_compacts_when_elision_and_dropping_cannot_fit_the_window() {
 
 #[tokio::test]
 async fn oversized_tool_output_is_offloaded_to_disk_and_stubbed_in_context() {
-    let dir =
-        std::env::temp_dir().join(format!("kumo_mem_offload_{}", Uuid::new_v4().simple()));
+    let dir = std::env::temp_dir().join(format!("kumo_mem_offload_{}", Uuid::new_v4().simple()));
     std::fs::create_dir_all(&dir).unwrap();
     let env = MemoryTestEnv::new(
         "offload",

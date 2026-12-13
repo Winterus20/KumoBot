@@ -8,7 +8,6 @@ use serde_json::{json, Value};
 
 use super::filesystem::{read_whole_file_capped, utf8_safe_prefix_len, SimplePattern};
 use super::jobs::read_tail;
-use super::shell::stream_truncation_marker;
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 
@@ -686,6 +685,21 @@ fn fs_edit_tool_def_is_exported_and_valid() {
         &json!({ "path": "a.txt", "old_string": "a", "new_string": "b" }),
     )
     .unwrap();
+}
+
+#[test]
+fn switch_model_tool_def_lists_every_rail_id() {
+    // Drift lock: whenever a rail is added to ALL_RAIL_TARGETS, the
+    // switch_model description the model reads must name it too.
+    let def = super::defs::switch_model_tool_def();
+    assert_eq!(def.name, "switch_model");
+    for target in crate::reroute::ALL_RAIL_TARGETS {
+        assert!(
+            def.description.contains(target.rail_id),
+            "switch_model description is missing rail_id {}",
+            target.rail_id
+        );
+    }
 }
 
 // ---- shell_exec ----

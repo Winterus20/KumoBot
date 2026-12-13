@@ -2,6 +2,7 @@
 import type { AcpPreset } from "./AcpPreset";
 import type { ProviderAuthKind } from "./ProviderAuthKind";
 import type { ProviderInstallKind } from "./ProviderInstallKind";
+import type { ProviderInstallState } from "./ProviderInstallState";
 import type { ProviderKind } from "./ProviderKind";
 import type { ProviderSetupStep } from "./ProviderSetupStep";
 
@@ -39,4 +40,15 @@ update_available: boolean,
 /**
  * Human-readable update command, shown verbatim in the UI.
  */
-update_command: string | null, };
+update_command: string | null, 
+/**
+ * Human-readable uninstall command, shown verbatim in the UI;
+ * `None` when the CLI is not installed or the daemon has no
+ * unattended removal path for it (manual-only rails).
+ */
+uninstall_command: string | null, 
+/**
+ * Whether this rail's CLI dependency is installed, missing, or none
+ * is required (see [`ProviderInstallState`]).
+ */
+install_state: ProviderInstallState, };

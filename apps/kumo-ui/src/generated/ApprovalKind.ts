@@ -3,4 +3,4 @@
 /**
  * Category of action gated by the approval system.
  */
-export type ApprovalKind = "shell_exec" | "fs_write" | "plugin_permission" | "custom";
+export type ApprovalKind = "shell_exec" | "fs_write" | "plugin_permission" | "custom" | "computer_action";

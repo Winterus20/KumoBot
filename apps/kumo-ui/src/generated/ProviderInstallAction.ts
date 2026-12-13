@@ -3,4 +3,4 @@
 /**
  * Action for `POST /api/providers/install`.
  */
-export type ProviderInstallAction = "install" | "update";
+export type ProviderInstallAction = "install" | "update" | "uninstall";

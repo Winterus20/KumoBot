@@ -12,9 +12,11 @@ use kumo_external::ExternalAgentManager;
 use kumo_hooks::PluginManager;
 use kumo_mcp::McpManager;
 use kumo_memory::MemoryEngine;
-use kumo_provider::ProviderLoginManager;
-use kumo_security::{ApprovalGate, Vault};
+use kumo_provider::{ProviderInstallManager, ProviderLoginManager};
+use kumo_security::{ApprovalGate, ComputerControl, Vault};
 use kumo_store::Db;
+
+use crate::computer::ComputerSessionManager;
 
 /// Hard cap on any request body accepted by the API (1 MiB).
 ///
@@ -85,7 +87,18 @@ pub struct AppState {
     /// any embedding that does not wire probes (refresh then just re-reads).
     pub quota_prober: Option<Arc<dyn QuotaRefresher>>,
     pub provider_login: ProviderLoginManager,
+    /// Background CLI install jobs polled via
+    /// `POST /api/providers/install/status`.
+    pub provider_install: ProviderInstallManager,
     pub event_tx: broadcast::Sender<EventEnvelope>,
     pub started_at: Instant,
     pub server_limits: ServerLimits,
+    /// Shared computer control lock (park/epoch/observation ledger).
+    /// `Some` in production (kumod injects the single instance);
+    /// `None` means computer control is not wired and every
+    /// computer-surface call fails closed (contract §4.2).
+    pub computer_control: Option<Arc<ComputerControl>>,
+    /// Per-bot computer session records (daemon/clone lifecycle, frame
+    /// cache, takeover application).
+    pub computer_sessions: ComputerSessionManager,
 }

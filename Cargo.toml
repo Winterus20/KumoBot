@@ -11,6 +11,7 @@ members = [
     "crates/kumo-hooks",
     "crates/kumo-memory",
     "crates/kumo-external",
+    "crates/kumo-computer",
     "crates/kumo-agent",
     "crates/kumo-server",
     "crates/kumod",

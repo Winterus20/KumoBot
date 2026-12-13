@@ -14,7 +14,12 @@ pub(super) fn section_title(theme: &UiTheme, label: &str, hint: &str) -> El {
         .gap(2.0)
         .child(text(label).font(ts::MICRO).color(theme.text_secondary));
     if !hint.is_empty() {
-        c = c.child(text(hint.to_string()).font(ts::LABEL).color(theme.text_faint).wrap());
+        c = c.child(
+            text(hint.to_string())
+                .font(ts::LABEL)
+                .color(theme.text_faint)
+                .wrap(),
+        );
     }
     c
 }
@@ -105,7 +110,10 @@ pub(super) fn shuffle_pick(bot_id: &str, last_poll_secs: f64) -> ShufflePick {
 
 pub(super) fn preview(s: &AppState, theme: &UiTheme) -> El {
     let bot_id = s.selected_bot.clone().unwrap_or_default();
-    let bot_name = s.selected_bot_profile().map(|b| b.name.clone()).unwrap_or_default();
+    let bot_name = s
+        .selected_bot_profile()
+        .map(|b| b.name.clone())
+        .unwrap_or_default();
     let draft = s.appearance_draft();
     let mut tile = el()
         .key("appearance-preview")
@@ -121,11 +129,14 @@ pub(super) fn preview(s: &AppState, theme: &UiTheme) -> El {
         // child vanished (gate: `jump` + `pop-in` + `pop-out` on
         // `appearance-preview/#0` at the first keystroke of the data URL).
         .animate_layout();
-    if draft.image_data_url.as_deref().is_some_and(|u| !u.is_empty()) {
+    if draft
+        .image_data_url
+        .as_deref()
+        .is_some_and(|u| !u.is_empty())
+    {
         if let Some(img) = s.photo_image(&bot_id) {
             tile = tile.child(
-                el()
-                    .key("appearance-preview-photo")
+                el().key("appearance-preview-photo")
                     .size(104.0, 104.0)
                     .radius(radius::SHEET)
                     .pixels_fit(img.pixels(), rune::SurfaceFit::Fill)
@@ -144,7 +155,11 @@ pub(super) fn preview(s: &AppState, theme: &UiTheme) -> El {
             );
         }
     } else {
-        let body_id = if draft.body_id.is_empty() { None } else { Some(draft.body_id.as_str()) };
+        let body_id = if draft.body_id.is_empty() {
+            None
+        } else {
+            Some(draft.body_id.as_str())
+        };
         let def = resolve_body(body_id);
         let hue = draft.hue.map(|h| h as f32);
         let rgb = crate::avatar::definition::resolve_body_color_ex(
@@ -193,9 +208,23 @@ pub(super) fn preview(s: &AppState, theme: &UiTheme) -> El {
                 motion_off,
                 if motion_off { None } else { chip_gaze },
             );
-            crate::avatar::render::bot_avatar_live_el(&def, 104.0, rgb, &pose, s.last_poll_secs, false)
+            crate::avatar::render::bot_avatar_live_el(
+                &def,
+                104.0,
+                rgb,
+                &pose,
+                s.last_poll_secs,
+                false,
+            )
         } else if let Some(pose) = s.live_poses.get(&bot_id) {
-            crate::avatar::render::bot_avatar_live_el(&def, 104.0, rgb, pose, s.last_poll_secs, false)
+            crate::avatar::render::bot_avatar_live_el(
+                &def,
+                104.0,
+                rgb,
+                pose,
+                s.last_poll_secs,
+                false,
+            )
         } else {
             crate::avatar::render::bot_avatar_el(&def, 104.0, rgb, AvatarState::Idle, mood)
         };
@@ -237,27 +266,34 @@ pub(super) fn preview_state_chips(s: &AppState, theme: &UiTheme) -> El {
         for (label, value) in chunk {
             let label = *label;
             let value = *value;
-        let active = s.appearance_preview_state == value;
-        let fill = if active { theme.accent } else { with_alpha(theme.text, 0.0) };
-        let ink = if active { theme.accent_fg } else { theme.text_secondary };
-        seg = seg.child(
-            el()
-                .key(format!("appearance-preview-state-{label}"))
-                .role("button")
-                .label(format!("Önizleme durumu: {label}"))
-                .focusable(true)
-                .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
-                .h(28.0)
-                .px(8.0)
-                .radius(radius::CARD)
-                .fill(fill)
-                .hover(theme.hover_fill)
-                .token_hover_motion(mot::hover(), mot::hover())
-                .center()
-                .on_press(move |st: &mut AppState| {
-                    st.appearance_preview_state = value;
-                })
-                .child(text(label).font(ts::LABEL).color(ink)),
+            let active = s.appearance_preview_state == value;
+            let fill = if active {
+                theme.accent
+            } else {
+                with_alpha(theme.text, 0.0)
+            };
+            let ink = if active {
+                theme.accent_fg
+            } else {
+                theme.text_secondary
+            };
+            seg = seg.child(
+                el().key(format!("appearance-preview-state-{label}"))
+                    .role("button")
+                    .label(format!("Önizleme durumu: {label}"))
+                    .focusable(true)
+                    .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                    .h(28.0)
+                    .px(8.0)
+                    .radius(radius::CARD)
+                    .fill(fill)
+                    .hover(theme.hover_fill)
+                    .token_hover_motion(mot::hover(), mot::hover())
+                    .center()
+                    .on_press(move |st: &mut AppState| {
+                        st.appearance_preview_state = value;
+                    })
+                    .child(text(label).font(ts::LABEL).color(ink)),
             );
         }
         out = out.child(seg);
@@ -275,17 +311,36 @@ pub(super) fn body_picker(s: &AppState, theme: &UiTheme) -> El {
     let draft_mood = AvatarMood::resolve(s.appearance_mood.as_deref());
     let draft_custom: Option<String> = {
         let t = s.appearance_custom_edit.text.trim().to_ascii_lowercase();
-        if t.is_empty() { None } else { Some(t) }
+        if t.is_empty() {
+            None
+        } else {
+            Some(t)
+        }
     };
     // Two per row: the section lives in the 344pt right panel (~316pt
     // content), where the old full-tab 4-up row overflowed.
     for chunk in ids.chunks(2) {
-        let mut r = row().key(format!("appearance-body-row-{}", chunk[0])).w_full().gap(6.0);
+        let mut r = row()
+            .key(format!("appearance-body-row-{}", chunk[0]))
+            .w_full()
+            .gap(6.0);
         for id in chunk {
             let selected = s.appearance_body_id == *id;
-            let label = if id.is_empty() { "Otomatik".to_string() } else { (*id).to_string() };
-            let fill = if selected { theme.selected_fill } else { theme.inset };
-            let ink = if selected { theme.accent } else { theme.text_secondary };
+            let label = if id.is_empty() {
+                "Otomatik".to_string()
+            } else {
+                (*id).to_string()
+            };
+            let fill = if selected {
+                theme.selected_fill
+            } else {
+                theme.inset
+            };
+            let ink = if selected {
+                theme.accent
+            } else {
+                theme.text_secondary
+            };
             let border = if selected { theme.accent } else { theme.border };
             let id_owned = (*id).to_string();
             let def = resolve_body(if id.is_empty() { None } else { Some(*id) });
@@ -295,10 +350,15 @@ pub(super) fn body_picker(s: &AppState, theme: &UiTheme) -> El {
                 &def.id,
                 &bot_id,
             );
-            let thumb = crate::avatar::render::bot_avatar_el(&def, 36.0, rgb, AvatarState::Idle, draft_mood);
+            let thumb = crate::avatar::render::bot_avatar_el(
+                &def,
+                36.0,
+                rgb,
+                AvatarState::Idle,
+                draft_mood,
+            );
             r = r.child(
-                el()
-                    .key(format!("appearance-body-{label}"))
+                el().key(format!("appearance-body-{label}"))
                     .role("button")
                     .label(format!("Gövde: {label}"))
                     .focusable(true)
@@ -341,8 +401,7 @@ pub(super) fn hue_picker(s: &AppState, theme: &UiTheme) -> El {
     let auto_selected = s.appearance_hue.is_none();
     let mut r = row().key("appearance-hue-row-0").gap(6.0).center_y();
     r = r.child(
-        el()
-            .key("appearance-hue-auto")
+        el().key("appearance-hue-auto")
             .role("button")
             .label("Renk tonu: Otomatik")
             .focusable(true)
@@ -350,8 +409,19 @@ pub(super) fn hue_picker(s: &AppState, theme: &UiTheme) -> El {
             .w(78.0)
             .h(hit::SM)
             .radius(radius::SHEET)
-            .fill(if auto_selected { theme.selected_fill } else { theme.inset })
-            .border(1.0, if auto_selected { theme.accent } else { theme.border })
+            .fill(if auto_selected {
+                theme.selected_fill
+            } else {
+                theme.inset
+            })
+            .border(
+                1.0,
+                if auto_selected {
+                    theme.accent
+                } else {
+                    theme.border
+                },
+            )
             .hover(theme.hover_fill)
             .token_hover_motion(mot::hover(), mot::hover())
             .center()
@@ -362,11 +432,11 @@ pub(super) fn hue_picker(s: &AppState, theme: &UiTheme) -> El {
                 st.appearance_custom_edit.focus = 0;
                 st.commit_appearance_now();
             })
-            .child(
-                text("Otomatik")
-                    .font(ts::LABEL)
-                    .color(if auto_selected { theme.accent } else { theme.text_secondary }),
-            ),
+            .child(text("Otomatik").font(ts::LABEL).color(if auto_selected {
+                theme.accent
+            } else {
+                theme.text_secondary
+            })),
     );
     let mut in_row = 1usize;
     let mut row_idx = 0usize;
@@ -374,15 +444,17 @@ pub(super) fn hue_picker(s: &AppState, theme: &UiTheme) -> El {
         if in_row >= 6 {
             out = out.child(r);
             row_idx += 1;
-            r = row().key(format!("appearance-hue-row-{row_idx}")).gap(6.0).center_y();
+            r = row()
+                .key(format!("appearance-hue-row-{row_idx}"))
+                .gap(6.0)
+                .center_y();
             in_row = 0;
         }
         in_row += 1;
         let selected = s.appearance_hue == Some(h);
         let fill = rgb_color(hue_to_rgb(h as f32));
         r = r.child(
-            el()
-                .key(format!("appearance-hue-{h}"))
+            el().key(format!("appearance-hue-{h}"))
                 .role("button")
                 .label(format!("Renk tonu: {h} derece"))
                 .focusable(true)
@@ -390,13 +462,16 @@ pub(super) fn hue_picker(s: &AppState, theme: &UiTheme) -> El {
                 .size(34.0, 34.0)
                 .radius(radius::SHEET)
                 .fill(fill)
-                .border(if selected { 2.0 } else { 1.0 }, if selected { theme.text } else { theme.border })
+                .border(
+                    if selected { 2.0 } else { 1.0 },
+                    if selected { theme.text } else { theme.border },
+                )
                 .center()
                 .on_press(move |st: &mut AppState| {
                     st.appearance_custom_edit.text.clear();
-                                st.appearance_custom_edit.anchor = 0;
-                                st.appearance_custom_edit.focus = 0;
-                                st.appearance_hue = Some(h);
+                    st.appearance_custom_edit.anchor = 0;
+                    st.appearance_custom_edit.focus = 0;
+                    st.appearance_hue = Some(h);
                     st.commit_appearance_now();
                 })
                 .child(text(format!("{h}")).font(ts::CAPTION).color(theme.card)),
@@ -421,11 +496,18 @@ pub(super) fn mood_picker(s: &AppState, theme: &UiTheme) -> El {
         .fill(theme.inset);
     for (label, value) in options {
         let active = s.appearance_mood.as_deref() == value;
-        let fill = if active { theme.accent } else { with_alpha(theme.text, 0.0) };
-        let ink = if active { theme.accent_fg } else { theme.text_secondary };
+        let fill = if active {
+            theme.accent
+        } else {
+            with_alpha(theme.text, 0.0)
+        };
+        let ink = if active {
+            theme.accent_fg
+        } else {
+            theme.text_secondary
+        };
         seg = seg.child(
-            el()
-                .key(format!("appearance-mood-{label}"))
+            el().key(format!("appearance-mood-{label}"))
                 .role("button")
                 .label(format!("İfade: {label}"))
                 .focusable(true)
@@ -523,4 +605,3 @@ pub(super) fn custom_color_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> 
                 ),
         )
 }
-

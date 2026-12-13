@@ -48,7 +48,9 @@ impl AppState {
     /// the follow spring eases the look back to rest on later ticks
     /// (the settling bot stays a tick target until it rests).
     fn sync_avatar_hover(&mut self) {
-        let Some(id) = self.avatar_hover_bot.clone() else { return };
+        let Some(id) = self.avatar_hover_bot.clone() else {
+            return;
+        };
         let keep = match (self.pointer_window, self.avatar_boxes.get(&id).copied()) {
             (Some((x, y)), Some((left, top, w, h))) => {
                 let m = 8.0;
@@ -106,7 +108,8 @@ impl AppState {
             // frame already renders Done.
             let prev_state = self.avatar_last_state.get(&bot_id).copied();
             let effective_state = if avatar_done_pulse(prev_state, computed) {
-                self.avatar_done_until.insert(bot_id.clone(), now_secs + 4.0);
+                self.avatar_done_until
+                    .insert(bot_id.clone(), now_secs + 4.0);
                 self.bots
                     .iter()
                     .find(|b| b.id == bot_id)
@@ -114,7 +117,8 @@ impl AppState {
             } else {
                 computed
             };
-            self.avatar_last_state.insert(bot_id.clone(), effective_state);
+            self.avatar_last_state
+                .insert(bot_id.clone(), effective_state);
             let (body_id, mood) = match self.bots.iter().find(|b| b.id == bot_id) {
                 Some(bot) => {
                     let body_id = if bot.appearance.body_id.is_empty() {
@@ -145,13 +149,14 @@ impl AppState {
                     }
                     _ => false,
                 };
-            // Motion off also stops the look: no pointer gaze is fed, so
-            // the follow springs settle at rest instead of snapping over.
+            // Motion off — or the avatar-gaze preference off — also
+            // stops the look: no pointer gaze is fed, so the follow
+            // springs settle at rest instead of snapping over.
             let follows_pointer = !reduced
-                && (self.avatar_hover_bot.as_deref() == Some(bot_id.as_str())
-                    || appearance_follow);
-            live.idle_rest = effective_state == crate::avatar::motion::AvatarState::Idle
-                && !follows_pointer;
+                && self.rune_prefs.avatar_gaze_enabled
+                && (self.avatar_hover_bot.as_deref() == Some(bot_id.as_str()) || appearance_follow);
+            live.idle_rest =
+                effective_state == crate::avatar::motion::AvatarState::Idle && !follows_pointer;
             live.note_follow(follows_pointer, now_secs);
             live.pop_at = self.avatar_pop_at.get(&bot_id).copied();
             if follows_pointer {
@@ -190,6 +195,11 @@ impl AppState {
             self.live_avatars.insert(bot_id, live);
             any_changed = any_changed || changed;
         }
+        // Computer session/frame polls ride this same poll tick
+        // (state/computer.rs): the İş panel's visibility and the
+        // server cadences gate inside, so a hidden panel never
+        // captures and a stopped poll never spins.
+        self.tick_computer(now_secs);
         // While an avatar is hovered the frame loop stays awake
         // (MausBot wakes its mascot on hover): blink/breath need
         // frames even with the pointer still.
@@ -197,5 +207,70 @@ impl AppState {
             any_changed = true;
         }
         any_changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn gaze_state(gaze_enabled: bool) -> AppState {
+        let mut s = AppState::new();
+        s.bots.push(kumo_proto::BotProfile {
+            id: "bot-1".to_string(),
+            name: "Alpha".to_string(),
+            role: kumo_proto::BotRole::Primary,
+            provider: kumo_proto::ProviderKind::OpenAiCompat,
+            model: "demo-model".to_string(),
+            base_url: None,
+            provider_config: None,
+            system_prompt: String::new(),
+            is_primary: true,
+            enabled_plugins: Vec::new(),
+            max_delegation_depth: 1,
+            appearance: kumo_proto::BotAppearance {
+                body_id: "cloud".to_string(),
+                hue: None,
+                custom_color: None,
+                mood: None,
+                image_data_url: None,
+            },
+            computer: Default::default(),
+            created_at: "2026-12-09T09:00:00".to_string(),
+            updated_at: "2026-12-09T09:12:00".to_string(),
+        });
+        s.selected_bot = Some("bot-1".to_string());
+        s.rune_prefs.avatar_gaze_enabled = gaze_enabled;
+        // Hover the selected bot-1 with the pointer inside its slot,
+        // right of centre (the state/tests.rs gaze geometry).
+        s.avatar_boxes
+            .insert("bot-1".to_string(), (100.0, 100.0, 52.0, 52.0));
+        s.avatar_hover_bot = Some("bot-1".to_string());
+        s.pointer_window = Some((150.0, 126.0));
+        s
+    }
+
+    #[test]
+    fn avatar_gaze_pref_gates_pointer_follow() {
+        // Enabled: the hovered bot follows the pointer.
+        let mut on = gaze_state(true);
+        for i in 0..=20 {
+            on.tick_live_avatars(40.0 + f64::from(i) * 0.05);
+        }
+        assert!(
+            on.live_poses["bot-1"].gaze_x > 0.15,
+            "gaze follows the pointer while enabled: {}",
+            on.live_poses["bot-1"].gaze_x
+        );
+
+        // Disabled: no gaze is fed, so the look rests at zero even
+        // while hovered (motion itself is untouched).
+        let mut off = gaze_state(false);
+        for i in 0..=20 {
+            off.tick_live_avatars(40.0 + f64::from(i) * 0.05);
+        }
+        let pose = off.live_poses["bot-1"];
+        assert_eq!(pose.gaze_x, 0.0, "no gaze while the preference is off");
+        assert_eq!(pose.gaze_y, 0.0, "no gaze while the preference is off");
     }
 }

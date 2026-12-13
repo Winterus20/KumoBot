@@ -11,10 +11,7 @@ impl KumoApiClient {
             .await
     }
 
-    pub async fn create_bot(
-        &self,
-        payload: &CreateBotRequest,
-    ) -> Result<BotProfile, ClientError> {
+    pub async fn create_bot(&self, payload: &CreateBotRequest) -> Result<BotProfile, ClientError> {
         let body = json_body(payload)?;
         self.request(Method::POST, "/api/bots", Some(&body), DEFAULT_TIMEOUT)
             .await
@@ -51,10 +48,7 @@ impl KumoApiClient {
         &self,
         bot_id: &str,
     ) -> Result<DeleteBotResponse, ClientError> {
-        let path = format!(
-            "/api/bots/archived/{}",
-            encode_path_segment(bot_id)
-        );
+        let path = format!("/api/bots/archived/{}", encode_path_segment(bot_id));
         self.request(Method::DELETE, &path, None, DEFAULT_TIMEOUT)
             .await
     }
@@ -71,8 +65,13 @@ impl KumoApiClient {
         if let Some(before) = opts.before.as_ref().filter(|v| !v.is_empty()) {
             params.push(("before".to_string(), before.clone()));
         }
-        let path = format!("{}{}", Self::bot_path(bot_id, "/messages"), build_query(&params));
-        self.request(Method::GET, &path, None, DEFAULT_TIMEOUT).await
+        let path = format!(
+            "{}{}",
+            Self::bot_path(bot_id, "/messages"),
+            build_query(&params)
+        );
+        self.request(Method::GET, &path, None, DEFAULT_TIMEOUT)
+            .await
     }
 
     pub async fn send_message(
@@ -131,10 +130,7 @@ impl KumoApiClient {
             .await
     }
 
-    pub async fn clear_bot_chat(
-        &self,
-        bot_id: &str,
-    ) -> Result<ClearChatResponse, ClientError> {
+    pub async fn clear_bot_chat(&self, bot_id: &str) -> Result<ClearChatResponse, ClientError> {
         let path = Self::bot_path(bot_id, "/clear");
         let empty = empty_object();
         self.request(Method::POST, &path, Some(&empty), DEFAULT_TIMEOUT)
@@ -146,6 +142,7 @@ impl KumoApiClient {
         bot_id: &str,
     ) -> Result<DeleteArchivedResponse, ClientError> {
         let path = Self::bot_path(bot_id, "/archived-messages");
-        self.request(Method::DELETE, &path, None, DEFAULT_TIMEOUT).await
+        self.request(Method::DELETE, &path, None, DEFAULT_TIMEOUT)
+            .await
     }
 }

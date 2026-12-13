@@ -33,10 +33,7 @@ impl Db {
     ///
     /// `updated_at` is stamped here (not taken from `record`) so callers do
     /// not need a clock. The foreign key requires the bot row to exist.
-    pub async fn upsert_external_session(
-        &self,
-        record: &ExternalSessionRecord,
-    ) -> StoreResult<()> {
+    pub async fn upsert_external_session(&self, record: &ExternalSessionRecord) -> StoreResult<()> {
         let record = record.clone();
         self.call(move |conn| upsert_external_session_sync(conn, &record))
             .await
@@ -176,7 +173,10 @@ mod tests {
         assert_eq!(stored.cwd, record.cwd);
         assert_eq!(stored.model, record.model);
         assert_eq!(stored.effort, record.effort);
-        assert!(!stored.updated_at.is_empty(), "updated_at is stamped on upsert");
+        assert!(
+            !stored.updated_at.is_empty(),
+            "updated_at is stamped on upsert"
+        );
 
         // Re-upserting the same bot replaces the binding in place.
         let replacement = ExternalSessionRecord {
@@ -210,10 +210,7 @@ mod tests {
         db.upsert_external_session(&record).await.unwrap();
 
         db.with_conn_sync(|conn| {
-            conn.execute(
-                "DELETE FROM bots WHERE id = ?1",
-                params!["bot_ext_1"],
-            )?;
+            conn.execute("DELETE FROM bots WHERE id = ?1", params!["bot_ext_1"])?;
             Ok(())
         })
         .unwrap();

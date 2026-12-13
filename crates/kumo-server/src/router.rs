@@ -7,8 +7,8 @@ use axum::routing::{delete, get, patch, post};
 use axum::Extension;
 use axum::Router;
 use tokio::net::TcpListener;
-use tower::ServiceBuilder;
 use tower::timeout::TimeoutLayer;
+use tower::ServiceBuilder;
 use tower_http::trace::TraceLayer;
 use tracing::warn;
 
@@ -32,8 +32,16 @@ pub fn build_router(state: AppState) -> Router {
 /// Production entry points go through [`build_router`], which resolves the
 /// directory from the environment once per call; tests call this helper
 /// directly so they never depend on (or mutate) the ambient environment.
-pub(crate) fn build_router_with_static_dir(state: AppState, static_ui_dir: Option<PathBuf>) -> Router {
+pub(crate) fn build_router_with_static_dir(
+    state: AppState,
+    static_ui_dir: Option<PathBuf>,
+) -> Router {
     let limits = state.server_limits.clone();
+
+    // Start the narration broadcast tap (assistant-text tail per bot for
+    // the computer overlay) exactly once per session manager; a no-op
+    // outside a Tokio runtime. See `ComputerSessionManager::spawn_narration_tap`.
+    state.computer_sessions.spawn_narration_tap(&state.event_tx);
 
     let api_router = Router::new()
         .route("/health", get(handlers::get_health))
@@ -44,6 +52,10 @@ pub(crate) fn build_router_with_static_dir(state: AppState, static_ui_dir: Optio
         .route("/bots/archived", get(handlers::list_archived_bots))
         .route("/bots/archived/{id}", delete(handlers::delete_archived_bot))
         .route("/bots/{id}/memories", get(handlers::list_bot_memories))
+        .route(
+            "/bots/{id}/tool-policies",
+            get(handlers::list_tool_policies).delete(handlers::delete_tool_policy),
+        )
         .route(
             "/bots/{id}/archived-messages",
             delete(handlers::delete_archived_messages),
@@ -56,6 +68,35 @@ pub(crate) fn build_router_with_static_dir(state: AppState, static_ui_dir: Optio
         .route("/uploads", post(handlers::upload_attachment))
         .route("/bots/{id}/cancel", post(handlers::cancel_bot))
         .route("/bots/{id}/clear", post(handlers::clear_bot))
+        .route("/bots/{id}/computer", get(handlers::get_computer_session))
+        .route(
+            "/bots/{id}/computer/start",
+            post(handlers::start_computer_session),
+        )
+        .route(
+            "/bots/{id}/computer/takeover",
+            post(handlers::computer_takeover),
+        )
+        .route(
+            "/bots/{id}/computer/stop",
+            post(handlers::stop_computer_session),
+        )
+        .route(
+            "/bots/{id}/computer/frame",
+            get(handlers::get_computer_frame),
+        )
+        .route(
+            "/bots/{id}/computer/target",
+            post(handlers::set_computer_target),
+        )
+        .route(
+            "/bots/{id}/computer/overlay-state",
+            get(handlers::get_overlay_state),
+        )
+        .route(
+            "/bots/{id}/computer/overlay-decision",
+            post(handlers::decide_overlay_approval),
+        )
         .route("/events", get(handlers::list_events))
         .route("/approvals", get(handlers::list_approvals))
         .route("/approvals/{id}/decide", post(handlers::decide_approval))
@@ -78,7 +119,16 @@ pub(crate) fn build_router_with_static_dir(state: AppState, static_ui_dir: Optio
         .route("/telemetry/refresh", post(handlers::refresh_telemetry))
         .route("/providers", get(handlers::list_providers))
         .route("/providers/install", post(handlers::install_provider))
+        .route(
+            "/providers/install/status",
+            post(handlers::provider_install_status),
+        )
         .route("/providers/login", post(handlers::provider_login))
+        .route("/providers/logout", post(handlers::provider_logout))
+        .route(
+            "/ui/model-prefs",
+            get(handlers::get_model_prefs).put(handlers::put_model_prefs),
+        )
         .route("/providers/models", get(handlers::list_provider_models))
         .route("/providers/test", post(handlers::test_provider))
         .fallback(handlers::api_not_found);

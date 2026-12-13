@@ -72,7 +72,9 @@ impl PluginManager {
                             .shared
                             .emit_persisted_event(
                                 None,
-                                &EventKind::PluginReloaded { plugin: summary },
+                                &EventKind::PluginReloaded {
+                                    plugin: Box::new(summary),
+                                },
                             )
                             .await;
                     }
@@ -104,6 +106,7 @@ impl PluginManager {
                     DecideApprovalRequest {
                         decision: ApprovalDecision::Approve,
                         decided_by: "plugin_manager".to_string(),
+                        always: false,
                         reason: Some(format!("Approved permissions for plugin '{plugin_id}'")),
                     },
                 )
@@ -130,6 +133,7 @@ impl PluginManager {
                                 DecideApprovalRequest {
                                     decision: ApprovalDecision::Approve,
                                     decided_by: "plugin_manager".to_string(),
+                                    always: false,
                                     reason: Some(format!(
                                         "Approved permissions for plugin '{plugin_id}'"
                                     )),
@@ -235,7 +239,7 @@ impl PluginManager {
             .emit_persisted_event(
                 None,
                 &EventKind::PluginReloaded {
-                    plugin: summary.clone(),
+                    plugin: Box::new(summary.clone()),
                 },
             )
             .await;
