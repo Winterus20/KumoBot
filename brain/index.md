@@ -70,7 +70,8 @@ Toplam 83 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 198 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 199 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-13** — [2026-12-13 — Overlay görünmezliği + DPI tıklama düzeltmesi (canlı doğrulamalı)](log/2026-12-13-overlay-gorunmezlik-dpi-duzeltme.md)
 - **2026-12-13** — [2026-12-13 — Masaüstü overlay genişlemesi: onay kartı, anlatım balonu, girdi kilidi, onay…](log/2026-12-13-desktop-overlay-onay-anlatim-kilit.md)
 - **2026-12-13** — [2026-12-13 — Büyük Dosya Auditi ve Bölme Standardı](log/2026-12-13-buyuk-dosya-auditi.md)
 - **2026-12-13** — [2026-12-13 — Computer-use araç iyileştirmeleri + sistem geneli overlay](log/2026-12-13-computer-use-arac-iyilestirmeleri-overlay.md)
@@ -85,7 +86,6 @@ Toplam 198 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-12** — [2026-12-12 — CLI kaldırma, izole profil, token çipi](log/2026-12-12-kaldirma-izolasyon-token-cipi.md)
 - **2026-12-12** — [2026-12-12 — Sessiz hatalar düzeltme paketi + sağlayıcı birleştirmesi](log/2026-12-12-sessiz-hatalar-provider-duzeltmeleri.md)
 - **2026-12-12** — [2026-12-12 — Computer Use master planı (araştırma, kod yok)](log/2026-12-12-computer-use-master-plan.md)
-- **2026-12-12** — [Grok/Cursor login probesi + M6 rail paritesi (2026-12-12)](log/2026-12-12-grok-cursor-probesu-m6-rail-paritesi.md)
 <!-- END GENERATED:log -->
 
 ---
