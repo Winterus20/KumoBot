@@ -527,8 +527,7 @@ pub(crate) fn assess(
         runs.last()
     } else {
         runs.iter()
-            .filter(|run| command_matches(&target, &run.command))
-            .last()
+            .rfind(|run| command_matches(&target, &run.command))
     };
     match observed {
         Some(run) => {
