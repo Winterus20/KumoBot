@@ -82,6 +82,14 @@ impl AgentLoop {
         // Ephemeral images admitted by the computer gate (Faz D §4.2);
         // every other arm leaves this empty and the text path is exact.
         let mut tool_images: Vec<ToolImageBlock> = Vec::new();
+        // `true` when this call's text came back from an external-provider
+        // dispatch arm that may serve a computer surface (`computer-` driver
+        // calls and the generic MCP arm, which also carries `browser-`
+        // clones). The envelope itself is applied after the on_after_tool
+        // hook, and `untrusted::wrap_surface_result` decides per tool name
+        // whether the result really is a surface result — general-purpose
+        // MCP output passes through byte-identical.
+        let mut surface_dispatch = false;
         let (mut output, mut is_error) = match tc.name.as_str() {
             "fs_grep" => {
                 let root = self.inner.workspace_root.clone();
@@ -453,6 +461,19 @@ impl AgentLoop {
                                                         )
                                                         .await;
                                                     tool_images = outcome.images;
+                                                    // Driver text is always a
+                                                    // surface result (`other`
+                                                    // is a `computer-` name
+                                                    // here), including the
+                                                    // gate's own refusals: the
+                                                    // gate returns one text
+                                                    // channel, so this layer
+                                                    // marks the whole arm rather
+                                                    // than guess which lines the
+                                                    // driver authored (over-
+                                                    // marking is the safe
+                                                    // direction).
+                                                    surface_dispatch = true;
                                                     (outcome.text, outcome.is_error)
                                                 }
                                             }
@@ -477,6 +498,12 @@ impl AgentLoop {
                                             },
                                         )
                                         .await;
+                                        // A `browser-` surface call lands
+                                        // here (the `computer-` driver has
+                                        // its own arm above); general MCP
+                                        // servers are decided inside the
+                                        // marking layer, not here.
+                                        surface_dispatch = true;
                                         split_result(out)
                                     }
                                 } else {
@@ -512,6 +539,15 @@ impl AgentLoop {
             if let Some(err_flag) = payload.get("is_error").and_then(|v| v.as_bool()) {
                 is_error = err_flag;
             }
+        }
+
+        // Provenance marking, and deliberately the *last* writer before the
+        // model: a plugin's `on_after_tool` rewrite cannot drop the envelope
+        // off a surface result, because the envelope is applied after it.
+        // Only text is marked — `tool_images` is a separate channel and never
+        // enters the block. Non-surface output is returned byte-identical.
+        if surface_dispatch {
+            output = super::untrusted::wrap_surface_result(&tc.name, &output);
         }
 
         Ok(ToolCallOutcome {

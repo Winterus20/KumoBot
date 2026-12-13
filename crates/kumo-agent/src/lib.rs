@@ -17,6 +17,7 @@ mod tool_exec;
 mod tools;
 mod turn_entry;
 mod turn_loop;
+mod untrusted;
 pub mod usage_meter;
 
 pub use computer_gate::{ComputerControlPort, ComputerSessionLifecycle};
