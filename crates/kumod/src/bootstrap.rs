@@ -199,6 +199,18 @@ pub async fn bootstrap_state(
     ));
     computer_sessions.set_shared_control(Arc::clone(&shared_computer_control));
     agent_loop.set_computer_control(shared_computer_control);
+    {
+        let cc_for_mcp = Arc::clone(&computer_control);
+        mcp_manager.set_computer_holder_guard(Arc::new(move |bot_id, tool_name| {
+            if cc_for_mcp.holder(bot_id) != kumo_proto::ComputerControlHolder::Bot {
+                Some(format!(
+                    "tool '{tool_name}' was not executed: user took control of this computer (takeover)"
+                ))
+            } else {
+                None
+            }
+        }));
+    }
 
     let state = AppState {
         db,

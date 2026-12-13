@@ -13,6 +13,8 @@ use super::{McpError, McpResult};
 mod rpc;
 mod transport;
 
+pub(crate) use rpc::call_output_from_result;
+
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
 type PendingMap = Arc<StdMutex<HashMap<u64, oneshot::Sender<McpResult<Value>>>>>;

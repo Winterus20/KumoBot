@@ -231,15 +231,26 @@ impl AgentLoop {
         // the single source for that tail on both turn paths). Browser
         // mode never gains suffix bytes, and an unwired lock in a
         // test/default build keeps `Off` silent.
+        let external_wired = self.external_tools_wired();
+        let drv = super::computer_status::driver_status(&bot.computer, external_wired);
         let block = build_computer_status_update(&bot.computer).map(|block| {
             let suffix = match bot.computer.mode {
                 ComputerMode::Computer | ComputerMode::Vm => {
                     let live_fields = match self.computer_control() {
                         None => " control=unwired".to_string(),
                         Some(control) => {
+                            let raw_holder = control.holder(bot_id);
+                            let holder_str =
+                                if !matches!(drv, super::computer_status::DriverStatus::Ready)
+                                    && raw_holder == super::computer_gate::ComputerHolder::Bot
+                                {
+                                    "none"
+                                } else {
+                                    raw_holder.as_str()
+                                };
                             let mut suffix = format!(
                                 " holder={} parked={}",
-                                control.holder(bot_id).as_str(),
+                                holder_str,
                                 control.parked_calls(bot_id)
                             );
                             if control.needs_fresh_read(bot_id) {
@@ -248,7 +259,7 @@ impl AgentLoop {
                             suffix
                         }
                     };
-                    computer_mode_suffix(&bot.computer, self.external_tools_wired(), &live_fields)
+                    computer_mode_suffix(&bot.computer, external_wired, &live_fields)
                 }
                 ComputerMode::Browser | ComputerMode::Off => String::new(),
             };
@@ -271,11 +282,61 @@ impl AgentLoop {
         }
     }
 
-    /// Compatibility shim for the external-turn path, which still passes only
-    /// the profile. Migrate that call site to [`Self::push_computer_status_for`]
-    /// and delete this wrapper.
-    pub(crate) fn push_computer_status(&self, bot: &BotProfile) {
-        self.push_computer_status_for(&bot.id, bot);
+    /// Ensures a `Computer`/`Vm` bot's `computer-` driver clone is registered
+    /// and reflected in `bot.computer.mcp_servers` before building the status
+    /// block or collecting tools, preventing a spurious `driver=not_started`
+    /// on turn 1 when lazy registration runs.
+    pub(crate) async fn ensure_computer_bootstrapped(&self, bot_id: &str, bot: &mut BotProfile) {
+        if !matches!(bot.computer.mode, ComputerMode::Computer | ComputerMode::Vm) {
+            return;
+        }
+        if bot
+            .computer
+            .mcp_servers
+            .iter()
+            .any(|id| id.starts_with("computer-"))
+        {
+            return;
+        }
+        let mgr = self
+            .inner
+            .external_agents
+            .read()
+            .ok()
+            .and_then(|g| g.clone());
+        let Some(mgr) = mgr else {
+            return;
+        };
+        if let Some(server_id) = mgr.ensure_computer_for_turn(bot_id, &bot.computer).await {
+            if !bot.computer.mcp_servers.iter().any(|id| id == &server_id) {
+                bot.computer.mcp_servers.push(server_id.clone());
+            }
+            if let Ok(Some(latest)) = self.inner.bot_manager.get_bot(bot_id).await {
+                if matches!(
+                    latest.computer.mode,
+                    ComputerMode::Computer | ComputerMode::Vm
+                ) && !latest
+                    .computer
+                    .mcp_servers
+                    .iter()
+                    .any(|id| id == &server_id)
+                {
+                    let mut updated = latest.computer.clone();
+                    updated.mcp_servers.push(server_id);
+                    let _ = self
+                        .inner
+                        .bot_manager
+                        .update_bot(
+                            bot_id,
+                            kumo_proto::UpdateBotRequest {
+                                computer: Some(updated),
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                }
+            }
+        }
     }
 
     /// Newest quota views for `bot`'s rail (all windows), for the meter.

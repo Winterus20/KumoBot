@@ -3904,3 +3904,41 @@ async fn vault_candidates_for_new_rails_stay_on_their_own_key() {
         "open_ai_compat must never offer the DeepSeek key (B2), got {candidates:?}"
     );
 }
+
+#[tokio::test]
+async fn computer_status_not_started_never_claims_holder_bot() {
+    let env = AgentTestEnv::new("computer_status_holder_none", AgentConfig::default()).await;
+    env.agent.set_external_tools(Arc::new(MockExternalTools));
+    let control = Arc::new(kumo_security::ComputerControl::new());
+    let shared = Arc::new(super::computer_gate::SharedComputerControl::new(
+        Arc::clone(&control),
+    ));
+    env.agent.set_computer_control(shared);
+
+    // Without a computer- server allowlisted -> driver=not_started + holder=none (never holder=bot).
+    let mut bot = env.primary_bot.clone();
+    bot.computer = ComputerConfig {
+        mode: ComputerMode::Computer,
+        mcp_servers: Vec::new(),
+        ..Default::default()
+    };
+    env.agent.push_computer_status_for(&env.bot_id, &bot);
+    let drained = env.agent.drain_system_updates(&env.bot_id);
+    assert!(
+        drained
+            .iter()
+            .any(|b| b.contains("driver=not_started") && b.contains("holder=none")),
+        "not_started must report holder=none, got {drained:?}"
+    );
+
+    // Once computer-b1 is allowlisted -> driver=ready + holder=bot.
+    bot.computer.mcp_servers = vec!["computer-b1".to_string()];
+    env.agent.push_computer_status_for(&env.bot_id, &bot);
+    let drained = env.agent.drain_system_updates(&env.bot_id);
+    assert!(
+        drained
+            .iter()
+            .any(|b| b.contains("driver=ready") && b.contains("holder=bot")),
+        "ready driver must report holder=bot, got {drained:?}"
+    );
+}

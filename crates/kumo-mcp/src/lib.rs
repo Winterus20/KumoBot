@@ -2,6 +2,7 @@
 
 pub mod browser_registration;
 mod client;
+pub mod computer_middleware;
 pub mod computer_registration;
 mod manager;
 pub mod proxy;

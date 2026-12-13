@@ -16,7 +16,7 @@ use tokio::sync::mpsc;
 impl AgentLoop {
     pub(crate) async fn execute_external_turn(
         &self,
-        ctx: TurnContext,
+        mut ctx: TurnContext,
         initial_user_text: &str,
     ) -> AgentResult<String> {
         if ctx.cancel.is_cancelled() {
@@ -91,7 +91,9 @@ impl AgentLoop {
         // The computer block is refreshed from the turn-start profile snapshot
         // before draining, so it rides the same tail (ahead of the usage
         // meter); `Off` queues nothing and the prompt stays unchanged.
-        self.push_computer_status(&ctx.bot);
+        self.ensure_computer_bootstrapped(&ctx.bot_id, &mut ctx.bot)
+            .await;
+        self.push_computer_status_for(&ctx.bot_id, &ctx.bot);
         let queued_updates = self.drain_system_updates(&ctx.bot_id);
         let effective_prompt = if queued_updates.is_empty() {
             effective_prompt
@@ -462,18 +464,26 @@ impl AgentLoop {
                         Some(ExternalAgentEvent::Started { .. })
                         | Some(ExternalAgentEvent::Completed { .. }) => {}
                         Some(ExternalAgentEvent::ApprovalNeeded { summary, .. }) => {
-                            // The codex runner already declined inline
-                            // (fail-closed; approvalPolicy never). Surface
-                            // the attempt instead of swallowing it
-                            // (MAJOR-2); no gate round-trip exists yet.
+                            tracing::debug!(
+                                bot_id = %ctx.bot_id,
+                                %summary,
+                                "external agent approval requested"
+                            );
+                        }
+                        Some(ExternalAgentEvent::ApprovalDeclined { summary, reason }) => {
                             tracing::warn!(
                                 bot_id = %ctx.bot_id,
                                 %summary,
-                                "external approval request declined by runner"
+                                reason = ?reason,
+                                "external approval request declined"
                             );
+                            let detail = match reason.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+                                Some(r) => format!("{summary} ({r})"),
+                                None => summary,
+                            };
                             self.push_system_update(
                                 &ctx.bot_id,
-                                format!("<system-update>Harici ajan onay istegi reddedildi: {summary}</system-update>"),
+                                format!("<system-update>Harici ajan onay istegi reddedildi: {detail}</system-update>"),
                             );
                         }
                         None => break,

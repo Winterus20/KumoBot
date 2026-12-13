@@ -1,0 +1,548 @@
+//! Shared middleware for `computer-` (`cua-driver`) MCP servers across both
+//! the external relay (`kumod computer-proxy`) and the native `McpManager`.
+
+use std::collections::{HashMap, HashSet, VecDeque};
+
+use async_trait::async_trait;
+use serde_json::{json, Value};
+
+mod actions;
+mod schema;
+#[cfg(test)]
+mod tests;
+mod visibility;
+
+pub use schema::{
+    augment_computer_tool_schema, augment_tools_list_response, synthetic_batch_actions_mcp_info,
+    synthetic_batch_actions_tool_json,
+};
+pub use visibility::{annotate_and_project_markdown, classify_web_element_visibility};
+
+use actions::{execute_batch_actions, execute_scroll, invoke_with_foreground_recovery};
+use visibility::{check_click_offscreen, execute_get_window_state};
+
+const MAX_CACHED_SNAPSHOTS: usize = 16;
+pub(super) const DEFAULT_SCROLL_REPEAT_DELAY_MS: u64 = 150;
+pub(super) const DEFAULT_BATCH_STEP_DELAY_MS: u64 = 50;
+pub(super) const MAX_REPEAT_COUNT: usize = 20;
+pub(super) const MAX_BATCH_STEPS: usize = 20;
+pub(super) const MAX_BATCH_EXPANDED_ACTIONS: usize = 25;
+pub(super) const MAX_STEP_DELAY_MS: u64 = 2000;
+pub(super) const FOREGROUND_RETRY_SETTLE_MS: u64 = 80;
+pub(super) const CONTENT_ONLY_MIN_MAX_ELEMENTS: u64 = 1500;
+pub(super) const CONTENT_ONLY_EXTRA_ELEMENTS: u64 = 400;
+pub(super) const MAX_DRIVER_ELEMENTS: u64 = 5000;
+pub(super) const CONTENT_ONLY_MIN_TIMEOUT_MS: u64 = 5000;
+
+const SENSITIVE_NAME_PATTERNS: &[&str] = &[
+    "password",
+    "şifre",
+    "parola",
+    "pin",
+    "cvv",
+    "kart numarası",
+    "card number",
+    "security code",
+];
+
+/// Tools permitted inside a `batch_actions` step. Deliberately excludes
+/// `run_script`, `run_steps`, `kill_app`, `launch_app`, and `batch_actions`.
+pub(super) const BATCH_ALLOWED_TOOLS: &[&str] = &[
+    "click",
+    "double_click",
+    "right_click",
+    "drag",
+    "scroll",
+    "type_text",
+    "press_key",
+    "hotkey",
+    "set_value",
+    "move_cursor",
+    "bring_to_front",
+];
+
+/// Bridge trait implemented by both the external relay and `McpManager` so
+/// middleware logic stays single-sourced.
+#[async_trait]
+pub trait RawDriverInvoker: Send {
+    /// Forward one raw MCP `tools/call` to `cua-driver` and return its MCP
+    /// `result` object (`{ content: [...], structuredContent?: {...}, isError?: bool }`).
+    async fn invoke_raw(&mut self, tool_name: &str, args: Value) -> Result<Value, String>;
+
+    /// Re-check whether the user currently holds control (takeover) before
+    /// executing a mutating action or batch iteration. Returns `Some(refusal)`
+    /// when execution must stop immediately.
+    fn check_takeover(&self, tool_name: &str) -> Option<String>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+impl Rect {
+    pub fn from_value(v: &Value) -> Option<Self> {
+        let obj = v.as_object()?;
+        let x = obj.get("x")?.as_f64()?;
+        let y = obj.get("y")?.as_f64()?;
+        let w = obj.get("w").or_else(|| obj.get("width"))?.as_f64()?;
+        let h = obj.get("h").or_else(|| obj.get("height"))?.as_f64()?;
+        Some(Self { x, y, w, h })
+    }
+
+    pub fn to_json(self) -> Value {
+        json!({ "x": self.x, "y": self.y, "w": self.w, "h": self.h })
+    }
+
+    pub(super) fn center(self) -> (f64, f64) {
+        (self.x + self.w * 0.5, self.y + self.h * 0.5)
+    }
+
+    pub(super) fn area(self) -> f64 {
+        self.w.max(0.0) * self.h.max(0.0)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OffscreenReason {
+    ZeroSize,
+    ObscuredByChrome,
+    BelowViewport,
+    LeftOfViewport,
+    RightOfViewport,
+    OutsideWindow,
+}
+
+impl OffscreenReason {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::ObscuredByChrome => "element_obscured_by_chrome",
+            Self::ZeroSize
+            | Self::BelowViewport
+            | Self::LeftOfViewport
+            | Self::RightOfViewport
+            | Self::OutsideWindow => "element_offscreen",
+        }
+    }
+
+    pub fn tag(self) -> &'static str {
+        match self {
+            Self::ZeroSize => "zero_size",
+            Self::ObscuredByChrome => "above_toolbar",
+            Self::BelowViewport => "below",
+            Self::LeftOfViewport => "left",
+            Self::RightOfViewport => "right",
+            Self::OutsideWindow => "outside_window",
+        }
+    }
+
+    pub fn suggested_scroll(self) -> Option<&'static str> {
+        match self {
+            Self::ObscuredByChrome => Some("up"),
+            Self::BelowViewport => Some("down"),
+            Self::LeftOfViewport => Some("left"),
+            Self::RightOfViewport => Some("right"),
+            Self::ZeroSize | Self::OutsideWindow => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedElement {
+    pub element_token: String,
+    pub element_index: Option<u64>,
+    pub role: String,
+    pub label: Option<String>,
+    pub frame: Option<Rect>,
+    pub in_web_content: bool,
+    pub is_password: bool,
+    pub offscreen: Option<OffscreenReason>,
+}
+
+#[derive(Debug, Clone)]
+pub struct CachedSnapshot {
+    pub snapshot_id: String,
+    pub pid: Option<u32>,
+    pub window_id: Option<i64>,
+    pub window_bounds: Option<Rect>,
+    pub document_frame: Option<Rect>,
+    pub doc_indices: HashSet<u64>,
+    pub web_indices: HashSet<u64>,
+    pub index_to_offscreen: HashMap<u64, OffscreenReason>,
+    pub elements: HashMap<String, CachedElement>,
+}
+
+#[derive(Debug, Default)]
+struct WindowRevisionMap {
+    next_small: u64,
+    raw_to_small: HashMap<u64, u64>,
+    small_to_raw: HashMap<u64, u64>,
+    latest_raw: Option<u64>,
+    latest_small: Option<u64>,
+}
+
+impl WindowRevisionMap {
+    fn record_raw(&mut self, raw: u64) -> u64 {
+        if self.latest_raw == Some(raw) {
+            if let Some(small) = self.latest_small {
+                return small;
+            }
+        }
+        if self.next_small == 0 {
+            self.next_small = 1;
+        }
+        let small = self.next_small;
+        self.next_small += 1;
+        self.raw_to_small.insert(raw, small);
+        self.small_to_raw.insert(small, raw);
+        self.latest_raw = Some(raw);
+        self.latest_small = Some(small);
+        small
+    }
+
+    fn resolve_to_raw(&self, provided: u64) -> u64 {
+        self.small_to_raw
+            .get(&provided)
+            .copied()
+            .unwrap_or(provided)
+    }
+}
+
+/// Per-server stateful middleware cache (revisions + recent snapshots).
+#[derive(Debug, Default)]
+pub struct ComputerMiddlewareState {
+    revision_tables: HashMap<(u32, i64), WindowRevisionMap>,
+    snapshots: VecDeque<CachedSnapshot>,
+}
+
+impl ComputerMiddlewareState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Map a raw `cua-driver` revision to a small monotonic counter (`1, 2, 3, ...`).
+    pub fn record_raw_revision(&mut self, pid: u32, window_id: i64, raw: u64) -> u64 {
+        self.revision_tables
+            .entry((pid, window_id))
+            .or_default()
+            .record_raw(raw)
+    }
+
+    /// Translate a caller-supplied small counter (or raw fallback) to the driver's raw revision.
+    pub fn resolve_to_raw_revision(&self, pid: u32, window_id: i64, provided: u64) -> u64 {
+        self.revision_tables
+            .get(&(pid, window_id))
+            .map(|table| table.resolve_to_raw(provided))
+            .unwrap_or(provided)
+    }
+
+    pub(super) fn lookup_small_for_raw(&self, raw: u64) -> Option<u64> {
+        for table in self.revision_tables.values() {
+            if let Some(small) = table.raw_to_small.get(&raw) {
+                return Some(*small);
+            }
+        }
+        None
+    }
+
+    /// Replace any known 10+-digit raw `ui_tree_revision` numbers in text with
+    /// their small monotonic equivalents so LLM callers never see or echo 16-digit ints.
+    pub fn rewrite_raw_revisions_in_text(&self, text: &str) -> String {
+        if self.revision_tables.is_empty() || !text.bytes().any(|b| b.is_ascii_digit()) {
+            return text.to_string();
+        }
+        let mut out = String::with_capacity(text.len());
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_digit() {
+                let start = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let slice = &text[start..i];
+                if slice.len() >= 10 {
+                    if let Ok(raw) = slice.parse::<u64>() {
+                        if let Some(small) = self.lookup_small_for_raw(raw) {
+                            out.push_str(&small.to_string());
+                            continue;
+                        }
+                    }
+                }
+                out.push_str(slice);
+            } else {
+                let ch = text[i..].chars().next().expect("valid utf-8 boundary");
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        out
+    }
+
+    pub(super) fn push_snapshot(&mut self, snapshot: CachedSnapshot) {
+        if self.snapshots.len() >= MAX_CACHED_SNAPSHOTS {
+            self.snapshots.pop_front();
+        }
+        self.snapshots.push_back(snapshot);
+    }
+
+    pub fn element_for_token(&self, token: &str) -> Option<(&CachedSnapshot, &CachedElement)> {
+        let snap_id = token.rsplit_once(':').map(|(id, _)| id);
+        if let Some(snap_id) = snap_id {
+            for snap in self.snapshots.iter().rev() {
+                if snap.snapshot_id == snap_id {
+                    if let Some(elem) = snap.elements.get(token) {
+                        return Some((snap, elem));
+                    }
+                }
+            }
+        }
+        for snap in self.snapshots.iter().rev() {
+            if let Some(elem) = snap.elements.get(token) {
+                return Some((snap, elem));
+            }
+        }
+        None
+    }
+
+    fn snapshot_for_token(&self, token: &str) -> Option<&CachedSnapshot> {
+        let snap_id = token.rsplit_once(':').map(|(id, _)| id);
+        if let Some(snap_id) = snap_id {
+            if let Some(snap) = self
+                .snapshots
+                .iter()
+                .rev()
+                .find(|s| s.snapshot_id == snap_id)
+            {
+                return Some(snap);
+            }
+        }
+        self.snapshots
+            .iter()
+            .rev()
+            .find(|s| s.elements.contains_key(token))
+    }
+
+    pub(super) fn latest_snapshot_for_window(
+        &self,
+        pid: Option<u32>,
+        window_id: Option<i64>,
+    ) -> Option<&CachedSnapshot> {
+        self.snapshots.iter().rev().find(|snap| {
+            let pid_ok = pid.is_none_or(|p| snap.pid == Some(p));
+            let win_ok = window_id.is_none_or(|w| snap.window_id == Some(w));
+            pid_ok && win_ok && snap.pid.is_some() && snap.window_id.is_some()
+        })
+    }
+
+    pub(super) fn resolve_window_for_args(&self, args: &Value) -> Option<(u32, i64)> {
+        if let Some(target) = args.get("target").and_then(Value::as_object) {
+            if target.get("kind").and_then(Value::as_str) == Some("window") {
+                if let (Some(pid), Some(wid)) = (
+                    target
+                        .get("pid")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok()),
+                    target.get("window_id").and_then(Value::as_i64),
+                ) {
+                    return Some((pid, wid));
+                }
+            } else if target.get("kind").and_then(Value::as_str) == Some("desktop") {
+                return None;
+            }
+        }
+        if args.get("scope").and_then(Value::as_str) == Some("desktop") {
+            return None;
+        }
+        let pid = args
+            .get("pid")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        let wid = args.get("window_id").and_then(Value::as_i64);
+        if let (Some(pid), Some(wid)) = (pid, wid) {
+            return Some((pid, wid));
+        }
+        if let Some(token) = args.get("element_token").and_then(Value::as_str) {
+            if let Some(snap) = self.snapshot_for_token(token) {
+                if let (Some(spid), Some(swid)) = (snap.pid, snap.window_id) {
+                    return Some((spid, swid));
+                }
+            }
+        }
+        if let Some(snap) = self.latest_snapshot_for_window(pid, wid) {
+            if let (Some(spid), Some(swid)) = (snap.pid, snap.window_id) {
+                return Some((spid, swid));
+            }
+        }
+        None
+    }
+}
+
+/// Parse `ui_tree_revision` from either an integer or a numeric string.
+pub fn parse_revision_arg(value: &Value) -> Option<u64> {
+    value
+        .as_u64()
+        .or_else(|| value.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+}
+
+/// Locale-safe sensitivity check mirroring `kumo-agent::computer_gate`.
+pub fn is_sensitive_form_element(elem: &CachedElement) -> bool {
+    if elem.is_password {
+        return true;
+    }
+    if let Some(label) = elem.label.as_deref() {
+        let lowered = label.to_lowercase();
+        if SENSITIVE_NAME_PATTERNS
+            .iter()
+            .any(|pat| lowered.contains(pat))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn tool_error_payload(message: String, structured: Option<Value>) -> Value {
+    let mut out = json!({
+        "content": [{ "type": "text", "text": message }],
+        "isError": true,
+    });
+    if let Some(sc) = structured {
+        out["structuredContent"] = sc;
+    }
+    out
+}
+
+pub(super) fn result_text_joined(result: &Value) -> String {
+    result
+        .get("content")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|item| item.get("text").and_then(Value::as_str))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+pub(super) fn is_error_result(result: &Value) -> bool {
+    result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+fn contains_error_code(result: &Value, needle: &str) -> bool {
+    if !is_error_result(result) {
+        return false;
+    }
+    if let Some(sc) = result.get("structuredContent") {
+        for key in ["error_code", "error", "code", "reason"] {
+            if sc
+                .get(key)
+                .and_then(Value::as_str)
+                .is_some_and(|v| v.contains(needle))
+            {
+                return true;
+            }
+        }
+    }
+    result_text_joined(result).contains(needle)
+}
+
+pub(super) fn is_foreground_unavailable(result: &Value) -> bool {
+    contains_error_code(result, "foreground_unavailable")
+}
+
+pub(super) fn is_background_unavailable(result: &Value) -> bool {
+    contains_error_code(result, "background_unavailable")
+}
+
+pub(super) fn explicit_foreground_requested(args: &Value) -> bool {
+    args.get("delivery_mode").and_then(Value::as_str) == Some("foreground")
+        || args.get("foreground").and_then(Value::as_bool) == Some(true)
+}
+
+pub(super) fn rewrite_result_revisions(state: &ComputerMiddlewareState, result: &mut Value) {
+    if let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) {
+        for item in content {
+            if let Some(text) = item.get("text").and_then(Value::as_str).map(str::to_string) {
+                let rewritten = state.rewrite_raw_revisions_in_text(&text);
+                if rewritten != text {
+                    item["text"] = Value::String(rewritten);
+                }
+            }
+        }
+    }
+    if let Some(sc) = result.get_mut("structuredContent") {
+        if let Some(obj) = sc.as_object_mut() {
+            for key in ["ui_tree_revision", "previous_revision", "current_revision"] {
+                if let Some(raw) = obj.get(key).and_then(Value::as_u64) {
+                    if let Some(small) = state.lookup_small_for_raw(raw) {
+                        obj.insert(key.to_string(), json!(small));
+                    }
+                }
+            }
+            if let Some(msg) = obj
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            {
+                obj.insert(
+                    "message".to_string(),
+                    Value::String(state.rewrite_raw_revisions_in_text(&msg)),
+                );
+            }
+        }
+    }
+}
+
+pub(super) fn translate_outgoing_revision(state: &ComputerMiddlewareState, args: &mut Value) {
+    let Some(obj) = args.as_object_mut() else {
+        return;
+    };
+    let Some(rev_val) = obj.get("ui_tree_revision").cloned() else {
+        return;
+    };
+    let Some(provided) = parse_revision_arg(&rev_val) else {
+        return;
+    };
+    let raw = if let Some((pid, wid)) = state.resolve_window_for_args(&Value::Object(obj.clone())) {
+        state.resolve_to_raw_revision(pid, wid, provided)
+    } else {
+        provided
+    };
+    obj.insert("ui_tree_revision".to_string(), json!(raw));
+}
+
+/// Unified entry point for executing any `computer-` driver tool through the
+/// KumoBot middleware.
+pub async fn execute_computer_tool(
+    state: &mut ComputerMiddlewareState,
+    invoker: &mut dyn RawDriverInvoker,
+    tool_name: &str,
+    args: Value,
+    strip_injected_elements: bool,
+) -> Result<Value, String> {
+    match tool_name {
+        "get_window_state" => {
+            execute_get_window_state(state, invoker, args, strip_injected_elements).await
+        }
+        "scroll" => execute_scroll(state, invoker, args).await,
+        "batch_actions" => {
+            execute_batch_actions(state, invoker, args, strip_injected_elements).await
+        }
+        "click" | "double_click" | "right_click" => {
+            if let Some(refused) = check_click_offscreen(state, tool_name, &args) {
+                return Ok(refused);
+            }
+            invoke_with_foreground_recovery(state, invoker, tool_name, args).await
+        }
+        _ => invoke_with_foreground_recovery(state, invoker, tool_name, args).await,
+    }
+}

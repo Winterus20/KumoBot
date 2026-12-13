@@ -6,6 +6,7 @@ use std::time::Duration;
 use kumo_proto::{
     is_computer_surface_server, mask_approval_payload_value, mcp_server_id_from_tool_name,
     mcp_surface_claim_from_tool_name, ApprovalKind, ApprovalStatus, ComputerPermissionLevel,
+    COMPUTER_SYNTHETIC_TOOLS, COMPUTER_TOOL_ALLOWLIST,
 };
 use serde_json::{json, Value};
 use tokio::sync::Notify;
@@ -201,13 +202,19 @@ pub(super) async fn handle_permission_request(
         if let Some(tx) = &event_tx {
             let _ = tx
                 .send(ExternalAgentEvent::ApprovalNeeded {
-                    summary: title,
+                    summary: title.clone(),
                     // SEC-MASK: the event consumer only displays the
                     // payload, and it crosses the same persistence
                     // boundary as the gate row — mask the copy here too,
                     // so no raw typed/credential argument escapes on this
                     // surface either (dispatch keeps `params` untouched).
                     payload: mask_approval_payload_value(tool_call),
+                })
+                .await;
+            let _ = tx
+                .send(ExternalAgentEvent::ApprovalDeclined {
+                    summary: title,
+                    reason: Some("approval gate unavailable".to_string()),
                 })
                 .await;
         }
@@ -293,7 +300,7 @@ pub(super) async fn handle_permission_request(
         &ctx.approval_gate,
         Some(ctx.bot_id.clone()),
         approval_kind,
-        title,
+        title.clone(),
         payload,
         ctx.timeout,
         cancel_notify,
@@ -304,6 +311,16 @@ pub(super) async fn handle_permission_request(
     )
     .await;
     let approved = status == ApprovalStatus::Approved;
+    if !approved {
+        if let Some(tx) = &event_tx {
+            let _ = tx
+                .send(ExternalAgentEvent::ApprovalDeclined {
+                    summary: title,
+                    reason: Some(format!("{status:?}")),
+                })
+                .await;
+        }
+    }
 
     // The adapter's own allow_always option is honored so it stops asking;
     // its scope is this ACP session at most, and our in-memory memory covers
@@ -359,7 +376,7 @@ fn is_computer_surface_permission(tool_call: &Value, title: &str, policy_tool: &
     }
     if candidates
         .iter()
-        .any(|candidate| candidate_is_computer_surface(candidate))
+        .any(|candidate| candidate_is_computer_surface_with_bare_tools(candidate))
     {
         return true;
     }
@@ -376,7 +393,33 @@ fn is_computer_surface_permission(tool_call: &Value, title: &str, policy_tool: &
     false
 }
 
+fn candidate_is_computer_surface_with_bare_tools(candidate: &str) -> bool {
+    if candidate_is_computer_surface(candidate) {
+        return true;
+    }
+    candidate.split_whitespace().any(|token| {
+        let token = token.trim_matches(|c: char| {
+            !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+        });
+        if token.is_empty() {
+            return false;
+        }
+        let lower = token.to_ascii_lowercase();
+        COMPUTER_TOOL_ALLOWLIST
+            .iter()
+            .chain(COMPUTER_SYNTHETIC_TOOLS.iter())
+            .any(|tool| *tool == lower)
+    })
+}
+
 fn candidate_is_computer_surface(candidate: &str) -> bool {
+    let candidate_lower = candidate.to_ascii_lowercase();
+    if candidate_lower.contains("cua-driver")
+        || candidate_lower.contains("bilgisayar (cua-driver)")
+        || candidate_lower.contains("tarayıcı (playwright)")
+    {
+        return true;
+    }
     candidate.split_whitespace().any(|token| {
         let token = token.trim_matches(|c: char| {
             !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
@@ -438,7 +481,7 @@ fn title_has_surface_verb(title: &str) -> bool {
             !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
         });
         let token = token.to_ascii_lowercase();
-        token.split(['-', '.', ':']).any(verb_part_matches)
+        token.split(['_', '-', '.', ':']).any(verb_part_matches)
     })
 }
 
@@ -1439,6 +1482,101 @@ mod tests {
             json!("ACP-TYPED-PASSWORD-1")
         );
 
+        approver.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp_tool_cua_names_auto_allow_at_rahat_and_approved_emits_no_declined_event() {
+        use kumo_proto::{ApprovalDecision, DecideApprovalRequest, EventEnvelope, EventKind};
+        use tokio::sync::{broadcast, mpsc};
+
+        let db = kumo_store::Db::open_in_memory().unwrap();
+        let (bcast_tx, mut bcast_rx) = broadcast::channel::<EventEnvelope>(128);
+        let gate = ApprovalGate::with_broadcaster(db, bcast_tx);
+        let gate_for_decider = gate.clone();
+        let approver = tokio::spawn(async move {
+            while let Ok(env) = bcast_rx.recv().await {
+                if let EventKind::ApprovalRequested { approval } = env.kind {
+                    let _ = gate_for_decider
+                        .decide(
+                            &approval.id,
+                            DecideApprovalRequest {
+                                decision: ApprovalDecision::Approve,
+                                decided_by: "tester".into(),
+                                reason: None,
+                                always: false,
+                            },
+                        )
+                        .await;
+                }
+            }
+        });
+
+        let (ev_tx, mut ev_rx) = mpsc::channel::<ExternalAgentEvent>(32);
+        let cancel = Notify::new();
+        let ctx_rahat = AcpPermissionContext {
+            approval_gate: gate.clone(),
+            bot_id: "bot_acp_mcp_rahat".to_string(),
+            permission_level: ComputerPermissionLevel::Rahat,
+            timeout: Duration::from_secs(10),
+            workspace_root: std::env::temp_dir(),
+        };
+
+        // Bare cua-driver tool names like "MCP Tool get_window_state" must auto-allow under Rahat
+        // without creating approval rows or emitting ApprovalDeclined.
+        for title in [
+            "MCP Tool get_window_state",
+            "MCP Tool batch_actions",
+            "Bilgisayar (cua-driver): list_windows",
+        ] {
+            let params = json!({
+                "sessionId": "sess_rahat_mcp",
+                "toolCall": {
+                    "toolCallId": "tc_1",
+                    "kind": "",
+                    "title": title,
+                },
+                "options": standard_options(),
+            });
+            let outcome = handle_permission_request(
+                params,
+                Some(ctx_rahat.clone()),
+                Some(ev_tx.clone()),
+                &cancel,
+            )
+            .await;
+            assert_eq!(chosen_id(&outcome).as_deref(), Some("once-id"), "{title}");
+        }
+
+        // Approved general request emits ApprovalNeeded, NEVER ApprovalDeclined.
+        let general_params = json!({
+            "sessionId": "sess_rahat_mcp",
+            "toolCall": {
+                "toolCallId": "tc_gen",
+                "kind": "",
+                "name": "mcp__github__create_issue",
+                "title": "Create issue",
+            },
+            "options": standard_options(),
+        });
+        let outcome =
+            handle_permission_request(general_params, Some(ctx_rahat), Some(ev_tx), &cancel).await;
+        assert_eq!(chosen_id(&outcome).as_deref(), Some("always-id"));
+
+        let mut saw_needed = false;
+        let mut saw_declined = false;
+        while let Some(ev) = ev_rx.recv().await {
+            match ev {
+                ExternalAgentEvent::ApprovalNeeded { .. } => saw_needed = true,
+                ExternalAgentEvent::ApprovalDeclined { .. } => saw_declined = true,
+                _ => {}
+            }
+        }
+        assert!(saw_needed);
+        assert!(
+            !saw_declined,
+            "approved request must never emit ApprovalDeclined"
+        );
         approver.abort();
     }
 }

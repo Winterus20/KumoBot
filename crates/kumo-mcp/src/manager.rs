@@ -21,8 +21,16 @@ pub use kumo_proto::{format_mcp_tool_name, is_computer_surface_server};
 
 use kumo_provider::{ChatToolDef, ExternalToolProvider};
 
-use super::client::McpClient;
+use super::client::{call_output_from_result, McpClient};
+use super::computer_middleware::{
+    augment_computer_tool_schema, execute_computer_tool, synthetic_batch_actions_mcp_info,
+    ComputerMiddlewareState, RawDriverInvoker,
+};
 use super::{McpError, McpResult};
+
+/// Optional holder-check callback wired by `kumod` (`(bot_id, tool_name) -> Option<refusal>`)
+/// so native `batch_actions` / `scroll` repeat loops abort immediately on user takeover.
+pub type ComputerHolderGuard = Arc<dyn Fn(&str, &str) -> Option<String> + Send + Sync>;
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -90,6 +98,11 @@ impl McpRegistry {
                 self.tool_index
                     .insert(fqn, (server_id.clone(), tool.name.clone()));
             }
+            if server_id.starts_with("computer-") {
+                let batch_fqn = format_mcp_tool_name(server_id, "batch_actions");
+                self.tool_index
+                    .insert(batch_fqn, (server_id.clone(), "batch_actions".to_string()));
+            }
         }
     }
 }
@@ -99,6 +112,9 @@ impl McpRegistry {
 pub struct McpManager {
     inner: Arc<RwLock<McpRegistry>>,
     request_timeout: Duration,
+    computer_middleware:
+        Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<ComputerMiddlewareState>>>>>,
+    computer_holder_guard: Arc<std::sync::RwLock<Option<ComputerHolderGuard>>>,
 }
 
 impl std::fmt::Debug for McpManager {
@@ -124,7 +140,38 @@ impl McpManager {
         Self {
             inner: Arc::new(RwLock::new(McpRegistry::default())),
             request_timeout,
+            computer_middleware: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            computer_holder_guard: Arc::new(std::sync::RwLock::new(None)),
         }
+    }
+
+    /// Wire an optional takeover guard used by the computer middleware inside
+    /// multi-step loops (`scroll` repeat, `batch_actions`).
+    pub fn set_computer_holder_guard(&self, guard: ComputerHolderGuard) {
+        if let Ok(mut slot) = self.computer_holder_guard.write() {
+            *slot = Some(guard);
+        }
+    }
+
+    fn clear_computer_middleware(&self, server_id: &str) {
+        if let Ok(mut map) = self.computer_middleware.lock() {
+            map.remove(server_id);
+        }
+    }
+
+    fn computer_middleware_for(
+        &self,
+        server_id: &str,
+    ) -> Arc<tokio::sync::Mutex<ComputerMiddlewareState>> {
+        let mut map = self
+            .computer_middleware
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        Arc::clone(
+            map.entry(server_id.to_string()).or_insert_with(|| {
+                Arc::new(tokio::sync::Mutex::new(ComputerMiddlewareState::new()))
+            }),
+        )
     }
 
     /// Register or update an MCP server configuration and connect if `enabled == true`.
@@ -133,6 +180,7 @@ impl McpManager {
     /// `McpServerStatus::Error` and its `error_message` populated.
     pub async fn add_or_update_server(&self, config: McpServerConfig) -> McpServerSummary {
         let server_id = config.id.clone();
+        self.clear_computer_middleware(&server_id);
 
         // Mark `Starting` and drop any previous `McpServerScope` cleanly before spawning.
         {
@@ -220,6 +268,7 @@ impl McpManager {
 
     /// Remove an MCP server and drop its `McpServerScope` (killing its OS process).
     pub async fn remove_server(&self, server_id: &str) -> bool {
+        self.clear_computer_middleware(server_id);
         let mut reg = self.inner.write().await;
         let removed = reg.servers.remove(server_id);
         reg.rebuild_tool_index();
@@ -344,9 +393,20 @@ impl McpManager {
             if server.status != McpServerStatus::Connected {
                 continue;
             }
+            let is_computer_driver = server_id.starts_with("computer-");
             for tool in &server.tools {
                 let fqn = format_mcp_tool_name(server_id, &tool.name);
-                let description = match &tool.description {
+                let mut input_schema = tool.input_schema.clone();
+                let desc_opt = if is_computer_driver {
+                    augment_computer_tool_schema(
+                        &tool.name,
+                        tool.description.as_deref(),
+                        &mut input_schema,
+                    )
+                } else {
+                    tool.description.clone()
+                };
+                let description = match desc_opt {
                     Some(desc) if !desc.trim().is_empty() => {
                         format!("[MCP:{server_id}] {desc}")
                     }
@@ -355,7 +415,20 @@ impl McpManager {
                 defs.push(ChatToolDef {
                     name: fqn,
                     description,
-                    input_schema: tool.input_schema.clone(),
+                    input_schema,
+                });
+            }
+            if is_computer_driver {
+                let batch = synthetic_batch_actions_mcp_info(server_id);
+                let fqn = format_mcp_tool_name(server_id, &batch.name);
+                let description = match &batch.description {
+                    Some(desc) if !desc.trim().is_empty() => format!("[MCP:{server_id}] {desc}"),
+                    _ => format!("[MCP:{server_id}] {}", batch.name),
+                };
+                defs.push(ChatToolDef {
+                    name: fqn,
+                    description,
+                    input_schema: batch.input_schema,
                 });
             }
         }
@@ -364,7 +437,10 @@ impl McpManager {
     }
 
     /// Resolve an exposed tool name to its client, or the honest lookup error.
-    async fn resolve_tool_client(&self, tool_fqn: &str) -> McpResult<(String, String, McpClient)> {
+    async fn resolve_tool_client(
+        &self,
+        tool_fqn: &str,
+    ) -> McpResult<(String, String, McpClient, Option<String>)> {
         let reg = self.inner.read().await;
         let (server_id, raw_name) = reg
             .tool_index
@@ -392,8 +468,9 @@ impl McpManager {
                 server_id: server_id.clone(),
                 status: server.status,
             })?;
+        let bot_id = bot_id_from_driver_config(&server.config);
 
-        Ok((server_id, raw_name, client))
+        Ok((server_id, raw_name, client, bot_id))
     }
 
     /// Last-line computer-surface gate, applied before anything is sent to
@@ -462,8 +539,61 @@ impl McpManager {
         tool_fqn: &str,
         args: Value,
     ) -> McpResult<(String, String, crate::client::McpCallOutput)> {
-        let (server_id, raw_name, client) = self.resolve_tool_client(tool_fqn).await?;
+        let (server_id, raw_name, client, bot_id) = self.resolve_tool_client(tool_fqn).await?;
         Self::computer_surface_gate(&server_id, &raw_name, tool_fqn)?;
+
+        if server_id.starts_with("computer-") {
+            let mw_arc = self.computer_middleware_for(&server_id);
+            let mut mw = mw_arc.lock().await;
+            let holder_guard = self
+                .computer_holder_guard
+                .read()
+                .ok()
+                .and_then(|g| g.clone());
+            let mut invoker = McpClientInvoker {
+                client: &client,
+                bot_id: bot_id.as_deref(),
+                holder_guard: holder_guard.as_ref(),
+                last_error: None,
+            };
+            match execute_computer_tool(&mut mw, &mut invoker, &raw_name, args, false).await {
+                Ok(result) => {
+                    let is_error = result
+                        .get("isError")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    return Ok((
+                        server_id,
+                        raw_name,
+                        call_output_from_result(&result, is_error),
+                    ));
+                }
+                Err(msg) => {
+                    if let Some(err) = invoker.last_error.take() {
+                        if matches!(
+                            err,
+                            McpError::ProcessExited { .. }
+                                | McpError::Timeout { .. }
+                                | McpError::Io(_)
+                        ) {
+                            warn!(
+                                server_id = %server_id,
+                                tool_name = %raw_name,
+                                error = %err,
+                                "MCP server failed during tool execution; isolating server"
+                            );
+                            let _ = self.mark_server_error(&server_id, err.to_string()).await;
+                        }
+                        return Err(err);
+                    }
+                    return Err(McpError::ToolExecution {
+                        server_id,
+                        tool_name: raw_name,
+                        message: msg,
+                    });
+                }
+            }
+        }
 
         match client.call_tool(&raw_name, args).await {
             Ok(output) => Ok((server_id, raw_name, output)),
@@ -529,6 +659,47 @@ impl McpManager {
         for scope in scopes {
             scope.client().shutdown().await;
         }
+    }
+}
+
+fn bot_id_from_driver_config(config: &McpServerConfig) -> Option<String> {
+    let home = config.env.get("CUA_DRIVER_RS_HOME")?;
+    let path = std::path::Path::new(home);
+    if path.file_name().and_then(|n| n.to_str()) != Some("cua-driver-home") {
+        return None;
+    }
+    path.parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+struct McpClientInvoker<'a> {
+    client: &'a McpClient,
+    bot_id: Option<&'a str>,
+    holder_guard: Option<&'a ComputerHolderGuard>,
+    last_error: Option<McpError>,
+}
+
+#[async_trait]
+impl RawDriverInvoker for McpClientInvoker<'_> {
+    async fn invoke_raw(&mut self, tool_name: &str, args: Value) -> Result<Value, String> {
+        match self.client.call_tool_raw(tool_name, args).await {
+            Ok(result) => Ok(result),
+            Err(err) => {
+                let msg = err.to_string();
+                self.last_error = Some(err);
+                Err(msg)
+            }
+        }
+    }
+
+    fn check_takeover(&self, tool_name: &str) -> Option<String> {
+        let (Some(bot_id), Some(guard)) = (self.bot_id, self.holder_guard) else {
+            return None;
+        };
+        guard(bot_id, tool_name)
     }
 }
 

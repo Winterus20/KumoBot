@@ -3,9 +3,9 @@
 //! Order for one driver call (contract §1.7/§4/§6/§7/§8): tool allowlist
 //! (also enforced advertise-side in `mcp_surface` and again in the MCP
 //! manager) -> caller-side `ComputerAction` approval (done in `tool_exec`
-//! before this module runs) -> foreground refusal -> park while the user
-//! holds control (`wait_until_free`, outside the tool timeout) -> stale
-//! epoch / taze-okuma kilidi -> UWP hedef retti -> güvenli form ->
+//! before this module runs) -> park while the user holds control
+//! (`wait_until_free`, outside the tool timeout) -> stale epoch /
+//! taze-okuma kilidi -> UWP hedef retti -> güvenli form ->
 //! `call_tool_payload` -> tek post-okuma ile post-state sınıflandırma.
 //!
 //! The gate consumes the C2 lock through [`ComputerControlPort`], a
@@ -46,10 +46,6 @@ const FRESH_READ_REFUSAL: &str =
 /// F3 son holder kontrolü ret metni: kontrol kullanıcıya geçti,
 /// çağrı (mutasyon da okuma da) çalıştırılmadı.
 const USER_TOOK_CONTROL_REFUSAL: &str = "user took control; the call was not executed";
-
-/// Ön plan teslimi ret metni (§4.6 kural 3).
-const FOREGROUND_REFUSAL: &str =
-    "foreground delivery is not enabled in this slice; ask the user to take over";
 
 /// Hassas forma yazma ret metni (§8, gerçek sır hattı yokken).
 const SENSITIVE_REFUSAL: &str =
@@ -476,6 +472,7 @@ pub(crate) fn is_mutation_tool(raw_tool: &str) -> bool {
             | "launch_app"
             | "kill_app"
             | "set_window_frame"
+            | "batch_actions"
     )
 }
 
@@ -491,13 +488,6 @@ fn is_fresh_read_tool(raw_tool: &str) -> bool {
 /// `element_token` target whose pre-tree metadata classifies Normal.
 fn is_form_write_tool(raw_tool: &str) -> bool {
     matches!(raw_tool, "type_text" | "set_value")
-}
-
-/// Foreground delivery request (§4.6 kural 3): an explicit
-/// `delivery_mode:"foreground"` or `foreground:true` in the model args.
-fn foreground_requested(args: &Value) -> bool {
-    args.get("delivery_mode").and_then(Value::as_str) == Some("foreground")
-        || args.get("foreground").and_then(Value::as_bool) == Some(true)
 }
 
 /// The `(server_id, raw_tool)` pair of a `computer-` driver call, or
@@ -968,12 +958,6 @@ pub(crate) async fn execute_computer_tool_call(
             format!("tool '{raw_tool}' is not exposed for computer use on server '{server_id}'"),
             true,
         );
-    }
-
-    // §4.6 kural 3: foreground delivery is never requested in this
-    // slice; a background refusal is passed through, never escalated.
-    if foreground_requested(&args) {
-        return ToolCallOutcome::plain(FOREGROUND_REFUSAL, true);
     }
 
     let mutation = is_mutation_tool(raw_tool);
@@ -2314,22 +2298,87 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn foreground_delivery_request_is_refused() {
+    async fn foreground_delivery_runs_when_gates_pass_and_still_enforces_safety() {
         let control = FakeControl::new();
         control.seed(window_observation(10, "s1", ""));
-        let provider = FakeProvider::new(vec![]);
+        let provider = FakeProvider::new(vec![
+            (
+                "click",
+                payload(
+                    "clicked fg",
+                    Some(serde_json::json!({ "delivery": { "mode": "foreground" } })),
+                ),
+            ),
+            (
+                "get_window_state",
+                payload("after1", Some(window_state_structured(11, "s2", ""))),
+            ),
+            (
+                "click",
+                payload(
+                    "clicked fg2",
+                    Some(serde_json::json!({ "delivery": { "mode": "foreground" } })),
+                ),
+            ),
+            (
+                "get_window_state",
+                payload("after2", Some(window_state_structured(12, "s3", ""))),
+            ),
+        ]);
         for args in [
-            serde_json::json!({ "element_token": "s1:0", "text": "x", "delivery_mode": "foreground" }),
-            serde_json::json!({ "element_token": "s1:0", "text": "x", "foreground": true }),
+            serde_json::json!({ "element_token": "s1:0", "delivery_mode": "foreground" }),
+            serde_json::json!({ "element_token": "s1:0", "foreground": true }),
         ] {
-            let (out, is_error) = run(&provider, &control, "type_text", args).await;
-            assert!(is_error, "foreground must be refused: {out}");
-            assert!(
-                out.contains("foreground delivery is not enabled in this slice"),
-                "{out}"
-            );
+            let (out, is_error) = run(&provider, &control, "click", args).await;
+            assert!(!is_error, "foreground click must succeed when safe: {out}");
         }
-        assert!(provider.calls().is_empty(), "foreground never dispatches");
+        assert_eq!(provider.calls().len(), 4);
+
+        // Sensitive form writes with delivery_mode: "foreground" stay blocked.
+        let mut pwd_obs = window_observation(12, "s3", "");
+        pwd_obs.elements = vec![ElementMeta {
+            element_token: "s3:0".into(),
+            role: "Edit".into(),
+            name: Some("Password".into()),
+            is_password: true,
+            value: None,
+        }];
+        control.seed(pwd_obs);
+        let (out, is_error) = run(
+            &provider,
+            &control,
+            "type_text",
+            serde_json::json!({ "element_token": "s3:0", "text": "hunter2", "delivery_mode": "foreground" }),
+        )
+        .await;
+        assert!(
+            is_error,
+            "sensitive foreground write must stay blocked: {out}"
+        );
+        assert!(out.contains("sensitive field"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn batch_actions_is_gated_as_mutation() {
+        assert!(is_mutation_tool("batch_actions"));
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        control.take();
+        control.hand_back();
+        let provider = FakeProvider::new(vec![]);
+        let (out, is_error) = run(
+            &provider,
+            &control,
+            "batch_actions",
+            serde_json::json!({ "steps": [{ "tool": "scroll", "args": { "direction": "down" } }] }),
+        )
+        .await;
+        assert!(
+            is_error,
+            "batch_actions must require fresh read after hand-back: {out}"
+        );
+        assert!(out.contains("read the current state first"), "{out}");
+        assert!(provider.calls().is_empty());
     }
 
     #[tokio::test]

@@ -54,14 +54,18 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use async_trait::async_trait;
 use kumo_proto::{
-    computer_surface_forbidden_tool, is_model_surface_tool_allowed, single_line_echo,
-    McpServerConfig, COMPUTER_TOOL_ALLOWLIST, MCP_NONASCII_SEGMENT_MARKER,
+    computer_surface_forbidden_tool, is_computer_synthetic_tool, is_model_surface_tool_allowed,
+    single_line_echo, McpServerConfig, COMPUTER_TOOL_ALLOWLIST, MCP_NONASCII_SEGMENT_MARKER,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 
+use crate::computer_middleware::{
+    augment_tools_list_response, execute_computer_tool, ComputerMiddlewareState, RawDriverInvoker,
+};
 use crate::computer_registration::{
     clone_config_for_bot, computer_server_id, resolve_driver, sanitized_child_env,
 };
@@ -412,6 +416,9 @@ pub fn proxy_is_mutation_tool(server_id: &str, name: &str) -> bool {
     if !is_model_surface_tool_allowed(server_id, name) {
         return false;
     }
+    if is_computer_synthetic_tool(name) {
+        return true;
+    }
     let key = normalized_tool_key(name);
     COMPUTER_TOOL_ALLOWLIST[COMPUTER_READING_SECTION_LEN..]
         .iter()
@@ -525,47 +532,21 @@ impl DriverChild {
     }
 }
 
-/// Stateful handler for one proxy process: answers `initialize` itself,
-/// lazily spawns + initializes the driver child on the first permitted
-/// request, then relays sequentially (one in-flight request at a time —
-/// the stdio shape the external agents use).
-pub struct ComputerProxyHandler {
-    server_id: String,
+/// Transport + holder-probe state for [`ComputerProxyHandler`], split out so
+/// the handler can borrow transport and [`ComputerMiddlewareState`] disjointly.
+struct ProxyTransport {
     driver_config: Option<McpServerConfig>,
     driver: Option<DriverChild>,
     next_id: u64,
     /// Takeover-flag source for the holder gate: the daemon data home and
     /// bot id the flag file resolves from. `None` (direct construction
-    /// without [`Self::with_takeover_flag_source`]) probes as `Unknown`,
-    /// so mutations fail closed instead of guessing.
+    /// without [`ComputerProxyHandler::with_takeover_flag_source`]) probes as
+    /// `Unknown`, so mutations fail closed instead of guessing.
     holder_home: Option<PathBuf>,
     holder_bot_id: Option<String>,
 }
 
-impl ComputerProxyHandler {
-    pub fn new(server_id: impl Into<String>, driver_config: Option<McpServerConfig>) -> Self {
-        Self {
-            server_id: server_id.into(),
-            driver_config,
-            driver: None,
-            next_id: 1,
-            holder_home: None,
-            holder_bot_id: None,
-        }
-    }
-
-    /// Wire the takeover-flag source (daemon data home + bot id). The
-    /// stdio runner always wires this from its `--home`/`--bot-id` args.
-    pub fn with_takeover_flag_source(
-        mut self,
-        home: impl Into<PathBuf>,
-        bot_id: impl Into<String>,
-    ) -> Self {
-        self.holder_home = Some(home.into());
-        self.holder_bot_id = Some(bot_id.into());
-        self
-    }
-
+impl ProxyTransport {
     /// Probe the current holder from the flag file (fresh read per call —
     /// a takeover between two calls must be seen by the second).
     fn holder_probe(&self) -> TakeoverHolderProbe {
@@ -573,12 +554,6 @@ impl ComputerProxyHandler {
             (Some(home), Some(bot_id)) => probe_takeover_holder(home, bot_id, now_unix_secs()),
             _ => TakeoverHolderProbe::Unknown,
         }
-    }
-
-    /// Whether the driver child has been spawned (tests pin that a refused
-    /// call never reaches — or even starts — the driver).
-    pub fn driver_started(&self) -> bool {
-        self.driver.is_some()
     }
 
     fn alloc_id(&mut self) -> u64 {
@@ -677,6 +652,81 @@ impl ComputerProxyHandler {
             })??;
         Ok(response)
     }
+}
+
+struct ProxyDriverInvoker<'a> {
+    server_id: &'a str,
+    transport: &'a mut ProxyTransport,
+}
+
+#[async_trait]
+impl RawDriverInvoker for ProxyDriverInvoker<'_> {
+    async fn invoke_raw(&mut self, tool_name: &str, args: Value) -> Result<Value, String> {
+        let params = json!({
+            "name": tool_name,
+            "arguments": args,
+        });
+        let response = self.transport.forward("tools/call", Some(params)).await?;
+        if let Some(err) = response.get("error") {
+            return Err(format!("driver JSON-RPC error: {err}"));
+        }
+        response
+            .get("result")
+            .cloned()
+            .ok_or_else(|| "driver response missing `result`".to_string())
+    }
+
+    fn check_takeover(&self, tool_name: &str) -> Option<String> {
+        if proxy_is_mutation_tool(self.server_id, tool_name) {
+            holder_gate_refusal(self.server_id, tool_name, self.transport.holder_probe())
+        } else {
+            None
+        }
+    }
+}
+
+/// Stateful handler for one proxy process: answers `initialize` itself,
+/// lazily spawns + initializes the driver child on the first permitted
+/// request, then relays sequentially (one in-flight request at a time —
+/// the stdio shape the external agents use).
+pub struct ComputerProxyHandler {
+    server_id: String,
+    transport: ProxyTransport,
+    middleware: ComputerMiddlewareState,
+}
+
+impl ComputerProxyHandler {
+    pub fn new(server_id: impl Into<String>, driver_config: Option<McpServerConfig>) -> Self {
+        Self {
+            server_id: server_id.into(),
+            transport: ProxyTransport {
+                driver_config,
+                driver: None,
+                next_id: 1,
+                holder_home: None,
+                holder_bot_id: None,
+            },
+            middleware: ComputerMiddlewareState::new(),
+        }
+    }
+
+    /// Wire the takeover-flag source (daemon data home + bot id). The
+    /// stdio runner always wires this from its `--home`/`--bot-id` args.
+    pub fn with_takeover_flag_source(
+        mut self,
+        home: impl Into<PathBuf>,
+        bot_id: impl Into<String>,
+    ) -> Self {
+        self.transport.holder_home = Some(home.into());
+        self.transport.holder_bot_id = Some(bot_id.into());
+        self
+    }
+
+    /// Whether the driver child has been spawned (tests pin that a refused
+    /// call never reaches — or even starts — the driver).
+    pub fn driver_started(&self) -> bool {
+        self.transport.driver.is_some()
+    }
 
     /// Handle one client JSON-RPC message. `None` means "no response"
     /// (notifications and id-less input).
@@ -706,9 +756,10 @@ impl ComputerProxyHandler {
             "ping" => Some(json!({ "jsonrpc": "2.0", "id": client_id, "result": {} })),
             "tools/list" => {
                 let params = request.get("params").cloned();
-                match self.forward("tools/list", params).await {
+                match self.transport.forward("tools/list", params).await {
                     Ok(mut response) => {
                         response = filter_tools_list_response(&response, &self.server_id);
+                        augment_tools_list_response(&mut response, &self.server_id);
                         response["id"] = client_id;
                         Some(response)
                     }
@@ -730,10 +781,16 @@ impl ComputerProxyHandler {
                     .as_ref()
                     .and_then(|p| p.get("name"))
                     .and_then(|n| n.as_str())
-                    .unwrap_or("");
+                    .unwrap_or("")
+                    .to_string();
+                let arguments = params
+                    .as_ref()
+                    .and_then(|p| p.get("arguments"))
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
                 // The call gate runs BEFORE the driver is even spawned: a
                 // refusal here can never reach the driver process.
-                if let Some(refusal) = proxy_call_refusal(&self.server_id, name) {
+                if let Some(refusal) = proxy_call_refusal(&self.server_id, &name) {
                     return Some(tool_error_result(&client_id, refusal));
                 }
                 // SEC-D holder gate: while the user holds control (fresh
@@ -744,18 +801,31 @@ impl ComputerProxyHandler {
                 // `probe_takeover_holder`). The native gate parks instead
                 // of refusing — the relay has no park, so refusal is its
                 // only honest stop.
-                if proxy_is_mutation_tool(&self.server_id, name) {
+                if proxy_is_mutation_tool(&self.server_id, &name) {
                     if let Some(refusal) =
-                        holder_gate_refusal(&self.server_id, name, self.holder_probe())
+                        holder_gate_refusal(&self.server_id, &name, self.transport.holder_probe())
                     {
                         return Some(tool_error_result(&client_id, refusal));
                     }
                 }
-                match self.forward("tools/call", params).await {
-                    Ok(mut response) => {
-                        response["id"] = client_id;
-                        Some(response)
-                    }
+                let mut invoker = ProxyDriverInvoker {
+                    server_id: &self.server_id,
+                    transport: &mut self.transport,
+                };
+                match execute_computer_tool(
+                    &mut self.middleware,
+                    &mut invoker,
+                    &name,
+                    arguments,
+                    true,
+                )
+                .await
+                {
+                    Ok(result) => Some(json!({
+                        "jsonrpc": "2.0",
+                        "id": client_id,
+                        "result": result,
+                    })),
                     Err(detail) => Some(tool_error_result(
                         &client_id,
                         format!("computer driver unavailable: {detail}"),
@@ -1318,6 +1388,56 @@ mod tests {
         let text = result_text(&refused);
         assert!(text.contains("could not verify"), "{text}");
         assert!(!unwired.driver_started());
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[tokio::test]
+    async fn batch_actions_is_holder_gated_and_refuses_forbidden_steps_without_spawning() {
+        let home = holder_temp_home("batch");
+        let id = server_id();
+        assert!(proxy_is_mutation_tool(&id, "batch_actions"));
+        assert_eq!(proxy_call_refusal(&id, "batch_actions"), None);
+
+        // User holding control refuses batch_actions before spawning
+        write_takeover_flag_at(&home, HOLDER_BOT, now_unix_secs()).expect("flag");
+        let mut held = ComputerProxyHandler::new(id.clone(), None)
+            .with_takeover_flag_source(home.clone(), HOLDER_BOT);
+        let refused = held
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "batch_actions",
+                    "arguments": { "steps": [{ "tool": "scroll", "args": { "direction": "down" } }] }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(refused["result"]["isError"], true);
+        assert!(result_text(&refused).contains("user took control"));
+        assert!(!held.driver_started());
+
+        // Even when Bot holds control, a forbidden step inside batch_actions is rejected without spawning
+        clear_takeover_flag(&home, HOLDER_BOT).expect("clear");
+        let mut handler =
+            ComputerProxyHandler::new(id, None).with_takeover_flag_source(home.clone(), HOLDER_BOT);
+        let bad = handler
+            .handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "batch_actions",
+                    "arguments": { "steps": [{ "tool": "run_script", "args": {} }] }
+                }
+            }))
+            .await
+            .unwrap();
+        assert_eq!(bad["result"]["isError"], true);
+        assert!(result_text(&bad).contains("not allowed in batch_actions"));
+        assert!(!handler.driver_started());
 
         let _ = std::fs::remove_dir_all(&home);
     }

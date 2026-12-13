@@ -204,9 +204,7 @@ pub(crate) fn local_appdata_from_env(
     local_appdata
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| {
-            profile_home.map(|profile| profile.join("AppData").join("Local"))
-        })
+        .or_else(|| profile_home.map(|profile| profile.join("AppData").join("Local")))
 }
 
 /// Live user-profile roots: (`HOME`→`USERPROFILE`, `LOCALAPPDATA` with the
@@ -346,6 +344,7 @@ fn find_on_path(path_var: Option<&OsStr>, path_ext: Option<&OsStr>, name: &str) 
 /// instead of silently running a different install — then the pinned
 /// candidates, then PATH. The version probe is applied by
 /// [`resolve_driver`].
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn resolve_driver_from(
     home: &Path,
     env_override: Option<&str>,
@@ -1853,7 +1852,10 @@ mod tests {
             profile_home_from_env(Some(empty), Some(user_os)),
             Some(user_dir.clone())
         );
-        assert_eq!(profile_home_from_env(None, Some(user_os)), Some(user_dir.clone()));
+        assert_eq!(
+            profile_home_from_env(None, Some(user_os)),
+            Some(user_dir.clone())
+        );
         assert_eq!(profile_home_from_env(Some(empty), Some(empty)), None);
         assert_eq!(profile_home_from_env(None, None), None);
 

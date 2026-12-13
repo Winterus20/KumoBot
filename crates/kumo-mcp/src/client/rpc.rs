@@ -74,17 +74,22 @@ impl McpClient {
 
     /// Invoke a tool on this MCP server via standard JSON-RPC 2.0 `tools/call`.
     pub async fn call_tool(&self, name: &str, arguments: Value) -> McpResult<McpCallOutput> {
-        let params = json!({
-            "name": name,
-            "arguments": arguments,
-        });
-        let result = self.request("tools/call", Some(params)).await?;
+        let result = self.call_tool_raw(name, arguments).await?;
         let is_error = result
             .get("isError")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
 
         Ok(call_output_from_result(&result, is_error))
+    }
+
+    /// Invoke a tool and return its raw JSON-RPC `result` object verbatim.
+    pub async fn call_tool_raw(&self, name: &str, arguments: Value) -> McpResult<Value> {
+        let params = json!({
+            "name": name,
+            "arguments": arguments,
+        });
+        self.request("tools/call", Some(params)).await
     }
 
     async fn notify(&self, method: &str, params: Option<Value>) -> McpResult<()> {
@@ -224,7 +229,7 @@ const MAX_IMAGE_BLOCK_BASE64_LEN: usize = 1024 * 1024;
 ///
 /// Extra image blocks are dropped; a first block over the cap is dropped
 /// too and the text gains one honest line saying so (never a silent hole).
-fn call_output_from_result(result: &Value, is_error: bool) -> McpCallOutput {
+pub(crate) fn call_output_from_result(result: &Value, is_error: bool) -> McpCallOutput {
     let mut text = extract_tool_content_text(result);
     let mut images = Vec::new();
     if let Some(content) = result.get("content").and_then(|c| c.as_array()) {

@@ -223,19 +223,38 @@ async fn request_approval(
             .await;
     }
     let Some(perm) = &ctx.permission else {
+        if let Some(tx) = ctx.event_tx() {
+            let _ = tx
+                .send(ExternalAgentEvent::ApprovalDeclined {
+                    summary,
+                    reason: Some("approval gate unavailable".to_string()),
+                })
+                .await;
+        }
         return ApprovalStatus::Denied;
     };
-    request_tool_approval_and_wait(
+    let status = request_tool_approval_and_wait(
         &perm.approval_gate,
         Some(perm.bot_id.clone()),
         kind,
-        summary,
+        summary.clone(),
         payload,
         perm.timeout,
         cancel_notify,
         None,
     )
-    .await
+    .await;
+    if status != ApprovalStatus::Approved {
+        if let Some(tx) = ctx.event_tx() {
+            let _ = tx
+                .send(ExternalAgentEvent::ApprovalDeclined {
+                    summary,
+                    reason: Some(format!("{status:?}")),
+                })
+                .await;
+        }
+    }
+    status
 }
 
 fn require_approved(status: ApprovalStatus) -> Result<(), ReverseError> {

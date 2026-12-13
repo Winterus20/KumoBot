@@ -607,11 +607,21 @@ impl CodexAppServerManager {
             // of being swallowed (MAJOR-2): a dropped event send means
             // the consumer is gone; a failed decline write means the
             // server would wait forever for an approval answer.
+            let summary_for_decline = summary.clone();
             send_event_before_deadline(
                 tx,
                 ExternalAgentEvent::ApprovalNeeded {
                     summary,
                     payload: params,
+                },
+                deadline,
+            )
+            .await?;
+            send_event_before_deadline(
+                tx,
+                ExternalAgentEvent::ApprovalDeclined {
+                    summary: summary_for_decline,
+                    reason: Some("codex approvalPolicy=never".to_string()),
                 },
                 deadline,
             )

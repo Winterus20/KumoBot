@@ -262,6 +262,10 @@ impl AgentLoop {
                     apply_route_overlay(&mut ctx.bot, &route);
                 }
             }
+            if iteration == 0 {
+                self.ensure_computer_bootstrapped(&ctx.bot_id, &mut ctx.bot)
+                    .await;
+            }
             if is_external_provider(ctx.bot.provider) {
                 // The route switched to an external rail mid-turn. The native
                 // ModelProvider path cannot run it, so finish the turn on the

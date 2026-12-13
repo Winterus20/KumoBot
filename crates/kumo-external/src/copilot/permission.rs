@@ -7,6 +7,7 @@ use copilot_sdk::types::{PermissionRequestData, PermissionRequestKind, RequestId
 use kumo_proto::{
     is_computer_surface_server, mask_approval_payload_value, mcp_server_id_from_tool_name,
     mcp_surface_claim_from_tool_name, ApprovalKind, ApprovalStatus, ComputerPermissionLevel,
+    COMPUTER_SYNTHETIC_TOOLS, COMPUTER_TOOL_ALLOWLIST,
 };
 use tokio::sync::{mpsc, Notify};
 
@@ -180,6 +181,13 @@ fn computer_surface_audit_identity(
 /// `'mcp__browser-b1__browser_navigate',` in a title still reads as the
 /// exposed name.
 fn candidate_names_computer_surface(candidate: &str) -> bool {
+    let candidate_lower = candidate.to_ascii_lowercase();
+    if candidate_lower.contains("cua-driver")
+        || candidate_lower.contains("bilgisayar (cua-driver)")
+        || candidate_lower.contains("tarayıcı (playwright)")
+    {
+        return true;
+    }
     candidate.split_whitespace().any(|token| {
         let token = token.trim_matches(|c: char| {
             !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
@@ -202,6 +210,13 @@ fn candidate_names_computer_surface(candidate: &str) -> bool {
             }
         }
         if is_computer_surface_server(&lower) {
+            return true;
+        }
+        if COMPUTER_TOOL_ALLOWLIST
+            .iter()
+            .chain(COMPUTER_SYNTHETIC_TOOLS.iter())
+            .any(|tool| *tool == lower)
+        {
             return true;
         }
         // Bare tool names (`browser_navigate`, `computer_click`) — as the
@@ -322,7 +337,7 @@ impl PermissionHandler for KumoCopilotPermissionHandler {
             .request_and_wait(
                 Some(self.bot_id.clone()),
                 approval_kind,
-                summary,
+                summary.clone(),
                 payload,
                 timeout,
                 Some(&self.cancel_notify),
@@ -337,6 +352,14 @@ impl PermissionHandler for KumoCopilotPermissionHandler {
             // never become a standing grant on this surface.
             PermissionResult::approve_once()
         } else {
+            if let Some(tx) = &self.event_tx {
+                let _ = tx
+                    .send(ExternalAgentEvent::ApprovalDeclined {
+                        summary,
+                        reason: Some(format!("{status:?}")),
+                    })
+                    .await;
+            }
             PermissionResult::reject(Some(
                 "Denied or expired in KumoBot Approval Center".to_string(),
             ))

@@ -210,6 +210,10 @@ pub enum ExternalAgentEvent {
         summary: String,
         payload: serde_json::Value,
     },
+    ApprovalDeclined {
+        summary: String,
+        reason: Option<String>,
+    },
     Completed {
         summary: String,
         exit_code: i32,

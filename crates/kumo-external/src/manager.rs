@@ -297,7 +297,7 @@ impl ExternalAgentManager {
     /// the server layer's `BotManager`, which `kumo-external` cannot
     /// depend on (the server depends on this crate); registration is
     /// idempotent, so a second turn re-ensures to the same id cheaply.
-    async fn ensure_computer_for_turn(
+    pub async fn ensure_computer_for_turn(
         &self,
         kumo_bot_id: &str,
         computer: &ComputerConfig,

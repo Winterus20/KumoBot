@@ -349,6 +349,18 @@ pub const COMPUTER_TOOL_ALLOWLIST: &[&str] = &[
     "end_session",
 ];
 
+/// KumoBot-synthesized tools served by the computer middleware/relay
+/// (never forwarded as raw driver tools; every step runs through KumoBot gates).
+pub const COMPUTER_SYNTHETIC_TOOLS: &[&str] = &["batch_actions"];
+
+/// Whether `raw_tool` names a KumoBot-synthesized computer tool.
+pub fn is_computer_synthetic_tool(raw_tool: &str) -> bool {
+    let key = forbidden_match_key(raw_tool);
+    COMPUTER_SYNTHETIC_TOOLS
+        .iter()
+        .any(|allowed| forbidden_match_key(allowed) == key)
+}
+
 /// Whether the model surface may call `raw_tool` on `server_id`.
 ///
 /// Applies **only** to `computer-` servers (the cua-driver surface, whose
@@ -376,6 +388,7 @@ pub fn is_model_surface_tool_allowed(server_id: &str, raw_tool: &str) -> bool {
     let key = forbidden_match_key(raw_tool);
     COMPUTER_TOOL_ALLOWLIST
         .iter()
+        .chain(COMPUTER_SYNTHETIC_TOOLS.iter())
         .any(|allowed| forbidden_match_key(allowed) == key)
 }
 
@@ -1508,6 +1521,25 @@ mod tests {
         ));
         // General servers are never gated by this function.
         assert!(is_model_surface_tool_allowed("github", "anything"));
+    }
+
+    #[test]
+    fn synthetic_batch_actions_is_allowed_while_raw_run_steps_stays_forbidden() {
+        assert_eq!(computer_surface_forbidden_tool("batch_actions"), None);
+        assert!(is_computer_synthetic_tool("batch_actions"));
+        assert!(is_computer_synthetic_tool("batchActions"));
+        assert!(is_model_surface_tool_allowed(
+            "computer-ccddeeff",
+            "batch_actions"
+        ));
+        assert!(!is_model_surface_tool_allowed(
+            "computer-ccddeeff",
+            "run_steps"
+        ));
+        assert!(!is_model_surface_tool_allowed(
+            "computer-ccddeeff",
+            "run_script"
+        ));
     }
 
     #[test]
