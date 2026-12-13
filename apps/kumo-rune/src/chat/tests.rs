@@ -163,7 +163,7 @@ fn try_asking_prompt_fills_the_composer() {
         s.load_demo();
         if let Some(b) = s.bots.iter_mut().find(|b| b.id == "bot-1") {
             b.computer.mode = kumo_proto::ComputerMode::Browser;
-            b.computer.permission_level = kumo_proto::ComputerPermissionLevel::Sor;
+            b.computer.permission_level = kumo_proto::ComputerPermissionLevel::AskAll;
             b.computer.browser_profile = kumo_proto::BrowserProfileKind::Real;
         }
     });
@@ -185,7 +185,7 @@ fn try_asking_prompt_fills_the_composer() {
         "Mod",
         computer_labels::mode_label(kumo_proto::ComputerMode::Browser),
         "İzin seviyesi",
-        computer_labels::permission_label(kumo_proto::ComputerPermissionLevel::Sor),
+        computer_labels::permission_label(kumo_proto::ComputerPermissionLevel::AskAll),
         "Profil",
         computer_labels::profile_label(kumo_proto::BrowserProfileKind::Real),
     ];

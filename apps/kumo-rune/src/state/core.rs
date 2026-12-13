@@ -397,6 +397,11 @@ impl AppState {
             computer_last_session_poll: HashMap::new(),
             computer_last_frame_poll: HashMap::new(),
             computer_frame_in_flight: HashSet::new(),
+            computer_audit: Vec::new(),
+            computer_audit_bot: None,
+            computer_audit_loading: false,
+            computer_audit_error: None,
+            computer_audit_last_poll: 0.0,
             computer_image_cache: None,
         }
     }

@@ -70,6 +70,10 @@ pub(crate) fn build_router_with_static_dir(
         .route("/bots/{id}/clear", post(handlers::clear_bot))
         .route("/bots/{id}/computer", get(handlers::get_computer_session))
         .route(
+            "/bots/{id}/computer-audit",
+            get(handlers::list_computer_audit),
+        )
+        .route(
             "/bots/{id}/computer/start",
             post(handlers::start_computer_session),
         )

@@ -200,6 +200,10 @@ impl AppState {
         // server cadences gate inside, so a hidden panel never
         // captures and a stopped poll never spins.
         self.tick_computer(now_secs);
+        // The bot panel's audit list rides it too (only while the Bot
+        // tab is open): the decisions a turn just made appear without
+        // the user pressing Yenile.
+        self.tick_computer_audit(now_secs);
         // While an avatar is hovered the frame loop stays awake
         // (MausBot wakes its mascot on hover): blink/breath need
         // frames even with the pointer still.

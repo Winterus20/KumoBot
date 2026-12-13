@@ -7,6 +7,7 @@ use super::*;
 use kumo_proto::{
     ComputerConfig, ComputerSessionDto, ComputerStopRequest, ComputerTakeoverRequest,
 };
+use kumo_client::ComputerAuditEntry;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConnectionStatus {
@@ -609,6 +610,14 @@ pub enum UiCommand {
     PollComputerFrame {
         bot_id: String,
     },
+    // Bot panel > Bilgisayar > Denetim kaydı: the bot's newest durable
+    // computer-action decisions (`GET /api/bots/{id}/computer-audit`).
+    // The worker answers ComputerAuditLoaded with the rows or the error
+    // text; the server clamps `limit` to 1..=1000.
+    LoadComputerAudit {
+        bot_id: String,
+        limit: u32,
+    },
 }
 
 /// Which computer-session command a `ComputerSessionFailed` answers.
@@ -784,6 +793,12 @@ pub enum ClientEvent {
     ComputerFrameFailed {
         bot_id: String,
         message: String,
+    },
+    /// The bot panel's audit list landed (or failed) for `bot_id`. A stale
+    /// answer for another bot is dropped whole by the event arm.
+    ComputerAuditLoaded {
+        bot_id: String,
+        result: Result<Vec<ComputerAuditEntry>, String>,
     },
 }
 

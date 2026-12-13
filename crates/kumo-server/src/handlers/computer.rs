@@ -55,6 +55,99 @@ pub async fn get_computer_session(
     Ok(Json(dto))
 }
 
+/// Rows a bare `GET /api/bots/{id}/computer-audit` returns when the caller
+/// names no `limit`: the recent reading budget, never the whole table.
+pub const COMPUTER_AUDIT_DEFAULT_LIMIT: u32 = 50;
+
+/// The audit endpoint's ceiling. The store clamps to the same range; the
+/// boundary clamps too so the contract (`1..=1000`) is enforced here instead
+/// of being inferred from a layer below.
+pub const COMPUTER_AUDIT_MAX_LIMIT: u32 = 1_000;
+
+#[derive(Debug, Deserialize)]
+pub struct ComputerAuditQuery {
+    /// Rows to read, newest first. Unset means
+    /// [`COMPUTER_AUDIT_DEFAULT_LIMIT`]; a value outside `1..=1000` is
+    /// clamped, never rejected (an audit query always answers rows).
+    pub limit: Option<u32>,
+}
+
+/// One durable audit row as the API returns it.
+///
+/// The shape mirrors `kumo_store::ComputerActionAudit` field for field
+/// (every token the gate stored travels verbatim: `permission_level`,
+/// `decision`, `reason`, `risk`, `hard_class`, `profile_kind`). A client can
+/// render every decision without a second lookup, and a token this server
+/// does not know yet stays visible instead of being dropped on the way.
+#[derive(Debug, Serialize)]
+pub struct ComputerAuditRow {
+    pub id: String,
+    pub bot_id: String,
+    pub turn_id: String,
+    pub server_id: String,
+    pub tool_name: String,
+    pub permission_level: String,
+    pub decision: String,
+    pub reason: String,
+    pub risk: String,
+    pub hard_class: Option<String>,
+    pub profile_kind: String,
+    pub created_at: String,
+}
+
+impl ComputerAuditRow {
+    fn from_stored(row: kumo_store::ComputerActionAudit) -> Self {
+        Self {
+            id: row.id,
+            bot_id: row.bot_id,
+            turn_id: row.turn_id,
+            server_id: row.server_id,
+            tool_name: row.tool_name,
+            permission_level: row.permission_level,
+            decision: row.decision,
+            reason: row.reason,
+            risk: row.risk,
+            hard_class: row.hard_class,
+            profile_kind: row.profile_kind,
+            created_at: row.created_at,
+        }
+    }
+}
+
+/// `GET /api/bots/{id}/computer-audit?limit=N` — the bot's newest
+/// computer-action decisions, straight from the durable audit table
+/// (schema v21). Every decision was stored by the gate itself, including
+/// the ones that never asked anyone (Açık and Otomatik low-risk), so
+/// "the bot did something without prompting me" always has a stored answer.
+///
+/// Bot scope is enforced here (404 for an unknown bot) and the store query
+/// is filtered by `bot_id`: another bot's rows can never appear in this
+/// bot's list. An empty table is an empty array, not an error.
+pub async fn list_computer_audit(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(query): Query<ComputerAuditQuery>,
+) -> Result<Json<Vec<ComputerAuditRow>>, ApiError> {
+    let bot = require_bot(&state, &id).await?;
+    let limit = audit_limit(query.limit);
+    let rows = state
+        .db
+        .list_computer_action_audit(Some(&bot.id), limit)
+        .await?;
+    Ok(Json(
+        rows.into_iter()
+            .map(ComputerAuditRow::from_stored)
+            .collect(),
+    ))
+}
+
+/// The requested audit row count, clamped at the boundary.
+fn audit_limit(asked: Option<u32>) -> u32 {
+    asked
+        .unwrap_or(COMPUTER_AUDIT_DEFAULT_LIMIT)
+        .clamp(1, COMPUTER_AUDIT_MAX_LIMIT)
+}
+
 /// `POST /api/bots/{id}/computer/start` — the only place the direct
 /// driver shim clone may be registered (explicit user action; contract
 /// §1.6). Idempotent.
@@ -1158,5 +1251,109 @@ mod tests {
         control.take(&bot.id, "req-1");
         let resp_user = overlay_state(&h.state, &bot.id).await.unwrap();
         assert_eq!(resp_user.state, "user_driving");
+    }
+
+    async fn audit_rows(
+        state: &AppState,
+        bot_id: &str,
+        limit: Option<u32>,
+    ) -> Result<Vec<ComputerAuditRow>, ApiError> {
+        let Json(rows) = list_computer_audit(
+            State(state.clone()),
+            Path(bot_id.to_string()),
+            Query(ComputerAuditQuery { limit }),
+        )
+        .await?;
+        Ok(rows)
+    }
+
+    /// One stored decision through the same gate-shaped fields the agent
+    /// writes (`permission_level`/`decision`/`reason` tokens).
+    fn audit_row(bot_id: &str, decision: &str, hard_class: Option<&str>) -> kumo_store::NewComputerActionAudit {
+        kumo_store::NewComputerActionAudit {
+            bot_id: bot_id.to_string(),
+            turn_id: "turn_1".to_string(),
+            server_id: "browser-b1".to_string(),
+            tool_name: "mcp__browser-b1__browser_click".to_string(),
+            permission_level: "automatic".to_string(),
+            decision: decision.to_string(),
+            reason: "automatic_low_risk".to_string(),
+            risk: "low".to_string(),
+            hard_class: hard_class.map(str::to_string),
+            profile_kind: "isolated".to_string(),
+        }
+    }
+
+    #[test]
+    fn audit_limit_is_clamped_at_the_boundary() {
+        assert_eq!(audit_limit(None), COMPUTER_AUDIT_DEFAULT_LIMIT);
+        assert_eq!(audit_limit(Some(0)), 1, "never zero rows");
+        assert_eq!(audit_limit(Some(20)), 20, "an in-range ask passes through");
+        assert_eq!(
+            audit_limit(Some(COMPUTER_AUDIT_MAX_LIMIT + 1)),
+            COMPUTER_AUDIT_MAX_LIMIT,
+            "the ceiling is the contract's 1000"
+        );
+    }
+
+    #[tokio::test]
+    async fn audit_endpoint_scopes_to_the_bot_and_clamps_the_limit() {
+        let h = setup_state().await;
+        let bot_a = create_bot(&h.state, "Audited", ComputerMode::Computer, None).await;
+        let bot_b = create_bot(&h.state, "Other", ComputerMode::Computer, None).await;
+        for (bot_id, decision, hard) in [
+            (bot_a.id.as_str(), "auto_allow", None),
+            (bot_a.id.as_str(), "asked_denied", Some("send")),
+            (bot_b.id.as_str(), "asked_approved", None),
+        ] {
+            h.state
+                .db
+                .insert_computer_action_audit(&audit_row(bot_id, decision, hard))
+                .await
+                .unwrap();
+        }
+
+        // Bot scope: the other bot's row never appears in this list.
+        let rows = audit_rows(&h.state, &bot_a.id, None).await.unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.bot_id == bot_a.id));
+        assert_eq!(rows[0].decision, "asked_denied", "newest first");
+        assert_eq!(rows[0].hard_class.as_deref(), Some("send"));
+        assert_eq!(rows[1].decision, "auto_allow");
+        // The wire row keeps every gate token verbatim.
+        assert_eq!(rows[1].permission_level, "automatic");
+        assert_eq!(rows[1].reason, "automatic_low_risk");
+        assert_eq!(rows[1].risk, "low");
+        assert_eq!(rows[1].profile_kind, "isolated");
+        assert_eq!(rows[1].tool_name, "mcp__browser-b1__browser_click");
+        assert!(!rows[1].created_at.is_empty());
+
+        // Limit 0 is clamped to one row, not to an empty answer.
+        let one = audit_rows(&h.state, &bot_a.id, Some(0)).await.unwrap();
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].decision, "asked_denied");
+
+        // An out-of-range ceiling ask is clamped, not rejected.
+        let capped = audit_rows(&h.state, &bot_a.id, Some(u32::MAX))
+            .await
+            .unwrap();
+        assert_eq!(capped.len(), 2, "the ceiling never errors, it bounds");
+
+        // Bot scope again: bot_b answers its own single row, never bot_a's.
+        let other = audit_rows(&h.state, &bot_b.id, Some(50)).await.unwrap();
+        assert_eq!(other.len(), 1, "bot_b owns exactly its own row");
+        assert_eq!(other[0].permission_level, "automatic");
+
+        // A bot with no decisions answers an empty array (an honest empty
+        // list, never a 404 and never another bot's rows).
+        let silent = create_bot(&h.state, "Silent", ComputerMode::Computer, None).await;
+        let empty = audit_rows(&h.state, &silent.id, None).await.unwrap();
+        assert!(empty.is_empty());
+
+        // An unknown bot is a 404 like every per-bot handler.
+        let err = audit_rows(&h.state, "bot_missing", None)
+            .await
+            .expect_err("unknown bot must 404");
+        assert_eq!(err.status, StatusCode::NOT_FOUND);
     }
 }
