@@ -223,15 +223,20 @@ fn map_lines_preserving_endings<F: FnMut(&str) -> String>(text: &str, mut f: F) 
 }
 
 /// Insert `capture_id=<id>` right after the `snapshot_id=<id>` token on the
-/// first header line that carries one. No-op when already present or when
-/// the text has no `snapshot_id=` token.
+/// first header line that carries one (the window-state shape). When the
+/// text carries no `snapshot_id=` anchor anywhere — the desktop shape,
+/// whose first line is e.g.
+/// `desktop screenshot 1280x720 px (screen 1920x1080 px)` — append
+/// `capture_id=<id>` at the end of the first line instead, so the desktop
+/// transform (which shares this helper) surfaces the id too. No-op when a
+/// `capture_id=` is already present.
 pub(super) fn inject_capture_id_into_header(text: &str, capture_id: &str) -> String {
     let capture_id = capture_id.trim();
     if !is_valid_capture_id(capture_id) || text.contains("capture_id=") {
         return text.to_string();
     }
     let mut injected = false;
-    map_lines_preserving_endings(text, |line| {
+    let with_snapshot_anchor = map_lines_preserving_endings(text, |line| {
         if injected {
             return line.to_string();
         }
@@ -247,9 +252,25 @@ pub(super) fn inject_capture_id_into_header(text: &str, capture_id: &str) -> Str
         format!(
             "{} capture_id={}{}",
             &line[..token_end],
-            capture_id.trim(),
+            capture_id,
             &line[token_end..]
         )
+    });
+    if injected {
+        return with_snapshot_anchor;
+    }
+    // No snapshot_id anchor (desktop header): end of the first line.
+    let mut first_line = true;
+    map_lines_preserving_endings(&with_snapshot_anchor, |line| {
+        if !first_line {
+            return line.to_string();
+        }
+        first_line = false;
+        if line.is_empty() {
+            format!("capture_id={capture_id}")
+        } else {
+            format!("{line} capture_id={capture_id}")
+        }
     })
 }
 
@@ -1056,7 +1077,8 @@ mod tests {
     }
 
     #[test]
-    fn inject_capture_id_is_idempotent_and_noops_without_snapshot_token() {
+    fn inject_capture_id_is_idempotent_and_falls_back_to_first_line_end() {
+        // Window shape: anchored right after the snapshot_id token.
         let once =
             inject_capture_id_into_header("snapshot_id=s1 other=1\n- [0] Button \"x\"", "cap-9");
         assert_eq!(
@@ -1064,9 +1086,31 @@ mod tests {
             "snapshot_id=s1 capture_id=cap-9 other=1\n- [0] Button \"x\""
         );
         assert_eq!(inject_capture_id_into_header(&once, "cap-9"), once);
+        // No snapshot_id anchor anywhere: first-line-end fallback
+        // (the desktop shape), also idempotent.
         assert_eq!(
             inject_capture_id_into_header("no token here", "cap-9"),
-            "no token here"
+            "no token here capture_id=cap-9"
         );
+    }
+
+    #[test]
+    fn desktop_header_without_snapshot_anchor_gets_capture_id_at_first_line_end() {
+        // Real `get_desktop_state` first line: no snapshot_id anchor,
+        // so the old helper no-opped and the agent cache injection
+        // that keys on capture_id never fired for desktop reads.
+        let text = "desktop screenshot 1280x720 px (screen 1920x1080 px)\n\n\
+            - [0] Button \"OK\" actions=[invoke]";
+        let out = inject_capture_id_into_header(text, "cap-desktop-1");
+        assert_eq!(
+            out.lines().next().unwrap(),
+            "desktop screenshot 1280x720 px (screen 1920x1080 px) capture_id=cap-desktop-1"
+        );
+        // Only the first line changes; the body is verbatim.
+        assert!(
+            out.contains("\n\n- [0] Button \"OK\" actions=[invoke]"),
+            "{out}"
+        );
+        assert_eq!(inject_capture_id_into_header(&out, "cap-desktop-1"), out);
     }
 }
