@@ -1,7 +1,10 @@
-//! System-wide computer-use takeover overlay (Windows process): two
-//! tiny no-activate topmost windows — the Devral / Ajana geri ver pill
-//! centered at the bottom edge of the primary monitor and an × close
-//! button in its top-right corner — driven by a 1 s poll thread over
+//! System-wide computer-use takeover overlay (Windows process):
+//! tiny no-activate topmost windows — the Devral / Ajana geri ver
+//! pill centered at the bottom edge of the primary monitor and an ×
+//! close button in its top-right corner, plus (when the server
+//! reports them in the poll payload) an approval card the user can
+//! answer and a click-transparent narration bubble mirroring the
+//! bot's latest streamed text — driven by a 1 s poll thread over
 //! the kumod HTTP API. The rest of the screen stays clickable: the
 //! windows are only as large as their rounded-rectangle regions.
 //!
@@ -9,16 +12,36 @@
 //! through `kumo_client`: kumod deliberately does not depend on
 //! `kumo_client` (that would drag its reqwest + tokio-tungstenite
 //! stack into this small standalone process), and the overlay needs
-//! only three calls (GET session, POST takeover, POST stop) against a
-//! loopback `http://` base. The two DTO fields the overlay reads
-//! (`state`, `holder`) are extracted with a small targeted scanner.
+//! only four calls (GET overlay-state, POST takeover, POST stop,
+//! POST overlay-decision) against a loopback `http://` base. The
+//! fields the overlay reads (`state`, `holder`, and the nested
+//! `pending_approval` / `narration` objects) are extracted with a
+//! small targeted scanner.
 //!
 //! The poll thread never touches a window: it stores the snapshot in
 //! the shared state and posts `WM_APP + 0x10` to the pill window, whose
 //! message handler re-reads the snapshot and shows/hides/moves the
 //! windows or exits the process when the session is no longer live.
+//!
+//! While the bot holds control, two small orbit-light windows lap
+//! the primary monitor's perimeter (the `lights` module, mirroring
+//! the in-app frame overlay) and a low-level mouse/keyboard hook
+//! (the `lock` module) swallows the user's hardware input
+//! everywhere except on the pill, ×, and — while it is visible —
+//! the approval card's buttons, so the bot's injected `SendInput`
+//! events — which pass the hooks untouched — are the only ones
+//! that reach the desktop.
 
 use std::time::Duration;
+
+/// Approval card: pure geometry, button hit-testing, countdown math.
+mod approval;
+/// Narration bubble: pure visibility window and placement.
+mod bubble;
+/// Pure orbit-light geometry (`perimeter_point`, lap timing).
+mod lights;
+/// Pure input-lock decision plus the Windows LL hooks.
+mod lock;
 
 /// Pill window size in logical pixels. Sized for the longer label
 /// ("Ajana geri ver") at the UI font size below.
@@ -181,6 +204,40 @@ pub fn close_rect(monitor: MonitorRect, size: i32, margin: i32) -> MonitorRect {
     }
 }
 
+/// Cursor-anchored window placement clamped into `monitor`: the
+/// window's top-left starts at `cursor + offset`; when that would
+/// overflow the monitor's right/bottom edge the window flips to the
+/// left/above the cursor instead (`cursor - offset - size`), and a
+/// final clamp keeps it fully inside the monitor whenever it fits
+/// (a window larger than the monitor is pinned to its top-left).
+/// Shared by the approval card and the narration bubble.
+pub fn window_rect_at_cursor(
+    cursor: (i32, i32),
+    offset: (i32, i32),
+    width: i32,
+    height: i32,
+    monitor: MonitorRect,
+) -> MonitorRect {
+    let mut x = cursor.0 + offset.0;
+    let mut y = cursor.1 + offset.1;
+    if x + width > monitor.right {
+        x = cursor.0 - offset.0 - width;
+    }
+    if y + height > monitor.bottom {
+        y = cursor.1 - offset.1 - height;
+    }
+    let max_x = (monitor.right - width).max(monitor.left);
+    let max_y = (monitor.bottom - height).max(monitor.top);
+    x = x.clamp(monitor.left, max_x);
+    y = y.clamp(monitor.top, max_y);
+    MonitorRect {
+        left: x,
+        top: y,
+        right: x + width,
+        bottom: y + height,
+    }
+}
+
 /// Configuration of one overlay process (one bot's session).
 #[derive(Debug, Clone)]
 pub struct OverlayConfig {
@@ -204,8 +261,11 @@ mod http {
 
     use tracing::{info, warn};
 
+    use super::approval::{ApprovalButton, PendingApproval};
+    use super::bubble::Narration;
     use super::{
-        HolderKind, OverlayConfig, StateKind, MAX_TRANSIENT_POLL_ERRORS, TAKEOVER_DISABLE,
+        HolderKind, MonitorRect, OverlayConfig, StateKind, MAX_TRANSIENT_POLL_ERRORS,
+        TAKEOVER_DISABLE,
     };
 
     /// One HTTP response: status code plus decoded body text.
@@ -289,6 +349,147 @@ mod http {
             Some("bot") => HolderKind::Bot,
             Some("user") => HolderKind::User,
             _ => HolderKind::None,
+        }
+    }
+
+    /// Extract a nested JSON object's raw text (braces included) for
+    /// `field`, e.g. the `pending_approval` object inside an
+    /// overlay-state body. Returns `None` when the field is absent,
+    /// `null`, or not an object. The scan balances braces while
+    /// respecting strings and backslash escapes, so braces or quotes
+    /// inside a summary/text value cannot end the object early.
+    pub fn extract_object_field(body: &str, field: &str) -> Option<String> {
+        let needle = format!("\"{field}\"");
+        let start = body.find(&needle)?;
+        let rest = &body[start + needle.len()..];
+        let colon = rest.find(':')?;
+        let value_start = start + needle.len() + colon + 1;
+        let bytes = body.as_bytes();
+        let mut pos = value_start;
+        while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+            pos += 1;
+        }
+        if bytes.get(pos) != Some(&b'{') {
+            return None;
+        }
+        let object_start = pos;
+        let mut depth: i32 = 0;
+        let mut in_string = false;
+        let mut escaped = false;
+        while pos < bytes.len() {
+            let byte = bytes[pos];
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if byte == b'\\' {
+                    escaped = true;
+                } else if byte == b'"' {
+                    in_string = false;
+                }
+            } else {
+                match byte {
+                    b'"' => in_string = true,
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            return Some(body[object_start..=pos].to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            pos += 1;
+        }
+        None
+    }
+
+    /// Extract the first integer value of a JSON object field.
+    /// Returns `None` when the field is absent or its value is not a
+    /// number (e.g. `null`) — the `deadline_unix_ms` null case.
+    pub fn extract_i64_field(body: &str, field: &str) -> Option<i64> {
+        let needle = format!("\"{field}\"");
+        let start = body.find(&needle)?;
+        let rest = &body[start + needle.len()..];
+        let colon = rest.find(':')?;
+        let digits = rest[colon + 1..].trim_start();
+        let mut end = 0usize;
+        for (index, byte) in digits.bytes().enumerate() {
+            if byte == b'-' && index == 0 {
+                end = 1;
+            } else if byte.is_ascii_digit() {
+                end = index + 1;
+            } else {
+                break;
+            }
+        }
+        if end == 0 || &digits[..end] == "-" {
+            return None;
+        }
+        digits[..end].parse().ok()
+    }
+
+    /// Extract the first boolean value of a JSON object field.
+    /// Returns `None` when the field is absent or its value is not
+    /// `true`/`false` — the `streaming` field of a narration.
+    pub fn extract_bool_field(body: &str, field: &str) -> Option<bool> {
+        let needle = format!("\"{field}\"");
+        let start = body.find(&needle)?;
+        let rest = &body[start + needle.len()..];
+        let colon = rest.find(':')?;
+        let value = rest[colon + 1..].trim_start();
+        if value.starts_with("true") {
+            Some(true)
+        } else if value.starts_with("false") {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    /// `pending_approval` inner object -> [`PendingApproval`];
+    /// absent/`null` -> `None`. A present object with missing
+    /// subfields degrades per-field (empty strings, no deadline)
+    /// rather than dropping the whole approval.
+    pub fn extract_pending_approval(body: &str) -> Option<PendingApproval> {
+        let inner = extract_object_field(body, "pending_approval")?;
+        Some(PendingApproval {
+            id: extract_string_field(&inner, "id").unwrap_or_default(),
+            summary: extract_string_field(&inner, "summary").unwrap_or_default(),
+            tool: extract_string_field(&inner, "tool").unwrap_or_default(),
+            deadline_unix_ms: extract_i64_field(&inner, "deadline_unix_ms"),
+        })
+    }
+
+    /// `narration` inner object -> [`Narration`]; absent/`null` ->
+    /// `None`. Missing subfields degrade per-field like
+    /// [`extract_pending_approval`].
+    pub fn extract_narration(body: &str) -> Option<Narration> {
+        let inner = extract_object_field(body, "narration")?;
+        Some(Narration {
+            text: extract_string_field(&inner, "text").unwrap_or_default(),
+            at_unix_ms: extract_i64_field(&inner, "at_unix_ms").unwrap_or(0),
+            streaming: extract_bool_field(&inner, "streaming").unwrap_or(false),
+        })
+    }
+
+    /// Everything one overlay-state poll payload carries.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct OverlayStateWire {
+        pub state: StateKind,
+        pub holder: HolderKind,
+        pub pending_approval: Option<PendingApproval>,
+        pub narration: Option<Narration>,
+    }
+
+    /// Pure overlay-state parse: top-level `state`/`holder` plus
+    /// the nested `pending_approval` and `narration` objects.
+    pub fn parse_overlay_state(body: &str) -> OverlayStateWire {
+        OverlayStateWire {
+            state: extract_state(body),
+            holder: extract_holder(body),
+            pending_approval: extract_pending_approval(body),
+            narration: extract_narration(body),
         }
     }
 
@@ -517,13 +718,15 @@ mod http {
         parse_http_response(&raw)
     }
 
-    /// Result of one session poll.
+    /// Result of one overlay-state poll.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum PollFetch {
-        /// 200 with the parsed state/holder pair.
+        /// 200 with the parsed overlay-state payload.
         Snapshot {
             state: StateKind,
             holder: HolderKind,
+            pending_approval: Option<PendingApproval>,
+            narration: Option<Narration>,
         },
         /// 404: the bot (hence its session) is gone — not live.
         NotLive,
@@ -531,14 +734,22 @@ mod http {
         Transient(String),
     }
 
-    /// `GET /api/bots/{id}/computer` classified for the poll loop.
-    pub fn fetch_snapshot(config: &OverlayConfig) -> PollFetch {
-        let path = session_path(&config.bot_id, "");
+    /// `GET /api/bots/{id}/computer/overlay-state` classified for
+    /// the poll loop. `state`/`holder` come straight from this
+    /// payload (it supersedes the plain session GET for the
+    /// overlay); takeover/stop still POST to their own endpoints.
+    pub fn fetch_overlay_state(config: &OverlayConfig) -> PollFetch {
+        let path = session_path(&config.bot_id, "/overlay-state");
         match http_request(&config.api_base, "GET", &path, None) {
-            Ok(response) if response.status == 200 => PollFetch::Snapshot {
-                state: extract_state(&response.body),
-                holder: extract_holder(&response.body),
-            },
+            Ok(response) if response.status == 200 => {
+                let wire = parse_overlay_state(&response.body);
+                PollFetch::Snapshot {
+                    state: wire.state,
+                    holder: wire.holder,
+                    pending_approval: wire.pending_approval,
+                    narration: wire.narration,
+                }
+            }
             Ok(response) if response.status == 404 => PollFetch::NotLive,
             Ok(response) => PollFetch::Transient(format!("http {}", response.status)),
             Err(err) => PollFetch::Transient(err),
@@ -584,6 +795,29 @@ mod http {
         Ok(http_request(&config.api_base, "POST", &path, Some(&body))?.status)
     }
 
+    /// `POST .../overlay-decision` body for one button
+    /// (`"allow"` / `"deny"`, see [`ApprovalButton::wire`]).
+    pub fn build_decision_body(approval_id: &str, decision_wire: &str) -> String {
+        format!(
+            "{{\"approval_id\":\"{}\",\"decision\":\"{}\"}}",
+            json_escape(approval_id),
+            json_escape(decision_wire)
+        )
+    }
+
+    /// POST one approval decision; returns the HTTP status on any
+    /// answered request (200 applied, 409 already decided — the
+    /// caller hides the card either way and logs the rest).
+    pub fn post_decision(
+        config: &OverlayConfig,
+        approval_id: &str,
+        decision_wire: &str,
+    ) -> Result<u16, String> {
+        let body = build_decision_body(approval_id, decision_wire);
+        let path = session_path(&config.bot_id, "/overlay-decision");
+        Ok(http_request(&config.api_base, "POST", &path, Some(&body))?.status)
+    }
+
     /// Wire action for the pill click, by current holder.
     pub fn takeover_action_wire(holder: HolderKind) -> Option<&'static str> {
         match holder {
@@ -612,17 +846,21 @@ mod http {
 
     /// One polled snapshot plus the decision derived from it.
     #[allow(dead_code)] // `state` is read by the Win32 refresh layer
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct Snapshot {
         pub state: StateKind,
         pub holder: HolderKind,
         pub decision: super::OverlayDecision,
+        /// Pending approval to answer with the card, if any.
+        pub pending_approval: Option<PendingApproval>,
+        /// Latest bot narration for the bubble, if any.
+        pub narration: Option<Narration>,
     }
 
     /// Mutable overlay state shared by the poll thread, the click
     /// threads, and the UI (window) thread.
     #[allow(dead_code)] // fields are read/written across the Win32 layer boundary
-    #[derive(Debug, Default)]
+    #[derive(Debug)]
     pub struct SharedState {
         pub snapshot: Option<Snapshot>,
         /// Set by the poll thread when the overlay must exit.
@@ -637,6 +875,53 @@ mod http {
         pub shown_label: Option<String>,
         pub shown_disabled: bool,
         pub shown_stop_disabled: bool,
+        /// Approval id the user already answered locally: the card
+        /// stays hidden for it until a poll reports no pending
+        /// approval (which clears this) or a different id.
+        pub dismissed_approval_id: Option<String>,
+        /// UI-thread card caches: id/placement as last shown (a new
+        /// id repositions the card at the cursor; the same id keeps
+        /// its rect), plus the painted summary/countdown stamp.
+        pub shown_approval_id: Option<String>,
+        pub approval_card_rect: Option<MonitorRect>,
+        pub shown_approval_summary: Option<String>,
+        /// Remaining seconds as last painted (-1 = no deadline).
+        pub shown_approval_remaining: i64,
+        /// UI-thread bubble caches: rect as last placed (cleared
+        /// while hidden, so the next appearance re-anchors at the
+        /// cursor) and text as last painted.
+        pub bubble_rect: Option<MonitorRect>,
+        pub shown_bubble_text: Option<String>,
+        /// Set by the first refresh that sees holder Bot, cleared
+        /// when the holder leaves Bot; drives the orbit lights.
+        pub orbit_started_at: Option<Instant>,
+    }
+
+    impl Default for SharedState {
+        fn default() -> Self {
+            Self {
+                snapshot: None,
+                exited: false,
+                transient_errors: 0,
+                takeover_holder_at_click: None,
+                takeover_clicked_at: None,
+                stop_clicked_at: None,
+                hover_pill: false,
+                hover_close: false,
+                shown_label: None,
+                shown_disabled: false,
+                shown_stop_disabled: false,
+                dismissed_approval_id: None,
+                shown_approval_id: None,
+                approval_card_rect: None,
+                shown_approval_summary: None,
+                // -1: nothing painted yet (real countdowns are >= 0).
+                shown_approval_remaining: -1,
+                bubble_rect: None,
+                shown_bubble_text: None,
+                orbit_started_at: None,
+            }
+        }
     }
 
     /// Everything the poll/click/UI threads share. The window handles
@@ -648,6 +933,10 @@ mod http {
         pub state: Mutex<SharedState>,
         pub pill_hwnd: AtomicUsize,
         pub close_hwnd: AtomicUsize,
+        pub light0_hwnd: AtomicUsize,
+        pub light1_hwnd: AtomicUsize,
+        pub approval_hwnd: AtomicUsize,
+        pub bubble_hwnd: AtomicUsize,
         pub takeover_seq: AtomicU64,
     }
 
@@ -659,13 +948,17 @@ mod http {
                 state: Mutex::new(SharedState::default()),
                 pill_hwnd: AtomicUsize::new(0),
                 close_hwnd: AtomicUsize::new(0),
+                light0_hwnd: AtomicUsize::new(0),
+                light1_hwnd: AtomicUsize::new(0),
+                approval_hwnd: AtomicUsize::new(0),
+                bubble_hwnd: AtomicUsize::new(0),
                 takeover_seq: AtomicU64::new(1),
             }
         }
 
         pub fn pill_disabled_now(&self, now: Instant) -> bool {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let current = state.snapshot.map(|s| s.holder);
+            let current = state.snapshot.as_ref().map(|s| s.holder);
             match current {
                 Some(holder) => takeover_disabled_at(
                     state.takeover_holder_at_click,
@@ -695,17 +988,30 @@ mod http {
     pub fn poll_loop(shared: &Shared, notify: impl Fn()) {
         let mut consecutive_errors: u32 = 0;
         loop {
-            match fetch_snapshot(&shared.config) {
-                PollFetch::Snapshot { state, holder } => {
+            match fetch_overlay_state(&shared.config) {
+                PollFetch::Snapshot {
+                    state,
+                    holder,
+                    pending_approval,
+                    narration,
+                } => {
                     consecutive_errors = 0;
                     let decision = super::decide(state, holder);
                     let should_exit = decision.should_exit;
                     {
                         let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                        // The local dismissed guard lives only while
+                        // the server keeps reporting that approval;
+                        // a poll with nothing pending clears it.
+                        if pending_approval.is_none() {
+                            guard.dismissed_approval_id = None;
+                        }
                         guard.snapshot = Some(Snapshot {
                             state,
                             holder,
                             decision,
+                            pending_approval,
+                            narration,
                         });
                         guard.transient_errors = 0;
                         guard.exited = should_exit;
@@ -760,7 +1066,9 @@ mod http {
         let now = Instant::now();
         let pending = {
             let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(snapshot) = guard.snapshot else {
+            // Copy the snapshot fields out first: the guard fields
+            // below are mutated while it is held.
+            let Some(snapshot) = guard.snapshot.clone() else {
                 return;
             };
             if snapshot.decision.should_exit || !snapshot.decision.pill_visible {
@@ -821,7 +1129,7 @@ mod http {
         let now = Instant::now();
         {
             let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(snapshot) = guard.snapshot else {
+            let Some(snapshot) = guard.snapshot.clone() else {
                 return;
             };
             if snapshot.decision.should_exit || !snapshot.decision.close_visible {
@@ -851,6 +1159,77 @@ mod http {
                     bot_id = %config.bot_id,
                     error = %err,
                     "computer stop POST failed from overlay"
+                );
+            }
+        });
+    }
+
+    /// Approval-card button click (UI thread): mark the pending
+    /// approval locally dismissed (the card hides immediately and
+    /// stays hidden for that id until a poll clears the pending
+    /// approval), then POST the decision on a fresh thread so the
+    /// window loop never blocks. 200 (applied) and 409 (already
+    /// decided elsewhere) both settle the card; anything else is
+    /// logged — the local dismissal stands and the server-side
+    /// deadline remains the backstop.
+    #[allow(dead_code)] // called from the Win32 window procedure
+    pub fn on_approval_click(shared: &Arc<Shared>, button: ApprovalButton) {
+        let pending = {
+            let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(snapshot) = guard.snapshot.clone() else {
+                return;
+            };
+            if snapshot.decision.should_exit {
+                return;
+            }
+            let Some(approval_id) = snapshot
+                .pending_approval
+                .as_ref()
+                .map(|approval| approval.id.clone())
+            else {
+                return;
+            };
+            if guard.dismissed_approval_id.as_deref() == Some(approval_id.as_str()) {
+                return;
+            }
+            guard.dismissed_approval_id = Some(approval_id.clone());
+            approval_id
+        };
+        let decision = button.wire();
+        let config = shared.config.clone();
+        std::thread::spawn(move || match post_decision(&config, &pending, decision) {
+            Ok(status) if (200..300).contains(&status) => {
+                info!(
+                    bot_id = %config.bot_id,
+                    approval_id = %pending,
+                    decision,
+                    "computer approval decision posted from overlay"
+                );
+            }
+            Ok(409) => {
+                info!(
+                    bot_id = %config.bot_id,
+                    approval_id = %pending,
+                    decision,
+                    "computer approval already decided; overlay card dismissed"
+                );
+            }
+            Ok(status) => {
+                warn!(
+                    bot_id = %config.bot_id,
+                    approval_id = %pending,
+                    decision,
+                    status,
+                    "computer approval decision POST answered non-2xx from overlay"
+                );
+            }
+            Err(err) => {
+                warn!(
+                    bot_id = %config.bot_id,
+                    approval_id = %pending,
+                    decision,
+                    error = %err,
+                    "computer approval decision POST failed from overlay"
                 );
             }
         });
@@ -888,10 +1267,17 @@ mod win32 {
 
     use tracing::{info, warn};
 
-    use super::http::{on_close_click, on_pill_click, poll_loop, Shared};
+    use super::approval::{
+        absolute_button_rects, allow_rect_rel, approval_button_at, card_rect_for_cursor,
+        card_visible, deny_rect_rel, remaining_seconds, ApprovalButton, APPROVAL_HEIGHT,
+        APPROVAL_TITLE, APPROVAL_WIDTH, COLOR_ALLOW, COLOR_DENY,
+    };
+    use super::bubble::{bubble_rect_for_cursor, bubble_visible, BUBBLE_HEIGHT, BUBBLE_WIDTH};
+    use super::http::{on_approval_click, on_close_click, on_pill_click, poll_loop, Shared};
+    use super::lights::LIGHT_SIZE;
     use super::{
-        close_rect, pill_rect, MonitorRect, OverlayConfig, CLOSE_SIZE, EDGE_MARGIN, PILL_HEIGHT,
-        PILL_WIDTH,
+        close_rect, pill_rect, HolderKind, MonitorRect, OverlayConfig, CLOSE_SIZE, EDGE_MARGIN,
+        PILL_HEIGHT, PILL_WIDTH,
     };
 
     type HWND = *mut c_void;
@@ -909,12 +1295,14 @@ mod win32 {
     const WM_DESTROY: u32 = 0x0002;
     const WM_TIMER: u32 = 0x0113;
     const WM_MOUSEMOVE: u32 = 0x0200;
+    const WM_LBUTTONDOWN: u32 = 0x0201;
     const WM_LBUTTONUP: u32 = 0x0202;
     const WM_MOUSELEAVE: u32 = 0x02A3;
     const WM_DISPLAYCHANGE: u32 = 0x007E;
 
     const WS_POPUP: u32 = 0x8000_0000;
     const WS_EX_TOPMOST: u32 = 0x0000_0008;
+    const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
     const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
     const WS_EX_LAYERED: u32 = 0x0008_0000;
     const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
@@ -930,6 +1318,9 @@ mod win32 {
     const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
 
     const TIMER_ID: usize = 1;
+    /// ~33 ms UI-thread timer that repositions the orbit lights
+    /// while the bot holds control.
+    const ORBIT_TIMER_ID: usize = 2;
     const ERROR_CLASS_ALREADY_EXISTS: u32 = 1410;
 
     // Fixed dark theme.
@@ -1041,6 +1432,7 @@ mod win32 {
         fn PostMessageW(hwnd: HWND, msg: u32, w_param: usize, l_param: isize) -> i32;
         fn InvalidateRect(hwnd: HWND, rect: *const Rect, erase: i32) -> i32;
         fn GetClientRect(hwnd: HWND, rect: *mut Rect) -> i32;
+        fn GetCursorPos(point: *mut Point) -> i32;
         fn BeginPaint(hwnd: HWND, paint: *mut PaintStruct) -> HDC;
         fn EndPaint(hwnd: HWND, paint: *const PaintStruct) -> i32;
         fn SetWindowRgn(hwnd: HWND, region: HRGN, redraw: i32) -> i32;
@@ -1071,6 +1463,7 @@ mod win32 {
 
     #[link(name = "gdi32")]
     extern "system" {
+        fn CreateEllipticRgn(left: i32, top: i32, right: i32, bottom: i32) -> HRGN;
         fn CreateRoundRectRgn(
             left: i32,
             top: i32,
@@ -1152,8 +1545,95 @@ mod win32 {
         }
     }
 
+    /// Current cursor position in screen coordinates; `(0, 0)` if
+    /// the query fails (the placement clamp still lands the window
+    /// inside the monitor from there).
+    fn cursor_pos() -> (i32, i32) {
+        let mut point = Point::default();
+        // SAFETY: plain out-param query into our own stack value.
+        let ok = unsafe { GetCursorPos(&mut point) };
+        if ok != 0 {
+            (point.x, point.y)
+        } else {
+            (0, 0)
+        }
+    }
+
+    /// Milliseconds since the unix epoch — the clock the
+    /// overlay-state `deadline_unix_ms` / `at_unix_ms` fields use.
+    fn now_unix_ms() -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as i64)
+            .unwrap_or(0)
+    }
+
     fn is_close_window(hwnd: HWND, shared: &Shared) -> bool {
         hwnd as usize == shared.close_hwnd.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn is_approval_window(hwnd: HWND, shared: &Shared) -> bool {
+        hwnd as usize
+            == shared
+                .approval_hwnd
+                .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn is_bubble_window(hwnd: HWND, shared: &Shared) -> bool {
+        hwnd as usize == shared.bubble_hwnd.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn is_light_window(hwnd: HWND, shared: &Shared) -> bool {
+        let raw = hwnd as usize;
+        raw != 0
+            && (raw == shared.light0_hwnd.load(std::sync::atomic::Ordering::SeqCst)
+                || raw == shared.light1_hwnd.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// Reposition both orbit lights for the current lap phase.
+    /// Called from the refresh path (first show) and from the
+    /// 33 ms orbit timer; does nothing unless the holder is the
+    /// bot and the orbit clock is running.
+    fn move_orbit_lights(shared: &Shared) {
+        let started_at = {
+            let guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+            match guard.snapshot.as_ref() {
+                Some(snap) if snap.holder == HolderKind::Bot && !snap.decision.should_exit => {
+                    guard.orbit_started_at
+                }
+                _ => None,
+            }
+        };
+        let Some(started_at) = started_at else {
+            return;
+        };
+        let monitor = primary_monitor_rect();
+        let points = super::lights::orbit_points(monitor, started_at.elapsed());
+        let topmost = (-1_isize) as HWND;
+        let lights = [
+            shared.light0_hwnd.load(std::sync::atomic::Ordering::SeqCst),
+            shared.light1_hwnd.load(std::sync::atomic::Ordering::SeqCst),
+        ];
+        for (raw, point) in lights.iter().zip(points) {
+            if *raw == 0 {
+                continue;
+            }
+            let (x, y) = super::lights::light_top_left(point);
+            // SAFETY: our own windows; NOACTIVATE keeps focus
+            // where it is, and the topmost insert-after keeps the
+            // lights on top of the desktop.
+            unsafe {
+                SetWindowPos(
+                    *raw as HWND,
+                    topmost,
+                    x,
+                    y,
+                    LIGHT_SIZE,
+                    LIGHT_SIZE,
+                    SWP_NOACTIVATE,
+                );
+            }
+        }
     }
 
     fn post_poll(pill_hwnd_raw: usize) {
@@ -1185,20 +1665,42 @@ mod win32 {
         }
     }
 
-    /// Apply the shared snapshot to both windows: position, show/hide,
-    /// or destroy+exit when the session is no longer live.
+    /// Apply the shared snapshot to all windows: position,
+    /// show/hide, or destroy+exit when the session is no longer
+    /// live.
     fn refresh_windows(shared: &Shared) {
         let (exited, snapshot) = {
             let guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-            (guard.exited, guard.snapshot)
+            (guard.exited, guard.snapshot.clone())
         };
         let pill = shared.pill_hwnd.load(std::sync::atomic::Ordering::SeqCst) as HWND;
         let close = shared.close_hwnd.load(std::sync::atomic::Ordering::SeqCst) as HWND;
 
         if exited {
-            // SAFETY: both handles are this thread's own windows;
+            // Unlock first: hardware input must come back even if
+            // a DestroyWindow below stalls the message loop.
+            super::lock::uninstall();
+            let light0 = shared.light0_hwnd.load(std::sync::atomic::Ordering::SeqCst) as HWND;
+            let light1 = shared.light1_hwnd.load(std::sync::atomic::Ordering::SeqCst) as HWND;
+            let approval = shared
+                .approval_hwnd
+                .load(std::sync::atomic::Ordering::SeqCst) as HWND;
+            let bubble = shared.bubble_hwnd.load(std::sync::atomic::Ordering::SeqCst) as HWND;
+            // SAFETY: all handles are this thread's own windows;
             // DestroyWindow posts WM_DESTROY, which quits the loop.
             unsafe {
+                if !light0.is_null() {
+                    DestroyWindow(light0);
+                }
+                if !light1.is_null() {
+                    DestroyWindow(light1);
+                }
+                if !approval.is_null() {
+                    DestroyWindow(approval);
+                }
+                if !bubble.is_null() {
+                    DestroyWindow(bubble);
+                }
                 if !pill.is_null() {
                     DestroyWindow(pill);
                 }
@@ -1212,18 +1714,22 @@ mod win32 {
         let monitor = primary_monitor_rect();
         let now = std::time::Instant::now();
         let topmost = (-1_isize) as HWND;
+        let bot_holds = snapshot
+            .as_ref()
+            .is_some_and(|snap| snap.holder == HolderKind::Bot && !snap.decision.should_exit);
+        let pill_r = pill_rect(monitor, PILL_WIDTH, PILL_HEIGHT, EDGE_MARGIN);
+        let close_r = close_rect(monitor, CLOSE_SIZE, EDGE_MARGIN);
 
-        match snapshot {
+        match &snapshot {
             Some(snap) if snap.decision.pill_visible => {
-                let rect = pill_rect(monitor, PILL_WIDTH, PILL_HEIGHT, EDGE_MARGIN);
                 // SAFETY: pill is this thread's window; NOACTIVATE
                 // keeps focus exactly where the agent/user left it.
                 unsafe {
                     SetWindowPos(
                         pill,
                         topmost,
-                        rect.left,
-                        rect.top,
+                        pill_r.left,
+                        pill_r.top,
                         PILL_WIDTH,
                         PILL_HEIGHT,
                         SWP_NOACTIVATE,
@@ -1254,16 +1760,15 @@ mod win32 {
             }
         }
 
-        match snapshot {
+        match &snapshot {
             Some(snap) if snap.decision.close_visible => {
-                let rect = close_rect(monitor, CLOSE_SIZE, EDGE_MARGIN);
                 // SAFETY: NOACTIVATE placement of our own window.
                 unsafe {
                     SetWindowPos(
                         close,
                         topmost,
-                        rect.left,
-                        rect.top,
+                        close_r.left,
+                        close_r.top,
                         CLOSE_SIZE,
                         CLOSE_SIZE,
                         SWP_NOACTIVATE,
@@ -1291,6 +1796,487 @@ mod win32 {
                 }
             }
         }
+
+        // Approval card: shown while the poll reports a pending
+        // approval that was not locally dismissed. A new approval
+        // id (re)positions the card at the cursor; the same id
+        // keeps its rect. The card rects computed here feed the
+        // input-lock pass-list below.
+        let approval_hwnd = shared
+            .approval_hwnd
+            .load(std::sync::atomic::Ordering::SeqCst) as HWND;
+        let mut approval_button_rects: Option<(MonitorRect, MonitorRect)> = None;
+        {
+            let pending = snapshot
+                .as_ref()
+                .and_then(|snap| snap.pending_approval.clone())
+                .filter(|_| {
+                    !snapshot
+                        .as_ref()
+                        .is_some_and(|snap| snap.decision.should_exit)
+                });
+            let dismissed = {
+                let guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                guard.dismissed_approval_id.clone()
+            };
+            if card_visible(pending.as_ref(), dismissed.as_deref()) {
+                let pending = pending.unwrap();
+                let card_r = {
+                    let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                    let placed = guard.shown_approval_id.as_deref() == Some(pending.id.as_str());
+                    match (placed, guard.approval_card_rect) {
+                        (true, Some(rect)) => rect,
+                        _ => {
+                            let rect = card_rect_for_cursor(cursor_pos(), monitor);
+                            guard.shown_approval_id = Some(pending.id.clone());
+                            guard.approval_card_rect = Some(rect);
+                            rect
+                        }
+                    }
+                };
+                approval_button_rects = Some(absolute_button_rects(card_r));
+                // SAFETY: NOACTIVATE placement of our own window.
+                unsafe {
+                    SetWindowPos(
+                        approval_hwnd,
+                        topmost,
+                        card_r.left,
+                        card_r.top,
+                        APPROVAL_WIDTH,
+                        APPROVAL_HEIGHT,
+                        SWP_NOACTIVATE,
+                    );
+                    ShowWindow(approval_hwnd, SW_SHOWNOACTIVATE);
+                }
+                let remaining = pending
+                    .deadline_unix_ms
+                    .map(|deadline| remaining_seconds(deadline, now_unix_ms()))
+                    .unwrap_or(-1);
+                let changed = {
+                    let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                    let changed = guard.shown_approval_id.as_deref() != Some(pending.id.as_str())
+                        || guard.shown_approval_summary.as_ref() != Some(&pending.summary)
+                        || guard.shown_approval_remaining != remaining;
+                    guard.shown_approval_id = Some(pending.id.clone());
+                    guard.shown_approval_summary = Some(pending.summary.clone());
+                    guard.shown_approval_remaining = remaining;
+                    changed
+                };
+                if changed {
+                    // SAFETY: repaint request on our own window.
+                    unsafe {
+                        InvalidateRect(approval_hwnd, std::ptr::null(), 0);
+                    }
+                }
+            } else {
+                // SAFETY: hiding our own window.
+                unsafe {
+                    ShowWindow(approval_hwnd, SW_HIDE);
+                }
+                let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                guard.shown_approval_id = None;
+                guard.approval_card_rect = None;
+                guard.shown_approval_summary = None;
+                guard.shown_approval_remaining = -1;
+            }
+        }
+
+        // Narration bubble: shown while the pure visibility rule
+        // says so (streaming, or < 4 s after the last update).
+        // Anchored at the cursor on first appearance, then fixed
+        // until it hides; the rect is cleared on hide so the next
+        // appearance re-anchors. Its rect never joins the lock
+        // pass-list below — the bubble takes no clicks.
+        let bubble_hwnd = shared.bubble_hwnd.load(std::sync::atomic::Ordering::SeqCst) as HWND;
+        {
+            let narration = snapshot.as_ref().and_then(|snap| snap.narration.clone());
+            if bubble_visible(
+                narration.as_ref().filter(|_| {
+                    !snapshot
+                        .as_ref()
+                        .is_some_and(|snap| snap.decision.should_exit)
+                }),
+                now_unix_ms(),
+            ) {
+                let narration = narration.unwrap();
+                let bubble_r = {
+                    let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                    match guard.bubble_rect {
+                        Some(rect) => rect,
+                        None => {
+                            let rect = bubble_rect_for_cursor(cursor_pos(), monitor);
+                            guard.bubble_rect = Some(rect);
+                            rect
+                        }
+                    }
+                };
+                // SAFETY: NOACTIVATE placement of our own window.
+                unsafe {
+                    SetWindowPos(
+                        bubble_hwnd,
+                        topmost,
+                        bubble_r.left,
+                        bubble_r.top,
+                        BUBBLE_WIDTH,
+                        BUBBLE_HEIGHT,
+                        SWP_NOACTIVATE,
+                    );
+                    ShowWindow(bubble_hwnd, SW_SHOWNOACTIVATE);
+                }
+                let changed = {
+                    let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                    let changed = guard.shown_bubble_text.as_ref() != Some(&narration.text);
+                    guard.shown_bubble_text = Some(narration.text.clone());
+                    changed
+                };
+                if changed {
+                    // SAFETY: repaint request on our own window.
+                    unsafe {
+                        InvalidateRect(bubble_hwnd, std::ptr::null(), 0);
+                    }
+                }
+            } else {
+                // SAFETY: hiding our own window.
+                unsafe {
+                    ShowWindow(bubble_hwnd, SW_HIDE);
+                }
+                let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                guard.bubble_rect = None;
+                guard.shown_bubble_text = None;
+            }
+        }
+
+        // Input lock: active exactly while the bot holds control.
+        // The allow-rects follow button visibility (a hidden pill
+        // allows no hardware mouse events), and are refreshed
+        // here so monitor/display changes move them with the
+        // windows. While the approval card is up, its two button
+        // rects join the pass-list so they stay clickable under
+        // the lock; the bubble rect deliberately does not.
+        super::lock::sync(
+            bot_holds,
+            snapshot
+                .as_ref()
+                .filter(|snap| snap.decision.pill_visible)
+                .map(|_| pill_r),
+            snapshot
+                .as_ref()
+                .filter(|snap| snap.decision.close_visible)
+                .map(|_| close_r),
+            approval_button_rects.map(|(allow, _)| allow),
+            approval_button_rects.map(|(_, deny)| deny),
+        );
+
+        // Orbit lights: shown only while the bot holds control,
+        // lapping from the moment it took over.
+        let light0 = shared.light0_hwnd.load(std::sync::atomic::Ordering::SeqCst) as HWND;
+        let light1 = shared.light1_hwnd.load(std::sync::atomic::Ordering::SeqCst) as HWND;
+        if bot_holds {
+            {
+                let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                if guard.orbit_started_at.is_none() {
+                    guard.orbit_started_at = Some(now);
+                }
+            }
+            move_orbit_lights(shared);
+            // SAFETY: our own windows, shown without activation.
+            unsafe {
+                if !light0.is_null() {
+                    ShowWindow(light0, SW_SHOWNOACTIVATE);
+                }
+                if !light1.is_null() {
+                    ShowWindow(light1, SW_SHOWNOACTIVATE);
+                }
+            }
+        } else {
+            {
+                let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                guard.orbit_started_at = None;
+            }
+            // SAFETY: hiding our own windows.
+            unsafe {
+                if !light0.is_null() {
+                    ShowWindow(light0, SW_HIDE);
+                }
+                if !light1.is_null() {
+                    ShowWindow(light1, SW_HIDE);
+                }
+            }
+        }
+    }
+
+    /// Segoe UI font at the given (negative) height/weight, or null
+    /// on failure (callers fall back to the default DC font).
+    fn make_font(height: i32, weight: i32) -> HFONT {
+        let face = wide("Segoe UI");
+        // SAFETY: plain GDI font creation; the face buffer outlives
+        // the call and GDI copies the name.
+        unsafe {
+            CreateFontW(
+                height,
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                1, // DEFAULT_CHARSET
+                0,
+                0,
+                0,
+                0,
+                face.as_ptr(),
+            )
+        }
+    }
+
+    /// Fill one rounded rectangle and delete its GDI objects.
+    fn fill_rounded(
+        dc: HDC,
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+        ellipse: i32,
+        color: (u8, u8, u8),
+    ) {
+        // SAFETY: region+brush created and deleted here; FillRgn on
+        // null handles is skipped by the guards.
+        unsafe {
+            let region = CreateRoundRectRgn(left, top, right, bottom, ellipse, ellipse);
+            let brush = CreateSolidBrush(color_ref(color));
+            if !region.is_null() && !brush.is_null() {
+                FillRgn(dc, region, brush);
+            }
+            if !brush.is_null() {
+                DeleteObject(brush);
+            }
+            if !region.is_null() {
+                DeleteObject(region);
+            }
+        }
+    }
+
+    /// Draw `text` into `rect` (mutated by DrawTextW per the format
+    /// flags), restoring the previous font afterwards.
+    fn draw_text(
+        dc: HDC,
+        text: &str,
+        rect: &mut Rect,
+        format: u32,
+        font: HFONT,
+        color: (u8, u8, u8),
+    ) {
+        let wide_text = wide(text);
+        // SAFETY: dc/font are the paint DC and a font this process
+        // created (or null, which keeps the stock font selected).
+        unsafe {
+            let old_font = if font.is_null() {
+                std::ptr::null_mut()
+            } else {
+                SelectObject(dc, font)
+            };
+            SetBkMode(dc, 2); // TRANSPARENT
+            SetTextColor(dc, color_ref(color));
+            DrawTextW(dc, wide_text.as_ptr(), -1, rect, format);
+            if !font.is_null() {
+                SelectObject(dc, old_font);
+            }
+        }
+    }
+
+    /// Approval-card paint: rounded panel, title, wrapped summary,
+    /// optional countdown, and the two filled button rectangles
+    /// whose geometry matches the `approval` module's hit-test.
+    /// All GDI objects created here are deleted before returning.
+    fn paint_approval_card(dc: HDC, width: i32, height: i32) {
+        let (summary, remaining) = match shared() {
+            Some(shared) => {
+                let guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                match guard
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snap| snap.pending_approval.clone())
+                {
+                    Some(pending) => {
+                        let remaining = pending
+                            .deadline_unix_ms
+                            .map(|deadline| remaining_seconds(deadline, now_unix_ms()));
+                        (pending.summary, remaining)
+                    }
+                    None => (String::new(), None),
+                }
+            }
+            None => (String::new(), None),
+        };
+
+        fill_rounded(dc, 0, 0, width, height, 24, COLOR_BG);
+        // SAFETY: 1 px border frame just inside the panel edge.
+        unsafe {
+            let region = CreateRoundRectRgn(0, 0, width, height, 24, 24);
+            let brush = CreateSolidBrush(color_ref(COLOR_BORDER));
+            if !region.is_null() && !brush.is_null() {
+                FrameRgn(dc, region, brush, 1, 1);
+            }
+            if !brush.is_null() {
+                DeleteObject(brush);
+            }
+            if !region.is_null() {
+                DeleteObject(region);
+            }
+        }
+
+        let title_font = make_font(-16, 600);
+        let mut title_rect = Rect {
+            left: 12,
+            top: 8,
+            right: width - 12,
+            bottom: 30,
+        };
+        // DT_LEFT | DT_TOP | DT_SINGLELINE
+        draw_text(
+            dc,
+            APPROVAL_TITLE,
+            &mut title_rect,
+            0x20,
+            title_font,
+            COLOR_TEXT,
+        );
+        if !title_font.is_null() {
+            // SAFETY: font created by make_font above.
+            unsafe {
+                DeleteObject(title_font);
+            }
+        }
+
+        let summary_font = make_font(-13, 400);
+        let mut summary_rect = Rect {
+            left: 12,
+            top: 32,
+            right: width - 12,
+            bottom: 82,
+        };
+        // DT_LEFT | DT_TOP | DT_WORDBREAK | DT_WORD_ELLIPSIS
+        draw_text(
+            dc,
+            &summary,
+            &mut summary_rect,
+            0x40010,
+            summary_font,
+            COLOR_TEXT,
+        );
+        if !summary_font.is_null() {
+            // SAFETY: font created by make_font above.
+            unsafe {
+                DeleteObject(summary_font);
+            }
+        }
+
+        if let Some(remaining) = remaining {
+            let count_font = make_font(-12, 400);
+            // Countdown rides the title line's right end, leaving
+            // the summary its full three wrapped lines.
+            let mut count_rect = Rect {
+                left: 180,
+                top: 8,
+                right: width - 12,
+                bottom: 30,
+            };
+            draw_text(
+                dc,
+                &format!("kalan: {remaining} sn"),
+                &mut count_rect,
+                0x22, // DT_RIGHT | DT_SINGLELINE
+                count_font,
+                COLOR_TEXT_DISABLED,
+            );
+            if !count_font.is_null() {
+                // SAFETY: font created by make_font above.
+                unsafe {
+                    DeleteObject(count_font);
+                }
+            }
+        }
+
+        let button_font = make_font(-14, 600);
+        for (rect, label, fill) in [
+            (allow_rect_rel(), ApprovalButton::Allow.label(), COLOR_ALLOW),
+            (deny_rect_rel(), ApprovalButton::Deny.label(), COLOR_DENY),
+        ] {
+            fill_rounded(dc, rect.left, rect.top, rect.right, rect.bottom, 12, fill);
+            let mut button_rect = Rect {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            };
+            // DT_CENTER | DT_VCENTER | DT_SINGLELINE
+            draw_text(
+                dc,
+                label,
+                &mut button_rect,
+                0x1 | 0x4 | 0x20,
+                button_font,
+                COLOR_TEXT,
+            );
+        }
+        if !button_font.is_null() {
+            // SAFETY: font created by make_font above.
+            unsafe {
+                DeleteObject(button_font);
+            }
+        }
+    }
+
+    /// Narration-bubble paint: rounded panel + wrapped latest
+    /// narration text (clipped/ellipsised to the bubble, i.e. about
+    /// four lines). Deleted-object discipline matches the card.
+    fn paint_bubble(dc: HDC, width: i32, height: i32) {
+        let text = match shared() {
+            Some(shared) => {
+                let guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                guard
+                    .snapshot
+                    .as_ref()
+                    .and_then(|snap| snap.narration.clone())
+                    .map(|narration| narration.text)
+                    .unwrap_or_default()
+            }
+            None => String::new(),
+        };
+
+        fill_rounded(dc, 0, 0, width, height, 24, COLOR_BG);
+        // SAFETY: 1 px border frame just inside the panel edge.
+        unsafe {
+            let region = CreateRoundRectRgn(0, 0, width, height, 24, 24);
+            let brush = CreateSolidBrush(color_ref(COLOR_BORDER));
+            if !region.is_null() && !brush.is_null() {
+                FrameRgn(dc, region, brush, 1, 1);
+            }
+            if !brush.is_null() {
+                DeleteObject(brush);
+            }
+            if !region.is_null() {
+                DeleteObject(region);
+            }
+        }
+
+        let font = make_font(-14, 400);
+        let mut text_rect = Rect {
+            left: 12,
+            top: 10,
+            right: width - 12,
+            bottom: height - 10,
+        };
+        // DT_LEFT | DT_TOP | DT_WORDBREAK | DT_WORD_ELLIPSIS
+        draw_text(dc, &text, &mut text_rect, 0x40010, font, COLOR_TEXT);
+        if !font.is_null() {
+            // SAFETY: font created by make_font above.
+            unsafe {
+                DeleteObject(font);
+            }
+        }
     }
 
     /// GDI paint: rounded-rect fill + 1 px border + centered label.
@@ -1310,6 +2296,39 @@ mod win32 {
             let width = (client.right - client.left).max(1);
             let height = (client.bottom - client.top).max(1);
 
+            // Orbit lights are a plain bright disc: the elliptic
+            // window region already clips painting to the circle,
+            // so filling the client rect is enough (no label).
+            if shared.is_some_and(|shared| is_light_window(hwnd, shared)) {
+                let region = CreateEllipticRgn(0, 0, width, height);
+                let brush = CreateSolidBrush(color_ref(super::lights::LIGHT_COLOR));
+                if !region.is_null() && !brush.is_null() {
+                    FillRgn(dc, region, brush);
+                }
+                if !brush.is_null() {
+                    DeleteObject(brush);
+                }
+                if !region.is_null() {
+                    DeleteObject(region);
+                }
+                EndPaint(hwnd, &paint);
+                return;
+            }
+
+            // Approval card and narration bubble have their own
+            // layouts; both must be dispatched before the pill/×
+            // label path below would misread them as the pill.
+            if shared.is_some_and(|shared| is_approval_window(hwnd, shared)) {
+                paint_approval_card(dc, width, height);
+                EndPaint(hwnd, &paint);
+                return;
+            }
+            if shared.is_some_and(|shared| is_bubble_window(hwnd, shared)) {
+                paint_bubble(dc, width, height);
+                EndPaint(hwnd, &paint);
+                return;
+            }
+
             let (label, disabled, hovered) = match shared {
                 Some(shared) => {
                     let guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -1321,10 +2340,11 @@ mod win32 {
                     } else {
                         let label = guard
                             .snapshot
+                            .as_ref()
                             .and_then(|s| s.decision.pill_label)
                             .unwrap_or_default()
                             .to_string();
-                        let disabled = guard.snapshot.is_some_and(|s| {
+                        let disabled = guard.snapshot.as_ref().is_some_and(|s| {
                             super::http::takeover_disabled_at(
                                 guard.takeover_holder_at_click,
                                 guard.takeover_clicked_at,
@@ -1444,6 +2464,18 @@ mod win32 {
             }
             WM_ERASEBKGND => 1,
             WM_MOUSEMOVE => {
+                // Lights are WS_EX_TRANSPARENT and never hover;
+                // guard anyway so a stray message cannot be read
+                // as pill hover. The approval card and the bubble
+                // track no hover either (the card answers on
+                // button-down, the bubble takes no input at all).
+                if shared().is_some_and(|s| {
+                    is_light_window(hwnd, s)
+                        || is_approval_window(hwnd, s)
+                        || is_bubble_window(hwnd, s)
+                }) {
+                    return 0;
+                }
                 let x = (l_param & 0xFFFF) as i16 as i32;
                 let y = ((l_param >> 16) & 0xFFFF) as i16 as i32;
                 let close_button = shared().is_some_and(|s| is_close_window(hwnd, s));
@@ -1468,13 +2500,48 @@ mod win32 {
                 0
             }
             WM_MOUSELEAVE => {
+                if shared().is_some_and(|s| {
+                    is_light_window(hwnd, s)
+                        || is_approval_window(hwnd, s)
+                        || is_bubble_window(hwnd, s)
+                }) {
+                    return 0;
+                }
                 let close_button = shared().is_some_and(|s| is_close_window(hwnd, s));
                 set_hover(hwnd, close_button, false);
                 0
             }
+            WM_LBUTTONDOWN => {
+                // Approval card only: a click inside a button rect
+                // posts the decision (on its own thread, via
+                // on_approval_click) and the refresh right after
+                // hides the card — the locally-dismissed id keeps
+                // the next polls from resurrecting it. Lights and
+                // the bubble are WS_EX_TRANSPARENT and never land
+                // here; clicks elsewhere on the card do nothing.
+                if let Some(shared) = shared() {
+                    if is_approval_window(hwnd, shared) {
+                        let x = (l_param & 0xFFFF) as i16 as i32;
+                        let y = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+                        if let Some(button) = approval_button_at(x, y) {
+                            on_approval_click(shared, button);
+                            refresh_windows(shared);
+                        }
+                    }
+                }
+                0
+            }
             WM_LBUTTONUP => {
                 if let Some(shared) = shared() {
-                    if is_close_window(hwnd, shared) {
+                    if is_light_window(hwnd, shared)
+                        || is_approval_window(hwnd, shared)
+                        || is_bubble_window(hwnd, shared)
+                    {
+                        // Transparent lights/bubble: never a pill
+                        // click. The card already answered on
+                        // button-down; its up must not fall through
+                        // to the pill handler either.
+                    } else if is_close_window(hwnd, shared) {
                         on_close_click(shared);
                     } else {
                         on_pill_click(shared);
@@ -1482,15 +2549,30 @@ mod win32 {
                 }
                 0
             }
-            WM_TIMER | WM_APP_POLL | WM_DISPLAYCHANGE => {
+            WM_TIMER => {
+                if _w_param == ORBIT_TIMER_ID {
+                    if let Some(shared) = shared() {
+                        move_orbit_lights(shared);
+                    }
+                } else if let Some(shared) = shared() {
+                    refresh_windows(shared);
+                }
+                0
+            }
+            WM_APP_POLL | WM_DISPLAYCHANGE => {
                 if let Some(shared) = shared() {
                     refresh_windows(shared);
                 }
                 0
             }
             WM_DESTROY => {
-                // SAFETY: plain quit post; the message loop ends.
+                // Returning the desktop to the user comes first:
+                // drop the input-lock hooks on every destroy path
+                // (process death would do it too — fail-open).
+                super::lock::uninstall();
+                // SAFETY: plain timer/quit calls on our own windows.
                 KillTimer(hwnd, TIMER_ID);
+                KillTimer(hwnd, ORBIT_TIMER_ID);
                 PostQuitMessage(0);
                 0
             }
@@ -1498,9 +2580,12 @@ mod win32 {
         }
     }
 
-    /// Create the two hidden popup windows and hand them their
-    /// rounded-rectangle regions (clicks outside the rounded shape
-    /// fall through to the window underneath).
+    /// Create the hidden popup windows — pill, ×, the two orbit
+    /// lights, the approval card, and the narration bubble — and
+    /// hand them their regions (rounded rects for the buttons so
+    /// clicks outside the shape fall through to the window
+    /// underneath; ellipses for the lights, which are
+    /// click-transparent anyway).
     fn create_windows(shared: &Shared) -> Result<(), String> {
         let class_name = wide("KumoComputerOverlay");
         // SAFETY: plain module-handle query for this process.
@@ -1590,12 +2675,152 @@ mod win32 {
             hwnd
         };
 
+        // Orbit lights: same class, layered + click-transparent so
+        // they never steal input (the input lock lets hardware
+        // mouse events through only over the pill/×/approval
+        // rects).
+        let light_ex_style = ex_style | WS_EX_TRANSPARENT;
+        let create_light = |phase: f64| -> HWND {
+            let (x, y) =
+                super::lights::light_top_left(super::lights::perimeter_point(monitor, phase));
+            // SAFETY: created hidden like the buttons; shown later
+            // via SW_SHOWNOACTIVATE from the refresh path.
+            unsafe {
+                CreateWindowExW(
+                    light_ex_style,
+                    class_name.as_ptr(),
+                    pill_title.as_ptr(),
+                    WS_POPUP,
+                    x,
+                    y,
+                    LIGHT_SIZE,
+                    LIGHT_SIZE,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    module,
+                    std::ptr::null(),
+                )
+            }
+        };
+        let light0_hwnd = create_light(0.0);
+        if light0_hwnd.is_null() {
+            // SAFETY: last-error read after the failed create.
+            let err = unsafe { GetLastError() };
+            // SAFETY: our own windows; cleanup on the way out.
+            unsafe {
+                DestroyWindow(pill_hwnd);
+                DestroyWindow(close_hwnd);
+            }
+            return Err(format!("CreateWindowExW (light 0) failed: {err}"));
+        }
+        let light1_hwnd = create_light(0.5);
+        if light1_hwnd.is_null() {
+            // SAFETY: last-error read after the failed create.
+            let err = unsafe { GetLastError() };
+            // SAFETY: our own windows; cleanup on the way out.
+            unsafe {
+                DestroyWindow(pill_hwnd);
+                DestroyWindow(close_hwnd);
+                DestroyWindow(light0_hwnd);
+            }
+            return Err(format!("CreateWindowExW (light 1) failed: {err}"));
+        }
+
+        // Approval card: same ex-style as the pill (layered +
+        // topmost + no-activate + toolwindow), created hidden;
+        // the refresh path anchors it at the cursor on first show.
+        let approval_rect = card_rect_for_cursor(cursor_pos(), monitor);
+        let approval_hwnd = {
+            // SAFETY: created hidden like the pill; shown later via
+            // SW_SHOWNOACTIVATE from the refresh path.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    ex_style,
+                    class_name.as_ptr(),
+                    pill_title.as_ptr(),
+                    WS_POPUP,
+                    approval_rect.left,
+                    approval_rect.top,
+                    APPROVAL_WIDTH,
+                    APPROVAL_HEIGHT,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    module,
+                    std::ptr::null(),
+                )
+            };
+            if hwnd.is_null() {
+                // SAFETY: last-error read after the failed create.
+                let err = unsafe { GetLastError() };
+                // SAFETY: our own windows; cleanup on the way out.
+                unsafe {
+                    DestroyWindow(pill_hwnd);
+                    DestroyWindow(close_hwnd);
+                    DestroyWindow(light0_hwnd);
+                    DestroyWindow(light1_hwnd);
+                }
+                return Err(format!("CreateWindowExW (approval card) failed: {err}"));
+            }
+            hwnd
+        };
+
+        // Narration bubble: layered + click-transparent like the
+        // lights, so it can never take a click (and its rect stays
+        // out of the input lock's pass-list besides).
+        let bubble_rect = bubble_rect_for_cursor(cursor_pos(), monitor);
+        let bubble_hwnd = {
+            // SAFETY: created hidden like the lights; shown later
+            // via SW_SHOWNOACTIVATE from the refresh path.
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    light_ex_style,
+                    class_name.as_ptr(),
+                    pill_title.as_ptr(),
+                    WS_POPUP,
+                    bubble_rect.left,
+                    bubble_rect.top,
+                    BUBBLE_WIDTH,
+                    BUBBLE_HEIGHT,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    module,
+                    std::ptr::null(),
+                )
+            };
+            if hwnd.is_null() {
+                // SAFETY: last-error read after the failed create.
+                let err = unsafe { GetLastError() };
+                // SAFETY: our own windows; cleanup on the way out.
+                unsafe {
+                    DestroyWindow(pill_hwnd);
+                    DestroyWindow(close_hwnd);
+                    DestroyWindow(light0_hwnd);
+                    DestroyWindow(light1_hwnd);
+                    DestroyWindow(approval_hwnd);
+                }
+                return Err(format!("CreateWindowExW (narration bubble) failed: {err}"));
+            }
+            hwnd
+        };
+
         shared
             .pill_hwnd
             .store(pill_hwnd as usize, std::sync::atomic::Ordering::SeqCst);
         shared
             .close_hwnd
             .store(close_hwnd as usize, std::sync::atomic::Ordering::SeqCst);
+        shared
+            .light0_hwnd
+            .store(light0_hwnd as usize, std::sync::atomic::Ordering::SeqCst);
+        shared
+            .light1_hwnd
+            .store(light1_hwnd as usize, std::sync::atomic::Ordering::SeqCst);
+        shared
+            .approval_hwnd
+            .store(approval_hwnd as usize, std::sync::atomic::Ordering::SeqCst);
+        shared
+            .bubble_hwnd
+            .store(bubble_hwnd as usize, std::sync::atomic::Ordering::SeqCst);
 
         // SAFETY: SetWindowRgn takes ownership of each region.
         unsafe {
@@ -1606,6 +2831,20 @@ mod win32 {
             let close_region = CreateRoundRectRgn(0, 0, CLOSE_SIZE, CLOSE_SIZE, 18, 18);
             if !close_region.is_null() {
                 SetWindowRgn(close_hwnd, close_region, 1);
+            }
+            for light in [light0_hwnd, light1_hwnd] {
+                let light_region = CreateEllipticRgn(0, 0, LIGHT_SIZE, LIGHT_SIZE);
+                if !light_region.is_null() {
+                    SetWindowRgn(light, light_region, 1);
+                }
+            }
+            let approval_region = CreateRoundRectRgn(0, 0, APPROVAL_WIDTH, APPROVAL_HEIGHT, 24, 24);
+            if !approval_region.is_null() {
+                SetWindowRgn(approval_hwnd, approval_region, 1);
+            }
+            let bubble_region = CreateRoundRectRgn(0, 0, BUBBLE_WIDTH, BUBBLE_HEIGHT, 24, 24);
+            if !bubble_region.is_null() {
+                SetWindowRgn(bubble_hwnd, bubble_region, 1);
             }
         }
         Ok(())
@@ -1642,13 +2881,31 @@ mod win32 {
 
         let pill_raw = shared.pill_hwnd.load(std::sync::atomic::Ordering::SeqCst);
         let close_raw = shared.close_hwnd.load(std::sync::atomic::Ordering::SeqCst);
+        let light0_raw = shared.light0_hwnd.load(std::sync::atomic::Ordering::SeqCst);
+        let light1_raw = shared.light1_hwnd.load(std::sync::atomic::Ordering::SeqCst);
+        let approval_raw = shared
+            .approval_hwnd
+            .load(std::sync::atomic::Ordering::SeqCst);
+        let bubble_raw = shared.bubble_hwnd.load(std::sync::atomic::Ordering::SeqCst);
         apply_display_affinity(pill_raw as HWND);
         apply_display_affinity(close_raw as HWND);
+        apply_display_affinity(light0_raw as HWND);
+        apply_display_affinity(light1_raw as HWND);
+        apply_display_affinity(approval_raw as HWND);
+        apply_display_affinity(bubble_raw as HWND);
         // SAFETY: 1 s timer on our own pill window — a backstop that
         // re-runs the refresh (disable expiry, display changes) even
         // if a poll post is ever lost.
         unsafe {
             SetTimer(pill_raw as HWND, TIMER_ID, 1000, std::ptr::null());
+            // SAFETY: 33 ms orbit timer on the same pill window;
+            // its ticks only reposition the lights.
+            SetTimer(
+                pill_raw as HWND,
+                ORBIT_TIMER_ID,
+                super::lights::ORBIT_TICK_MS,
+                std::ptr::null(),
+            );
         }
 
         info!(
@@ -1662,7 +2919,11 @@ mod win32 {
             poll_loop(&poll_shared, move || post_poll(pill_raw));
         });
 
-        message_loop()
+        let result = message_loop();
+        // Every normal exit path already unhooks (refresh-exit,
+        // WM_DESTROY); this covers a message-loop error return.
+        super::lock::uninstall();
+        result
     }
 }
 
@@ -1766,6 +3027,35 @@ mod tests {
         assert_eq!(close.top, 50 + 12);
         assert_eq!(close.left, 2020 - 12 - 36);
         assert_eq!(close.bottom, 50 + 12 + 36);
+    }
+
+    #[test]
+    fn window_rect_at_cursor_flips_and_clamps_at_monitor_edges() {
+        let monitor = rect(0, 0, 1920, 1080);
+        // Sağ-alt köşe: cursor + offset taşar -> sola/üste çevirir.
+        let flipped = window_rect_at_cursor((1880, 1040), (18, 18), 340, 120, monitor);
+        assert_eq!(flipped.left, 1880 - 18 - 340);
+        assert_eq!(flipped.top, 1040 - 18 - 120);
+        assert_eq!(flipped.right, 1880 - 18);
+        assert_eq!(flipped.bottom, 1040 - 18);
+        // Ekran ortası: olduğu gibi cursor + offset.
+        let mid = window_rect_at_cursor((960, 540), (16, 16), 320, 110, monitor);
+        assert_eq!((mid.left, mid.top), (976, 556));
+        // Tam köşe: çevrilmiş hâl de sığmaz -> monitör içine clamp.
+        let corner = window_rect_at_cursor((1919, 1079), (18, 18), 340, 120, monitor);
+        assert!(corner.right <= monitor.right && corner.bottom <= monitor.bottom);
+        assert!(corner.left >= monitor.left && corner.top >= monitor.top);
+        assert_eq!(
+            (corner.right - corner.left, corner.bottom - corner.top),
+            (340, 120)
+        );
+        // Sol-üst köşe (negatif orijinli monitör): negatif koordinat
+        // clamp'i monitörün sol/üst kenarına yaslar.
+        let monitor = rect(-1920, -200, 0, 880);
+        let placed = window_rect_at_cursor((-1919, -199), (18, 18), 340, 120, monitor);
+        assert!(placed.left >= monitor.left && placed.top >= monitor.top);
+        assert_eq!(placed.left, -1920 + 1 + 18);
+        assert_eq!(placed.top, -200 + 1 + 18);
     }
 
     #[test]
@@ -2018,39 +3308,50 @@ mod tests {
     }
 
     #[test]
-    fn fetch_snapshot_parses_session_over_real_socket() {
+    fn fetch_overlay_state_parses_payload_over_real_socket() {
         let (base, rx, handle) = serve_once(
             "200 OK",
-            r#"{"bot_id":"bot_1","state":"bot_driving","holder":"bot"}"#,
+            r#"{"state":"approval_pending","holder":"bot","pending_approval":{"id":"apr_1","summary":"Tıkla","tool":"computer_click","deadline_unix_ms":1893456000000},"narration":{"text":"ilerliyor","at_unix_ms":1893455999000,"streaming":true}}"#,
         );
         let config = OverlayConfig {
             bot_id: "bot_1".to_string(),
             api_base: base,
         };
-        let fetched = fetch_snapshot(&config);
+        let fetched = fetch_overlay_state(&config);
         handle.join().unwrap();
         let request = rx.recv_timeout(Duration::from_secs(5)).unwrap();
         assert!(
-            request.starts_with("GET /api/bots/bot_1/computer HTTP/1.1"),
+            request.starts_with("GET /api/bots/bot_1/computer/overlay-state HTTP/1.1"),
             "request head: {request:?}"
         );
         assert_eq!(
             fetched,
             PollFetch::Snapshot {
-                state: StateKind::BotDriving,
+                state: StateKind::ApprovalPending,
                 holder: HolderKind::Bot,
+                pending_approval: Some(super::approval::PendingApproval {
+                    id: "apr_1".to_string(),
+                    summary: "Tıkla".to_string(),
+                    tool: "computer_click".to_string(),
+                    deadline_unix_ms: Some(1893456000000),
+                }),
+                narration: Some(super::bubble::Narration {
+                    text: "ilerliyor".to_string(),
+                    at_unix_ms: 1893455999000,
+                    streaming: true,
+                }),
             }
         );
     }
 
     #[test]
-    fn fetch_snapshot_404_is_not_live_and_500_is_transient() {
+    fn fetch_overlay_state_404_is_not_live_and_500_is_transient() {
         let (base, _rx, handle) = serve_once("404 Not Found", r#"{"error":"bot not found"}"#);
         let config = OverlayConfig {
             bot_id: "gone".to_string(),
             api_base: base,
         };
-        assert_eq!(fetch_snapshot(&config), PollFetch::NotLive);
+        assert_eq!(fetch_overlay_state(&config), PollFetch::NotLive);
         handle.join().unwrap();
 
         let (base, _rx, handle) = serve_once("500 Internal Server Error", "boom");
@@ -2058,10 +3359,113 @@ mod tests {
             bot_id: "bot_1".to_string(),
             api_base: base,
         };
-        match fetch_snapshot(&config) {
+        match fetch_overlay_state(&config) {
             PollFetch::Transient(msg) => assert!(msg.contains("500"), "{msg}"),
             other => panic!("expected Transient, got {other:?}"),
         }
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn parse_overlay_state_pending_and_narration_fixtures() {
+        // pending dolu + deadline sayı, narration dolu + streaming.
+        let body = r#"{"state":"bot_driving","holder":"bot","pending_approval":{"id":"apr_9","summary":"Onayla mı?","tool":"computer_type","deadline_unix_ms":123456789},"narration":{"text":"yazıyorum","at_unix_ms":123456000,"streaming":false}}"#;
+        let wire = parse_overlay_state(body);
+        assert_eq!(wire.state, StateKind::BotDriving);
+        assert_eq!(wire.holder, HolderKind::Bot);
+        assert_eq!(
+            wire.pending_approval,
+            Some(super::approval::PendingApproval {
+                id: "apr_9".to_string(),
+                summary: "Onayla mı?".to_string(),
+                tool: "computer_type".to_string(),
+                deadline_unix_ms: Some(123456789),
+            })
+        );
+        assert_eq!(
+            wire.narration,
+            Some(super::bubble::Narration {
+                text: "yazıyorum".to_string(),
+                at_unix_ms: 123456000,
+                streaming: false,
+            })
+        );
+
+        // pending var ama deadline null -> None; narration null.
+        let body = r#"{"state":"approval_pending","holder":null,"pending_approval":{"id":"apr_2","summary":"s","tool":"t","deadline_unix_ms":null},"narration":null}"#;
+        let wire = parse_overlay_state(body);
+        let pending = wire.pending_approval.expect("pending object present");
+        assert_eq!(pending.id, "apr_2");
+        assert_eq!(pending.deadline_unix_ms, None, "wire null -> no deadline");
+        assert_eq!(wire.narration, None);
+        assert_eq!(wire.holder, HolderKind::None);
+
+        // İkisi de null / alanlar yok.
+        let body = r#"{"state":"ready","holder":"user","pending_approval":null,"narration":null}"#;
+        let wire = parse_overlay_state(body);
+        assert_eq!(wire.pending_approval, None);
+        assert_eq!(wire.narration, None);
+        let absent = r#"{"state":"ready","holder":"user"}"#;
+        let wire = parse_overlay_state(absent);
+        assert_eq!(wire.pending_approval, None);
+        assert_eq!(wire.narration, None);
+    }
+
+    #[test]
+    fn parse_overlay_state_inner_objects_tolerate_braces_in_strings() {
+        // Summary/text içindeki } ve kaçışlı tırnak iç nesneyi
+        // erken bitirmemeli; alanlar iç nesne üzerinden okunur.
+        let body = r#"{"state":"approval_pending","holder":"bot","pending_approval":{"id":"a1","summary":"şu {x} \"tuş\"","tool":"computer_click","deadline_unix_ms":42},"narration":{"text":"bitti } tamam","at_unix_ms":7,"streaming":true}}"#;
+        let wire = parse_overlay_state(body);
+        let pending = wire.pending_approval.expect("pending parsed");
+        assert_eq!(pending.summary, "şu {x} \"tuş\"");
+        assert_eq!(pending.deadline_unix_ms, Some(42));
+        let narration = wire.narration.expect("narration parsed");
+        assert_eq!(narration.text, "bitti } tamam");
+        assert_eq!(narration.at_unix_ms, 7);
+        assert!(narration.streaming);
+    }
+
+    #[test]
+    fn decision_body_shape_and_wire() {
+        assert_eq!(
+            build_decision_body("apr_1", "allow"),
+            r#"{"approval_id":"apr_1","decision":"allow"}"#
+        );
+        assert_eq!(
+            build_decision_body("a\"b", "deny"),
+            r#"{"approval_id":"a\"b","decision":"deny"}"#
+        );
+    }
+
+    #[test]
+    fn post_decision_sends_expected_body_over_real_socket() {
+        let (base, rx, handle) = serve_once("200 OK", r#"{"decided":true}"#);
+        let config = OverlayConfig {
+            bot_id: "bot_1".to_string(),
+            api_base: base,
+        };
+        let status = post_decision(&config, "apr_1", "allow").unwrap();
+        handle.join().unwrap();
+        assert_eq!(status, 200);
+        let request = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            request.contains("POST /api/bots/bot_1/computer/overlay-decision HTTP/1.1"),
+            "{request:?}"
+        );
+        assert!(
+            request.contains(r#"{"approval_id":"apr_1","decision":"allow"}"#),
+            "{request:?}"
+        );
+
+        // 409 (zaten karar verilmiş) da status olarak döner — çağıran
+        // kartı yine de gizler.
+        let (base, _rx, handle) = serve_once("409 Conflict", r#"{"error":"already decided"}"#);
+        let config = OverlayConfig {
+            bot_id: "bot_1".to_string(),
+            api_base: base,
+        };
+        assert_eq!(post_decision(&config, "apr_1", "deny").unwrap(), 409);
         handle.join().unwrap();
     }
 
