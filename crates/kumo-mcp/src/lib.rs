@@ -4,6 +4,7 @@ pub mod browser_registration;
 mod client;
 pub mod computer_registration;
 mod manager;
+pub mod proxy;
 
 pub use client::{McpCallOutput, McpClient};
 pub use manager::{format_mcp_tool_name, is_computer_surface_server, McpManager, McpServerScope};

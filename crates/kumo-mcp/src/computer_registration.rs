@@ -10,8 +10,10 @@
 //! ADR-0002 intact: external processes are reached exclusively through
 //! stdio MCP. There is no pid file and no orphan-daemon concept left —
 //! see [`sweep_orphan_computer_daemons`]. The shim is registered **only**
-//! from an explicit start action (`ensure_computer_clone`): nothing here
-//! runs at boot, and no tool call ever lazily spawns a shim.
+//! from an explicit ensure action (`ensure_computer_clone`, or the
+//! resolve-then-register convenience [`ensure_computer_registered`]):
+//! an explicit `start`, a mode-switch warm-up, or a turn bootstrap —
+//! never at boot, and no tool call ever lazily spawns a shim.
 //!
 //! Readiness is measured through the shim with an allowed
 //! `get_screen_size` tool call — never `status`, whose exit 0 hides an
@@ -372,8 +374,13 @@ pub(crate) fn driver_version_accepted(version: (u64, u64, u64)) -> bool {
 
 /// Run `<binary> --version` once with a hard timeout; returns stdout text.
 fn probe_driver_version_string(path: &Path) -> Result<String, String> {
+    // SEC-FIX-B: the version probe is an MCP child spawn like any other —
+    // clear the daemon env and re-admit only the allowlist (no overlay:
+    // `--version` needs no config env, and no operator secret may leak).
     let mut child = std::process::Command::new(path)
         .arg("--version")
+        .env_clear()
+        .envs(sanitized_child_env(&BTreeMap::new()))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -475,6 +482,101 @@ pub fn resolve_driver(home: &Path) -> DriverResolution {
 /// `--permission-mode`/`--text-only` are deliberately not passed
 /// (Wave 2 standard tier; text-only would break frame capture).
 pub const DIRECT_SHIM_ARGS: [&str; 2] = ["mcp", "--direct"];
+
+/// Environment variables an MCP child may inherit from the daemon process
+/// (SEC-FIX-B, AUDIT-SEC madde 1). Every MCP/probe/proxy child spawn clears
+/// the inherited environment (`env_clear`) and re-admits only these keys
+/// from the parent, plus the caller-supplied overlay verbatim (see
+/// [`build_sanitized_child_env`]). Everything else in the daemon
+/// environment — operator API keys, `*_SECRET`/`*_TOKEN` values, the
+/// master key — never reaches a child; a server that legitimately needs
+/// an extra variable gets it through its config `env` (the sanctioned
+/// per-server channel), exactly like the ACP/Codex spawn allowlist.
+///
+/// Deliberately **excluded**: `HOME`/`USERPROFILE` (the computer driver's
+/// isolated home must win over the operator's real home — for driver
+/// children the triple arrives via the overlay, applied after the clear,
+/// never by inheritance), `APPDATA`/`LOCALAPPDATA`/`USERNAME`/`USER`
+/// (profile/identity paths a server can be handed explicitly via config
+/// when it truly needs them), and every `KUMO_*` daemon knob. Matching is
+/// case-insensitive (Windows env names are).
+pub(crate) const MCP_CHILD_ENV_ALLOWLIST: &[&str] = &[
+    // Executable lookup inside the child (helpers, `.cmd` shims).
+    "PATH",
+    // Windows bare-name extension resolution (`.EXE`/`.CMD`/…) by the child.
+    "PATHEXT",
+    // Windows system root + its drive half and legacy alias: the loader,
+    // CRT and cmd plumbing read these even for absolute-path binaries.
+    "SystemRoot",
+    "SystemDrive",
+    "WINDIR",
+    // cmd.exe location, required to run `.bat`/`.cmd` shims.
+    "ComSpec",
+    // `"Windows_NT"` marker scripts and runtimes branch on.
+    "OS",
+    // Default scratch directories.
+    "TEMP",
+    "TMP",
+    // Unix scratch directory (the `TEMP`/`TMP` equivalent on Linux CI).
+    "TMPDIR",
+    // Innocuous sizing/architecture hints runtimes branch on (no secret
+    // value); mirrors the ACP child allowlist's treatment of both.
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+];
+
+/// Whether a daemon environment variable may pass through to an MCP child
+/// (see [`MCP_CHILD_ENV_ALLOWLIST`]). Compared case-insensitively.
+pub(crate) fn is_mcp_child_env_allowlisted(key: &str) -> bool {
+    MCP_CHILD_ENV_ALLOWLIST
+        .iter()
+        .any(|allowed| allowed.eq_ignore_ascii_case(key))
+}
+
+/// Build a sanitized child environment: allowlisted parent variables
+/// first, then `overlay` verbatim. Overlay keys are never filtered — the
+/// config `env` is the operator-sanctioned per-server channel (it may
+/// legitimately carry that one server's own credential) — and always win
+/// on collisions, including case-variant collisions (`path` in the parent
+/// vs `PATH` in the overlay collapse to the overlay entry; Windows env
+/// names are case-insensitive). Pure over the parent pairs so tests never
+/// mutate the shared process environment.
+pub(crate) fn build_sanitized_child_env<I>(
+    parent_vars: I,
+    overlay: &BTreeMap<String, String>,
+) -> BTreeMap<String, String>
+where
+    I: IntoIterator<Item = (String, String)>,
+{
+    let mut env = BTreeMap::new();
+    for (key, value) in parent_vars {
+        if is_mcp_child_env_allowlisted(&key) {
+            env.insert(key, value);
+        }
+    }
+    for (key, value) in overlay {
+        env.retain(|existing, _| !existing.eq_ignore_ascii_case(key));
+        env.insert(key.clone(), value.clone());
+    }
+    env
+}
+
+/// [`build_sanitized_child_env`] over this process's real environment.
+/// Non-Unicode values are lossy — Windows environment values are UTF-16
+/// in practice, and every allowlisted key carries a short OS token or a
+/// path (the ACP spawn layer's documented tradeoff). Callers must apply
+/// the result **after** `env_clear()` so nothing unfiltered survives.
+pub(crate) fn sanitized_child_env(overlay: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    build_sanitized_child_env(
+        std::env::vars_os().map(|(key, value)| {
+            (
+                key.to_string_lossy().into_owned(),
+                value.to_string_lossy().into_owned(),
+            )
+        }),
+        overlay,
+    )
+}
 
 /// Apply the isolated-home env triple to one shim child command. The
 /// triple goes **only** to the shim child now (there is no daemon child):
@@ -690,7 +792,13 @@ async fn probe_direct_shim_with_timeout(
     }
     let exchange = async {
         let mut cmd = Command::new(driver_path);
+        // SEC-FIX-B: cleared, allowlisted environment (no overlay here);
+        // the isolated-home triple below is applied *after* the clear via
+        // `apply_driver_home_env`, so it survives as explicit `.env()`
+        // entries while no daemon variable is inherited.
         cmd.args(DIRECT_SHIM_ARGS)
+            .env_clear()
+            .envs(sanitized_child_env(&BTreeMap::new()))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -995,6 +1103,49 @@ pub(crate) async fn ensure_computer_clone_with_config(
     }
 
     ComputerCloneOutcome::Registered { server_id }
+}
+
+/// Resolve the driver under `home`, then ensure the bot's clone is
+/// registered; returns the clone server id. This is the lowest callable
+/// ensure point in the crate graph: `kumo-external` (and `kumod`) depend
+/// on `kumo-mcp`, so an ACP/turn-bootstrap slice can call it directly
+/// without depending on `kumo-server`.
+///
+/// Scope limit (deliberate): registration only. The bot-profile allowlist
+/// write (`computer.mcp_servers`) needs the `BotManager`, which lives in
+/// the `kumo-server` layer above this crate — the server-side
+/// `ensure_computer_registered` composes this registration with
+/// [`resolve_driver`]'s verdict and that allowlist write. Callers at
+/// this level must allowlist the returned id themselves (or go through
+/// the server layer).
+///
+/// Idempotent: a healthy `Connected` clone whose surface still clears
+/// the core audit comes back as the same id
+/// ([`ComputerCloneOutcome::AlreadyRegistered`]) without a respawn.
+/// Fail-closed: an unavailable driver (missing/out-of-range version) or
+/// a refused registration audits as `Err` and registers/allowlist
+/// nothing — the error string is the resolver/registration detail.
+pub async fn ensure_computer_registered(
+    mcp: &McpManager,
+    bot_id: &str,
+    home: &Path,
+) -> Result<String, String> {
+    let resolution = resolve_driver(home);
+    if let Some(reason) = resolution.reason {
+        return Err(resolution
+            .detail
+            .unwrap_or_else(|| format!("driver unavailable: {}", reason.slug())));
+    }
+    let Some(driver_path) = resolution.path else {
+        return Err(resolution
+            .detail
+            .unwrap_or_else(|| "driver unavailable: missing_binary".to_string()));
+    };
+    match ensure_computer_clone(mcp, bot_id, home, &driver_path).await {
+        ComputerCloneOutcome::Registered { server_id }
+        | ComputerCloneOutcome::AlreadyRegistered { server_id } => Ok(server_id),
+        ComputerCloneOutcome::NotReady { detail } => Err(detail),
+    }
 }
 
 /// Remove the bot's computer clone. In direct mode this *is* the whole
@@ -1456,6 +1607,85 @@ mod tests {
     }
 
     #[test]
+    fn sanitized_child_env_blocks_operator_secrets_keeps_allowlist_and_config() {
+        // SEC-FIX-B: the daemon environment must not leak into a child.
+        // Parent pairs are injected (pure builder) — no process-env
+        // mutation, so this cannot race parallel tests.
+        let parent: Vec<(String, String)> = [
+            ("SENTINEL_SECRET", "do-not-leak"),
+            ("SOME_API_KEY", "sk-operator"),
+            ("KUMO_MASTER_KEY", "master"),
+            ("HOME", r"C:\Users\operator"),
+            ("APPDATA", r"C:\Users\operator\AppData\Roaming"),
+            ("path", "parent-path"), // lowercase on purpose: matching is case-insensitive
+            ("SystemRoot", r"C:\Windows"),
+            ("TEMP", r"C:\Temp"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let overlay: BTreeMap<String, String> = [
+            // Config env is the sanctioned per-server channel: the isolated
+            // HOME triple (and even a server-scoped credential) passes
+            // verbatim and wins over the parent's values.
+            ("HOME", r"C:\home\computer\bot\cua-driver-home"),
+            ("USERPROFILE", r"C:\home\computer\bot\cua-driver-home"),
+            (
+                "CUA_DRIVER_RS_HOME",
+                r"C:\home\computer\bot\cua-driver-home",
+            ),
+            ("SERVER_API_KEY", "server-only"),
+            ("PATH", "config-path"),
+        ]
+        .iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+
+        let built = build_sanitized_child_env(parent, &overlay);
+
+        // Operator secrets and non-allowlisted daemon vars are gone.
+        for leaked in [
+            "SENTINEL_SECRET",
+            "SOME_API_KEY",
+            "KUMO_MASTER_KEY",
+            "APPDATA",
+        ] {
+            assert!(
+                !built.contains_key(leaked),
+                "daemon variable {leaked} must not reach the child"
+            );
+        }
+        assert!(
+            !built.values().any(|v| v == "do-not-leak"),
+            "the sentinel value must not survive anywhere: {built:?}"
+        );
+        // Allowlisted parent vars pass through.
+        assert_eq!(built["SystemRoot"], r"C:\Windows");
+        assert_eq!(built["TEMP"], r"C:\Temp");
+        // Config overlay wins — including over the case-variant parent
+        // `path`, with exactly one PATH-ish key left.
+        assert_eq!(built["PATH"], "config-path");
+        assert_eq!(
+            built
+                .keys()
+                .filter(|k| k.eq_ignore_ascii_case("PATH"))
+                .count(),
+            1,
+            "overlay must collapse the case-variant parent PATH: {built:?}"
+        );
+        // The blocked parent HOME is replaced by the overlay's isolated
+        // home (the driver triple arrives via config, not inheritance).
+        assert_eq!(built["HOME"], r"C:\home\computer\bot\cua-driver-home");
+        assert_eq!(
+            built["CUA_DRIVER_RS_HOME"],
+            r"C:\home\computer\bot\cua-driver-home"
+        );
+        // A credential that is *explicitly* in this server's config env is
+        // the sanctioned channel and passes (unlike the daemon's own).
+        assert_eq!(built["SERVER_API_KEY"], "server-only");
+    }
+
+    #[test]
     fn driver_version_floor_fails_closed() {
         assert_eq!(parse_driver_version("cua-driver 0.73.7"), Some((0, 73, 7)));
         assert!(!driver_version_accepted((0, 73, 6)));
@@ -1901,6 +2131,47 @@ if (process.env.KUMO_MOCK_DIE_AFTER_LIST === "1") {
             "the refused re-audit leaves nothing registered"
         );
         mcp.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn ensure_registered_without_a_driver_errors_and_registers_nothing() {
+        // The resolve step fails closed before any registration: the env
+        // override is authoritative, so a bogus absolute path can never
+        // silently fall through to some other install. (No other test in
+        // this binary resolves the live driver — the field tests below
+        // are ignored — so the process-wide override cannot race them.)
+        struct DriverBinGuard(Option<std::ffi::OsString>);
+        impl DriverBinGuard {
+            fn set_to(path: &std::path::Path) -> Self {
+                let prior = std::env::var_os(COMPUTER_DRIVER_BIN_ENV);
+                std::env::set_var(COMPUTER_DRIVER_BIN_ENV, path.as_os_str());
+                Self(prior)
+            }
+        }
+        impl Drop for DriverBinGuard {
+            fn drop(&mut self) {
+                match &self.0 {
+                    Some(value) => std::env::set_var(COMPUTER_DRIVER_BIN_ENV, value),
+                    None => std::env::remove_var(COMPUTER_DRIVER_BIN_ENV),
+                }
+            }
+        }
+
+        let mcp = McpManager::with_timeout(Duration::from_secs(5));
+        let bot_id = "bot_ensure_missing";
+        let home = temp_home("ensure_missing");
+        let _guard = DriverBinGuard::set_to(&home.join("no-such-cua-driver.exe"));
+
+        let err = ensure_computer_registered(&mcp, bot_id, &home)
+            .await
+            .expect_err("a missing driver must refuse registration");
+        assert!(err.contains("not found"), "{err}");
+        assert!(
+            mcp.get_server(&computer_server_id(bot_id)).await.is_none(),
+            "fail-closed: nothing registered without a driver"
+        );
+        mcp.shutdown_all().await;
+        let _ = std::fs::remove_dir_all(&home);
     }
 
     /// Field test (ignored in CI): the real pinned driver's `tools/list`
