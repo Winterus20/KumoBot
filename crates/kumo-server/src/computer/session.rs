@@ -492,6 +492,25 @@ pub struct ComputerSessionManager {
     /// (C4's UWP gate reads the kind from there). Wired once at bootstrap
     /// via [`Self::set_shared_control`]; absent in tests/embeddings.
     shared_control: Arc<StdMutex<Option<Arc<kumo_agent::computer_gate::SharedComputerControl>>>>,
+    /// Live computer-overlay child processes by bot id (`kumod
+    /// computer-overlay`): spawned at real session start, killed by
+    /// the single central site in `stop` right after `stop_clone`.
+    /// The overlay also self-exits when its poll sees the session go
+    /// away, so a missed kill can never leave a permanent orphan.
+    overlay_processes: Arc<StdMutex<HashMap<String, std::process::Child>>>,
+    /// Loopback API base handed to overlay children (`--api-base`).
+    /// Wired once by kumod bootstrap; `None` in tests/embeddings,
+    /// where overlay spawn is a no-op (today's behavior).
+    overlay_api_base: Arc<StdMutex<Option<String>>>,
+}
+
+/// Whether `exe` is the real `kumod` binary (the only process the
+/// overlay spawn may re-exec with `computer-overlay` arguments).
+/// Prevents spawning a test harness or an embedding binary that
+/// happens to host this manager: an unrecognized executable simply
+/// gets no overlay, which is exactly today's behavior.
+fn overlay_exe_is_kumod(exe: &Path) -> bool {
+    exe.file_stem().and_then(|stem| stem.to_str()) == Some("kumod")
 }
 
 impl ComputerSessionManager {
@@ -500,6 +519,8 @@ impl ComputerSessionManager {
             sessions: Arc::new(StdMutex::new(HashMap::new())),
             control,
             shared_control: Arc::new(StdMutex::new(None)),
+            overlay_processes: Arc::new(StdMutex::new(HashMap::new())),
+            overlay_api_base: Arc::new(StdMutex::new(None)),
         }
     }
 
@@ -514,6 +535,133 @@ impl ComputerSessionManager {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         *guard = Some(shared);
+    }
+
+    /// Wire the loopback API base handed to overlay children
+    /// (`--api-base`). Called once by kumod bootstrap from the daemon
+    /// bind opts; absent in tests/embeddings (spawn is then a no-op).
+    pub fn set_overlay_api_base(&self, api_base: String) {
+        let mut guard = self
+            .overlay_api_base
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = Some(api_base);
+    }
+
+    /// Spawn the per-bot overlay child (`kumod computer-overlay
+    /// --bot-id <id> --api-base <url>`) unless one is already running
+    /// for this bot. Best-effort by contract: every failure is a WARN
+    /// and the session carries on without an overlay (today's
+    /// behavior). Windows-only — the overlay entry point errors on
+    /// other platforms, so spawning there would only spin processes.
+    fn spawn_overlay(&self, bot_id: &str) {
+        #[cfg(not(windows))]
+        {
+            let _ = bot_id;
+        }
+        #[cfg(windows)]
+        {
+            let api_base = {
+                let guard = self
+                    .overlay_api_base
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.clone()
+            };
+            let Some(api_base) = api_base else {
+                return;
+            };
+            let exe = match std::env::current_exe() {
+                Ok(exe) => exe,
+                Err(err) => {
+                    warn!(bot_id = %bot_id, error = %err, "could not resolve current exe for computer overlay spawn");
+                    return;
+                }
+            };
+            if !overlay_exe_is_kumod(&exe) {
+                warn!(
+                    bot_id = %bot_id,
+                    exe = %exe.display(),
+                    "skipping computer overlay spawn: executable is not kumod"
+                );
+                return;
+            }
+            // Hold the map lock across check + spawn + insert so two
+            // racing starts (explicit start vs auto-activate) cannot
+            // both pass the alive-check and double-spawn windows.
+            // The spawn itself is a fast fork/exec; no await runs here.
+            let mut guard = self
+                .overlay_processes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let still_running = match guard.get_mut(bot_id) {
+                Some(child) => matches!(child.try_wait(), Ok(None)),
+                None => false,
+            };
+            if still_running {
+                return;
+            }
+            guard.remove(bot_id);
+            match std::process::Command::new(&exe)
+                .arg("computer-overlay")
+                .arg("--bot-id")
+                .arg(bot_id)
+                .arg("--api-base")
+                .arg(&api_base)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+            {
+                Ok(child) => {
+                    info!(
+                        bot_id = %bot_id,
+                        pid = child.id(),
+                        "spawned computer overlay process"
+                    );
+                    guard.insert(bot_id.to_string(), child);
+                }
+                Err(err) => {
+                    warn!(
+                        bot_id = %bot_id,
+                        error = %err,
+                        "failed to spawn computer overlay; continuing without it"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Kill (and reap) one bot's overlay child, if any. Called from
+    /// the single central site in `stop` right after `stop_clone` —
+    /// which every teardown path (explicit stop, mode-off PATCH,
+    /// bot delete/archive via `teardown_computer_session`) funnels
+    /// through — with the overlay's self-exit poll as the backup for
+    /// paths that never reach `stop` (turn stand-down to `Off`,
+    /// daemon-side session resets).
+    fn kill_overlay(&self, bot_id: &str) {
+        let mut child = {
+            let mut guard = self
+                .overlay_processes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.remove(bot_id)
+        };
+        if let Some(child) = child.as_mut() {
+            match child.try_wait() {
+                Ok(Some(_)) => {}
+                _ => {
+                    if let Err(err) = child.kill() {
+                        warn!(
+                            bot_id = %bot_id,
+                            error = %err,
+                            "failed to kill computer overlay process"
+                        );
+                    }
+                    let _ = child.wait();
+                }
+            }
+            info!(bot_id = %bot_id, "stopped computer overlay process");
+        }
     }
 
     fn notify_target_kind(&self, bot_id: &str, kind: ComputerAppKind) {
@@ -1045,6 +1193,10 @@ impl ComputerSessionManager {
             if transitioned {
                 emit_session_changed(deps, &dto).await;
             }
+            // Real (warm) session start: the overlay panel belongs on
+            // screen. Spawn is deduped + best-effort (no-op without a
+            // wired api-base / non-kumod exe / non-Windows).
+            self.spawn_overlay(bot_id);
             return Ok(dto);
         }
         self.start(deps, bot_id, mode, home).await
@@ -1169,6 +1321,11 @@ impl ComputerSessionManager {
                     deps.agent.is_turn_active(bot_id),
                     Instant::now(),
                 );
+                drop(inner);
+                // Idempotent start of an already-live session is still
+                // a real start for overlay purposes (it may be the
+                // first start since the overlay exited / never ran).
+                self.spawn_overlay(bot_id);
                 return Ok(dto);
             }
             // A `stop` is tearing the old clone down outside the lock:
@@ -1288,6 +1445,11 @@ impl ComputerSessionManager {
         };
         self.note_driver_ok(bot_id);
         emit_session_changed(deps, &dto).await;
+        // Phase C committed `Ready` (the cancelled-start arm above
+        // returns earlier): this is the real session start, so the
+        // overlay panel spawns here. Best-effort — a spawn failure
+        // only warns and the session runs overlay-less as before.
+        self.spawn_overlay(bot_id);
         Ok(dto)
     }
 
@@ -1569,6 +1731,16 @@ impl ComputerSessionManager {
         // `stopping` (set above) keeps a concurrent `start` polling
         // instead of re-registering into the middle of the removal.
         driver::stop_clone(deps.mcp, bot_id).await;
+
+        // Computer overlay: the ONE central kill site. Every teardown
+        // funnels through this `stop` — explicit POST stop, mode-off /
+        // Browser PATCH and bot delete/archive via
+        // `teardown_computer_session` (`for_mode_off = true`) — and
+        // this point sits before BOTH return paths below (the inline
+        // `!had_clone` settle and Phase 3), so no path can skip it.
+        // Paths that never reach `stop` (turn stand-down to `Off`,
+        // boot sweep) are covered by the overlay's self-exit poll.
+        self.kill_overlay(bot_id);
 
         // SEC-D (V-SECD minor #3): stop returns the holder to `Bot`
         // (`control.stop` in phase 1), so clear the relay takeover flag
@@ -3282,5 +3454,36 @@ mod tests {
         drop(manager);
         drop(fixture);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn overlay_exe_guard_only_accepts_kumod_binary() {
+        assert!(overlay_exe_is_kumod(Path::new(r"C:\opt\kumod\kumod.exe")));
+        assert!(overlay_exe_is_kumod(Path::new("kumod")));
+        assert!(overlay_exe_is_kumod(Path::new("/usr/local/bin/kumod")));
+        // Test harnesses / embeddings must never be re-exec'd with
+        // overlay arguments.
+        assert!(!overlay_exe_is_kumod(Path::new("e2e_scenarios-abc123")));
+        assert!(!overlay_exe_is_kumod(Path::new("kumod-test.exe")));
+        assert!(!overlay_exe_is_kumod(Path::new("other.exe")));
+    }
+
+    #[test]
+    fn overlay_spawn_is_noop_without_api_base_and_kill_is_safe() {
+        // No api-base wired (tests/embeddings): spawn must not launch
+        // anything, and killing a bot with no overlay is a no-op.
+        let manager = ComputerSessionManager::new(None);
+        manager.spawn_overlay("bot_1");
+        let processes = manager
+            .overlay_processes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(
+            processes.is_empty(),
+            "nothing may spawn without an api-base"
+        );
+        drop(processes);
+        manager.kill_overlay("bot_1");
+        manager.kill_overlay("bot_never_seen");
     }
 }

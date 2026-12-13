@@ -107,6 +107,11 @@ enum KumodCommand {
     /// bot's `cua-driver mcp --direct` child, and filter/gate its tools.
     /// stdout is the protocol channel — tracing goes to stderr here.
     ComputerProxy(ComputerProxyArgs),
+    /// System-wide takeover overlay: two no-activate topmost windows
+    /// (Devral/Ajana-geri-ver pill + ×) for one bot's live computer
+    /// session. Spawned by the daemon when a session starts; exits on
+    /// its own when the session ends.
+    ComputerOverlay(ComputerOverlayArgs),
 }
 
 /// Arguments of the `computer-proxy` relay subcommand (values are baked
@@ -128,25 +133,64 @@ struct ComputerProxyArgs {
     driver: Option<PathBuf>,
 }
 
+/// Arguments of the `computer-overlay` subcommand (values are baked
+/// into the child process the session manager spawns at session start).
+#[derive(Debug, clap::Args)]
+struct ComputerOverlayArgs {
+    /// Bot whose live computer session the overlay controls.
+    #[arg(long)]
+    bot_id: String,
+
+    /// Daemon API base the overlay polls/posts against
+    /// (e.g. `http://127.0.0.1:8787`).
+    #[arg(long, value_name = "URL")]
+    api_base: String,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = KumodArgs::parse();
 
     // Relay mode first: stdout belongs to the MCP protocol, so the
     // subscriber must write to stderr (the daemon default is stdout).
-    if let Some(KumodCommand::ComputerProxy(proxy)) = args.command {
-        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-        tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_writer(std::io::stderr)
-            .init();
-        return kumo_mcp::proxy::run_computer_proxy_stdio(
-            &proxy.bot_id,
-            &proxy.home,
-            proxy.driver.as_deref(),
-        )
-        .await
-        .map_err(|err| anyhow::anyhow!("{err}"));
+    match args.command {
+        Some(KumodCommand::ComputerProxy(proxy)) => {
+            let filter =
+                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+            tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_writer(std::io::stderr)
+                .init();
+            return kumo_mcp::proxy::run_computer_proxy_stdio(
+                &proxy.bot_id,
+                &proxy.home,
+                proxy.driver.as_deref(),
+            )
+            .await
+            .map_err(|err| anyhow::anyhow!("{err}"));
+        }
+        Some(KumodCommand::ComputerOverlay(overlay)) => {
+            // The overlay runs a blocking Win32 message loop on its
+            // own thread (spawn_blocking); the async entry point only
+            // awaits it, so the runtime never blocks a worker on GUI
+            // work. Logging goes to stderr like the proxy mode.
+            let filter =
+                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+            tracing_subscriber::fmt()
+                .with_env_filter(filter)
+                .with_writer(std::io::stderr)
+                .init();
+            let result = tokio::task::spawn_blocking(move || {
+                kumod::run_computer_overlay(overlay.bot_id, overlay.api_base)
+            })
+            .await;
+            return match result {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(err)) => Err(anyhow::anyhow!("{err}")),
+                Err(err) => Err(anyhow::anyhow!("computer overlay task failed: {err}")),
+            };
+        }
+        None => {}
     }
 
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
@@ -328,6 +372,26 @@ mod tests {
                 assert!(proxy.driver.is_none(), "driver resolves under home");
             }
             other => panic!("expected computer-proxy subcommand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn computer_overlay_subcommand_parses() {
+        let overlay = KumodArgs::try_parse_from([
+            "kumod",
+            "computer-overlay",
+            "--bot-id",
+            "bot_1234567890abcdef",
+            "--api-base",
+            "http://127.0.0.1:8787",
+        ])
+        .unwrap();
+        match overlay.command {
+            Some(KumodCommand::ComputerOverlay(args)) => {
+                assert_eq!(args.bot_id, "bot_1234567890abcdef");
+                assert_eq!(args.api_base, "http://127.0.0.1:8787");
+            }
+            other => panic!("expected computer-overlay subcommand, got {other:?}"),
         }
     }
 

@@ -81,6 +81,24 @@ impl kumo_agent::ComputerSessionLifecycle for ServerComputerLifecycle {
         })
     }
 }
+/// Loopback API base (`http://host:port`) handed to the spawned
+/// computer-overlay process. An unspecified bind host (`0.0.0.0` /
+/// `::`) normalizes to `127.0.0.1` — the overlay runs on this machine
+/// even when the daemon binds every interface — and a bare IPv6
+/// literal gets brackets so the authority parses.
+fn overlay_api_base(opts: &DaemonOptions) -> String {
+    let host = match opts.host.as_str() {
+        "0.0.0.0" | "::" | "[::]" => "127.0.0.1".to_string(),
+        host => host.to_string(),
+    };
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host
+    };
+    format!("http://{host}:{}", opts.port)
+}
+
 /// Initialize SQLite, Vault, ApprovalGate, PluginManager, MemoryEngine, BotManager, McpManager,
 /// and AgentLoop without binding a TCP listener yet.
 pub async fn bootstrap_state(
@@ -231,6 +249,12 @@ pub async fn bootstrap_state(
         computer_control.clone(),
     ));
     computer_sessions.set_shared_control(Arc::clone(&shared_computer_control));
+    // The overlay child process polls/posts over HTTP, so the manager
+    // needs the daemon's loopback base at session-start spawn time.
+    // Built from the bind host/port opts (the listener binds these
+    // same values in `start_daemon`); unspecified binds normalize to
+    // loopback because the overlay always runs on this machine.
+    computer_sessions.set_overlay_api_base(overlay_api_base(opts));
     agent_loop.set_computer_control(shared_computer_control);
     {
         let cc_for_mcp = Arc::clone(&computer_control);
@@ -390,5 +414,22 @@ mod tests {
 
         daemon.shutdown().await.expect("graceful shutdown");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn overlay_api_base_normalizes_unspecified_binds_to_loopback() {
+        let base = |host: &str, port: u16| {
+            overlay_api_base(&DaemonOptions {
+                host: host.to_string(),
+                port,
+                ..DaemonOptions::default()
+            })
+        };
+        assert_eq!(base("127.0.0.1", 8787), "http://127.0.0.1:8787");
+        assert_eq!(base("0.0.0.0", 8787), "http://127.0.0.1:8787");
+        assert_eq!(base("::", 8787), "http://127.0.0.1:8787");
+        assert_eq!(base("::1", 8787), "http://[::1]:8787");
+        assert_eq!(base("[::1]", 8787), "http://[::1]:8787");
+        assert_eq!(base("localhost", 9000), "http://localhost:9000");
     }
 }
