@@ -527,6 +527,278 @@ async fn batch_actions_enforces_allowlist_sensitive_form_takeover_and_observe() 
     assert_eq!(takeover_driver.calls().len(), 1);
 }
 
+/// `batch_actions` with `observe_after` ends with ONE observe read — the
+/// batch's own post-state walk — which is screenshot-free by default and
+/// marked `observed: true` so the dispatch gate can consume it instead of
+/// taking a second walk.
+#[tokio::test]
+async fn batch_observe_after_is_one_screenshot_free_walk_and_marks_observed() {
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![
+        Ok(edge_window_state_payload(1797123428894416, "s00000001")),
+        Ok(json!({ "content": [{ "type": "text", "text": "clicked" }], "isError": false })),
+        Ok(edge_window_state_payload(1797123428895555, "s00000002")),
+    ]);
+    let _ = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "get_window_state",
+        json!({ "pid": 7700, "window_id": 132144 }),
+        true,
+    )
+    .await
+    .unwrap();
+    let res = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "batch_actions",
+        json!({
+            "pid": 7700,
+            "window_id": 132144,
+            "delay_ms": 0,
+            "observe_after": true,
+            "steps": [{ "tool": "click", "args": { "element_token": "s00000001:99" } }]
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["isError"], false);
+    assert_eq!(res["structuredContent"]["executed"], 1);
+    assert_eq!(
+        res["structuredContent"]["observed"], true,
+        "the gate consumes this read instead of walking again: {res}"
+    );
+    let calls = driver.calls();
+    assert_eq!(calls.len(), 3, "seed + click + one observe read: {calls:?}");
+    assert_eq!(calls[2].0, "get_window_state");
+    assert_eq!(
+        calls[2].1["include_screenshot"], false,
+        "re-read default is screenshot-free: {:?}",
+        calls[2].1
+    );
+    assert!(
+        calls[2].1.get("max_image_dimension").is_none(),
+        "no screenshot was asked for, so no downscale bound either: {:?}",
+        calls[2].1
+    );
+    // The whole batch costs exactly one tree walk (its observe read).
+    assert_eq!(
+        state.last_read_cost(),
+        ReadCostStats {
+            full_tree_reads: 1,
+            light_polls: 0,
+        }
+    );
+}
+
+/// A batch that did not ask for an observation carries no `observed`
+/// marker and no revision: the gate then takes its own single post-read.
+#[tokio::test]
+async fn batch_without_observe_after_marks_nothing_observed() {
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![
+        Ok(edge_window_state_payload(1797123428894416, "s00000001")),
+        Ok(json!({ "content": [{ "type": "text", "text": "clicked" }], "isError": false })),
+    ]);
+    let _ = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "get_window_state",
+        json!({ "pid": 7700, "window_id": 132144 }),
+        true,
+    )
+    .await
+    .unwrap();
+    let res = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "batch_actions",
+        json!({
+            "pid": 7700,
+            "window_id": 132144,
+            "delay_ms": 0,
+            "steps": [{ "tool": "click", "args": { "element_token": "s00000001:99" } }]
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["isError"], false);
+    assert!(res["structuredContent"].get("observed").is_none(), "{res}");
+    assert!(res["structuredContent"].get("observation").is_none(), "{res}");
+    // No observe read happened: the batch itself walks nothing.
+    assert_eq!(state.last_read_cost().full_tree_reads, 0);
+}
+
+/// `observe_screenshot: true` still asks for a frame, pre-downscaled to the
+/// 1280x720 class; the batch's own bounds win over that default.
+#[tokio::test]
+async fn batch_observe_screenshot_is_pre_downscaled() {
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![
+        Ok(edge_window_state_payload(1797123428894416, "s00000001")),
+        Ok(json!({ "content": [{ "type": "text", "text": "clicked" }], "isError": false })),
+        Ok(edge_window_state_payload(1797123428895555, "s00000002")),
+    ]);
+    let _ = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "get_window_state",
+        json!({ "pid": 7700, "window_id": 132144 }),
+        true,
+    )
+    .await
+    .unwrap();
+    let res = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "batch_actions",
+        json!({
+            "pid": 7700,
+            "window_id": 132144,
+            "delay_ms": 0,
+            "observe_after": true,
+            "observe_screenshot": true,
+            "steps": [{ "tool": "click", "args": { "element_token": "s00000001:99" } }]
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["isError"], false);
+    let calls = driver.calls();
+    let observe = &calls[2].1;
+    assert_eq!(observe["include_screenshot"], true);
+    assert_eq!(
+        observe["max_image_dimension"], 1280,
+        "the 1280x720 class is the re-read default: {observe}"
+    );
+    assert!(
+        observe.get("max_width").is_none() && observe.get("max_height").is_none(),
+        "KumoBot keys never reach the driver: {observe}"
+    );
+    // The default box is the 1280x720 class (checked on the observe args
+    // builder itself, so the batch input and the forwarded read can never
+    // drift apart).
+    let default_observe = super::actions::observe_read_args(
+        &json!({ "observe_screenshot": true }),
+        7700,
+        132144,
+    );
+    assert_eq!(default_observe["max_width"], SCREENSHOT_WIDTH);
+    assert_eq!(default_observe["max_height"], SCREENSHOT_HEIGHT);
+
+    // The batch's own bound wins over the default box.
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![
+        Ok(edge_window_state_payload(1797123428894416, "s00000003")),
+        Ok(json!({ "content": [{ "type": "text", "text": "clicked" }], "isError": false })),
+        Ok(edge_window_state_payload(1797123428895555, "s00000004")),
+    ]);
+    let _ = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "get_window_state",
+        json!({ "pid": 7700, "window_id": 132144 }),
+        true,
+    )
+    .await
+    .unwrap();
+    let _ = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "batch_actions",
+        json!({
+            "pid": 7700,
+            "window_id": 132144,
+            "delay_ms": 0,
+            "observe_after": true,
+            "observe_screenshot": true,
+            "observe_max_width": 800,
+            "observe_max_height": 600,
+            "steps": [{ "tool": "click", "args": { "element_token": "s00000003:99" } }]
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    let calls = driver.calls();
+    assert_eq!(
+        calls[2].1["max_image_dimension"], 800,
+        "the batch's own box long edge wins: {:?}",
+        calls[2].1
+    );
+}
+
+/// The KumoBot pre-downscale box (`max_width`/`max_height`) collapses into
+/// the driver's single long-edge bound, the KumoBot keys never reach the
+/// driver, a caller-supplied driver bound is never overwritten, and an
+/// out-of-range box is clamped instead of trusted.
+#[tokio::test]
+async fn get_window_state_translates_pre_downscale_box_to_long_edge_bound() {
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![
+        Ok(edge_window_state_payload(1797123428894416, "s1")),
+        Ok(edge_window_state_payload(1797123428894416, "s2")),
+        Ok(edge_window_state_payload(1797123428894416, "s3")),
+    ]);
+    let _ = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "get_window_state",
+        json!({
+            "pid": 7700, "window_id": 132144, "include_screenshot": true,
+            "max_width": 1280, "max_height": 720
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    let _ = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "get_window_state",
+        json!({
+            "pid": 7700, "window_id": 132144, "include_screenshot": true,
+            "max_width": 900, "max_height": 600, "max_image_dimension": 400
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+    let _ = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "get_window_state",
+        json!({ "pid": 7700, "window_id": 132144, "max_width": 99999 }),
+        true,
+    )
+    .await
+    .unwrap();
+    let calls = driver.calls();
+    assert_eq!(
+        calls[0].1["max_image_dimension"], 1280,
+        "1280x720 collapses to the 1280 long edge: {:?}",
+        calls[0].1
+    );
+    assert!(
+        calls[0].1.get("max_width").is_none() && calls[0].1.get("max_height").is_none(),
+        "KumoBot keys are stripped before forwarding: {:?}",
+        calls[0].1
+    );
+    assert_eq!(
+        calls[1].1["max_image_dimension"], 400,
+        "the driver's own bound is never overwritten: {:?}",
+        calls[1].1
+    );
+    assert_eq!(
+        calls[2].1["max_image_dimension"], MAX_SCREENSHOT_LONG_EDGE,
+        "an absurd box is clamped: {:?}",
+        calls[2].1
+    );
+}
+
 #[test]
 fn augment_tools_list_adds_batch_actions_and_new_parameters() {
     let mut resp = json!({

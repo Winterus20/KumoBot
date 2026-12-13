@@ -73,6 +73,12 @@ const STOPPED_REFUSAL: &str = "Oturum durduruldu; eylem çalıştırılmadı";
 /// Post-okuma bütçesi (§6.2 step 3): tek okuma, 3 sn.
 const POST_READ_TIMEOUT: Duration = Duration::from_secs(3);
 
+/// Post-read frame pre-downscale box (1280x720 class). The frame only feeds
+/// the Unverified fallback, so a full-size capture would be pure cost; the
+/// middleware collapses the box to the driver's single long-edge bound.
+const SCREENSHOT_WIDTH: u64 = 1280;
+const SCREENSHOT_HEIGHT: u64 = 720;
+
 /// Who currently drives the computer surface (mirrors proto
 /// `ComputerControlHolder`, C2 slice).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -661,6 +667,40 @@ async fn call_payload(
             .map_err(|e| format!("external tool '{name}' error: {e}"))
     })
     .await
+}
+
+/// The post observation a `batch_actions` call already made for itself.
+///
+/// A batch that ended with `observe_after` ran one `get_window_state` and
+/// reports that read's structured payload under
+/// `structuredContent.observation` (with `observed: true`). That IS the
+/// gate's §6.2 step 3 post-read: consuming it keeps the mutation at exactly
+/// one full tree walk instead of re-walking right after the batch.
+///
+/// Only a usable record counts: no pid/window/revision means the read did
+/// not really observe a window, and the gate then takes its own post-read.
+fn batch_embedded_observation(payload: &ToolCallPayload) -> Option<ObservationRecord> {
+    let structured = payload.structured.as_ref()?;
+    if structured.get("observed").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let observation = structured.get("observation")?.clone();
+    if !observation.is_object() {
+        return None;
+    }
+    let record = observation_from_payload(
+        &ToolCallPayload {
+            text: String::new(),
+            is_error: false,
+            images: Vec::new(),
+            structured: Some(observation),
+        },
+        false,
+    );
+    let usable = record.pid.is_some()
+        && record.window_id.is_some()
+        && record.ui_tree_revision.is_some();
+    usable.then_some(record)
 }
 
 /// Builds the observation record from one read payload. Revision,
@@ -1319,6 +1359,24 @@ pub(crate) async fn execute_computer_tool_call(
         return ToolCallOutcome::plain(USER_TOOK_CONTROL_REFUSAL, true);
     }
 
+    // §6.2 step 3: exactly ONE post-read per mutation. A `batch_actions`
+    // call that already ended with its own observation (`observe_after`)
+    // carries that read's revision/snapshot/elements in
+    // `structuredContent.observation`, so the gate consumes it instead of
+    // walking the tree a second time: one batch = one full walk, never two
+    // back to back.
+    let embedded_post = if raw_tool == "batch_actions" {
+        batch_embedded_observation(&payload)
+    } else {
+        None
+    };
+    if embedded_post.is_some() {
+        tracing::debug!(
+            tool = raw_tool,
+            "batch observation consumed as the post-read; no second tree walk"
+        );
+    }
+
     // §6.2 step 3: exactly ONE post-read, never a mutation retry.
     // For `launch_app`, resolve the newly launched window target from the
     // driver's structured output (falling back to `get_desktop_state` when
@@ -1336,46 +1394,56 @@ pub(crate) async fn execute_computer_tool_call(
     let preserve_content_only =
         raw_tool != "launch_app" && pre.as_ref().is_some_and(|obs| obs.content_only);
     let preserve_compact = raw_tool != "launch_app" && pre.as_ref().is_some_and(|obs| obs.compact);
-    // The window post-read asks for a screenshot exactly when the visual
-    // policy allows forwarding (§4.4): same single post-read, no second
-    // read. With `false` the driver returns no frame at all and the
-    // Unverified forwarding below could never fire on this (primary)
-    // path. The fetched frame is forwarded only on Unverified;
-    // Confirmed/ObservedChanged fetch-and-drop it (classified from the
-    // same payload, pixels never reach the model).
-    let (post_tool, post_args) = match window_target {
-        Some((pid, window_id)) => {
-            let mut post_args = serde_json::json!({
-                "pid": pid,
-                "window_id": window_id,
-                "include_screenshot": visual_policy.allows(),
-                "timeout_ms": 1000,
-            });
-            if preserve_content_only {
-                post_args["content_only"] = serde_json::json!(true);
+    let post_payload = if embedded_post.is_some() {
+        None
+    } else {
+        // The window post-read asks for a screenshot exactly when the visual
+        // policy allows forwarding (§4.4): same single post-read, no second
+        // read. With `false` the driver returns no frame at all and the
+        // Unverified forwarding below could never fire on this (primary)
+        // path. The fetched frame is forwarded only on Unverified;
+        // Confirmed/ObservedChanged fetch-and-drop it (classified from the
+        // same payload, pixels never reach the model).
+        let (post_tool, post_args) = match window_target {
+            Some((pid, window_id)) => {
+                let mut post_args = serde_json::json!({
+                    "pid": pid,
+                    "window_id": window_id,
+                    "include_screenshot": visual_policy.allows(),
+                    // The post-read frame is a classification fallback, never
+                    // the model's primary view: ask for the 1280x720 class
+                    // instead of a full-size capture (KumoBot-only keys the
+                    // middleware collapses to the driver's long-edge bound).
+                    "max_width": SCREENSHOT_WIDTH,
+                    "max_height": SCREENSHOT_HEIGHT,
+                    "timeout_ms": 1000,
+                });
+                if preserve_content_only {
+                    post_args["content_only"] = serde_json::json!(true);
+                }
+                if preserve_compact {
+                    post_args["compact"] = serde_json::json!(true);
+                }
+                ("get_window_state", post_args)
             }
-            if preserve_compact {
-                post_args["compact"] = serde_json::json!(true);
+            None => (
+                "get_desktop_state",
+                serde_json::json!({ "max_image_dimension": 480 }),
+            ),
+        };
+        let post_exposed = format_mcp_tool_name(server_id, post_tool);
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                return ToolCallOutcome::plain(CANCELLED_REFUSAL, true);
             }
-            ("get_window_state", post_args)
+            _ = control.wait_for_takeover(bot_id) => {
+                return ToolCallOutcome::plain(USER_TOOK_CONTROL_REFUSAL, true);
+            }
+            res = call_payload(provider, &post_exposed, post_args, POST_READ_TIMEOUT) => res
+                .ok()
+                .filter(|post| !post.is_error),
         }
-        None => (
-            "get_desktop_state",
-            serde_json::json!({ "max_image_dimension": 480 }),
-        ),
-    };
-    let post_exposed = format_mcp_tool_name(server_id, post_tool);
-    let post_payload = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => {
-            return ToolCallOutcome::plain(CANCELLED_REFUSAL, true);
-        }
-        _ = control.wait_for_takeover(bot_id) => {
-            return ToolCallOutcome::plain(USER_TOOK_CONTROL_REFUSAL, true);
-        }
-        res = call_payload(provider, &post_exposed, post_args, POST_READ_TIMEOUT) => res
-            .ok()
-            .filter(|post| !post.is_error),
     };
     if cancel.is_cancelled() {
         return ToolCallOutcome::plain(CANCELLED_REFUSAL, true);
@@ -1383,14 +1451,19 @@ pub(crate) async fn execute_computer_tool_call(
     if control.holder(bot_id) != ComputerHolder::Bot {
         return ToolCallOutcome::plain(USER_TOOK_CONTROL_REFUSAL, true);
     }
-    let post = post_payload
-        .as_ref()
-        .map(|payload| observation_from_payload(payload, post_tool == "get_desktop_state"));
+    // The post observation is either the batch's own end read or the single
+    // post-read taken above; the desktop flag follows which tool produced it
+    // (`get_desktop_state` is only used when no window is bound).
+    let post = embedded_post.clone().or_else(|| {
+        post_payload
+            .as_ref()
+            .map(|payload| observation_from_payload(payload, window_target.is_none()))
+    });
     if let Some(mut post_observation) = post.clone() {
-        if preserve_content_only && post_tool == "get_window_state" {
+        if preserve_content_only && window_target.is_some() {
             post_observation.content_only = true;
         }
-        if preserve_compact && post_tool == "get_window_state" {
+        if preserve_compact && window_target.is_some() {
             post_observation.compact = true;
         }
         // §6.2 step 5: the post tree becomes the observation baseline.
@@ -1502,10 +1575,16 @@ pub(crate) async fn execute_computer_tool_call(
     // Faz D §4.4: only an Unverified post-state forwards the post-read
     // frame (one frame — the model's only "what happened?" answer);
     // Confirmed/ObservedChanged keep the text line alone. The
-    // classification above already consumed the same post payload.
+    // classification above already consumed the same post payload. When the
+    // batch carried its own observation, its frame (only requested via
+    // `observe_screenshot`) is the same one-frame answer.
     let images = if outcome == ControlOutcome::Unverified {
-        post_payload
-            .as_ref()
+        let frame_source = post_payload.as_ref().or(if embedded_post.is_some() {
+            Some(&payload)
+        } else {
+            None
+        });
+        frame_source
             .map(|post| forwardable_images(post, visual_policy, &mut text))
             .unwrap_or_default()
     } else {
@@ -2684,6 +2763,224 @@ mod tests {
         );
         assert!(out.contains("read the current state first"), "{out}");
         assert!(provider.calls().is_empty());
+    }
+
+    /// A `batch_actions` payload carrying the batch's own end observation
+    /// (`observe_after`): revision 11 on snapshot `s2`.
+    fn batch_payload_with_observation(image: Option<&str>, revision: u64) -> ToolCallPayload {
+        ToolCallPayload {
+            text: "batch_actions: 1/1 action(s) executed.\n\n[observe_after]\ntree".to_string(),
+            is_error: false,
+            images: image
+                .map(|data| {
+                    vec![ToolImageBlock {
+                        mime: "image/png".to_string(),
+                        data_base64: data.to_string(),
+                    }]
+                })
+                .unwrap_or_default(),
+            structured: Some(serde_json::json!({
+                "executed": 1,
+                "planned": 1,
+                "failed": false,
+                "observed": true,
+                "ui_tree_revision": revision,
+                "observation": window_state_structured(revision, "s2", ""),
+            })),
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_observe_after_suppresses_the_gate_post_read() {
+        // The batch's `observe_after` read IS the §6.2 step 3 post-read, so
+        // the gate consumes it instead of walking the tree a second time:
+        // one batch = one walk.
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let provider = FakeProvider::new(vec![("batch_actions", batch_payload_with_observation(None, 11))]);
+        let (out, is_error) = run(
+            &provider,
+            &control,
+            "batch_actions",
+            serde_json::json!({
+                "observe_after": true,
+                "steps": [{ "tool": "click", "args": {} }],
+            }),
+        )
+        .await;
+        assert!(!is_error, "{out}");
+        assert!(
+            out.contains("post-state: observed-changed"),
+            "the batch's own observation classifies the post-state: {out}"
+        );
+        assert!(out.contains("revision 10→11"), "{out}");
+        let calls = provider.calls();
+        assert_eq!(
+            calls.len(),
+            1,
+            "only the batch call: no second post-read walk: {calls:?}"
+        );
+        assert!(calls[0].ends_with("__batch_actions"), "{calls:?}");
+        // The consumed observation became the baseline (fresh tokens).
+        let observation = control.observation(BOT).expect("baseline observation");
+        assert_eq!(observation.snapshot_id.as_deref(), Some("s2"));
+        assert_eq!(observation.ui_tree_revision, Some(11));
+        assert_eq!(observation.pid, Some(42));
+    }
+
+    #[tokio::test]
+    async fn batch_without_observe_after_takes_exactly_one_post_read() {
+        // No embedded observation: the historical single post-read still
+        // runs (exactly one), never two.
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let provider = FakeProvider::new(vec![
+            (
+                "batch_actions",
+                payload(
+                    "batch_actions: 1/1 action(s) executed.",
+                    Some(serde_json::json!({ "executed": 1, "planned": 1 })),
+                ),
+            ),
+            (
+                "get_window_state",
+                payload("tree", Some(window_state_structured(11, "s2", ""))),
+            ),
+        ]);
+        let (out, is_error) = run(
+            &provider,
+            &control,
+            "batch_actions",
+            serde_json::json!({ "steps": [{ "tool": "click", "args": {} }] }),
+        )
+        .await;
+        assert!(!is_error, "{out}");
+        let calls = provider.calls();
+        assert_eq!(
+            calls.len(),
+            2,
+            "batch + exactly one post-read: {calls:?}"
+        );
+        assert!(calls[1].ends_with("__get_window_state"), "{calls:?}");
+    }
+
+    #[tokio::test]
+    async fn batch_unusable_observation_falls_back_to_own_post_read() {
+        // `observed: true` but no window identity in the nested record
+        // (degraded read): consuming it would drop the baseline, so the
+        // gate takes its own post-read instead.
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let provider = FakeProvider::new(vec![
+            (
+                "batch_actions",
+                payload(
+                    "batch_actions: 1/1 action(s) executed.",
+                    Some(serde_json::json!({
+                        "executed": 1,
+                        "observed": true,
+                        "observation": { "snapshot_id": "s9" },
+                    })),
+                ),
+            ),
+            (
+                "get_window_state",
+                payload("tree", Some(window_state_structured(11, "s2", ""))),
+            ),
+        ]);
+        let (out, is_error) = run(
+            &provider,
+            &control,
+            "batch_actions",
+            serde_json::json!({ "observe_after": true, "steps": [{ "tool": "click", "args": {} }] }),
+        )
+        .await;
+        assert!(!is_error, "{out}");
+        let calls = provider.calls();
+        assert_eq!(
+            calls.len(),
+            2,
+            "an unusable observation falls back to one post-read: {calls:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_observation_frame_reaches_unverified_outcome() {
+        // A batch that asked for `observe_screenshot` carries the frame; on
+        // an Unverified post-state that frame is the one "what happened?"
+        // answer — still without any extra read.
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let provider = FakeProvider::new(vec![(
+            "batch_actions",
+            batch_payload_with_observation(Some("aW1nLWJhdGNo"), 10),
+        )]);
+        let outcome = run_outcome(
+            &provider,
+            &control,
+            "batch_actions",
+            serde_json::json!({ "observe_after": true, "observe_screenshot": true, "steps": [{ "tool": "click", "args": {} }] }),
+            enabled_policy(),
+        )
+        .await;
+        assert!(!outcome.is_error, "{outcome:?}");
+        assert!(
+            outcome.text.contains("post-state: unverified"),
+            "same revision means no observed change: {outcome:?}"
+        );
+        assert_eq!(
+            provider.calls().len(),
+            1,
+            "the frame rides the batch payload, no second read"
+        );
+        assert_eq!(outcome.images.len(), 1);
+        assert_eq!(outcome.images[0].data_base64, "aW1nLWJhdGNo");
+    }
+
+    #[tokio::test]
+    async fn window_post_read_frame_is_pre_downscaled() {
+        // The post-read frame only feeds the Unverified fallback, so the
+        // gate asks for the 1280x720 class instead of a full-size capture;
+        // the screenshot flag itself is untouched.
+        let control = FakeControl::new();
+        control.seed(window_observation(10, "s1", ""));
+        let provider = FakeProvider::new(vec![
+            (
+                "click",
+                payload(
+                    "clicked",
+                    Some(serde_json::json!({ "effect": "unverifiable" })),
+                ),
+            ),
+            (
+                "get_window_state",
+                window_post_payload("aW1nLWZyYW1l", 10, "s2", ""),
+            ),
+        ]);
+        let _ = run_outcome(
+            &provider,
+            &control,
+            "click",
+            serde_json::json!({}),
+            enabled_policy(),
+        )
+        .await;
+        assert_eq!(
+            provider.screenshot_flag_for("get_window_state"),
+            Some(true),
+            "the screenshot request itself is unchanged"
+        );
+        let post_args = provider
+            .call_args
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(name, _)| name.ends_with("__get_window_state"))
+            .map(|(_, args)| args.clone())
+            .expect("post-read args recorded");
+        assert_eq!(post_args["max_width"], SCREENSHOT_WIDTH);
+        assert_eq!(post_args["max_height"], SCREENSHOT_HEIGHT);
     }
 
     #[tokio::test]

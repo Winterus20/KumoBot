@@ -49,6 +49,99 @@ pub(super) const CONTENT_ONLY_EXTRA_ELEMENTS: u64 = 400;
 pub(super) const MAX_DRIVER_ELEMENTS: u64 = 5000;
 pub(super) const CONTENT_ONLY_MIN_TIMEOUT_MS: u64 = 5000;
 
+/// Floor for `wait_for_change`'s light poll, in milliseconds.
+///
+/// The historical 250ms floor existed because *every* poll was a full
+/// `get_window_state` tree walk (a 30s wait meant ~120 walks). The default
+/// poll is now a `list_windows` probe that compares only the revision/title
+/// (no tree walk, no screenshot), so the floor drops to 100ms: waiting with
+/// 100ms granularity costs a window enumeration per tick instead of a tree
+/// walk, and still returns on the first changed tick.
+pub(super) const LIGHT_POLL_MS_FLOOR: u64 = 100;
+/// Default light poll interval (see [`LIGHT_POLL_MS_FLOOR`]).
+pub(super) const LIGHT_POLL_MS_DEFAULT: u64 = 100;
+/// Floor kept while polling degrades to full tree reads (the driver's
+/// window enumeration carried no usable revision/title, so each tick has to
+/// walk the tree): the old 250ms churn bound applies again unchanged.
+pub(super) const FULL_READ_POLL_MS_FLOOR: u64 = 250;
+
+/// KumoBot-only screenshot pre-downscale keys (`max_width`/`max_height`).
+/// The driver takes ONE bound (`max_image_dimension` — the long edge), so a
+/// box is collapsed to its longer edge before forwarding.
+pub(super) const MIN_SCREENSHOT_LONG_EDGE: u64 = 320;
+pub(super) const MAX_SCREENSHOT_LONG_EDGE: u64 = 3840;
+/// Default downscale of an internal re-read screenshot (1280x720 class):
+/// a landscape window then yields a <=1280x720 frame while every token,
+/// `snapshot_id` and `capture_id` (zoom's input) stays intact.
+pub(super) const SCREENSHOT_WIDTH: u64 = 1280;
+pub(super) const SCREENSHOT_HEIGHT: u64 = 720;
+
+/// Collapse a KumoBot `max_width`/`max_height` box to the driver's single
+/// long-edge bound; `None` when the caller asked for neither.
+pub(super) fn screenshot_long_edge(width: Option<u64>, height: Option<u64>) -> Option<u64> {
+    if width.is_none() && height.is_none() {
+        return None;
+    }
+    let edge = width.unwrap_or(0).max(height.unwrap_or(0));
+    Some(edge.clamp(MIN_SCREENSHOT_LONG_EDGE, MAX_SCREENSHOT_LONG_EDGE))
+}
+
+/// Strip the KumoBot-only `max_width`/`max_height` keys off a forwarded
+/// driver argument map and translate them into `max_image_dimension`. A
+/// caller-supplied driver bound is never overridden (additive only).
+pub(super) fn apply_screenshot_bounds(forwarded: &mut serde_json::Map<String, Value>) {
+    let width = forwarded.remove("max_width").and_then(|v| v.as_u64());
+    let height = forwarded.remove("max_height").and_then(|v| v.as_u64());
+    let Some(edge) = screenshot_long_edge(width, height) else {
+        return;
+    };
+    if forwarded.contains_key("max_image_dimension") {
+        return;
+    }
+    forwarded.insert("max_image_dimension".to_string(), json!(edge));
+}
+
+/// Add the default re-read downscale box (1280x720 class) to an internal
+/// read's arguments, unless the caller already chose a bound. Internal
+/// reads are exactly where a full-size frame is wasted work: the image is
+/// only a visual fallback for the model.
+pub(super) fn insert_default_screenshot_bounds(args: &mut serde_json::Map<String, Value>) {
+    if args.contains_key("max_width")
+        || args.contains_key("max_height")
+        || args.contains_key("max_image_dimension")
+    {
+        return;
+    }
+    args.insert("max_width".to_string(), json!(SCREENSHOT_WIDTH));
+    args.insert("max_height".to_string(), json!(SCREENSHOT_HEIGHT));
+}
+
+/// Read-cost counters for one middleware dispatch ("turn": one model tool
+/// call). `full_tree_reads` is the expensive unit — a `get_window_state`
+/// driver walk — and `light_polls` the cheap one (a `list_windows`
+/// enumeration with no tree walk). Both are cumulative on
+/// [`ComputerMiddlewareState`]; [`ComputerMiddlewareState::last_read_cost`]
+/// holds the per-dispatch delta so the optimization is measurable from a
+/// test and from one `tracing::debug!` line.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ReadCostStats {
+    pub full_tree_reads: u64,
+    pub light_polls: u64,
+}
+
+impl ReadCostStats {
+    pub fn total(&self) -> u64 {
+        self.full_tree_reads + self.light_polls
+    }
+
+    fn delta(&self, before: Self) -> Self {
+        Self {
+            full_tree_reads: self.full_tree_reads.saturating_sub(before.full_tree_reads),
+            light_polls: self.light_polls.saturating_sub(before.light_polls),
+        }
+    }
+}
+
 const SENSITIVE_NAME_PATTERNS: &[&str] = &[
     "password",
     "şifre",
@@ -282,6 +375,10 @@ pub struct ComputerMiddlewareState {
     revision_tables: HashMap<(u32, i64), WindowRevisionMap>,
     snapshots: VecDeque<CachedSnapshot>,
     desktop_snapshot: Option<CachedSnapshot>,
+    /// Cumulative read-cost counters (see [`ReadCostStats`]).
+    read_cost: ReadCostStats,
+    /// Delta of the most recent [`execute_computer_tool`] dispatch.
+    last_read_cost: ReadCostStats,
     #[cfg(test)]
     pub(super) disable_live_win_focus: bool,
 }
@@ -289,6 +386,26 @@ pub struct ComputerMiddlewareState {
 impl ComputerMiddlewareState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Record one full `get_window_state` parity walk (the expensive unit).
+    pub(super) fn note_full_tree_read(&mut self) {
+        self.read_cost.full_tree_reads += 1;
+    }
+
+    /// Record one light poll (revision/title comparison, no tree walk).
+    pub(super) fn note_light_poll(&mut self) {
+        self.read_cost.light_polls += 1;
+    }
+
+    /// Cumulative read cost since the state was created.
+    pub fn read_cost(&self) -> ReadCostStats {
+        self.read_cost
+    }
+
+    /// Read cost of the most recent [`execute_computer_tool`] dispatch.
+    pub fn last_read_cost(&self) -> ReadCostStats {
+        self.last_read_cost
     }
 
     #[cfg(test)]
@@ -1139,7 +1256,33 @@ fn cache_desktop_snapshot(state: &mut ComputerMiddlewareState, result: &Value) {
 
 /// Unified entry point for executing any `computer-` driver tool through the
 /// KumoBot middleware.
+///
+/// Every dispatch is measured: the read-cost delta (full tree walks vs
+/// light polls) lands in [`ComputerMiddlewareState::last_read_cost`] and one
+/// `tracing::debug!` line, so a turn's read cost is observable without
+/// changing any tool result.
 pub async fn execute_computer_tool(
+    state: &mut ComputerMiddlewareState,
+    invoker: &mut dyn RawDriverInvoker,
+    tool_name: &str,
+    args: Value,
+    strip_injected_elements: bool,
+) -> Result<Value, String> {
+    let before = state.read_cost();
+    let outcome =
+        dispatch_computer_tool(state, invoker, tool_name, args, strip_injected_elements).await;
+    let last = state.read_cost().delta(before);
+    state.last_read_cost = last;
+    tracing::debug!(
+        tool = tool_name,
+        full_tree_reads = last.full_tree_reads,
+        light_polls = last.light_polls,
+        "computer read cost"
+    );
+    outcome
+}
+
+async fn dispatch_computer_tool(
     state: &mut ComputerMiddlewareState,
     invoker: &mut dyn RawDriverInvoker,
     tool_name: &str,

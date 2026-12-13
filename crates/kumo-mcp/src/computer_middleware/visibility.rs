@@ -7,9 +7,10 @@ use serde_json::{json, Map, Value};
 
 use super::win_focus;
 use super::{
-    is_error_result, rewrite_result_revisions, tool_error_payload, CachedElement, CachedSnapshot,
-    ComputerMiddlewareState, OffscreenReason, RawDriverInvoker, Rect, CONTENT_ONLY_EXTRA_ELEMENTS,
-    CONTENT_ONLY_MIN_MAX_ELEMENTS, CONTENT_ONLY_MIN_TIMEOUT_MS, MAX_DRIVER_ELEMENTS,
+    apply_screenshot_bounds, is_error_result, rewrite_result_revisions, tool_error_payload,
+    CachedElement, CachedSnapshot, ComputerMiddlewareState, OffscreenReason, RawDriverInvoker,
+    Rect, CONTENT_ONLY_EXTRA_ELEMENTS, CONTENT_ONLY_MIN_MAX_ELEMENTS,
+    CONTENT_ONLY_MIN_TIMEOUT_MS, MAX_DRIVER_ELEMENTS,
 };
 
 /// Classify a web element's bounding rectangle against the `Document` viewport
@@ -978,6 +979,11 @@ pub(super) async fn execute_get_window_state(
     if include_tree && !full_output {
         forwarded.insert("tree_format".to_string(), json!("both"));
     }
+    // KumoBot-only screenshot box (`max_width`/`max_height`, 1280x720
+    // class) collapses to the driver's single long-edge bound here, right
+    // before forwarding: the driver never sees the KumoBot keys, and a
+    // caller-supplied `max_image_dimension` still wins.
+    apply_screenshot_bounds(&mut forwarded);
     if (content_only || compact) && include_tree {
         let boosted_max = forwarded
             .get("max_elements")
@@ -1006,6 +1012,9 @@ pub(super) async fn execute_get_window_state(
     let mut result = invoker
         .invoke_raw("get_window_state", Value::Object(forwarded))
         .await?;
+    // One full tree walk happened (or was attempted): the unit the read
+    // cost counters and the optimization tests measure.
+    state.note_full_tree_read();
 
     if is_error_result(&result) {
         rewrite_result_revisions(state, &mut result);

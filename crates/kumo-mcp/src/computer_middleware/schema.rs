@@ -5,14 +5,20 @@ use kumo_proto::McpToolInfo;
 use serde_json::{json, Value};
 
 use super::{
-    BATCH_ALLOWED_TOOLS, CAPTION_ACTION_TOOLS, DEFAULT_BATCH_STEP_DELAY_MS, MAX_BATCH_STEPS,
-    MAX_DRIVER_ELEMENTS, MAX_REPEAT_COUNT, MAX_STEP_DELAY_MS,
+    BATCH_ALLOWED_TOOLS, CAPTION_ACTION_TOOLS, DEFAULT_BATCH_STEP_DELAY_MS, LIGHT_POLL_MS_DEFAULT,
+    LIGHT_POLL_MS_FLOOR, MAX_BATCH_STEPS, MAX_DRIVER_ELEMENTS, MAX_REPEAT_COUNT,
+    MAX_SCREENSHOT_LONG_EDGE, MAX_STEP_DELAY_MS, MIN_SCREENSHOT_LONG_EDGE, SCREENSHOT_HEIGHT,
+    SCREENSHOT_WIDTH,
 };
 
 /// Schema description for the KumoBot-only optional `caption` parameter
 /// (single action tools and batch steps share the wording).
 const CAPTION_PARAM_DESCRIPTION: &str =
     "short label shown next to the agent cursor while this step runs";
+
+/// One-line default-path note appended to every tool `batch_actions` can
+/// wrap: multi-step work belongs in a batch, not in a call per step.
+const MULTI_STEP_HINT: &str = "MULTI-STEP: for two or more UI steps on the same window, call `batch_actions` once (same gated steps, one tool call, and `observe_after: true` ends it with a single observation) instead of issuing one call per step.";
 
 /// Augment a single `cua-driver` tool's `description` and `inputSchema` in place.
 pub fn augment_computer_tool_schema(
@@ -97,6 +103,27 @@ pub fn augment_computer_tool_schema(
                     "description": "Drop non-interactive decorative rows (dataless StaticText/Text/Image) inside the document to fit more content per read; the first body text per container is kept. Walk budget is boosted like content_only."
                 }),
             );
+            // Pre-downscale box for the attached screenshot (1280x720
+            // class). KumoBot-only: the middleware collapses it to the
+            // driver's single long-edge bound before forwarding.
+            props.insert(
+                "max_width".to_string(),
+                json!({
+                    "type": "integer",
+                    "minimum": MIN_SCREENSHOT_LONG_EDGE,
+                    "maximum": MAX_SCREENSHOT_LONG_EDGE,
+                    "description": "Pre-downscale width bound of the attached screenshot (320-3840; the 1280x720 class is a good default). The driver takes one long-edge bound, so the longer of `max_width`/`max_height` is applied as `max_image_dimension`."
+                }),
+            );
+            props.insert(
+                "max_height".to_string(),
+                json!({
+                    "type": "integer",
+                    "minimum": MIN_SCREENSHOT_LONG_EDGE,
+                    "maximum": MAX_SCREENSHOT_LONG_EDGE,
+                    "description": "Pre-downscale height bound of the attached screenshot (320-3840). Only sent when you want a frame at all; text-only reads leave `include_screenshot` off."
+                }),
+            );
             // `max_elements` is the driver's own element budget, so it is
             // advertised only when the driver schema carries no entry:
             // additive, never re-defaulting a budget the driver documents
@@ -112,7 +139,7 @@ pub fn augment_computer_tool_schema(
                     "default": 250,
                     "description": "Cap on tree elements walked/emitted (1-5000; the middleware assumes the driver walk budget of 250 when omitted). Pass a smaller cap (e.g. 100-200) to plan a shorter read instead of raising it: `content_only`/`compact` already boost the internal budget."
                 }));
-            let extra = "KUMOBOT ENHANCEMENTS: `ui_tree_revision` is a small monotonic counter (1, 2, 3...). Pass `content_only: true` on browsers to skip toolbar/bookmarks chrome and read web content directly (Chromium-family windows: tabs, extensions and bookmarks bar); offscreen web elements are tagged `[offscreen:above_toolbar]` / `[offscreen:below]` (pass `exclude_offscreen: true` to omit them); pass `compact: true` to additionally drop non-interactive decorative `StaticText`/`Text`/`Image` rows inside the document (the first body text per container is kept). `max_elements` caps the walked tree (1-5000), so a smaller cap is how you shrink a read. Output is compressed: empty structural wrapper rows (a `Group`/`Pane` with no label, value or own action) are dropped and their children re-indented in place, keeping every index and `[offscreen:…]` tag, and a large surviving tree gains an `[output_hint: …]` line pointing at `content_only: true` and a smaller `max_elements`.";
+            let extra = "KUMOBOT ENHANCEMENTS: `ui_tree_revision` is a small monotonic counter (1, 2, 3...). Pass `content_only: true` on browsers to skip toolbar/bookmarks chrome and read web content directly (Chromium-family windows: tabs, extensions and bookmarks bar); offscreen web elements are tagged `[offscreen:above_toolbar]` / `[offscreen:below]` (pass `exclude_offscreen: true` to omit them); pass `compact: true` to additionally drop non-interactive decorative `StaticText`/`Text`/`Image` rows inside the document (the first body text per container is kept). `max_elements` caps the walked tree (1-5000), so a smaller cap is how you shrink a read. Screenshots stay off unless you ask: with `include_screenshot: true`, `max_width`/`max_height` (1280x720 class) pre-downscale the frame (the driver applies the longer edge as its single bound). Output is compressed: empty structural wrapper rows (a `Group`/`Pane` with no label, value or own action) are dropped and their children re-indented in place, keeping every index and `[offscreen:…]` tag, and a large surviving tree gains an `[output_hint: …]` line pointing at `content_only: true` and a smaller `max_elements`.";
             updated_desc = Some(match updated_desc {
                 Some(d) if !d.trim().is_empty() => format!("{d}\n\n{extra}"),
                 _ => extra.to_string(),
@@ -185,6 +212,20 @@ pub fn augment_computer_tool_schema(
         }
     }
 
+    // Multi-step default: every tool `batch_actions` can wrap points at the
+    // batch, so a model planning two or more steps does not issue that many
+    // separate calls (and separate validation turns) in the first place.
+    if BATCH_ALLOWED_TOOLS.contains(&tool_name)
+        && !updated_desc
+            .as_deref()
+            .is_some_and(|d| d.contains("MULTI-STEP:"))
+    {
+        updated_desc = Some(match updated_desc {
+            Some(d) if !d.trim().is_empty() => format!("{d}\n\n{MULTI_STEP_HINT}"),
+            _ => MULTI_STEP_HINT.to_string(),
+        });
+    }
+
     updated_desc
 }
 
@@ -192,7 +233,7 @@ pub fn augment_computer_tool_schema(
 pub fn synthetic_batch_actions_tool_json() -> Value {
     json!({
         "name": "batch_actions",
-        "description": "Execute a sequence of gated UI actions (click, double_click, right_click, drag, scroll, type_text, press_key, hotkey, set_value, move_cursor, bring_to_front) in one tool call. Every step enforces KumoBot's takeover, offscreen/chrome-overlap, and sensitive-form guards. Maximum 20 steps (25 total expanded actions with repeat).",
+        "description": "FIRST CHOICE for any task that needs two or more UI steps on the same window: execute a whole sequence (click, double_click, right_click, drag, scroll, type_text, press_key, hotkey, set_value, move_cursor, bring_to_front) in ONE tool call instead of one call per step. Every step enforces KumoBot's takeover, offscreen/chrome-overlap, and sensitive-form guards. Maximum 20 steps (25 total expanded actions with repeat). Pass `observe_after: true` to end the batch with a single fresh observation (`content_only` tree + revision) instead of a separate follow-up `get_window_state`: the batch's own read IS the post-state read (the dispatch gate skips its own post-read when the batch already observed), so a batch costs exactly ONE tree walk, not two.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -204,8 +245,10 @@ pub fn synthetic_batch_actions_tool_json() -> Value {
                 "delay_ms": { "type": "integer", "minimum": 0, "maximum": MAX_STEP_DELAY_MS, "default": DEFAULT_BATCH_STEP_DELAY_MS, "description": "Default pause in milliseconds between expanded steps (0-2000)." },
                 "stop_on_error": { "type": "boolean", "default": true, "description": "Stop immediately when a step fails (default true)." },
                 "foreground_fallback": { "type": "boolean", "default": false, "description": "If a step fails with `background_unavailable`, retry that step with `delivery_mode: \"foreground\"`." },
-                "observe_after": { "type": "boolean", "default": false, "description": "If true, runs one `get_window_state` (`content_only: true`; `include_screenshot` follows `observe_screenshot`) after the batch and returns the fresh revision and tree." },
-                "observe_screenshot": { "type": "boolean", "default": false, "description": "If true and `observe_after` is true, the post-batch `get_window_state` also requests a screenshot (`include_screenshot: true`) so a following `zoom` can use its latest read. Default false keeps the screenshot-free observe read." },
+                "observe_after": { "type": "boolean", "default": false, "description": "If true, ends the batch with exactly ONE `get_window_state` (`content_only: true`; `include_screenshot` follows `observe_screenshot`) and returns the fresh revision and tree. This read is also the gate's post-state read, so the batch then costs one tree walk total; prefer it over a separate `get_window_state` after the batch." },
+                "observe_screenshot": { "type": "boolean", "default": false, "description": "If true and `observe_after` is true, the post-batch `get_window_state` also requests a screenshot (`include_screenshot: true`), pre-downscaled to the 1280x720 class (`max_width`/`max_height` override) so a following `zoom` can still use this read. Default false keeps the screenshot-free observe read." },
+                "observe_max_width": { "type": "integer", "minimum": 320, "maximum": 3840, "description": "Pre-downscale width bound of the `observe_screenshot` frame (default 1280); the driver applies the longer of width/height as its long-edge bound." },
+                "observe_max_height": { "type": "integer", "minimum": 320, "maximum": 2160, "description": "Pre-downscale height bound of the `observe_screenshot` frame (default 720); the driver applies the longer of width/height as its long-edge bound." },
                 "steps": {
                     "type": "array",
                     "minItems": 1,
@@ -263,13 +306,13 @@ pub fn synthetic_batch_actions_mcp_info(server_id: &str) -> McpToolInfo {
 pub fn synthetic_wait_for_change_tool_json() -> Value {
     json!({
         "name": "wait_for_change",
-        "description": "Wait until the target window's ui_tree_revision or title changes (page load, navigation, new window), polling `get_window_state` internally without screenshots. Returns early on change; on timeout returns normally with `changed: false` (not an error). Target defaults to the last `get_window_state` window; pass `pid`/`window_id` to wait on a specific window.",
+        "description": "Wait until the target window's ui_tree_revision or title changes (page load, navigation, new window). Polling is light by default: each tick reads `list_windows` (window enumeration, no tree walk, no screenshot) and compares the revision/title; one full `get_window_state` runs when a probe signals a change and one more at timeout, so a wait never costs a tree walk per tick. Returns early on change; on timeout returns normally with `changed: false` (not an error). Target defaults to the last `get_window_state` window; pass `pid`/`window_id` to wait on a specific window.",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
             "properties": {
                 "timeout_ms": { "type": "integer", "minimum": 0, "maximum": 30000, "default": 5000, "description": "Maximum wait in milliseconds (0-30000, default 5000)." },
-                "poll_ms": { "type": "integer", "minimum": 250, "maximum": 2000, "default": 250, "description": "Poll interval in milliseconds (250-2000, default 250). The 250ms floor exists because every poll is a full `get_window_state` tree walk: at 100ms a 30s wait would issue ~300 full walks (heavy churn on the target app and the driver). A lightweight read is separate future work; until then the floor keeps polling honest." },
+                "poll_ms": { "type": "integer", "minimum": LIGHT_POLL_MS_FLOOR, "maximum": 2000, "default": LIGHT_POLL_MS_DEFAULT, "description": "Poll interval in milliseconds (100-2000, default 100). The default tick is a light `list_windows` revision/title probe (a window enumeration, no tree walk and no screenshot), so 100ms is cheap; a full `get_window_state` runs only once a probe signals a change and once more at timeout. If the driver's window list carries no per-window record, polling degrades to full reads and the interval rises back to a 250ms floor." },
                 "pid": { "type": "integer", "description": "Target process ID; defaults to the last read window (with window_id)." },
                 "window_id": { "type": "integer", "description": "Target HWND; defaults to the last read window (with pid)." },
                 "session": { "type": "string", "description": "Optional session label passed through to the internal reads." }
@@ -290,7 +333,9 @@ pub fn synthetic_scroll_into_view_tool_json() -> Value {
             "properties": {
                 "element_token": { "type": "string", "description": "Element token from the last `get_window_state` read." },
                 "max_scrolls": { "type": "integer", "minimum": 1, "maximum": 20, "default": 6, "description": "Maximum total scroll repetitions across re-read rounds (1-20, default 6)." },
-                "include_screenshot": { "type": "boolean", "default": true, "description": "Attach a screenshot to the final internal read (default true) so zoom keeps working; set false for text-only." },
+                "include_screenshot": { "type": "boolean", "default": true, "description": "Attach a screenshot to the final internal read (default true) so zoom keeps working; set false for text-only. When attached it is pre-downscaled to the 1280x720 class unless `max_width`/`max_height` say otherwise; the `capture_id`/`snapshot_id` in the header stay intact either way, so a following `zoom` still resolves." },
+                "max_width": { "type": "integer", "minimum": MIN_SCREENSHOT_LONG_EDGE, "maximum": MAX_SCREENSHOT_LONG_EDGE, "default": SCREENSHOT_WIDTH, "description": "Pre-downscale width bound of the final read's screenshot (default 1280). The driver applies the longer of width/height as its single long-edge bound." },
+                "max_height": { "type": "integer", "minimum": MIN_SCREENSHOT_LONG_EDGE, "maximum": MAX_SCREENSHOT_LONG_EDGE, "default": SCREENSHOT_HEIGHT, "description": "Pre-downscale height bound of the final read's screenshot (default 720)." },
                 "session": { "type": "string", "description": "Optional session label passed through to scrolls/reads." }
             }
         }
@@ -476,8 +521,22 @@ mod tests {
             wait["inputSchema"]["properties"]["timeout_ms"]["maximum"],
             30000
         );
-        assert_eq!(wait["inputSchema"]["properties"]["poll_ms"]["default"], 250);
-        assert_eq!(wait["inputSchema"]["properties"]["poll_ms"]["minimum"], 250);
+        // The default tick is a light `list_windows` revision/title probe, so
+        // the 250ms full-walk floor dropped to 100ms.
+        assert_eq!(
+            wait["inputSchema"]["properties"]["poll_ms"]["default"],
+            LIGHT_POLL_MS_DEFAULT
+        );
+        assert_eq!(
+            wait["inputSchema"]["properties"]["poll_ms"]["minimum"],
+            LIGHT_POLL_MS_FLOOR
+        );
+        assert!(
+            wait["inputSchema"]["properties"]["poll_ms"]["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("no tree walk") && d.contains("250ms floor")),
+            "the poll floor rationale must be visible to the model: {wait}"
+        );
 
         let scroll = synthetic_scroll_into_view_tool_json();
         assert_eq!(scroll["name"], "scroll_into_view");
@@ -490,11 +549,90 @@ mod tests {
             scroll["inputSchema"]["properties"]["max_scrolls"]["maximum"],
             20
         );
+        // Re-read screenshots are pre-downscaled to the 1280x720 class.
+        assert_eq!(
+            scroll["inputSchema"]["properties"]["max_width"]["default"],
+            SCREENSHOT_WIDTH
+        );
+        assert_eq!(
+            scroll["inputSchema"]["properties"]["max_height"]["default"],
+            SCREENSHOT_HEIGHT
+        );
 
         let info = synthetic_wait_for_change_mcp_info("computer-x");
         assert_eq!(info.name, "wait_for_change");
         let info = synthetic_scroll_into_view_mcp_info("computer-x");
         assert_eq!(info.name, "scroll_into_view");
+    }
+
+    #[test]
+    fn batch_schema_advertises_first_choice_and_single_walk_observe() {
+        let def = synthetic_batch_actions_tool_json();
+        let desc = def["description"].as_str().unwrap_or_default();
+        assert!(desc.contains("FIRST CHOICE"), "{desc}");
+        assert!(
+            desc.contains("ONE tree walk"),
+            "the single-walk guarantee must be stated: {desc}"
+        );
+        let props = &def["inputSchema"]["properties"];
+        assert_eq!(props["observe_after"]["default"], false);
+        assert_eq!(props["observe_screenshot"]["default"], false);
+        assert!(
+            props["observe_after"]["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("gate") && d.contains("post-state")),
+            "observe_after must say it doubles as the gate's post-read: {props}"
+        );
+        assert_eq!(
+            props["observe_max_width"]["maximum"], MAX_SCREENSHOT_LONG_EDGE,
+            "observe bounds use the same clamp as the read path"
+        );
+        assert_eq!(props["observe_max_height"]["minimum"], MIN_SCREENSHOT_LONG_EDGE);
+    }
+
+    #[test]
+    fn action_tools_advertise_the_multi_step_batch_default() {
+        // Every tool a batch can wrap points at the batch, so planning a
+        // multi-step task does not start with N separate calls.
+        for tool in BATCH_ALLOWED_TOOLS {
+            let mut schema = json!({ "type": "object" });
+            let desc = augment_computer_tool_schema(tool, Some("Act"), &mut schema)
+                .unwrap_or_default();
+            assert!(desc.contains("MULTI-STEP:"), "{tool}: {desc}");
+            assert!(desc.contains("batch_actions"), "{tool}: {desc}");
+        }
+        // Reads never advertise it.
+        let mut schema = json!({ "type": "object", "properties": {} });
+        let desc = augment_computer_tool_schema("get_window_state", Some("Walk"), &mut schema)
+            .unwrap_or_default();
+        assert!(!desc.contains("MULTI-STEP:"), "{desc}");
+    }
+
+    #[test]
+    fn get_window_state_advertises_pre_downscale_bounds() {
+        let mut schema = json!({ "type": "object", "properties": {} });
+        augment_computer_tool_schema("get_window_state", Some("Walk"), &mut schema);
+        let width = &schema["properties"]["max_width"];
+        assert_eq!(width["type"], "integer");
+        assert_eq!(width["minimum"], MIN_SCREENSHOT_LONG_EDGE);
+        assert_eq!(width["maximum"], MAX_SCREENSHOT_LONG_EDGE);
+        assert_eq!(schema["properties"]["max_height"]["type"], "integer");
+        assert!(
+            width["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("1280x720") && d.contains("long-edge")),
+            "{width}"
+        );
+        // The driver's own bound keeps its own default when documented.
+        let mut driver_doc = json!({
+            "type": "object",
+            "properties": { "max_image_dimension": { "type": "integer", "default": 960 } }
+        });
+        augment_computer_tool_schema("get_window_state", Some("Walk"), &mut driver_doc);
+        assert_eq!(
+            driver_doc["properties"]["max_image_dimension"]["default"], 960,
+            "additive only: the KumoBot box is a separate key"
+        );
     }
 
     #[test]

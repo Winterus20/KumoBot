@@ -9,12 +9,13 @@ use serde_json::{json, Map, Value};
 use super::visibility::{check_click_offscreen, execute_get_window_state};
 use super::win_focus::{self, ForegroundOutcome};
 use super::{
-    caption_for_publish, explicit_foreground_requested, is_background_unavailable, is_error_result,
-    is_foreground_unavailable, is_sensitive_form_element, prepend_text_note, publish_caption,
-    result_text_joined, rewrite_result_revisions, tool_error_payload, translate_outgoing_revision,
-    ComputerMiddlewareState, RawDriverInvoker, BATCH_ALLOWED_TOOLS, DEFAULT_BATCH_STEP_DELAY_MS,
-    DEFAULT_SCROLL_REPEAT_DELAY_MS, FOREGROUND_RETRY_SETTLE_MS, MAX_BATCH_EXPANDED_ACTIONS,
-    MAX_BATCH_STEPS, MAX_REPEAT_COUNT, MAX_STEP_DELAY_MS,
+    caption_for_publish, explicit_foreground_requested, insert_default_screenshot_bounds,
+    is_background_unavailable, is_error_result, is_foreground_unavailable, is_sensitive_form_element,
+    prepend_text_note, publish_caption, result_text_joined, rewrite_result_revisions,
+    tool_error_payload, translate_outgoing_revision, ComputerMiddlewareState, RawDriverInvoker,
+    BATCH_ALLOWED_TOOLS, DEFAULT_BATCH_STEP_DELAY_MS, DEFAULT_SCROLL_REPEAT_DELAY_MS,
+    FOREGROUND_RETRY_SETTLE_MS, MAX_BATCH_EXPANDED_ACTIONS, MAX_BATCH_STEPS, MAX_REPEAT_COUNT,
+    MAX_STEP_DELAY_MS,
 };
 
 fn extract_pid_and_wid(val: &Value) -> (Option<u32>, Option<i64>) {
@@ -880,6 +881,10 @@ struct ParsedBatchStep {
 /// `observe_after` read. `include_screenshot` follows the caller's
 /// `observe_screenshot` flag (absent/non-boolean ⇒ `false`, the historical
 /// screenshot-free default); `session` passes through when the batch set one.
+/// When a screenshot *is* requested the frame is pre-downscaled to the
+/// 1280×720 class (`max_width`/`max_height`) unless the batch chose its own
+/// bound — the observe frame is a fallback, not a reason to move a
+/// full-size image.
 pub(super) fn observe_read_args(args: &Value, pid: u32, window_id: i64) -> Value {
     let observe_screenshot = args
         .get("observe_screenshot")
@@ -891,6 +896,25 @@ pub(super) fn observe_read_args(args: &Value, pid: u32, window_id: i64) -> Value
         "content_only": true,
         "include_screenshot": observe_screenshot,
     });
+    if observe_screenshot {
+        if let Some(obj) = obs_args.as_object_mut() {
+            // The batch's own `observe_max_width`/`observe_max_height`
+            // (1280x720 class by default) is the pre-downscale box the
+            // `get_window_state` path translates to the driver bound.
+            if args.get("observe_max_width").is_none() && args.get("observe_max_height").is_none() {
+                insert_default_screenshot_bounds(obj);
+            } else {
+                for (src, dst) in [
+                    ("observe_max_width", "max_width"),
+                    ("observe_max_height", "max_height"),
+                ] {
+                    if let Some(bound) = args.get(src).and_then(Value::as_u64) {
+                        obj.insert(dst.to_string(), json!(bound));
+                    }
+                }
+            }
+        }
+    }
     if let Some(sess) = args.get("session").cloned() {
         obs_args["session"] = sess;
     }
@@ -1324,6 +1348,11 @@ pub(super) async fn execute_batch_actions(
             structured["ui_tree_revision"] = rev;
         }
         structured["observation"] = obs;
+        // Explicit marker for the dispatch gate: this batch already ended
+        // with its own full read, so the gate's per-mutation post-read must
+        // NOT walk the tree again (two walks per batch would otherwise
+        // happen back to back). Only a truthful observation sets it.
+        structured["observed"] = json!(true);
     }
 
     let mut content = vec![json!({ "type": "text", "text": summary })];
