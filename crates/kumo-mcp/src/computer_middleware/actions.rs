@@ -293,6 +293,55 @@ struct ParsedBatchStep {
     delay_ms: u64,
 }
 
+/// Build the internal `get_window_state` arguments for a batch's
+/// `observe_after` read. `include_screenshot` follows the caller's
+/// `observe_screenshot` flag (absent/non-boolean ⇒ `false`, the historical
+/// screenshot-free default); `session` passes through when the batch set one.
+pub(super) fn observe_read_args(args: &Value, pid: u32, window_id: i64) -> Value {
+    let observe_screenshot = args
+        .get("observe_screenshot")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let mut obs_args = json!({
+        "pid": pid,
+        "window_id": window_id,
+        "content_only": true,
+        "include_screenshot": observe_screenshot,
+    });
+    if let Some(sess) = args.get("session").cloned() {
+        obs_args["session"] = sess;
+    }
+    obs_args
+}
+
+/// Maximum total base64 payload of the single `observe_after` image
+/// block forwarded with a batch result (~manager native image policy:
+/// at most one block, ~1.4M base64 characters; roughly a 1MB image).
+pub(super) const MAX_OBSERVE_IMAGE_BASE64_CHARS: usize = 1_400_000;
+
+/// Collect the at-most-one screenshot block to ride along with a batch
+/// result: the first `image` content block whose base64 `data` fits
+/// the size bound. Oversized (or further) blocks are dropped, never
+/// appended — the batch payload must stay bounded regardless of what
+/// the driver returned.
+pub(super) fn collect_observe_images(content: &[Value]) -> Vec<Value> {
+    let Some(item) = content
+        .iter()
+        .find(|item| item.get("type").and_then(Value::as_str) == Some("image"))
+    else {
+        return Vec::new();
+    };
+    let data_len = item
+        .get("data")
+        .and_then(Value::as_str)
+        .map(str::len)
+        .unwrap_or(0);
+    if data_len > MAX_OBSERVE_IMAGE_BASE64_CHARS {
+        return Vec::new();
+    }
+    vec![item.clone()]
+}
+
 pub(super) async fn execute_batch_actions(
     state: &mut ComputerMiddlewareState,
     invoker: &mut dyn RawDriverInvoker,
@@ -570,6 +619,7 @@ pub(super) async fn execute_batch_actions(
 
     let mut obs_text: Option<String> = None;
     let mut obs_sc: Option<Value> = None;
+    let mut obs_images: Vec<Value> = Vec::new();
     if observe_after {
         if let Some((pid, wid)) = last_window
             .or_else(|| state.resolve_window_for_args(&args))
@@ -579,21 +629,30 @@ pub(super) async fn execute_batch_actions(
                     .and_then(|s| Some((s.pid?, s.window_id?)))
             })
         {
-            let mut obs_args = json!({
-                "pid": pid,
-                "window_id": wid,
-                "content_only": true,
-                "include_screenshot": false,
-            });
-            if let Some(sess) = default_session {
-                obs_args["session"] = sess;
-            }
-            if let Ok(obs_res) =
-                execute_get_window_state(state, invoker, obs_args, strip_injected_elements).await
-            {
-                if !is_error_result(&obs_res) {
-                    obs_text = Some(result_text_joined(&obs_res));
-                    obs_sc = obs_res.get("structuredContent").cloned();
+            let obs_args = observe_read_args(&args, pid, wid);
+            // Observer path: this read bypasses `wait_scroll`'s
+            // `internal_read`, so it needs the same holder gate — on
+            // the native surface a read during user takeover must not
+            // execute (it would clear the fresh-read lock). The relay
+            // invoker passes reads through (`get_window_state` is not
+            // a mutation there), so relay behavior is unchanged.
+            if invoker.check_takeover("get_window_state").is_none() {
+                if let Ok(obs_res) =
+                    execute_get_window_state(state, invoker, obs_args, strip_injected_elements)
+                        .await
+                {
+                    if !is_error_result(&obs_res) {
+                        obs_text = Some(result_text_joined(&obs_res));
+                        obs_sc = obs_res.get("structuredContent").cloned();
+                        // Screenshot block (only present when
+                        // observe_screenshot requested one) rides along
+                        // so the batch result carries the image, not
+                        // just the tree text — bounded to at most one
+                        // block within the base64 size cap.
+                        if let Some(content) = obs_res.get("content").and_then(Value::as_array) {
+                            obs_images = collect_observe_images(content);
+                        }
+                    }
                 }
             }
         }
@@ -628,9 +687,60 @@ pub(super) async fn execute_batch_actions(
         structured["observation"] = obs;
     }
 
+    let mut content = vec![json!({ "type": "text", "text": summary })];
+    content.extend(obs_images);
     Ok(json!({
-        "content": [{ "type": "text", "text": summary }],
+        "content": content,
         "structuredContent": structured,
         "isError": failed,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn observe_read_args_maps_observe_screenshot_to_include_screenshot() {
+        let on = observe_read_args(
+            &json!({ "observe_screenshot": true, "session": "s1" }),
+            7700,
+            132144,
+        );
+        assert_eq!(on["include_screenshot"], true);
+        assert_eq!(on["content_only"], true);
+        assert_eq!(on["pid"], 7700);
+        assert_eq!(on["window_id"], 132144);
+        assert_eq!(on["session"], "s1");
+
+        let off = observe_read_args(&json!({ "observe_screenshot": false }), 7700, 132144);
+        assert_eq!(off["include_screenshot"], false);
+        assert!(off.get("session").is_none());
+
+        // Absent flag keeps the historical screenshot-free default.
+        let absent = observe_read_args(&json!({}), 7700, 132144);
+        assert_eq!(absent["include_screenshot"], false);
+        assert_eq!(absent["content_only"], true);
+    }
+
+    #[test]
+    fn collect_observe_images_keeps_at_most_one_block_within_the_cap() {
+        let small = |data: &str| json!({ "type": "image", "data": data, "mimeType": "image/png" });
+        let text = json!({ "type": "text", "text": "tree" });
+
+        // Two image blocks: only the first is kept.
+        let two = vec![text.clone(), small("AAAA"), small("BBBB")];
+        let kept = collect_observe_images(&two);
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0]["data"], "AAAA");
+
+        // Exactly at the cap: kept. One char over: dropped entirely.
+        let at_cap = "A".repeat(MAX_OBSERVE_IMAGE_BASE64_CHARS);
+        assert_eq!(collect_observe_images(&[small(&at_cap)]).len(), 1);
+        let over_cap = "A".repeat(MAX_OBSERVE_IMAGE_BASE64_CHARS + 1);
+        assert!(collect_observe_images(&[small(&over_cap)]).is_empty());
+
+        // No image blocks: empty.
+        assert!(collect_observe_images(&[text]).is_empty());
+    }
 }

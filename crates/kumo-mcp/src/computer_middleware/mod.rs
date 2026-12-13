@@ -11,15 +11,22 @@ mod schema;
 #[cfg(test)]
 mod tests;
 mod visibility;
+mod wait_scroll;
 
 pub use schema::{
     augment_computer_tool_schema, augment_tools_list_response, synthetic_batch_actions_mcp_info,
-    synthetic_batch_actions_tool_json,
+    synthetic_batch_actions_tool_json, synthetic_scroll_into_view_mcp_info,
+    synthetic_scroll_into_view_tool_json, synthetic_wait_for_change_mcp_info,
+    synthetic_wait_for_change_tool_json,
 };
 pub use visibility::{annotate_and_project_markdown, classify_web_element_visibility};
 
 use actions::{execute_batch_actions, execute_scroll, invoke_with_foreground_recovery};
-use visibility::{check_click_offscreen, execute_get_window_state};
+use visibility::{
+    capture_id_from_result, check_click_offscreen, execute_get_window_state,
+    filter_fake_expand_actions, inject_capture_id_into_header,
+};
+use wait_scroll::{execute_scroll_into_view, execute_wait_for_change};
 
 const MAX_CACHED_SNAPSHOTS: usize = 16;
 pub(super) const DEFAULT_SCROLL_REPEAT_DELAY_MS: u64 = 150;
@@ -237,6 +244,14 @@ impl ComputerMiddlewareState {
             .get(&(pid, window_id))
             .map(|table| table.resolve_to_raw(provided))
             .unwrap_or(provided)
+    }
+
+    /// Smallest-counter revision of the latest recorded read for one
+    /// window (the cache baseline `wait_for_change` compares against).
+    pub(super) fn latest_small_revision(&self, pid: u32, window_id: i64) -> Option<u64> {
+        self.revision_tables
+            .get(&(pid, window_id))
+            .and_then(|table| table.latest_small)
     }
 
     pub(super) fn lookup_small_for_raw(&self, raw: u64) -> Option<u64> {
@@ -520,6 +535,199 @@ pub(super) fn translate_outgoing_revision(state: &ComputerMiddlewareState, args:
     obj.insert("ui_tree_revision".to_string(), json!(raw));
 }
 
+fn desktop_menu_item_indices(result: &Value) -> HashSet<u64> {
+    let mut indices = HashSet::new();
+    let Some(sc) = result.get("structuredContent") else {
+        return indices;
+    };
+    let elements = sc
+        .get("elements")
+        .or_else(|| sc.get("state").and_then(|state| state.get("elements")))
+        .and_then(Value::as_array);
+    let Some(elements) = elements else {
+        return indices;
+    };
+    for elem in elements {
+        let role = elem.get("role").and_then(Value::as_str).unwrap_or("");
+        let normalized: String = role
+            .trim()
+            .trim_matches('"')
+            .to_ascii_lowercase()
+            .chars()
+            .filter(|c| *c != '_' && *c != '-')
+            .collect();
+        if normalized == "menuitem" {
+            if let Some(idx) = elem.get("element_index").and_then(Value::as_u64) {
+                indices.insert(idx);
+            }
+        }
+    }
+    indices
+}
+
+/// Lane A text-only transforms for `get_desktop_state`: surface the
+/// driver `capture_id` next to `snapshot_id` and drop the fake `expand`
+/// action from menu-item lines. Structured content stays untouched, and
+/// no window revision remap / `content_only` projection is applied —
+/// desktop reads have no window `ui_tree_revision` contract, so recording
+/// one would pollute the per-window small-counter tables.
+fn apply_desktop_text_transforms(result: &mut Value) {
+    // Shared reader (same validation as `get_window_state`): invalid
+    // ids are never injected into the header; structured untouched.
+    let capture_id = capture_id_from_result(result);
+    let menu_indices = desktop_menu_item_indices(result);
+    if let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) {
+        for item in content {
+            if let Some(text) = item.get("text").and_then(Value::as_str).map(str::to_string) {
+                let text = match capture_id.as_deref() {
+                    Some(cid) => inject_capture_id_into_header(&text, cid),
+                    None => text,
+                };
+                let text = filter_fake_expand_actions(&text, &menu_indices);
+                if text != item["text"].as_str().unwrap_or_default() {
+                    item["text"] = Value::String(text);
+                }
+            }
+        }
+    }
+}
+
+fn prepend_text_note(result: &mut Value, note: &str) {
+    if let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) {
+        if let Some(first_text) = content
+            .iter_mut()
+            .find(|item| item.get("type").and_then(Value::as_str) == Some("text"))
+        {
+            let cur = first_text
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            first_text["text"] = Value::String(format!("{note}\n{cur}"));
+            return;
+        }
+        content.push(json!({ "type": "text", "text": note }));
+    }
+}
+
+/// Click-family path with optional `auto_scroll`: when the cached target
+/// is offscreen/obscured, run `scroll_into_view` first and forward the
+/// click with the rematched token + fresh revision; when the rematch
+/// fails the click is NOT executed and the scroll result (with the fresh
+/// tree text) is returned instead. Without `auto_scroll` (or without an
+/// offscreen cached target) the historical path runs verbatim — the
+/// KumoBot-only param is always stripped before forwarding.
+async fn execute_click_with_auto_scroll(
+    state: &mut ComputerMiddlewareState,
+    invoker: &mut dyn RawDriverInvoker,
+    tool_name: &str,
+    mut args: Value,
+    strip_injected_elements: bool,
+) -> Result<Value, String> {
+    let auto_scroll = args
+        .get("auto_scroll")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    if let Some(obj) = args.as_object_mut() {
+        obj.remove("auto_scroll");
+    }
+
+    if auto_scroll {
+        let token = args
+            .get("element_token")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+        let offscreen = token.as_deref().and_then(|token| {
+            state
+                .element_for_token(token)
+                .and_then(|(_, elem)| elem.offscreen)
+        });
+        if let (Some(token), Some(_reason)) = (token, offscreen) {
+            let mut scroll_args = json!({ "element_token": token });
+            if let Some(sess) = args.get("session").cloned() {
+                scroll_args["session"] = sess;
+            }
+            let scroll_res =
+                execute_scroll_into_view(state, invoker, scroll_args, strip_injected_elements)
+                    .await?;
+            let found = scroll_res
+                .get("structuredContent")
+                .and_then(|sc| sc.get("found"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let still_offscreen = scroll_res
+                .get("structuredContent")
+                .and_then(|sc| sc.get("still_offscreen"))
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            let new_token = scroll_res
+                .get("structuredContent")
+                .and_then(|sc| sc.get("new_element_token"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let new_revision = scroll_res
+                .get("structuredContent")
+                .and_then(|sc| sc.get("ui_tree_revision"))
+                .cloned();
+            // Ambiguous rematch (duplicate role+label, no safe unique
+            // candidate) must never click: `scroll_into_view` already
+            // reports `found: false` there, and this guard keeps the
+            // success branch closed even if that ever changes. The
+            // failure branch below is the same honest return.
+            let ambiguous = scroll_res
+                .get("structuredContent")
+                .and_then(|sc| sc.get("ambiguous"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if found && !still_offscreen && !ambiguous {
+                if let Some(new_token) = new_token {
+                    if let Some(obj) = args.as_object_mut() {
+                        obj.insert("element_token".to_string(), json!(new_token));
+                        if let Some(rev) = new_revision {
+                            obj.insert("ui_tree_revision".to_string(), rev);
+                        }
+                    }
+                    if let Some(refused) = check_click_offscreen(state, tool_name, &args) {
+                        return Ok(refused);
+                    }
+                    // The scroll rounds above can take seconds; the
+                    // user may have pressed Devral meanwhile. Re-check
+                    // the holder immediately before the final click
+                    // (same refusal pattern as the action paths).
+                    if let Some(refusal) = invoker.check_takeover(tool_name) {
+                        return Ok(tool_error_payload(refusal, None));
+                    }
+                    let mut click_res =
+                        invoke_with_foreground_recovery(state, invoker, tool_name, args).await?;
+                    prepend_text_note(
+                        &mut click_res,
+                        "auto_scroll: scrolled the target into view, then clicked with the fresh element_token.",
+                    );
+                    return Ok(click_res);
+                }
+            }
+            let mut out = scroll_res;
+            prepend_text_note(
+                &mut out,
+                "auto_scroll: could not bring the target into view; click was NOT executed.",
+            );
+            if let Some(obj) = out
+                .get_mut("structuredContent")
+                .and_then(Value::as_object_mut)
+            {
+                obj.insert("auto_scroll_attempted".to_string(), json!(true));
+                obj.insert("click_executed".to_string(), json!(false));
+                obj.insert("ambiguous".to_string(), json!(ambiguous));
+            }
+            return Ok(out);
+        }
+    }
+
+    if let Some(refused) = check_click_offscreen(state, tool_name, &args) {
+        return Ok(refused);
+    }
+    invoke_with_foreground_recovery(state, invoker, tool_name, args).await
+}
+
 /// Unified entry point for executing any `computer-` driver tool through the
 /// KumoBot middleware.
 pub async fn execute_computer_tool(
@@ -533,15 +741,26 @@ pub async fn execute_computer_tool(
         "get_window_state" => {
             execute_get_window_state(state, invoker, args, strip_injected_elements).await
         }
+        "get_desktop_state" => {
+            // Direct forward (no revision remap/recording, no projection):
+            // only the Lane A text transforms apply.
+            let mut result = invoker.invoke_raw(tool_name, args).await?;
+            apply_desktop_text_transforms(&mut result);
+            Ok(result)
+        }
         "scroll" => execute_scroll(state, invoker, args).await,
         "batch_actions" => {
             execute_batch_actions(state, invoker, args, strip_injected_elements).await
         }
+        "wait_for_change" => {
+            execute_wait_for_change(state, invoker, args, strip_injected_elements).await
+        }
+        "scroll_into_view" => {
+            execute_scroll_into_view(state, invoker, args, strip_injected_elements).await
+        }
         "click" | "double_click" | "right_click" => {
-            if let Some(refused) = check_click_offscreen(state, tool_name, &args) {
-                return Ok(refused);
-            }
-            invoke_with_foreground_recovery(state, invoker, tool_name, args).await
+            execute_click_with_auto_scroll(state, invoker, tool_name, args, strip_injected_elements)
+                .await
         }
         _ => invoke_with_foreground_recovery(state, invoker, tool_name, args).await,
     }

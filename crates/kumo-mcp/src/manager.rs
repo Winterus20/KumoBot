@@ -24,6 +24,7 @@ use kumo_provider::{ChatToolDef, ExternalToolProvider};
 use super::client::{call_output_from_result, McpClient};
 use super::computer_middleware::{
     augment_computer_tool_schema, execute_computer_tool, synthetic_batch_actions_mcp_info,
+    synthetic_scroll_into_view_mcp_info, synthetic_wait_for_change_mcp_info,
     ComputerMiddlewareState, RawDriverInvoker,
 };
 use super::{McpError, McpResult};
@@ -99,9 +100,11 @@ impl McpRegistry {
                     .insert(fqn, (server_id.clone(), tool.name.clone()));
             }
             if server_id.starts_with("computer-") {
-                let batch_fqn = format_mcp_tool_name(server_id, "batch_actions");
-                self.tool_index
-                    .insert(batch_fqn, (server_id.clone(), "batch_actions".to_string()));
+                for synthetic in ["batch_actions", "wait_for_change", "scroll_into_view"] {
+                    let fqn = format_mcp_tool_name(server_id, synthetic);
+                    self.tool_index
+                        .insert(fqn, (server_id.clone(), synthetic.to_string()));
+                }
             }
         }
     }
@@ -419,17 +422,24 @@ impl McpManager {
                 });
             }
             if is_computer_driver {
-                let batch = synthetic_batch_actions_mcp_info(server_id);
-                let fqn = format_mcp_tool_name(server_id, &batch.name);
-                let description = match &batch.description {
-                    Some(desc) if !desc.trim().is_empty() => format!("[MCP:{server_id}] {desc}"),
-                    _ => format!("[MCP:{server_id}] {}", batch.name),
-                };
-                defs.push(ChatToolDef {
-                    name: fqn,
-                    description,
-                    input_schema: batch.input_schema,
-                });
+                for info in [
+                    synthetic_batch_actions_mcp_info(server_id),
+                    synthetic_wait_for_change_mcp_info(server_id),
+                    synthetic_scroll_into_view_mcp_info(server_id),
+                ] {
+                    let fqn = format_mcp_tool_name(server_id, &info.name);
+                    let description = match &info.description {
+                        Some(desc) if !desc.trim().is_empty() => {
+                            format!("[MCP:{server_id}] {desc}")
+                        }
+                        _ => format!("[MCP:{server_id}] {}", info.name),
+                    };
+                    defs.push(ChatToolDef {
+                        name: fqn,
+                        description,
+                        input_schema: info.input_schema,
+                    });
+                }
             }
         }
         defs.sort_by(|a, b| a.name.cmp(&b.name));
@@ -1082,6 +1092,39 @@ rl.on("line", (line) => {
             .await
             .expect("allowlisted click passes the gate");
         assert_eq!(clicked, "clicked");
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn computer_server_advertises_all_three_synthetics() {
+        // The mock driver advertises 4 raw tools; a `computer-` server adds
+        // the three KumoBot synthetics to both the advertised defs and the
+        // routing index (4 raw + batch_actions + wait_for_change +
+        // scroll_into_view = 7 advertised defs).
+        let manager = McpManager::with_timeout(std::time::Duration::from_secs(5));
+        manager
+            .add_or_update_server(node_mock("computer-ccddeeff"))
+            .await;
+
+        let defs = manager.list_tool_defs().await;
+        assert_eq!(defs.len(), 7);
+        for synthetic in ["batch_actions", "wait_for_change", "scroll_into_view"] {
+            let fqn = format_mcp_tool_name("computer-ccddeeff", synthetic);
+            assert!(
+                defs.iter().any(|def| def.name == fqn),
+                "{fqn} must be advertised"
+            );
+        }
+        let reg = manager.inner.read().await;
+        for synthetic in ["batch_actions", "wait_for_change", "scroll_into_view"] {
+            let fqn = format_mcp_tool_name("computer-ccddeeff", synthetic);
+            assert_eq!(
+                reg.tool_index.get(&fqn),
+                Some(&("computer-ccddeeff".to_string(), synthetic.to_string())),
+                "{fqn} must route to the synthetic"
+            );
+        }
+        drop(reg);
         manager.shutdown_all().await;
     }
 

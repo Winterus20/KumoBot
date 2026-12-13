@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use super::{
     is_error_result, rewrite_result_revisions, tool_error_payload, CachedElement, CachedSnapshot,
@@ -128,6 +128,217 @@ fn is_markdown_tree_line(line: &str) -> Option<usize> {
     } else {
         None
     }
+}
+
+fn normalize_element_role(role: &str) -> String {
+    role.trim()
+        .trim_matches('"')
+        .to_ascii_lowercase()
+        .replace(['_', '-'], "")
+}
+
+fn is_menu_item_role(role: &str) -> bool {
+    normalize_element_role(role) == "menuitem"
+}
+
+/// Maximum accepted `capture_id` length (characters). Real ids look
+/// like `capture_<32 hex>_<16 digits>` (~57 chars); 128 leaves headroom
+/// without letting a hostile/driver-supplied value flood the header.
+pub(super) const MAX_CAPTURE_ID_LEN: usize = 128;
+
+/// A capture id is only ever *injected* into the tree header when it is
+/// a single token of `[A-Za-z0-9._-]`. Anything with whitespace,
+/// newlines or other punctuation could forge extra header fields
+/// (e.g. a fake `snapshot_id=`/`ui_tree_revision=`), so it is rejected
+/// outright: not injected, and structured content is left untouched.
+pub(super) fn is_valid_capture_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_CAPTURE_ID_LEN
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn structured_id_string(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if is_valid_capture_id(trimmed) {
+                Some(trimmed.to_string())
+            } else {
+                None
+            }
+        }
+        Value::Number(n) => n
+            .as_u64()
+            .map(|v| v.to_string())
+            .or_else(|| n.as_i64().map(|v| v.to_string())),
+        _ => None,
+    }
+}
+
+/// Read the driver's capture identifier from `structuredContent`. The
+/// in-repo fixtures carry no capture field, so accept the snake_case name
+/// plus camelCase variants (top-level first, then nested `state`) without
+/// mutating structured output.
+fn capture_id_from_map(sc: &Map<String, Value>) -> Option<String> {
+    for key in ["capture_id", "captureId", "captureID"] {
+        if let Some(id) = sc.get(key).and_then(structured_id_string) {
+            return Some(id);
+        }
+    }
+    let state = sc.get("state").and_then(Value::as_object)?;
+    for key in ["capture_id", "captureId", "captureID"] {
+        if let Some(id) = state.get(key).and_then(structured_id_string) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// Shared `capture_id` reader for every surface that surfaces one
+/// (`get_window_state` here, desktop state in `mod.rs`): top-level
+/// first, then nested `state`, string or number ids, validated by
+/// [`is_valid_capture_id`]. Returns `None` for absent/invalid ids so
+/// callers inject nothing.
+pub(super) fn capture_id_from_result(result: &Value) -> Option<String> {
+    let sc = result.get("structuredContent")?.as_object()?;
+    capture_id_from_map(sc)
+}
+
+fn map_lines_preserving_endings<F: FnMut(&str) -> String>(text: &str, mut f: F) -> String {
+    let mut out = String::with_capacity(text.len());
+    for chunk in text.split_inclusive('\n') {
+        let (line, ending) = match chunk.strip_suffix('\n') {
+            Some(without_lf) => match without_lf.strip_suffix('\r') {
+                Some(stripped) => (stripped, "\r\n"),
+                None => (without_lf, "\n"),
+            },
+            None => (chunk, ""),
+        };
+        out.push_str(&f(line));
+        out.push_str(ending);
+    }
+    out
+}
+
+/// Insert `capture_id=<id>` right after the `snapshot_id=<id>` token on the
+/// first header line that carries one. No-op when already present or when
+/// the text has no `snapshot_id=` token.
+pub(super) fn inject_capture_id_into_header(text: &str, capture_id: &str) -> String {
+    let capture_id = capture_id.trim();
+    if !is_valid_capture_id(capture_id) || text.contains("capture_id=") {
+        return text.to_string();
+    }
+    let mut injected = false;
+    map_lines_preserving_endings(text, |line| {
+        if injected {
+            return line.to_string();
+        }
+        let Some(pos) = line.find("snapshot_id=") else {
+            return line.to_string();
+        };
+        let token_start = pos + "snapshot_id=".len();
+        let token_end = line[token_start..]
+            .find(char::is_whitespace)
+            .map(|rel| token_start + rel)
+            .unwrap_or(line.len());
+        injected = true;
+        format!(
+            "{} capture_id={}{}",
+            &line[..token_end],
+            capture_id.trim(),
+            &line[token_end..]
+        )
+    })
+}
+
+fn strip_expand_from_actions_segment(line: &str) -> String {
+    let Some(start) = line.find("actions=[") else {
+        return line.to_string();
+    };
+    let inner_start = start + "actions=[".len();
+    let Some(rel_end) = line[inner_start..].find(']') else {
+        return line.to_string();
+    };
+    let inner_end = inner_start + rel_end;
+    let kept: Vec<&str> = line[inner_start..inner_end]
+        .split(',')
+        .map(str::trim)
+        .filter(|token| {
+            !token.is_empty() && !token.trim_matches('"').eq_ignore_ascii_case("expand")
+        })
+        .collect();
+    format!(
+        "{}actions=[{}]{}",
+        &line[..start],
+        kept.join(", "),
+        &line[inner_end + 1..]
+    )
+}
+
+/// Whether a tree line's *role* is `MenuItem`. Tree lines look like
+/// `- [47] MenuItem "File" actions=[expand, invoke]`: the role is the
+/// token immediately after the `[<index>]` token (or the first token
+/// after the leading `-` when a line carries no index). Scanning every
+/// token would also fire on a *label* containing the word (a `Button`
+/// labelled "MenuItem tricks" must keep its real `expand` action), so
+/// only the role position counts.
+fn is_index_token(token: &str) -> bool {
+    token.len() > 2
+        && token.starts_with('[')
+        && token.ends_with(']')
+        && token[1..token.len() - 1]
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+}
+
+fn role_token_is_menu_item(token: &str) -> bool {
+    is_menu_item_role(token.trim_matches(|c: char| matches!(c, '"' | '[' | ']' | ',' | ':')))
+}
+
+fn line_mentions_menu_item_role(line: &str) -> bool {
+    let mut tokens = line.split_whitespace();
+    let Some(first) = tokens.next() else {
+        return false;
+    };
+    if first == "-" {
+        // Tree marker: role follows the `[index]` token when present,
+        // otherwise the marker is directly followed by the role.
+        match tokens.next() {
+            Some(token) if is_index_token(token) => match tokens.next() {
+                Some(role) => role_token_is_menu_item(role),
+                None => false,
+            },
+            Some(role) => role_token_is_menu_item(role),
+            None => false,
+        }
+    } else if is_index_token(first) {
+        match tokens.next() {
+            Some(role) => role_token_is_menu_item(role),
+            None => false,
+        }
+    } else {
+        role_token_is_menu_item(first)
+    }
+}
+
+/// Drop the fake `expand` action from text lines for menu items. Classic
+/// Win32 menu items advertise `actions=[expand]` in the walked tree but have
+/// no ExpandCollapse pattern (`Pattern not found (0x80131509)` on click).
+/// Structured output is left untouched; only the text the agent reads is
+/// filtered. Non-menu items keep `expand` verbatim.
+pub(super) fn filter_fake_expand_actions(text: &str, menu_item_indices: &HashSet<u64>) -> String {
+    map_lines_preserving_endings(text, |line| {
+        let from_structured = parse_markdown_element_index(line)
+            .map(|(_, idx)| menu_item_indices.contains(&idx))
+            .unwrap_or(false);
+        if from_structured || line_mentions_menu_item_role(line) {
+            strip_expand_from_actions_segment(line)
+        } else {
+            line.to_string()
+        }
+    })
 }
 
 /// Annotate `[offscreen:<tag>]` markers on `tree_markdown` lines and optionally
@@ -392,6 +603,8 @@ pub(super) async fn execute_get_window_state(
 
     let mut cached_snapshot: Option<CachedSnapshot> = None;
     let mut small_rev_opt: Option<u64> = None;
+    let mut capture_id_opt: Option<String> = None;
+    let mut menu_item_indices: HashSet<u64> = HashSet::new();
 
     if let Some(sc) = result
         .get_mut("structuredContent")
@@ -415,6 +628,7 @@ pub(super) async fn execute_get_window_state(
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
+        capture_id_opt = capture_id_from_map(sc);
 
         let mut parsed_elements: Option<(CachedSnapshot, Option<usize>, bool, Option<Rect>)> = None;
         if let Some(elements_arr) = sc.get_mut("elements").and_then(Value::as_array_mut) {
@@ -436,6 +650,11 @@ pub(super) async fn execute_get_window_state(
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
+                if is_menu_item_role(&role) {
+                    if let Some(idx) = elem_index {
+                        menu_item_indices.insert(idx);
+                    }
+                }
                 let label = elem
                     .get("label")
                     .or_else(|| elem.get("name"))
@@ -603,6 +822,14 @@ pub(super) async fn execute_get_window_state(
                     } else {
                         rewritten
                     };
+                    // Text-only visibility fixes: surface `capture_id` next to
+                    // `snapshot_id` and drop the fake `expand` action from
+                    // menu-item lines. Structured content stays untouched.
+                    let projected = match capture_id_opt.as_deref() {
+                        Some(cid) => inject_capture_id_into_header(&projected, cid),
+                        None => projected,
+                    };
+                    let projected = filter_fake_expand_actions(&projected, &menu_item_indices);
                     item["text"] = Value::String(projected);
                 }
             }
@@ -626,4 +853,220 @@ pub(super) async fn execute_get_window_state(
     }
 
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use async_trait::async_trait;
+
+    use super::*;
+
+    struct StubDriver {
+        response: Value,
+    }
+
+    #[async_trait]
+    impl RawDriverInvoker for StubDriver {
+        async fn invoke_raw(&mut self, _tool_name: &str, _args: Value) -> Result<Value, String> {
+            Ok(self.response.clone())
+        }
+
+        fn check_takeover(&self, _tool_name: &str) -> Option<String> {
+            None
+        }
+    }
+
+    fn stub_window_state_payload(capture_id: Option<&str>) -> Value {
+        let md =
+            "window_id=1 pid=2 elements=2 snapshot_id=s1 ui_tree_revision=1797123428894416\n\n\
+            - [0] MenuItem \"File\" actions=[expand, invoke]\n\
+              - [1] Button \"OK\" actions=[expand]";
+        let mut sc = json!({
+            "pid": 2,
+            "window_id": 1,
+            "snapshot_id": "s1",
+            "ui_tree_revision": 1797123428894416u64,
+            "window_bounds": { "x": 0, "y": 0, "w": 800, "h": 600 },
+            "tree_format": "both",
+            "tree_markdown": md,
+            "elements": [
+                {
+                    "element_index": 0,
+                    "element_token": "s1:0",
+                    "role": "MenuItem",
+                    "label": "File",
+                    "actions": ["expand", "invoke"],
+                    "frame": { "x": 0, "y": 0, "w": 40, "h": 20 }
+                },
+                {
+                    "element_index": 1,
+                    "element_token": "s1:1",
+                    "role": "Button",
+                    "label": "OK",
+                    "actions": ["expand"],
+                    "frame": { "x": 0, "y": 20, "w": 40, "h": 20 }
+                }
+            ]
+        });
+        if let Some(cid) = capture_id {
+            sc["capture_id"] = json!(cid);
+        }
+        json!({
+            "content": [{ "type": "text", "text": md }],
+            "structuredContent": sc,
+            "isError": false
+        })
+    }
+
+    #[tokio::test]
+    async fn capture_id_reaches_header_and_menu_expand_is_filtered() {
+        let mut state = ComputerMiddlewareState::new();
+        let mut driver = StubDriver {
+            response: stub_window_state_payload(Some("cap-123")),
+        };
+        let res = execute_get_window_state(
+            &mut state,
+            &mut driver,
+            json!({ "pid": 2, "window_id": 1 }),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("snapshot_id=s1 capture_id=cap-123"), "{text}");
+        let menu_line = text.lines().find(|l| l.contains("[0]")).unwrap();
+        assert!(menu_line.contains("invoke"), "{menu_line}");
+        assert!(!menu_line.contains("expand"), "{menu_line}");
+        let button_line = text.lines().find(|l| l.contains("[1]")).unwrap();
+        assert!(button_line.contains("actions=[expand]"), "{button_line}");
+
+        // Structured content is untouched: raw actions lists survive verbatim.
+        assert_eq!(res["structuredContent"]["capture_id"], "cap-123");
+        assert_eq!(
+            res["structuredContent"]["elements"][0]["actions"],
+            json!(["expand", "invoke"])
+        );
+        assert_eq!(
+            res["structuredContent"]["elements"][1]["actions"],
+            json!(["expand"])
+        );
+    }
+
+    #[tokio::test]
+    async fn missing_capture_id_leaves_header_unchanged() {
+        let mut state = ComputerMiddlewareState::new();
+        let mut driver = StubDriver {
+            response: stub_window_state_payload(None),
+        };
+        let res = execute_get_window_state(
+            &mut state,
+            &mut driver,
+            json!({ "pid": 2, "window_id": 1 }),
+            false,
+        )
+        .await
+        .unwrap();
+
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("capture_id="), "{text}");
+        assert!(text.contains("snapshot_id=s1 ui_tree_revision=1"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn hostile_capture_id_is_never_injected_but_structured_stays() {
+        // Newline/space-bearing ids could forge extra header fields;
+        // they must not reach the header, while structured content is
+        // passed through untouched.
+        for hostile in ["cap-1\ninjected=1", "cap 1", "cap\t1", "cap;1"] {
+            let mut state = ComputerMiddlewareState::new();
+            let mut driver = StubDriver {
+                response: stub_window_state_payload(Some(hostile)),
+            };
+            let res = execute_get_window_state(
+                &mut state,
+                &mut driver,
+                json!({ "pid": 2, "window_id": 1 }),
+                false,
+            )
+            .await
+            .unwrap();
+            let text = res["content"][0]["text"].as_str().unwrap();
+            assert!(!text.contains("capture_id="), "{hostile:?}: {text}");
+            assert!(!text.contains("injected=1"), "{hostile:?}: {text}");
+            assert_eq!(res["structuredContent"]["capture_id"], hostile);
+        }
+    }
+
+    #[tokio::test]
+    async fn real_shaped_capture_id_passes_validation() {
+        let real = "capture_e5d8a1b2c3d4e5f6a7b8c9d0e1f2a3b4_0000000000000001";
+        assert!(is_valid_capture_id(real));
+        assert!(!is_valid_capture_id(""));
+        assert!(!is_valid_capture_id("a b"));
+        assert!(!is_valid_capture_id("a\nb"));
+        assert!(!is_valid_capture_id(&"x".repeat(MAX_CAPTURE_ID_LEN + 1)));
+
+        let mut state = ComputerMiddlewareState::new();
+        let mut driver = StubDriver {
+            response: stub_window_state_payload(Some(real)),
+        };
+        let res = execute_get_window_state(
+            &mut state,
+            &mut driver,
+            json!({ "pid": 2, "window_id": 1 }),
+            false,
+        )
+        .await
+        .unwrap();
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains(&format!("snapshot_id=s1 capture_id={real}")),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn menu_item_word_in_label_does_not_strip_expand() {
+        // Role position only: a Button whose *label* mentions MenuItem
+        // keeps `expand`; a real MenuItem role still strips it.
+        let text = "- [4] Button \"MenuItem tricks\" actions=[expand, invoke]\n\
+            - [5] MenuItem \"Tools\" actions=[expand, invoke]";
+        let out = filter_fake_expand_actions(text, &HashSet::new());
+        assert!(
+            out.contains("[4] Button \"MenuItem tricks\" actions=[expand, invoke]"),
+            "{out}"
+        );
+        assert!(
+            out.contains("[5] MenuItem \"Tools\" actions=[invoke]"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn strip_expand_keeps_label_text_and_non_menu_actions() {
+        let text = "- [3] MenuItem \"Expand gallery\" actions=[expand]\n\
+            - [4] Button \"Expand\" actions=[expand, invoke]";
+        let out = filter_fake_expand_actions(text, &HashSet::new());
+        assert!(out.contains("\"Expand gallery\" actions=[]"), "{out}");
+        assert!(
+            out.contains("[4] Button \"Expand\" actions=[expand, invoke]"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn inject_capture_id_is_idempotent_and_noops_without_snapshot_token() {
+        let once =
+            inject_capture_id_into_header("snapshot_id=s1 other=1\n- [0] Button \"x\"", "cap-9");
+        assert_eq!(
+            once,
+            "snapshot_id=s1 capture_id=cap-9 other=1\n- [0] Button \"x\""
+        );
+        assert_eq!(inject_capture_id_into_header(&once, "cap-9"), once);
+        assert_eq!(
+            inject_capture_id_into_header("no token here", "cap-9"),
+            "no token here"
+        );
+    }
 }

@@ -490,6 +490,7 @@ pub(crate) fn is_mutation_tool(raw_tool: &str) -> bool {
             | "kill_app"
             | "set_window_frame"
             | "batch_actions"
+            | "scroll_into_view"
     )
 }
 
@@ -497,7 +498,7 @@ pub(crate) fn is_mutation_tool(raw_tool: &str) -> bool {
 fn is_fresh_read_tool(raw_tool: &str) -> bool {
     matches!(
         raw_tool,
-        "get_window_state" | "get_desktop_state" | "verify_state"
+        "get_window_state" | "get_desktop_state" | "verify_state" | "wait_for_change"
     )
 }
 
@@ -2525,6 +2526,11 @@ mod tests {
         assert!(is_fresh_read_tool("get_desktop_state"));
         assert!(is_fresh_read_tool("verify_state"));
         assert!(!is_fresh_read_tool("list_windows"));
+        // Lane C synthetics: scroll is a mutation, wait is a fresh read.
+        assert!(is_mutation_tool("scroll_into_view"));
+        assert!(!is_mutation_tool("wait_for_change"));
+        assert!(is_fresh_read_tool("wait_for_change"));
+        assert!(!is_fresh_read_tool("scroll_into_view"));
     }
 
     #[test]

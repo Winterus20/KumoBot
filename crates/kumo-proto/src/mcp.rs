@@ -351,12 +351,37 @@ pub const COMPUTER_TOOL_ALLOWLIST: &[&str] = &[
 
 /// KumoBot-synthesized tools served by the computer middleware/relay
 /// (never forwarded as raw driver tools; every step runs through KumoBot gates).
-pub const COMPUTER_SYNTHETIC_TOOLS: &[&str] = &["batch_actions"];
+/// This list is separate from [`COMPUTER_TOOL_ALLOWLIST`] above, which
+/// stays the exact 37-name cua-driver partition (16 Reading + 21 Actions):
+/// synthetics join the model surface through the chain in
+/// [`is_model_surface_tool_allowed`] instead of inflating the driver
+/// partition. Class split: `wait_for_change` is a Reading tool,
+/// `scroll_into_view` (like `batch_actions`) is an Actions tool.
+pub const COMPUTER_SYNTHETIC_TOOLS: &[&str] =
+    &["batch_actions", "scroll_into_view", "wait_for_change"];
+
+/// KumoBot-synthesized tools that only read (never mutate the desktop):
+/// the Reading subset of [`COMPUTER_SYNTHETIC_TOOLS`]. `wait_for_change`
+/// polls reads until a change is observed; the other synthetics
+/// (`batch_actions`, `scroll_into_view`) act, so they stay mutations for
+/// takeover-holder purposes. Single source for the relay holder gate
+/// (`kumo-mcp::proxy`), whose mutation class must not refuse a read
+/// while the user holds control.
+pub const COMPUTER_SYNTHETIC_READ_TOOLS: &[&str] = &["wait_for_change"];
 
 /// Whether `raw_tool` names a KumoBot-synthesized computer tool.
 pub fn is_computer_synthetic_tool(raw_tool: &str) -> bool {
     let key = forbidden_match_key(raw_tool);
     COMPUTER_SYNTHETIC_TOOLS
+        .iter()
+        .any(|allowed| forbidden_match_key(allowed) == key)
+}
+
+/// Whether `raw_tool` names a read-only KumoBot-synthesized computer tool
+/// (see [`COMPUTER_SYNTHETIC_READ_TOOLS`]).
+pub fn is_computer_synthetic_read_tool(raw_tool: &str) -> bool {
+    let key = forbidden_match_key(raw_tool);
+    COMPUTER_SYNTHETIC_READ_TOOLS
         .iter()
         .any(|allowed| forbidden_match_key(allowed) == key)
 }
@@ -1540,6 +1565,36 @@ mod tests {
             "computer-ccddeeff",
             "run_script"
         ));
+    }
+
+    #[test]
+    fn synthetic_wait_and_scroll_tools_are_allowed_and_not_forbidden() {
+        // Reading synthetic + Actions synthetic join via the synthetic
+        // chain; the driver allowlist partition itself is unchanged.
+        assert_eq!(COMPUTER_SYNTHETIC_TOOLS.len(), 3);
+        assert_eq!(COMPUTER_TOOL_ALLOWLIST.len(), 37);
+        for name in ["wait_for_change", "scroll_into_view"] {
+            assert_eq!(computer_surface_forbidden_tool(name), None, "{name}");
+            assert!(is_computer_synthetic_tool(name), "{name}");
+            assert!(
+                is_model_surface_tool_allowed("computer-ccddeeff", name),
+                "{name}"
+            );
+            assert!(
+                !COMPUTER_TOOL_ALLOWLIST.contains(&name),
+                "{name} stays out of the 37-name driver partition"
+            );
+        }
+        assert!(is_computer_synthetic_tool("waitForChange"));
+        assert!(is_computer_synthetic_tool("scrollIntoView"));
+        // Read synthetics are exactly the Reading subset: `wait_for_change`
+        // reads, the other two act (`scroll_into_view` like `batch_actions`).
+        assert_eq!(COMPUTER_SYNTHETIC_READ_TOOLS, &["wait_for_change"]);
+        assert!(is_computer_synthetic_read_tool("wait_for_change"));
+        assert!(is_computer_synthetic_read_tool("waitForChange"));
+        assert!(!is_computer_synthetic_read_tool("scroll_into_view"));
+        assert!(!is_computer_synthetic_read_tool("batch_actions"));
+        assert!(!is_computer_synthetic_read_tool("click"));
     }
 
     #[test]

@@ -56,8 +56,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use kumo_proto::{
-    computer_surface_forbidden_tool, is_computer_synthetic_tool, is_model_surface_tool_allowed,
-    single_line_echo, McpServerConfig, COMPUTER_TOOL_ALLOWLIST, MCP_NONASCII_SEGMENT_MARKER,
+    computer_surface_forbidden_tool, is_computer_synthetic_read_tool, is_computer_synthetic_tool,
+    is_model_surface_tool_allowed, single_line_echo, McpServerConfig, COMPUTER_TOOL_ALLOWLIST,
+    MCP_NONASCII_SEGMENT_MARKER,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -513,8 +514,12 @@ pub fn proxy_is_mutation_tool(server_id: &str, name: &str) -> bool {
     if !is_model_surface_tool_allowed(server_id, name) {
         return false;
     }
+    // Synthetics split by class (proto `COMPUTER_SYNTHETIC_READ_TOOLS`):
+    // a read synthetic (`wait_for_change`) is not a mutation and passes the
+    // holder gate like every other read; acting synthetics
+    // (`batch_actions`, `scroll_into_view`) are mutations.
     if is_computer_synthetic_tool(name) {
-        return true;
+        return !is_computer_synthetic_read_tool(name);
     }
     let key = normalized_tool_key(name);
     COMPUTER_TOOL_ALLOWLIST[COMPUTER_READING_SECTION_LEN..]
@@ -557,7 +562,11 @@ pub fn holder_gate_refusal(
 /// refuse is removed; the rest of the payload (descriptions, schemas,
 /// cursor fields) is preserved verbatim. A malformed payload passes
 /// through untouched — the shape checks belong to the client, and hiding
-/// tools is the only transformation this function owns.
+/// tools is the only transformation this function owns. The relay handler
+/// runs `augment_tools_list_response` on the filtered payload afterwards
+/// (see the `tools/list` arm of `ComputerProxyHandler::handle`), so the
+/// relay advertises the same KumoBot-only params (`content_only`, …) and
+/// the synthetic `batch_actions` as the native manager surface.
 pub fn filter_tools_list_response(response: &Value, server_id: &str) -> Value {
     let mut out = response.clone();
     let Some(tools) = out
@@ -1104,6 +1113,71 @@ mod tests {
     }
 
     #[test]
+    fn relay_tools_list_pipeline_augments_raw_driver_schema() {
+        // The handler pipeline (filter, then augment) must advertise the
+        // KumoBot-only `content_only` on the relay surface from a raw
+        // driver payload, exactly like the native manager surface.
+        let raw = json!({
+            "jsonrpc": "2.0",
+            "id": 7,
+            "result": {
+                "tools": [
+                    {
+                        "name": "get_window_state",
+                        "description": "Walk tree",
+                        "inputSchema": {
+                            "type": "object",
+                            "properties": { "pid": { "type": "integer" } }
+                        }
+                    },
+                    {
+                        "name": "run_script",
+                        "description": "code exec",
+                        "inputSchema": { "type": "object" }
+                    }
+                ]
+            }
+        });
+        let mut relayed = filter_tools_list_response(&raw, &server_id());
+        augment_tools_list_response(&mut relayed, &server_id());
+        let tools = relayed["result"]["tools"].as_array().expect("tools array");
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|tool| tool.get("name").and_then(Value::as_str))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "get_window_state",
+                "batch_actions",
+                "wait_for_change",
+                "scroll_into_view"
+            ]
+        );
+        let gws = tools
+            .iter()
+            .find(|tool| tool["name"] == "get_window_state")
+            .expect("get_window_state survives the relay pipeline");
+        assert!(gws["inputSchema"]["properties"]["content_only"].is_object());
+        assert_eq!(
+            gws["inputSchema"]["properties"]["content_only"]["type"],
+            "boolean"
+        );
+        assert_eq!(
+            gws["inputSchema"]["properties"]["content_only"]["default"],
+            false
+        );
+        // The synthetic batch tool carries the observe_screenshot option.
+        let batch = tools
+            .iter()
+            .find(|tool| tool["name"] == "batch_actions")
+            .expect("batch_actions advertised");
+        let prop = &batch["inputSchema"]["properties"]["observe_screenshot"];
+        assert_eq!(prop["type"], "boolean");
+        assert_eq!(prop["default"], false);
+    }
+
+    #[test]
     fn call_gate_refuses_forbidden_and_unlisted_names() {
         let id = server_id();
         for forbidden in [
@@ -1317,6 +1391,8 @@ mod tests {
             "launch_app",
             "kill_app",
             "set_window_frame",
+            // Synthetic Actions tool (proxy synthetic shortcut).
+            "scroll_into_view",
         ] {
             assert!(proxy_is_mutation_tool(&id, mutation), "{mutation}");
         }
@@ -1324,6 +1400,25 @@ mod tests {
         for read in &COMPUTER_TOOL_ALLOWLIST[..COMPUTER_READING_SECTION_LEN] {
             assert!(!proxy_is_mutation_tool(&id, read), "{read} must read-pass");
         }
+        // The read synthetic passes the holder gate; the acting synthetic
+        // (`scroll_into_view`, asserted above as a mutation) does not.
+        assert!(
+            !proxy_is_mutation_tool(&id, "wait_for_change"),
+            "wait_for_change is a read synthetic"
+        );
+        assert!(
+            !proxy_is_mutation_tool(&id, "waitForChange"),
+            "camelCase read synthetic"
+        );
+        assert_eq!(
+            holder_gate_refusal(&id, "wait_for_change", TakeoverHolderProbe::User),
+            None,
+            "wait_for_change reads pass while the user holds control"
+        );
+        assert!(
+            holder_gate_refusal(&id, "scroll_into_view", TakeoverHolderProbe::User).is_some(),
+            "scroll_into_view is refused while the user holds control"
+        );
         // Normalized spellings classify like their canonical names.
         assert!(
             proxy_is_mutation_tool(&id, "Click"),
