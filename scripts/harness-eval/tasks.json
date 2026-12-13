@@ -1,0 +1,90 @@
+{
+  "version": 1,
+  "description": "Fixed local evaluation set for harness changes (P0 measurement floor). One JSON object, one tasks array. eval.ps1 -List validates this schema: every task must carry id, class, prompt, check, expect_files, notes. check commands are deliberately compile gates (cargo check -p <crate>) so they are deterministic, need no network or running service and stay inside the cheap build budget; a run counts as a pass when the turn finished, the check is green AND at least one expected file was touched, because a check alone cannot tell 'did the work' from 'did nothing'.",
+  "tasks": [
+    {
+      "id": "ci-affected-mixed-paths-test",
+      "class": "test",
+      "prompt": "scripts/ci/test_affected.py içine, aynı değişiklik kümesinde hem crate içi (crates/kumo-hooks/src/lib.rs) hem crate dışı (docs/x.md) yol varken crate dışı yolun affected kümelerini büyütmediğini kanıtlayan bir unittest ekle.",
+      "check": "python -B -m unittest discover -s scripts/ci",
+      "expect_files": [
+        "scripts/ci/test_affected.py"
+      ],
+      "notes": "Stdlib unittest, git ve ağ gerektirmez; 28 test ~0.03 sn. -B bayrağı scripts/ci/__pycache__ bırakmasın diye var. Karma yol durumu mevcut testlerde ayrı kapsanmıyor."
+    },
+    {
+      "id": "hooks-perm-expand-tests",
+      "class": "test",
+      "prompt": "crates/kumo-hooks/src/tests.rs içine, permissions_expanded'ın izin daraltmayı (hooks listeden çıkarma, kv/memory seviyesi düşürme) genişleme saymadığını ve yalnız gerçek genişlemeyi yakaladığını kanıtlayan birim testleri ekle.",
+      "check": "cargo check -p kumo-hooks",
+      "expect_files": [
+        "crates/kumo-hooks/src/tests.rs",
+        "crates/kumo-hooks/src/pipeline.rs"
+      ],
+      "notes": "permissions_expanded (pipeline.rs:191) mevcut testlerde yalnız dolaylı kapsanıyor; daraltma/negatif dal hiç test edilmiyor."
+    },
+    {
+      "id": "memory-recall-ladder-tests",
+      "class": "test",
+      "prompt": "crates/kumo-memory/src/recall.rs içine, recall_query_ladder'ın kısa terimleri eleme, 3'lük ve 2'lik dilimleri büyükten küçüğe seçme ve tam sorguyla aynı olan adayı tekrar eklememe davranışını kanıtlayan birim testleri ekle.",
+      "check": "cargo check -p kumo-memory",
+      "expect_files": [
+        "crates/kumo-memory/src/recall.rs",
+        "crates/kumo-memory/src/tests.rs"
+      ],
+      "notes": "recall_query_ladder (recall.rs:113) saf fonksiyon; sıralı dilim mantığı testsiz."
+    },
+    {
+      "id": "vault-placeholder-guard",
+      "class": "fix",
+      "prompt": "crates/kumo-security/src/vault.rs içindeki resolve_template, kapanmamış '{{secret:' ile boş '{{secret:}}' durumlarını ayırt etsin: kapanmamış yer tutucu literal kalsın, boş isim InvalidKeyName hatası versin ve hata mesajı sır adını/değeri sızdırmasın; bunu birim testle kanıtla.",
+      "check": "cargo check -p kumo-security",
+      "expect_files": [
+        "crates/kumo-security/src/vault.rs"
+      ],
+      "notes": "vault.rs:238-262. Kapanmamış yer tutucu sessizce literal dönüyor; boş isim dalı test edilmiyor."
+    },
+    {
+      "id": "store-rail-id-normalize",
+      "class": "fix",
+      "prompt": "crates/kumo-store/src/usage.rs içindeki rail_id_for_provider, sağlayıcı değerini eşlemeden önce baştaki/sondaki boşluğu kırpsın ve büyük/küçük harf farkını tolere etsin (' Copilot_SDK ' gibi girdiler de rail id'sine dönsün); bilinmeyen değer None dönmeye devam etsin ve bunu tests/usage.rs içinde kanıtla.",
+      "check": "cargo check -p kumo-store",
+      "expect_files": [
+        "crates/kumo-store/src/usage.rs",
+        "crates/kumo-store/src/tests/usage.rs"
+      ],
+      "notes": "usage.rs:128. Bugün yalnız tam eşleşen iki yazım tanınıyor; boşluk/harf farkı telemetry kırılımını sessizce düşürüyor."
+    },
+    {
+      "id": "provider-cost-helper",
+      "class": "refactor",
+      "prompt": "crates/kumo-provider/src/pricing.rs içinde ModelPrice::cost_usd gövdesindeki dört çarpımı, token sayısı ile milyon-token fiyatını alan tek bir per_mtok_cost yardımcısına indir; imzalar ve dönen değerler değişmesin, mevcut testler aynen geçsin.",
+      "check": "cargo check -p kumo-provider",
+      "expect_files": [
+        "crates/kumo-provider/src/pricing.rs"
+      ],
+      "notes": "pricing.rs:94. Saf refactor: davranış aynı kalmalı, tek sorumluluk kazanılmalı."
+    },
+    {
+      "id": "agent-schema-items-bounds",
+      "class": "fix",
+      "prompt": "crates/kumo-agent/src/tools/validation.rs içindeki şema doğrulaması dizi alanlarda minItems/maxItems sınırlarını da uygulasın ve ihlalde hangi alanın sınırı aştığını söyleyen hata döndürsün; mevcut additionalProperties davranışı bozulmasın, eklenen dalı birim testle kanıtla.",
+      "check": "cargo check -p kumo-agent",
+      "expect_files": [
+        "crates/kumo-agent/src/tools/validation.rs"
+      ],
+      "notes": "validation.rs:137 items doğrulaması var ama minItems/maxItems yok; model çok elemanlı dizi gönderdiğinde sınır sessizce geçiyor."
+    },
+    {
+      "id": "external-copilot-probe-stub",
+      "class": "stub",
+      "prompt": "crates/kumo-external/src/quota_probe içine, copilot rail'i için ağ çağrısı yapmayan ve boş QuotaProbeResult listesi döndüren probe_copilot iskeletini ekle; neden boş döndüğünü (genel kota uç noktası yok) doc-yorumunda yaz, quota_probe.rs içinden pub use ile dışa aç ve bunu birim testle sabitle.",
+      "check": "cargo check -p kumo-external",
+      "expect_files": [
+        "crates/kumo-external/src/quota_probe.rs",
+        "crates/kumo-external/src/quota_probe/*.rs"
+      ],
+      "notes": "RAIL_COPILOT sabiti var ama probe yok; bilinçli iskelet, davranış eklemez."
+    }
+  ]
+}
