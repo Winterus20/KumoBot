@@ -1,9 +1,11 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 
 use super::core::{append_truncation_marker, cap_tool_output, DEFAULT_TOOL_OUTPUT_MAX_BYTES};
+use super::weaken::ensure_no_test_weakening;
 
 /// Upper bound on how much of a file `fs_read` will scan while selecting lines.
 /// Ranged reads of larger files get an explicit error pointing at
@@ -13,6 +15,14 @@ const MAX_FS_READ_SCAN_BYTES: u64 = 16 * 1024 * 1024;
 
 /// Cap on how many extra lines `fs_read` will scan just to report a total.
 const MAX_COUNT_LINES: usize = 1_000_000;
+
+/// Hex characters in an `[path#hash]` anchor. Short enough to stay cheap in the
+/// model's context, long enough that a collision within one session is implausible.
+const ANCHOR_HASH_CHARS: usize = 12;
+
+/// Files larger than this are too expensive to hash on every read, so their anchor
+/// says the hash is unavailable instead of pretending to be verified.
+const ANCHOR_HASH_MAX_BYTES: u64 = MAX_FS_READ_SCAN_BYTES;
 
 /// Executes `fs_glob`: walks the workspace and returns paths matching the pattern.
 ///
@@ -357,6 +367,29 @@ pub async fn exec_fs_read(workspace_root: &Path, args: &Value) -> Result<String,
     exec_fs_read_capped(workspace_root, args, DEFAULT_TOOL_OUTPUT_MAX_BYTES).await
 }
 
+/// Deterministic short digest of the whole file contents.
+///
+/// `DefaultHasher` keeps this dependency-free; the value only has to detect that a
+/// file changed within one session, so cross-toolchain stability is not claimed.
+fn content_hash(bytes: &[u8]) -> String {
+    let mut hasher = DefaultHasher::new();
+    bytes.hash(&mut hasher);
+    let digest = format!("{:016x}", hasher.finish());
+    digest.chars().take(ANCHOR_HASH_CHARS).collect()
+}
+
+/// `[path#hash]` anchor for a read. The digest covers the **whole** file, so a
+/// ranged read still notices an edit made after it.
+async fn read_anchor(target: &Path, path_str: &str, file_len: u64) -> String {
+    if file_len > ANCHOR_HASH_MAX_BYTES {
+        return format!("[{path_str}#hash-unavailable:{file_len}-bytes]");
+    }
+    match tokio::fs::read(target).await {
+        Ok(bytes) => format!("[{path_str}#{}]", content_hash(&bytes)),
+        Err(err) => format!("[{path_str}#hash-unavailable:{err}]"),
+    }
+}
+
 /// Reads a file with line selection applied *before* the byte budget, so line
 /// ranges past the byte cap still work. Output is truncated on a char boundary
 /// with an explicit marker carrying the file's total line count.
@@ -394,14 +427,20 @@ pub async fn exec_fs_read_capped(
 
     if start_line.is_none() && end_line.is_none() {
         if file_len <= max_output_bytes as u64 || file_len > MAX_FS_READ_SCAN_BYTES {
-            // Fits as-is, or too large to line-scan: raw text with a byte marker.
-            return read_whole_file_capped(&target, max_output_bytes, file_len).await;
+            // Fits as-is, or too large to line-scan: raw text with a byte marker,
+            // prefixed by the content anchor so a later edit can be verified.
+            let raw = read_whole_file_capped(&target, max_output_bytes, file_len).await?;
+            let anchor = read_anchor(&target, path_str, file_len).await;
+            return Ok(format!("{anchor}\n{raw}"));
         }
         // Would be truncated: switch to the numbered form so the model gets
         // line numbers, the total line count, and a range to continue from.
-        return read_line_range(&target, path_str, Some(1), None, max_output_bytes, file_len).await;
+        let numbered =
+            read_line_range(&target, path_str, Some(1), None, max_output_bytes, file_len).await?;
+        let anchor = read_anchor(&target, path_str, file_len).await;
+        return Ok(format!("{numbered}\n\n{anchor}"));
     }
-    read_line_range(
+    let numbered = read_line_range(
         &target,
         path_str,
         start_line,
@@ -409,7 +448,11 @@ pub async fn exec_fs_read_capped(
         max_output_bytes,
         file_len,
     )
-    .await
+    .await?;
+    // Numbered lines stay byte-identical; the anchor rides after them so line
+    // numbers remain what the model greps for.
+    let anchor = read_anchor(&target, path_str, file_len).await;
+    Ok(format!("{numbered}\n\n{anchor}"))
 }
 
 fn parse_line_arg(args: &Value, key: &str) -> Result<Option<usize>, String> {
@@ -675,6 +718,16 @@ async fn count_remaining_lines(
     }
 }
 
+/// Reads an optional boolean argument, treating a missing or explicit `null` as
+/// `false`. Errors name the tool so the model can retry with a correct payload.
+fn parse_bool_arg(args: &Value, key: &str, tool: &str) -> Result<bool, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(flag)) => Ok(*flag),
+        Some(other) => Err(format!("{tool}: '{key}' must be a boolean (got {other})")),
+    }
+}
+
 pub async fn exec_fs_write(workspace_root: &Path, args: &Value) -> Result<String, String> {
     let path_str = args
         .get("path")
@@ -684,8 +737,18 @@ pub async fn exec_fs_write(workspace_root: &Path, args: &Value) -> Result<String
         .get("content")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "fs_write requires string 'content'".to_string())?;
+    let allow_test_weakening = parse_bool_arg(args, "allow_test_weakening", "fs_write")?;
 
     let target = resolve_workspace_path(workspace_root, path_str)?;
+
+    // A whole-file write can delete assertions just as easily as an edit can, so
+    // the same diff-scoped gate runs here, comparing the file on disk with the
+    // payload. A missing or non-UTF-8 file contributes no old lines.
+    if !allow_test_weakening {
+        let existing = tokio::fs::read_to_string(&target).await.unwrap_or_default();
+        ensure_no_test_weakening("fs_write", path_str, &existing, content)?;
+    }
+
     if let Some(parent) = target.parent() {
         tokio::fs::create_dir_all(parent)
             .await
@@ -699,6 +762,7 @@ pub async fn exec_fs_write(workspace_root: &Path, args: &Value) -> Result<String
         "ok": true,
         "path": path_str,
         "bytes_written": content.len(),
+        "test_weakening_overridden": allow_test_weakening,
     })
     .to_string())
 }
@@ -722,12 +786,18 @@ pub fn exec_fs_edit(workspace_root: &Path, args: &Value) -> Result<String, Strin
         .get("new_string")
         .and_then(|v| v.as_str())
         .ok_or_else(|| "fs_edit requires string 'new_string'".to_string())?;
-    let replace_all = match args.get("replace_all") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(flag)) => *flag,
+    let replace_all = parse_bool_arg(args, "replace_all", "fs_edit")?;
+    let allow_test_weakening = parse_bool_arg(args, "allow_test_weakening", "fs_edit")?;
+    let expect_hash = match args.get("expect_hash") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => Some(normalize_expect_hash(raw).ok_or_else(|| {
+            format!(
+                "fs_edit: 'expect_hash' must be a {ANCHOR_HASH_CHARS}-character hex content hash or an fs_read anchor like `[path#hash]` (got {raw:?})"
+            )
+        })?),
         Some(other) => {
             return Err(format!(
-                "fs_edit: 'replace_all' must be a boolean (got {other})"
+                "fs_edit: 'expect_hash' must be a string (got {other})"
             ))
         }
     };
@@ -748,6 +818,17 @@ pub fn exec_fs_edit(workspace_root: &Path, args: &Value) -> Result<String, Strin
             target.display()
         )
     })?;
+
+    // A stale anchor means the model is editing a revision it never saw; refuse
+    // before any matching work so the failure is unambiguous.
+    if let Some(expected) = &expect_hash {
+        let current = content_hash(content.as_bytes());
+        if current != expected.as_str() {
+            return Err(format!(
+                "fs_edit: stale anchor: expected #{expected}, current #{current} — re-read the file"
+            ));
+        }
+    }
 
     let occurrences = content.match_indices(old_string).count();
     if occurrences == 0 {
@@ -772,20 +853,54 @@ pub fn exec_fs_edit(workspace_root: &Path, args: &Value) -> Result<String, Strin
     if updated == content {
         return Ok(format!("fs_edit: no changes applied to '{path_str}'"));
     }
+    // Diff-scoped guard: only the lines this edit adds or drops are inspected, so
+    // ignored tests that already shipped never produce a false positive.
+    if !allow_test_weakening {
+        ensure_no_test_weakening("fs_edit", path_str, &content, &updated)?;
+    }
     std::fs::write(&target, updated.as_bytes())
         .map_err(|e| format!("fs_edit: failed to write '{}': {e}", target.display()))?;
 
+    let override_note = if allow_test_weakening {
+        " (test-weakening gate overridden by allow_test_weakening:true)"
+    } else {
+        ""
+    };
     if replace_all && occurrences > 1 {
         Ok(format!(
-            "fs_edit: replaced {occurrences} occurrences of old_string in '{path_str}' (first at line {first_match_line}); file is now {} bytes",
+            "fs_edit: replaced {occurrences} occurrences of old_string in '{path_str}' (first at line {first_match_line}); file is now {} bytes{override_note}",
             updated.len()
         ))
     } else {
         Ok(format!(
-            "fs_edit: replaced 1 occurrence at line {first_match_line} in '{path_str}'; file is now {} bytes",
+            "fs_edit: replaced 1 occurrence at line {first_match_line} in '{path_str}'; file is now {} bytes{override_note}",
             updated.len()
         ))
     }
+}
+
+/// Accepts `abc123def456`, `#abc123def456`, or a full `[path#abc123def456]` anchor and
+/// normalizes to lowercase hex. Anything else is rejected so a truncated hash can
+/// never silently compare unequal.
+fn normalize_expect_hash(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let tail = match trimmed.rsplit_once('#') {
+        Some((_, tail)) => tail,
+        None => trimmed,
+    };
+    let mut chars = tail.chars();
+    let mut hex = String::with_capacity(ANCHOR_HASH_CHARS);
+    while hex.len() < ANCHOR_HASH_CHARS {
+        match chars.next() {
+            Some(c) if c.is_ascii_hexdigit() => hex.push(c),
+            _ => return None,
+        }
+    }
+    let rest: String = chars.collect();
+    if !rest.is_empty() && !rest.starts_with(']') {
+        return None;
+    }
+    Some(hex.to_ascii_lowercase())
 }
 
 fn line_of_offset(content: &str, offset: usize) -> usize {
@@ -879,4 +994,358 @@ fn excerpt_around_line(content: &str, line_no: usize, context: usize) -> String 
         out.push(format!("{number}: {}", lines[number - 1]));
     }
     cap_tool_output(out.join("\n"), 1024)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{json, Value};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    struct TempDir {
+        root: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            let root = std::env::temp_dir().join(format!(
+                "kumo_fs_{label}_{}_{}",
+                std::process::id(),
+                NEXT_TEMP.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir_all(&root).unwrap();
+            Self { root }
+        }
+
+        fn path(&self, name: &str) -> PathBuf {
+            self.root.join(name)
+        }
+
+        fn write(&self, name: &str, contents: &str) -> PathBuf {
+            let path = self.path(name);
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(&path, contents).unwrap();
+            path
+        }
+
+        fn read(&self, name: &str) -> String {
+            std::fs::read_to_string(self.path(name)).unwrap()
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    fn hash_of(path: &std::path::Path) -> String {
+        content_hash(&std::fs::read(path).unwrap())
+    }
+
+    /// Positive case: both output forms carry the same whole-file anchor, so a
+    /// ranged read can still detect a later edit.
+    #[tokio::test]
+    async fn fs_read_anchor_covers_the_whole_file_in_both_forms() {
+        let dir = TempDir::new("anchor_forms");
+        dir.write("app.txt", "alpha\nbeta\ngamma\n");
+        let expected = hash_of(&dir.path("app.txt"));
+
+        let raw = exec_fs_read(&dir.root, &json!({ "path": "app.txt" }))
+            .await
+            .unwrap();
+        let first_line = raw.lines().next().unwrap();
+        assert_eq!(first_line, format!("[app.txt#{expected}]"), "got {raw}");
+        assert!(raw.contains("alpha\nbeta\ngamma\n"), "got {raw}");
+
+        // One line out of the middle still hashes the whole file.
+        let numbered = exec_fs_read_capped(
+            &dir.root,
+            &json!({ "path": "app.txt", "start_line": 2, "end_line": 2 }),
+            4096,
+        )
+        .await
+        .unwrap();
+        let (body, anchor) = numbered.rsplit_once("\n\n").expect("body and anchor");
+        assert_eq!(body, "2: beta", "numbered lines must stay untouched");
+        assert_eq!(anchor, format!("[app.txt#{expected}]"), "got {numbered}");
+
+        // Editing the file changes the hash a later read would hand out.
+        dir.write("app.txt", "alpha\nBETA\ngamma\n");
+        assert_ne!(expected, hash_of(&dir.path("app.txt")));
+    }
+
+    /// The truncation marker keeps its place; the anchor rides after it.
+    #[tokio::test]
+    async fn truncated_numbered_read_keeps_anchor_after_the_marker() {
+        let dir = TempDir::new("anchor_trunc");
+        dir.write("app.txt", "alpha\nbeta\ngamma\ndelta\n");
+        let expected = hash_of(&dir.path("app.txt"));
+        let out = exec_fs_read_capped(&dir.root, &json!({ "path": "app.txt" }), 8)
+            .await
+            .unwrap();
+        assert!(out.starts_with("1: alpha"), "got {out}");
+        assert!(out.contains("[truncated:"), "got {out}");
+        assert!(
+            out.ends_with(&format!("[app.txt#{expected}]")),
+            "got {out}"
+        );
+    }
+
+    /// Files past the hash budget say so instead of pretending to be verified.
+    #[tokio::test]
+    async fn oversized_file_anchor_reports_the_hash_as_unavailable() {
+        let dir = TempDir::new("anchor_oversize");
+        let path = dir.path("big.txt");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(20 * 1024 * 1024).unwrap();
+        drop(file);
+        let out = exec_fs_read_capped(&dir.root, &json!({ "path": "big.txt" }), 32)
+            .await
+            .unwrap();
+        assert_eq!(
+            out.lines().next().unwrap(),
+            "[big.txt#hash-unavailable:20971520-bytes]",
+            "got {out}"
+        );
+    }
+
+    /// Reverse case: an edit that arrives with a hash from before the file changed
+    /// is refused and the file keeps its new contents.
+    #[test]
+    fn fs_edit_rejects_a_stale_anchor_without_writing() {
+        let dir = TempDir::new("stale_anchor");
+        dir.write("app.txt", "alpha\nbeta\n");
+        let stale = hash_of(&dir.path("app.txt"));
+        // Another writer touched the file after the read the model is holding.
+        dir.write("app.txt", "alpha\nbeta\ngamma\n");
+        let current = hash_of(&dir.path("app.txt"));
+
+        let err = exec_fs_edit(
+            &dir.root,
+            &json!({
+                "path": "app.txt",
+                "old_string": "beta",
+                "new_string": "BETA",
+                "expect_hash": stale,
+            }),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains(&format!(
+                "stale anchor: expected #{stale}, current #{current} — re-read the file"
+            )),
+            "got {err}"
+        );
+        assert_eq!(dir.read("app.txt"), "alpha\nbeta\ngamma\n");
+    }
+
+    /// Positive case: a current hash (plain or a full anchor string) lets the edit
+    /// through, and the file is written.
+    #[test]
+    fn fs_edit_accepts_a_current_anchor() {
+        let dir = TempDir::new("current_anchor");
+        dir.write("app.txt", "alpha\nbeta\n");
+        let anchor = format!("[app.txt#{}]", hash_of(&dir.path("app.txt")));
+
+        let out = exec_fs_edit(
+            &dir.root,
+            &json!({
+                "path": "app.txt",
+                "old_string": "beta",
+                "new_string": "BETA",
+                "expect_hash": anchor,
+            }),
+        )
+        .unwrap();
+        assert!(out.contains("replaced 1 occurrence at line 2"), "got {out}");
+        assert_eq!(dir.read("app.txt"), "alpha\nBETA\n");
+
+        // The bare hex form is accepted too.
+        let bare = hash_of(&dir.path("app.txt"));
+        let out = exec_fs_edit(
+            &dir.root,
+            &json!({
+                "path": "app.txt",
+                "old_string": "BETA",
+                "new_string": "beta",
+                "expect_hash": bare,
+            }),
+        )
+        .unwrap();
+        assert!(out.contains("replaced 1 occurrence at line 2"), "got {out}");
+    }
+
+    /// Reverse case: malformed hashes are rejected up front instead of compared.
+    #[test]
+    fn fs_edit_rejects_a_malformed_expect_hash() {
+        let dir = TempDir::new("bad_hash");
+        dir.write("app.txt", "alpha\nbeta\n");
+        for bad in [json!("abc"), json!("abc123def45"), json!("zzzzzzzzzzzz"), json!(7)] {
+            let err = exec_fs_edit(
+                &dir.root,
+                &json!({ "path": "app.txt", "old_string": "beta", "new_string": "BETA", "expect_hash": bad }),
+            )
+            .unwrap_err();
+            assert!(err.contains("'expect_hash' must be"), "got {err}");
+        }
+        assert_eq!(dir.read("app.txt"), "alpha\nbeta\n");
+    }
+
+    /// Reverse case: adding `#[ignore]` to a test is refused; the override applies.
+    #[test]
+    fn fs_edit_gate_refuses_an_added_ignore_in_a_test_file() {
+        let dir = TempDir::new("gate_ignore");
+        let original = "#[cfg(test)]\nmod tests {\n    #[test]\n    fn it_works() {\n        assert!(true);\n    }\n}\n";
+        dir.write("src/lib.rs", original);
+
+        let err = exec_fs_edit(
+            &dir.root,
+            &json!({
+                "path": "src/lib.rs",
+                "old_string": "    #[test]\n    fn it_works",
+                "new_string": "    #[test]\n    #[ignore]\n    fn it_works",
+            }),
+        )
+        .unwrap_err();
+        assert!(err.contains("test-weakening gate rejected"), "got {err}");
+        assert!(err.contains("#[ignore]"), "got {err}");
+        assert!(err.contains("added line 4"), "got {err}");
+        assert_eq!(dir.read("src/lib.rs"), original);
+
+        let out = exec_fs_edit(
+            &dir.root,
+            &json!({
+                "path": "src/lib.rs",
+                "old_string": "    #[test]\n    fn it_works",
+                "new_string": "    #[test]\n    #[ignore]\n    fn it_works",
+                "allow_test_weakening": true,
+            }),
+        )
+        .unwrap();
+        assert!(out.contains("test-weakening gate overridden"), "got {out}");
+        assert!(dir.read("src/lib.rs").contains("#[ignore]"));
+    }
+
+    /// Reverse case: deleting an assertion from a test file is refused.
+    #[test]
+    fn fs_edit_gate_refuses_a_deleted_assertion_in_a_test_file() {
+        let dir = TempDir::new("gate_assert");
+        let original = "#[test]\nfn covers() {\n    let value = 1;\n    assert_eq!(value, 1);\n}\n";
+        dir.write("crates/x/tests/cover.rs", original);
+
+        let err = exec_fs_edit(
+            &dir.root,
+            &json!({
+                "path": "crates/x/tests/cover.rs",
+                "old_string": "    assert_eq!(value, 1);\n",
+                "new_string": "",
+            }),
+        )
+        .unwrap_err();
+        assert!(err.contains("test-weakening gate rejected"), "got {err}");
+        assert!(err.contains("assert_eq!"), "got {err}");
+        assert!(err.contains("test coverage"), "got {err}");
+        assert_eq!(dir.read("crates/x/tests/cover.rs"), original);
+    }
+
+    /// Diff scope: an already-shipped `#[ignore]` never trips an unrelated edit.
+    #[test]
+    fn fs_edit_gate_ignores_pre_existing_ignored_tests() {
+        let dir = TempDir::new("gate_pre_ignore");
+        dir.write(
+            "src/lib.rs",
+            "#[cfg(test)]\nmod tests {\n    #[test]\n    #[ignore]\n    fn slow() {\n        assert!(true);\n    }\n}\n",
+        );
+        let out = exec_fs_edit(
+            &dir.root,
+            &json!({
+                "path": "src/lib.rs",
+                "old_string": "        assert!(true);",
+                "new_string": "        assert!(true, \"still true\");",
+            }),
+        )
+        .unwrap();
+        assert!(out.contains("replaced 1 occurrence"), "got {out}");
+    }
+
+    /// Positive case: non-test sources may keep stubs, so ordinary work is not
+    /// gated by a repository-wide heuristic.
+    #[test]
+    fn fs_edit_gate_lets_stub_macros_into_non_test_files() {
+        let dir = TempDir::new("gate_plain");
+        let original = "fn main() {\n    let value = work();\n}\n";
+        dir.write("src/main.rs", original);
+        let out = exec_fs_edit(
+            &dir.root,
+            &json!({
+                "path": "src/main.rs",
+                "old_string": "    let value = work();",
+                "new_string": "    let value = todo!();",
+            }),
+        )
+        .unwrap();
+        assert!(out.contains("replaced 1 occurrence"), "got {out}");
+        assert!(dir.read("src/main.rs").contains("todo!()"));
+    }
+
+    /// Reverse case: `fs_write` cannot launder a test weakening as a rewrite.
+    #[tokio::test]
+    async fn fs_write_gate_refuses_a_test_file_that_drops_assertions() {
+        let dir = TempDir::new("write_gate");
+        let original = "#[test]\nfn covers() {\n    assert_eq!(1, 1);\n    assert_eq!(2, 2);\n}\n";
+        dir.write("tests/keep.rs", original);
+
+        let err = exec_fs_write(
+            &dir.root,
+            &json!({ "path": "tests/keep.rs", "content": "// nothing left\n" }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("test-weakening gate rejected"), "got {err}");
+        assert!(err.contains("removed line 3"), "got {err}");
+        assert_eq!(dir.read("tests/keep.rs"), original);
+
+        let out = exec_fs_write(
+            &dir.root,
+            &json!({
+                "path": "tests/keep.rs",
+                "content": "// nothing left\n",
+                "allow_test_weakening": true,
+            }),
+        )
+        .await
+        .unwrap();
+        let payload: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(payload["test_weakening_overridden"], json!(true), "got {out}");
+        assert_eq!(dir.read("tests/keep.rs"), "// nothing left\n");
+    }
+
+    /// A brand-new file under `tests/` with a stub macro is still refused.
+    #[tokio::test]
+    async fn fs_write_gate_refuses_a_new_stub_in_a_tests_directory() {
+        let dir = TempDir::new("write_new_stub");
+        let err = exec_fs_write(
+            &dir.root,
+            &json!({ "path": "tests/new_case.rs", "content": "#[test]\nfn wip() {\n    todo!()\n}\n" }),
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("added line 3"), "got {err}");
+        assert!(!dir.path("tests/new_case.rs").exists());
+
+        // Documentation is not test code, so prose mentioning a stub passes.
+        let out = exec_fs_write(
+            &dir.root,
+            &json!({ "path": "docs/notes.md", "content": "later: todo!()\n" }),
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("\"ok\":true"), "got {out}");
+    }
 }

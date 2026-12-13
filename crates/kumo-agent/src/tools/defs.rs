@@ -22,7 +22,7 @@ fn builtin_tool_defs_internal(include_fs_edit: bool) -> Vec<ChatToolDef> {
     let mut defs = vec![
         ChatToolDef {
             name: "fs_read".to_string(),
-            description: "Read a UTF-8 text file inside the workspace directory, optionally by line range."
+            description: "Read a UTF-8 text file inside the workspace directory, optionally by line range. The output starts (raw form) or ends (numbered form) with a `[path#hash]` anchor over the whole file; pass that hash to `fs_edit` as `expect_hash` so an edit fails instead of landing on a revision you never read."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -42,7 +42,8 @@ fn builtin_tool_defs_internal(include_fs_edit: bool) -> Vec<ChatToolDef> {
                 "type": "object",
                 "properties": {
                     "path": { "type": "string", "description": "Relative path within workspace" },
-                    "content": { "type": "string", "description": "Full UTF-8 file contents" }
+                    "content": { "type": "string", "description": "Full UTF-8 file contents" },
+                    "allow_test_weakening": { "type": "boolean", "description": "Opt out of the test-weakening gate for this write: a test file may then lose assertions or gain #[ignore]/stub macros. Default false; the approval gate still applies." }
                 },
                 "required": ["path", "content"],
                 // Closed shape: extra keys (a forged `tool_name`/`command`)
@@ -237,7 +238,7 @@ pub fn fs_edit_tool_def() -> ChatToolDef {
     ChatToolDef {
         name: "fs_edit".to_string(),
         description:
-            "Replace an exact snippet inside an existing UTF-8 file without rewriting the whole file (requires Approval Gate confirmation). Fails when `old_string` is not unique unless `replace_all` is true."
+            "Replace an exact snippet inside an existing UTF-8 file without rewriting the whole file (requires Approval Gate confirmation). Fails when `old_string` is not unique unless `replace_all` is true. Edits that weaken test code (new #[ignore], deleted assertions, removed #[should_panic], new todo!/unimplemented!/unreachable! stubs) are refused unless `allow_test_weakening` is true."
                 .to_string(),
         input_schema: json!({
             "type": "object",
@@ -245,7 +246,9 @@ pub fn fs_edit_tool_def() -> ChatToolDef {
                 "path": { "type": "string", "description": "Relative path within workspace" },
                 "old_string": { "type": "string", "description": "Exact text to replace; must occur exactly once unless replace_all is true" },
                 "new_string": { "type": "string", "description": "Replacement text; must differ from old_string" },
-                "replace_all": { "type": "boolean", "description": "Replace every occurrence instead of requiring a unique match (default false)" }
+                "replace_all": { "type": "boolean", "description": "Replace every occurrence instead of requiring a unique match (default false)" },
+                "expect_hash": { "type": "string", "description": "Content hash from an fs_read anchor ([path#hash]). When set, the edit is refused if the file changed since that read: `stale anchor: expected #..., current #... — re-read the file`" },
+                "allow_test_weakening": { "type": "boolean", "description": "Opt out of the test-weakening gate for this edit (default false). The approval gate still applies." }
             },
             "required": ["path", "old_string", "new_string"],
             "additionalProperties": false
