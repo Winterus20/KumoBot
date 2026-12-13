@@ -446,6 +446,66 @@ async fn ensure_foreground_before_input(
     Ok(None)
 }
 
+/// Input-mutating tools whose delivery can legitimately need a
+/// foreground hand-off. Reads (`get_window_state`, `list_windows`,
+/// `wait_for_change`, ...) and window-management tools
+/// (`bring_to_front`, `launch_app`) are deliberately absent: retrying
+/// them would repeat work instead of delivering input.
+fn is_mutation_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "click"
+            | "double_click"
+            | "right_click"
+            | "drag"
+            | "scroll"
+            | "type_text"
+            | "set_value"
+            | "press_key"
+            | "hotkey"
+    )
+}
+
+/// The caller owns the delivery decision whenever it sent any
+/// `delivery_mode` value (background included) or `foreground: true`.
+/// Such calls are never re-routed behind the caller's back.
+fn caller_owns_delivery_mode(args: &Value) -> bool {
+    args.get("delivery_mode").is_some() || explicit_foreground_requested(args)
+}
+
+/// Mark one mutation that was re-sent with `delivery_mode: "foreground"`
+/// after `background_unavailable`: `delivery_mode_used` always reports
+/// the retry, `background_fallback` and the text note only when the
+/// retry really succeeded — a failed retry is returned as-is.
+fn annotate_background_escalation(mut result: Value) -> Value {
+    let succeeded = !is_error_result(&result);
+    if !result
+        .get("structuredContent")
+        .is_some_and(Value::is_object)
+    {
+        if let Some(obj) = result.as_object_mut() {
+            obj.insert("structuredContent".to_string(), json!({}));
+        }
+    }
+    if let Some(sc) = result
+        .get_mut("structuredContent")
+        .and_then(Value::as_object_mut)
+    {
+        sc.insert("delivery_mode_used".to_string(), json!("foreground"));
+        if succeeded {
+            sc.insert("background_fallback".to_string(), json!(true));
+        }
+    }
+    if succeeded {
+        append_text_note(
+            &mut result,
+            "retried with delivery_mode=\"foreground\" after background_unavailable \
+             (this window does not accept background UIA delivery); the retried call succeeded.",
+        );
+    }
+    result
+}
+
 pub(super) async fn invoke_with_foreground_recovery(
     state: &ComputerMiddlewareState,
     invoker: &mut dyn RawDriverInvoker,
@@ -515,6 +575,23 @@ pub(super) async fn invoke_with_foreground_recovery(
         if is_foreground_unavailable(&result) {
             append_foreground_collision_hint(state, &args, &mut result);
         }
+    } else if is_background_unavailable(&result)
+        && is_mutation_tool(tool_name)
+        && !caller_owns_delivery_mode(&args)
+    {
+        // One escalation per call: the `foreground_unavailable` path above
+        // owns every call that reports it, so this branch only fires when
+        // that condition did not. A standalone mutation that the window
+        // refused in background UIA mode is re-sent once in foreground
+        // delivery so the caller does not burn a turn re-asking.
+        if let Some(refusal) = invoker.check_takeover(tool_name) {
+            return Ok(tool_error_payload(refusal, None));
+        }
+        if let Some(obj) = forwarded.as_object_mut() {
+            obj.insert("delivery_mode".to_string(), json!("foreground"));
+        }
+        let retry = invoker.invoke_raw(tool_name, forwarded).await?;
+        result = annotate_background_escalation(retry);
     }
     rewrite_result_revisions(state, &mut result);
     Ok(result)
@@ -641,7 +718,22 @@ pub(super) async fn execute_scroll(
         )
         .await?;
 
+        // `invoke_with_foreground_recovery` may already have escalated this
+        // single step to foreground delivery (reported as
+        // `delivery_mode_used`). Keep that choice for the remaining
+        // repetitions and skip the `foreground_fallback` retry so one
+        // failing step never costs two retries.
+        let escalated_inline = res
+            .get("structuredContent")
+            .and_then(|sc| sc.get("delivery_mode_used"))
+            .and_then(Value::as_str)
+            == Some("foreground");
+        if escalated_inline {
+            current_delivery = Some("foreground".to_string());
+        }
+
         if foreground_fallback
+            && !escalated_inline
             && current_delivery.as_deref() != Some("foreground")
             && is_background_unavailable(&res)
         {
@@ -729,15 +821,28 @@ pub(super) fn check_form_write_safety(
         return None;
     }
     let Some(token) = args.get("element_token").and_then(Value::as_str) else {
+        let window_note = state
+            .resolve_explicit_window_for_args(args)
+            .map(|(pid, wid)| format!(" for pid={pid} window_id={wid}"))
+            .unwrap_or_default();
         return Some(tool_error_payload(
-            "refused: coordinate-targeted text writes are not allowed (supply element_token)"
-                .to_string(),
+            format!(
+                "refused: coordinate-targeted text writes need an `element_token`{window_note} from `get_window_state` (read that tree first) instead of x/y; \
+                 if the app then rejects background UIA delivery with `background_unavailable`, pass `delivery_mode: \"foreground\"` on the next call."
+            ),
             Some(json!({ "status": "refused", "error_code": "coordinate_write_refused" })),
         ));
     };
     let Some((_, elem)) = state.element_for_token(token) else {
+        let window_note = state
+            .resolve_explicit_window_for_args(args)
+            .map(|(_, wid)| format!(" for window_id={wid}"))
+            .unwrap_or_default();
         return Some(tool_error_payload(
-            format!("refused: element metadata not found for token '{token}'; read get_window_state first"),
+            format!(
+                "refused: element metadata not found for token '{token}'{window_note}; re-read `get_window_state` and use the newest `element_token` \
+                 (if the app rejects background UIA delivery, pass `delivery_mode: \"foreground\"`)."
+            ),
             Some(json!({ "status": "refused", "error_code": "element_metadata_missing", "element_token": token })),
         ));
     };
@@ -1055,7 +1160,24 @@ pub(super) async fn execute_batch_actions(
                     .await?
             };
 
+            // A single-call escalation inside `invoke_with_foreground_recovery`
+            // may already have re-sent this step in foreground delivery. That
+            // escalation is sticky for the rest of the batch so later steps on
+            // the same window skip a doomed background attempt, and the
+            // `foreground_fallback` retry is not repeated on the same failure.
+            let escalated_inline = res
+                .get("structuredContent")
+                .and_then(|sc| sc.get("delivery_mode_used"))
+                .and_then(Value::as_str)
+                == Some("foreground");
+            if escalated_inline {
+                if let Some(win) = state.resolve_explicit_window_for_args(&call_args) {
+                    escalated_windows.insert(win);
+                }
+            }
+
             if foreground_fallback
+                && !escalated_inline
                 && !explicit_foreground_requested(&call_args)
                 && is_background_unavailable(&res)
             {

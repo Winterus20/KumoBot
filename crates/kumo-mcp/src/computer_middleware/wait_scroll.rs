@@ -308,8 +308,26 @@ pub(super) async fn execute_wait_for_change(
         structured["elements"] = elements;
     }
 
+    // The agent reads the text line first. Without a snapshot anchor there
+    // the next `element_token` cannot be trusted (tokens are
+    // `<snapshot_id>:<index>`), so the current read's identity travels with
+    // the prose, not only inside `structuredContent`.
+    let identity_note = match (
+        structured.get("snapshot_id").and_then(Value::as_str),
+        structured
+            .get("elements")
+            .and_then(Value::as_array)
+            .map(Vec::len),
+    ) {
+        (Some(sid), Some(count)) => format!(", snapshot_id={sid}, elements={count}"),
+        (Some(sid), None) => format!(", snapshot_id={sid}"),
+        (None, _) => {
+            ", no snapshot_id in this read — call get_window_state before using an element_token"
+                .to_string()
+        }
+    };
     let text = format!(
-        "wait_for_change: {} after {}ms (timeout {}ms, revision {:?}->{:?}{})",
+        "wait_for_change: {} after {}ms (timeout {}ms, revision {:?}->{:?}{}{})",
         if changed {
             "changed"
         } else {
@@ -323,6 +341,7 @@ pub(super) async fn execute_wait_for_change(
             .as_deref()
             .map(|t| format!(", title \"{t}\""))
             .unwrap_or_default(),
+        identity_note,
     );
     Ok(json!({
         "content": [{ "type": "text", "text": text }],
@@ -549,7 +568,7 @@ pub(super) async fn execute_scroll_into_view(
             ambiguous,
         );
         let text = format!(
-            "scroll_into_view: already_visible (element_token={}${})\n\n{}",
+            "scroll_into_view: already_visible (element_token={}{})\n\n{}",
             matched
                 .as_ref()
                 .map(|m| m.element_token.as_str())
@@ -934,6 +953,37 @@ mod tests {
         assert!(calls
             .iter()
             .all(|(_, args)| args["include_screenshot"] == false));
+        // The first line is what the agent acts on: it must carry the fresh
+        // snapshot identity, otherwise an `element_token` from this read is
+        // unusable without an extra `get_window_state`.
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("snapshot_id=w2"),
+            "wait_for_change text must expose the current snapshot_id: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_change_text_reports_element_count_on_native_surface() {
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
+        let mut driver = SeqDriver::with_responses(vec![
+            Ok(win_payload(1111111111111111, "n1", "Page A", 300.0)),
+            Ok(win_payload(2222222222222222, "n2", "Page A", 300.0)),
+        ]);
+        let res = execute_computer_tool(
+            &mut state,
+            &mut driver,
+            "wait_for_change",
+            json!({ "pid": 7700, "window_id": 132144, "timeout_ms": 5000, "poll_ms": 250 }),
+            false,
+        )
+        .await
+        .unwrap();
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("snapshot_id=n2") && text.contains("elements=3"),
+            "native surface keeps elements, so the text reports both: {text}"
+        );
     }
 
     #[tokio::test]
@@ -1015,6 +1065,14 @@ mod tests {
         assert_eq!(res["structuredContent"]["found"], true);
         assert_eq!(res["structuredContent"]["new_element_token"], "v2:100");
         assert_eq!(res["structuredContent"]["still_offscreen"], false);
+        // First line must be the exact token: no stray punctuation glued to
+        // it (a trailing `$` was reported live by the operating agent).
+        let text = res["content"][0]["text"].as_str().unwrap();
+        assert_eq!(
+            text.lines().next().unwrap(),
+            "scroll_into_view: already_visible (element_token=v2:100)",
+            "already_visible header must end at the token: {text}"
+        );
         let calls = driver.calls();
         assert_eq!(
             calls.len(),

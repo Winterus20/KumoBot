@@ -65,7 +65,7 @@ pub fn augment_computer_tool_schema(
                     "description": "When true, omits web elements whose center lies outside the Document viewport (e.g. scrolled above the toolbar or below the fold)."
                 }),
             );
-            let extra = "KUMOBOT ENHANCEMENTS: `ui_tree_revision` is a small monotonic counter (1, 2, 3...). Pass `content_only: true` on browsers to skip toolbar/bookmarks chrome and read web content directly; offscreen web elements are tagged `[offscreen:above_toolbar]` / `[offscreen:below]` (pass `exclude_offscreen: true` to omit them).";
+            let extra = "KUMOBOT ENHANCEMENTS: `ui_tree_revision` is a small monotonic counter (1, 2, 3...). Pass `content_only: true` on browsers to skip toolbar/bookmarks chrome and read web content directly; offscreen web elements are tagged `[offscreen:above_toolbar]` / `[offscreen:below]` (pass `exclude_offscreen: true` to omit them). Output is compressed: empty structural wrapper rows (a `Group`/`Pane` with no label, value or own action) are dropped and their children re-indented in place, keeping every index and `[offscreen:…]` tag, and a large surviving tree gains an `[output_hint: …]` line pointing at `content_only: true` and a smaller `max_elements`.";
             updated_desc = Some(match updated_desc {
                 Some(d) if !d.trim().is_empty() => format!("{d}\n\n{extra}"),
                 _ => extra.to_string(),
@@ -422,5 +422,22 @@ mod tests {
         assert!(tool["inputSchema"]["properties"]["content_only"].is_object());
         assert!(tool["input_schema"]["properties"]["content_only"].is_object());
         assert_eq!(tool["input_schema"]["properties"]["pid"]["type"], "integer");
+    }
+
+    #[test]
+    fn get_window_state_description_advertises_output_compression() {
+        // The tree compressor + `[output_hint: …]` note are invisible to a
+        // caller unless the description says so; `content_only` and
+        // `exclude_offscreen` must survive that wording change.
+        let mut schema =
+            json!({ "type": "object", "properties": { "pid": { "type": "integer" } } });
+        let desc = augment_computer_tool_schema("get_window_state", Some("Walk"), &mut schema)
+            .unwrap_or_default();
+        assert!(desc.contains("compressed"), "{desc}");
+        assert!(desc.contains("output_hint"), "{desc}");
+        assert!(desc.contains("max_elements"), "{desc}");
+        assert_eq!(schema["properties"]["content_only"]["type"], "boolean");
+        assert_eq!(schema["properties"]["exclude_offscreen"]["type"], "boolean");
+        assert_eq!(schema["properties"]["pid"]["type"], "integer");
     }
 }

@@ -598,6 +598,9 @@ pub struct ComputerSessionManager {
 /// Prevents spawning a test harness or an embedding binary that
 /// happens to host this manager: an unrecognized executable simply
 /// gets no overlay, which is exactly today's behavior.
+// The overlay is only spawned on Windows, so this guard is unreachable
+// (but still unit-tested) elsewhere.
+#[cfg_attr(not(windows), allow(dead_code))]
 fn overlay_exe_is_kumod(exe: &Path) -> bool {
     exe.file_stem().and_then(|stem| stem.to_str()) == Some("kumod")
 }

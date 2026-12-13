@@ -27,9 +27,14 @@ pub use version::{latest_cli_version, parse_latest_cli_tag, version_is_newer};
 
 #[cfg(test)]
 pub(crate) use run::{
-    clean_output, npm_install_prefix, npm_install_prefix_in, npm_list_contains, npm_uninstall_args,
-    run_confirmed, tail_chars, uninstall_confirmed, upgrade_args,
+    clean_output, npm_install_prefix, npm_list_contains, npm_uninstall_args, run_confirmed,
+    tail_chars, uninstall_confirmed, upgrade_args,
 };
+
+// Only the Windows npm-layout tests exercise this helper; importing it on
+// Linux would be an unused import there.
+#[cfg(all(test, windows))]
+pub(crate) use run::npm_install_prefix_in;
 
 #[cfg(test)]
 #[allow(unused_imports)]

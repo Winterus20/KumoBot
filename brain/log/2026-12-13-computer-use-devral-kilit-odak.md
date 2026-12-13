@@ -53,6 +53,14 @@
 
 ## Açık Kalanlar
 
+- **Ajan geri bildirimi sürtünmeleri (2026-12-13, ikinci tur — aynı gün düzeltildi):**
+  - `scroll_into_view` "already_visible" başlığında token sonuna yapışan fazladan `$` karakteri kaldırıldı (`wait_scroll.rs` format string hatası); düzeltici test `scroll_into_view_visible_element_skips_scroll` başlığı birebir doğruluyor.
+  - `wait_for_change` dönüş metni artık taze `snapshot_id` (ve yerel yüzeyde `elements=N`) taşıyor; böylece ajan ekstra `get_window_state` turu atmadan `element_token` üretebiliyor (`wait_for_change_text_reports_element_count_on_native_surface` + mevcut erken-dönüş testine metin doğrulaması).
+  - Tekil `type_text`/`click`/`scroll` gibi mutasyonlar `background_unavailable` dönerse **tek seferlik** otomatik `delivery_mode: "foreground"` yükseltmesi yapılıyor (`delivery_mode_used`/`background_fallback` işaretleri + dürüst metin notu; başarısız tekrar sonucu olduğu gibi döner). Çağıran `delivery_mode` verdiyse yükseltme yok; `scroll`/`batch_actions` içindeki `foreground_fallback` ile çift retry engellendi. Token'sız `type_text` güvenlik reddi güçlü kalıyor, mesajı tek satırlık çözümü (`element_token`, gerekiyorsa `delivery_mode: "foreground"`) söylüyor.
+  - `get_window_state` markdown'ı: yalnız yapısal sarmalayıcı satırlar (etiketsiz/valuesiz `Group|Pane|Container|Section`, aksiyonu boş ya da sadece `invoke`) sıkıştırılıyor; indeksler, token'lar, `[offscreen:…]` etiketleri ve yapısal `elements` dizisi aynen korunuyor, çocuklar geri girintileniyor. 40 satır/8 kolon eşiğinin altında no-op; >150 satırda `content_only`/`max_elements` işaretçisi ekleniyor. Şema prose'u sıkıştırmayı belgeliyor.
+  - Ek: Linux CI'da kırmızı çıkan üç nokta düzeltildi (`kumo-provider` Windows'a özgü test importu, `kumo-agent` unix'e özgü test yardımcılarının re-export'u, `kumo-server` Linux'ta kullanılmayan overlay yardımcısı).
+
 - **Canlı insan eliyle son kontrol:** ajan sürerken yazma/tıklama gerçekten engelleniyor mu, `Esc` gerçekten devralıyor mu (yönetici uygulama önplandayken kilit sınırı dahil).
+
 - **Modül bölme adayları (AGENTS.md eşikleri, dal indikten sonra saf refactor):** `kumod/src/computer_overlay.rs` 3723 impl satırı, `kumod/src/computer_overlay/lock.rs` 947, `kumo-mcp/src/computer_registration.rs` 1511, `kumo-mcp/src/proxy.rs` 1148, `kumo-mcp/src/computer_middleware/actions.rs` 1142, `visibility.rs` 975, `mod.rs` 943, `manager.rs` 818, `kumo-server/src/computer/session.rs` 2761, `kumo-agent/src/computer_gate.rs` 1529, `apps/kumo-rune/src/lib/worker.rs` 1372, `state/events.rs` 1070, `state/types.rs` 1019, `state/core.rs` 964.
 - **Yeni `#[ignore]` alan testi:** `computer_middleware::tests::live_win_focus_foreground_minimize_and_occlusion` (gerçek masaüstünde `--run-ignored` ile koşar; CI'da atlanır).

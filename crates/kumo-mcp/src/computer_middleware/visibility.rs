@@ -401,6 +401,163 @@ pub(super) fn filter_fake_expand_actions(text: &str, menu_item_indices: &HashSet
     })
 }
 
+/// Structural-wrapper compression only kicks in once the projected tree is
+/// large enough that empty container rows are noise instead of shape.
+const COMPRESS_MIN_TREE_LINES: usize = 40;
+
+/// ...or once nesting is this deep (spaces of indentation; 8 = four
+/// levels), which is the shape the browser bookmark / X timeline chains
+/// take even when the row count is still modest.
+const COMPRESS_MIN_TREE_DEPTH: usize = 8;
+
+/// Surviving tree rows above this count earn one short pointer telling the
+/// agent how to shrink the read further.
+const OUTPUT_HINT_MIN_TREE_LINES: usize = 150;
+
+/// Container roles whose rows carry no label, value or own semantics; the
+/// `bool` says whether an `invoke`-only action list still counts as inert.
+/// `Group`/`Pane`/`Container`/`Section` are layout wrappers that the walker
+/// tags `invoke` purely because they are click targets, while `Custom`/
+/// `Unknown` may be real unlabelled controls: those only qualify when they
+/// advertise no action at all.
+fn structural_container_role(role_token: &str) -> Option<bool> {
+    match normalize_element_role(role_token).as_str() {
+        "group" | "pane" | "container" | "section" => Some(true),
+        "custom" | "unknown" => Some(false),
+        _ => None,
+    }
+}
+
+/// Whether everything after the role token is inert: nothing at all, or a
+/// single `actions=[…]` segment (bare or wrapped as `[actions=[…]]`) whose
+/// list is empty or exactly `invoke`. A quoted label, a `value=`, any other
+/// attribute or any other action token disqualifies the row.
+fn wrapper_tail_is_inert(tail: &str, allows_invoke_only: bool) -> bool {
+    let rest = tail.trim();
+    if rest.is_empty() {
+        return true;
+    }
+    // Conservative: a quoted label or a `value=` never qualifies, whatever
+    // else the row carries.
+    if rest.contains('"') || rest.contains("value=") {
+        return false;
+    }
+    let (bracketed, body) = match rest.strip_prefix('[') {
+        Some(body) => (true, body),
+        None => (false, rest),
+    };
+    let Some(list_body) = body.strip_prefix("actions=[") else {
+        return false;
+    };
+    let Some(list_end) = list_body.find(']') else {
+        return false;
+    };
+    let kept: Vec<&str> = list_body[..list_end]
+        .split(',')
+        .map(str::trim)
+        .map(|token| token.trim_matches('"'))
+        .filter(|token| !token.is_empty())
+        .collect();
+    let actions_ok = kept.is_empty()
+        || (allows_invoke_only && kept.len() == 1 && kept[0].eq_ignore_ascii_case("invoke"));
+    if !actions_ok {
+        return false;
+    }
+    // Anything trailing the actions segment must be nothing, or the closing
+    // bracket of the bracketed spelling.
+    let trailing = list_body[list_end + 1..].trim();
+    trailing.is_empty() || (bracketed && trailing == "]")
+}
+
+/// Indent of a tree line that is a droppable structural wrapper, i.e.
+/// `None` unless the row carries an element index, a pure container role,
+/// no quoted label, no `[value=…]`, an empty or `invoke`-only action list,
+/// and no `[offscreen:…]` tag. Offscreen rows are a real signal and stay.
+fn structural_wrapper_indent(line: &str) -> Option<usize> {
+    if line.contains("[offscreen:") {
+        return None;
+    }
+    let (indent, _) = parse_markdown_element_index(line)?;
+    let body = line.trim_start().strip_prefix("- [")?;
+    let after_index = body.find(']')?;
+    let rest = body[after_index + 1..].trim_start();
+    let (role_token, tail) = match rest.find(char::is_whitespace) {
+        Some(split) => (&rest[..split], &rest[split..]),
+        None => (rest, ""),
+    };
+    let allows_invoke_only = structural_container_role(role_token)?;
+    if !wrapper_tail_is_inert(tail, allows_invoke_only) {
+        return None;
+    }
+    Some(indent)
+}
+
+/// Drop empty structural wrapper rows and pull their children left to the
+/// removed row's indent, recursively. Indices are never renumbered and the
+/// row text of every surviving element is untouched; only leading
+/// whitespace moves. Returns the surviving rows plus how many wrappers
+/// disappeared, and no-ops (returning the input unchanged) below the
+/// line/depth thresholds so small trees keep their original shape.
+fn compress_structural_wrappers(lines: Vec<String>) -> (Vec<String>, usize) {
+    let max_indent = lines
+        .iter()
+        .filter_map(|line| is_markdown_tree_line(line))
+        .max()
+        .unwrap_or(0);
+    if lines.len() < COMPRESS_MIN_TREE_LINES && max_indent < COMPRESS_MIN_TREE_DEPTH {
+        return (lines, 0);
+    }
+
+    // `active` holds the wrappers whose subtree the current row is still
+    // inside: (original indent of the removed row, indent shift it caused).
+    let mut active: Vec<(usize, usize)> = Vec::new();
+    let mut shift_total = 0usize;
+    // A removed wrapper's shift is only known once its first child shows up.
+    let mut awaiting_child: Option<usize> = None;
+    let mut dropped = 0usize;
+    let mut out = Vec::with_capacity(lines.len());
+
+    for line in lines {
+        let Some(orig_indent) = is_markdown_tree_line(&line) else {
+            // Continuation / blank rows stay verbatim.
+            out.push(line);
+            continue;
+        };
+        // Rows whose indent is not deeper than a removed wrapper are outside
+        // that wrapper's subtree, so its shift no longer applies.
+        while let Some(&(wrapper_indent, shift)) = active.last() {
+            if orig_indent <= wrapper_indent {
+                active.pop();
+                shift_total -= shift;
+            } else {
+                break;
+            }
+        }
+        // A removed wrapper only earns a shift once its first child shows up;
+        // a childless wrapper simply disappears.
+        if let Some(wrapper_indent) = awaiting_child.take().filter(|&w| orig_indent > w) {
+            let shift = orig_indent - wrapper_indent;
+            active.push((wrapper_indent, shift));
+            shift_total += shift;
+        }
+        if structural_wrapper_indent(&line).is_some() {
+            awaiting_child = Some(orig_indent);
+            dropped += 1;
+            continue;
+        }
+        if shift_total > 0 && orig_indent >= shift_total {
+            out.push(format!(
+                "{}{}",
+                " ".repeat(orig_indent - shift_total),
+                &line[orig_indent..]
+            ));
+            continue;
+        }
+        out.push(line);
+    }
+    (out, dropped)
+}
+
 /// Annotate `[offscreen:<tag>]` markers on `tree_markdown` lines and optionally
 /// project to `Document` web content (`content_only`) or drop offscreen rows
 /// (`exclude_offscreen`).
@@ -504,6 +661,11 @@ pub fn annotate_and_project_markdown(
         }
     }
 
+    // Compression runs after every filter above so it only ever sees the
+    // rows the agent would actually receive (including `[offscreen:…]`
+    // tags, which keep their rows).
+    let (tree_out, compressed_wrappers) = compress_structural_wrappers(tree_out);
+
     if content_only {
         if has_doc {
             let vp = snapshot
@@ -535,6 +697,18 @@ pub fn annotate_and_project_markdown(
     } else if exclude_offscreen && hidden_offscreen > 0 {
         headers.push(format!(
             "[exclude_offscreen: omitted {hidden_offscreen} offscreen web element(s)]"
+        ));
+    }
+
+    if compressed_wrappers > 0 {
+        headers.push(format!(
+            "[compressed {compressed_wrappers} structural wrapper row(s): empty container rows (Group/Pane) carry no label, value or own action, so their children keep their indices at the container's indent]"
+        ));
+    }
+    if tree_out.len() > OUTPUT_HINT_MIN_TREE_LINES {
+        headers.push(format!(
+            "[output_hint: {} tree line(s) survived; pass content_only: true (browsers) and/or a smaller max_elements to shrink the read]",
+            tree_out.len()
         ));
     }
 
@@ -1209,5 +1383,142 @@ mod tests {
             "{out}"
         );
         assert_eq!(inject_capture_id_into_header(&out, "cap-desktop-1"), out);
+    }
+
+    /// Snapshot shaped like a browser window: `[1]` is the `Document`, so
+    /// the projector sees a real doc subtree; `offscreen` tags the given
+    /// indices the way the walker cache does.
+    fn fixture_snapshot(offscreen: &[(u64, OffscreenReason)]) -> CachedSnapshot {
+        CachedSnapshot {
+            snapshot_id: "s1".to_string(),
+            pid: Some(2),
+            window_id: Some(1),
+            window_bounds: Some(Rect {
+                x: 0.0,
+                y: 0.0,
+                w: 800.0,
+                h: 600.0,
+            }),
+            document_frame: None,
+            doc_indices: HashSet::from([1u64]),
+            web_indices: HashSet::new(),
+            index_to_offscreen: offscreen.iter().copied().collect(),
+            elements: HashMap::new(),
+        }
+    }
+
+    fn tree_row_count(text: &str) -> usize {
+        text.lines()
+            .filter(|line| is_markdown_tree_line(line).is_some())
+            .count()
+    }
+
+    #[test]
+    fn structural_wrapper_groups_are_compressed_without_renumbering() {
+        // Empty `Group`/`Pane` wrappers (the Edge bookmark bar and X's
+        // nested `Group [actions=[invoke]]` chain) carry no label, value or
+        // own action: they only add a row plus indentation.
+        let md = concat!(
+            "- [1] Document \"Home\" [value=\"https://x.com/home\" id=RootWebArea]\n",
+            "  - [2] Group [actions=[invoke]]\n",
+            "    - [3] Group\n",
+            "      - [4] Pane [actions=[invoke]]\n",
+            "        - [5] Button \"Delete\" actions=[invoke]",
+        );
+        let out = annotate_and_project_markdown(md, &fixture_snapshot(&[]), false, false, None);
+        assert_eq!(
+            out,
+            concat!(
+                "[compressed 3 structural wrapper row(s): empty container rows (Group/Pane) carry no label, value or own action, so their children keep their indices at the container's indent]\n",
+                "- [1] Document \"Home\" [value=\"https://x.com/home\" id=RootWebArea]\n",
+                "  - [5] Button \"Delete\" actions=[invoke]",
+            )
+        );
+        // Same indices, fewer rows: the button sits at the Document's child
+        // indent and nothing was renumbered.
+        assert_eq!(tree_row_count(md), 5);
+        assert_eq!(tree_row_count(&out), 2);
+        assert!(tree_row_count(&out) < tree_row_count(md));
+        assert!(out.contains("[5] Button"), "{out}");
+    }
+
+    #[test]
+    fn labelled_or_actionable_groups_are_kept() {
+        // Deep enough to arm the compressor, so this proves the guards
+        // rather than the threshold: a labelled group and a group with a
+        // real (non-`invoke`) action keep their rows verbatim.
+        let md = concat!(
+            "- [1] Document \"Home\" [value=\"https://x.com/\" id=RootWebArea]\n",
+            "  - [2] Group\n",
+            "    - [3] Group\n",
+            "      - [4] Group \"Panel\" actions=[invoke]\n",
+            "        - [5] Group [actions=[expand, invoke]]\n",
+            "          - [6] Button \"Delete\" actions=[invoke]",
+        );
+        let out = annotate_and_project_markdown(md, &fixture_snapshot(&[]), false, false, None);
+        assert!(
+            out.lines()
+                .any(|line| line == "  - [4] Group \"Panel\" actions=[invoke]"),
+            "{out}"
+        );
+        assert!(
+            out.lines()
+                .any(|line| line == "    - [5] Group [actions=[expand, invoke]]"),
+            "{out}"
+        );
+        assert!(
+            out.lines()
+                .any(|line| line == "      - [6] Button \"Delete\" actions=[invoke]"),
+            "{out}"
+        );
+        assert!(!out.contains("[2] Group"), "{out}");
+        assert!(!out.contains("[3] Group"), "{out}");
+    }
+
+    #[test]
+    fn offscreen_tagged_rows_are_never_compressed() {
+        // A `[offscreen:…]` tag is a real signal: the wrapper keeps its row
+        // (and its own indent) even though the empty wrappers around it go.
+        let md = concat!(
+            "- [1] Document \"Home\" [value=\"https://x.com/\" id=RootWebArea]\n",
+            "  - [2] Group\n",
+            "    - [3] Group [actions=[invoke]]\n",
+            "      - [4] Group\n",
+            "        - [5] Button \"Delete\" actions=[invoke]",
+        );
+        let out = annotate_and_project_markdown(
+            md,
+            &fixture_snapshot(&[(3, OffscreenReason::BelowViewport)]),
+            false,
+            false,
+            None,
+        );
+        assert!(
+            out.lines()
+                .any(|line| line == "  - [3] Group [actions=[invoke]] [offscreen:below]"),
+            "{out}"
+        );
+        assert!(
+            out.lines()
+                .any(|line| line == "    - [5] Button \"Delete\" actions=[invoke]"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn large_tree_points_at_content_only_and_max_elements() {
+        let mut md =
+            String::from("- [1] Document \"Home\" [value=\"https://x.com/\" id=RootWebArea]\n");
+        for i in 0..200u64 {
+            md.push_str(&format!("  - [{}] Button \"Row {i}\"\n", i + 2));
+        }
+        let out = annotate_and_project_markdown(&md, &fixture_snapshot(&[]), false, false, None);
+        assert_eq!(tree_row_count(&out), 201);
+        assert!(
+            out.contains(
+                "[output_hint: 201 tree line(s) survived; pass content_only: true (browsers) and/or a smaller max_elements to shrink the read]"
+            ),
+            "{out}"
+        );
     }
 }

@@ -37,3 +37,8 @@ pub use jobs::pid_is_live;
 pub use registry::is_valid_tool_name;
 #[cfg(test)]
 pub use shell::{is_sensitive_env_name, shell_output_to_json, ShellOutput};
+// Only the unix shell tests call the fixed-budget wrapper and the marker
+// helper; importing them under `#[cfg(test)]` alone would be an unused
+// import on Windows.
+#[cfg(all(test, unix))]
+pub(crate) use shell::{exec_shell_exec, stream_truncation_marker};

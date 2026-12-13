@@ -920,6 +920,267 @@ async fn launch_app_triggers_bring_to_front_when_window_id_present() {
     assert_eq!(calls[1].1["window_id"], 555555);
 }
 
+/// A standalone mutation the window refused in background UIA mode is
+/// re-sent ONCE with `delivery_mode: "foreground"` inside the same tool
+/// call, so the agent does not need a manual retry turn.
+#[tokio::test]
+async fn type_text_with_background_unavailable_auto_escalates_to_foreground() {
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![
+        Ok(edge_window_state_payload(1797123428894416, "s00000001")),
+        Ok(json!({
+            "content": [{ "type": "text", "text": "background_unavailable: Chrome_WidgetWin_1 accepts no background UIA input" }],
+            "structuredContent": { "error_code": "background_unavailable" },
+            "isError": true
+        })),
+        Ok(json!({
+            "content": [{ "type": "text", "text": "typed into foreground window" }],
+            "isError": false
+        })),
+    ]);
+
+    let _ = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "get_window_state",
+        json!({ "pid": 7700, "window_id": 132144 }),
+        true,
+    )
+    .await
+    .unwrap();
+
+    let res = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "type_text",
+        json!({
+            "pid": 7700,
+            "window_id": 132144,
+            "element_token": "s00000001:99",
+            "text": "hello"
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res["isError"], false);
+    assert_eq!(res["structuredContent"]["delivery_mode_used"], "foreground");
+    assert_eq!(res["structuredContent"]["background_fallback"], true);
+    assert!(
+        res["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("delivery_mode=\"foreground\""),
+        "text must state the retry honestly: {}",
+        res["content"][0]["text"]
+    );
+
+    let calls = driver.calls();
+    let type_calls: Vec<&(String, Value)> = calls
+        .iter()
+        .filter(|(tool, _)| tool.as_str() == "type_text")
+        .collect();
+    assert_eq!(
+        type_calls.len(),
+        2,
+        "exactly one foreground retry: {calls:?}"
+    );
+    assert!(
+        type_calls[0].1.get("delivery_mode").is_none(),
+        "first attempt must stay in the caller's default background mode"
+    );
+    assert_eq!(type_calls[1].1["delivery_mode"], "foreground");
+    assert_eq!(type_calls[1].1["element_token"], "s00000001:99");
+    assert_eq!(type_calls[1].1["text"], "hello");
+    assert_eq!(type_calls[1].1["pid"], 7700);
+    assert_eq!(type_calls[1].1["window_id"], 132144);
+}
+
+/// If the foreground retry fails too, the honest failure is returned —
+/// only `delivery_mode_used` records the attempt, nothing claims success.
+#[tokio::test]
+async fn failed_foreground_escalation_reports_attempt_without_inventing_success() {
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let bg_err = json!({
+        "content": [{ "type": "text", "text": "background_unavailable: refused" }],
+        "structuredContent": { "error_code": "background_unavailable" },
+        "isError": true
+    });
+    let mut driver = MockDriver::with_responses(vec![
+        Ok(edge_window_state_payload(1797123428894416, "s00000001")),
+        Ok(bg_err.clone()),
+        Ok(bg_err),
+    ]);
+
+    let _ = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "get_window_state",
+        json!({ "pid": 7700, "window_id": 132144 }),
+        true,
+    )
+    .await
+    .unwrap();
+
+    let res = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "type_text",
+        json!({
+            "pid": 7700,
+            "window_id": 132144,
+            "element_token": "s00000001:99",
+            "text": "hello"
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res["isError"], true);
+    assert_eq!(res["structuredContent"]["delivery_mode_used"], "foreground");
+    assert!(res["structuredContent"]
+        .get("background_fallback")
+        .is_none());
+    let txt = res["content"][0]["text"].as_str().unwrap();
+    assert!(
+        !txt.contains("retried with"),
+        "a failed retry must not claim a foreground success: {txt}"
+    );
+
+    let calls = driver.calls();
+    let type_calls = calls
+        .iter()
+        .filter(|(tool, _)| tool.as_str() == "type_text")
+        .count();
+    assert_eq!(type_calls, 2, "still only one retry: {calls:?}");
+    assert_eq!(calls[2].1["delivery_mode"], "foreground");
+}
+
+/// The caller asked for a delivery mode itself, so the middleware must
+/// not re-route the call: the failure stays a single driver call.
+#[tokio::test]
+async fn explicit_foreground_delivery_is_not_retried() {
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![
+        Ok(edge_window_state_payload(1797123428894416, "s00000001")),
+        Ok(json!({
+            "content": [{ "type": "text", "text": "background_unavailable: refused" }],
+            "structuredContent": { "error_code": "background_unavailable" },
+            "isError": true
+        })),
+    ]);
+
+    let _ = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "get_window_state",
+        json!({ "pid": 7700, "window_id": 132144 }),
+        true,
+    )
+    .await
+    .unwrap();
+
+    let res = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "type_text",
+        json!({
+            "pid": 7700,
+            "window_id": 132144,
+            "element_token": "s00000001:99",
+            "text": "hello",
+            "delivery_mode": "foreground"
+        }),
+        true,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res["isError"], true);
+    let calls = driver.calls();
+    assert_eq!(calls.len(), 2, "read + one type_text, no retry: {calls:?}");
+    assert_eq!(calls[1].0, "type_text");
+    assert_eq!(calls[1].1["delivery_mode"], "foreground");
+    assert!(res["structuredContent"].get("delivery_mode_used").is_none());
+}
+
+/// Reads are never escalated: repeating them would not deliver input.
+#[tokio::test]
+async fn read_tools_are_never_escalated_on_background_unavailable() {
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![Ok(json!({
+        "content": [{ "type": "text", "text": "background_unavailable: no UIA yet" }],
+        "structuredContent": { "error_code": "background_unavailable" },
+        "isError": true
+    }))]);
+
+    let res = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "get_window_state",
+        json!({ "pid": 7700, "window_id": 132144 }),
+        true,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res["isError"], true);
+    let calls = driver.calls();
+    assert_eq!(calls.len(), 1, "read must not retry: {calls:?}");
+    assert!(calls[0].1.get("delivery_mode").is_none());
+}
+
+/// The no-token write refusal keeps the guard intact but states the
+/// exact one-line fix (token source + foreground follow-up).
+#[tokio::test]
+async fn coordinate_type_text_refusal_names_the_one_line_fix() {
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![Ok(edge_window_state_payload(
+        1797123428894416,
+        "s00000001",
+    ))]);
+
+    let _ = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "get_window_state",
+        json!({ "pid": 7700, "window_id": 132144 }),
+        true,
+    )
+    .await
+    .unwrap();
+
+    let res = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "type_text",
+        json!({ "pid": 7700, "window_id": 132144, "x": 400, "y": 300, "text": "hello" }),
+        true,
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res["isError"], true);
+    assert_eq!(
+        res["structuredContent"]["error_code"],
+        "coordinate_write_refused"
+    );
+    let txt = res["content"][0]["text"].as_str().unwrap();
+    assert!(txt.contains("element_token"), "token source missing: {txt}");
+    assert!(
+        txt.contains("delivery_mode"),
+        "foreground follow-up not named: {txt}"
+    );
+    assert!(txt.contains("get_window_state"), "{txt}");
+    assert_eq!(
+        driver.calls().len(),
+        1,
+        "refusal must never reach the driver"
+    );
+}
+
 #[test]
 fn native_element_zero_size_and_outside_window_are_classified() {
     use visibility::classify_native_element_visibility;
