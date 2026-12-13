@@ -53,6 +53,8 @@
 
 ## Açık Kalanlar
 
+- **Teslim durumu (2026-12-13):** PR #26 squash merge ile `main`'e girdi (`da55cbc`), anotasyonlu `v0.1.0-pre-alpha.9` tag'i + pre-release yayımlandı; Linux CI (test/clippy/wasm32) ve yerel kapı yeşil. Dal kapandı, uzak dal otomatik silindi.
+
 - **Ajan geri bildirimi sürtünmeleri (2026-12-13, ikinci tur — aynı gün düzeltildi):**
   - `scroll_into_view` "already_visible" başlığında token sonuna yapışan fazladan `$` karakteri kaldırıldı (`wait_scroll.rs` format string hatası); düzeltici test `scroll_into_view_visible_element_skips_scroll` başlığı birebir doğruluyor.
   - `wait_for_change` dönüş metni artık taze `snapshot_id` (ve yerel yüzeyde `elements=N`) taşıyor; böylece ajan ekstra `get_window_state` turu atmadan `element_token` üretebiliyor (`wait_for_change_text_reports_element_count_on_native_surface` + mevcut erken-dönüş testine metin doğrulaması).

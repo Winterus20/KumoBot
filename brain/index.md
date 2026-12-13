@@ -53,16 +53,16 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. **Oturum başında tam m
 <!-- BEGIN GENERATED:research -->
 - [research/README.md](research/README.md) — araştırma standardı ve kök docs/ köprüsü; tam harita ve docs listesi orada.
 Toplam 83 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
-- [Computer Use Master Planı](research/2026-12-12-computer-use-master-plan.md)
 - [Faz D Spike Koşu Kitabı — S-D1..S-D4 (Admin Oturumu)](research/2026-12-13-faz-d-spike-runbook.md)
-- [Faz D Kontratı](research/2026-12-12-computer-use-faz-d-kontrat.md)
-- [Faz C Kontratı](research/2026-12-12-computer-use-faz-c-kontrat.md)
-- [R1 — Açık risk ölçümleri: cua-driver kaynaklı riskler](research/2026-12-12-computer-use-risk-kapanisi.md)
-- [R2 — İç Risklerin Kapanış Planı](research/2026-12-12-ic-riskler-kapanis-plani.md)
-- [Araştırma: Genel Tarama — Rakip Durumu ve "Alabileceklerimiz" (2026-12-12)](research/2026-12-12-genel-tarama-rakip-onerileri.md)
-- [Araştırma: Ayarlar overhaul (2026-12-12)](research/2026-12-12-ayarlar-overhaul-arastirmasi.md)
-- [Araştırma: "Bot çalışıyor" görünürlüğü + genel UI/UX (2026-12-12)](research/2026-12-12-calisma-gorunurlugu-rakip-arastirmasi.md)
-- [Provider catalog boot smoke — 2026-12-12](research/2026-12-12-provider-boot-smoke.md)
+- [OpenRouter Sağlayıcı Araştırması (KumoBot)](research/2026-12-12-provider-openrouter.md)
+- [OpenRouter Ori CLI — stdio ACP sunucu modu doğrulaması](research/2026-12-12-provider-ori-verify.md)
+- [Sağlayıcı ekranları UI/UX araştırması ve tasarım brief'i](research/2026-12-12-provider-ui-arastirma.md)
+- [Kilo Code (Kilo) sağlayıcı araştırması](research/2026-12-12-provider-kilocode.md)
+- [Provider Araştırması: Grok (xAI) — 2026-12-12](research/2026-12-12-provider-grok.md)
+- [Grok Build CLI abonelik yolu — legal/ToS araştırması (2026-12-12)](research/2026-12-12-provider-grok-legal.md)
+- [Grok Build CLI: Abonelik Girişi ile Kullanım (2026-12-12)](research/2026-12-12-provider-grok-limits.md)
+- [Saglayici Ekleme Plani — 6 Saglayici Sentezi (2026-12-12)](research/2026-12-12-provider-ekleme-plani.md)
+- [Codex Yolu — Legal/ToS Araştırması (KumoBot)](research/2026-12-12-provider-codex-legal.md)
 <!-- END GENERATED:research -->
 
 ---
@@ -72,20 +72,20 @@ Toplam 83 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 <!-- BEGIN GENERATED:log -->
 Toplam 200 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
 - **2026-12-13** — [2026-12-13 — Computer Use: Devral tıklaması, girdi kilidi ve pencere odağı](log/2026-12-13-computer-use-devral-kilit-odak.md)
+- **2026-12-13** — [UI/UX ve Motion Overhaul (Dalga 1 + Dalga 2)](log/2026-12-13-ui-ux-motion-overhaul.md)
 - **2026-12-13** — [2026-12-13 — Overlay görünmezliği + DPI tıklama düzeltmesi (canlı doğrulamalı)](log/2026-12-13-overlay-gorunmezlik-dpi-duzeltme.md)
 - **2026-12-13** — [2026-12-13 — Masaüstü overlay genişlemesi: onay kartı, anlatım balonu, girdi kilidi, onay…](log/2026-12-13-desktop-overlay-onay-anlatim-kilit.md)
-- **2026-12-13** — [2026-12-13 — Büyük Dosya Auditi ve Bölme Standardı](log/2026-12-13-buyuk-dosya-auditi.md)
+- **2026-12-13** — [2026-12-13 — Computer Use Middleware, Görünürlük Koruması ve Onay/Durum Senkronu](log/2026-12-13-computer-use-middleware-ve-senkron.md)
+- **2026-12-13** — [2026-12-13 — Computer Use Wave 3 (Faz C artıkları + Faz D hazırlığı)](log/2026-12-13-computer-use-faz-d-hazirlik.md)
 - **2026-12-13** — [2026-12-13 — Computer-use araç iyileştirmeleri + sistem geneli overlay](log/2026-12-13-computer-use-arac-iyilestirmeleri-overlay.md)
 - **2026-12-13** — [2026-12-13 — Bilgisayar Oturumu Bot-Tetiklemeli Otomatik Başlatma ve Ekran Üstü Devral / ✕](log/2026-12-13-computer-otomatik-baslatma.md)
-- **2026-12-13** — [2026-12-13 — Computer Use Middleware, Görünürlük Koruması ve Onay/Durum Senkronu](log/2026-12-13-computer-use-middleware-ve-senkron.md)
 - **2026-12-13** — [2026-12-13 — Canlı ekran overlay: orbit ışıkları, Devral hapı, sağ üst çıkış](log/2026-12-13-canli-ekran-overlay.md)
-- **2026-12-13** — [UI/UX ve Motion Overhaul (Dalga 1 + Dalga 2)](log/2026-12-13-ui-ux-motion-overhaul.md)
-- **2026-12-13** — [2026-12-13 — Computer Use Wave 3 (Faz C artıkları + Faz D hazırlığı)](log/2026-12-13-computer-use-faz-d-hazirlik.md)
-- **2026-12-12** — [2026-12-12 — Computer Use Wave 2 (Faz C, standard tier)](log/2026-12-12-computer-use-faz-c.md)
-- **2026-12-12** — [2026-12-12 — Computer Use Wave 1 (Faz B kalıntıları + risk düzeltmeleri)](log/2026-12-12-computer-use-wave1.md)
-- **2026-12-12** — [2026-12-12 — Computer Use uygulaması (Faz 0 kapanışı + Faz A)](log/2026-12-12-computer-use-uygulama.md)
-- **2026-12-12** — [2026-12-12 — CLI kaldırma, izole profil, token çipi](log/2026-12-12-kaldirma-izolasyon-token-cipi.md)
+- **2026-12-13** — [2026-12-13 — Büyük Dosya Auditi ve Bölme Standardı](log/2026-12-13-buyuk-dosya-auditi.md)
+- **2026-12-12** — [2026-12-12 — UI overhaul + beş denetçinin MAJOR/MINOR bulgularının düzeltmesi (toplu)](log/2026-12-12-ui-overhaul-ve-denetim-duzeltmeleri.md)
 - **2026-12-12** — [2026-12-12 — Sessiz hatalar düzeltme paketi + sağlayıcı birleştirmesi](log/2026-12-12-sessiz-hatalar-provider-duzeltmeleri.md)
+- **2026-12-12** — [2026-12-12 — Sağ panel overhaul (Bot ayarları + İş sekmeleri)](log/2026-12-12-sag-panel-overhaul.md)
+- **2026-12-12** — [2026-12-12 — Sağlayıcı yaşam döngüsü: kurulum/güncelleme/giriş/model favorileri](log/2026-12-12-provider-lifecycle.md)
+- **2026-12-12** — [2026-12-12 — Çoklu sağlayıcı genişletmesi (araştırma + Faz 1/2 uygulama)](log/2026-12-12-provider-genisletme.md)
 <!-- END GENERATED:log -->
 
 ---
