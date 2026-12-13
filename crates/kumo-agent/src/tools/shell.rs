@@ -108,17 +108,33 @@ pub fn sanitized_shell_env() -> Vec<(String, String)> {
 //
 // The filesystem tools are pinned to the workspace, but `shell_exec` runs a free
 // shell: before this airlock, `cat ~/.ssh/id_rsa` was an ordinary allowed call
-// and its contents landed in the transcript. The check below is a *string* match
-// on the command, run before the approval gate and independent of it, so no
-// approval can grant around it.
+// and its contents landed in the transcript. The check below is a *string*
+// match on the command. It is applied on every dispatch — including dispatches
+// the approval gate already granted — so an approval can never lift it.
 //
 // It matches path *components*, never substrings: `~/.sshnotes` and
 // `docs/x.ssh` are unrelated names, and a commit message that mentions
-// `~/.ssh` is not a path. The layer is heuristic, not a parser: quoting,
-// escapes, variable indirection (`cat $KEYFILE`) and programs that read their
-// own credentials (`git`, `gh`, `kubectl`, `ssh`) are outside what a command
-// string can prove. What it guarantees is that a credential path spelled out on
-// the command line is never executed.
+// `~/.ssh` is not a path. Three rules keep that from becoming a bypass:
+//
+// - A quoted argument is one word, and a word that *ends* with a store name is
+//   prose — unless a shell interpreter precedes it. `bash -c "tar -cf - ~/.ssh"`
+//   is shell code, so the prose exemption is withdrawn once `sh`, `bash`,
+//   `pwsh`, `powershell`, `cmd`, `wsl` or `eval` appears earlier in the command.
+// - Read-only searchers (`rg`, `grep`, `git grep`, `git log -S`) take a *pattern*
+//   argument that reads no file, so `rg ".ssh" docs/` is not a credential read.
+//   The exemption covers that one argument only; a file argument
+//   (`rg -f ~/.ssh/id_rsa`) is still checked.
+// - `` ` `` (PowerShell) and `^` (cmd) are escape characters, not separators,
+//   and are stripped: `~/.a`ws/credentials` is `~/.aws/credentials`.
+//
+// What stays outside a command-string heuristic (documented, never silently
+// assumed clean): variable indirection (`cat $KEYFILE`), names rebuilt at
+// runtime by the command itself, `curl --resolve` / `Host:` overrides, decimal
+// and IPv6 spellings of a metadata address, non-ASCII spellings of a component,
+// and encoded payloads (`-EncodedCommand`). Programs that resolve their own
+// configuration (`git`, `gh`, `kubectl`, `ssh`) never name the file, so they
+// keep working; the guarantee is that a credential path written out as a path
+// in the command is refused.
 
 /// Directories that hold credentials wherever they appear. One matching
 /// component is enough: the whole directory is sensitive, not just the file a
@@ -145,9 +161,40 @@ const SECRET_FILE_NAMES: &[&str] = &[
 /// path it stands for and is what the refusal message reports.
 const SECRET_COMPONENT_SEQUENCES: &[(&str, &[&str])] = &[
     (".config/gcloud", &[".config", "gcloud"]),
+    (".config/opencode/auth.json", &[".config", "opencode", "auth.json"]),
+    (".config/gh/hosts.yml", &[".config", "gh", "hosts.yml"]),
+    (".cargo/credentials.toml", &[".cargo", "credentials.toml"]),
     ("appdata/roaming/gcloud", &["appdata", "roaming", "gcloud"]),
     ("appdata/local/gcloud", &["appdata", "local", "gcloud"]),
 ];
+
+/// Shells whose quoted argument is *code*, not prose. Once one of these appears
+/// earlier in the command, a quoted path inside the argument stops being a
+/// mention and becomes an invocation (`powershell -Command "Get-Content ~/.ssh"`).
+const SHELL_INTERPRETERS: &[&str] = &["sh", "bash", "zsh", "pwsh", "powershell", "cmd", "wsl", "eval"];
+
+/// Indirection through the environment that resolves to a shell.
+const SHELL_INTERPRETER_VARS: &[&str] = &["$shell", "${shell}", "$comspec", "%comspec%", "$env:comspec"];
+
+/// Read-only searchers. Their pattern argument is a search expression, so a
+/// component there is a needle; the paths they walk are still checked.
+const SEARCH_COMMANDS: &[&str] = &[
+    "rg",
+    "grep",
+    "egrep",
+    "fgrep",
+    "ag",
+    "ack",
+    "findstr",
+    "select-string",
+];
+
+/// Flags whose *next* argument is the search pattern (`grep -e PATTERN`).
+const SEARCH_PATTERN_FLAGS: &[&str] = &["-e", "--regexp", "-pattern", "--pattern"];
+
+/// Flags whose *next* argument is a file holding patterns: that file is read,
+/// so no exemption applies and every following argument is checked.
+const SEARCH_PATTERN_FILE_FLAGS: &[&str] = &["-f", "--file"];
 
 /// Instance-metadata endpoints that answer with cloud credentials (IMDS v1 on
 /// AWS, GCE metadata, Alibaba Cloud).
@@ -204,11 +251,31 @@ fn normalize_command(command: &str) -> String {
 }
 
 /// Splits a normalised command into words, keeping quoted spans together.
+///
+/// `` ` `` (PowerShell) and `^` (cmd) escape the next character instead of
+/// splitting it, so they are consumed and the character they cover joins the
+/// word literally: `~/.a`ws/credentials` must read as one path, not as a
+/// fragment the matcher never sees.
 fn shell_words(normalized: &str) -> Vec<ShellWord> {
     let mut words: Vec<ShellWord> = Vec::new();
     let mut current: Option<ShellWord> = None;
     let mut quote: Option<char> = None;
+    let mut escaped = false;
     for c in normalized.chars() {
+        if escaped {
+            escaped = false;
+            let word = current.get_or_insert_with(ShellWord::default);
+            if c.is_whitespace() {
+                word.has_inner_space = true;
+            }
+            word.text.push(c);
+            continue;
+        }
+        if c == '`' || c == '^' {
+            escaped = true;
+            current.get_or_insert_with(ShellWord::default);
+            continue;
+        }
         match quote {
             Some(open) => {
                 if c == open {
@@ -243,8 +310,74 @@ fn shell_words(normalized: &str) -> Vec<ShellWord> {
 }
 
 /// Characters that end a word in both POSIX shells and PowerShell command lines.
+///
+/// Deliberately absent: `` ` `` and `^`, which escape rather than separate (see
+/// [`shell_words`]).
 fn is_shell_separator(c: char) -> bool {
-    matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>' | '`' | ',')
+    matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>' | ',')
+}
+
+/// True when a word invokes a shell, so everything after it is shell code.
+fn is_interpreter_word(word: &ShellWord) -> bool {
+    let name = word
+        .text
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(word.text.as_str());
+    let name = name.strip_suffix(".exe").unwrap_or(name);
+    SHELL_INTERPRETERS
+        .iter()
+        .any(|interpreter| *interpreter == name)
+        || SHELL_INTERPRETER_VARS
+            .iter()
+            .any(|variable| *variable == name)
+}
+
+/// Index of the word that is a read-only searcher's *pattern*, when the command
+/// is one. That one argument reads no file, so it is exempt from the catalog;
+/// every other argument of the same command is checked normally.
+fn search_pattern_word(words: &[ShellWord]) -> Option<usize> {
+    let first = words.first()?.text.as_str();
+    let name = first.rsplit(['/', '\\']).next().unwrap_or(first);
+    let mut index = 1usize;
+    let mut pickaxe = false;
+    if !SEARCH_COMMANDS.iter().any(|command| *command == name) {
+        if name != "git" {
+            return None;
+        }
+        match words.get(1).map(|word| word.text.as_str()) {
+            // `git grep <pattern>` reads the tree, not the pattern as a path.
+            Some("grep") => index = 2,
+            // `git log -S <pattern>` / `-G` are the pickaxe forms.
+            Some("log") => {
+                pickaxe = true;
+                index = 2;
+            }
+            _ => return None,
+        }
+    }
+
+    while index < words.len() {
+        let text = words[index].text.as_str();
+        if text == "--" {
+            return Some(index + 1);
+        }
+        if !text.starts_with('-') {
+            return Some(index);
+        }
+        if SEARCH_PATTERN_FILE_FLAGS.iter().any(|flag| *flag == text) {
+            // Patterns come from a file, which is read: no exemption at all.
+            return None;
+        }
+        if SEARCH_PATTERN_FLAGS.iter().any(|flag| *flag == text) {
+            return Some(index + 1);
+        }
+        if pickaxe && matches!(text, "-s" | "-g") {
+            return Some(index + 1);
+        }
+        index += 1;
+    }
+    None
 }
 
 /// Returns the catalog entry a command collides with, if any.
@@ -254,15 +387,35 @@ fn is_shell_separator(c: char) -> bool {
 /// argument (which may itself carry a secret value).
 fn find_secret_path_violation(command: &str) -> Option<&'static str> {
     let normalized = normalize_command(command);
-    shell_words(&normalized).iter().find_map(word_violation)
+    let words = shell_words(&normalized);
+    let pattern_index = search_pattern_word(&words);
+    let mut interpreter_context = false;
+    for (index, word) in words.iter().enumerate() {
+        if is_interpreter_word(word) {
+            interpreter_context = true;
+        }
+        if Some(index) == pattern_index {
+            continue;
+        }
+        if let Some(found) = word_violation(word, !interpreter_context) {
+            return Some(found);
+        }
+    }
+    None
 }
 
-fn word_violation(word: &ShellWord) -> Option<&'static str> {
+/// Classifies one word. `allow_prose` is false inside an interpreter argument, where
+/// a quoted path is code rather than a mention.
+fn word_violation(word: &ShellWord, allow_prose: bool) -> Option<&'static str> {
     let segments: Vec<&str> = word.text.split('/').collect();
 
     for segment in segments.iter().copied() {
-        // A URL or a `host:port` keeps the host in front of the colon.
-        let host = segment.split_once(':').map_or(segment, |(head, _)| head);
+        // A URL keeps the host behind optional `user:password@` credentials and
+        // in front of `:port`. Overrides that a heuristic cannot see — `curl
+        // --resolve`, a manual `Host:` header, decimal or IPv6 spellings — are
+        // listed in the section comment.
+        let host = segment.rsplit_once('@').map_or(segment, |(_, host)| host);
+        let host = host.split_once(':').map_or(host, |(head, _)| head);
         let host = host.trim_end_matches(&['.', ',', ';', ')', ']', '"', '\''][..]);
         if let Some(found) = CLOUD_METADATA_HOSTS.iter().copied().find(|h| *h == host) {
             return Some(found);
@@ -273,8 +426,9 @@ fn word_violation(word: &ShellWord) -> Option<&'static str> {
         // Prose tail: a quoted argument that *ends* with a store name names it
         // without reaching it, and reading a file needs a segment after the
         // directory. A path component followed by `/` is not prose and stays
-        // refused, which is the case that would otherwise open a bypass.
-        if index + 1 == segments.len() && word.has_inner_space {
+        // refused, which is the case that would otherwise open a bypass. Inside
+        // an interpreter argument there is no prose at all.
+        if index + 1 == segments.len() && word.has_inner_space && allow_prose {
             continue;
         }
         if let Some(found) = SECRET_DIR_COMPONENTS
@@ -303,8 +457,10 @@ fn word_violation(word: &ShellWord) -> Option<&'static str> {
 }
 
 /// Fails closed when `command` spells out a credential path or a metadata
-/// endpoint. Runs before approval, so the gate is a floor rather than an
-/// option.
+/// endpoint.
+///
+/// It runs on every dispatch, including dispatches the approval gate already
+/// granted, so an approval is never a way past it.
 pub(crate) fn check_secret_paths(command: &str) -> Result<(), String> {
     let Some(path) = find_secret_path_violation(command) else {
         return Ok(());
@@ -314,7 +470,7 @@ pub(crate) fn check_secret_paths(command: &str) -> Result<(), String> {
         "shell: refused a command that references a credential path"
     );
     Err(format!(
-        "shell_exec refused: the command references '{path}', a credential path (or cloud metadata endpoint) that is never read through a shell. This check runs before approval, and an approval cannot override it. If the command does not need that path, rewrite it so the path does not appear: use the workspace copy of the value, let the tool resolve its own configuration internally (git, gh, kubectl and ssh read their credentials without naming them), or pass only the values the command needs."
+        "shell_exec refused: the command references '{path}', a credential path (or cloud metadata endpoint) that is never read through a shell. This check also runs after an approval was granted, and an approval cannot lift it. If the command does not need that path, rewrite it so the path does not appear: use the workspace copy of the value, let the tool resolve its own configuration internally (git, gh, kubectl and ssh read their credentials without naming them), or pass only the values the command needs."
     ))
 }
 
@@ -452,8 +608,9 @@ pub async fn exec_shell_exec_capped(
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "shell_exec requires non-empty string 'command'".to_string())?;
 
-    // Fail-closed floor: refuse credential paths before anything is spawned, so
-    // the verdict cannot depend on an approval the model might obtain later.
+    // Fail-closed floor: refuse credential paths before anything is spawned. The
+    // approval gate may already have granted this call; the airlock does not
+    // care, an approval cannot lift it.
     check_secret_paths(command)?;
 
     let cwd = match args.get("cwd").and_then(|v| v.as_str()) {
@@ -710,6 +867,83 @@ mod airlock_tests {
         }
     }
 
+    /// Red case for the wrapper bypass: a quoted argument that follows a shell
+    /// interpreter is code, so the prose exemption must not apply to it.
+    #[test]
+    fn interpreter_wrappers_do_not_launder_a_credential_path() {
+        for (command, expected) in [
+            ("bash -c \"tar -cf - ~/.ssh\"", ".ssh"),
+            ("powershell -Command \"Get-Content ~/.ssh\"", ".ssh"),
+            ("bash -c \"cat $HOME/.ssh\"", ".ssh"),
+            ("sh -c \"ls ~/.ssh\"", ".ssh"),
+            ("pwsh -c \"Get-ChildItem ~/.ssh\"", ".ssh"),
+            ("cmd /c \"type %USERPROFILE%\\.ssh\"", ".ssh"),
+            ("wsl cat ~/.ssh", ".ssh"),
+            ("eval \"tar -cf - ~/.ssh\"", ".ssh"),
+            ("sh -c \"cat ~/.aws\"", ".aws"),
+            ("bash -lc \"cat ~/.kube\"", ".kube"),
+        ] {
+            assert_eq!(
+                find_secret_path_violation(command),
+                Some(expected),
+                "a wrapper must not hide {expected}: {command}"
+            );
+        }
+    }
+
+    /// Red case for the escape bypass: backtick (PowerShell) and caret (cmd)
+    /// escape the next character, so a name split by them is still a path.
+    #[test]
+    fn escaped_components_are_read_as_one_path() {
+        for (command, expected) in [
+            ("type ~/.a`ws/credentials", ".aws"),
+            ("cat ~/.k`ube/config", ".kube"),
+            ("Write-Output \"~/.s`sh/id_rsa\"", ".ssh"),
+            ("cat ~/.ss`h", ".ssh"),
+            ("type %USERPROFILE%/.a^ws/credentials", ".aws"),
+            ("cat ~/.k^ube", ".kube"),
+        ] {
+            assert_eq!(
+                find_secret_path_violation(command),
+                Some(expected),
+                "an escaped name must not slip through: {command}"
+            );
+        }
+    }
+
+    /// Red case for the false positive: a read-only searcher's pattern argument
+    /// is a needle, and the paths it walks stay checked.
+    #[test]
+    fn search_patterns_are_exempt_but_search_files_are_not() {
+        for command in [
+            "rg \".ssh\" docs/",
+            "rg id_rsa",
+            "grep -r '.ssh' crates/",
+            "grep -e .netrc -r docs/",
+            "git grep id_rsa",
+            "git log -S id_rsa --oneline",
+            "select-string -pattern .netrc -path docs/",
+        ] {
+            assert_eq!(
+                find_secret_path_violation(command),
+                None,
+                "a search needle is not a credential read: {command}"
+            );
+        }
+        for (command, expected) in [
+            ("rg -f ~/.ssh/id_rsa docs/", ".ssh"),
+            ("rg --file ~/.ssh/id_rsa", ".ssh"),
+            ("rg id_rsa ~/.ssh/id_rsa", ".ssh"),
+            ("grep -r key ~/.aws/credentials", ".aws"),
+        ] {
+            assert_eq!(
+                find_secret_path_violation(command),
+                Some(expected),
+                "a file argument is still read: {command}"
+            );
+        }
+    }
+
     #[test]
     fn credential_paths_are_refused() {
         for (command, expected) in [
@@ -771,6 +1005,15 @@ mod airlock_tests {
             (
                 "Invoke-RestMethod -Uri 'http://metadata.google.internal.'",
                 "metadata.google.internal",
+            ),
+            // Credentials in front of the host (`user:pass@host`) must not hide it.
+            (
+                "curl http://user:pass@169.254.169.254/latest/meta-data/",
+                "169.254.169.254",
+            ),
+            (
+                "curl 'http://user:pass@100.100.100.200/latest/meta-data/'",
+                "100.100.100.200",
             ),
         ] {
             assert_eq!(
@@ -859,8 +1102,8 @@ mod airlock_tests {
             "the message must steer the next attempt: {err}"
         );
         assert!(
-            err.contains("approval cannot override it"),
-            "the message must state the gate's precedence: {err}"
+            err.contains("approval cannot lift it"),
+            "the message must state that approval does not apply: {err}"
         );
         assert!(
             !err.contains("id_rsa"),

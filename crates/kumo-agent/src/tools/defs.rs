@@ -54,7 +54,7 @@ fn builtin_tool_defs_internal(include_fs_edit: bool) -> Vec<ChatToolDef> {
         },
         ChatToolDef {
             name: "shell_exec".to_string(),
-            description: "Run a shell command in its own process group (requires Approval Gate confirmation). Blocks until it exits or until `timeout_seconds` elapses. On the deadline, `on_timeout` decides what happens: \"cancel\" kills the whole process group and returns the output so far; \"background\" leaves it running and returns a job id. Prefer a short timeout plus on_timeout=\"background\" for long work: a backgrounded job does not hold the turn open."
+            description: "Run a shell command in its own process group (requires Approval Gate confirmation). Blocks until it exits or until `timeout_seconds` elapses. On the deadline, `on_timeout` decides what happens: \"cancel\" kills the whole process group and returns the output so far; \"background\" leaves it running and returns a job id. Prefer a short timeout plus on_timeout=\"background\" for long work: a backgrounded job does not hold the turn open. Credential paths (e.g. ~/.ssh, ~/.aws, ~/.netrc) and cloud metadata endpoints are refused before anything runs, and that refusal is not approvable: rewrite the command so such a path does not appear."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
