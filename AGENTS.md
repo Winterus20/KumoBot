@@ -76,6 +76,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 ## Definition of Done
 - [ ] Değişiklik kapsam içinde tamamlandı ve tasarım/kod gerçekliği çarpıtılmadı.
 - [ ] İlgili teknik doğrulamalar çalıştırıldı (yerel: hedefli tek-crate check/test, script testleri, kumod smoke'u; hüküm: CI koşusu; belge-only ise link/`git status` kontrolü).
+- [ ] **Canlı doğrulama (her işte zorunlu):** birim test + derleme yetmez — gerçek binary/süreç çalıştırılıp davranış gözle/kayıtla doğrulanır (ekran görüntüsü, süreç/pencere sorgusu, uçtan uca akış). "Testler yeşil" canlıda çalışmayan işi kapatmaz; özellikle UI/overlay/masaüstü özelliklerinde kanıt ekrandan alınır. Doğrulanamayan kısım açıkça "canlı doğrulanmadı" diye raporlanır.
 - [ ] `brain/state.md` güncel durumu yansıtıyor.
 - [ ] `brain/log/YYYY-MM-DD-<konu>.md` eklendi, `scripts/brain-index.ps1` koşuldu, `brain/state.md` ≤20 KB / `brain/index.md` ≤15 KB bütçesi içinde.
 
