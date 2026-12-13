@@ -5,7 +5,7 @@ use super::reroute::{
     codex_rail_available, parse_rail_target, provider_config_for_target, rail_target_for_bot,
     route_switch_block, vault_candidates_for_target, RailTarget, ALL_RAIL_TARGETS,
 };
-use super::{AgentError, AgentLoop, TurnContext};
+use super::{qa_role, AgentError, AgentLoop, TurnContext};
 use kumo_bots::validate_delegation;
 use kumo_proto::{AcpPreset, ApprovalKind, MessageRole, ProviderKind};
 use kumo_provider::{fetch_anthropic_models, fetch_openai_models};
@@ -301,6 +301,17 @@ impl AgentLoop {
             )),
         }
     }
+    /// Runs the `bot_delegate` sub-turn.
+    ///
+    /// With no `role` this is the historical plain delegation: the target bot
+    /// runs `prompt` and the caller gets its last assistant reply back. With
+    /// `role: "qa"` the sub-turn instead runs the fixed verification prompt in
+    /// [`super::qa_role`] and the caller gets a structured verdict. A `fail`
+    /// verdict comes back as repair guidance (command, exit code, evidence
+    /// tail) so the caller knows exactly what has to pass before the work
+    /// counts as done; a QA pass never edits files, and its command still goes
+    /// through the Approval Gate — an approval block is a `fail` with
+    /// `reason: "approval required"`, never a silent approval.
     pub(crate) async fn exec_bot_delegate(
         &self,
         ctx: &TurnContext,
@@ -318,6 +329,10 @@ impl AgentLoop {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| "bot_delegate requires 'prompt'".to_string())?;
+        // Parsed before any sub-turn is spawned: an unknown role is refused
+        // rather than silently degrading to a plain delegation the caller
+        // did not ask for.
+        let qa = qa_role::parse_role(args)?;
 
         let target_bot = self
             .inner
@@ -339,7 +354,22 @@ impl AgentLoop {
             return Err(AgentError::DelegationToSelf(worker_bot_id).to_string());
         }
 
-        let res = Box::pin(self.run_turn_with_options(&worker_bot_id, prompt, next_depth))
+        // Where this sub-turn's own rows begin: the QA pass reads the tool
+        // results written after this point to detect an Approval Gate block.
+        let history_len = self
+            .inner
+            .db
+            .list_messages(&worker_bot_id)
+            .await
+            .map_err(|e| e.to_string())?
+            .len();
+
+        let turn_prompt = match &qa {
+            Some(request) => qa_role::qa_prompt(request, prompt),
+            None => prompt.to_string(),
+        };
+
+        let res = Box::pin(self.run_turn_with_options(&worker_bot_id, &turn_prompt, next_depth))
             .await
             .map_err(|e| format!("delegated turn failed: {e}"))?;
 
@@ -356,13 +386,398 @@ impl AgentLoop {
             .map(|m| m.content_text.clone())
             .unwrap_or_default();
 
+        let Some(request) = qa else {
+            return Ok(json!({
+                "target_bot_id": target_bot.id,
+                "target_bot_name": target_bot.name,
+                "turn_id": res.turn_id,
+                "delegation_depth": next_depth,
+                "response": final_reply,
+            })
+            .to_string());
+        };
+
+        let mut verdict = match qa_role::approval_blocker(&new_tool_results(&messages, history_len))
+        {
+            // The command never ran, so the sub-turn's own claim cannot
+            // stand, whatever it said.
+            Some(detail) => qa_role::approval_required(
+                request.verify_command.as_deref().unwrap_or_default(),
+                &detail,
+            ),
+            None => qa_role::parse_verdict(&final_reply),
+        };
+        // A verdict that names no command is attributed the declared one, so
+        // the repair guidance always names what has to pass.
+        if verdict.command.is_empty() {
+            if let Some(command) = request.verify_command.as_deref() {
+                verdict.command = command.to_string();
+            }
+        }
+        if !verdict.passed {
+            // Fail comes back as guidance, not as a bare verdict: the caller
+            // has to know which command failed and what it printed.
+            return Ok(qa_role::fail_report(&verdict));
+        }
         Ok(json!({
+            "role": qa_role::QA_ROLE,
             "target_bot_id": target_bot.id,
             "target_bot_name": target_bot.name,
             "turn_id": res.turn_id,
             "delegation_depth": next_depth,
-            "response": final_reply,
+            "verdict": qa_role::verdict_json(&verdict),
         })
         .to_string())
+    }
+}
+
+/// The tool-result texts a delegated turn produced after `history_len`
+/// messages, in write order. Only text is used: an approval block is always
+/// the single-line rejection text from the gate.
+fn new_tool_results(messages: &[kumo_proto::MessageDto], history_len: usize) -> Vec<String> {
+    messages
+        .iter()
+        .skip(history_len)
+        .filter(|message| message.role == MessageRole::Tool)
+        .map(|message| message.content_text.clone())
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AgentConfig;
+    use kumo_proto::{BotProfile, BotRole, CreateBotRequest, EventEnvelope};
+    use kumo_provider::{MockProvider, MockTurn, ProviderRequest};
+    use serde_json::Value;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use tokio::sync::broadcast;
+
+    /// Minimal harness for one delegation round: a Primary bot, a Worker bot,
+    /// and the runtime's real Approval Gate, so the QA approval path is
+    /// exercised against the same code the daemon uses.
+    struct DelegateEnv {
+        dir: PathBuf,
+        db: kumo_store::Db,
+        agent: AgentLoop,
+        primary: BotProfile,
+        worker: BotProfile,
+    }
+
+    impl DelegateEnv {
+        async fn new(label: &str, approval_wait_timeout: Duration) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "kumo_agent_delegate_{label}_{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let workspace = dir.join("workspace");
+            std::fs::create_dir_all(&workspace).unwrap();
+            std::fs::create_dir_all(dir.join("plugins")).unwrap();
+
+            let db = kumo_store::Db::open_in_memory().unwrap();
+            let vault =
+                kumo_security::Vault::open(dir.join("vault.json"), Some("delegate-test-key"))
+                    .unwrap();
+            let (event_tx, _rx) = broadcast::channel::<EventEnvelope>(128);
+            let gate = kumo_security::ApprovalGate::with_broadcaster(db.clone(), event_tx.clone());
+            let plugins = kumo_hooks::PluginManager::new(
+                dir.join("plugins"),
+                db.clone(),
+                vault.clone(),
+                gate.clone(),
+                event_tx.clone(),
+            );
+            let memory = kumo_memory::MemoryEngine::new(
+                db.clone(),
+                plugins.clone(),
+                event_tx.clone(),
+                kumo_memory::MemoryConfig::default(),
+            );
+            let bots = kumo_bots::BotManager::new(db.clone(), event_tx.clone());
+
+            let primary = bots
+                .create_bot(CreateBotRequest {
+                    name: "Kumo Prime".into(),
+                    role: Some(BotRole::Primary),
+                    provider: ProviderKind::OpenAiCompat,
+                    model: "test-model".into(),
+                    base_url: Some("http://localhost:11434/v1".into()),
+                    provider_config: None,
+                    system_prompt: "primary".into(),
+                    is_primary: Some(true),
+                    enabled_plugins: Some(Vec::new()),
+                    max_delegation_depth: Some(3),
+                    appearance: None,
+                    computer: None,
+                })
+                .await
+                .unwrap();
+            let worker = bots
+                .create_bot(CreateBotRequest {
+                    name: "WorkerOne".into(),
+                    role: Some(BotRole::Worker),
+                    provider: ProviderKind::OpenAiCompat,
+                    model: "test-model".into(),
+                    base_url: None,
+                    provider_config: None,
+                    system_prompt: "worker".into(),
+                    is_primary: Some(false),
+                    enabled_plugins: None,
+                    max_delegation_depth: Some(3),
+                    appearance: None,
+                    computer: None,
+                })
+                .await
+                .unwrap();
+
+            let agent = AgentLoop::new(
+                db.clone(),
+                vault,
+                gate,
+                plugins,
+                memory,
+                bots,
+                event_tx.clone(),
+                workspace,
+                AgentConfig {
+                    approval_wait_timeout,
+                    ..Default::default()
+                },
+            );
+
+            Self {
+                dir,
+                db,
+                agent,
+                primary,
+                worker,
+            }
+        }
+
+        /// Runs one Primary turn whose only tool call is `bot_delegate` with
+        /// `delegate_args`, queueing `worker_turns` for the target bot.
+        /// Returns the `bot_delegate` tool result and the worker's mock.
+        async fn run_delegate(
+            &self,
+            delegate_args: Value,
+            worker_turns: Vec<MockTurn>,
+        ) -> (String, Arc<MockProvider>) {
+            let prime_mock = Arc::new(MockProvider::from_turns([
+                MockTurn::tool_call("del_1", "bot_delegate", delegate_args),
+                MockTurn::text("Delegation handled"),
+            ]));
+            let worker_mock = Arc::new(MockProvider::from_turns(worker_turns));
+            self.agent
+                .register_provider(&self.primary.id, prime_mock.clone());
+            self.agent
+                .register_provider(&self.worker.id, worker_mock.clone());
+
+            self.agent
+                .run_turn(&self.primary.id, "Delegate the task")
+                .await
+                .unwrap();
+
+            let messages = self.db.list_messages(&self.primary.id).await.unwrap();
+            (tool_result(&messages, "del_1"), worker_mock)
+        }
+    }
+
+    impl Drop for DelegateEnv {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// The last user text the target bot was asked to run.
+    fn user_text(request: &ProviderRequest) -> String {
+        request
+            .messages
+            .last()
+            .map(|m| m.content.clone())
+            .unwrap_or_default()
+    }
+
+    fn tool_result(messages: &[kumo_proto::MessageDto], call_id: &str) -> String {
+        messages
+            .iter()
+            .rev()
+            .find(|m| m.role == MessageRole::Tool && m.tool_call_id.as_deref() == Some(call_id))
+            .map(|m| m.content_text.clone())
+            .unwrap_or_else(|| panic!("no tool result for call {call_id}"))
+    }
+
+    #[tokio::test]
+    async fn plain_delegation_without_role_keeps_its_previous_shape() {
+        let env = DelegateEnv::new("plain", Duration::from_secs(5)).await;
+        let (result, worker_mock) = env
+            .run_delegate(
+                json!({ "target_bot": "WorkerOne", "prompt": "Summarize status" }),
+                vec![MockTurn::text("Worker status: OK")],
+            )
+            .await;
+
+        // The sub-turn prompt is passed through untouched: no QA wrapper.
+        assert_eq!(
+            user_text(&worker_mock.recorded_requests()[0]),
+            "Summarize status"
+        );
+
+        let value: Value = serde_json::from_str(&result).expect("plain delegation is JSON");
+        assert_eq!(value["target_bot_id"], json!(env.worker.id));
+        assert_eq!(value["target_bot_name"], json!("WorkerOne"));
+        assert_eq!(value["delegation_depth"], json!(1));
+        assert_eq!(value["response"], json!("Worker status: OK"));
+        // The QA-only keys must not leak into a plain delegation.
+        assert!(value.get("verdict").is_none(), "{value}");
+        assert!(value.get("role").is_none(), "{value}");
+    }
+
+    #[tokio::test]
+    async fn qa_role_runs_the_verification_prompt_and_returns_the_verdict() {
+        let env = DelegateEnv::new("qa_pass", Duration::from_secs(5)).await;
+        let (result, worker_mock) = env
+            .run_delegate(
+                json!({
+                    "target_bot": "WorkerOne",
+                    "prompt": "Refactored the delegate paths",
+                    "role": "qa",
+                    "changed_files": ["crates/kumo-agent/src/delegation.rs"],
+                    "verify_command": "cargo test -p kumo-agent"
+                }),
+                vec![MockTurn::text(
+                    r#"{"verdict":"pass","command":"cargo test -p kumo-agent","exit_code":0,"reason":"all green","evidence":"test result: ok. 120 passed"}"#,
+                )],
+            )
+            .await;
+
+        let prompt = user_text(&worker_mock.recorded_requests()[0]);
+        assert!(prompt.contains("QA verifier"), "{prompt}");
+        assert!(
+            prompt.contains("crates/kumo-agent/src/delegation.rs"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("`cargo test -p kumo-agent`"), "{prompt}");
+        assert!(prompt.contains("Refactored the delegate paths"), "{prompt}");
+
+        let value: Value = serde_json::from_str(&result).expect("qa pass is JSON");
+        assert_eq!(value["role"], json!("qa"));
+        assert_eq!(value["verdict"]["verdict"], json!("pass"));
+        assert_eq!(value["verdict"]["exit_code"], json!(0));
+        assert_eq!(
+            value["verdict"]["command"],
+            json!("cargo test -p kumo-agent")
+        );
+        // Only the structured decision comes back, never a free-form reply.
+        assert!(value.get("response").is_none(), "{value}");
+    }
+
+    #[tokio::test]
+    async fn qa_fail_returns_repair_guidance_not_a_bare_verdict() {
+        let env = DelegateEnv::new("qa_fail", Duration::from_secs(5)).await;
+        let (result, _worker_mock) = env
+            .run_delegate(
+                json!({
+                    "target_bot": "WorkerOne",
+                    "prompt": "Changed the parser",
+                    "role": "qa",
+                    "verify_command": "cargo test -p kumo-agent"
+                }),
+                vec![MockTurn::text(
+                    r#"{"verdict":"fail","command":"cargo test -p kumo-agent","exit_code":101,"reason":"one test failed","evidence":"test failure in qa_role::tests::x"}"#,
+                )],
+            )
+            .await;
+
+        assert!(result.contains("QA verdict: fail"), "{result}");
+        assert!(
+            result.contains("command: `cargo test -p kumo-agent`"),
+            "{result}"
+        );
+        assert!(result.contains("exit_code: 101"), "{result}");
+        assert!(result.contains("reason: one test failed"), "{result}");
+        assert!(
+            result.contains("test failure in qa_role::tests::x"),
+            "{result}"
+        );
+        assert!(
+            result.contains("This work is not done until this command passes."),
+            "{result}"
+        );
+    }
+
+    #[tokio::test]
+    async fn qa_reply_without_a_verdict_is_a_fail_closed_failure() {
+        let env = DelegateEnv::new("qa_no_verdict", Duration::from_secs(5)).await;
+        let (result, _worker_mock) = env
+            .run_delegate(
+                json!({
+                    "target_bot": "WorkerOne",
+                    "prompt": "Changed nothing",
+                    "role": "qa",
+                    "verify_command": "cargo test -p kumo-agent"
+                }),
+                vec![MockTurn::text("Looks fine to me, ship it.")],
+            )
+            .await;
+
+        assert!(result.contains("QA verdict: fail"), "{result}");
+        assert!(result.contains("qa produced no verdict"), "{result}");
+        // The declared command is named even when QA reported none.
+        assert!(result.contains("`cargo test -p kumo-agent`"), "{result}");
+        assert!(result.contains("ship it"), "{result}");
+    }
+
+    #[tokio::test]
+    async fn qa_approval_block_turns_a_claimed_pass_into_approval_required() {
+        // No approver in this test: the shell call stalls on the Approval
+        // Gate and the wait expires, which must beat the QA model's own
+        // "pass" claim.
+        let env = DelegateEnv::new("qa_approval", Duration::from_millis(300)).await;
+        let (result, _worker_mock) = env
+            .run_delegate(
+                json!({
+                    "target_bot": "WorkerOne",
+                    "prompt": "Changed the parser",
+                    "role": "qa",
+                    "verify_command": "cargo test -p kumo-agent"
+                }),
+                vec![
+                    MockTurn::tool_call(
+                        "qa_shell",
+                        "shell_exec",
+                        json!({ "command": "cargo test -p kumo-agent" }),
+                    ),
+                    MockTurn::text(
+                        r#"{"verdict":"pass","command":"cargo test -p kumo-agent","exit_code":0,"reason":"trust me","evidence":""}"#,
+                    ),
+                ],
+            )
+            .await;
+
+        assert!(result.contains("QA verdict: fail"), "{result}");
+        assert!(result.contains("reason: approval required"), "{result}");
+        assert!(result.contains("pending_approval:"), "{result}");
+    }
+
+    #[tokio::test]
+    async fn unknown_role_is_refused_before_any_sub_turn_runs() {
+        let env = DelegateEnv::new("unknown_role", Duration::from_secs(5)).await;
+        let (result, worker_mock) = env
+            .run_delegate(
+                json!({
+                    "target_bot": "WorkerOne",
+                    "prompt": "Check it",
+                    "role": "reviewer"
+                }),
+                vec![MockTurn::text("never reached")],
+            )
+            .await;
+
+        assert!(result.contains("unknown role 'reviewer'"), "{result}");
+        assert!(
+            worker_mock.recorded_requests().is_empty(),
+            "no sub-turn may be spawned for an unknown role"
+        );
     }
 }

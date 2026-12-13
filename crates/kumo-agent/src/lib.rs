@@ -8,6 +8,7 @@ mod delegation;
 mod external_turn;
 mod mcp_surface;
 mod policy;
+mod qa_role;
 mod reroute;
 mod streaming;
 mod support;
