@@ -53,6 +53,7 @@ impl AgentLoop {
                 system_updates: Mutex::new(HashMap::new()),
                 bot_routes: Mutex::new(HashMap::new()),
                 active_cancels: Arc::new(Mutex::new(HashMap::new())),
+                active_external_turns: Arc::new(Mutex::new(HashMap::new())),
                 bot_locks: Mutex::new(HashMap::new()),
             }),
         }
@@ -99,13 +100,18 @@ impl AgentLoop {
             .and_then(|guard| guard.clone())
     }
 
-    pub(crate) async fn notify_computer_activity(&self, bot_id: &str, mode: ComputerMode) {
+    pub(crate) async fn notify_computer_activity(
+        &self,
+        bot_id: &str,
+        mode: ComputerMode,
+    ) -> Result<(), String> {
         if !matches!(mode, ComputerMode::Computer | ComputerMode::Vm) {
-            return;
+            return Ok(());
         }
         if let Some(lifecycle) = self.computer_lifecycle() {
-            lifecycle.activate_computer_session(bot_id, mode).await;
+            lifecycle.activate_computer_session(bot_id, mode).await?;
         }
+        Ok(())
     }
 
     pub(crate) async fn notify_computer_turn_finished(&self, bot_id: &str, mode: ComputerMode) {
@@ -426,13 +432,21 @@ impl AgentLoop {
         any
     }
 
-    /// Whether a turn is currently active (holding a cancellation token) on `bot_id`.
+    /// Whether a turn is currently active (native or external ACP/Copilot) on `bot_id`.
     pub fn is_turn_active(&self, bot_id: &str) -> bool {
-        self.inner
+        let native = self
+            .inner
             .active_cancels
             .lock()
             .map(|guard| guard.contains_key(bot_id))
-            .unwrap_or(false)
+            .unwrap_or(false);
+        let external = self
+            .inner
+            .active_external_turns
+            .lock()
+            .map(|guard| guard.get(bot_id).copied().unwrap_or(0) > 0)
+            .unwrap_or(false);
+        native || external
     }
 
     /// Flushes durable facts from `bot_id`'s chat into the bot's long-term memories via the

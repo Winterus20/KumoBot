@@ -84,12 +84,20 @@ fn window_url_of(result: &Value) -> Option<String> {
     document_element_field(result, &["value", "url"])
 }
 
-fn read_args(args: &Value, pid: u32, window_id: i64) -> Value {
+fn read_args(state: &ComputerMiddlewareState, args: &Value, pid: u32, window_id: i64) -> Value {
+    let explicit_content_only = args.get("content_only").and_then(Value::as_bool);
+    let prior_web = state
+        .latest_snapshot_for_window(Some(pid), Some(window_id))
+        .is_some_and(|snap| !snap.doc_indices.is_empty() || snap.document_frame.is_some());
+    let content_only = explicit_content_only.unwrap_or(prior_web);
     let mut out = json!({
         "pid": pid,
         "window_id": window_id,
         "include_screenshot": false,
     });
+    if content_only {
+        out["content_only"] = json!(true);
+    }
     if let Some(sess) = args.get("session").cloned() {
         out["session"] = sess;
     }
@@ -122,7 +130,7 @@ async fn internal_read(
             })),
         ));
     }
-    let args = read_args(orig_args, pid, window_id);
+    let args = read_args(state, orig_args, pid, window_id);
     execute_get_window_state(state, invoker, args, strip_injected_elements).await
 }
 
@@ -222,35 +230,45 @@ pub(super) async fn execute_wait_for_change(
     let baseline_title = cached_title.or_else(|| window_title_of(&latest));
     let baseline_url = window_url_of(&latest);
 
-    loop {
-        let elapsed = elapsed_ms(started);
-        if elapsed >= timeout_ms {
-            break;
-        }
-        let wait = poll_ms.min(timeout_ms - elapsed);
-        tokio::time::sleep(Duration::from_millis(wait)).await;
-        let res = internal_read(
-            state,
-            invoker,
-            &args,
-            pid,
-            window_id,
-            strip_injected_elements,
-        )
-        .await?;
-        if is_error_result(&res) {
-            return Ok(res);
-        }
-        latest = res;
-        let revision_changed = matches!(
-            (baseline_revision, revision_of(&latest)),
-            (Some(old), Some(new)) if old != new
-        );
-        if revision_changed
-            || baseline_title != window_title_of(&latest)
-            || baseline_url != window_url_of(&latest)
-        {
-            break;
+    let immediate_revision_changed = matches!(
+        (baseline_revision, revision_of(&latest)),
+        (Some(old), Some(new)) if old != new
+    );
+    let immediate_changed = immediate_revision_changed
+        || baseline_title != window_title_of(&latest)
+        || baseline_url != window_url_of(&latest);
+
+    if !immediate_changed {
+        loop {
+            let elapsed = elapsed_ms(started);
+            if elapsed >= timeout_ms {
+                break;
+            }
+            let wait = poll_ms.min(timeout_ms - elapsed);
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            let res = internal_read(
+                state,
+                invoker,
+                &args,
+                pid,
+                window_id,
+                strip_injected_elements,
+            )
+            .await?;
+            if is_error_result(&res) {
+                return Ok(res);
+            }
+            latest = res;
+            let revision_changed = matches!(
+                (baseline_revision, revision_of(&latest)),
+                (Some(old), Some(new)) if old != new
+            );
+            if revision_changed
+                || baseline_title != window_title_of(&latest)
+                || baseline_url != window_url_of(&latest)
+            {
+                break;
+            }
         }
     }
 
@@ -599,8 +617,8 @@ pub(super) async fn execute_scroll_into_view(
     };
 
     let center = snap
-        .window_bounds
-        .or(snap.document_frame)
+        .document_frame
+        .or(snap.window_bounds)
         .map(|r| r.center());
     let mut sought = elem.clone();
     let mut remaining = max_scrolls;
@@ -891,7 +909,7 @@ mod tests {
 
     #[tokio::test]
     async fn wait_for_change_returns_early_on_revision_change() {
-        let mut state = ComputerMiddlewareState::new();
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
         let mut driver = SeqDriver::with_responses(vec![
             Ok(win_payload(1111111111111111, "w1", "Page A", 300.0)),
             Ok(win_payload(2222222222222222, "w2", "Page A", 300.0)),
@@ -920,7 +938,7 @@ mod tests {
 
     #[tokio::test]
     async fn wait_for_change_timeout_returns_changed_false() {
-        let mut state = ComputerMiddlewareState::new();
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
         let mut driver = SeqDriver::with_responses(vec![
             Ok(win_payload(1111111111111111, "w1", "Page A", 300.0)),
             Ok(win_payload(1111111111111111, "w2", "Page A", 300.0)),
@@ -949,7 +967,7 @@ mod tests {
 
     #[tokio::test]
     async fn scroll_into_view_unknown_token_is_honest_error() {
-        let mut state = ComputerMiddlewareState::new();
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
         let mut driver = SeqDriver::with_responses(vec![]);
         let res = execute_computer_tool(
             &mut state,
@@ -968,7 +986,7 @@ mod tests {
 
     #[tokio::test]
     async fn scroll_into_view_visible_element_skips_scroll() {
-        let mut state = ComputerMiddlewareState::new();
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
         let mut driver = SeqDriver::with_responses(vec![
             Ok(win_payload(1111111111111111, "v1", "T", 300.0)),
             Ok(win_payload(2222222222222222, "v2", "T", 300.0)),
@@ -1008,7 +1026,7 @@ mod tests {
 
     #[tokio::test]
     async fn scroll_into_view_below_element_scrolls_down_and_rematches() {
-        let mut state = ComputerMiddlewareState::new();
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
         let mut driver = SeqDriver::with_responses(vec![
             Ok(win_payload(1111111111111111, "b1", "T", 1150.0)),
             ok_text("scrolled 1"),
@@ -1048,7 +1066,7 @@ mod tests {
             assert_eq!(args["direction"], "down");
             assert_eq!(args["amount"], 5);
             assert_eq!(args["x"], 960.0);
-            assert_eq!(args["y"], 510.0);
+            assert_eq!(args["y"], 581.5);
             assert!(args.get("foreground_fallback").is_none());
             assert!(args.get("repeat").is_none());
         }
@@ -1056,7 +1074,7 @@ mod tests {
 
     #[tokio::test]
     async fn click_auto_scroll_false_forwards_visible_click_without_param() {
-        let mut state = ComputerMiddlewareState::new();
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
         let mut driver = SeqDriver::with_responses(vec![
             Ok(win_payload(1111111111111111, "c1", "T", 300.0)),
             ok_text("clicked"),
@@ -1088,7 +1106,7 @@ mod tests {
 
     #[tokio::test]
     async fn click_auto_scroll_true_scrolls_then_clicks_with_new_token() {
-        let mut state = ComputerMiddlewareState::new();
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
         let mut driver = SeqDriver::with_responses(vec![
             Ok(win_payload(1111111111111111, "a1", "T", 1150.0)),
             ok_text("scrolled 1"),
@@ -1143,7 +1161,7 @@ mod tests {
         // TWO visible "Delete" buttons (101, 102) — neither shares the
         // original index, so the match is ambiguous and no candidate
         // (not even the visible one) may be clicked.
-        let mut state = ComputerMiddlewareState::new();
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
         let mut driver = SeqDriver::with_responses(vec![
             Ok(dup_delete_payload(
                 1111111111111111,
@@ -1200,7 +1218,7 @@ mod tests {
         // Baseline read executes (call 1); the holder flips before the
         // first poll, so the pre-read gate must refuse and the loop
         // must stop instead of polling on under user control.
-        let mut state = ComputerMiddlewareState::new();
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
         let mut driver = SeqDriver::with_responses(vec![
             Ok(win_payload(1111111111111111, "h1", "Page A", 300.0)),
             Ok(win_payload(2222222222222222, "h2", "Page A", 300.0)),
@@ -1232,7 +1250,7 @@ mod tests {
         // Seed read + 2 scrolls + fresh read execute under bot control
         // (4 calls); the holder flips afterwards, so the pre-click
         // gate must refuse and no click may be issued.
-        let mut state = ComputerMiddlewareState::new();
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
         let mut driver = SeqDriver::with_responses(vec![
             Ok(win_payload(1111111111111111, "a1", "T", 1150.0)),
             ok_text("scrolled 1"),
@@ -1277,7 +1295,7 @@ mod tests {
         // internal read already sees revision 2 — with a first-read
         // baseline that change would be missed (timeout, changed:
         // false); with the cached baseline it reports changed: true.
-        let mut state = ComputerMiddlewareState::new();
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
         let mut driver = SeqDriver::with_responses(vec![
             Ok(win_payload(1111111111111111, "c1", "Page A", 300.0)),
             Ok(win_payload(2222222222222222, "c2", "Page A", 300.0)),
@@ -1306,8 +1324,8 @@ mod tests {
         assert_eq!(res["structuredContent"]["ui_tree_revision"], 2);
         assert_eq!(
             driver.calls().len(),
-            3,
-            "seed + first read (already changed) + one poll: {:?}",
+            2,
+            "seed + first read (already changed, immediate return): {:?}",
             driver.calls()
         );
     }

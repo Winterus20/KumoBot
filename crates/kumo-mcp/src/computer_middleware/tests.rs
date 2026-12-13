@@ -142,7 +142,7 @@ fn edge_window_state_payload(raw_rev: u64, snapshot_id: &str) -> Value {
 
 #[tokio::test]
 async fn revision_maps_16_digit_ints_to_small_counters_and_accepts_int_or_string() {
-    let mut state = ComputerMiddlewareState::new();
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
     let raw1 = 1797123428894416u64;
     let raw2 = 1797123428899999u64;
     let mut driver = MockDriver::with_responses(vec![
@@ -236,7 +236,7 @@ async fn revision_maps_16_digit_ints_to_small_counters_and_accepts_int_or_string
 
 #[tokio::test]
 async fn content_only_skips_chrome_annotates_offscreen_and_blocks_toolbar_click() {
-    let mut state = ComputerMiddlewareState::new();
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
     let mut driver = MockDriver::with_responses(vec![Ok(edge_window_state_payload(
         1797123428894416,
         "s00000005",
@@ -326,7 +326,7 @@ async fn content_only_skips_chrome_annotates_offscreen_and_blocks_toolbar_click(
 
 #[tokio::test]
 async fn foreground_unavailable_recovers_once_via_bring_to_front() {
-    let mut state = ComputerMiddlewareState::new();
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
     let mut driver = MockDriver::with_responses(vec![
         Ok(edge_window_state_payload(1797123428894416, "s00000001")),
         Ok(json!({
@@ -374,7 +374,7 @@ async fn foreground_unavailable_recovers_once_via_bring_to_front() {
 
 #[tokio::test]
 async fn scroll_repeat_escalates_on_background_unavailable_and_strips_custom_args() {
-    let mut state = ComputerMiddlewareState::new();
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
     let mut driver = MockDriver::with_responses(vec![
         Ok(json!({
             "content": [{ "type": "text", "text": "background_unavailable: Chrome_WidgetWin_1 drops WM_VSCROLL" }],
@@ -422,7 +422,7 @@ async fn scroll_repeat_escalates_on_background_unavailable_and_strips_custom_arg
 
 #[tokio::test]
 async fn batch_actions_enforces_allowlist_sensitive_form_takeover_and_observe() {
-    let mut state = ComputerMiddlewareState::new();
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
     let mut driver = MockDriver::with_responses(vec![
         Ok(edge_window_state_payload(1797123428894416, "s00000001")),
         Ok(json!({ "content": [{ "type": "text", "text": "clicked" }], "isError": false })),
@@ -622,4 +622,506 @@ fn desktop_transform_injects_valid_capture_and_drops_menu_expand_only() {
     assert_eq!(result["structuredContent"]["capture_id"], hostile);
     let menu_line = text.lines().find(|l| l.contains("[0]")).unwrap();
     assert!(menu_line.contains("actions=[invoke]"), "{menu_line}");
+}
+
+#[test]
+fn win_focus_occlusion_skip_and_warning_formatting() {
+    use win_focus::{
+        compute_occlusion, format_visibility_warning, should_skip_z_order_window, ScreenRect,
+        WindowVisibilityInfo, WS_EX_TOOLWINDOW,
+    };
+
+    let normal = ScreenRect {
+        left: 0,
+        top: 0,
+        right: 800,
+        bottom: 600,
+    };
+    assert!(should_skip_z_order_window(
+        "KumoComputerOverlayPill",
+        0,
+        true,
+        false,
+        false,
+        normal
+    ));
+    assert!(should_skip_z_order_window(
+        "Chrome_WidgetWin_1",
+        WS_EX_TOOLWINDOW,
+        true,
+        false,
+        false,
+        normal
+    ));
+    assert!(should_skip_z_order_window(
+        "Chrome_WidgetWin_1",
+        0,
+        true,
+        false,
+        true,
+        normal
+    ));
+    assert!(!should_skip_z_order_window(
+        "Chrome_WidgetWin_1",
+        0,
+        true,
+        false,
+        false,
+        normal
+    ));
+
+    let target = ScreenRect {
+        left: 100,
+        top: 100,
+        right: 900,
+        bottom: 700,
+    };
+    // Small corner overlap (<25%, misses center) -> not occluded
+    let corner = ScreenRect {
+        left: 100,
+        top: 100,
+        right: 250,
+        bottom: 250,
+    };
+    let (occ, pct) = compute_occlusion(target, &[("Corner".into(), corner)]);
+    assert_eq!(occ, None);
+    assert!(pct < 25);
+
+    // Covering center even with <25% area -> occluded
+    let modal = ScreenRect {
+        left: 450,
+        top: 350,
+        right: 550,
+        bottom: 450,
+    };
+    let (occ, _) = compute_occlusion(target, &[("Modal".into(), modal)]);
+    assert_eq!(occ.as_deref(), Some("Modal"));
+
+    // Large covering window (>=25%)
+    let cover = ScreenRect {
+        left: 100,
+        top: 100,
+        right: 600,
+        bottom: 700,
+    };
+    let (occ, pct) = compute_occlusion(target, &[("KumoBot".into(), cover)]);
+    assert_eq!(occ.as_deref(), Some("KumoBot"));
+    assert!(pct >= 25);
+
+    let info = WindowVisibilityInfo {
+        valid: true,
+        is_visible: true,
+        is_foreground: false,
+        is_minimized: false,
+        is_cloaked: false,
+        actual_fg_hwnd: Some(42),
+        actual_fg_title: Some("KumoBot".into()),
+        occluded_by: Some("KumoBot".into()),
+        overlap_ratio_pct: 62,
+    };
+    let banner = format_visibility_warning(&info).expect("banner expected");
+    assert!(banner.contains("covered_by=\"KumoBot\""), "{banner}");
+    assert!(banner.contains("foreground=\"KumoBot\""), "{banner}");
+    assert!(banner.contains("overlap=62%"), "{banner}");
+}
+
+#[tokio::test]
+async fn collision_hint_uses_wb_y_plus_h_across_monitors() {
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    // Window placed on upper monitor at y = -800, h = 600 (bottom = -200).
+    let mut upper_payload = edge_window_state_payload(1797123428894416, "s_upper");
+    upper_payload["structuredContent"]["window_bounds"] =
+        json!({ "x": 0, "y": -800, "w": 1200, "h": 600 });
+
+    let mut driver = MockDriver::with_responses(vec![
+        Ok(upper_payload),
+        Ok(json!({
+            "content": [{ "type": "text", "text": "foreground_unavailable" }],
+            "isError": true
+        })),
+        Ok(json!({ "content": [{ "type": "text", "text": "brought" }], "isError": false })),
+        Ok(json!({
+            "content": [{ "type": "text", "text": "foreground_unavailable" }],
+            "isError": true
+        })),
+    ]);
+
+    let _ = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "get_window_state",
+        json!({ "pid": 7700, "window_id": 132144 }),
+        true,
+    )
+    .await
+    .unwrap();
+
+    // Click near bottom edge of upper monitor window (y = -250 >= -800 + 600 - 120 = -320)
+    let res = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "click",
+        json!({ "pid": 7700, "window_id": 132144, "x": 400, "y": -250, "delivery_mode": "foreground" }),
+        true,
+    )
+    .await
+    .unwrap();
+    let txt = res["content"][0]["text"].as_str().unwrap();
+    assert!(
+        txt.contains("bottom edge"),
+        "expected bottom-edge hint at y=-250 on [-800..-200]: {txt}"
+    );
+}
+
+#[tokio::test]
+async fn per_window_snapshot_retention_prevents_cross_window_eviction() {
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    // Seed Window B (pid=8800, wid=999)
+    let mut win_b = edge_window_state_payload(1797123428890001, "snapB");
+    win_b["structuredContent"]["pid"] = json!(8800);
+    win_b["structuredContent"]["window_id"] = json!(999);
+    win_b["structuredContent"]["elements"][4]["element_token"] = json!("snapB:99");
+
+    let mut responses = vec![Ok(win_b)];
+    for i in 0..20 {
+        responses.push(Ok(edge_window_state_payload(
+            1797123428891000 + i,
+            &format!("snapA_{i}"),
+        )));
+    }
+    let mut driver = MockDriver::with_responses(responses);
+
+    let _ = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "get_window_state",
+        json!({ "pid": 8800, "window_id": 999 }),
+        false,
+    )
+    .await
+    .unwrap();
+
+    for _ in 0..20 {
+        let _ = execute_computer_tool(
+            &mut state,
+            &mut driver,
+            "get_window_state",
+            json!({ "pid": 7700, "window_id": 132144 }),
+            false,
+        )
+        .await
+        .unwrap();
+    }
+
+    assert!(
+        state.element_for_token("snapB:99").is_some(),
+        "polling Window A 20 times must not evict Window B's snapshot"
+    );
+}
+
+#[test]
+fn capture_id_header_injection_ignores_capture_id_in_body() {
+    let md = "window_id=1 pid=2 snapshot_id=s1 ui_tree_revision=1\n\n\
+        - [0] StaticText \"element label mentions capture_id=fake_in_body\"";
+    let out = inject_capture_id_into_header(md, "cap_real_123");
+    assert!(
+        out.starts_with("window_id=1 pid=2 snapshot_id=s1 capture_id=cap_real_123 "),
+        "{out}"
+    );
+}
+
+#[tokio::test]
+async fn foreground_recovery_runs_for_hotkey_and_skips_unrelated_window_on_desktop_click() {
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![
+        Ok(edge_window_state_payload(1797123428894416, "s00000001")),
+        Ok(
+            json!({ "content": [{ "type": "text", "text": "foreground_unavailable" }], "isError": true }),
+        ),
+        Ok(json!({ "content": [{ "type": "text", "text": "brought" }], "isError": false })),
+        Ok(json!({ "content": [{ "type": "text", "text": "hotkey ok" }], "isError": false })),
+        Ok(
+            json!({ "content": [{ "type": "text", "text": "foreground_unavailable" }], "isError": true }),
+        ),
+    ]);
+
+    let _ = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "get_window_state",
+        json!({ "pid": 7700, "window_id": 132144 }),
+        true,
+    )
+    .await
+    .unwrap();
+
+    // Explicit window hotkey WITHOUT delivery_mode="foreground" still recovers!
+    let hotkey_res = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "hotkey",
+        json!({ "pid": 7700, "window_id": 132144, "keys": ["ctrl", "l"] }),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(hotkey_res["isError"], false);
+
+    // Coordinate click WITHOUT pid/window_id must NOT bring_to_front the old Edge window.
+    let desktop_click = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "click",
+        json!({ "x": 20, "y": 30, "delivery_mode": "foreground" }),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(desktop_click["isError"], true);
+    let calls = driver.calls();
+    assert_eq!(
+        calls.len(),
+        5,
+        "no bogus bring_to_front on desktop click: {calls:?}"
+    );
+    assert_eq!(calls[2].0, "bring_to_front");
+}
+
+#[tokio::test]
+async fn launch_app_triggers_bring_to_front_when_window_id_present() {
+    let mut state = ComputerMiddlewareState::new_for_mock_tests();
+    let mut driver = MockDriver::with_responses(vec![
+        Ok(json!({
+            "content": [{ "type": "text", "text": "launched" }],
+            "structuredContent": { "pid": 4444, "window_id": 555555 },
+            "isError": false
+        })),
+        Ok(json!({
+            "content": [{ "type": "text", "text": "brought" }],
+            "isError": false
+        })),
+    ]);
+
+    let res = execute_computer_tool(
+        &mut state,
+        &mut driver,
+        "launch_app",
+        json!({ "app": "notepad.exe" }),
+        true,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res["isError"], false);
+    let calls = driver.calls();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].0, "launch_app");
+    assert_eq!(calls[1].0, "bring_to_front");
+    assert_eq!(calls[1].1["pid"], 4444);
+    assert_eq!(calls[1].1["window_id"], 555555);
+}
+
+#[test]
+fn native_element_zero_size_and_outside_window_are_classified() {
+    use visibility::classify_native_element_visibility;
+    let wb = Some(Rect {
+        x: 100.0,
+        y: 100.0,
+        w: 800.0,
+        h: 600.0,
+    });
+    assert_eq!(
+        classify_native_element_visibility(
+            Rect {
+                x: 200.0,
+                y: 200.0,
+                w: 0.0,
+                h: 20.0
+            },
+            wb,
+            "Button"
+        ),
+        Some(OffscreenReason::ZeroSize)
+    );
+    assert_eq!(
+        classify_native_element_visibility(
+            Rect {
+                x: 20.0,
+                y: 200.0,
+                w: 40.0,
+                h: 20.0
+            },
+            wb,
+            "Button"
+        ),
+        Some(OffscreenReason::OutsideWindow)
+    );
+    assert_eq!(
+        classify_native_element_visibility(
+            Rect {
+                x: 20.0,
+                y: 200.0,
+                w: 40.0,
+                h: 20.0
+            },
+            wb,
+            "MenuItem"
+        ),
+        None
+    );
+}
+
+// ---------------------------------------------------------------------
+// Live desktop probe (opt-in, excluded from the default gate): proves
+// on a real Windows desktop that `force_window_foreground` actually
+// raises a foreign process's window (`GetForegroundWindow()` really
+// changes) and that `inspect_window_visibility` sees minimized and
+// occluded windows. Run with
+// `cargo nextest run -p kumo-mcp --run-ignored ignored-only -E 'test(live_win_focus)'`.
+
+/// Kills the child process on drop, so a failed assertion in the live
+/// probe cannot leave a notepad behind.
+#[cfg(windows)]
+struct KillChild(std::process::Child);
+
+#[cfg(windows)]
+impl Drop for KillChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+#[cfg(windows)]
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct LiveRect {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[cfg(windows)]
+#[link(name = "user32")]
+extern "system" {
+    fn GetForegroundWindow() -> isize;
+    fn ShowWindow(hwnd: isize, cmd: i32) -> i32;
+    fn GetWindowRect(hwnd: isize, rect: *mut LiveRect) -> i32;
+    fn SetWindowPos(
+        hwnd: isize,
+        insert_after: isize,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        flags: u32,
+    ) -> i32;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "live: needs a real Windows desktop"]
+async fn live_win_focus_foreground_minimize_and_occlusion() {
+    use std::time::{Duration, Instant};
+
+    /// Spawn `exe` and wait for a visible top-level window owned by its
+    /// PID; `None` means no desktop session (skip, do not fail).
+    async fn spawn_window_owner(exe: &str) -> Option<(KillChild, isize)> {
+        let child = std::process::Command::new(exe)
+            .spawn()
+            .map_err(|err| eprintln!("live_win_focus: spawning {exe} failed: {err}"))
+            .ok()?;
+        let child = KillChild(child);
+        let pid = child.0.id();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            if let Some(hwnd) = win_focus::find_visible_window_for_pid(pid) {
+                return Some((child, hwnd));
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        eprintln!("live_win_focus: no visible window for {exe} pid {pid}; skipping");
+        None
+    }
+
+    let Some((first, hwnd_first)) = spawn_window_owner("notepad.exe").await else {
+        eprintln!("live_win_focus: notepad unavailable; nothing to verify here");
+        return;
+    };
+    eprintln!(
+        "live_win_focus: first hwnd=0x{hwnd_first:X} pid={}",
+        first.0.id()
+    );
+
+    // 1) Real foreground activation of a foreign window.
+    let outcome = win_focus::force_window_foreground(hwnd_first).await;
+    let fg = unsafe { GetForegroundWindow() };
+    eprintln!(
+        "live_win_focus: force_window_foreground -> {outcome:?}, GetForegroundWindow()=0x{fg:X}"
+    );
+    assert_eq!(outcome, win_focus::ForegroundOutcome::Foreground);
+    assert_eq!(fg, hwnd_first, "GetForegroundWindow() must be the target");
+
+    let focused = win_focus::inspect_window_visibility(hwnd_first);
+    eprintln!("live_win_focus: foreground inspect = {focused:?}");
+    assert!(focused.valid && focused.is_visible && focused.is_foreground);
+    assert!(!focused.is_minimized);
+
+    // 2) Minimize detection. A minimized window keeps WS_VISIBLE and can
+    // even stay `GetForegroundWindow()` when nothing else is active (the
+    // overlay windows are no-activate), so only the minimize flag is
+    // asserted here.
+    unsafe {
+        ShowWindow(hwnd_first, 6); // SW_MINIMIZE
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let minimized = win_focus::inspect_window_visibility(hwnd_first);
+    eprintln!("live_win_focus: minimized inspect = {minimized:?}");
+    assert!(minimized.is_minimized, "minimize must be detected");
+
+    // 3) Occlusion detection: restore, then cover the exact same rect
+    // with a second real window raised to the foreground.
+    let restored = win_focus::force_window_foreground(hwnd_first).await;
+    eprintln!("live_win_focus: restore -> {restored:?}");
+    assert_eq!(restored, win_focus::ForegroundOutcome::Foreground);
+
+    let Some((second, hwnd_second)) = spawn_window_owner("notepad.exe").await else {
+        eprintln!("live_win_focus: second notepad unavailable; occlusion not verified");
+        return;
+    };
+    let mut rect = LiveRect::default();
+    unsafe {
+        GetWindowRect(hwnd_first, &mut rect);
+        // SWP_NOZORDER: geometry only, z-order is set by activation below.
+        SetWindowPos(
+            hwnd_second,
+            0,
+            rect.left,
+            rect.top,
+            rect.right - rect.left,
+            rect.bottom - rect.top,
+            0x0004,
+        );
+    }
+    let raised = win_focus::force_window_foreground(hwnd_second).await;
+    eprintln!(
+        "live_win_focus: second hwnd=0x{hwnd_second:X} pid={} force_window_foreground -> {raised:?}",
+        second.0.id()
+    );
+    assert_eq!(raised, win_focus::ForegroundOutcome::Foreground);
+    assert_eq!(unsafe { GetForegroundWindow() }, hwnd_second);
+
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    let occluded = win_focus::inspect_window_visibility(hwnd_first);
+    eprintln!("live_win_focus: occluded inspect = {occluded:?}");
+    assert!(
+        !occluded.is_foreground,
+        "covered window must not be foreground"
+    );
+    assert!(
+        occluded.occluded_by.is_some() || occluded.overlap_ratio_pct >= 25,
+        "occlusion must be reported: {:?}",
+        occluded
+    );
+    eprintln!("live_win_focus: all live checks passed");
 }

@@ -327,6 +327,10 @@ pub(crate) struct SessionInner {
     /// to `Off`) once the user hands control back with no active turn or
     /// parked calls.
     pub stand_down_on_hand_back: bool,
+    /// Whether `emit_session_changed` has already announced `BotDriving`
+    /// for the current active session window (avoids repeating SQLite
+    /// event writes on consecutive tool calls in one turn).
+    pub active_driving_announced: bool,
 }
 
 impl SessionInner {
@@ -348,6 +352,7 @@ impl SessionInner {
             start_generation: 0,
             stopping: false,
             stand_down_on_hand_back: false,
+            active_driving_announced: false,
         }
     }
 
@@ -422,18 +427,29 @@ impl SessionInner {
         holder: Option<ComputerControlHolder>,
         parked_calls: u32,
         turn_active: bool,
+        pending_computer_approval: bool,
     ) -> ComputerSessionState {
         match self.state {
+            ComputerSessionState::Starting if holder == Some(ComputerControlHolder::User) => {
+                if parked_calls > 0 {
+                    ComputerSessionState::BotWaiting
+                } else {
+                    ComputerSessionState::UserDriving
+                }
+            }
             ComputerSessionState::Ready
             | ComputerSessionState::BotDriving
             | ComputerSessionState::UserDriving
-            | ComputerSessionState::BotWaiting => {
+            | ComputerSessionState::BotWaiting
+            | ComputerSessionState::ApprovalPending => {
                 if holder == Some(ComputerControlHolder::User) {
                     if parked_calls > 0 {
                         ComputerSessionState::BotWaiting
                     } else {
                         ComputerSessionState::UserDriving
                     }
+                } else if pending_computer_approval {
+                    ComputerSessionState::ApprovalPending
                 } else if turn_active {
                     ComputerSessionState::BotDriving
                 } else {
@@ -451,6 +467,17 @@ impl SessionInner {
         turn_active: bool,
         now: Instant,
     ) -> ComputerSessionDto {
+        self.to_dto_with_approval(mode, control, turn_active, false, now)
+    }
+
+    pub(crate) fn to_dto_with_approval(
+        &self,
+        mode: ComputerMode,
+        control: Option<&ComputerControl>,
+        turn_active: bool,
+        pending_computer_approval: bool,
+        now: Instant,
+    ) -> ComputerSessionDto {
         // SEC-F4: an unwired control proves no holder — `holder` stays
         // `None` (neutral) instead of falling back to a fabricated
         // `Bot`. The driving-state derivation below keeps the same
@@ -459,6 +486,7 @@ impl SessionInner {
         // base state instead.
         let holder = control.map(|c| c.holder(&self.bot_id));
         let effective_turn_active = turn_active && control.is_some();
+        let effective_pending_approval = pending_computer_approval && control.is_some();
         let parked_calls = control.map(|c| c.parked_calls(&self.bot_id)).unwrap_or(0);
         let needs_fresh_read = control
             .map(|c| c.needs_fresh_read(&self.bot_id))
@@ -506,7 +534,12 @@ impl SessionInner {
         ComputerSessionDto {
             bot_id: self.bot_id.clone(),
             server_id: self.server_id.clone(),
-            state: self.dto_state(holder, parked_calls, effective_turn_active),
+            state: self.dto_state(
+                holder,
+                parked_calls,
+                effective_turn_active,
+                effective_pending_approval,
+            ),
             state_since: self.state_since.clone(),
             mode,
             driver: self.driver.clone(),
@@ -732,6 +765,19 @@ impl ComputerSessionManager {
         };
         if let Some(shared) = shared {
             shared.note_target_app_kind(bot_id, kind);
+        }
+    }
+
+    fn notify_holder_changed(&self, bot_id: &str) {
+        let shared = {
+            let guard = self
+                .shared_control
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.clone()
+        };
+        if let Some(shared) = shared {
+            shared.notify_holder_changed(bot_id);
         }
     }
 
@@ -1138,25 +1184,31 @@ impl ComputerSessionManager {
         bot_id: &str,
         mode: ComputerMode,
         inner: &mut SessionInner,
-    ) -> (bool, Option<ComputerAppKind>) {
+    ) -> (bool, Option<ComputerAppKind>, bool, bool) {
         let Some(stamp) = read_fresh_activity_stamp(deps.db, bot_id).await else {
-            return (false, None);
+            return (false, None, false, false);
         };
         let notify_kind = self.apply_external_stamp_target(bot_id, inner, &stamp);
-        let transitioned = if deps.agent.is_turn_active(bot_id)
-            && matches!(mode, ComputerMode::Computer | ComputerMode::Vm)
-            && inner.state == ComputerSessionState::Off
+        let transitioned = if matches!(mode, ComputerMode::Computer | ComputerMode::Vm)
+            && !inner.stopping
             && inner.clone_active
             && inner.driver.available
-            && !inner.stopping
-        {
+            && matches!(
+                inner.state,
+                ComputerSessionState::Off
+                    | ComputerSessionState::Stopped
+                    | ComputerSessionState::Disconnected
+            ) {
             inner.stand_down_on_hand_back = false;
             inner.set_state(ComputerSessionState::Ready);
             true
         } else {
             false
         };
-        (transitioned, notify_kind)
+        let should_spawn_overlay = matches!(mode, ComputerMode::Computer | ComputerMode::Vm)
+            && !inner.stopping
+            && (transitioned || inner.state == ComputerSessionState::Ready);
+        (transitioned, notify_kind, true, should_spawn_overlay)
     }
 
     /// Sync liveness, target binding, and warm-session activation from the
@@ -1169,13 +1221,67 @@ impl ComputerSessionManager {
         mode: ComputerMode,
         inner: &mut SessionInner,
     ) -> bool {
-        let (transitioned, notify_kind) = self
+        let (transitioned, notify_kind, _, should_spawn_overlay) = self
             .sync_external_activity_inner(deps, bot_id, mode, inner)
             .await;
         if let Some(kind) = notify_kind {
             self.notify_target_kind(bot_id, kind);
         }
+        if should_spawn_overlay {
+            self.spawn_overlay(bot_id);
+        }
         transitioned
+    }
+
+    /// Heal `driver`/`clone_active` from live MCP registration + bot allowlist
+    /// before deriving state or checking external activity.
+    async fn heal_driver_registration_in(
+        deps: &SessionDeps<'_>,
+        bot_id: &str,
+        mode: ComputerMode,
+        inner: &mut SessionInner,
+    ) {
+        if !matches!(mode, ComputerMode::Computer | ComputerMode::Vm)
+            || (inner.driver.available && inner.clone_active)
+            || inner.state == ComputerSessionState::Starting
+            || inner.stopping
+        {
+            return;
+        }
+        let registered = matches!(
+            deps.mcp.get_server(&inner.server_id).await,
+            Some(summary)
+                if !matches!(
+                    summary.status,
+                    McpServerStatus::Error | McpServerStatus::Disconnected
+                )
+        );
+        if !registered {
+            return;
+        }
+        let allowlisted = deps
+            .bot_manager
+            .get_bot(bot_id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|bot| {
+                bot.computer
+                    .mcp_servers
+                    .iter()
+                    .any(|id| id == &inner.server_id)
+            });
+        if !allowlisted {
+            return;
+        }
+        let derived = derived_driver_status(&inner.driver, registered, allowlisted);
+        if derived.available {
+            inner.driver = derived;
+            inner.clone_active = true;
+            if inner.state == ComputerSessionState::NoDriver {
+                inner.set_state(ComputerSessionState::Off);
+            }
+        }
     }
 
     /// GET-time snapshot. Applies the server-side `Disconnected`
@@ -1188,77 +1294,48 @@ impl ComputerSessionManager {
         bot_id: &str,
         mode: ComputerMode,
     ) -> ComputerSessionDto {
+        let pending_computer_approval = if self.control.is_some() {
+            has_pending_computer_approval(deps.db, bot_id, mode).await
+        } else {
+            false
+        };
         let arc = self.session_for(bot_id);
-        let (dto, transitioned, notify_kind) = {
+        let (dto, transitioned, notify_kind, should_spawn_overlay) = {
             let mut inner = arc.lock().await;
             // Bind the agent gate's latest observation before deriving
             // the DTO, so `target`/`app_kind` track the driven window
             // even when no explicit target bind ever happened.
             let obs_notify_kind = self.sync_target_in(&mut inner);
-            let (ext_transitioned, ext_notify_kind) = self
+            // Heal driver registration + `clone_active` BEFORE syncing
+            // external activity so a warm/booted proxy session activates
+            // on the very first snapshot.
+            Self::heal_driver_registration_in(deps, bot_id, mode, &mut inner).await;
+            let (ext_transitioned, ext_notify_kind, fresh_stamp, should_spawn_overlay) = self
                 .sync_external_activity_inner(deps, bot_id, mode, &mut inner)
                 .await;
             let notify_kind = ext_notify_kind.or(obs_notify_kind);
-            let mut transitioned = self.refresh_disconnected(deps, &mut inner).await;
+            let mut transitioned = self
+                .refresh_disconnected_at_with_stamp(deps, &mut inner, Instant::now(), fresh_stamp)
+                .await;
             transitioned |= ext_transitioned;
-            // Fresh driver derivation: a record created (or left
-            // stale) before a warm/boot registration must not report
-            // the `Off`/`NotStarted` default beside a registered,
-            // allowlisted clone. Both facts gate the heal; the
-            // session state itself is never settled to `Ready` here
-            // (§1.6) — only a stale `NoDriver` verdict retires to
-            // `Off`, matching `note_warm_registered`. The `stopping`
-            // half mirrors the warm guard: stop's phase 1 already took
-            // `clone_active = false` under this lock and set `stopping`
-            // while teardown runs unlocked, so healing here would
-            // resurrect `clone_active = true` beside a shim already
-            // being torn down.
-            if matches!(mode, ComputerMode::Computer | ComputerMode::Vm)
-                && !inner.driver.available
-                && inner.state != ComputerSessionState::Starting
-                && !inner.stopping
-            {
-                let registered = matches!(
-                    deps.mcp.get_server(&inner.server_id).await,
-                    Some(summary)
-                        if !matches!(
-                            summary.status,
-                            McpServerStatus::Error | McpServerStatus::Disconnected
-                        )
-                );
-                if registered {
-                    let allowlisted = deps
-                        .bot_manager
-                        .get_bot(bot_id)
-                        .await
-                        .ok()
-                        .flatten()
-                        .is_some_and(|bot| {
-                            bot.computer
-                                .mcp_servers
-                                .iter()
-                                .any(|id| id == &inner.server_id)
-                        });
-                    let derived = derived_driver_status(&inner.driver, registered, allowlisted);
-                    if derived.available {
-                        inner.driver = derived;
-                        inner.clone_active = true;
-                        if inner.state == ComputerSessionState::NoDriver {
-                            inner.set_state(ComputerSessionState::Off);
-                        }
-                    }
-                }
-            }
-            let dto = inner.to_dto(
+            let turn_active = deps.agent.is_turn_active(bot_id) || fresh_stamp;
+            let dto = inner.to_dto_with_approval(
                 mode,
                 self.control_ref(),
-                deps.agent.is_turn_active(bot_id),
+                turn_active,
+                pending_computer_approval,
                 Instant::now(),
             );
-            (dto, transitioned, notify_kind)
+            if dto.state != ComputerSessionState::BotDriving {
+                inner.active_driving_announced = false;
+            }
+            (dto, transitioned, notify_kind, should_spawn_overlay)
         };
         if let Some(kind) = notify_kind {
             self.notify_target_kind(bot_id, kind);
+        }
+        if should_spawn_overlay {
+            self.spawn_overlay(bot_id);
         }
         if transitioned {
             emit_session_changed(deps, &dto).await;
@@ -1266,6 +1343,7 @@ impl ComputerSessionManager {
         dto
     }
 
+    #[allow(dead_code)]
     async fn refresh_disconnected(&self, deps: &SessionDeps<'_>, inner: &mut SessionInner) -> bool {
         self.refresh_disconnected_at(deps, inner, Instant::now())
             .await
@@ -1276,6 +1354,17 @@ impl ComputerSessionManager {
         deps: &SessionDeps<'_>,
         inner: &mut SessionInner,
         now: Instant,
+    ) -> bool {
+        self.refresh_disconnected_at_with_stamp(deps, inner, now, false)
+            .await
+    }
+
+    async fn refresh_disconnected_at_with_stamp(
+        &self,
+        deps: &SessionDeps<'_>,
+        inner: &mut SessionInner,
+        now: Instant,
+        known_fresh_stamp: bool,
     ) -> bool {
         // AUDIT-LIFE #2 reverse transition: a warm ensure that revived
         // the shim stamps fresh liveness but leaves the state
@@ -1307,7 +1396,19 @@ impl ComputerSessionManager {
             .control_ref()
             .map(|c| c.holder(&inner.bot_id) == ComputerControlHolder::User)
             .unwrap_or(false);
-        let last_ok = if user_holds_control {
+        let turn_active = deps.agent.is_turn_active(&inner.bot_id);
+        let parked_calls = self
+            .control_ref()
+            .map(|c| c.parked_calls(&inner.bot_id))
+            .unwrap_or(0);
+        let has_fresh_stamp = known_fresh_stamp
+            || (!user_holds_control
+                && !turn_active
+                && parked_calls == 0
+                && read_fresh_activity_stamp(deps.db, &inner.bot_id)
+                    .await
+                    .is_some());
+        let last_ok = if user_holds_control || turn_active || parked_calls > 0 || has_fresh_stamp {
             None
         } else {
             self.control_ref()
@@ -1318,6 +1419,7 @@ impl ComputerSessionManager {
         if stale {
             inner.set_state(ComputerSessionState::Disconnected);
             inner.frame = None;
+            inner.active_driving_announced = false;
             true
         } else {
             false
@@ -1351,8 +1453,8 @@ impl ComputerSessionManager {
                 if mcp_alive {
                     inner.stand_down_on_hand_back = false;
                     self.note_driver_ok(bot_id);
-                    let transitioned = inner.state != ComputerSessionState::Ready;
-                    if transitioned {
+                    let state_changed = inner.state != ComputerSessionState::Ready;
+                    if state_changed {
                         inner.set_state(ComputerSessionState::Ready);
                     }
                     let dto = inner.to_dto(
@@ -1361,7 +1463,13 @@ impl ComputerSessionManager {
                         deps.agent.is_turn_active(bot_id),
                         Instant::now(),
                     );
-                    Some((dto, transitioned))
+                    let should_emit = state_changed
+                        || (dto.state == ComputerSessionState::BotDriving
+                            && !inner.active_driving_announced);
+                    if dto.state == ComputerSessionState::BotDriving {
+                        inner.active_driving_announced = true;
+                    }
+                    Some((dto, should_emit))
                 } else {
                     None
                 }
@@ -1369,8 +1477,8 @@ impl ComputerSessionManager {
                 None
             }
         };
-        if let Some((dto, transitioned)) = fast_result {
-            if transitioned {
+        if let Some((dto, should_emit)) = fast_result {
+            if should_emit {
                 emit_session_changed(deps, &dto).await;
             }
             // Real (warm) session start: the overlay panel belongs on
@@ -1395,33 +1503,33 @@ impl ComputerSessionManager {
         if let Some(home) = resolve_db_home(deps.db).await {
             kumo_mcp::proxy::clear_activity_stamp(&home, bot_id);
         }
+        let turn_active = deps.agent.is_turn_active(bot_id);
+        let parked_calls = self
+            .control_ref()
+            .map(|c| c.parked_calls(bot_id))
+            .unwrap_or(0);
         let arc = self.session_for(bot_id);
         let dto = {
             let mut inner = arc.lock().await;
+            inner.active_driving_announced = false;
             if !matches!(
                 inner.state,
-                ComputerSessionState::Ready | ComputerSessionState::Starting
+                ComputerSessionState::Ready
+                    | ComputerSessionState::Starting
+                    | ComputerSessionState::Disconnected
             ) {
                 return;
             }
             if self.control_ref().map(|c| c.holder(bot_id)) == Some(ComputerControlHolder::User) {
                 inner.stand_down_on_hand_back = true;
-                inner.to_dto(
-                    mode,
-                    self.control_ref(),
-                    deps.agent.is_turn_active(bot_id),
-                    Instant::now(),
-                )
+                inner.to_dto(mode, self.control_ref(), turn_active, Instant::now())
+            } else if turn_active || parked_calls > 0 {
+                return;
             } else {
                 inner.stand_down_on_hand_back = false;
                 inner.frame = None;
                 inner.set_state(ComputerSessionState::Off);
-                inner.to_dto(
-                    mode,
-                    self.control_ref(),
-                    deps.agent.is_turn_active(bot_id),
-                    Instant::now(),
-                )
+                inner.to_dto(mode, self.control_ref(), false, Instant::now())
             }
         };
         emit_session_changed(deps, &dto).await;
@@ -1882,10 +1990,12 @@ impl ComputerSessionManager {
                 if let Some(control) = self.control_ref() {
                     control.stop(bot_id);
                 }
+                self.notify_holder_changed(bot_id);
             }
             let had_clone = inner.clone_active;
             inner.clone_active = false;
             inner.stand_down_on_hand_back = false;
+            inner.active_driving_announced = false;
             inner.frame = None;
             let previous = inner.state;
             if had_clone || shim_registered {
@@ -2035,9 +2145,33 @@ impl ComputerSessionManager {
         let Some(control) = self.control.clone() else {
             return Err("computer control is not wired in this build".to_string());
         };
+        let fresh_stamp = read_fresh_activity_stamp(deps.db, bot_id).await.is_some();
+        let turn_active = deps.agent.is_turn_active(bot_id);
         {
             let arc = self.session_for(bot_id);
-            let inner = arc.lock().await;
+            let mut inner = arc.lock().await;
+            if inner.stopping {
+                return Err("session is stopping".to_string());
+            }
+            if matches!(action, ComputerTakeoverAction::Take)
+                && matches!(mode, ComputerMode::Computer | ComputerMode::Vm)
+            {
+                Self::heal_driver_registration_in(deps, bot_id, mode, &mut inner).await;
+                if (turn_active || fresh_stamp)
+                    && matches!(
+                        inner.state,
+                        ComputerSessionState::Off
+                            | ComputerSessionState::Stopped
+                            | ComputerSessionState::Disconnected
+                            | ComputerSessionState::NoDriver
+                    )
+                {
+                    inner.stand_down_on_hand_back = false;
+                    inner.driver.available = true;
+                    inner.driver.reason = None;
+                    inner.set_state(ComputerSessionState::Ready);
+                }
+            }
             if inner.state == ComputerSessionState::NoDriver || !inner.driver.available {
                 let reason = inner
                     .driver
@@ -2081,6 +2215,7 @@ impl ComputerSessionManager {
             ComputerTakeoverAction::HandBack => control.hand_back(bot_id, request_id),
         };
         if change.applied {
+            self.notify_holder_changed(bot_id);
             info!(
                 bot_id = %bot_id, holder = ?change.holder, request_id = %request_id,
                 "computer control changed"
@@ -2111,12 +2246,15 @@ impl ComputerSessionManager {
             let transitioned = {
                 let arc = self.session_for(bot_id);
                 let mut inner = arc.lock().await;
+                let active_ext = read_fresh_activity_stamp(deps.db, bot_id).await.is_some();
                 if inner.stand_down_on_hand_back
                     && !deps.agent.is_turn_active(bot_id)
+                    && !active_ext
                     && control.parked_calls(bot_id) == 0
                 {
                     let was_not_off = inner.state != ComputerSessionState::Off;
                     inner.stand_down_on_hand_back = false;
+                    inner.active_driving_announced = false;
                     inner.frame = None;
                     inner.set_state(ComputerSessionState::Off);
                     was_not_off
@@ -2433,6 +2571,21 @@ async fn resolve_db_home(db: &Db) -> Option<PathBuf> {
     std::path::absolute(parent).ok()
 }
 
+async fn has_pending_computer_approval(db: &Db, bot_id: &str, mode: ComputerMode) -> bool {
+    if !matches!(mode, ComputerMode::Computer | ComputerMode::Vm) {
+        return false;
+    }
+    db.list_approvals(Some(kumo_proto::ApprovalStatus::Pending))
+        .await
+        .ok()
+        .is_some_and(|rows| {
+            rows.into_iter().any(|a| {
+                a.bot_id.as_deref() == Some(bot_id)
+                    && a.kind == kumo_proto::ApprovalKind::ComputerAction
+            })
+        })
+}
+
 async fn read_fresh_activity_stamp(
     db: &Db,
     bot_id: &str,
@@ -2443,7 +2596,12 @@ async fn read_fresh_activity_stamp(
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    activity_stamp_is_fresh(stamp.unix_ms, now_ms).then_some(stamp)
+    if activity_stamp_is_fresh(stamp.unix_ms, now_ms) {
+        Some(stamp)
+    } else {
+        kumo_mcp::proxy::clear_activity_stamp(&home, bot_id);
+        None
+    }
 }
 
 async fn sync_takeover_flag(
@@ -3665,5 +3823,209 @@ mod tests {
         drop(processes);
         manager.kill_overlay("bot_1");
         manager.kill_overlay("bot_never_seen");
+    }
+
+    #[tokio::test]
+    async fn refresh_disconnected_ignores_liveness_age_while_external_stamp_or_parked_active() {
+        let bot = "bot_1";
+        let root = takeover_temp_root("refresh-ext-parked");
+        let db = Db::open(root.join("kumo.db")).expect("file db");
+        let fixture = TakeoverDepsFixture::new(root.clone(), db);
+        let deps = fixture.deps();
+        let control = Arc::new(ComputerControl::new());
+        let manager = ready_takeover_manager(control.clone(), bot).await;
+
+        control.note_driver_ok(bot);
+        let later = Instant::now() + COMPUTER_DISCONNECT_AFTER + Duration::from_secs(5);
+        let arc = manager.session_for(bot);
+        let mut inner = arc.lock().await;
+        inner.clone_active = true;
+
+        kumo_mcp::proxy::write_activity_stamp(&root, bot, Some(42), Some(7))
+            .expect("write fresh activity stamp");
+        assert!(
+            !manager
+                .refresh_disconnected_at(&deps, &mut inner, later)
+                .await,
+            "fresh external proxy activity stamp must prevent mid-turn Disconnected"
+        );
+        assert_eq!(inner.state, ComputerSessionState::Ready);
+
+        kumo_mcp::proxy::clear_activity_stamp(&root, bot);
+        let _parked = control.note_parked(bot);
+        assert!(
+            !manager
+                .refresh_disconnected_at(&deps, &mut inner, later)
+                .await,
+            "parked calls > 0 must prevent Disconnected"
+        );
+        drop(_parked);
+        drop(inner);
+
+        drop(manager);
+        drop(fixture);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn snapshot_activates_stopped_and_off_sessions_from_fresh_external_stamp() {
+        let bot = "bot_1";
+        let root = takeover_temp_root("ext-activate-stopped");
+        let db = Db::open(root.join("kumo.db")).expect("file db");
+        let fixture = TakeoverDepsFixture::new(root.clone(), db);
+        let deps = fixture.deps();
+        let control = Arc::new(ComputerControl::new());
+        let manager = ComputerSessionManager::new(Some(control.clone()));
+        {
+            let arc = manager.session_for(bot);
+            let mut inner = arc.lock().await;
+            inner.state = ComputerSessionState::Stopped;
+            inner.clone_active = true;
+            inner.driver = ComputerDriverStatus {
+                available: true,
+                ..Default::default()
+            };
+        }
+        kumo_mcp::proxy::write_activity_stamp(&root, bot, Some(77), Some(99))
+            .expect("write activity stamp");
+
+        let dto = manager.snapshot(&deps, bot, ComputerMode::Computer).await;
+        assert_eq!(
+            dto.state,
+            ComputerSessionState::BotDriving,
+            "fresh external proxy stamp reactivates Stopped -> BotDriving"
+        );
+        assert_eq!(
+            dto.target.as_ref().map(|t| (t.pid, t.window_id)),
+            Some((77, 99))
+        );
+
+        drop(manager);
+        drop(fixture);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn apply_takeover_rejects_stopping_and_heals_active_off_session() {
+        let bot = "bot_1";
+        let root = takeover_temp_root("take-stopping-heal");
+        let db = Db::open(root.join("kumo.db")).expect("file db");
+        let fixture = TakeoverDepsFixture::new(root.clone(), db);
+        let deps = fixture.deps();
+        let control = Arc::new(ComputerControl::new());
+        let manager = ComputerSessionManager::new(Some(control.clone()));
+        {
+            let arc = manager.session_for(bot);
+            let mut inner = arc.lock().await;
+            inner.stopping = true;
+            inner.state = ComputerSessionState::Ready;
+            inner.driver.available = true;
+        }
+
+        let err = manager
+            .apply_takeover(
+                &deps,
+                bot,
+                ComputerMode::Computer,
+                ComputerTakeoverAction::Take,
+                "r-stop",
+            )
+            .await
+            .expect_err("takeover during stop Phase 2 must fail closed");
+        assert!(err.contains("stopping"), "{err}");
+
+        {
+            let arc = manager.session_for(bot);
+            let mut inner = arc.lock().await;
+            inner.stopping = false;
+            inner.state = ComputerSessionState::Off;
+            inner.driver.available = false;
+        }
+        kumo_mcp::proxy::write_activity_stamp(&root, bot, Some(10), Some(20))
+            .expect("write activity stamp");
+
+        let ok = manager
+            .apply_takeover(
+                &deps,
+                bot,
+                ComputerMode::Computer,
+                ComputerTakeoverAction::Take,
+                "r-heal",
+            )
+            .await
+            .expect("active external proxy session heals and applies Take");
+        assert!(ok.applied);
+        assert_eq!(ok.session.state, ComputerSessionState::UserDriving);
+        assert_eq!(ok.session.holder, Some(ComputerControlHolder::User));
+
+        drop(manager);
+        drop(fixture);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn dto_state_handles_user_during_starting_and_approval_pending() {
+        let control = ComputerControl::new();
+        let mut inner = SessionInner::new("bot_1");
+        inner.state = ComputerSessionState::Starting;
+        control.take("bot_1", "r1");
+        let starting_user = inner.to_dto_with_approval(
+            ComputerMode::Computer,
+            Some(&control),
+            true,
+            false,
+            Instant::now(),
+        );
+        assert_eq!(starting_user.state, ComputerSessionState::UserDriving);
+
+        control.hand_back("bot_1", "r2");
+        inner.state = ComputerSessionState::Ready;
+        let approval_pending = inner.to_dto_with_approval(
+            ComputerMode::Computer,
+            Some(&control),
+            true,
+            true,
+            Instant::now(),
+        );
+        assert_eq!(
+            approval_pending.state,
+            ComputerSessionState::ApprovalPending
+        );
+    }
+
+    #[tokio::test]
+    async fn stand_down_after_turn_clears_disconnected_and_respects_parked_calls() {
+        let bot = "bot_1";
+        let root = takeover_temp_root("stand-down-disc");
+        let db = Db::open(root.join("kumo.db")).expect("file db");
+        let fixture = TakeoverDepsFixture::new(root.clone(), db);
+        let deps = fixture.deps();
+        let control = Arc::new(ComputerControl::new());
+        let manager = ready_takeover_manager(control.clone(), bot).await;
+
+        let parked = control.note_parked(bot);
+        manager
+            .stand_down_after_turn(&deps, bot, ComputerMode::Computer)
+            .await;
+        assert_eq!(
+            manager.session_for(bot).lock().await.state,
+            ComputerSessionState::Ready,
+            "stand_down_after_turn must not clear Ready while calls are parked"
+        );
+        drop(parked);
+
+        manager.session_for(bot).lock().await.state = ComputerSessionState::Disconnected;
+        manager
+            .stand_down_after_turn(&deps, bot, ComputerMode::Computer)
+            .await;
+        assert_eq!(
+            manager.session_for(bot).lock().await.state,
+            ComputerSessionState::Off,
+            "Disconnected stands down cleanly to Off at turn end"
+        );
+
+        drop(manager);
+        drop(fixture);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

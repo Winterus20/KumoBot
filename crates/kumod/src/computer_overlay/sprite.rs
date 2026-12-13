@@ -41,6 +41,21 @@ pub fn fix_alpha_in_place(bits: &mut [u8]) {
     }
 }
 
+/// Ensure every pixel in a clickable layered surface has at least
+/// `alpha = 1` (`[0, 0, 0, 1]` is valid premultiplied black and
+/// visually imperceptible) so Win32 `UpdateLayeredWindow(ULW_ALPHA)`
+/// hit-testing routes clicks inside the bounding rectangle (such as
+/// rounded-rect corners) to the overlay window instead of passing
+/// them through to windows behind it.
+#[allow(dead_code)] // called from the Win32 layer on Windows and unit tests
+pub fn ensure_min_hit_alpha(bits: &mut [u8]) {
+    for pixel in bits.as_chunks_mut::<4>().0 {
+        if pixel[3] == 0 {
+            pixel[3] = 1;
+        }
+    }
+}
+
 /// Copy a premultiplied sprite (row-major, `sprite_width_px` x
 /// `sprite_height_px`, BGRA) into the top-left of a DIB buffer
 /// whose rows are `dst_width_px` pixels wide. Buffers too small
@@ -129,5 +144,15 @@ mod tests {
         assert_eq!(BK_TRANSPARENT, 1);
         assert_eq!(BK_OPAQUE, 2);
         assert_ne!(BK_TRANSPARENT, BK_OPAQUE);
+    }
+
+    #[test]
+    fn ensure_min_hit_alpha_raises_zero_alpha_to_one_preserving_opaque() {
+        let mut bits: Vec<u8> = vec![
+            0x00, 0x00, 0x00, 0x00, // transparent corner -> alpha 1
+            0x19, 0x15, 0x14, 0xFF, // opaque fill -> stays 255
+        ];
+        ensure_min_hit_alpha(&mut bits);
+        assert_eq!(bits, vec![0x00, 0x00, 0x00, 0x01, 0x19, 0x15, 0x14, 0xFF]);
     }
 }

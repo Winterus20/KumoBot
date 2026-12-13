@@ -85,6 +85,10 @@ const DRIVER_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 /// foreign ids are skipped; a flooding child cannot loop the proxy).
 const MAX_SKIPPED_LINES: usize = 64;
 
+/// Poll interval while `ComputerProxyHandler` parks on an active user takeover.
+const TAKEOVER_PARK_POLL_INTERVAL: Duration = Duration::from_millis(200);
+/// Bounded wait before returning a `user_took_control` tool error while parked.
+const DEFAULT_TAKEOVER_PARK_TIMEOUT: Duration = Duration::from_secs(60);
 /// First argument of every relay config: the `kumod` subcommand the agent
 /// must run. The external scope recognises a relay config by this exact
 /// first arg ([`super`] consumers must not spell their own copy).
@@ -528,31 +532,29 @@ pub fn proxy_is_mutation_tool(server_id: &str, name: &str) -> bool {
 }
 
 /// The holder-gate refusal for one call, or `None` when the call may
-/// proceed past this gate. Reads (non-mutations) always pass — including
-/// on `Unknown` — mutations pass only on `Bot`, which includes the
-/// missing/expired-flag case: `Bot` by absence, trustworthy only via
-/// the server's write-first gate (see [`probe_takeover_holder`]). Runs
-/// after [`proxy_call_refusal`], so `name` reaching here is already
-/// allowlisted; an unallowlisted name is refused there regardless.
+/// proceed past this gate. While the user holds control (`User`) or the
+/// takeover state cannot be verified (`Unknown`), ALL `computer-` tools
+/// (mutations, `bring_to_front`, `launch_app`, `batch_actions`, AND reads)
+/// are refused so external agents freeze immediately and never read,
+/// click, or steal focus under the user's hands.
 pub fn holder_gate_refusal(
     server_id: &str,
     name: &str,
     probe: TakeoverHolderProbe,
 ) -> Option<String> {
-    if !proxy_is_mutation_tool(server_id, name) {
+    if !server_id.starts_with("computer-") {
         return None;
     }
     match probe {
         TakeoverHolderProbe::Bot => None,
         TakeoverHolderProbe::User => Some(format!(
-            "tool '{}' was not executed: user took control of this computer \
-             (takeover); the call was not executed. Reads remain available.",
+            "user_took_control: tool '{}' was not executed: user took control of this computer \
+             (takeover); all computer tools are blocked while the user holds control.",
             single_line_echo(name)
         )),
         TakeoverHolderProbe::Unknown => Some(format!(
-            "tool '{}' was not executed: KumoBot could not verify who holds \
-             computer control (takeover state unavailable); the call was \
-             not executed. Reads remain available.",
+            "takeover_state_unavailable: tool '{}' was not executed: KumoBot could not verify who holds \
+             computer control (takeover state unavailable); the call was not executed.",
             single_line_echo(name)
         )),
     }
@@ -793,11 +795,7 @@ impl RawDriverInvoker for ProxyDriverInvoker<'_> {
     }
 
     fn check_takeover(&self, tool_name: &str) -> Option<String> {
-        if proxy_is_mutation_tool(self.server_id, tool_name) {
-            holder_gate_refusal(self.server_id, tool_name, self.transport.holder_probe())
-        } else {
-            None
-        }
+        holder_gate_refusal(self.server_id, tool_name, self.transport.holder_probe())
     }
 }
 
@@ -809,6 +807,8 @@ pub struct ComputerProxyHandler {
     server_id: String,
     transport: ProxyTransport,
     middleware: ComputerMiddlewareState,
+    takeover_park_timeout: Duration,
+    eof_rx: Option<tokio::sync::watch::Receiver<bool>>,
 }
 
 impl ComputerProxyHandler {
@@ -824,7 +824,53 @@ impl ComputerProxyHandler {
                 last_target: None,
             },
             middleware: ComputerMiddlewareState::new(),
+            takeover_park_timeout: DEFAULT_TAKEOVER_PARK_TIMEOUT,
+            eof_rx: None,
         }
+    }
+
+    /// Override the bounded park duration when waiting for `takeover.flag` to clear.
+    pub fn with_takeover_park_timeout(mut self, timeout: Duration) -> Self {
+        self.takeover_park_timeout = timeout;
+        self
+    }
+
+    fn with_eof_watch(mut self, eof_rx: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.eof_rx = Some(eof_rx);
+        self
+    }
+
+    async fn wait_takeover_clear(&mut self) -> TakeoverHolderProbe {
+        let mut probe = self.transport.holder_probe();
+        if probe != TakeoverHolderProbe::User || self.takeover_park_timeout.is_zero() {
+            return probe;
+        }
+        let deadline = tokio::time::Instant::now() + self.takeover_park_timeout;
+        while probe == TakeoverHolderProbe::User {
+            if self.eof_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                break;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let sleep_dur = TAKEOVER_PARK_POLL_INTERVAL.min(deadline - now);
+            if let Some(eof_rx) = self.eof_rx.as_mut() {
+                tokio::select! {
+                    biased;
+                    res = eof_rx.changed() => {
+                        if res.is_err() || *eof_rx.borrow() {
+                            break;
+                        }
+                    }
+                    _ = tokio::time::sleep(sleep_dur) => {}
+                }
+            } else {
+                tokio::time::sleep(sleep_dur).await;
+            }
+            probe = self.transport.holder_probe();
+        }
+        probe
     }
 
     /// Wire the takeover-flag source (daemon data home + bot id). The
@@ -910,22 +956,19 @@ impl ComputerProxyHandler {
                 if let Some(refusal) = proxy_call_refusal(&self.server_id, &name) {
                     return Some(tool_error_result(&client_id, refusal));
                 }
-                // SEC-D holder gate: while the user holds control (fresh
-                // flag) or a present flag cannot be verified (`Unknown`),
-                // mutating calls are refused here and never reach the
-                // driver; reads pass on. A missing flag reads `Bot` by
-                // design (server write-first gate — see
-                // `probe_takeover_holder`). The native gate parks instead
-                // of refusing — the relay has no park, so refusal is its
-                // only honest stop.
-                if proxy_is_mutation_tool(&self.server_id, &name) {
-                    if let Some(refusal) =
-                        holder_gate_refusal(&self.server_id, &name, self.transport.holder_probe())
-                    {
-                        return Some(tool_error_result(&client_id, refusal));
-                    }
+                // SEC-D holder gate: while the user holds control (fresh flag)
+                // or a present flag cannot be verified (`Unknown`), block ALL
+                // computer tool calls (mutations, bring_to_front, launch_app,
+                // batch_actions, AND reads). When `User` holds control, park
+                // polling `takeover.flag` every 200ms up to `takeover_park_timeout`
+                // (or stdin EOF) before returning a `user_took_control` error.
+                let probe = self.wait_takeover_clear().await;
+                if let Some(refusal) = holder_gate_refusal(&self.server_id, &name, probe) {
+                    return Some(tool_error_result(&client_id, refusal));
                 }
-                if let Some((pid, wid)) = self.middleware.resolve_window_for_args(&arguments) {
+                if let Some((pid, wid)) =
+                    self.middleware.resolve_explicit_window_for_args(&arguments)
+                {
                     if pid > 0 && wid != 0 {
                         self.transport.last_target = Some((pid, wid));
                     }
@@ -973,19 +1016,34 @@ impl ComputerProxyHandler {
     }
 }
 
-fn structured_target(result: &Value) -> Option<(u32, i64)> {
-    let sc = result.get("structuredContent")?.as_object()?;
-    let pid = sc
+fn target_from_obj(obj: &serde_json::Map<String, Value>) -> Option<(u32, i64)> {
+    let pid = obj
         .get("pid")
         .and_then(Value::as_u64)
         .and_then(|v| u32::try_from(v).ok())
         .filter(|&p| p > 0)?;
-    let wid = sc
+    let wid = obj
         .get("window_id")
-        .or_else(|| sc.get("windowId"))
+        .or_else(|| obj.get("windowId"))
+        .or_else(|| obj.get("hwnd"))
         .and_then(Value::as_i64)
         .filter(|&w| w != 0)?;
     Some((pid, wid))
+}
+
+fn structured_target(result: &Value) -> Option<(u32, i64)> {
+    let sc = result.get("structuredContent")?.as_object()?;
+    target_from_obj(sc)
+        .or_else(|| {
+            sc.get("observation")
+                .and_then(Value::as_object)
+                .and_then(target_from_obj)
+        })
+        .or_else(|| {
+            sc.get("state")
+                .and_then(Value::as_object)
+                .and_then(target_from_obj)
+        })
 }
 
 /// A tool-level refusal/unavailable result (visible to the model, never a
@@ -1032,20 +1090,40 @@ pub async fn run_computer_proxy_stdio(
     let driver_config = resolved_driver
         .as_deref()
         .map(|path| clone_config_for_bot(home, bot_id, path));
-    let mut handler = ComputerProxyHandler::new(computer_server_id(bot_id), driver_config)
-        .with_takeover_flag_source(home.to_path_buf(), bot_id.to_string());
-
-    let mut input = BufReader::new(tokio::io::stdin());
-    let mut output = tokio::io::stdout();
-    loop {
-        let mut line = String::new();
-        let read = input
-            .read_line(&mut line)
-            .await
-            .map_err(|err| format!("reading relay stdin failed: {err}"))?;
-        if read == 0 {
-            break;
+    let (eof_tx, eof_rx) = tokio::sync::watch::channel(false);
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::channel::<Result<String, String>>(16);
+    tokio::spawn(async move {
+        let mut input = BufReader::new(tokio::io::stdin());
+        loop {
+            let mut line = String::new();
+            match input.read_line(&mut line).await {
+                Ok(0) => {
+                    let _ = eof_tx.send(true);
+                    break;
+                }
+                Ok(_) => {
+                    if line_tx.send(Ok(line)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    let _ = eof_tx.send(true);
+                    let _ = line_tx
+                        .send(Err(format!("reading relay stdin failed: {err}")))
+                        .await;
+                    break;
+                }
+            }
         }
+    });
+
+    let mut handler = ComputerProxyHandler::new(computer_server_id(bot_id), driver_config)
+        .with_takeover_flag_source(home.to_path_buf(), bot_id.to_string())
+        .with_eof_watch(eof_rx);
+
+    let mut output = tokio::io::stdout();
+    while let Some(item) = line_rx.recv().await {
+        let line = item?;
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -1400,24 +1478,19 @@ mod tests {
         for read in &COMPUTER_TOOL_ALLOWLIST[..COMPUTER_READING_SECTION_LEN] {
             assert!(!proxy_is_mutation_tool(&id, read), "{read} must read-pass");
         }
-        // The read synthetic passes the holder gate; the acting synthetic
-        // (`scroll_into_view`, asserted above as a mutation) does not.
+        // All computer- tools (including reads and synthetics) are blocked
+        // while the user holds control.
         assert!(
-            !proxy_is_mutation_tool(&id, "wait_for_change"),
-            "wait_for_change is a read synthetic"
-        );
-        assert!(
-            !proxy_is_mutation_tool(&id, "waitForChange"),
-            "camelCase read synthetic"
-        );
-        assert_eq!(
-            holder_gate_refusal(&id, "wait_for_change", TakeoverHolderProbe::User),
-            None,
-            "wait_for_change reads pass while the user holds control"
+            holder_gate_refusal(&id, "wait_for_change", TakeoverHolderProbe::User).is_some(),
+            "wait_for_change is also blocked while the user holds control"
         );
         assert!(
             holder_gate_refusal(&id, "scroll_into_view", TakeoverHolderProbe::User).is_some(),
             "scroll_into_view is refused while the user holds control"
+        );
+        assert!(
+            holder_gate_refusal(&id, "bring_to_front", TakeoverHolderProbe::User).is_some(),
+            "bring_to_front is refused while the user holds control"
         );
         // Normalized spellings classify like their canonical names.
         assert!(
@@ -1529,35 +1602,46 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn holder_user_refuses_mutations_but_passes_reads() {
+    async fn holder_user_blocks_all_calls_including_reads_and_unparks_on_clear() {
         let home = holder_temp_home("user");
         write_takeover_flag_at(&home, HOLDER_BOT, now_unix_secs()).expect("user flag");
         let mut handler = ComputerProxyHandler::new(server_id(), None)
-            .with_takeover_flag_source(home.clone(), HOLDER_BOT);
+            .with_takeover_flag_source(home.clone(), HOLDER_BOT)
+            .with_takeover_park_timeout(Duration::from_millis(50));
 
-        // Mutation while the user holds: refused, driver never started.
-        let refused = handler
-            .handle(&call_params("click"))
-            .await
-            .expect("answers");
-        assert_eq!(refused["result"]["isError"], true);
-        let text = result_text(&refused);
-        assert!(text.contains("user took control"), "{text}");
-        assert!(text.contains("not executed"), "{text}");
-        assert!(
-            !handler.driver_started(),
-            "refused mutation must not spawn the driver"
-        );
+        // Mutation, bring_to_front, and read while the user holds: all refused, driver never started.
+        for tool in [
+            "click",
+            "bring_to_front",
+            "get_screen_size",
+            "get_window_state",
+        ] {
+            let refused = handler.handle(&call_params(tool)).await.expect("answers");
+            assert_eq!(refused["result"]["isError"], true, "{tool}");
+            let text = result_text(&refused);
+            assert!(text.contains("user took control"), "{tool}: {text}");
+            assert!(text.contains("not executed"), "{tool}: {text}");
+            assert!(
+                !handler.driver_started(),
+                "refused {tool} must not spawn the driver"
+            );
+        }
 
-        // Read while the user holds: passes the holder gate — with no
-        // driver configured the failure is the driver's, not the gate's.
-        let read = handler
+        // Clearing the flag mid-park wakes the proxy and lets the call proceed.
+        let home_bg = home.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = clear_takeover_flag(&home_bg, HOLDER_BOT);
+        });
+        let mut unpark_handler = ComputerProxyHandler::new(server_id(), None)
+            .with_takeover_flag_source(home.clone(), HOLDER_BOT)
+            .with_takeover_park_timeout(Duration::from_secs(2));
+        let after_clear = unpark_handler
             .handle(&call_params("get_screen_size"))
             .await
             .expect("answers");
-        let text = result_text(&read);
+        let text = result_text(&after_clear);
         assert!(text.contains("computer driver unavailable"), "{text}");
-        assert!(!text.contains("not executed"), "{text}");
 
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -1580,34 +1664,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unverifiable_holder_fails_closed_for_mutations_only() {
+    async fn unverifiable_holder_fails_closed_for_all_computer_tools() {
         let home = holder_temp_home("unknown");
         // Malformed flag → Unknown.
         let flag = takeover_flag_path(&home, HOLDER_BOT);
         std::fs::create_dir_all(flag.parent().expect("flag parent")).expect("flag dir");
         std::fs::write(&flag, "garbage\n").expect("malformed flag");
         let mut handler = ComputerProxyHandler::new(server_id(), None)
-            .with_takeover_flag_source(home.clone(), HOLDER_BOT);
+            .with_takeover_flag_source(home.clone(), HOLDER_BOT)
+            .with_takeover_park_timeout(Duration::from_millis(50));
 
-        let refused = handler
-            .handle(&call_params("type_text"))
-            .await
-            .expect("answers");
-        assert_eq!(refused["result"]["isError"], true);
-        let text = result_text(&refused);
-        assert!(text.contains("could not verify"), "{text}");
-        assert!(text.contains("not executed"), "{text}");
-        assert!(
-            !handler.driver_started(),
-            "fail-closed refusal must not spawn the driver"
-        );
-
-        // Reads still pass on Unknown.
-        let read = handler
-            .handle(&call_params("list_windows"))
-            .await
-            .expect("answers");
-        assert!(result_text(&read).contains("computer driver unavailable"));
+        for tool in ["type_text", "list_windows", "get_window_state"] {
+            let refused = handler.handle(&call_params(tool)).await.expect("answers");
+            assert_eq!(refused["result"]["isError"], true, "{tool}");
+            let text = result_text(&refused);
+            assert!(text.contains("could not verify"), "{tool}: {text}");
+            assert!(text.contains("not executed"), "{tool}: {text}");
+            assert!(
+                !handler.driver_started(),
+                "fail-closed refusal must not spawn the driver ({tool})"
+            );
+        }
 
         // No holder source wired at all is also Unknown, never a guess.
         let mut unwired = ComputerProxyHandler::new(server_id(), None);
@@ -1620,6 +1697,20 @@ mod tests {
         assert!(!unwired.driver_started());
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn structured_target_extracts_nested_batch_observation() {
+        let batch_res = json!({
+            "structuredContent": {
+                "executed": 1,
+                "observation": {
+                    "pid": 7700,
+                    "window_id": 132144
+                }
+            }
+        });
+        assert_eq!(structured_target(&batch_res), Some((7700, 132144)));
     }
 
     #[tokio::test]

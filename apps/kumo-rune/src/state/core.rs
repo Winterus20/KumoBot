@@ -386,6 +386,7 @@ impl AppState {
             archived_error: None,
             computer_sessions: HashMap::new(),
             computer_loading: HashSet::new(),
+            computer_stopping: HashSet::new(),
             computer_action_error: HashMap::new(),
             computer_pending_takeover: HashMap::new(),
             computer_frames: HashMap::new(),

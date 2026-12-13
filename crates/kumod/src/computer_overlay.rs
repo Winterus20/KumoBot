@@ -195,6 +195,24 @@ pub fn decide(state: StateKind, holder: HolderKind) -> OverlayDecision {
     }
 }
 
+/// Whether the input lock (and orbit lights) should be active for one
+/// polled snapshot: only when the session is live (`!should_exit`),
+/// the bot holds control (`HolderKind::Bot`), and the session is
+/// actively driving or awaiting start/approval (`BotDriving`,
+/// `ApprovalPending`, `BotWaiting`, `Starting`). `Ready` idle and
+/// `Disconnected` never lock the user's keyboard or mouse.
+pub fn should_lock_for_state(state: StateKind, holder: HolderKind, should_exit: bool) -> bool {
+    !should_exit
+        && holder == HolderKind::Bot
+        && matches!(
+            state,
+            StateKind::BotDriving
+                | StateKind::ApprovalPending
+                | StateKind::BotWaiting
+                | StateKind::Starting
+        )
+}
+
 /// A monitor rectangle in logical pixels (the shape of `rcMonitor`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MonitorRect {
@@ -280,9 +298,9 @@ pub struct OverlayConfig {
 #[cfg(any(windows, test))]
 mod http {
     use std::io::{Read, Write};
-    use std::net::TcpStream;
+    use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Condvar, Mutex};
     use std::time::{Duration, Instant};
 
     use tracing::{info, warn};
@@ -320,17 +338,81 @@ mod http {
         out
     }
 
-    /// Extract the first string value of a JSON object field, e.g.
+    /// Locate the byte offset right after `:` for a JSON object key
+    /// matching `field` (an unescaped ASCII identifier). Respects JSON
+    /// string literals and nested `{...}` depth so text inside string
+    /// values (`"narration":{"text":"\"holder\":\"none\""}`) can never
+    /// shadow real object keys, and top-level (`depth == 1`) keys
+    /// always take precedence over nested object keys (while nested
+    /// keys like `"session":{"state":"ready","holder":"bot"}` remain
+    /// readable as fallback when no top-level key exists).
+    fn find_json_key_value_start(body: &str, field: &str) -> Option<usize> {
+        let bytes = body.as_bytes();
+        let mut pos = 0usize;
+        let mut depth: i32 = 0;
+        let mut nested_fallback: Option<usize> = None;
+        while pos < bytes.len() {
+            match bytes[pos] {
+                b'{' => {
+                    depth += 1;
+                    pos += 1;
+                }
+                b'}' => {
+                    depth = (depth - 1).max(0);
+                    pos += 1;
+                }
+                b'"' => {
+                    let key_start = pos + 1;
+                    pos += 1;
+                    let mut escaped = false;
+                    let mut has_escape = false;
+                    let mut key_end = None;
+                    while pos < bytes.len() {
+                        let b = bytes[pos];
+                        if escaped {
+                            escaped = false;
+                        } else if b == b'\\' {
+                            escaped = true;
+                            has_escape = true;
+                        } else if b == b'"' {
+                            key_end = Some(pos);
+                            pos += 1;
+                            break;
+                        }
+                        pos += 1;
+                    }
+                    let key_end = key_end?;
+                    let mut after_ws = pos;
+                    while after_ws < bytes.len() && bytes[after_ws].is_ascii_whitespace() {
+                        after_ws += 1;
+                    }
+                    if bytes.get(after_ws) == Some(&b':')
+                        && !has_escape
+                        && &body[key_start..key_end] == field
+                    {
+                        let value_start = after_ws + 1;
+                        if depth == 1 {
+                            return Some(value_start);
+                        }
+                        if depth > 1 && nested_fallback.is_none() {
+                            nested_fallback = Some(value_start);
+                        }
+                    }
+                }
+                _ => {
+                    pos += 1;
+                }
+            }
+        }
+        nested_fallback
+    }
+
+    /// Extract the string value of a JSON object field, e.g.
     /// `extract_string_field(body, "state")`. Returns `None` when the
     /// field is absent or its value is not a string (e.g. `null`).
-    /// A closing quote is required in the needle, so `"holder_since"`
-    /// never matches a `"holder"` search.
     pub fn extract_string_field(body: &str, field: &str) -> Option<String> {
-        let needle = format!("\"{field}\"");
-        let start = body.find(&needle)?;
-        let rest = &body[start + needle.len()..];
-        let colon = rest.find(':')?;
-        let mut chars = rest[colon + 1..].trim_start().chars();
+        let value_start = find_json_key_value_start(body, field)?;
+        let mut chars = body[value_start..].trim_start().chars();
         if chars.next()? != '"' {
             return None;
         }
@@ -385,11 +467,7 @@ mod http {
     /// respecting strings and backslash escapes, so braces or quotes
     /// inside a summary/text value cannot end the object early.
     pub fn extract_object_field(body: &str, field: &str) -> Option<String> {
-        let needle = format!("\"{field}\"");
-        let start = body.find(&needle)?;
-        let rest = &body[start + needle.len()..];
-        let colon = rest.find(':')?;
-        let value_start = start + needle.len() + colon + 1;
+        let value_start = find_json_key_value_start(body, field)?;
         let bytes = body.as_bytes();
         let mut pos = value_start;
         while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
@@ -430,15 +508,12 @@ mod http {
         None
     }
 
-    /// Extract the first integer value of a JSON object field.
+    /// Extract the integer value of a JSON object field.
     /// Returns `None` when the field is absent or its value is not a
     /// number (e.g. `null`) — the `deadline_unix_ms` null case.
     pub fn extract_i64_field(body: &str, field: &str) -> Option<i64> {
-        let needle = format!("\"{field}\"");
-        let start = body.find(&needle)?;
-        let rest = &body[start + needle.len()..];
-        let colon = rest.find(':')?;
-        let digits = rest[colon + 1..].trim_start();
+        let value_start = find_json_key_value_start(body, field)?;
+        let digits = body[value_start..].trim_start();
         let mut end = 0usize;
         for (index, byte) in digits.bytes().enumerate() {
             if byte == b'-' && index == 0 {
@@ -455,15 +530,12 @@ mod http {
         digits[..end].parse().ok()
     }
 
-    /// Extract the first boolean value of a JSON object field.
+    /// Extract the boolean value of a JSON object field.
     /// Returns `None` when the field is absent or its value is not
     /// `true`/`false` — the `streaming` field of a narration.
     pub fn extract_bool_field(body: &str, field: &str) -> Option<bool> {
-        let needle = format!("\"{field}\"");
-        let start = body.find(&needle)?;
-        let rest = &body[start + needle.len()..];
-        let colon = rest.find(':')?;
-        let value = rest[colon + 1..].trim_start();
+        let value_start = find_json_key_value_start(body, field)?;
+        let value = body[value_start..].trim_start();
         if value.starts_with("true") {
             Some(true)
         } else if value.starts_with("false") {
@@ -720,7 +792,33 @@ mod http {
         Ok(buf)
     }
 
-    /// One blocking HTTP round-trip against the daemon.
+    /// One blocking HTTP round-trip against the daemon with a bounded
+    /// connect timeout and IPv4 preference (avoiding 2 s `[::1]` stalls
+    /// when `localhost` resolves IPv6 first against an IPv4 daemon).
+    fn connect_with_timeout(hostport: &str, timeout: Duration) -> Result<TcpStream, String> {
+        let mut addrs: Vec<SocketAddr> = hostport
+            .to_socket_addrs()
+            .map_err(|err| format!("resolving {hostport} failed: {err}"))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!("resolving {hostport} returned no addresses"));
+        }
+        addrs.sort_by_key(|addr| u8::from(!addr.is_ipv4()));
+        let mut last_err = None;
+        for addr in addrs {
+            match TcpStream::connect_timeout(&addr, timeout) {
+                Ok(stream) => return Ok(stream),
+                Err(err) => last_err = Some(err),
+            }
+        }
+        Err(format!(
+            "connecting to {hostport} failed: {}",
+            last_err
+                .map(|err| err.to_string())
+                .unwrap_or_else(|| "no addresses".to_string())
+        ))
+    }
+
     pub fn http_request(
         api_base: &str,
         method: &str,
@@ -729,8 +827,7 @@ mod http {
     ) -> Result<HttpResponse, String> {
         let hostport = parse_api_base_hostport(api_base)?;
         let request = build_request(method, &hostport, path, body);
-        let mut stream = TcpStream::connect(&hostport)
-            .map_err(|err| format!("connecting to {hostport} failed: {err}"))?;
+        let mut stream = connect_with_timeout(&hostport, Duration::from_millis(800))?;
         stream
             .set_read_timeout(Some(super::HTTP_TIMEOUT))
             .map_err(|err| format!("setting read timeout failed: {err}"))?;
@@ -927,6 +1024,9 @@ mod http {
         /// re-presents exactly what the last move presented.
         pub shown_light0: Option<(MonitorRect, super::lights::LightDir)>,
         pub shown_light1: Option<(MonitorRect, super::lights::LightDir)>,
+        /// Last time `reassert_topmost` ran on the orbit timer (throttled
+        /// to avoid 33 ms `SetWindowPos` thrash).
+        pub last_topmost_at: Option<Instant>,
     }
 
     impl Default for SharedState {
@@ -954,6 +1054,7 @@ mod http {
                 orbit_started_at: None,
                 shown_light0: None,
                 shown_light1: None,
+                last_topmost_at: None,
             }
         }
     }
@@ -965,6 +1066,7 @@ mod http {
     pub struct Shared {
         pub config: OverlayConfig,
         pub state: Mutex<SharedState>,
+        pub poll_wakeup: (Mutex<bool>, Condvar),
         pub pill_hwnd: AtomicUsize,
         pub close_hwnd: AtomicUsize,
         pub light0_hwnd: AtomicUsize,
@@ -980,6 +1082,7 @@ mod http {
             Self {
                 config,
                 state: Mutex::new(SharedState::default()),
+                poll_wakeup: (Mutex::new(false), Condvar::new()),
                 pill_hwnd: AtomicUsize::new(0),
                 close_hwnd: AtomicUsize::new(0),
                 light0_hwnd: AtomicUsize::new(0),
@@ -988,6 +1091,18 @@ mod http {
                 bubble_hwnd: AtomicUsize::new(0),
                 takeover_seq: AtomicU64::new(1),
             }
+        }
+
+        pub fn wake_poll(&self) {
+            let (lock, cvar) = &self.poll_wakeup;
+            let mut woken = lock.lock().unwrap_or_else(|p| p.into_inner());
+            *woken = true;
+            cvar.notify_one();
+        }
+
+        pub fn post_ui_refresh(&self) {
+            #[cfg(windows)]
+            super::win32::post_poll(self.pill_hwnd.load(Ordering::SeqCst));
         }
 
         pub fn pill_disabled_now(&self, now: Instant) -> bool {
@@ -1021,6 +1136,28 @@ mod http {
     /// after [`MAX_TRANSIENT_POLL_ERRORS`] consecutive failures.
     #[allow(dead_code)] // driven by the Win32 layer; fetch paths are test-covered
     pub fn poll_loop(shared: &Shared, notify: impl Fn()) {
+        struct PollPanicGuard<'a, F: Fn()> {
+            shared: &'a Shared,
+            notify: &'a F,
+            disarmed: bool,
+        }
+        impl<F: Fn()> Drop for PollPanicGuard<'_, F> {
+            fn drop(&mut self) {
+                if !self.disarmed {
+                    {
+                        let mut guard = self.shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                        guard.exited = true;
+                    }
+                    (self.notify)();
+                }
+            }
+        }
+
+        let mut panic_guard = PollPanicGuard {
+            shared,
+            notify: &notify,
+            disarmed: false,
+        };
         let mut consecutive_errors: u32 = 0;
         // First poll instant of the current uninterrupted
         // Disconnected stretch; `None` while live (reset on any
@@ -1073,6 +1210,7 @@ mod http {
                     }
                     notify();
                     if should_exit {
+                        panic_guard.disarmed = true;
                         break;
                     }
                 }
@@ -1086,6 +1224,7 @@ mod http {
                         guard.exited = true;
                     }
                     notify();
+                    panic_guard.disarmed = true;
                     break;
                 }
                 PollFetch::Transient(err) => {
@@ -1106,11 +1245,17 @@ mod http {
                     }
                     notify();
                     if give_up {
+                        panic_guard.disarmed = true;
                         break;
                     }
                 }
             }
-            std::thread::sleep(super::POLL_INTERVAL);
+            let (lock, cvar) = &shared.poll_wakeup;
+            let woken = lock.lock().unwrap_or_else(|p| p.into_inner());
+            let (mut woken, _) = cvar
+                .wait_timeout_while(woken, super::POLL_INTERVAL, |w| !*w)
+                .unwrap_or_else(|p| p.into_inner());
+            *woken = false;
         }
     }
 
@@ -1148,31 +1293,56 @@ mod http {
             (action.to_string(), request_id)
         };
         let (action, request_id) = pending;
-        let config = shared.config.clone();
-        std::thread::spawn(move || match post_takeover(&config, &action, &request_id) {
-            Ok(status) if (200..300).contains(&status) => {
-                info!(
-                    bot_id = %config.bot_id,
-                    action = %action,
-                    request_id = %request_id,
-                    "computer takeover posted from overlay"
-                );
-            }
-            Ok(status) => {
-                warn!(
-                    bot_id = %config.bot_id,
-                    action = %action,
-                    status,
-                    "computer takeover POST answered non-2xx from overlay"
-                );
-            }
-            Err(err) => {
-                warn!(
-                    bot_id = %config.bot_id,
-                    action = %action,
-                    error = %err,
-                    "computer takeover POST failed from overlay"
-                );
+        let shared_for_http = Arc::clone(shared);
+        std::thread::spawn(move || {
+            let config = &shared_for_http.config;
+            match post_takeover(config, &action, &request_id) {
+                Ok(status) if (200..300).contains(&status) => {
+                    info!(
+                        bot_id = %config.bot_id,
+                        action = %action,
+                        request_id = %request_id,
+                        "computer takeover posted from overlay"
+                    );
+                    if action == "take" {
+                        super::lock::disarm_now();
+                    }
+                    shared_for_http.wake_poll();
+                }
+                Ok(status) => {
+                    warn!(
+                        bot_id = %config.bot_id,
+                        action = %action,
+                        status,
+                        "computer takeover POST answered non-2xx from overlay"
+                    );
+                    {
+                        let mut guard = shared_for_http
+                            .state
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        guard.takeover_holder_at_click = None;
+                        guard.takeover_clicked_at = None;
+                    }
+                    shared_for_http.post_ui_refresh();
+                }
+                Err(err) => {
+                    warn!(
+                        bot_id = %config.bot_id,
+                        action = %action,
+                        error = %err,
+                        "computer takeover POST failed from overlay"
+                    );
+                    {
+                        let mut guard = shared_for_http
+                            .state
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        guard.takeover_holder_at_click = None;
+                        guard.takeover_clicked_at = None;
+                    }
+                    shared_for_http.post_ui_refresh();
+                }
             }
         });
     }
@@ -1197,24 +1367,45 @@ mod http {
             }
             guard.stop_clicked_at = Some(now);
         }
-        let config = shared.config.clone();
-        std::thread::spawn(move || match post_stop(&config) {
-            Ok(status) if (200..300).contains(&status) => {
-                info!(bot_id = %config.bot_id, "computer stop posted from overlay");
-            }
-            Ok(status) => {
-                warn!(
-                    bot_id = %config.bot_id,
-                    status,
-                    "computer stop POST answered non-2xx from overlay"
-                );
-            }
-            Err(err) => {
-                warn!(
-                    bot_id = %config.bot_id,
-                    error = %err,
-                    "computer stop POST failed from overlay"
-                );
+        let shared_for_http = Arc::clone(shared);
+        std::thread::spawn(move || {
+            let config = &shared_for_http.config;
+            match post_stop(config) {
+                Ok(status) if (200..300).contains(&status) => {
+                    info!(bot_id = %config.bot_id, "computer stop posted from overlay");
+                    super::lock::disarm_now();
+                    shared_for_http.wake_poll();
+                }
+                Ok(status) => {
+                    warn!(
+                        bot_id = %config.bot_id,
+                        status,
+                        "computer stop POST answered non-2xx from overlay"
+                    );
+                    {
+                        let mut guard = shared_for_http
+                            .state
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        guard.stop_clicked_at = None;
+                    }
+                    shared_for_http.post_ui_refresh();
+                }
+                Err(err) => {
+                    warn!(
+                        bot_id = %config.bot_id,
+                        error = %err,
+                        "computer stop POST failed from overlay"
+                    );
+                    {
+                        let mut guard = shared_for_http
+                            .state
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner());
+                        guard.stop_clicked_at = None;
+                    }
+                    shared_for_http.post_ui_refresh();
+                }
             }
         });
     }
@@ -1329,6 +1520,7 @@ mod win32 {
     };
     use super::bubble::{bubble_rect_for_cursor, bubble_visible, BUBBLE_HEIGHT, BUBBLE_WIDTH};
     use super::http::{on_approval_click, on_close_click, on_pill_click, poll_loop, Shared};
+    use super::lock::WM_APP_EMERGENCY_TAKEOVER;
     use super::{
         close_rect, pill_rect, HolderKind, MonitorRect, OverlayConfig, CLOSE_SIZE, EDGE_MARGIN,
         PILL_HEIGHT, PILL_WIDTH,
@@ -1368,7 +1560,8 @@ mod win32 {
     const SWP_NOMOVE: u32 = 0x0002;
     const SWP_NOSIZE: u32 = 0x0001;
 
-    const MONITOR_DEFAULTTOPRIMARY: u32 = 2;
+    const MONITOR_DEFAULTTOPRIMARY: u32 = 1;
+    const MONITOR_DEFAULTTONEAREST: u32 = 2;
     /// `WDA_EXCLUDEFROMCAPTURE` (Windows 10 2004+): the window is
     /// excluded from screen-capture surfaces, so the agent's own
     /// screenshots never contain the overlay.
@@ -1648,9 +1841,7 @@ mod win32 {
         (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
     }
 
-    /// Primary monitor `rcMonitor` via `MonitorFromPoint` +
-    /// `GetMonitorInfoW` (never `SM_CXSCREEN` as the primary source).
-    fn primary_monitor_rect() -> MonitorRect {
+    fn monitor_rect_from_point(point: (i32, i32), flags: u32, use_work: bool) -> MonitorRect {
         let fallback = || MonitorRect {
             left: 0,
             top: 0,
@@ -1660,7 +1851,13 @@ mod win32 {
             bottom: unsafe { GetSystemMetrics(1) }.max(1),
         };
         unsafe {
-            let monitor = MonitorFromPoint(Point { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY);
+            let monitor = MonitorFromPoint(
+                Point {
+                    x: point.0,
+                    y: point.1,
+                },
+                flags,
+            );
             if monitor.is_null() {
                 return fallback();
             }
@@ -1669,13 +1866,37 @@ mod win32 {
             if GetMonitorInfoW(monitor, &mut info) == 0 {
                 return fallback();
             }
+            let rect = if use_work {
+                info.rc_work
+            } else {
+                info.rc_monitor
+            };
             MonitorRect {
-                left: info.rc_monitor.left,
-                top: info.rc_monitor.top,
-                right: info.rc_monitor.right,
-                bottom: info.rc_monitor.bottom,
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
             }
         }
+    }
+
+    /// Primary monitor `rcMonitor` via `MonitorFromPoint` +
+    /// `GetMonitorInfoW` (never `SM_CXSCREEN` as the primary source).
+    fn primary_monitor_rect() -> MonitorRect {
+        monitor_rect_from_point((0, 0), MONITOR_DEFAULTTOPRIMARY, false)
+    }
+
+    /// Primary monitor `rcWork` (excludes the Windows taskbar so
+    /// the Devral pill and × button never sit over or fight the
+    /// taskbar for topmost z-order).
+    fn primary_work_rect() -> MonitorRect {
+        monitor_rect_from_point((0, 0), MONITOR_DEFAULTTOPRIMARY, true)
+    }
+
+    /// `rcMonitor` of the monitor nearest `point` (supports multi-monitor
+    /// setups including negative coordinates).
+    fn monitor_rect_at(point: (i32, i32)) -> MonitorRect {
+        monitor_rect_from_point(point, MONITOR_DEFAULTTONEAREST, false)
     }
 
     /// Current cursor position in screen coordinates; `(0, 0)` if
@@ -1975,7 +2196,13 @@ mod win32 {
         let started_at = {
             let guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
             match guard.snapshot.as_ref() {
-                Some(snap) if snap.holder == HolderKind::Bot && !snap.decision.should_exit => {
+                Some(snap)
+                    if super::should_lock_for_state(
+                        snap.state,
+                        snap.holder,
+                        snap.decision.should_exit,
+                    ) =>
+                {
                     guard.orbit_started_at
                 }
                 _ => None,
@@ -2050,7 +2277,7 @@ mod win32 {
         }
     }
 
-    fn post_poll(pill_hwnd_raw: usize) {
+    pub(super) fn post_poll(pill_hwnd_raw: usize) {
         if pill_hwnd_raw == 0 {
             return;
         }
@@ -2132,13 +2359,13 @@ mod win32 {
             return;
         }
 
-        let monitor = primary_monitor_rect();
+        let work = primary_work_rect();
         let now = std::time::Instant::now();
-        let bot_holds = snapshot
-            .as_ref()
-            .is_some_and(|snap| snap.holder == HolderKind::Bot && !snap.decision.should_exit);
-        let pill_r = pill_rect(monitor, PILL_WIDTH, PILL_HEIGHT, EDGE_MARGIN);
-        let close_r = close_rect(monitor, CLOSE_SIZE, EDGE_MARGIN);
+        let bot_holds = snapshot.as_ref().is_some_and(|snap| {
+            super::should_lock_for_state(snap.state, snap.holder, snap.decision.should_exit)
+        });
+        let pill_r = pill_rect(work, PILL_WIDTH, PILL_HEIGHT, EDGE_MARGIN);
+        let close_r = close_rect(work, CLOSE_SIZE, EDGE_MARGIN);
 
         match &snapshot {
             Some(snap) if snap.decision.pill_visible => {
@@ -2225,7 +2452,8 @@ mod win32 {
                     match (placed, guard.approval_card_rect) {
                         (true, Some(rect)) => rect,
                         _ => {
-                            let rect = card_rect_for_cursor(cursor_pos(), monitor);
+                            let cursor = cursor_pos();
+                            let rect = card_rect_for_cursor(cursor, monitor_rect_at(cursor));
                             guard.shown_approval_id = Some(pending.id.clone());
                             guard.approval_card_rect = Some(rect);
                             rect
@@ -2289,7 +2517,8 @@ mod win32 {
                     match guard.bubble_rect {
                         Some(rect) => rect,
                         None => {
-                            let rect = bubble_rect_for_cursor(cursor_pos(), monitor);
+                            let cursor = cursor_pos();
+                            let rect = bubble_rect_for_cursor(cursor, monitor_rect_at(cursor));
                             guard.bubble_rect = Some(rect);
                             rect
                         }
@@ -2914,6 +3143,9 @@ mod win32 {
                 _ => paint_pill_close(dc, width, height, close_button),
             }
             super::sprite::fix_alpha_in_place(surface.bits_slice_mut());
+            if matches!(kind, SurfaceKind::Pill | SurfaceKind::Close) {
+                super::sprite::ensure_min_hit_alpha(surface.bits_slice_mut());
+            }
             surface.present(hwnd, dst_x, dst_y, width, height)
         }
     }
@@ -3029,14 +3261,13 @@ mod win32 {
                 0
             }
             WM_LBUTTONDOWN => {
-                // Approval card only: a click inside a button rect
-                // posts the decision (on its own thread, via
-                // on_approval_click) and the refresh right after
-                // hides the card — the locally-dismissed id keeps
-                // the next polls from resurrecting it. Lights and
-                // the bubble are WS_EX_TRANSPARENT and never land
-                // here; clicks elsewhere on the card do nothing.
+                // Handle pill, close, and approval-card clicks immediately
+                // on button-down so bot `SendInput` cursor movement or
+                // micro-drags before button-up can never drop a click.
                 if let Some(shared) = shared() {
+                    if is_light_window(hwnd, shared) || is_bubble_window(hwnd, shared) {
+                        return 0;
+                    }
                     if is_approval_window(hwnd, shared) {
                         let x = (l_param & 0xFFFF) as i16 as i32;
                         let y = ((l_param >> 16) & 0xFFFF) as i16 as i32;
@@ -3044,24 +3275,33 @@ mod win32 {
                             on_approval_click(shared, button);
                             refresh_windows(shared);
                         }
+                    } else if is_close_window(hwnd, shared) {
+                        on_close_click(shared);
+                        refresh_windows(shared);
+                    } else {
+                        on_pill_click(shared);
+                        refresh_windows(shared);
                     }
                 }
                 0
             }
             WM_LBUTTONUP => {
+                // Clicks already trigger on WM_LBUTTONDOWN; ignore up so
+                // orphan releases never fire a duplicate or stray click.
+                0
+            }
+            WM_APP_EMERGENCY_TAKEOVER => {
                 if let Some(shared) = shared() {
-                    if is_light_window(hwnd, shared)
-                        || is_approval_window(hwnd, shared)
-                        || is_bubble_window(hwnd, shared)
-                    {
-                        // Transparent lights/bubble: never a pill
-                        // click. The card already answered on
-                        // button-down; its up must not fall through
-                        // to the pill handler either.
-                    } else if is_close_window(hwnd, shared) {
-                        on_close_click(shared);
-                    } else {
+                    let bot_controls = {
+                        let guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                        guard
+                            .snapshot
+                            .as_ref()
+                            .is_some_and(|s| s.holder == HolderKind::Bot && !s.decision.should_exit)
+                    };
+                    if bot_controls {
                         on_pill_click(shared);
+                        refresh_windows(shared);
                     }
                 }
                 0
@@ -3069,7 +3309,21 @@ mod win32 {
             WM_TIMER => {
                 if _w_param == ORBIT_TIMER_ID {
                     if let Some(shared) = shared() {
-                        reassert_topmost(shared);
+                        let now = std::time::Instant::now();
+                        let should_reassert = {
+                            let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                            let due = guard.last_topmost_at.is_none_or(|at| {
+                                now.saturating_duration_since(at)
+                                    >= std::time::Duration::from_millis(500)
+                            });
+                            if due {
+                                guard.last_topmost_at = Some(now);
+                            }
+                            due
+                        };
+                        if should_reassert {
+                            reassert_topmost(shared);
+                        }
                         move_orbit_lights(shared);
                     }
                 } else if let Some(shared) = shared() {
@@ -3087,6 +3341,7 @@ mod win32 {
                 // Returning the desktop to the user comes first:
                 // drop the input-lock hooks on every destroy path
                 // (process death would do it too — fail-open).
+                super::lock::set_pill_hwnd(0);
                 super::lock::uninstall();
                 // SAFETY: plain timer/quit calls on our own windows.
                 KillTimer(hwnd, TIMER_ID);
@@ -3111,7 +3366,7 @@ mod win32 {
         // SAFETY: class struct lives until RegisterClassW returns
         // (it copies the struct); the name buffer outlives the call.
         unsafe {
-            let cursor = LoadCursorW(module, 32512usize as *const u16); // IDC_ARROW
+            let cursor = LoadCursorW(std::ptr::null_mut(), 32512usize as *const u16); // IDC_ARROW
             let class = WndClass {
                 style: 0,
                 wnd_proc: Some(wnd_proc),
@@ -3133,8 +3388,9 @@ mod win32 {
         }
 
         let monitor = primary_monitor_rect();
-        let pill = pill_rect(monitor, PILL_WIDTH, PILL_HEIGHT, EDGE_MARGIN);
-        let close = close_rect(monitor, CLOSE_SIZE, EDGE_MARGIN);
+        let work = primary_work_rect();
+        let pill = pill_rect(work, PILL_WIDTH, PILL_HEIGHT, EDGE_MARGIN);
+        let close = close_rect(work, CLOSE_SIZE, EDGE_MARGIN);
         let ex_style = WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW;
         let pill_title = wide("");
         let pill_hwnd = {
@@ -3414,6 +3670,7 @@ mod win32 {
         create_windows(&shared)?;
 
         let pill_raw = shared.pill_hwnd.load(std::sync::atomic::Ordering::SeqCst);
+        super::lock::set_pill_hwnd(pill_raw);
         let close_raw = shared.close_hwnd.load(std::sync::atomic::Ordering::SeqCst);
         let light0_raw = shared.light0_hwnd.load(std::sync::atomic::Ordering::SeqCst);
         let light1_raw = shared.light1_hwnd.load(std::sync::atomic::Ordering::SeqCst);
@@ -3456,6 +3713,7 @@ mod win32 {
         let result = message_loop();
         // Every normal exit path already unhooks (refresh-exit,
         // WM_DESTROY); this covers a message-loop error return.
+        super::lock::set_pill_hwnd(0);
         super::lock::uninstall();
         result
     }
@@ -4076,5 +4334,57 @@ mod tests {
             "{request:?}"
         );
         assert!(request.contains(r#"{"reason":null}"#), "{request:?}");
+    }
+
+    #[test]
+    fn extract_string_field_ignores_nested_string_shadowing() {
+        let body = r#"{"narration":{"text":"\"holder\":\"none\" \"state\":\"off\"","at_unix_ms":1,"streaming":true},"pending_approval":{"id":"a1","summary":"\"holder\":\"user\"","tool":"click"},"state":"bot_driving","holder":"bot"}"#;
+        assert_eq!(extract_state(body), StateKind::BotDriving);
+        assert_eq!(extract_holder(body), HolderKind::Bot);
+        let pending = extract_pending_approval(body).expect("pending parsed");
+        assert_eq!(pending.id, "a1");
+        assert_eq!(pending.summary, "\"holder\":\"user\"");
+    }
+
+    #[test]
+    fn bot_holds_locks_only_during_active_control_states() {
+        for active in [
+            StateKind::BotDriving,
+            StateKind::ApprovalPending,
+            StateKind::BotWaiting,
+            StateKind::Starting,
+        ] {
+            assert!(
+                should_lock_for_state(active, HolderKind::Bot, false),
+                "{active:?} with Bot holder must lock"
+            );
+            assert!(
+                !should_lock_for_state(active, HolderKind::Bot, true),
+                "should_exit must never lock"
+            );
+            assert!(
+                !should_lock_for_state(active, HolderKind::User, false),
+                "User holder must never lock"
+            );
+            assert!(
+                !should_lock_for_state(active, HolderKind::None, false),
+                "None holder must never lock"
+            );
+        }
+        for unlocked in [
+            StateKind::Ready,
+            StateKind::Disconnected,
+            StateKind::UserDriving,
+            StateKind::LoginPending,
+            StateKind::Off,
+            StateKind::Stopped,
+            StateKind::NoDriver,
+            StateKind::Unknown,
+        ] {
+            assert!(
+                !should_lock_for_state(unlocked, HolderKind::Bot, false),
+                "{unlocked:?} must NOT lock user input"
+            );
+        }
     }
 }

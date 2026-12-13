@@ -277,6 +277,7 @@ fn session_is_live(state: ComputerSessionState) -> bool {
             | ComputerSessionState::BotDriving
             | ComputerSessionState::UserDriving
             | ComputerSessionState::BotWaiting
+            | ComputerSessionState::LoginPending
             | ComputerSessionState::ApprovalPending
     )
 }
@@ -361,6 +362,17 @@ pub async fn get_overlay_state(
         .snapshot(&deps(&state), &bot.id, bot.computer.mode)
         .await;
     let pending_approval = pending_overlay_approval(&state, &bot, &dto).await;
+    let effective_state = if pending_approval.is_some()
+        && state.computer_control.is_some()
+        && dto.holder != Some(kumo_proto::ComputerControlHolder::User)
+        && matches!(
+            dto.state,
+            ComputerSessionState::Ready | ComputerSessionState::BotDriving
+        ) {
+        ComputerSessionState::ApprovalPending
+    } else {
+        dto.state
+    };
     let narration = state
         .computer_sessions
         .narration_for(&bot.id)
@@ -370,7 +382,7 @@ pub async fn get_overlay_state(
             streaming: n.streaming,
         });
     Ok(Json(OverlayStateResponse {
-        state: serde_string(&dto.state),
+        state: serde_string(&effective_state),
         holder: serde_opt_string(&dto.holder),
         pending_approval,
         narration,
@@ -917,5 +929,25 @@ mod tests {
         }
         let stored = h.state.approval_gate.get(&apr.id).await.unwrap().unwrap();
         assert_eq!(stored.status, ApprovalStatus::Pending);
+    }
+
+    #[tokio::test]
+    async fn overlay_state_reports_approval_pending_when_control_wired() {
+        let mut h = setup_state().await;
+        let control = Arc::new(kumo_security::ComputerControl::new());
+        h.state.computer_control = Some(control.clone());
+        h.state.computer_sessions =
+            crate::computer::ComputerSessionManager::new(Some(control.clone()));
+        let bot = create_bot(&h.state, "Wired", ComputerMode::Computer, Some(120)).await;
+        fabricate_live_session(&h.state, &bot.id).await;
+        let _apr = request_computer_approval(&h.state, &bot.id, "Click C").await;
+
+        let resp = overlay_state(&h.state, &bot.id).await.unwrap();
+        assert_eq!(resp.state, "approval_pending");
+        assert!(resp.pending_approval.is_some());
+
+        control.take(&bot.id, "req-1");
+        let resp_user = overlay_state(&h.state, &bot.id).await.unwrap();
+        assert_eq!(resp_user.state, "user_driving");
     }
 }

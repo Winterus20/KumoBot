@@ -3956,12 +3956,14 @@ async fn computer_lifecycle_activates_on_tool_and_finishes_after_turn_releases_a
             &'a self,
             bot_id: &'a str,
             mode: ComputerMode,
-        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>
+        {
             Box::pin(async move {
                 self.activated
                     .lock()
                     .unwrap()
                     .push((bot_id.to_string(), mode));
+                Ok(())
             })
         }
 
@@ -4081,4 +4083,20 @@ async fn computer_lifecycle_activates_on_tool_and_finishes_after_turn_releases_a
         *finished.lock().unwrap(),
         vec![(env.bot_id.clone(), ComputerMode::Computer, false)]
     );
+}
+
+#[tokio::test]
+async fn is_turn_active_reflects_external_turns_as_well_as_native_cancels() {
+    let env = AgentTestEnv::new("turn_active", AgentConfig::default()).await;
+    assert!(!env.agent.is_turn_active(&env.bot_id));
+    {
+        let mut guard = env.agent.inner.active_external_turns.lock().unwrap();
+        guard.insert(env.bot_id.clone(), 1);
+    }
+    assert!(env.agent.is_turn_active(&env.bot_id));
+    {
+        let mut guard = env.agent.inner.active_external_turns.lock().unwrap();
+        guard.remove(&env.bot_id);
+    }
+    assert!(!env.agent.is_turn_active(&env.bot_id));
 }

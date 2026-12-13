@@ -1307,8 +1307,10 @@ pub(crate) async fn client_worker_loop(
                     Some(UiCommand::ComputerTakeover { bot_id, request }) => {
                         match api.takeover_computer(&bot_id, &request).await {
                             Ok(response) => {
-                                let _ = ev_tx
-                                    .send(ClientEvent::ComputerSessionLoaded(response.session));
+                                let _ = ev_tx.send(ClientEvent::ComputerTakeoverSettled {
+                                    bot_id,
+                                    session: response.session,
+                                });
                             }
                             Err(e) => {
                                 let _ = ev_tx.send(ClientEvent::ComputerSessionFailed {
@@ -1323,8 +1325,10 @@ pub(crate) async fn client_worker_loop(
                     Some(UiCommand::StopComputerSession { bot_id, request }) => {
                         match api.stop_computer_session(&bot_id, &request).await {
                             Ok(response) => {
-                                let _ = ev_tx
-                                    .send(ClientEvent::ComputerSessionLoaded(response.session));
+                                let _ = ev_tx.send(ClientEvent::ComputerStopSettled {
+                                    bot_id,
+                                    session: response.session,
+                                });
                             }
                             Err(e) => {
                                 let _ = ev_tx.send(ClientEvent::ComputerSessionFailed {

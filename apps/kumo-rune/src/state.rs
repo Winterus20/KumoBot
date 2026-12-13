@@ -578,6 +578,7 @@ pub struct AppState {
     // card can never draw a picture the server no longer backs.
     pub computer_sessions: HashMap<String, ComputerSessionDto>,
     pub computer_loading: HashSet<String>,
+    pub computer_stopping: HashSet<String>,
     pub computer_action_error: HashMap<String, String>,
     pub computer_pending_takeover: HashMap<String, ComputerTakeoverAction>,
     pub computer_frames: HashMap<String, rune::Image>,

@@ -1468,13 +1468,22 @@ pub async fn capture_frame(
             "get_desktop_state",
             json!({ "max_image_dimension": max_dim }),
         ),
-        FrameTarget::Window { pid, window_id, .. } => (
+        FrameTarget::Window {
+            pid,
+            window_id,
+            max_dim,
+        } => (
             "get_window_state",
-            json!({ "pid": pid, "window_id": window_id, "include_screenshot": true }),
+            json!({
+                "pid": pid,
+                "window_id": window_id,
+                "include_screenshot": true,
+                "include_accessibility_tree": false,
+                "max_image_dimension": max_dim,
+            }),
         ),
     };
-    let fqn = format_mcp_tool_name(&server_id, tool);
-    let output = match mcp.call_tool_with_images(&fqn, args).await {
+    let output = match mcp.call_computer_frame_raw(&server_id, tool, args).await {
         Ok(output) => output,
         Err(err) => {
             return FrameOutcome::Failed {

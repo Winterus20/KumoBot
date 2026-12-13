@@ -590,7 +590,8 @@ pub enum UiCommand {
     // Computer session (Faz C §3 endpoints, state/computer.rs): session
     // snapshot, the single Devral/Ajana-geri-ver toggle, stop
     // (tur iptali + oturum kapatma sunucuda), and the 500 ms frame poll.
-    // The worker answers ComputerSessionLoaded/Failed and
+    // The worker answers ComputerSessionLoaded / ComputerTakeoverSettled /
+    // ComputerStopSettled / ComputerSessionFailed and
     // ComputerFrameLoaded/Failed; frame bytes ride the Loaded variant
     // only (never a DTO field, never an event envelope).
     LoadComputerSession {
@@ -741,10 +742,23 @@ pub enum ClientEvent {
         rail_id: Option<String>,
         message: String,
     },
-    /// A computer session snapshot landed (GET/start/takeover/stop
-    /// responses and the ComputerSessionChanged envelope all funnel
-    /// here through `apply_computer_session`).
+    /// A computer session snapshot landed (GET responses and the
+    /// ComputerSessionChanged envelope funnel here through
+    /// `apply_computer_session`).
     ComputerSessionLoaded(ComputerSessionDto),
+    /// A `POST .../computer/takeover` flight settled with `200 OK`
+    /// (including `applied: false` when another surface already flipped
+    /// the holder). Always clears `computer_pending_takeover` for `bot_id`.
+    ComputerTakeoverSettled {
+        bot_id: String,
+        session: ComputerSessionDto,
+    },
+    /// A `POST .../computer/stop` flight settled with `200 OK`. Always
+    /// clears `computer_stopping` for `bot_id`.
+    ComputerStopSettled {
+        bot_id: String,
+        session: ComputerSessionDto,
+    },
     ComputerSessionFailed {
         bot_id: String,
         message: String,

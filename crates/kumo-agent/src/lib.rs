@@ -259,6 +259,7 @@ pub(crate) struct AgentLoopInner {
     /// `system_updates`.
     pub(crate) bot_routes: Mutex<HashMap<String, control::BotRoute>>,
     pub(crate) active_cancels: Arc<Mutex<HashMap<String, (String, CancelToken)>>>,
+    pub(crate) active_external_turns: Arc<Mutex<HashMap<String, usize>>>,
     pub(crate) bot_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 

@@ -61,13 +61,15 @@ impl kumo_agent::ComputerSessionLifecycle for ServerComputerLifecycle {
         &'a self,
         bot_id: &'a str,
         mode: ComputerMode,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
         Box::pin(async move {
             if let Err(err) =
                 kumo_server::activate_computer_session_for_bot(&self.state, bot_id, mode).await
             {
                 warn!(bot_id = %bot_id, error = %err, "auto-start computer session failed");
+                return Err(err);
             }
+            Ok(())
         })
     }
 

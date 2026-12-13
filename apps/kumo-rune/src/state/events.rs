@@ -746,6 +746,15 @@ impl AppState {
                 self.archived_error = Some(message);
             }
             ClientEvent::ComputerSessionLoaded(session) => {
+                self.computer_loading.remove(&session.bot_id);
+                self.apply_computer_session(session);
+            }
+            ClientEvent::ComputerTakeoverSettled { bot_id, session } => {
+                self.computer_pending_takeover.remove(&bot_id);
+                self.apply_computer_session(session);
+            }
+            ClientEvent::ComputerStopSettled { bot_id, session } => {
+                self.computer_stopping.remove(&bot_id);
                 self.apply_computer_session(session);
             }
             ClientEvent::ComputerSessionFailed {
@@ -754,14 +763,16 @@ impl AppState {
                 status,
                 op,
             } => {
-                self.computer_loading.remove(&bot_id);
-                // Only the takeover flight's own failure releases the
-                // pending marker: a GET poll queued before the toggle
-                // (or a start/stop failure) landing after it must not
-                // re-arm the toggle mid-flight — a second press would
-                // send a second Take.
-                if op == ComputerSessionOp::Takeover {
-                    self.computer_pending_takeover.remove(&bot_id);
+                match op {
+                    ComputerSessionOp::Load => {
+                        self.computer_loading.remove(&bot_id);
+                    }
+                    ComputerSessionOp::Takeover => {
+                        self.computer_pending_takeover.remove(&bot_id);
+                    }
+                    ComputerSessionOp::Stop => {
+                        self.computer_stopping.remove(&bot_id);
+                    }
                 }
                 // Raw server tokens ("driver unavailable:
                 // missing_binary") land as their Turkish line, so the

@@ -413,38 +413,48 @@ impl AgentLoop {
                                                 // a confirmed vision capability,
                                                 // both resolved from the turn's
                                                 // bot snapshot.
-                                                self.notify_computer_activity(
-                                                    &ctx.bot_id,
-                                                    ctx.bot.computer.mode,
-                                                )
-                                                .await;
-                                                let outcome =
-                                                    super::computer_gate::execute_computer_tool_call(
-                                                        provider.as_ref(),
-                                                        control.as_ref(),
-                                                        &ctx.cancel,
+                                                if let Err(err) = self
+                                                    .notify_computer_activity(
                                                         &ctx.bot_id,
-                                                        &tc.id,
-                                                        &server_id,
-                                                        &raw_tool,
-                                                        other,
-                                                        effective_args.clone(),
                                                         ctx.bot.computer.mode,
-                                                        super::computer_gate::VisualPolicy {
-                                                            enabled: ctx
-                                                                .bot
-                                                                .computer
-                                                                .visual_input,
-                                                            supports_vision:
-                                                                super::computer_gate::resolve_supports_vision(
-                                                                    &ctx.bot.model,
-                                                                ),
-                                                        },
-                                                        self.inner.config.tool_timeout,
                                                     )
-                                                    .await;
-                                                tool_images = outcome.images;
-                                                (outcome.text, outcome.is_error)
+                                                    .await
+                                                {
+                                                    (
+                                                        format!(
+                                                            "computer session activation failed: {err}"
+                                                        ),
+                                                        true,
+                                                    )
+                                                } else {
+                                                    let outcome =
+                                                        super::computer_gate::execute_computer_tool_call(
+                                                            provider.as_ref(),
+                                                            control.as_ref(),
+                                                            &ctx.cancel,
+                                                            &ctx.bot_id,
+                                                            &tc.id,
+                                                            &server_id,
+                                                            &raw_tool,
+                                                            other,
+                                                            effective_args.clone(),
+                                                            ctx.bot.computer.mode,
+                                                            super::computer_gate::VisualPolicy {
+                                                                enabled: ctx
+                                                                    .bot
+                                                                    .computer
+                                                                    .visual_input,
+                                                                supports_vision:
+                                                                    super::computer_gate::resolve_supports_vision(
+                                                                        &ctx.bot.model,
+                                                                    ),
+                                                            },
+                                                            self.inner.config.tool_timeout,
+                                                        )
+                                                        .await;
+                                                    tool_images = outcome.images;
+                                                    (outcome.text, outcome.is_error)
+                                                }
                                             }
                                         }
                                     } else {

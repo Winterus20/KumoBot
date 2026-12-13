@@ -327,7 +327,7 @@ fn poll_fed_card_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         s.computer_frame_poll_stopped.contains("bot-1"),
         None,
         None,
-        s.computer_loading.contains("bot-1"),
+        s.computer_stopping.contains("bot-1"),
         s.computer_driver_reason("bot-1"),
     )
 }
@@ -362,7 +362,7 @@ fn off_card_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         false,
         None,
         None,
-        s.computer_loading.contains("bot-1"),
+        s.computer_stopping.contains("bot-1"),
         s.computer_driver_reason("bot-1"),
     )
 }

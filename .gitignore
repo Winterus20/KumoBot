@@ -34,3 +34,4 @@ Thumbs.db
 .edge-verify-profile/
 artifacts/
 .tmp-ui-audit/
+scratch/

@@ -7,14 +7,444 @@ use std::time::Duration;
 use serde_json::{json, Map, Value};
 
 use super::visibility::{check_click_offscreen, execute_get_window_state};
+use super::win_focus::{self, ForegroundOutcome};
 use super::{
     explicit_foreground_requested, is_background_unavailable, is_error_result,
-    is_foreground_unavailable, is_sensitive_form_element, result_text_joined,
+    is_foreground_unavailable, is_sensitive_form_element, prepend_text_note, result_text_joined,
     rewrite_result_revisions, tool_error_payload, translate_outgoing_revision,
     ComputerMiddlewareState, RawDriverInvoker, BATCH_ALLOWED_TOOLS, DEFAULT_BATCH_STEP_DELAY_MS,
     DEFAULT_SCROLL_REPEAT_DELAY_MS, FOREGROUND_RETRY_SETTLE_MS, MAX_BATCH_EXPANDED_ACTIONS,
     MAX_BATCH_STEPS, MAX_REPEAT_COUNT, MAX_STEP_DELAY_MS,
 };
+
+fn extract_pid_and_wid(val: &Value) -> (Option<u32>, Option<i64>) {
+    let pick = |obj: &Map<String, Value>| -> (Option<u32>, Option<i64>) {
+        let pid = obj
+            .get("pid")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&p| p > 0);
+        let wid = obj
+            .get("window_id")
+            .or_else(|| obj.get("windowId"))
+            .or_else(|| obj.get("hwnd"))
+            .and_then(Value::as_i64)
+            .filter(|&w| w != 0);
+        (pid, wid)
+    };
+    if let Some(obj) = val.as_object() {
+        let (p1, w1) = pick(obj);
+        if let Some(state_obj) = obj.get("state").and_then(Value::as_object) {
+            let (p2, w2) = pick(state_obj);
+            return (p1.or(p2), w1.or(w2));
+        }
+        return (p1, w1);
+    }
+    (None, None)
+}
+
+fn append_text_note(result: &mut Value, note: &str) {
+    if let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) {
+        if let Some(first_text) = content
+            .iter_mut()
+            .find(|item| item.get("type").and_then(Value::as_str) == Some("text"))
+        {
+            let cur = first_text
+                .get("text")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            first_text["text"] = Value::String(format!("{cur}\n{note}"));
+            return;
+        }
+        content.push(json!({ "type": "text", "text": note }));
+    }
+}
+
+fn find_window_in_list_windows(
+    res: &Value,
+    pid: Option<u32>,
+    app_hint: Option<&str>,
+) -> Option<(Option<u32>, i64)> {
+    let sc = res.get("structuredContent")?;
+    let windows = sc
+        .get("windows")
+        .or_else(|| sc.get("state").and_then(|s| s.get("windows")))
+        .and_then(Value::as_array)?;
+    if let Some(target_pid) = pid {
+        for w in windows {
+            let wp = w
+                .get("pid")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok());
+            let wid = w
+                .get("window_id")
+                .or_else(|| w.get("windowId"))
+                .or_else(|| w.get("hwnd"))
+                .and_then(Value::as_i64)
+                .filter(|&id| id != 0);
+            let minimized = w
+                .get("is_minimized")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if wp == Some(target_pid) && !minimized {
+                if let Some(id) = wid {
+                    return Some((wp, id));
+                }
+            }
+        }
+    }
+    if let Some(hint) = app_hint
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+    {
+        for w in windows {
+            let wid = w
+                .get("window_id")
+                .or_else(|| w.get("windowId"))
+                .or_else(|| w.get("hwnd"))
+                .and_then(Value::as_i64)
+                .filter(|&id| id != 0);
+            let title = w
+                .get("title")
+                .or_else(|| w.get("process_name"))
+                .or_else(|| w.get("app"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            let proc_name = w
+                .get("process_name")
+                .or_else(|| w.get("app"))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if (!title.is_empty() && title.contains(&hint))
+                || (!proc_name.is_empty() && proc_name.contains(&hint))
+            {
+                if let Some(id) = wid {
+                    let wp = w
+                        .get("pid")
+                        .and_then(Value::as_u64)
+                        .and_then(|v| u32::try_from(v).ok());
+                    return Some((wp, id));
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(super) async fn execute_launch_app(
+    state: &ComputerMiddlewareState,
+    invoker: &mut dyn RawDriverInvoker,
+    args: Value,
+) -> Result<Value, String> {
+    win_focus::allow_set_foreground_any();
+    let mut forwarded = args.clone();
+    translate_outgoing_revision(state, &mut forwarded);
+    let mut result = invoker.invoke_raw("launch_app", forwarded).await?;
+    if is_error_result(&result) {
+        rewrite_result_revisions(state, &mut result);
+        return Ok(result);
+    }
+
+    let (mut pid, mut wid) = result
+        .get("structuredContent")
+        .map(extract_pid_and_wid)
+        .unwrap_or((None, None));
+
+    if wid.is_none() {
+        if let Some(p) = pid {
+            if cfg!(windows) && state.live_win_focus_enabled() {
+                for _ in 0..12 {
+                    if let Some(found) = win_focus::find_visible_window_for_pid(p) {
+                        wid = Some(found as i64);
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            }
+        }
+        if wid.is_none() {
+            let app_hint = args
+                .get("app")
+                .or_else(|| args.get("name"))
+                .or_else(|| args.get("path"))
+                .and_then(Value::as_str);
+            if let Ok(list_res) = invoker.invoke_raw("list_windows", json!({})).await {
+                if let Some((found_pid, found_wid)) =
+                    find_window_in_list_windows(&list_res, pid, app_hint)
+                {
+                    pid = pid.or(found_pid);
+                    wid = Some(found_wid);
+                }
+            }
+        }
+    }
+
+    if let Some(hwnd) = wid {
+        if invoker.check_takeover("bring_to_front").is_none() {
+            let mut btf_args = Map::new();
+            if let Some(p) = pid {
+                btf_args.insert("pid".to_string(), json!(p));
+            }
+            btf_args.insert("window_id".to_string(), json!(hwnd));
+            if let Some(session) = args.get("session").cloned() {
+                btf_args.insert("session".to_string(), session);
+            }
+            let _ = invoker
+                .invoke_raw("bring_to_front", Value::Object(btf_args))
+                .await;
+        }
+        let outcome = if state.live_win_focus_enabled() {
+            win_focus::force_window_foreground(hwnd as isize).await
+        } else {
+            ForegroundOutcome::Unsupported
+        };
+        match outcome {
+            ForegroundOutcome::Foreground => {
+                if let Some(sc) = result
+                    .get_mut("structuredContent")
+                    .and_then(Value::as_object_mut)
+                {
+                    sc.entry("window_id").or_insert_with(|| json!(hwnd));
+                    sc.insert("foreground_activated".to_string(), json!(true));
+                }
+                append_text_note(
+                    &mut result,
+                    &format!("launch_app: window brought to foreground (window_id={hwnd})."),
+                );
+            }
+            ForegroundOutcome::Blocked {
+                actual_fg_hwnd,
+                actual_fg_title,
+            } => {
+                let fg_label = actual_fg_title.as_deref().unwrap_or("unknown");
+                if let Some(sc) = result
+                    .get_mut("structuredContent")
+                    .and_then(Value::as_object_mut)
+                {
+                    sc.entry("window_id").or_insert_with(|| json!(hwnd));
+                    sc.insert("foreground_activated".to_string(), json!(false));
+                    sc.insert(
+                        "foreground_error".to_string(),
+                        json!("foreground_lock_blocked"),
+                    );
+                    if let Some(fh) = actual_fg_hwnd {
+                        sc.insert("actual_foreground_hwnd".to_string(), json!(fh));
+                    }
+                    if let Some(ft) = actual_fg_title.as_deref() {
+                        sc.insert("actual_foreground_title".to_string(), json!(ft));
+                    }
+                }
+                append_text_note(
+                    &mut result,
+                    &format!(
+                        "[WARNING: foreground_lock_blocked — launched window_id={hwnd} remained in background behind \"{fg_label}\". Call bring_to_front before foreground actions.]"
+                    ),
+                );
+            }
+            ForegroundOutcome::Minimized => {
+                if let Some(sc) = result
+                    .get_mut("structuredContent")
+                    .and_then(Value::as_object_mut)
+                {
+                    sc.entry("window_id").or_insert_with(|| json!(hwnd));
+                    sc.insert("foreground_activated".to_string(), json!(false));
+                    sc.insert("foreground_error".to_string(), json!("window_minimized"));
+                }
+                append_text_note(
+                    &mut result,
+                    &format!(
+                        "[WARNING: window_minimized — launched window_id={hwnd} stayed minimized.]"
+                    ),
+                );
+            }
+            ForegroundOutcome::InvalidWindow | ForegroundOutcome::Unsupported => {}
+        }
+    } else {
+        if let Some(sc) = result
+            .get_mut("structuredContent")
+            .and_then(Value::as_object_mut)
+        {
+            sc.insert("foreground_activated".to_string(), json!(false));
+        }
+        append_text_note(
+            &mut result,
+            "launch_app: launched without a resolved window_id; call list_windows or get_desktop_state to locate and focus the window.",
+        );
+    }
+
+    rewrite_result_revisions(state, &mut result);
+    Ok(result)
+}
+
+pub(super) async fn execute_bring_to_front(
+    state: &ComputerMiddlewareState,
+    invoker: &mut dyn RawDriverInvoker,
+    args: Value,
+) -> Result<Value, String> {
+    win_focus::allow_set_foreground_any();
+    let mut forwarded = args.clone();
+    translate_outgoing_revision(state, &mut forwarded);
+    let mut result = invoker.invoke_raw("bring_to_front", forwarded).await?;
+
+    let wid_from_res = result
+        .get("structuredContent")
+        .map(extract_pid_and_wid)
+        .and_then(|(_, w)| w);
+    let wid_from_args = extract_pid_and_wid(&args).1.or_else(|| {
+        state
+            .resolve_explicit_window_for_args(&args)
+            .map(|(_, w)| w)
+    });
+
+    if let Some(hwnd) = wid_from_res.or(wid_from_args) {
+        let outcome = if state.live_win_focus_enabled() {
+            win_focus::force_window_foreground(hwnd as isize).await
+        } else {
+            ForegroundOutcome::Unsupported
+        };
+        match outcome {
+            ForegroundOutcome::Foreground => {
+                if is_error_result(&result) {
+                    result["isError"] = json!(false);
+                    prepend_text_note(
+                        &mut result,
+                        "bring_to_front: activated window via foreground assist (GetForegroundWindow verified).",
+                    );
+                }
+                if let Some(sc) = result
+                    .get_mut("structuredContent")
+                    .and_then(Value::as_object_mut)
+                {
+                    sc.insert("foreground_activated".to_string(), json!(true));
+                }
+            }
+            ForegroundOutcome::Blocked {
+                actual_fg_hwnd,
+                actual_fg_title,
+            } => {
+                let fg_label = actual_fg_title.as_deref().unwrap_or("unknown");
+                result["isError"] = json!(true);
+                if result.get("structuredContent").is_none() {
+                    result["structuredContent"] = json!({});
+                }
+                if let Some(sc) = result
+                    .get_mut("structuredContent")
+                    .and_then(Value::as_object_mut)
+                {
+                    sc.insert("foreground_activated".to_string(), json!(false));
+                    sc.insert("error_code".to_string(), json!("foreground_lock_blocked"));
+                    if let Some(fh) = actual_fg_hwnd {
+                        sc.insert("actual_foreground_hwnd".to_string(), json!(fh));
+                    }
+                    if let Some(ft) = actual_fg_title.as_deref() {
+                        sc.insert("actual_foreground_title".to_string(), json!(ft));
+                    }
+                }
+                append_text_note(
+                    &mut result,
+                    &format!(
+                        "[WARNING: foreground_lock_blocked — window_id={hwnd} did not become foreground; active foreground is \"{fg_label}\".]"
+                    ),
+                );
+            }
+            ForegroundOutcome::Minimized => {
+                result["isError"] = json!(true);
+                if result.get("structuredContent").is_none() {
+                    result["structuredContent"] = json!({});
+                }
+                if let Some(sc) = result
+                    .get_mut("structuredContent")
+                    .and_then(Value::as_object_mut)
+                {
+                    sc.insert("foreground_activated".to_string(), json!(false));
+                    sc.insert("error_code".to_string(), json!("window_minimized"));
+                }
+                append_text_note(
+                    &mut result,
+                    &format!(
+                        "[WARNING: window_minimized — window_id={hwnd} stayed minimized after restore attempt.]"
+                    ),
+                );
+            }
+            ForegroundOutcome::InvalidWindow | ForegroundOutcome::Unsupported => {}
+        }
+    }
+
+    rewrite_result_revisions(state, &mut result);
+    Ok(result)
+}
+
+fn is_foreground_or_coordinate_input(tool_name: &str, args: &Value) -> bool {
+    if explicit_foreground_requested(args) {
+        return true;
+    }
+    if matches!(tool_name, "drag" | "press_key" | "hotkey") {
+        return true;
+    }
+    matches!(
+        tool_name,
+        "click" | "double_click" | "right_click" | "scroll"
+    ) && args.get("x").is_some()
+        && args.get("element_token").is_none()
+}
+
+async fn ensure_foreground_before_input(
+    state: &ComputerMiddlewareState,
+    invoker: &mut dyn RawDriverInvoker,
+    tool_name: &str,
+    args: &Value,
+) -> Result<Option<Value>, String> {
+    if !state.live_win_focus_enabled() || !is_foreground_or_coordinate_input(tool_name, args) {
+        return Ok(None);
+    }
+    let Some((pid, wid)) = state.resolve_explicit_window_for_args(args) else {
+        return Ok(None);
+    };
+    let vis = win_focus::inspect_window_visibility(wid as isize);
+    if !vis.needs_attention() {
+        return Ok(None);
+    }
+    if let Some(refusal) = invoker.check_takeover(tool_name) {
+        return Ok(Some(tool_error_payload(refusal, None)));
+    }
+    win_focus::allow_set_foreground_any();
+    let mut btf_args = Map::new();
+    btf_args.insert("pid".to_string(), json!(pid));
+    btf_args.insert("window_id".to_string(), json!(wid));
+    if let Some(session) = args.get("session").cloned() {
+        btf_args.insert("session".to_string(), session);
+    }
+    let _ = invoker
+        .invoke_raw("bring_to_front", Value::Object(btf_args))
+        .await;
+    let _ = win_focus::force_window_foreground(wid as isize).await;
+
+    let vis_after = win_focus::inspect_window_visibility(wid as isize);
+    if vis_after.needs_attention() {
+        let covered = vis_after.occluded_by.as_deref().unwrap_or("none");
+        let fg = vis_after.actual_fg_title.as_deref().unwrap_or("unknown");
+        return Ok(Some(tool_error_payload(
+            format!(
+                "window_occluded_or_background: refused `{tool_name}` on window_id={wid} (covered_by=\"{covered}\", actual_foreground=\"{fg}\", minimized={}, cloaked={}) because bringing it to front failed; bring the window to front before foreground/coordinate input.",
+                vis_after.is_minimized, vis_after.is_cloaked
+            ),
+            Some(json!({
+                "status": "refused",
+                "error_code": "window_occluded_or_background",
+                "pid": pid,
+                "window_id": wid,
+                "occluded_by": vis_after.occluded_by,
+                "actual_foreground_title": vis_after.actual_fg_title,
+                "is_minimized": vis_after.is_minimized,
+                "is_cloaked": vis_after.is_cloaked,
+            })),
+        )));
+    }
+    tokio::time::sleep(Duration::from_millis(FOREGROUND_RETRY_SETTLE_MS)).await;
+    Ok(None)
+}
 
 pub(super) async fn invoke_with_foreground_recovery(
     state: &ComputerMiddlewareState,
@@ -22,25 +452,60 @@ pub(super) async fn invoke_with_foreground_recovery(
     tool_name: &str,
     args: Value,
 ) -> Result<Value, String> {
-    let fg_requested = explicit_foreground_requested(&args);
+    if let Some(refused) = ensure_foreground_before_input(state, invoker, tool_name, &args).await? {
+        return Ok(refused);
+    }
+
     let mut forwarded = args.clone();
     translate_outgoing_revision(state, &mut forwarded);
 
     let mut result = invoker.invoke_raw(tool_name, forwarded.clone()).await?;
-    if fg_requested && is_foreground_unavailable(&result) {
+    if is_foreground_unavailable(&result) {
         if let Some(refusal) = invoker.check_takeover(tool_name) {
             return Ok(tool_error_payload(refusal, None));
         }
-        if let Some((pid, window_id)) = state.resolve_window_for_args(&args) {
+        if let Some((pid, window_id)) = state.resolve_explicit_window_for_args(&args) {
+            win_focus::allow_set_foreground_any();
             let mut btf_args = Map::new();
             btf_args.insert("pid".to_string(), json!(pid));
             btf_args.insert("window_id".to_string(), json!(window_id));
             if let Some(session) = args.get("session").cloned() {
                 btf_args.insert("session".to_string(), session);
             }
-            let _ = invoker
+            let btf_res = invoker
                 .invoke_raw("bring_to_front", Value::Object(btf_args))
                 .await;
+            let btf_failed = match &btf_res {
+                Ok(v) => is_error_result(v),
+                Err(_) => true,
+            };
+            let fg_outcome = if state.live_win_focus_enabled() {
+                win_focus::force_window_foreground(window_id as isize).await
+            } else {
+                ForegroundOutcome::Unsupported
+            };
+            if btf_failed
+                && matches!(
+                    fg_outcome,
+                    ForegroundOutcome::Blocked { .. } | ForegroundOutcome::Minimized
+                )
+            {
+                let fg_note = match fg_outcome {
+                    ForegroundOutcome::Blocked {
+                        actual_fg_title, ..
+                    } => format!(
+                        "\nForeground recovery failed: Windows blocked activation (foreground remains \"{}\").",
+                        actual_fg_title.as_deref().unwrap_or("unknown")
+                    ),
+                    ForegroundOutcome::Minimized => {
+                        "\nForeground recovery failed: target window remained minimized.".to_string()
+                    }
+                    _ => String::new(),
+                };
+                append_text_note(&mut result, fg_note.trim_start());
+                rewrite_result_revisions(state, &mut result);
+                return Ok(result);
+            }
             tokio::time::sleep(Duration::from_millis(FOREGROUND_RETRY_SETTLE_MS)).await;
             if let Some(refusal) = invoker.check_takeover(tool_name) {
                 return Ok(tool_error_payload(refusal, None));
@@ -61,13 +526,13 @@ fn append_foreground_collision_hint(
     result: &mut Value,
 ) {
     let near_bottom = if let (Some((pid, wid)), Some(y)) = (
-        state.resolve_window_for_args(args),
+        state.resolve_explicit_window_for_args(args),
         args.get("y").and_then(Value::as_f64),
     ) {
         state
             .latest_snapshot_for_window(Some(pid), Some(wid))
             .and_then(|snap| snap.window_bounds)
-            .is_some_and(|wb| y >= wb.h - 120.0)
+            .is_some_and(|wb| y >= wb.y + wb.h - 120.0)
     } else {
         false
     };
@@ -255,7 +720,7 @@ pub(super) async fn execute_scroll(
     Ok(out)
 }
 
-fn check_batch_form_safety(
+pub(super) fn check_form_write_safety(
     state: &ComputerMiddlewareState,
     tool_name: &str,
     args: &Value,
@@ -265,7 +730,8 @@ fn check_batch_form_safety(
     }
     let Some(token) = args.get("element_token").and_then(Value::as_str) else {
         return Some(tool_error_payload(
-            "refused: coordinate-targeted text writes are not allowed in batch_actions (supply element_token)".to_string(),
+            "refused: coordinate-targeted text writes are not allowed (supply element_token)"
+                .to_string(),
             Some(json!({ "status": "refused", "error_code": "coordinate_write_refused" })),
         ));
     };
@@ -520,11 +986,11 @@ pub(super) async fn execute_batch_actions(
             }
 
             let eff_val = Value::Object(eff_args);
-            if let Some(win) = state.resolve_window_for_args(&eff_val) {
+            if let Some(win) = state.resolve_explicit_window_for_args(&eff_val) {
                 last_window = Some(win);
             }
 
-            if let Some(err_res) = check_batch_form_safety(state, &step.tool, &eff_val) {
+            if let Some(err_res) = check_form_write_safety(state, &step.tool, &eff_val) {
                 let err_txt = result_text_joined(&err_res);
                 failed = true;
                 failure_reason = Some(err_txt.clone());
@@ -561,12 +1027,19 @@ pub(super) async fn execute_batch_actions(
             }
 
             let mut call_args = eff_val;
-            if let Some(win) = state.resolve_window_for_args(&call_args) {
+            if let Some(win) = state.resolve_explicit_window_for_args(&call_args) {
                 if escalated_windows.contains(&win)
                     && call_args.get("delivery_mode").is_none()
                     && matches!(
                         step.tool.as_str(),
-                        "click" | "double_click" | "right_click" | "drag" | "scroll"
+                        "click"
+                            | "double_click"
+                            | "right_click"
+                            | "drag"
+                            | "scroll"
+                            | "type_text"
+                            | "press_key"
+                            | "hotkey"
                     )
                 {
                     if let Some(obj) = call_args.as_object_mut() {
@@ -575,9 +1048,12 @@ pub(super) async fn execute_batch_actions(
                 }
             }
 
-            let mut res =
+            let mut res = if step.tool == "bring_to_front" {
+                execute_bring_to_front(state, invoker, call_args.clone()).await?
+            } else {
                 invoke_with_foreground_recovery(state, invoker, &step.tool, call_args.clone())
-                    .await?;
+                    .await?
+            };
 
             if foreground_fallback
                 && !explicit_foreground_requested(&call_args)
@@ -587,7 +1063,7 @@ pub(super) async fn execute_batch_actions(
                 if let Some(obj) = fg_args.as_object_mut() {
                     obj.insert("delivery_mode".to_string(), json!("foreground"));
                 }
-                if let Some(win) = state.resolve_window_for_args(&fg_args) {
+                if let Some(win) = state.resolve_explicit_window_for_args(&fg_args) {
                     escalated_windows.insert(win);
                 }
                 res = invoke_with_foreground_recovery(state, invoker, &step.tool, fg_args).await?;
@@ -622,7 +1098,7 @@ pub(super) async fn execute_batch_actions(
     let mut obs_images: Vec<Value> = Vec::new();
     if observe_after {
         if let Some((pid, wid)) = last_window
-            .or_else(|| state.resolve_window_for_args(&args))
+            .or_else(|| state.resolve_explicit_window_for_args(&args))
             .or_else(|| {
                 state
                     .latest_snapshot_for_window(None, None)

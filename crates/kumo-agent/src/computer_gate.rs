@@ -169,6 +169,10 @@ pub struct ObservationRecord {
     /// and clears the taze-okuma flag through the lock's desktop path.
     /// Window reads carry `false` and never touch the desktop baseline.
     pub desktop: bool,
+    /// `true` when the read projected browser content (`content_only: true`
+    /// or `content_only_applied: true`), so subsequent mutation post-reads
+    /// preserve `content_only: true` instead of wiping web element tokens.
+    pub content_only: bool,
 }
 
 /// Form-target sensitivity (§8).
@@ -225,6 +229,13 @@ pub trait ComputerControlPort: Send + Sync {
     fn note_driver_ok(&self, bot_id: &str);
     fn park_started(&self, bot_id: &str);
     fn park_ended(&self, bot_id: &str);
+    fn note_bound_target(&self, _bot_id: &str, _pid: u32, _window_id: i64) {}
+    fn wait_for_takeover<'a>(
+        &'a self,
+        _bot_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(std::future::pending())
+    }
     fn wait_until_free<'a>(
         &'a self,
         bot_id: &'a str,
@@ -240,7 +251,7 @@ pub trait ComputerSessionLifecycle: Send + Sync {
         &'a self,
         bot_id: &'a str,
         mode: ComputerMode,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
 
     fn finish_computer_turn<'a>(
         &'a self,
@@ -258,6 +269,9 @@ struct GateLedger {
     elements: Vec<ElementMeta>,
     invalidated_snapshot_ids: Vec<String>,
     app_kind: ComputerAppKind,
+    last_read_desktop: bool,
+    content_only: bool,
+    holder_notify: Arc<tokio::sync::Notify>,
 }
 
 /// Production [`ComputerControlPort`] over the shared C2 lock. kumod
@@ -275,6 +289,21 @@ impl SharedComputerControl {
             lock,
             ledger: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
+    }
+
+    /// Wakes any in-flight `wait_for_takeover` waiter on `bot_id` after the
+    /// shared lock's holder changed (called by `ComputerSessionManager` on
+    /// `apply_takeover` and `stop`).
+    pub fn notify_holder_changed(&self, bot_id: &str) {
+        let notify = {
+            let mut ledger = self.ledger_lock();
+            ledger
+                .entry(bot_id.to_string())
+                .or_default()
+                .holder_notify
+                .clone()
+        };
+        notify.notify_waiters();
     }
 
     /// Records the bound target's application kind (§7 UWP row), called
@@ -324,6 +353,24 @@ impl ComputerControlPort for SharedComputerControl {
     fn observation(&self, bot_id: &str) -> Option<ObservationRecord> {
         let ledger = self.ledger_lock();
         let ledger = ledger.get(bot_id);
+        // If the most recent read was desktop-scoped, never mix a stale
+        // window observation from `self.lock` with the desktop ledger:
+        // that would cause post-reads to inspect the old window instead of
+        // the desktop.
+        if ledger.is_some_and(|entry| entry.last_read_desktop) {
+            let entry = ledger.expect("checked is_some_and");
+            return Some(ObservationRecord {
+                pid: None,
+                window_id: None,
+                ui_tree_revision: None,
+                snapshot_id: entry.snapshot_id.clone(),
+                elements: entry.elements.clone(),
+                invalidated_snapshot_ids: entry.invalidated_snapshot_ids.clone(),
+                fingerprint: self.lock.desktop_fingerprint(bot_id),
+                desktop: true,
+                content_only: false,
+            });
+        }
         let lock_observation = self.lock.observation(bot_id);
         match (lock_observation, ledger) {
             (None, None) => None,
@@ -340,6 +387,7 @@ impl ComputerControlPort for SharedComputerControl {
                     .unwrap_or_default(),
                 fingerprint: self.lock.desktop_fingerprint(bot_id),
                 desktop: false,
+                content_only: ledger.is_some_and(|entry| entry.content_only),
             }),
             (None, Some(ledger)) => Some(ObservationRecord {
                 pid: None,
@@ -352,6 +400,7 @@ impl ComputerControlPort for SharedComputerControl {
                 // Ledger-only entries arise from desktop reads (a window
                 // read writes both ledgers), so they are desktop-scoped.
                 desktop: true,
+                content_only: false,
             }),
         }
     }
@@ -363,6 +412,8 @@ impl ComputerControlPort for SharedComputerControl {
             entry.snapshot_id = observation.snapshot_id.clone();
             entry.elements = observation.elements.clone();
             entry.invalidated_snapshot_ids = observation.invalidated_snapshot_ids.clone();
+            entry.last_read_desktop = observation.desktop;
+            entry.content_only = !observation.desktop && observation.content_only;
         }
         if observation.desktop {
             // Desktop-scoped read (§4.4 lists `get_desktop_state` right
@@ -439,6 +490,69 @@ impl ComputerControlPort for SharedComputerControl {
 
     fn park_ended(&self, _bot_id: &str) {
         // See `park_started`: the lock's internal guard owns the count.
+    }
+
+    fn note_bound_target(&self, bot_id: &str, pid: u32, window_id: i64) {
+        if pid == 0 || window_id == 0 {
+            return;
+        }
+        // Never clear `needs_fresh_read` via `bring_to_front`: only update
+        // the bound target when no fresh read is pending.
+        if self.lock.needs_fresh_read(bot_id) {
+            return;
+        }
+        let same = self
+            .lock
+            .observation(bot_id)
+            .is_some_and(|obs| obs.pid == pid && obs.window_id == window_id);
+        if same {
+            return;
+        }
+        {
+            let mut ledger = self.ledger_lock();
+            let entry = ledger.entry(bot_id.to_string()).or_default();
+            entry.snapshot_id = None;
+            entry.elements.clear();
+            entry.invalidated_snapshot_ids.clear();
+            entry.last_read_desktop = false;
+            entry.content_only = false;
+        }
+        self.lock.note_observation(
+            bot_id,
+            kumo_security::computer_control::Observation {
+                pid,
+                window_id,
+                ui_tree_revision: 0,
+                at: chrono::Utc::now(),
+            },
+        );
+    }
+
+    fn wait_for_takeover<'a>(
+        &'a self,
+        bot_id: &'a str,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            loop {
+                let notify = {
+                    let mut ledger = self.ledger_lock();
+                    ledger
+                        .entry(bot_id.to_string())
+                        .or_default()
+                        .holder_notify
+                        .clone()
+                };
+                if self.holder(bot_id) == ComputerHolder::User {
+                    return;
+                }
+                let mut notified = Box::pin(notify.notified());
+                let _ = notified.as_mut().enable();
+                if self.holder(bot_id) == ComputerHolder::User {
+                    return;
+                }
+                notified.await;
+            }
+        })
     }
 
     fn wait_until_free<'a>(
@@ -569,6 +683,10 @@ fn observation_from_payload(payload: &ToolCallPayload, desktop: bool) -> Observa
         .and_then(|v| u32::try_from(v).ok());
     record.window_id = field("window_id").and_then(Value::as_i64);
     record.ui_tree_revision = field("ui_tree_revision").and_then(Value::as_u64);
+    record.content_only = !desktop
+        && field("content_only_applied")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
     record.snapshot_id = field("snapshot_id")
         .and_then(Value::as_str)
         .map(str::to_string);
@@ -1076,11 +1194,28 @@ pub(crate) async fn execute_computer_tool_call(
         return ToolCallOutcome::plain(USER_TOOK_CONTROL_REFUSAL, true);
     }
 
-    // Driver call (§6.2 step 1), inside the ordinary tool timeout.
-    let payload = match call_payload(provider, exposed_name, args.clone(), tool_timeout).await {
-        Ok(payload) => payload,
-        Err(error) => return ToolCallOutcome::plain(error, true),
+    // Driver call (§6.2 step 1), inside the ordinary tool timeout, raced
+    // against cancellation and user takeover so clicking Devral mid-call
+    // aborts immediately instead of waiting up to `tool_timeout` (120 s).
+    let payload = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            return ToolCallOutcome::plain(CANCELLED_REFUSAL, true);
+        }
+        _ = control.wait_for_takeover(bot_id) => {
+            return ToolCallOutcome::plain(USER_TOOK_CONTROL_REFUSAL, true);
+        }
+        res = call_payload(provider, exposed_name, args.clone(), tool_timeout) => match res {
+            Ok(payload) => payload,
+            Err(error) => return ToolCallOutcome::plain(error, true),
+        },
     };
+    if cancel.is_cancelled() {
+        return ToolCallOutcome::plain(CANCELLED_REFUSAL, true);
+    }
+    if control.holder(bot_id) != ComputerHolder::Bot {
+        return ToolCallOutcome::plain(USER_TOOK_CONTROL_REFUSAL, true);
+    }
     if payload.is_error {
         // Driver refusal (background_unavailable, window_minimized,
         // bounded codes…): passed through verbatim (§4.6 kural 4),
@@ -1111,12 +1246,32 @@ pub(crate) async fn execute_computer_tool_call(
     if !mutation {
         // §6.2 step 2: reads pass through; a successful fresh read
         // becomes the observation and clears the taze-okuma flag.
-        // bring_to_front: non-mutation in this slice — no post-read, no fresh-read gate.
+        // `bring_to_front`: non-mutation — never clears `needs_fresh_read`,
+        // but updates the bound window target when foreground succeeded and
+        // respects `foreground_lock_blocked` verification errors.
         if is_fresh_read_tool(raw_tool) {
-            control.note_observation(
-                bot_id,
-                observation_from_payload(&payload, raw_tool == "get_desktop_state"),
-            );
+            let mut obs = observation_from_payload(&payload, raw_tool == "get_desktop_state");
+            if raw_tool == "get_window_state"
+                && args.get("content_only").and_then(Value::as_bool) == Some(true)
+            {
+                obs.content_only = true;
+            }
+            control.note_observation(bot_id, obs);
+        } else if raw_tool == "bring_to_front" {
+            if payload
+                .structured
+                .as_ref()
+                .and_then(|s| s.get("foreground_lock_blocked"))
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                return ToolCallOutcome::plain(capped_text, true);
+            }
+            if let Some((pid, window_id)) =
+                structured_window_target(&payload).or_else(|| args_window_target(&args))
+            {
+                control.note_bound_target(bot_id, pid, window_id);
+            }
         }
         // Faz D §4.4: a read tool that returned a screenshot forwards
         // it (policy + size permitting) — the model's primary seeing
@@ -1134,14 +1289,31 @@ pub(crate) async fn execute_computer_tool_call(
         };
     }
 
+    // Re-check right before firing the post-read: never issue a second
+    // driver call if the user took control or cancelled in the meantime.
+    if cancel.is_cancelled() {
+        return ToolCallOutcome::plain(CANCELLED_REFUSAL, true);
+    }
+    if control.holder(bot_id) != ComputerHolder::Bot {
+        return ToolCallOutcome::plain(USER_TOOK_CONTROL_REFUSAL, true);
+    }
+
     // §6.2 step 3: exactly ONE post-read, never a mutation retry.
-    let window_target =
+    // For `launch_app`, resolve the newly launched window target from the
+    // driver's structured output (falling back to `get_desktop_state` when
+    // unknown), NEVER re-reading `pre`'s old window.
+    let window_target = if raw_tool == "launch_app" {
+        structured_window_target(&payload)
+    } else {
         pre.as_ref().and_then(
             |observation| match (observation.pid, observation.window_id) {
                 (Some(pid), Some(window_id)) => Some((pid, window_id)),
                 _ => None,
             },
-        );
+        )
+    };
+    let preserve_content_only =
+        raw_tool != "launch_app" && pre.as_ref().is_some_and(|obs| obs.content_only);
     // The window post-read asks for a screenshot exactly when the visual
     // policy allows forwarding (§4.4): same single post-read, no second
     // read. With `false` the driver returns no frame at all and the
@@ -1150,33 +1322,54 @@ pub(crate) async fn execute_computer_tool_call(
     // Confirmed/ObservedChanged fetch-and-drop it (classified from the
     // same payload, pixels never reach the model).
     let (post_tool, post_args) = match window_target {
-        Some((pid, window_id)) => (
-            "get_window_state",
-            serde_json::json!({
+        Some((pid, window_id)) => {
+            let mut post_args = serde_json::json!({
                 "pid": pid,
                 "window_id": window_id,
                 "include_screenshot": visual_policy.allows(),
                 "timeout_ms": 1000,
-            }),
-        ),
+            });
+            if preserve_content_only {
+                post_args["content_only"] = serde_json::json!(true);
+            }
+            ("get_window_state", post_args)
+        }
         None => (
             "get_desktop_state",
             serde_json::json!({ "max_image_dimension": 480 }),
         ),
     };
     let post_exposed = format_mcp_tool_name(server_id, post_tool);
-    let post_payload = call_payload(provider, &post_exposed, post_args, POST_READ_TIMEOUT)
-        .await
-        .ok()
-        .filter(|post| !post.is_error);
+    let post_payload = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            return ToolCallOutcome::plain(CANCELLED_REFUSAL, true);
+        }
+        _ = control.wait_for_takeover(bot_id) => {
+            return ToolCallOutcome::plain(USER_TOOK_CONTROL_REFUSAL, true);
+        }
+        res = call_payload(provider, &post_exposed, post_args, POST_READ_TIMEOUT) => res
+            .ok()
+            .filter(|post| !post.is_error),
+    };
+    if cancel.is_cancelled() {
+        return ToolCallOutcome::plain(CANCELLED_REFUSAL, true);
+    }
+    if control.holder(bot_id) != ComputerHolder::Bot {
+        return ToolCallOutcome::plain(USER_TOOK_CONTROL_REFUSAL, true);
+    }
     let post = post_payload
         .as_ref()
         .map(|payload| observation_from_payload(payload, post_tool == "get_desktop_state"));
     if let Some(mut post_observation) = post.clone() {
+        if preserve_content_only && post_tool == "get_window_state" {
+            post_observation.content_only = true;
+        }
         // §6.2 step 5: the post tree becomes the observation baseline.
         // A desktop post carries no window identity; keep the pre
-        // window binding rather than forgetting which window is bound.
-        if window_target.is_none() {
+        // window binding rather than forgetting which window is bound
+        // (except on `launch_app`, which should not keep an old app's bind).
+        if window_target.is_none() && raw_tool != "launch_app" {
             if let Some(pre_observation) = pre.as_ref() {
                 if post_observation.pid.is_none() {
                     post_observation.pid = pre_observation.pid;
@@ -1308,6 +1501,31 @@ fn structured_delivery_mode(payload: &ToolCallPayload) -> Option<String> {
         .and_then(|delivery| delivery.get("mode"))
         .and_then(Value::as_str)
         .map(str::to_string)
+}
+
+fn extract_pid_window(obj: &Value) -> Option<(u32, i64)> {
+    let pid = obj
+        .get("pid")
+        .and_then(Value::as_u64)
+        .and_then(|v| u32::try_from(v).ok())
+        .filter(|p| *p != 0)?;
+    let window_id = obj
+        .get("window_id")
+        .and_then(Value::as_i64)
+        .filter(|w| *w != 0)?;
+    Some((pid, window_id))
+}
+
+fn structured_window_target(payload: &ToolCallPayload) -> Option<(u32, i64)> {
+    let structured = payload.structured.as_ref()?;
+    extract_pid_window(structured)
+        .or_else(|| structured.get("observation").and_then(extract_pid_window))
+        .or_else(|| structured.get("state").and_then(extract_pid_window))
+        .or_else(|| structured.get("window").and_then(extract_pid_window))
+}
+
+fn args_window_target(args: &Value) -> Option<(u32, i64)> {
+    extract_pid_window(args)
 }
 
 #[cfg(test)]
@@ -1451,6 +1669,45 @@ mod tests {
         fn park_ended(&self, _bot_id: &str) {
             let mut inner = self.inner.lock().unwrap();
             inner.parked = inner.parked.saturating_sub(1);
+        }
+
+        fn note_bound_target(&self, _bot_id: &str, pid: u32, window_id: i64) {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.needs_fresh_read || pid == 0 || window_id == 0 {
+                return;
+            }
+            if inner
+                .observation
+                .as_ref()
+                .is_some_and(|obs| obs.pid == Some(pid) && obs.window_id == Some(window_id))
+            {
+                return;
+            }
+            inner.observation = Some(ObservationRecord {
+                pid: Some(pid),
+                window_id: Some(window_id),
+                ui_tree_revision: Some(0),
+                ..ObservationRecord::default()
+            });
+        }
+
+        fn wait_for_takeover<'a>(
+            &'a self,
+            _bot_id: &'a str,
+        ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+            Box::pin(async move {
+                loop {
+                    if self.inner.lock().unwrap().holder == ComputerHolder::User {
+                        return;
+                    }
+                    let mut notified = Box::pin(self.notify.notified());
+                    let _ = notified.as_mut().enable();
+                    if self.inner.lock().unwrap().holder == ComputerHolder::User {
+                        return;
+                    }
+                    notified.await;
+                }
+            })
         }
 
         fn wait_until_free<'a>(
@@ -1629,6 +1886,7 @@ mod tests {
             invalidated_snapshot_ids: Vec::new(),
             fingerprint: None,
             desktop: false,
+            content_only: false,
         }
     }
 
@@ -3609,5 +3867,187 @@ mod tests {
             outcome.text.contains("[screenshot omitted"),
             "honest drop note: {outcome:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn desktop_read_after_window_read_does_not_mix_stale_window_ids() {
+        let lock = Arc::new(kumo_security::computer_control::ComputerControl::new());
+        let control = SharedComputerControl::new(lock.clone());
+        let provider = FakeProvider::new(vec![
+            (
+                "get_window_state",
+                payload("tree", Some(window_state_structured(5, "w1", ""))),
+            ),
+            (
+                "get_desktop_state",
+                desktop_payload("aW1nLWEtYnl0ZXM=", "d1"),
+            ),
+        ]);
+
+        let (_, is_err) = run_on(
+            &provider,
+            &control,
+            "get_window_state",
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(!is_err);
+        let obs1 = control.observation(BOT).expect("window observation");
+        assert!(!obs1.desktop);
+        assert_eq!(obs1.pid, Some(42));
+        assert_eq!(obs1.window_id, Some(1001));
+
+        let (_, is_err) = run_on(
+            &provider,
+            &control,
+            "get_desktop_state",
+            serde_json::json!({}),
+        )
+        .await;
+        assert!(!is_err);
+        let obs2 = control.observation(BOT).expect("desktop observation");
+        assert!(obs2.desktop);
+        assert_eq!(
+            obs2.pid, None,
+            "stale window pid must not leak into desktop"
+        );
+        assert_eq!(obs2.window_id, None);
+        assert_eq!(obs2.ui_tree_revision, None);
+        assert_eq!(obs2.snapshot_id.as_deref(), Some("d1"));
+    }
+
+    #[tokio::test]
+    async fn takeover_mid_call_aborts_waiting_and_skips_post_read() {
+        struct SlowClickProvider {
+            calls: Arc<Mutex<Vec<String>>>,
+        }
+        #[async_trait::async_trait]
+        impl ExternalToolProvider for SlowClickProvider {
+            async fn list_tools(&self) -> Vec<ChatToolDef> {
+                Vec::new()
+            }
+            async fn call_tool(&self, _name: &str, _args: Value) -> anyhow::Result<String> {
+                Ok("ok".into())
+            }
+            async fn call_tool_payload(
+                &self,
+                name: &str,
+                _args: Value,
+            ) -> anyhow::Result<ToolCallPayload> {
+                self.calls.lock().unwrap().push(name.to_string());
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Ok(payload("ok", None))
+            }
+        }
+
+        let control = Arc::new(FakeControl::new());
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(SlowClickProvider {
+            calls: calls.clone(),
+        });
+        let exposed = format_mcp_tool_name(SERVER, "click");
+        let task = {
+            let control = control.clone();
+            let provider = provider.clone();
+            tokio::spawn(async move {
+                execute_computer_tool_call(
+                    provider.as_ref(),
+                    control.as_ref(),
+                    &CancelToken::default(),
+                    BOT,
+                    "call_1",
+                    SERVER,
+                    "click",
+                    &exposed,
+                    serde_json::json!({ "x": 10, "y": 20 }),
+                    ComputerMode::Computer,
+                    VisualPolicy::default(),
+                    Duration::from_secs(30),
+                )
+                .await
+            })
+        };
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        control.take();
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("mid-call takeover must wake and abort without waiting 30s")
+            .expect("task ok");
+        assert!(outcome.is_error);
+        assert!(outcome.text.contains(USER_TOOK_CONTROL_REFUSAL));
+        assert_eq!(
+            calls.lock().unwrap().len(),
+            1,
+            "post-read must not run after takeover"
+        );
+    }
+
+    #[tokio::test]
+    async fn launch_app_post_read_uses_new_window_and_preserves_content_only_for_same_window() {
+        let control = FakeControl::new();
+        control.seed(ObservationRecord {
+            pid: Some(42),
+            window_id: Some(1001),
+            ui_tree_revision: Some(5),
+            content_only: true,
+            ..ObservationRecord::default()
+        });
+        let provider = FakeProvider::new(vec![
+            (
+                "click",
+                payload(
+                    "clicked",
+                    Some(serde_json::json!({ "effect": "unverifiable" })),
+                ),
+            ),
+            (
+                "launch_app",
+                payload(
+                    "launched",
+                    Some(serde_json::json!({ "pid": 99, "window_id": 2002 })),
+                ),
+            ),
+            (
+                "get_window_state",
+                payload("tree", Some(window_state_structured(8, "s2", ""))),
+            ),
+        ]);
+
+        let (_, is_err) = run(&provider, &control, "click", serde_json::json!({})).await;
+        assert!(!is_err);
+        let (_, click_post_args) = provider
+            .call_args
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(n, _)| n.ends_with("__get_window_state"))
+            .cloned()
+            .expect("post get_window_state");
+        assert_eq!(click_post_args["pid"], 42);
+        assert_eq!(click_post_args["content_only"], true);
+
+        let (_, is_err) = run(
+            &provider,
+            &control,
+            "launch_app",
+            serde_json::json!({ "app": "notepad.exe" }),
+        )
+        .await;
+        assert!(!is_err);
+        let (_, launch_post_args) = provider
+            .call_args
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(n, _)| n.ends_with("__get_window_state"))
+            .cloned()
+            .expect("launch post get_window_state");
+        assert_eq!(launch_post_args["pid"], 99);
+        assert_eq!(launch_post_args["window_id"], 2002);
+        assert!(launch_post_args.get("content_only").is_none());
     }
 }

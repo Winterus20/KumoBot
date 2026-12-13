@@ -34,6 +34,7 @@ use super::{McpError, McpResult};
 pub type ComputerHolderGuard = Arc<dyn Fn(&str, &str) -> Option<String> + Send + Sync>;
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const COMPUTER_REQUEST_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// RAII scope owning a live `McpClient` OS child process (Cordis `PluginScope` pattern).
 ///
@@ -214,7 +215,15 @@ impl McpManager {
                 .expect("server just inserted");
         }
 
-        match McpClient::connect(&config, self.request_timeout).await {
+        let connect_timeout = if server_id.starts_with("computer-")
+            && self.request_timeout >= DEFAULT_REQUEST_TIMEOUT
+        {
+            self.request_timeout.max(COMPUTER_REQUEST_TIMEOUT)
+        } else {
+            self.request_timeout
+        };
+
+        match McpClient::connect(&config, connect_timeout).await {
             Ok(client) => match client.list_tools().await {
                 Ok(tools) => {
                     info!(
@@ -529,6 +538,56 @@ impl McpManager {
             )));
         }
         Ok(())
+    }
+
+    /// Direct raw driver call for passive UI frame capture (`capture_frame`).
+    /// Enforces `computer_surface_gate`, but bypasses `ComputerMiddlewareState`
+    /// so periodic preview frames never mutate agent snapshots or revisions.
+    pub async fn call_computer_frame_raw(
+        &self,
+        server_id: &str,
+        tool_name: &str,
+        args: Value,
+    ) -> McpResult<crate::client::McpCallOutput> {
+        let fqn = format_mcp_tool_name(server_id, tool_name);
+        Self::computer_surface_gate(server_id, tool_name, &fqn)?;
+        let client = {
+            let reg = self.inner.read().await;
+            let server = reg
+                .servers
+                .get(server_id)
+                .ok_or_else(|| McpError::ServerNotFound(server_id.to_string()))?;
+            if server.status != McpServerStatus::Connected {
+                return Err(McpError::ServerUnavailable {
+                    server_id: server_id.to_string(),
+                    status: server.status,
+                });
+            }
+            server
+                .scope
+                .as_ref()
+                .map(|s| s.client().clone())
+                .ok_or_else(|| McpError::ServerUnavailable {
+                    server_id: server_id.to_string(),
+                    status: server.status,
+                })?
+        };
+        match client.call_tool(tool_name, args).await {
+            Ok(output) => Ok(output),
+            Err(
+                err @ (McpError::ProcessExited { .. } | McpError::Timeout { .. } | McpError::Io(_)),
+            ) => {
+                warn!(
+                    server_id = %server_id,
+                    tool_name = %tool_name,
+                    error = %err,
+                    "MCP server failed during passive frame capture; isolating server"
+                );
+                let _ = self.mark_server_error(server_id, err.to_string()).await;
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Invoke an MCP tool and keep the full payload (images + structured

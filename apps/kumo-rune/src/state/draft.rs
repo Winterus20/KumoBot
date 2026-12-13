@@ -274,6 +274,7 @@ impl AppState {
         }
         self.busy_bot = Some(bot_id.clone());
         self.stamp_busy_since(&bot_id);
+        crate::allow_foreground_activation();
         self.send_command(UiCommand::SendMessage {
             bot_id: failed.bot_id,
             content: failed.content,
@@ -314,6 +315,7 @@ impl AppState {
         self.push_local_user_message(&bot_id, text.clone(), &attachments);
         self.busy_bot = Some(bot_id.clone());
         self.stamp_busy_since(&bot_id);
+        crate::allow_foreground_activation();
         self.send_command(UiCommand::SendMessage {
             bot_id,
             content: text,

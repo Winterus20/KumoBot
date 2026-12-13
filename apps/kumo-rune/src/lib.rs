@@ -67,6 +67,26 @@ use poll::poll_app;
 use root_view::{palette_shortcut, view};
 pub(crate) use worker::{base_url, cursor_dir};
 
+/// Best-effort Windows foreground-activation grant (`ASFW_ANY`) so background
+/// `kumod` / `cua-driver` processes can bring launched or targeted windows to
+/// the front after the user submits a turn or hands control back from Rune.
+#[cfg(all(windows, not(target_arch = "wasm32")))]
+pub(crate) fn allow_foreground_activation() {
+    const ASFW_ANY: u32 = u32::MAX;
+    #[link(name = "user32")]
+    extern "system" {
+        fn AllowSetForegroundWindow(dw_process_id: u32) -> i32;
+    }
+    // SAFETY: `AllowSetForegroundWindow(ASFW_ANY)` accepts a scalar flag and
+    // returns BOOL; failure is harmless and ignored best-effort.
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+    }
+}
+
+#[cfg(not(all(windows, not(target_arch = "wasm32"))))]
+pub(crate) fn allow_foreground_activation() {}
+
 /// Entrypoint shared by the native binary (src/main.rs) and the web build.
 /// On wasm32 the wasm_bindgen(start) export is what the page calls when the
 /// module loads — a wasm-bindgen module has no automatic main — and

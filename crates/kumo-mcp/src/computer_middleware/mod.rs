@@ -12,6 +12,7 @@ mod schema;
 mod tests;
 mod visibility;
 mod wait_scroll;
+pub mod win_focus;
 
 pub use schema::{
     augment_computer_tool_schema, augment_tools_list_response, synthetic_batch_actions_mcp_info,
@@ -21,14 +22,18 @@ pub use schema::{
 };
 pub use visibility::{annotate_and_project_markdown, classify_web_element_visibility};
 
-use actions::{execute_batch_actions, execute_scroll, invoke_with_foreground_recovery};
+use actions::{
+    check_form_write_safety, execute_batch_actions, execute_bring_to_front, execute_launch_app,
+    execute_scroll, invoke_with_foreground_recovery,
+};
 use visibility::{
     capture_id_from_result, check_click_offscreen, execute_get_window_state,
     filter_fake_expand_actions, inject_capture_id_into_header,
 };
 use wait_scroll::{execute_scroll_into_view, execute_wait_for_change};
 
-const MAX_CACHED_SNAPSHOTS: usize = 16;
+const MAX_SNAPSHOT_WINDOWS: usize = 16;
+const MAX_SNAPSHOTS_PER_WINDOW: usize = 4;
 pub(super) const DEFAULT_SCROLL_REPEAT_DELAY_MS: u64 = 150;
 pub(super) const DEFAULT_BATCH_STEP_DELAY_MS: u64 = 50;
 pub(super) const MAX_REPEAT_COUNT: usize = 20;
@@ -223,11 +228,33 @@ impl WindowRevisionMap {
 pub struct ComputerMiddlewareState {
     revision_tables: HashMap<(u32, i64), WindowRevisionMap>,
     snapshots: VecDeque<CachedSnapshot>,
+    desktop_snapshot: Option<CachedSnapshot>,
+    #[cfg(test)]
+    pub(super) disable_live_win_focus: bool,
 }
 
 impl ComputerMiddlewareState {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_for_mock_tests() -> Self {
+        Self {
+            disable_live_win_focus: true,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn live_win_focus_enabled(&self) -> bool {
+        #[cfg(test)]
+        {
+            !self.disable_live_win_focus
+        }
+        #[cfg(not(test))]
+        {
+            true
+        }
     }
 
     /// Map a raw `cua-driver` revision to a small monotonic counter (`1, 2, 3, ...`).
@@ -298,8 +325,56 @@ impl ComputerMiddlewareState {
     }
 
     pub(super) fn push_snapshot(&mut self, snapshot: CachedSnapshot) {
-        if self.snapshots.len() >= MAX_CACHED_SNAPSHOTS {
-            self.snapshots.pop_front();
+        let (Some(pid), Some(wid)) = (snapshot.pid, snapshot.window_id) else {
+            self.desktop_snapshot = Some(snapshot);
+            return;
+        };
+        let key = (Some(pid), Some(wid));
+        let same_window_count = self
+            .snapshots
+            .iter()
+            .filter(|s| (s.pid, s.window_id) == key)
+            .count();
+        if same_window_count >= MAX_SNAPSHOTS_PER_WINDOW {
+            if let Some(pos) = self
+                .snapshots
+                .iter()
+                .position(|s| (s.pid, s.window_id) == key)
+            {
+                self.snapshots.remove(pos);
+            }
+        } else {
+            let mut distinct: HashSet<(u32, i64)> = self
+                .snapshots
+                .iter()
+                .filter_map(|s| Some((s.pid?, s.window_id?)))
+                .collect();
+            if !distinct.contains(&(pid, wid)) && distinct.len() >= MAX_SNAPSHOT_WINDOWS {
+                if let Some(oldest_key) = self
+                    .snapshots
+                    .front()
+                    .and_then(|s| Some((s.pid?, s.window_id?)))
+                {
+                    self.snapshots.retain(|s| {
+                        (s.pid, s.window_id) != (Some(oldest_key.0), Some(oldest_key.1))
+                    });
+                    distinct.remove(&oldest_key);
+                }
+                while distinct.len() >= MAX_SNAPSHOT_WINDOWS {
+                    let Some(front) = self.snapshots.pop_front() else {
+                        break;
+                    };
+                    if let (Some(fp), Some(fw)) = (front.pid, front.window_id) {
+                        if !self
+                            .snapshots
+                            .iter()
+                            .any(|s| (s.pid, s.window_id) == (Some(fp), Some(fw)))
+                        {
+                            distinct.remove(&(fp, fw));
+                        }
+                    }
+                }
+            }
         }
         self.snapshots.push_back(snapshot);
     }
@@ -314,8 +389,20 @@ impl ComputerMiddlewareState {
                     }
                 }
             }
+            if let Some(snap) = self.desktop_snapshot.as_ref() {
+                if snap.snapshot_id == snap_id {
+                    if let Some(elem) = snap.elements.get(token) {
+                        return Some((snap, elem));
+                    }
+                }
+            }
         }
         for snap in self.snapshots.iter().rev() {
+            if let Some(elem) = snap.elements.get(token) {
+                return Some((snap, elem));
+            }
+        }
+        if let Some(snap) = self.desktop_snapshot.as_ref() {
             if let Some(elem) = snap.elements.get(token) {
                 return Some((snap, elem));
             }
@@ -334,11 +421,23 @@ impl ComputerMiddlewareState {
             {
                 return Some(snap);
             }
+            if let Some(snap) = self
+                .desktop_snapshot
+                .as_ref()
+                .filter(|s| s.snapshot_id == snap_id)
+            {
+                return Some(snap);
+            }
         }
         self.snapshots
             .iter()
             .rev()
             .find(|s| s.elements.contains_key(token))
+            .or_else(|| {
+                self.desktop_snapshot
+                    .as_ref()
+                    .filter(|s| s.elements.contains_key(token))
+            })
     }
 
     pub(super) fn latest_snapshot_for_window(
@@ -353,7 +452,10 @@ impl ComputerMiddlewareState {
         })
     }
 
-    pub(crate) fn resolve_window_for_args(&self, args: &Value) -> Option<(u32, i64)> {
+    /// Resolve a window `(pid, window_id)` ONLY when `args` names a window
+    /// explicitly (via `target`, `pid`/`window_id`, or `element_token`), never
+    /// falling back to an unrelated prior window on desktop-scoped calls.
+    pub(crate) fn resolve_explicit_window_for_args(&self, args: &Value) -> Option<(u32, i64)> {
         if let Some(target) = args.get("target").and_then(Value::as_object) {
             if target.get("kind").and_then(Value::as_str) == Some("window") {
                 if let (Some(pid), Some(wid)) = (
@@ -385,11 +487,15 @@ impl ComputerMiddlewareState {
                 if let (Some(spid), Some(swid)) = (snap.pid, snap.window_id) {
                     return Some((spid, swid));
                 }
+                // Token belongs to desktop snapshot: do not hijack another window.
+                return None;
             }
         }
-        if let Some(snap) = self.latest_snapshot_for_window(pid, wid) {
-            if let (Some(spid), Some(swid)) = (snap.pid, snap.window_id) {
-                return Some((spid, swid));
+        if pid.is_some() || wid.is_some() {
+            if let Some(snap) = self.latest_snapshot_for_window(pid, wid) {
+                if let (Some(spid), Some(swid)) = (snap.pid, snap.window_id) {
+                    return Some((spid, swid));
+                }
             }
         }
         None
@@ -527,12 +633,26 @@ pub(super) fn translate_outgoing_revision(state: &ComputerMiddlewareState, args:
     let Some(provided) = parse_revision_arg(&rev_val) else {
         return;
     };
-    let raw = if let Some((pid, wid)) = state.resolve_window_for_args(&Value::Object(obj.clone())) {
-        state.resolve_to_raw_revision(pid, wid, provided)
-    } else {
-        provided
-    };
-    obj.insert("ui_tree_revision".to_string(), json!(raw));
+    let obj_val = Value::Object(obj.clone());
+    if let Some((pid, wid)) = state.resolve_explicit_window_for_args(&obj_val) {
+        let raw = state.resolve_to_raw_revision(pid, wid, provided);
+        obj.insert("ui_tree_revision".to_string(), json!(raw));
+        return;
+    }
+    if state.revision_tables.len() == 1 {
+        if let Some(((pid, wid), _)) = state.revision_tables.iter().next() {
+            let raw = state.resolve_to_raw_revision(*pid, *wid, provided);
+            obj.insert("ui_tree_revision".to_string(), json!(raw));
+            return;
+        }
+    }
+    // Never forward an unmapped small counter (1, 2, ...) when the target
+    // window is unresolved; driver compares against 16-digit timestamps.
+    if !state.revision_tables.is_empty() && provided < 1_000_000_000 {
+        obj.remove("ui_tree_revision");
+        return;
+    }
+    obj.insert("ui_tree_revision".to_string(), json!(provided));
 }
 
 fn desktop_menu_item_indices(result: &Value) -> HashSet<u64> {
@@ -728,6 +848,79 @@ async fn execute_click_with_auto_scroll(
     invoke_with_foreground_recovery(state, invoker, tool_name, args).await
 }
 
+fn cache_desktop_snapshot(state: &mut ComputerMiddlewareState, result: &Value) {
+    if is_error_result(result) {
+        return;
+    }
+    let Some(sc) = result.get("structuredContent") else {
+        return;
+    };
+    let snapshot_id = sc
+        .get("snapshot_id")
+        .or_else(|| sc.get("state").and_then(|s| s.get("snapshot_id")))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string();
+    let elements_arr = sc
+        .get("elements")
+        .or_else(|| sc.get("state").and_then(|s| s.get("elements")))
+        .and_then(Value::as_array);
+    let mut elements = HashMap::new();
+    if let Some(arr) = elements_arr {
+        for elem in arr {
+            let Some(token) = elem
+                .get("element_token")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let element_index = elem.get("element_index").and_then(Value::as_u64);
+            let role = elem
+                .get("role")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let label = elem
+                .get("label")
+                .or_else(|| elem.get("name"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let frame = elem.get("frame").and_then(Rect::from_value);
+            let is_password = elem
+                .get("is_password")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            elements.insert(
+                token.clone(),
+                CachedElement {
+                    element_token: token,
+                    element_index,
+                    role,
+                    label,
+                    frame,
+                    in_web_content: false,
+                    is_password,
+                    offscreen: None,
+                },
+            );
+        }
+    }
+    if !snapshot_id.is_empty() || !elements.is_empty() {
+        state.push_snapshot(CachedSnapshot {
+            snapshot_id,
+            pid: None,
+            window_id: None,
+            window_bounds: None,
+            document_frame: None,
+            doc_indices: HashSet::new(),
+            web_indices: HashSet::new(),
+            index_to_offscreen: HashMap::new(),
+            elements,
+        });
+    }
+}
+
 /// Unified entry point for executing any `computer-` driver tool through the
 /// KumoBot middleware.
 pub async fn execute_computer_tool(
@@ -743,11 +936,14 @@ pub async fn execute_computer_tool(
         }
         "get_desktop_state" => {
             // Direct forward (no revision remap/recording, no projection):
-            // only the Lane A text transforms apply.
+            // Lane A text transforms + desktop element cache for safety guards.
             let mut result = invoker.invoke_raw(tool_name, args).await?;
+            cache_desktop_snapshot(state, &result);
             apply_desktop_text_transforms(&mut result);
             Ok(result)
         }
+        "launch_app" => execute_launch_app(state, invoker, args).await,
+        "bring_to_front" => execute_bring_to_front(state, invoker, args).await,
         "scroll" => execute_scroll(state, invoker, args).await,
         "batch_actions" => {
             execute_batch_actions(state, invoker, args, strip_injected_elements).await
@@ -761,6 +957,12 @@ pub async fn execute_computer_tool(
         "click" | "double_click" | "right_click" => {
             execute_click_with_auto_scroll(state, invoker, tool_name, args, strip_injected_elements)
                 .await
+        }
+        "type_text" | "set_value" => {
+            if let Some(refused) = check_form_write_safety(state, tool_name, &args) {
+                return Ok(refused);
+            }
+            invoke_with_foreground_recovery(state, invoker, tool_name, args).await
         }
         _ => invoke_with_foreground_recovery(state, invoker, tool_name, args).await,
     }

@@ -104,6 +104,31 @@ impl AgentLoop {
             format!("{effective_prompt}\n\n{}", queued_updates.join("\n"))
         };
 
+        struct ExternalTurnGuard {
+            bot_id: String,
+            active: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+        }
+        impl Drop for ExternalTurnGuard {
+            fn drop(&mut self) {
+                if let Ok(mut guard) = self.active.lock() {
+                    if let Some(count) = guard.get_mut(&self.bot_id) {
+                        if *count <= 1 {
+                            guard.remove(&self.bot_id);
+                        } else {
+                            *count -= 1;
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(mut guard) = self.inner.active_external_turns.lock() {
+            *guard.entry(ctx.bot_id.clone()).or_insert(0) += 1;
+        }
+        let _external_turn_guard = ExternalTurnGuard {
+            bot_id: ctx.bot_id.clone(),
+            active: std::sync::Arc::clone(&self.inner.active_external_turns),
+        };
+
         let (ext_tx, mut ext_rx) = mpsc::channel::<ExternalAgentEvent>(64);
         let bot_clone = ctx.bot.clone();
         let sid_clone = ctx.bot_id.clone();
@@ -238,11 +263,16 @@ impl AgentLoop {
                                     if let Some(control) = self.computer_control() {
                                         control.note_driver_ok(&ctx.bot_id);
                                     }
-                                    self.notify_computer_activity(
-                                        &ctx.bot_id,
-                                        ctx.bot.computer.mode,
-                                    )
-                                    .await;
+                                    if let Err(err) = self
+                                        .notify_computer_activity(&ctx.bot_id, ctx.bot.computer.mode)
+                                        .await
+                                    {
+                                        tracing::warn!(
+                                            bot_id = %ctx.bot_id,
+                                            error = %err,
+                                            "auto-start computer session failed on external activity"
+                                        );
+                                    }
                                 }
                             }
                         }

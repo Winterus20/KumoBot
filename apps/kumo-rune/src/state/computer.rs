@@ -43,12 +43,22 @@ impl AppState {
     }
 
     /// Whether the selected bot's session can be stopped right now
-    /// (Esc and the card's Durdur button share this gate): only a
-    /// session that exists and is not already ended.
+    /// (Esc and the card's Durdur button share this gate): any active,
+    /// starting, pending, or transiently disconnected session.
     pub fn computer_session_stoppable(&self, bot_id: &str) -> bool {
-        self.computer_sessions
-            .get(bot_id)
-            .is_some_and(|s| crate::computer_labels::session_shows_frame(s.state))
+        self.computer_sessions.get(bot_id).is_some_and(|s| {
+            matches!(
+                s.state,
+                ComputerSessionState::Starting
+                    | ComputerSessionState::Ready
+                    | ComputerSessionState::BotDriving
+                    | ComputerSessionState::UserDriving
+                    | ComputerSessionState::BotWaiting
+                    | ComputerSessionState::LoginPending
+                    | ComputerSessionState::ApprovalPending
+                    | ComputerSessionState::Disconnected
+            )
+        })
     }
 
     /// Whether the bottom-center Devral toggle shows for `bot_id`:
@@ -73,14 +83,17 @@ impl AppState {
     }
 
     /// Whether the bottom-center floating overlay bar shows for `bot_id`:
-    /// either a live takeover-capable session OR a session that is
-    /// starting (so the user sees startup progress and can cancel via ✕).
+    /// a live takeover-capable session, a session that is starting, or
+    /// a transiently disconnected session (so the user still sees status
+    /// and can cancel/stop via ✕).
     pub fn computer_overlay_bar_visible(&self, bot_id: &str) -> bool {
         self.computer_takeover_toggle_visible(bot_id)
-            || self
-                .computer_sessions
-                .get(bot_id)
-                .is_some_and(|s| s.state == ComputerSessionState::Starting)
+            || self.computer_sessions.get(bot_id).is_some_and(|s| {
+                matches!(
+                    s.state,
+                    ComputerSessionState::Starting | ComputerSessionState::Disconnected
+                )
+            })
     }
 
     /// Frame freshness for the card, from server-reported ages only:
@@ -135,21 +148,22 @@ impl AppState {
     /// the state it described (this is also what retires the English
     /// fail-start line once the DTO's Turkish reason has landed).
     ///
-    /// The pending-takeover marker clears only when the snapshot proves
-    /// the flight moved: holder OR state changed (a start/stop landing
-    /// also settles it). A periodic GET that still names the same
-    /// holder in the same state cannot prove the flight landed, and
-    /// clearing on it would flicker the toggle back on mid-flight (a
-    /// second press sending a second Take). A failed takeover POST
-    /// clears the marker through the failure arm instead.
+    /// The pending-takeover marker clears when the snapshot proves the
+    /// flight settled: holder changed, OR the session left an active
+    /// driving state (`BotDriving` from `Ready` while `holder` is still
+    /// `Bot` must NOT clear a pending `Take`). An explicit
+    /// `ComputerTakeoverSettled` from the worker also clears it
+    /// unconditionally even when `applied: false`. A periodic GET that
+    /// still names the same holder in the same state cannot prove the
+    /// flight landed.
     pub fn apply_computer_session(&mut self, session: ComputerSessionDto) {
         let bot_id = session.bot_id.clone();
-        self.computer_loading.remove(&bot_id);
         self.computer_action_error.remove(&bot_id);
-        let flight_settled = self
-            .computer_sessions
-            .get(&bot_id)
-            .is_some_and(|prev| prev.holder != session.holder || prev.state != session.state);
+        let flight_settled = self.computer_sessions.get(&bot_id).is_some_and(|prev| {
+            prev.holder != session.holder
+                || (prev.state != session.state
+                    && !matches!(session.state, ComputerSessionState::BotDriving))
+        });
         if flight_settled {
             self.computer_pending_takeover.remove(&bot_id);
         }
@@ -190,7 +204,10 @@ impl AppState {
         };
         let action = match session.holder {
             Some(ComputerControlHolder::Bot) => ComputerTakeoverAction::Take,
-            Some(ComputerControlHolder::User) => ComputerTakeoverAction::HandBack,
+            Some(ComputerControlHolder::User) => {
+                crate::allow_foreground_activation();
+                ComputerTakeoverAction::HandBack
+            }
             // Unwired: no holder proven, nothing to take or hand back.
             None => return,
         };
@@ -206,13 +223,15 @@ impl AppState {
     /// Durdur (Faz C §4.5): stops the session (which cancels the bot
     /// turn server-side). Esc reaches this only while the Rune window
     /// has focus (root_view's key path); the card button always works.
+    /// Tracked in `computer_stopping` (separate from `computer_loading`
+    /// so periodic 2 s session GET polls never block stop or Esc).
     pub fn stop_computer_session(&mut self, bot_id: &str) {
         if !self.computer_session_stoppable(bot_id) {
             return;
         }
-        // Insert-guard (single-flight, the load/start pattern): a
-        // second press while a stop is already in flight sends nothing.
-        if !self.computer_loading.insert(bot_id.to_string()) {
+        // Insert-guard (single-flight): a second press while a stop is
+        // already in flight sends nothing.
+        if !self.computer_stopping.insert(bot_id.to_string()) {
             return;
         }
         self.send_command(UiCommand::StopComputerSession {
@@ -886,5 +905,100 @@ mod tests {
             computer_labels::TAKEOVER_WAITING_LINE,
             "Devralındı, bot bekliyor"
         );
+    }
+
+    #[test]
+    fn takeover_settled_clears_pending_even_when_holder_and_state_unchanged() {
+        let mut s = app_with(dto("bot-1", "ready", "bot"));
+        s.toggle_computer_takeover("bot-1");
+        assert_eq!(
+            s.computer_pending_takeover.get("bot-1"),
+            Some(&ComputerTakeoverAction::Take)
+        );
+        // Periodic GET seeing Ready -> BotDriving (holder still Bot) must
+        // NOT prematurely clear pending takeover.
+        s.apply_client_event(ClientEvent::ComputerSessionLoaded(dto(
+            "bot-1",
+            "bot_driving",
+            "bot",
+        )));
+        assert_eq!(
+            s.computer_pending_takeover.get("bot-1"),
+            Some(&ComputerTakeoverAction::Take),
+            "Ready -> BotDriving GET must not clear pending Take"
+        );
+        // Even if the takeover POST returns applied:false with identical
+        // holder+state (e.g. desktop overlay already took control or replay),
+        // ComputerTakeoverSettled ALWAYS releases the pending lock.
+        s.apply_client_event(ClientEvent::ComputerTakeoverSettled {
+            bot_id: "bot-1".to_string(),
+            session: dto("bot-1", "bot_driving", "bot"),
+        });
+        assert!(
+            s.computer_pending_takeover.is_empty(),
+            "ComputerTakeoverSettled always clears pending_takeover"
+        );
+    }
+
+    #[test]
+    fn background_session_loading_does_not_block_stop() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut s = app_with(dto("bot-1", "bot_driving", "bot"));
+        s.cmd_tx = Some(tx);
+        // Background 2s poll in flight:
+        s.load_computer_session("bot-1");
+        assert!(s.computer_loading.contains("bot-1"));
+        // Stop must still fire and mark computer_stopping separately:
+        s.stop_computer_session("bot-1");
+        assert!(s.computer_stopping.contains("bot-1"));
+        let mut stops = 0;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, UiCommand::StopComputerSession { .. }) {
+                stops += 1;
+            }
+        }
+        assert_eq!(stops, 1, "background GET loading must not drop stop");
+        // Duplicate stop while stopping is still guarded:
+        s.stop_computer_session("bot-1");
+        let mut extra_stops = 0;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, UiCommand::StopComputerSession { .. }) {
+                extra_stops += 1;
+            }
+        }
+        assert_eq!(extra_stops, 0);
+        // Stop settling clears computer_stopping without dropping unrelated GET loading:
+        s.apply_client_event(ClientEvent::ComputerStopSettled {
+            bot_id: "bot-1".to_string(),
+            session: dto("bot-1", "stopped", "bot"),
+        });
+        assert!(!s.computer_stopping.contains("bot-1"));
+        assert!(s.computer_loading.contains("bot-1"));
+    }
+
+    #[test]
+    fn starting_and_disconnected_are_stoppable_and_keep_overlay_bar() {
+        for state in ["starting", "disconnected"] {
+            let s = app_with(dto("bot-1", state, "bot"));
+            assert!(
+                s.computer_session_stoppable("bot-1"),
+                "{state} must be stoppable"
+            );
+            assert!(
+                s.computer_overlay_bar_visible("bot-1"),
+                "{state} must keep the overlay bar visible"
+            );
+        }
+        for state in ["off", "stopped", "no_driver"] {
+            let s = app_with(dto("bot-1", state, "bot"));
+            assert!(
+                !s.computer_session_stoppable("bot-1"),
+                "{state} must not be stoppable"
+            );
+            assert!(
+                !s.computer_overlay_bar_visible("bot-1"),
+                "{state} must hide the overlay bar"
+            );
+        }
     }
 }

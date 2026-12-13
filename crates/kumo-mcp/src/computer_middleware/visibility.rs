@@ -5,6 +5,7 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
 
+use super::win_focus;
 use super::{
     is_error_result, rewrite_result_revisions, tool_error_payload, CachedElement, CachedSnapshot,
     ComputerMiddlewareState, OffscreenReason, RawDriverInvoker, Rect, CONTENT_ONLY_EXTRA_ELEMENTS,
@@ -37,6 +38,28 @@ pub fn classify_web_element_visibility(
     if let Some(wb) = win {
         if cx < wb.x || cx >= wb.x + wb.w || cy < wb.y || cy >= wb.y + wb.h {
             return Some(OffscreenReason::OutsideWindow);
+        }
+    }
+    None
+}
+
+/// Basic geometry visibility check for non-web native UIA elements.
+pub fn classify_native_element_visibility(
+    elem: Rect,
+    win: Option<Rect>,
+    role: &str,
+) -> Option<OffscreenReason> {
+    if elem.w <= 0.0 || elem.h <= 0.0 {
+        return Some(OffscreenReason::ZeroSize);
+    }
+    if !matches!(normalize_element_role(role).as_str(), "menu" | "menuitem") {
+        if let Some(wb) = win {
+            if wb.w > 0.0 && wb.h > 0.0 {
+                let (cx, cy) = elem.center();
+                if cx < wb.x || cx >= wb.x + wb.w || cy < wb.y || cy >= wb.y + wb.h {
+                    return Some(OffscreenReason::OutsideWindow);
+                }
+            }
         }
     }
     None
@@ -232,7 +255,23 @@ fn map_lines_preserving_endings<F: FnMut(&str) -> String>(text: &str, mut f: F) 
 /// `capture_id=` is already present.
 pub(super) fn inject_capture_id_into_header(text: &str, capture_id: &str) -> String {
     let capture_id = capture_id.trim();
-    if !is_valid_capture_id(capture_id) || text.contains("capture_id=") {
+    if !is_valid_capture_id(capture_id) {
+        return text.to_string();
+    }
+    let has_snapshot_anchor = text.lines().any(|line| line.contains("snapshot_id="));
+    if has_snapshot_anchor {
+        if text
+            .lines()
+            .find(|line| line.contains("snapshot_id="))
+            .is_some_and(|header| header.contains("capture_id="))
+        {
+            return text.to_string();
+        }
+    } else if text
+        .lines()
+        .next()
+        .is_some_and(|first| first.contains("capture_id="))
+    {
         return text.to_string();
     }
     let mut injected = false;
@@ -625,6 +664,7 @@ pub(super) async fn execute_get_window_state(
     let mut cached_snapshot: Option<CachedSnapshot> = None;
     let mut small_rev_opt: Option<u64> = None;
     let mut capture_id_opt: Option<String> = None;
+    let mut resolved_wid_opt: Option<i64> = args.get("window_id").and_then(Value::as_i64);
     let mut menu_item_indices: HashSet<u64> = HashSet::new();
 
     if let Some(sc) = result
@@ -636,6 +676,9 @@ pub(super) async fn execute_get_window_state(
             .and_then(Value::as_u64)
             .and_then(|v| u32::try_from(v).ok());
         let wid = sc.get("window_id").and_then(Value::as_i64);
+        if wid.is_some() {
+            resolved_wid_opt = wid;
+        }
         let raw_rev = sc.get("ui_tree_revision").and_then(Value::as_u64);
         if let (Some(pid), Some(wid), Some(raw_rev)) = (pid, wid, raw_rev) {
             let small = state.record_raw_revision(pid, wid, raw_rev);
@@ -702,7 +745,8 @@ pub(super) async fn execute_get_window_state(
                         _ => None,
                     }
                 } else {
-                    None
+                    frame
+                        .and_then(|ef| classify_native_element_visibility(ef, window_bounds, &role))
                 };
 
                 if let Some(reason) = offscreen {
@@ -827,8 +871,41 @@ pub(super) async fn execute_get_window_state(
         }
     }
 
+    let visibility_info = if state.live_win_focus_enabled() {
+        resolved_wid_opt
+            .filter(|&w| w != 0)
+            .map(|w| win_focus::inspect_window_visibility(w as isize))
+            .unwrap_or_default()
+    } else {
+        win_focus::WindowVisibilityInfo::default()
+    };
+    let visibility_warning = win_focus::format_visibility_warning(&visibility_info);
+    if visibility_info.valid {
+        if let Some(sc) = result
+            .get_mut("structuredContent")
+            .and_then(Value::as_object_mut)
+        {
+            sc.insert(
+                "is_foreground".to_string(),
+                json!(visibility_info.is_foreground),
+            );
+            sc.insert(
+                "is_minimized".to_string(),
+                json!(visibility_info.is_minimized),
+            );
+            sc.insert("is_cloaked".to_string(), json!(visibility_info.is_cloaked));
+            if let Some(occ) = visibility_info.occluded_by.as_deref() {
+                sc.insert("occluded_by".to_string(), json!(occ));
+            }
+            if let Some(fg) = visibility_info.actual_fg_title.as_deref() {
+                sc.insert("actual_foreground_title".to_string(), json!(fg));
+            }
+        }
+    }
+
     if let Some(snap) = cached_snapshot.as_ref() {
         if let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) {
+            let mut banner_inserted = false;
             for item in content {
                 if let Some(text) = item.get("text").and_then(Value::as_str).map(str::to_string) {
                     let rewritten = state.rewrite_raw_revisions_in_text(&text);
@@ -850,13 +927,33 @@ pub(super) async fn execute_get_window_state(
                         Some(cid) => inject_capture_id_into_header(&projected, cid),
                         None => projected,
                     };
-                    let projected = filter_fake_expand_actions(&projected, &menu_item_indices);
+                    let mut projected = filter_fake_expand_actions(&projected, &menu_item_indices);
+                    if !banner_inserted {
+                        if let Some(warn) = visibility_warning.as_deref() {
+                            projected = format!("{warn}\n{projected}");
+                            banner_inserted = true;
+                        }
+                    }
                     item["text"] = Value::String(projected);
                 }
             }
         }
     } else {
         rewrite_result_revisions(state, &mut result);
+        if let Some(warn) = visibility_warning.as_deref() {
+            if let Some(content) = result.get_mut("content").and_then(Value::as_array_mut) {
+                if let Some(first_text) = content
+                    .iter_mut()
+                    .find(|item| item.get("type").and_then(Value::as_str) == Some("text"))
+                {
+                    let cur = first_text
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default();
+                    first_text["text"] = Value::String(format!("{warn}\n{cur}"));
+                }
+            }
+        }
     }
 
     if let Some(snap) = cached_snapshot {
