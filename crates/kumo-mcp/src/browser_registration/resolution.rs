@@ -1627,21 +1627,26 @@ mod tests {
 
         // Bare name only: not found, because the file is `tool.exe`.
         assert!(find_executable_on_path(Some(path_var.as_os_str()), None, &["tool"]).is_none());
-        // With PATHEXT the shell-resolvable name is found.
-        let found = find_executable_on_path(
-            Some(path_var.as_os_str()),
-            Some(OsStr::new(".EXE")),
-            &["tool"],
-        )
-        .expect("extension-aware lookup");
-        assert_eq!(
-            found
-                .file_name()
-                .and_then(OsStr::to_str)
-                .map(str::to_ascii_lowercase),
-            Some("tool.exe".to_string()),
-            "the PATHEXT match is the file that was written"
-        );
+        // With PATHEXT the shell-resolvable name is found. This is a Windows
+        // contract: case-insensitive matching of `.EXE` to `tool.exe` only
+        // exists there, so the probe stays off on case-sensitive filesystems.
+        #[cfg(windows)]
+        {
+            let found = find_executable_on_path(
+                Some(path_var.as_os_str()),
+                Some(OsStr::new(".EXE")),
+                &["tool"],
+            )
+            .expect("extension-aware lookup");
+            assert_eq!(
+                found
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .map(str::to_ascii_lowercase),
+                Some("tool.exe".to_string()),
+                "the PATHEXT match is the file that was written"
+            );
+        }
         // An empty PATH entry is skipped instead of probing the cwd.
         let empty = OsString::new();
         assert!(find_executable_on_path(

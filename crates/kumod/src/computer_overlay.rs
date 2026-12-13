@@ -35,16 +35,23 @@
 use std::time::Duration;
 
 /// Approval card: pure geometry, button hit-testing, countdown math.
+// The overlay only runs on Windows; on other targets these helpers are
+// still unit-tested but have no production caller.
+#[cfg_attr(not(windows), allow(dead_code))]
 mod approval;
 /// Narration bubble: pure visibility window and placement.
+#[cfg_attr(not(windows), allow(dead_code))]
 mod bubble;
 /// Pure orbit-light geometry + comet sprites (`perimeter_point`,
 /// lap timing, directional beam generation).
+#[cfg_attr(not(windows), allow(dead_code))]
 mod lights;
 /// Pure input-lock decision plus the Windows LL hooks.
+#[cfg_attr(not(windows), allow(dead_code))]
 mod lock;
 /// Per-pixel-alpha presentation helpers (GDI alpha fixup, sprite
 /// blit, text background modes).
+#[cfg_attr(not(windows), allow(dead_code))]
 mod sprite;
 
 /// Pill window size in logical pixels. Sized for the longer label
