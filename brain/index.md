@@ -70,7 +70,8 @@ Toplam 89 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 203 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 204 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-13** — [Subagent doğrulaması yalnız `cargo check` — ağır kapı tek zincire taşındı](log/2026-12-13-subagent-check-only-kapisi.md)
 - **2026-12-13** — [2026-12-13 — Harness Entegrasyon Araştırması (angelX / Nomos / Andorra Code)](log/2026-12-13-harness-entegrasyon-arastirmasi.md)
 - **2026-12-13** — [2026-12-13 — Computer Use: ikinci geri bildirim turu (pano metni, okuma bütçesi, tek Devr…](log/2026-12-13-computer-geri-bildirim-ikinci-tur.md)
 - **2026-12-13** — [2026-12-13 — Bot geri bildirim araçları (pano, compact, wait_for_window, list_screens, ca…](log/2026-12-13-bot-geri-bildirim-araclari.md)
@@ -85,7 +86,6 @@ Toplam 203 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-13** — [2026-12-13 — Canlı ekran overlay: orbit ışıkları, Devral hapı, sağ üst çıkış](log/2026-12-13-canli-ekran-overlay.md)
 - **2026-12-13** — [2026-12-13 — Büyük Dosya Auditi ve Bölme Standardı](log/2026-12-13-buyuk-dosya-auditi.md)
 - **2026-12-12** — [2026-12-12 — UI overhaul + beş denetçinin MAJOR/MINOR bulgularının düzeltmesi (toplu)](log/2026-12-12-ui-overhaul-ve-denetim-duzeltmeleri.md)
-- **2026-12-12** — [2026-12-12 — Sessiz hatalar düzeltme paketi + sağlayıcı birleştirmesi](log/2026-12-12-sessiz-hatalar-provider-duzeltmeleri.md)
 <!-- END GENERATED:log -->
 
 ---
