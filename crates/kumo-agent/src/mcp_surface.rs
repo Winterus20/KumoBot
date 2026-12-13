@@ -59,9 +59,9 @@ pub(crate) use kumo_proto::{
 };
 use kumo_proto::{
     computer_surface_is_on, forbidden_mcp_tool, is_computer_surface_server,
-    is_model_surface_tool_allowed, mcp_surface_claim_from_tool_name,
-    mcp_tool_segment_from_tool_name, ComputerConfig, ForbiddenMcpTool,
-    FORBIDDEN_TOOL_UNVERIFIABLE_NAME, MCP_NONASCII_SEGMENT_MARKER,
+    is_model_hidden_computer_tool, is_model_visible_computer_tool,
+    mcp_surface_claim_from_tool_name, mcp_tool_segment_from_tool_name, ComputerConfig,
+    ForbiddenMcpTool, FORBIDDEN_TOOL_UNVERIFIABLE_NAME, MCP_NONASCII_SEGMENT_MARKER,
 };
 
 /// Echo a hostile name into a rejection message as **one printable line**.
@@ -218,18 +218,34 @@ pub(crate) fn computer_surface_denial(
     }
     if let Some(server_id) = mcp_server_id_from_tool_name(tool_name) {
         if computer_surface_allowed(computer, server_id) {
-            // Faz C §1.7: a `computer-` driver server only ever shows the
-            // 37-tool model allowlist. `is_model_surface_tool_allowed`
-            // is the single proto source (prefix-guarded: `browser-`
-            // servers return `true` here and keep their B1-wire rules).
-            // Advertise and dispatch share this verdict because
-            // `mcp_tool_advertised` delegates to this fn.
+            // Faz C §1.7 + the model-visibility mask: a `computer-` driver
+            // server only ever shows the allowlisted tools the model may
+            // actually call. `is_model_visible_computer_tool` is the single
+            // proto verdict (prefix-guarded: `browser-` servers return
+            // `true` here and keep their B1-wire rules), and
+            // `mcp_tool_advertised` delegates to this fn — so advertise and
+            // dispatch share one verdict.
             if server_id.starts_with("computer-") {
                 if let Some(raw_tool) = mcp_tool_segment_from_tool_name(tool_name) {
-                    if !is_model_surface_tool_allowed(server_id, raw_tool) {
+                    // Withheld operating/diagnostic tools keep their driver
+                    // partition but lose the model surface: the reason is a
+                    // visibility decision, not a safety one, and the text
+                    // says so instead of pretending "unknown tool".
+                    if is_model_hidden_computer_tool(raw_tool) {
                         return Some(format!(
-                            "MCP tool '{tool}' on server '{server}' is not exposed for computer use: \
-                             tool '{tool}' is not in the computer tool allowlist \
+                            "MCP tool '{tool}' on server '{server}' is not exposed to the model \
+                             surface (withheld driver-internal operating/diagnostic tool: KumoBot's \
+                             middleware, UI and health probe still call it) \
+                             (tool name '{name}' rejected)",
+                            tool = single_line_echo(raw_tool),
+                            server = single_line_echo(server_id),
+                            name = single_line_echo(tool_name),
+                        ));
+                    }
+                    if !is_model_visible_computer_tool(server_id, raw_tool) {
+                        return Some(format!(
+                            "MCP tool '{tool}' on server '{server}' is not exposed to the model \
+                             surface: tool '{tool}' is not in the computer tool allowlist \
                              (tool name '{name}' rejected)",
                             tool = single_line_echo(raw_tool),
                             server = single_line_echo(server_id),
@@ -995,7 +1011,7 @@ mod tests {
             let denial = computer_surface_denial(&cfg, &fqn)
                 .unwrap_or_else(|| panic!("{fqn} must be denied"));
             assert!(
-                denial.contains("not exposed for computer use") || denial.contains("forbidden"),
+                denial.contains("not exposed to the model surface") || denial.contains("forbidden"),
                 "honest denial for {fqn}: {denial}"
             );
             assert!(!denial.contains('\n'), "one line: {denial}");
@@ -1010,5 +1026,47 @@ mod tests {
         let fqn = format_mcp_tool_name("computer-ccddeeff", "click");
         assert!(!advertised(&off, &fqn));
         assert!(!callable(&off, &fqn));
+    }
+
+    #[test]
+    fn advertise_and_dispatch_hide_the_withheld_operating_tools_together() {
+        // The model-visibility mask: 17 driver-internal tools stay in the
+        // driver partition but leave the model surface, and the two sides of
+        // the gate agree on every one of them (advertise delegates to the
+        // same verdict the dispatch gate renders).
+        let cfg = computer(ComputerMode::Computer, &["computer-ccddeeff"]);
+        for hidden in kumo_proto::MODEL_HIDDEN_COMPUTER_TOOLS {
+            let fqn = format_mcp_tool_name("computer-ccddeeff", hidden);
+            assert!(!advertised(&cfg, &fqn), "{fqn} must not be advertised");
+            assert!(!callable(&cfg, &fqn), "{fqn} must not be callable");
+            let denial = denial_of(&cfg, &fqn);
+            assert!(
+                denial.contains("not exposed to the model surface"),
+                "the refusal names the model surface: {denial}"
+            );
+            assert!(
+                denial.contains("withheld driver-internal"),
+                "the refusal names the reason (withheld, not unsafe): {denial}"
+            );
+            assert!(denial.contains(hidden), "the refusal names the tool: {denial}");
+            assert!(!denial.contains('\n'), "one line: {denial}");
+        }
+        // Exactly the 27 remaining names are shown and callable.
+        let visible = kumo_proto::model_visible_computer_tools();
+        assert_eq!(visible.len(), 27, "44 advertised names minus 17 withheld");
+        for name in visible {
+            let fqn = format_mcp_tool_name("computer-ccddeeff", name);
+            assert!(advertised(&cfg, &fqn), "{fqn} must be advertised");
+            assert!(callable(&cfg, &fqn), "{fqn} must be callable");
+        }
+        // Parameter variants follow the canonical verdict, so a re-spelling
+        // cannot buy visibility back.
+        let camel = format_mcp_tool_name("computer-ccddeeff", "getScreenSize");
+        assert!(!advertised(&cfg, &camel));
+        assert!(!callable(&cfg, &camel));
+        // The mask never reaches `browser-` or general servers.
+        let browser = format_mcp_tool_name("browser-ccddeeff", "get_screen_size");
+        assert!(advertised(&cfg, &browser), "{browser}");
+        assert!(callable(&cfg, &browser), "{browser}");
     }
 }

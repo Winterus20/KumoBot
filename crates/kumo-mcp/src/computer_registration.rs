@@ -74,7 +74,6 @@ use tokio::process::Command;
 use tracing::{debug, warn};
 
 use super::browser_registration::browser_id_suffix;
-use super::manager::format_mcp_tool_name;
 use super::McpManager;
 use crate::client::McpImageBlock;
 
@@ -1215,9 +1214,27 @@ pub(crate) async fn ensure_computer_clone_with_config(
     // the live direct shim. A handshake plus a tools/list is not proof the
     // runtime answers; an empty answer is not proof either. Any failure
     // removes the clone again — `Registered` must mean the shim answered.
-    let probe_fqn = format_mcp_tool_name(&server_id, "get_screen_size");
-    match mcp.call_tool(&probe_fqn, json!({})).await {
-        Ok(text) if !text.trim().is_empty() => {}
+    //
+    // The call goes through the **internal** (non-model) door: `get_screen_size`
+    // is withheld from the model surface
+    // (`kumo_proto::MODEL_HIDDEN_COMPUTER_TOOLS`), so the model gate would
+    // refuse it — but the probe is KumoBot's own diagnostic, and a driver that
+    // answers it is healthy whether or not the model may call it.
+    match mcp
+        .call_computer_internal_tool(&server_id, "get_screen_size", json!({}))
+        .await
+    {
+        Ok(output) if !output.is_error && !output.text.trim().is_empty() => {}
+        Ok(output) if output.is_error => {
+            let detail = format!(
+                "direct shim readiness probe get_screen_size failed: {}",
+                output.text.trim()
+            );
+            warn!(bot_id = %bot_id, server_id = %server_id, detail = %detail,
+                  "computer clone not registered");
+            mcp.remove_server(&server_id).await;
+            return ComputerCloneOutcome::NotReady { detail };
+        }
         Ok(_) => {
             let detail = "direct shim readiness probe get_screen_size returned empty".to_string();
             warn!(bot_id = %bot_id, server_id = %server_id, detail = %detail,
@@ -1518,6 +1535,7 @@ mod tests {
     use kumo_proto::{format_mcp_tool_name as proto_format, COMPUTER_TOOL_ALLOWLIST};
 
     use super::*;
+    use crate::manager::format_mcp_tool_name;
 
     const DRIVER_FIXTURE: &str = include_str!("../tests/fixtures/cua-driver-tools-0.73.7.txt");
 
@@ -2304,6 +2322,55 @@ if (process.env.KUMO_MOCK_DIE_AFTER_LIST === "1") {
     }
 
     #[tokio::test]
+    async fn readiness_probe_runs_on_the_internal_door_for_a_withheld_tool() {
+        // `get_screen_size` is withheld from the model surface, yet the clone
+        // still registers: the readiness probe goes through
+        // `McpManager::call_computer_internal_tool`, not the model gate. This
+        // is the regression lock — moving the probe back onto `call_tool` (or
+        // folding the probe tool back into the mask check) must turn this red.
+        let mcp = McpManager::with_timeout(Duration::from_secs(5));
+        let bot_id = "bot_hidden_probe";
+        let core =
+            "get_window_state,get_desktop_state,list_windows,click,type_text,get_screen_size";
+        let outcome =
+            ensure_computer_clone_with_config(&mcp, bot_id, fake_driver_config(bot_id, core)).await;
+        assert_eq!(
+            outcome,
+            ComputerCloneOutcome::Registered {
+                server_id: computer_server_id(bot_id)
+            },
+            "the withheld probe tool must not block registration"
+        );
+
+        // The same tool on the model path is refused — default-deny, one
+        // honest line naming the model surface.
+        let fqn = format_mcp_tool_name(&computer_server_id(bot_id), "get_screen_size");
+        let refused = mcp
+            .call_tool(&fqn, serde_json::json!({}))
+            .await
+            .expect_err("the model surface must not reach a withheld tool");
+        let text = refused.to_string();
+        assert!(
+            text.contains("not exposed to the model surface"),
+            "honest refusal: {text}"
+        );
+        assert!(!text.contains("called:"), "never reached the driver: {text}");
+        assert!(!text.contains('\n'), "one line: {text}");
+
+        // The internal door answers the identical raw tool.
+        let internal = mcp
+            .call_computer_internal_tool(
+                &computer_server_id(bot_id),
+                "get_screen_size",
+                serde_json::json!({}),
+            )
+            .await
+            .expect("the internal readiness door answers");
+        assert!(internal.text.contains("called:get_screen_size"), "{internal:?}");
+        mcp.shutdown_all().await;
+    }
+
+    #[tokio::test]
     async fn second_ensure_after_shim_death_does_not_skip_the_audit() {
         // V-C1 ORTA #1: a dead shim leaves an `Error` row behind. The
         // second ensure must not return `AlreadyRegistered` without
@@ -2505,11 +2572,11 @@ if (process.env.KUMO_MOCK_DIE_AFTER_LIST === "1") {
             "clone registers: {outcome:?}"
         );
 
-        let size_fqn = format_mcp_tool_name(&computer_server_id(bot_id), "get_screen_size");
         let size_text = mcp
-            .call_tool(&size_fqn, serde_json::json!({}))
+            .call_computer_internal_tool(&computer_server_id(bot_id), "get_screen_size", serde_json::json!({}))
             .await
-            .expect("get_screen_size through the shim");
+            .expect("get_screen_size through the shim (internal diagnostic door)")
+            .text;
         assert!(
             size_text.contains("1920") || size_text.contains("width"),
             "{size_text}"

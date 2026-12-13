@@ -57,8 +57,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use async_trait::async_trait;
 use kumo_proto::{
     computer_surface_forbidden_tool, is_computer_synthetic_read_tool, is_computer_synthetic_tool,
-    is_model_surface_tool_allowed, single_line_echo, McpServerConfig, COMPUTER_TOOL_ALLOWLIST,
-    MCP_NONASCII_SEGMENT_MARKER,
+    is_model_hidden_computer_tool, is_model_surface_tool_allowed, is_model_visible_computer_tool,
+    single_line_echo, McpServerConfig, COMPUTER_TOOL_ALLOWLIST, MCP_NONASCII_SEGMENT_MARKER,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -157,9 +157,10 @@ pub fn proxy_config_for_driver(
 /// `server_id`: the exact twin of the manager's last-line gate
 /// (`McpManager::computer_surface_gate`) — an unverifiable raw name
 /// (non-ASCII/control, or carrying the non-ASCII segment marker) is
-/// refused, a forbidden code-exec name is refused, and on a `computer-`
-/// server anything outside the model-surface allowlist is refused
-/// (default-deny).
+/// refused, a forbidden code-exec name is refused, a tool withheld from the
+/// model surface (`kumo_proto::MODEL_HIDDEN_COMPUTER_TOOLS`) is refused, and
+/// on a `computer-` server anything outside the model-visible allowlist is
+/// refused (default-deny).
 pub fn proxy_tool_allowed(server_id: &str, name: &str) -> bool {
     proxy_call_refusal(server_id, name).is_none()
 }
@@ -172,21 +173,32 @@ pub fn proxy_call_refusal(server_id: &str, name: &str) -> Option<String> {
         || name.contains(MCP_NONASCII_SEGMENT_MARKER)
     {
         return Some(format!(
-            "tool '{}' is not exposed through the KumoBot computer relay \
+            "tool '{}' is not exposed to the model surface through the KumoBot computer relay \
              (unverifiable tool name)",
             single_line_echo(name)
         ));
     }
     if let Some(reason) = computer_surface_forbidden_tool(name) {
         return Some(format!(
-            "tool '{}' is not exposed through the KumoBot computer relay: {}",
+            "tool '{}' is not exposed to the model surface through the KumoBot computer relay: {}",
             single_line_echo(name),
             reason
         ));
     }
-    if !is_model_surface_tool_allowed(server_id, name) {
+    // The visibility mask (driver-internal operating/diagnostic tools): the
+    // driver still serves them and KumoBot's own diagnostics still call them,
+    // but the model surface does not. Refused before the takeover-holder gate
+    // so a hidden name never even parks the relay.
+    if server_id.starts_with("computer-") && is_model_hidden_computer_tool(name) {
         return Some(format!(
-            "tool '{}' is not exposed through the KumoBot computer relay \
+            "tool '{}' is not exposed to the model surface through the KumoBot computer relay \
+             (withheld driver-internal operating/diagnostic tool)",
+            single_line_echo(name)
+        ));
+    }
+    if !is_model_visible_computer_tool(server_id, name) {
+        return Some(format!(
+            "tool '{}' is not exposed to the model surface through the KumoBot computer relay \
              (not in the computer tool allowlist)",
             single_line_echo(name)
         ));
@@ -568,6 +580,9 @@ pub fn proxy_is_mutation_tool(server_id: &str, name: &str) -> bool {
     if !server_id.starts_with("computer-") {
         return false;
     }
+    // Partition membership, deliberately *not* the model-visibility mask: a
+    // withheld tool is still an acting tool for holder purposes, and the mask
+    // is a selection decision (its call is refused before this gate anyway).
     if !is_model_surface_tool_allowed(server_id, name) {
         return false;
     }
@@ -1226,6 +1241,7 @@ mod tests {
             "result": {
                 "tools": [
                     { "name": "click", "description": "click", "inputSchema": { "type": "object" } },
+                    { "name": "list_windows", "inputSchema": { "type": "object" } },
                     { "name": "get_screen_size", "inputSchema": { "type": "object" } },
                     { "name": "run_script", "description": "code exec", "inputSchema": { "type": "object" } },
                     { "name": "evaluate_script", "inputSchema": { "type": "object" } },
@@ -1246,7 +1262,9 @@ mod tests {
             .iter()
             .filter_map(|tool| tool.get("name").and_then(|n| n.as_str()))
             .collect();
-        assert_eq!(names, vec!["click", "get_screen_size"]);
+        // `get_screen_size` is a withheld operating tool: the driver still
+        // advertises it, the relay drops it from the model surface.
+        assert_eq!(names, vec!["click", "list_windows"]);
         // Kept entries are verbatim (description/schema untouched).
         assert_eq!(filtered["result"]["tools"][0]["description"], "click");
     }
@@ -1381,11 +1399,39 @@ mod tests {
         assert!(proxy_call_refusal(&id, "click_nonascii").is_some());
         assert!(proxy_call_refusal(&id, "click\u{0435}").is_some());
         assert!(proxy_call_refusal(&id, "click\r").is_some());
-        // Allowlisted ordinary tools pass.
-        for allowed in ["click", "get_screen_size", "type_text", "list_windows"] {
+        // Withheld operating/diagnostic tools: refused for visibility, with
+        // the reason named — the driver still serves them to KumoBot's own
+        // middleware and health probe.
+        for hidden in kumo_proto::MODEL_HIDDEN_COMPUTER_TOOLS {
+            let refusal = proxy_call_refusal(&id, hidden)
+                .unwrap_or_else(|| panic!("{hidden} must be refused"));
+            assert!(
+                refusal.contains("not exposed to the model surface"),
+                "{refusal}"
+            );
+            assert!(refusal.contains("withheld"), "{refusal}");
+            assert!(refusal.contains(hidden), "{refusal}");
+            assert!(!refusal.contains('\n'), "one line: {refusal}");
+            assert!(!proxy_tool_allowed(&id, hidden));
+        }
+        // Allowlisted, model-visible ordinary tools pass.
+        for allowed in [
+            "click",
+            "get_window_state",
+            "type_text",
+            "list_windows",
+            "batch_actions",
+            "list_screens",
+        ] {
             assert_eq!(proxy_call_refusal(&id, allowed), None, "{allowed}");
             assert!(proxy_tool_allowed(&id, allowed));
         }
+        // The mask never touches `browser-` or general servers.
+        assert_eq!(
+            proxy_call_refusal("browser-x", "get_screen_size"),
+            None,
+            "the browser surface keeps its own tools"
+        );
     }
 
     #[tokio::test]
@@ -1714,11 +1760,11 @@ mod tests {
             .with_takeover_flag_source(home.clone(), HOLDER_BOT)
             .with_takeover_park_timeout(Duration::from_millis(50));
 
-        // Mutation, bring_to_front, and read while the user holds: all refused, driver never started.
+        // Mutation, bring_to_front, and reads while the user holds: all refused, driver never started.
         for tool in [
             "click",
             "bring_to_front",
-            "get_screen_size",
+            "list_windows",
             "get_window_state",
         ] {
             let refused = handler.handle(&call_params(tool)).await.expect("answers");
@@ -1742,11 +1788,24 @@ mod tests {
             .with_takeover_flag_source(home.clone(), HOLDER_BOT)
             .with_takeover_park_timeout(Duration::from_secs(2));
         let after_clear = unpark_handler
-            .handle(&call_params("get_screen_size"))
+            .handle(&call_params("list_windows"))
             .await
             .expect("answers");
         let text = result_text(&after_clear);
         assert!(text.contains("computer driver unavailable"), "{text}");
+
+        // A withheld diagnostic tool is refused *before* the holder gate: it
+        // never parks on a takeover, because the model surface cannot see it.
+        let mut hidden_handler = ComputerProxyHandler::new(server_id(), None)
+            .with_takeover_flag_source(home.clone(), HOLDER_BOT);
+        let refusal = hidden_handler
+            .handle(&call_params("get_screen_size"))
+            .await
+            .expect("answers");
+        assert_eq!(refusal["result"]["isError"], true);
+        let text = result_text(&refusal);
+        assert!(text.contains("not exposed to the model surface"), "{text}");
+        assert!(!hidden_handler.driver_started(), "{text}");
 
         let _ = std::fs::remove_dir_all(&home);
     }

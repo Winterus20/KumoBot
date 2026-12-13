@@ -4,9 +4,9 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use kumo_proto::{
-    computer_surface_allowed, computer_surface_forbidden_tool, is_model_surface_tool_allowed,
-    ComputerConfig, McpServerConfig, McpServerStatus, McpServerSummary, McpToolInfo,
-    MCP_NONASCII_SEGMENT_MARKER,
+    computer_surface_allowed, computer_surface_forbidden_tool, is_model_hidden_computer_tool,
+    is_model_visible_computer_tool, ComputerConfig, McpServerConfig, McpServerStatus,
+    McpServerSummary, McpToolInfo, MCP_NONASCII_SEGMENT_MARKER,
 };
 use serde_json::Value;
 use tokio::sync::RwLock;
@@ -524,9 +524,10 @@ impl McpManager {
     ///
     /// - On a computer-surface server (`browser-`/`computer-`), a forbidden
     ///   code-exec name or an unverifiable (non-ASCII/control) name is refused.
-    /// - On a `computer-` server, anything outside the model-surface
-    ///   allowlist is refused (default-deny; `browser-` servers are not
-    ///   squeezed through the driver allowlist).
+    /// - On a `computer-` server, anything outside the model-visible surface
+    ///   ([`is_model_visible_computer_tool`]: allowlist minus the withheld
+    ///   operating/diagnostic mask) is refused (default-deny; `browser-`
+    ///   servers are not squeezed through the driver allowlist).
     ///
     /// The unverifiable check runs on BOTH strings it can legitimately
     /// appear in (F1): the raw server-side name carries the non-ASCII or
@@ -540,30 +541,55 @@ impl McpManager {
         if !is_computer_surface_server(server_id) {
             return Ok(());
         }
-        let refused = |message: String| McpError::ToolExecution {
-            server_id: server_id.to_string(),
-            tool_name: raw_name.to_string(),
-            message,
-        };
+        if let Some(message) = Self::computer_safety_refusal(raw_name, tool_fqn) {
+            return Err(McpError::ToolExecution {
+                server_id: server_id.to_string(),
+                tool_name: raw_name.to_string(),
+                message,
+            });
+        }
+        if server_id.starts_with("computer-") && is_model_hidden_computer_tool(raw_name) {
+            return Err(McpError::ToolExecution {
+                server_id: server_id.to_string(),
+                tool_name: raw_name.to_string(),
+                message: format!(
+                    "tool '{raw_name}' is not exposed to the model surface \
+                     (withheld driver-internal operating/diagnostic tool)"
+                ),
+            });
+        }
+        if !is_model_visible_computer_tool(server_id, raw_name) {
+            return Err(McpError::ToolExecution {
+                server_id: server_id.to_string(),
+                tool_name: raw_name.to_string(),
+                message: format!("tool '{raw_name}' is not exposed to the model surface"),
+            });
+        }
+        Ok(())
+    }
+
+    /// The safety half of the surface gate — unverifiable name, forbidden
+    /// code-exec class — shared by the model gate above and the internal
+    /// (non-model) door below.
+    ///
+    /// Visibility is deliberately **not** part of it: withholding a tool from
+    /// the model is a selection decision, while these two classes are
+    /// unsafe to run at all.
+    fn computer_safety_refusal(raw_name: &str, tool_fqn: &str) -> Option<String> {
         if raw_name.chars().any(|c| !c.is_ascii() || c.is_control())
             || tool_fqn.contains(MCP_NONASCII_SEGMENT_MARKER)
         {
-            return Err(refused(format!(
-                "tool '{raw_name}' is not exposed for computer use \
+            return Some(format!(
+                "tool '{raw_name}' is not exposed to the model surface \
                  (unverifiable non-ASCII tool name)"
-            )));
+            ));
         }
         if let Some(reason) = computer_surface_forbidden_tool(raw_name) {
-            return Err(refused(format!(
-                "tool '{raw_name}' is not exposed for computer use: {reason}"
-            )));
+            return Some(format!(
+                "tool '{raw_name}' is not exposed to the model surface: {reason}"
+            ));
         }
-        if !is_model_surface_tool_allowed(server_id, raw_name) {
-            return Err(refused(format!(
-                "tool '{raw_name}' is not exposed for computer use"
-            )));
-        }
-        Ok(())
+        None
     }
 
     /// Direct raw driver call for passive UI frame capture (`capture_frame`).
@@ -608,6 +634,98 @@ impl McpManager {
                     tool_name = %tool_name,
                     error = %err,
                     "MCP server failed during passive frame capture; isolating server"
+                );
+                let _ = self.mark_server_error(server_id, err.to_string()).await;
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Internal (non-model) driver call for KumoBot's own diagnostics — the
+    /// registration readiness probe in particular
+    /// (`computer_registration::ensure_computer_clone_with_config`).
+    ///
+    /// Why a separate door exists: the probe is a `get_screen_size` call, and
+    /// that tool is withheld from the model surface
+    /// ([`kumo_proto::MODEL_HIDDEN_COMPUTER_TOOLS`]). The model gate
+    /// ([`Self::computer_surface_gate`]) therefore refuses it by design, while
+    /// the probe must keep proving that the driver answers — a healthy driver
+    /// is not less healthy for losing a model-facing tool.
+    ///
+    /// The door is deliberately narrow:
+    ///
+    /// - `computer-` servers only: no `browser-` or general server is reachable
+    ///   through it, so it can never become a general gate bypass;
+    /// - the safety floor ([`Self::computer_safety_refusal`]) still runs — a
+    ///   forbidden code-exec class name or an unverifiable (non-ASCII/control)
+    ///   name is refused exactly as on the model path;
+    /// - the tool index is not consulted and the name is not advertised, so the
+    ///   model cannot spell its way here (a call arrives as an exposed name,
+    ///   and this function takes a raw driver name plus a server id);
+    /// - the computer middleware is bypassed, like [`Self::call_computer_frame_raw`]:
+    ///   a diagnostic read must not mutate agent snapshots, revisions or the
+    ///   pending-approval state.
+    ///
+    /// Transport and process failures isolate the server exactly like the
+    /// model path; a tool-level `isError` result comes back as `Ok` output with
+    /// `is_error` set, so the caller can tell "driver answered with an error"
+    /// from "driver never answered".
+    pub async fn call_computer_internal_tool(
+        &self,
+        server_id: &str,
+        tool_name: &str,
+        args: Value,
+    ) -> McpResult<crate::client::McpCallOutput> {
+        if !server_id.starts_with("computer-") {
+            return Err(McpError::ToolExecution {
+                server_id: server_id.to_string(),
+                tool_name: tool_name.to_string(),
+                message: format!(
+                    "internal computer diagnostics are only available on a `computer-` server \
+                     (got '{server_id}')"
+                ),
+            });
+        }
+        let fqn = format_mcp_tool_name(server_id, tool_name);
+        if let Some(message) = Self::computer_safety_refusal(tool_name, &fqn) {
+            return Err(McpError::ToolExecution {
+                server_id: server_id.to_string(),
+                tool_name: tool_name.to_string(),
+                message,
+            });
+        }
+        let client = {
+            let reg = self.inner.read().await;
+            let server = reg
+                .servers
+                .get(server_id)
+                .ok_or_else(|| McpError::ServerNotFound(server_id.to_string()))?;
+            if server.status != McpServerStatus::Connected {
+                return Err(McpError::ServerUnavailable {
+                    server_id: server_id.to_string(),
+                    status: server.status,
+                });
+            }
+            server
+                .scope
+                .as_ref()
+                .map(|s| s.client().clone())
+                .ok_or_else(|| McpError::ServerUnavailable {
+                    server_id: server_id.to_string(),
+                    status: server.status,
+                })?
+        };
+        match client.call_tool(tool_name, args).await {
+            Ok(output) => Ok(output),
+            Err(
+                err @ (McpError::ProcessExited { .. } | McpError::Timeout { .. } | McpError::Io(_)),
+            ) => {
+                warn!(
+                    server_id = %server_id,
+                    tool_name = %tool_name,
+                    error = %err,
+                    "MCP server failed during an internal computer diagnostic; isolating server"
                 );
                 let _ = self.mark_server_error(server_id, err.to_string()).await;
                 Err(err)
@@ -1133,6 +1251,37 @@ rl.on("line", (line) => {
         node_mock_with(id, IMAGE_MOCK_JS)
     }
 
+    /// Driver stub that advertises the withheld diagnostic tools exactly like
+    /// the real pinned shim does (the driver's 63-tool surface is unchanged by
+    /// the model-visibility mask), so the manager's routing index really holds
+    /// `get_screen_size` and the gate — not the index — is what refuses it.
+    const HIDDEN_TOOLS_MOCK_JS: &str = r#"
+const readline = require("readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  const reply = (id, result) =>
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
+  if (msg.method === "initialize") {
+    reply(msg.id, { protocolVersion: "2024-11-05", capabilities: { tools: {} },
+      serverInfo: { name: "hidden-mock", version: "0.73.7" } });
+  } else if (msg.method === "tools/list") {
+    reply(msg.id, { tools: [
+      { name: "get_window_state", description: "Walk", inputSchema: { type: "object" } },
+      { name: "click", description: "ok", inputSchema: { type: "object" } },
+      { name: "get_screen_size", description: "size", inputSchema: { type: "object" } },
+      { name: "health_report", description: "health", inputSchema: { type: "object" } },
+      { name: "start_session", description: "session", inputSchema: { type: "object" } },
+    ] });
+  } else if (msg.method === "tools/call") {
+    reply(msg.id, { content: [{ type: "text", text: "called:" + msg.params.name }],
+      isError: false });
+  }
+});
+"#;
+
     fn node_mock_with(id: &str, script: &str) -> McpServerConfig {
         McpServerConfig {
             id: id.into(),
@@ -1222,6 +1371,105 @@ rl.on("line", (line) => {
             .await
             .expect("allowlisted click passes the gate");
         assert_eq!(clicked, "clicked");
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn withheld_diagnostic_tools_are_model_denied_but_answered_internally() {
+        // The mask is a visibility decision, not a safety one: the driver still
+        // advertises `get_screen_size`, the routing index still holds it, and
+        // only the model gate refuses it. The registration readiness probe
+        // reaches the same tool through the internal door.
+        let manager = McpManager::with_timeout(std::time::Duration::from_secs(5));
+        manager
+            .add_or_update_server(node_mock_with("computer-ccddeeff", HIDDEN_TOOLS_MOCK_JS))
+            .await;
+
+        let fqn = format_mcp_tool_name("computer-ccddeeff", "get_screen_size");
+        let refused = manager
+            .call_tool(&fqn, serde_json::json!({}))
+            .await
+            .expect_err("the model path must refuse a withheld diagnostic tool");
+        let text = refused.to_string();
+        assert!(
+            text.contains("not exposed to the model surface"),
+            "the refusal names the model surface: {text}"
+        );
+        assert!(text.contains("withheld"), "the refusal names the cause: {text}");
+        assert!(
+            !text.contains("called:"),
+            "the refusal happens before the driver is called: {text}"
+        );
+
+        // Every name of the mask is refused the same way on the model path.
+        for hidden in kumo_proto::MODEL_HIDDEN_COMPUTER_TOOLS {
+            if !["get_screen_size", "health_report", "start_session"].contains(hidden) {
+                continue;
+            }
+            let fqn = format_mcp_tool_name("computer-ccddeeff", hidden);
+            let refused = manager
+                .call_tool(&fqn, serde_json::json!({}))
+                .await
+                .expect_err("withheld tool must be refused");
+            assert!(refused.to_string().contains("withheld"), "{refused}");
+        }
+
+        // The internal door answers the withheld tool: this is the readiness
+        // probe's path, and it is not the model's.
+        let output = manager
+            .call_computer_internal_tool("computer-ccddeeff", "get_screen_size", serde_json::json!({}))
+            .await
+            .expect("the internal diagnostic path answers");
+        assert_eq!(output.text.trim(), "called:get_screen_size");
+        assert!(!output.is_error);
+
+        // A model-visible tool keeps working on the model path (no regression
+        // from the mask).
+        let clicked = manager
+            .call_tool("mcp__computer-ccddeeff__click", serde_json::json!({}))
+            .await
+            .expect("allowlisted click passes the gate");
+        assert!(clicked.contains("called:click"), "{clicked}");
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn internal_door_is_computer_only_and_keeps_the_safety_floor() {
+        // The internal gate exists so diagnostics survive the mask — it must
+        // never become a general bypass: no other server family, no forbidden
+        // code-exec class, no unverifiable name.
+        let manager = McpManager::with_timeout(std::time::Duration::from_secs(5));
+        for server in ["alpha", "browser-ccddeeff", "github"] {
+            let err = manager
+                .call_computer_internal_tool(server, "echo", serde_json::json!({}))
+                .await
+                .expect_err("only computer- servers open the internal door");
+            assert!(
+                err.to_string().contains("only available on a `computer-` server"),
+                "{err}"
+            );
+        }
+        manager
+            .add_or_update_server(node_mock_with("computer-ccddeeff", HIDDEN_TOOLS_MOCK_JS))
+            .await;
+        // The safety floor still refuses the code-exec class on this door.
+        let err = manager
+            .call_computer_internal_tool("computer-ccddeeff", "run_script", serde_json::json!({}))
+            .await
+            .expect_err("run_script is refused even internally");
+        assert!(err.to_string().contains("code-execution"), "{err}");
+        // Unverifiable (non-ASCII) names are refused on this door too.
+        let err = manager
+            .call_computer_internal_tool("computer-ccddeeff", "clïck", serde_json::json!({}))
+            .await
+            .expect_err("an unverifiable name is refused even internally");
+        assert!(err.to_string().contains("unverifiable"), "{err}");
+        // A server that is not connected is unavailable, never silent.
+        let err = manager
+            .call_computer_internal_tool("computer-ffffffff", "get_screen_size", serde_json::json!({}))
+            .await
+            .expect_err("an unknown server is reported");
+        assert!(err.to_string().contains("not found") || err.to_string().contains("unavailable"), "{err}");
         manager.shutdown_all().await;
     }
 
