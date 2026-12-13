@@ -461,3 +461,52 @@ pub async fn kill_shell_job(pid: i64, grace: Duration) -> Result<(), String> {
         ))
     }
 }
+
+#[cfg(test)]
+mod background_airlock_tests {
+    use super::*;
+    use serde_json::json;
+
+    /// The detached path (`on_timeout="background"`) never touches
+    /// `exec_shell_exec_capped`, so its airlock needs its own proof: the call
+    /// must fail before any job artifact — log, sentinel, generated script —
+    /// reaches the workspace.
+    #[tokio::test]
+    async fn background_shell_refuses_a_credential_path_before_writing_artifacts() {
+        let root = std::env::temp_dir().join(format!("kumo_job_airlock_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let job_id = "sh-airlock";
+        let (log_path, sentinel_path) = job_paths(&root, job_id);
+
+        let err = match spawn_background_shell(
+            &root,
+            &json!({ "command": "cat ~/.ssh/id_rsa" }),
+            job_id,
+            &log_path,
+            &sentinel_path,
+        )
+        .await
+        {
+            Ok(_) => panic!("the background path must apply the same airlock"),
+            Err(err) => err,
+        };
+
+        assert!(err.contains(".ssh"), "the path must be named: {err}");
+        assert!(
+            !err.contains("id_rsa"),
+            "the refusal must not echo the command: {err}"
+        );
+        assert!(!log_path.exists(), "no job log for a refused command");
+        assert!(!sentinel_path.exists(), "no job sentinel for a refused command");
+        assert!(
+            !root.join("artifacts").exists(),
+            "the job directory must not be created for a refused command"
+        );
+
+        // The same entry point still accepts an ordinary command, so the check
+        // rejects the path and not the tool.
+        check_secret_paths("echo hello").expect("an ordinary command must pass");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
