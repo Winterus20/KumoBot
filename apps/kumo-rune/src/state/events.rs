@@ -751,6 +751,7 @@ impl AppState {
             ClientEvent::ComputerSessionFailed {
                 bot_id,
                 message,
+                status,
                 op,
             } => {
                 self.computer_loading.remove(&bot_id);
@@ -762,7 +763,13 @@ impl AppState {
                 if op == ComputerSessionOp::Takeover {
                     self.computer_pending_takeover.remove(&bot_id);
                 }
-                self.computer_action_error.insert(bot_id, message);
+                // Raw server tokens ("driver unavailable:
+                // missing_binary") land as their Turkish line, so the
+                // error row and the NoDriver DTO reason never disagree
+                // in language. The next landed snapshot clears the
+                // line again (apply_computer_session).
+                let line = crate::computer_labels::computer_action_error_label(&message, status);
+                self.computer_action_error.insert(bot_id, line);
             }
             ClientEvent::ComputerFrameLoaded {
                 bot_id,

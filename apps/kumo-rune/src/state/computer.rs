@@ -107,32 +107,46 @@ impl AppState {
             .map(|f| f.age_ms)
     }
 
+    /// The last 204 frame reason (raw server token) for `bot_id`, when
+    /// the newest frame answer carried one. The card maps it to
+    /// Turkish beside the Waiting line, so an endless wait says why.
+    pub fn computer_driver_reason(&self, bot_id: &str) -> Option<&str> {
+        self.computer_driver_reason.get(bot_id).map(String::as_str)
+    }
+
     /// Lands one session snapshot (envelope or HTTP response): clears
     /// the in-flight markers for that bot and drops the decoded frame
     /// when the new state owns no frame area, so a Disconnected or
     /// Stopped transition can never leave a stale picture on screen.
     ///
-    /// The pending-takeover marker and the last action error clear only
-    /// when the holder actually changed: a periodic GET snapshot that
-    /// still names the pre-takeover holder cannot prove the flight
-    /// landed, and clearing on it would flicker the toggle back on
-    /// mid-flight (a second press sending a second Take). A failed
-    /// takeover POST clears the marker through the failure arm instead.
+    /// A landed snapshot is a successful server answer, so the last
+    /// action error clears with it — a stale error must never outlive
+    /// the state it described (this is also what retires the English
+    /// fail-start line once the DTO's Turkish reason has landed).
+    ///
+    /// The pending-takeover marker clears only when the snapshot proves
+    /// the flight moved: holder OR state changed (a start/stop landing
+    /// also settles it). A periodic GET that still names the same
+    /// holder in the same state cannot prove the flight landed, and
+    /// clearing on it would flicker the toggle back on mid-flight (a
+    /// second press sending a second Take). A failed takeover POST
+    /// clears the marker through the failure arm instead.
     pub fn apply_computer_session(&mut self, session: ComputerSessionDto) {
         let bot_id = session.bot_id.clone();
         self.computer_loading.remove(&bot_id);
-        let holder_changed = self
+        self.computer_action_error.remove(&bot_id);
+        let flight_settled = self
             .computer_sessions
             .get(&bot_id)
-            .is_some_and(|prev| prev.holder != session.holder);
-        if holder_changed {
+            .is_some_and(|prev| prev.holder != session.holder || prev.state != session.state);
+        if flight_settled {
             self.computer_pending_takeover.remove(&bot_id);
-            self.computer_action_error.remove(&bot_id);
         }
         if !crate::computer_labels::session_shows_frame(session.state) {
             self.computer_frames.remove(&bot_id);
             self.computer_frame_meta.remove(&bot_id);
             self.computer_frame_in_flight.remove(&bot_id);
+            self.computer_driver_reason.remove(&bot_id);
         }
         self.computer_sessions.insert(bot_id, session);
     }
@@ -154,7 +168,11 @@ impl AppState {
     /// frame's error bookkeeping here keeps the restart honest — the
     /// fresh session re-earns its own frame failures.
     pub fn start_computer_session(&mut self, bot_id: &str) {
-        self.computer_loading.insert(bot_id.to_string());
+        // Insert-guard (single-flight, the load pattern): a second
+        // press while a start is already in flight sends nothing.
+        if !self.computer_loading.insert(bot_id.to_string()) {
+            return;
+        }
         self.computer_action_error.remove(bot_id);
         self.computer_frame_errors.remove(bot_id);
         self.computer_frame_poll_stopped.remove(bot_id);
@@ -200,7 +218,11 @@ impl AppState {
         if !self.computer_session_stoppable(bot_id) {
             return;
         }
-        self.computer_loading.insert(bot_id.to_string());
+        // Insert-guard (single-flight, the load/start pattern): a
+        // second press while a stop is already in flight sends nothing.
+        if !self.computer_loading.insert(bot_id.to_string()) {
+            return;
+        }
         self.send_command(UiCommand::StopComputerSession {
             bot_id: bot_id.to_string(),
             request: ComputerStopRequest { reason: None },
@@ -249,9 +271,22 @@ impl AppState {
         width: u32,
         height: u32,
         bytes: Vec<u8>,
-        _driver_reason: Option<String>,
+        driver_reason: Option<String>,
     ) {
         self.computer_frame_in_flight.remove(&bot_id);
+        // The newest frame answer owns the 204 reason: a 204 stores
+        // its token for the Waiting row; any later answer without one
+        // (200/cache hit) clears it, so a stale reason never outlives
+        // the picture it was waiting for.
+        match driver_reason {
+            Some(reason) if !reason.trim().is_empty() => {
+                self.computer_driver_reason
+                    .insert(bot_id.clone(), reason.trim().to_string());
+            }
+            _ => {
+                self.computer_driver_reason.remove(&bot_id);
+            }
+        }
         if bytes.is_empty() {
             // 204: no new picture, but a successful answer — the
             // consecutive counter resets. The known picture's age
@@ -669,6 +704,7 @@ mod tests {
         s.apply_client_event(ClientEvent::ComputerSessionFailed {
             bot_id: "bot-1".to_string(),
             message: "get failed".to_string(),
+            status: None,
             op: ComputerSessionOp::Load,
         });
         assert!(
@@ -686,6 +722,7 @@ mod tests {
         s.apply_client_event(ClientEvent::ComputerSessionFailed {
             bot_id: "bot-1".to_string(),
             message: "take failed".to_string(),
+            status: None,
             op: ComputerSessionOp::Takeover,
         });
         assert!(
@@ -772,6 +809,92 @@ mod tests {
         let (_, takeovers) = count_commands(&mut rx);
         assert_eq!(takeovers, 0, "an unwired press sends no takeover");
         assert_eq!(computer_labels::CONTROL_UNWIRED_LINE, "Kontrol bağlı değil");
+    }
+
+    #[test]
+    fn a_landed_snapshot_clears_the_stale_action_error() {
+        // A successful DTO proves the current state; the previous
+        // failure must not keep describing it.
+        let mut s = app_with(dto("bot-1", "bot_driving", "bot"));
+        s.computer_action_error
+            .insert("bot-1".to_string(), "bayat hata".to_string());
+        s.apply_computer_session(dto("bot-1", "bot_driving", "bot"));
+        assert!(
+            s.computer_action_error.is_empty(),
+            "the landed snapshot clears the stale error"
+        );
+    }
+
+    #[test]
+    fn pending_takeover_clears_when_the_state_settles() {
+        let mut s = app_with(dto("bot-1", "bot_driving", "bot"));
+        s.toggle_computer_takeover("bot-1");
+        assert_eq!(
+            s.computer_pending_takeover.get("bot-1"),
+            Some(&ComputerTakeoverAction::Take)
+        );
+        // Same holder, settled state (e.g. a stop landing): the
+        // flight's premise is gone, so the marker clears with it.
+        s.apply_computer_session(dto("bot-1", "ready", "bot"));
+        assert!(
+            s.computer_pending_takeover.is_empty(),
+            "a state change settles the pending takeover"
+        );
+    }
+
+    #[test]
+    fn a_second_start_while_loading_sends_no_second_start() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut s = app_with(dto("bot-1", "off", "bot"));
+        s.cmd_tx = Some(tx);
+        s.start_computer_session("bot-1");
+        s.start_computer_session("bot-1");
+        let mut starts = 0;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, UiCommand::StartComputerSession { .. }) {
+                starts += 1;
+            }
+        }
+        assert_eq!(starts, 1, "insert-guard: exactly one start in flight");
+    }
+
+    #[test]
+    fn the_last_204_reason_is_kept_until_a_fresh_answer() {
+        let mut s = app_with(dto("bot-1", "bot_driving", "bot"));
+        s.apply_computer_frame_loaded(
+            "bot-1".to_string(),
+            3,
+            500,
+            960,
+            540,
+            Vec::new(),
+            Some("no bound window".to_string()),
+        );
+        assert_eq!(s.computer_driver_reason("bot-1"), Some("no bound window"));
+        assert_eq!(
+            computer_labels::frame_reason_label(s.computer_driver_reason("bot-1").unwrap()),
+            "Bağlı pencere yok",
+            "the Waiting row shows the reason in Turkish"
+        );
+        // A fresh non-204 answer supersedes the reason.
+        s.apply_computer_frame_loaded("bot-1".to_string(), 4, 120, 960, 540, vec![1, 2, 3], None);
+        assert_eq!(s.computer_driver_reason("bot-1"), None);
+    }
+
+    #[test]
+    fn a_409_driver_token_lands_as_one_turkish_error_line() {
+        let mut s = app_with(dto("bot-1", "off", "bot"));
+        s.apply_client_event(ClientEvent::ComputerSessionFailed {
+            bot_id: "bot-1".to_string(),
+            message: "driver unavailable: missing_binary".to_string(),
+            status: Some(409),
+            op: ComputerSessionOp::Start,
+        });
+        assert_eq!(
+            s.computer_action_error.get("bot-1").map(String::as_str),
+            Some("Sürücü bulunamadı"),
+            "no raw English token beside the Turkish DTO reason"
+        );
     }
 
     #[test]

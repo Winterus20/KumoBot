@@ -3,8 +3,8 @@
 
 use super::{AgentError, AgentLoop, AgentResult, TurnContext};
 use kumo_proto::{
-    is_computer_surface_server, mcp_server_id_from_tool_name, ApprovalKind, ApprovalStatus,
-    BrowserProfileKind, ComputerPermissionLevel, EventKind,
+    is_computer_surface_server, mask_approval_payload_value, mcp_server_id_from_tool_name,
+    ApprovalKind, ApprovalStatus, BrowserProfileKind, ComputerPermissionLevel, EventKind,
 };
 use kumo_security::{pattern_matches, policy_candidate, ToolPolicyIdentity};
 use tokio::sync::broadcast;
@@ -52,57 +52,20 @@ pub(crate) fn computer_action_gate(
     }
 }
 
-/// Argument keys whose values are model-typed free text (what would be
-/// typed into a field, submitted as an input, or entered as a secret).
-/// Matched case-insensitively, at any nesting depth of the arguments.
-const COMPUTER_PAYLOAD_MASKED_KEYS: &[&str] = &["text", "value", "input", "password"];
-
-/// F2 (SEC-FINAL): the mask replacing one sensitive value in the
-/// persisted `ComputerAction` approval payload. The key and the value's
-/// character length stay visible (the approval card still shows what
-/// kind of action is being asked about); the value itself never does.
-fn masked_computer_payload_value(value: &serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::String(text) => {
-            serde_json::Value::String(format!("••• (masked length={})", text.chars().count()))
-        }
-        _ => serde_json::Value::String("••• (masked)".to_string()),
-    }
-}
-
-/// Returns `args` with every [`COMPUTER_PAYLOAD_MASKED_KEYS`] value
-/// masked, recursively through nested objects and arrays.
+/// The persisted `ComputerAction` payload copy with every sensitive
+/// argument value masked, recursively through nested objects and arrays.
 ///
 /// The approval row is durable and broadcast to clients, and it is
 /// written BEFORE the computer gate's form rule runs — so without this
 /// mask, a value the form gate would refuse anyway (e.g. a password
 /// typed into a sensitive field) is still stored verbatim from the
 /// model's arguments. Only the payload copy is masked; the caller
-/// keeps the original arguments for dispatch.
+/// keeps the original arguments for dispatch. The mask itself and its
+/// key sets are the shared `kumo-proto` SEC-MASK rule
+/// ([`mask_approval_payload_value`]); this wrapper keeps the native
+/// call-site name.
 fn mask_computer_action_arguments(args: &serde_json::Value) -> serde_json::Value {
-    match args {
-        serde_json::Value::Object(map) => serde_json::Value::Object(
-            map.iter()
-                .map(|(key, value)| {
-                    let masked = COMPUTER_PAYLOAD_MASKED_KEYS
-                        .iter()
-                        .any(|sensitive| key.eq_ignore_ascii_case(sensitive));
-                    (
-                        key.clone(),
-                        if masked {
-                            masked_computer_payload_value(value)
-                        } else {
-                            mask_computer_action_arguments(value)
-                        },
-                    )
-                })
-                .collect(),
-        ),
-        serde_json::Value::Array(items) => {
-            serde_json::Value::Array(items.iter().map(mask_computer_action_arguments).collect())
-        }
-        other => other.clone(),
-    }
+    mask_approval_payload_value(args)
 }
 
 impl AgentLoop {
@@ -595,6 +558,8 @@ mod tests {
             "Password": "parola-gizli-789",
             "nested": { "text": "nested-secret", "label": "keep-me" },
             "steps": [{ "value": "array-secret" }],
+            "secret": "shared-mask-secret",
+            "token": "shared-mask-token",
         });
 
         let masked = mask_computer_action_arguments(&args);
@@ -606,6 +571,10 @@ mod tests {
             "parola-gizli-789",
             "nested-secret",
             "array-secret",
+            // SEC-MASK: the shared proto rule also masks the widened
+            // `secret`/`token` segments natively — delegation, not a copy.
+            "shared-mask-secret",
+            "shared-mask-token",
         ] {
             assert!(
                 !rendered.contains(secret),

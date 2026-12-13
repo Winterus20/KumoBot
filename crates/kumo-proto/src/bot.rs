@@ -554,14 +554,25 @@ pub enum VmPlacement {
     Cloud,
 }
 
+/// Serde default for a missing `mode`: deliberately `Computer`, unlike
+/// [`ComputerMode::default`] (`Off`), so a bare deserialize matches
+/// [`ComputerConfig::default`].
+fn default_computer_mode() -> ComputerMode {
+    ComputerMode::Computer
+}
+
 /// Computer-use configuration stored on a bot profile.
 ///
 /// Every field defaults individually, so `{}` (rows written before this
 /// config existed) deserializes to the all-default configuration.
+/// The default mode is `Computer` with permission `Rahat` by user
+/// decision: new bots and bots with no stored computer config start
+/// with computer use on. A stored `"off"` always wins — the default
+/// never silently rewrites an explicit user choice.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[ts(export)]
 pub struct ComputerConfig {
-    #[serde(default)]
+    #[serde(default = "default_computer_mode")]
     pub mode: ComputerMode,
     #[serde(default)]
     pub permission_level: ComputerPermissionLevel,
@@ -587,7 +598,7 @@ pub struct ComputerConfig {
 impl Default for ComputerConfig {
     fn default() -> Self {
         Self {
-            mode: ComputerMode::Off,
+            mode: ComputerMode::Computer,
             permission_level: ComputerPermissionLevel::Rahat,
             browser_profile: BrowserProfileKind::Isolated,
             captcha_policy: CaptchaPolicy::Try,
@@ -693,4 +704,26 @@ pub struct ArchivedBotSummary {
     pub name: String,
     pub deleted_at: String,
     pub archived_messages: u32,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computer_config_missing_mode_defaults_to_computer_explicit_off_wins() {
+        // Bare PATCH-style payload: no `mode` field reaches serde, so it
+        // must land on `Computer` — matching `ComputerConfig::default()`.
+        let missing: ComputerConfig =
+            serde_json::from_str(r#"{"permission_level":"sor"}"#).unwrap();
+        assert_eq!(missing.mode, ComputerMode::Computer);
+        assert_eq!(missing.permission_level, ComputerPermissionLevel::Sor);
+
+        // Explicit `"off"` always wins over the serde default.
+        let off: ComputerConfig = serde_json::from_str(r#"{"mode":"off"}"#).unwrap();
+        assert_eq!(off.mode, ComputerMode::Off);
+        // `permission_level` serde default already rides the enum's
+        // `#[default] Rahat`, so no dedicated default fn is needed there.
+        assert_eq!(off.permission_level, ComputerPermissionLevel::Rahat);
+    }
 }

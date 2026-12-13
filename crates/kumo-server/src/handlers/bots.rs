@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -17,7 +17,7 @@ use kumo_proto::{
     McpServerStatus, MemoryItemDto, UpdateBotRequest, UpdateMemoryPinRequest,
 };
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::messages::remove_attachment_files;
 use super::ApiError;
@@ -45,6 +45,14 @@ pub async fn create_bot(
     // manager's handshake timeout (30 s); the HTTP response must not block on
     // it. The allowlist write happens inside the same background pass.
     spawn_browser_clone_ensure(&state, &bot);
+    // Computer/Vm warm-up (the PATCH twin in `update_bot`): a new bot —
+    // in practice every new bot now, since the default mode is `Computer`
+    // — gets its direct-shim registration + allowlist entry from a
+    // background pass. Idempotent and cheap; the response never blocks
+    // on the handshake, and a failure is only a WARN inside the pass.
+    if matches!(bot.computer.mode, ComputerMode::Computer | ComputerMode::Vm) {
+        spawn_computer_clone_ensure(&state, &bot.id);
+    }
     Ok((StatusCode::CREATED, Json(bot)))
 }
 
@@ -53,6 +61,45 @@ pub async fn update_bot(
     Path(id): Path<String>,
     Json(req): Json<UpdateBotRequest>,
 ) -> Result<Json<BotProfile>, ApiError> {
+    // AUDIT-SEC #3 (lost-update race): a clone ensure (browser or
+    // computer) holds the per-bot clone lock across its whole
+    // read → register → allowlist-write sequence, but this handler used
+    // to write unconditionally outside that lock. Scenario: the ensure
+    // reads mode `Computer` under the lock, the user PATCHes `Off`, then
+    // the ensure allowlists from its stale snapshot — resurrecting
+    // `Computer` + the shim entry and silently undoing the Off decision.
+    // A PATCH that carries a `computer` block therefore takes the SAME
+    // per-bot lock (`clone_lock_for`, the ensure lock domain) for the
+    // whole handler: re-read, update and teardown serialize against any
+    // in-flight ensure, which then re-reads the settled mode (an `Off`
+    // re-read fails the ensure's allowlist write closed and removes its
+    // just-registered clone). The lock was chosen over a CAS on the
+    // ensure write because a compare-and-swap needs a store-level
+    // conditional-update API that does not exist (and the ensure's
+    // re-read-then-write window would remain open in the handler
+    // anyway); the lock reuses the one serialization domain every
+    // ensure already takes, with no proto/store change. Deadlock-free:
+    // nothing under this guard re-takes the clone lock — the ensures
+    // call `bot_manager.update_bot` directly, teardown's `stop` never
+    // takes it, and the warm-ups below are plain `tokio::spawn`s whose
+    // passes contend for the lock only after this handler returned.
+    // PATCHes without a `computer` block keep the lock-free fast path.
+    let _computer_guard = if req.computer.is_some() {
+        Some(clone_lock_for(&id).lock_owned().await)
+    } else {
+        None
+    };
+    // The mode before this update decides whether the teardown below is a
+    // switch *away* from Computer/Vm (an unrelated settings save on an
+    // already-Off/Browser bot must not cancel a running turn). Read
+    // under the guard above so it cannot be a stale pre-ensure snapshot.
+    let previous_mode = state
+        .bot_manager
+        .get_bot(&id)
+        .await
+        .ok()
+        .flatten()
+        .map(|bot| bot.computer.mode);
     let updated = state
         .bot_manager
         .update_bot(&id, req)
@@ -62,6 +109,13 @@ pub async fn update_bot(
         updated.computer.mode,
         ComputerMode::Off | ComputerMode::Browser
     ) {
+        // Cancel the active turn first: a mode-off/Browser switch tears
+        // the computer session down synchronously below, and a turn left
+        // running against it would keep driving a surface that no longer
+        // exists.
+        if mode_switch_cancels_turn(previous_mode, updated.computer.mode) {
+            state.agent_loop.cancel_turn(&updated.id);
+        }
         // Hard teardown (contract §1.6): switching the mode off — or into
         // `Browser`, where the computer driver surface does not exist
         // (`start` 409s there) — stops any live computer session
@@ -83,7 +137,33 @@ pub async fn update_bot(
         // runs as before — after the computer teardown above.
         spawn_browser_clone_ensure(&state, &updated);
     }
+    if matches!(
+        updated.computer.mode,
+        ComputerMode::Computer | ComputerMode::Vm
+    ) {
+        // Mode-switch warm-up: a bot switched into Computer/Vm (e.g. one
+        // created before computer mode existed) gets its direct-shim
+        // registration + allowlist entry from this background pass, so
+        // the computer tools exist before any explicit `start`. Off by
+        // design the other way: `Off`/`Browser` keep the teardown above
+        // and spawn nothing here. Boot never does this (no silent
+        // auto-start); the request never blocks on the handshake.
+        spawn_computer_clone_ensure(&state, &updated.id);
+    }
     Ok(Json(updated))
+}
+
+/// Whether a PATCH that lands on `Off`/`Browser` must cancel the active
+/// turn before the computer teardown: only a switch *away* from
+/// `Computer`/`Vm` (or an unknown previous mode, where the update still
+/// succeeded) — a settings save that merely re-sends the current
+/// `Off`/`Browser` mode leaves a running turn alone.
+fn mode_switch_cancels_turn(previous: Option<ComputerMode>, updated: ComputerMode) -> bool {
+    matches!(updated, ComputerMode::Off | ComputerMode::Browser)
+        && match previous {
+            Some(previous) => matches!(previous, ComputerMode::Computer | ComputerMode::Vm),
+            None => true,
+        }
 }
 
 /// Runs the browser-clone ensure pass off the request path.
@@ -101,6 +181,92 @@ fn spawn_browser_clone_ensure(state: &AppState, bot: &BotProfile) {
         // A clone problem leaves the bot without browser tools but keeps the
         // profile usable for a later retry; it must never fail the request.
         let _ = ensure_browser_clone_for_bot(&state, &bot_id).await;
+    });
+}
+
+/// How long a failed computer-clone warm-up suppresses repeat spawns
+/// for the same bot: a missing/broken driver would otherwise turn every
+/// PATCH (or create) into a fresh handshake attempt plus a WARN.
+const COMPUTER_ENSURE_FAILURE_THROTTLE: Duration = Duration::from_secs(60);
+
+/// Per-bot time of the last *failed* computer-clone ensure (see
+/// [`COMPUTER_ENSURE_FAILURE_THROTTLE`]). Entries are never pruned beyond
+/// a success clear below; they are as bounded as the bot ids ever warmed.
+static COMPUTER_ENSURE_LAST_FAILURE: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+
+fn computer_ensure_failures() -> &'static Mutex<HashMap<String, Instant>> {
+    COMPUTER_ENSURE_LAST_FAILURE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn computer_ensure_recently_failed(
+    failures: &HashMap<String, Instant>,
+    bot_id: &str,
+    now: Instant,
+) -> bool {
+    failures.get(bot_id).is_some_and(|failed_at| {
+        now.saturating_duration_since(*failed_at) < COMPUTER_ENSURE_FAILURE_THROTTLE
+    })
+}
+
+fn record_computer_ensure_failure(
+    failures: &mut HashMap<String, Instant>,
+    bot_id: &str,
+    now: Instant,
+) {
+    failures.insert(bot_id.to_string(), now);
+}
+
+/// Runs the computer-clone lazy ensure off the request path (the
+/// [`spawn_browser_clone_ensure`] twin): registration spawns the
+/// direct-shim child and waits on its readiness probe, so the PATCH
+/// response must not block on it. Any failure is a WARN inside the pass —
+/// the bot keeps its persisted mode and usable profile, and a later
+/// `start` (or turn bootstrap) retries the same idempotent ensure;
+/// never a failed update request.
+///
+/// A failure is remembered per bot: repeat warm-ups within
+/// [`COMPUTER_ENSURE_FAILURE_THROTTLE`] of the same failure do not spawn
+/// again (and do not WARN again); a success clears the record.
+fn spawn_computer_clone_ensure(state: &AppState, bot_id: &str) {
+    {
+        let failures = computer_ensure_failures();
+        let guard = failures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if computer_ensure_recently_failed(&guard, bot_id, Instant::now()) {
+            debug!(
+                bot_id = %bot_id,
+                "computer clone ensure skipped: a recent warm-up already failed for this bot"
+            );
+            return;
+        }
+    }
+    let state = state.clone();
+    let bot_id = bot_id.to_string();
+    tokio::spawn(async move {
+        match crate::computer::session::ensure_computer_registered(&state, &bot_id).await {
+            Ok(_) => {
+                let failures = computer_ensure_failures();
+                let mut guard = failures
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                guard.remove(&bot_id);
+            }
+            Err(err) => {
+                let failures = computer_ensure_failures();
+                let mut guard = failures
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                record_computer_ensure_failure(&mut guard, &bot_id, Instant::now());
+                drop(guard);
+                warn!(
+                    bot_id = %bot_id,
+                    error = %err,
+                    "computer clone ensure after mode switch failed; computer tools stay \
+                     unavailable until a later start/bootstrap retries"
+                );
+            }
+        }
     });
 }
 
@@ -428,8 +594,10 @@ async fn revive_browser_clone(
 
 /// Per-bot lock map for [`ensure_browser_clone_for_bot`].
 ///
-/// One `Mutex` per bot id; the outer lock only guards the map lookup. Entries
-/// are never pruned: they are as bounded as the bot table itself.
+/// One `Mutex` per bot id; the outer lock only guards the map lookup.
+/// Entries are pruned by [`forget_clone_lock`] during bot teardown
+/// (archive/delete — see `teardown_browser_clone`); an entry for a live
+/// bot is as bounded as the bot table itself.
 static BOT_CLONE_LOCKS: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
     OnceLock::new();
 
@@ -442,6 +610,22 @@ pub(crate) fn clone_lock_for(bot_id: &str) -> Arc<tokio::sync::Mutex<()>> {
         .entry(bot_id.to_string())
         .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
         .clone()
+}
+
+/// Drops `bot_id`'s entry from [`BOT_CLONE_LOCKS`] (AUDIT-LIFE lock
+/// pruning). Callers must not hold the per-bot guard any more — the
+/// prune runs at the very end of `teardown_browser_clone`, after the
+/// guard drops. Any `Arc` a queued ensure already cloned stays valid
+/// and usable; it is simply no longer reachable from the map, so the
+/// next `clone_lock_for` for a restored id creates a fresh lock.
+fn forget_clone_lock(bot_id: &str) {
+    let Some(locks) = BOT_CLONE_LOCKS.get() else {
+        return;
+    };
+    let mut guard = locks
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    guard.remove(bot_id);
 }
 
 /// The daemon data home (`--data-dir`), read from SQLite's own view of its
@@ -567,6 +751,71 @@ fn browser_clone_targets(bots: &[BotProfile]) -> Vec<&BotProfile> {
         .collect()
 }
 
+/// Result of the daemon-start computer clone sweep, logged by `kumod`
+/// and asserted by tests.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ComputerCloneSweep {
+    /// Bots in `Computer`/`Vm` mode (the sweep targets).
+    pub targeted: usize,
+    /// Targets whose computer clone is registered and allowlisted.
+    pub ensured: usize,
+    /// Targets whose clone could not be ensured (each already WARNed).
+    pub failed: usize,
+}
+
+/// Registers every `Computer`/`Vm` bot's direct-shim clone once at
+/// daemon start (the [`sweep_browser_clones`] twin).
+///
+/// The MCP registry is process-local: after a restart the manager holds
+/// no computer clone while the persisted allowlist may still name one
+/// (`computer-<8>`), so the bot reports its driver as ready yet has zero
+/// computer tools. Re-registering here restores the tool surface without
+/// starting a session — `ensure_computer_registered` registers and
+/// allowlists only, it never claims/commits one, so no silent
+/// auto-start happens. Sequential on purpose (no boot stampede) and run
+/// off the request path (see bootstrap); each failure is a single WARN
+/// and never fails the sweep or the daemon.
+pub async fn sweep_computer_clones(state: AppState) -> ComputerCloneSweep {
+    let mut report = ComputerCloneSweep::default();
+
+    let bots = match state.bot_manager.list_bots().await {
+        Ok(bots) => bots,
+        Err(err) => {
+            warn!(error = %err, "computer clone startup sweep skipped: failed to read bots");
+            return report;
+        }
+    };
+
+    let targets = computer_clone_targets(&bots);
+    report.targeted = targets.len();
+
+    for bot in targets {
+        match crate::computer::session::ensure_computer_registered(&state, &bot.id).await {
+            Ok(_) => report.ensured += 1,
+            Err(err) => {
+                report.failed += 1;
+                warn!(
+                    bot_id = %bot.id,
+                    error = %err,
+                    "computer clone startup sweep failed for this bot; computer tools \
+                     stay unavailable until a later start/bootstrap retries"
+                );
+            }
+        }
+    }
+
+    report
+}
+
+/// Bots the computer restart sweep must ensure: `Computer` and `Vm`
+/// only. `Off` and `Browser` never drive the direct-shim surface, so
+/// they are never targets.
+fn computer_clone_targets(bots: &[BotProfile]) -> Vec<&BotProfile> {
+    bots.iter()
+        .filter(|bot| matches!(bot.computer.mode, ComputerMode::Computer | ComputerMode::Vm))
+        .collect()
+}
+
 pub async fn set_primary_bot(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -583,6 +832,9 @@ pub async fn delete_bot(
     Path(id): Path<String>,
     Json(req): Json<DeleteBotRequest>,
 ) -> Result<Json<DeleteBotResponse>, ApiError> {
+    // Cancel any active turn first: nothing may keep writing (or driving
+    // the bot's clone) while the bot, its messages and its files go away.
+    state.agent_loop.cancel_turn(&id);
     // Complete mode removes the files too; archive keeps them with the bot.
     let paths = if req.mode == BotDeleteMode::Complete {
         state
@@ -615,6 +867,9 @@ pub async fn delete_archived_bot(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<DeleteBotResponse>, ApiError> {
+    // Same cancel-first rule as `delete_bot` (an archived bot should have
+    // no live turn, but the permanent delete must not race one).
+    state.agent_loop.cancel_turn(&id);
     let paths = state
         .db
         .list_attachments_for_bot(&id)
@@ -663,16 +918,26 @@ async fn teardown_browser_clone(state: &AppState, bot_id: &str, remove_profile: 
         );
     }
 
-    if !remove_profile {
-        return;
+    if remove_profile {
+        // In-memory databases (tests) have no home, and then there is no
+        // profile directory to remove; the clone process was still
+        // stopped above.
+        if let Some(home) = resolve_data_home(state).await {
+            remove_bot_computer_dir(&bot_computer_dir(&home, bot_id), bot_id).await;
+        }
     }
+    drop(_guard);
 
-    // In-memory databases (tests) have no home, and then there is no profile
-    // directory to remove; the clone process was still stopped above.
-    let Some(home) = resolve_data_home(state).await else {
-        return;
-    };
-    remove_bot_computer_dir(&bot_computer_dir(&home, bot_id), bot_id).await;
+    // AUDIT-LIFE (lock pruning): the bot is gone (archived or permanently
+    // deleted), so its per-bot clone-lock entry must not outlive it in
+    // `BOT_CLONE_LOCKS` forever. Pruned only here, after the guard is
+    // released and all teardown work is done: a queued ensure still
+    // holding the old `Arc` re-reads the bot under that lock and exits
+    // (deleted), and any later ensure for a restored id simply creates
+    // a fresh lock via `clone_lock_for`. The agent-side `bot_locks`
+    // counterpart lives in `kumo-agent` (outside this file's ownership)
+    // and is intentionally not pruned from here.
+    forget_clone_lock(bot_id);
 }
 
 /// `<home>/computer/<bot_id>`, the parent of the profile/output dirs that
@@ -809,6 +1074,9 @@ mod browser_registration_tests {
     use kumo_mcp::browser_registration::{
         browser_output_dir, browser_profile_dir, browser_server_id, pinned_browser_cli_path,
         BROWSER_MCP_CLI_ENV, CHROME_USER_DATA_DIR_ENV, LEGACY_BROWSER_MCP_ENV,
+    };
+    use kumo_mcp::computer_registration::{
+        computer_server_id, pinned_driver_path, COMPUTER_DRIVER_BIN_ENV,
     };
     use kumo_mcp::McpManager;
     use kumo_memory::{MemoryConfig, MemoryEngine};
@@ -1113,7 +1381,10 @@ rl.on("line", (line) => {
 
         let (status, Json(bot)) = create_bot(
             State(h.state.clone()),
-            Json(create_request("Off Bot", None)),
+            Json(create_request(
+                "Off Bot",
+                Some(computer_config(ComputerMode::Off)),
+            )),
         )
         .await
         .unwrap();
@@ -1160,7 +1431,10 @@ rl.on("line", (line) => {
 
         let (_, Json(created)) = create_bot(
             State(h.state.clone()),
-            Json(create_request("Switch Bot", None)),
+            Json(create_request(
+                "Switch Bot",
+                Some(computer_config(ComputerMode::Off)),
+            )),
         )
         .await
         .unwrap();
@@ -1219,9 +1493,18 @@ rl.on("line", (line) => {
 
             let server_id = browser_server_id(&bot.id);
             let stored = wait_for_clone_allowlist(&h.state, &bot.id).await;
+            // Not an exact-vec assert: a `create_bot` in Computer/Vm mode
+            // now also spawns the computer-clone ensure, which may add
+            // its own id to the same allowlist on machines that have a
+            // driver installed.
             assert_eq!(
-                stored.computer.mcp_servers,
-                vec![server_id.clone()],
+                stored
+                    .computer
+                    .mcp_servers
+                    .iter()
+                    .filter(|id| *id == &server_id)
+                    .count(),
+                1,
                 "mode {mode:?} must register the same browser surface"
             );
             assert!(h.state.mcp_manager.get_server(&server_id).await.is_some());
@@ -1378,7 +1661,10 @@ rl.on("line", (line) => {
         let off_bot = h
             .state
             .bot_manager
-            .create_bot(create_request("Sweep Off", None))
+            .create_bot(create_request(
+                "Sweep Off",
+                Some(computer_config(ComputerMode::Off)),
+            ))
             .await
             .unwrap();
 
@@ -2106,6 +2392,619 @@ rl.on("line", (line) => {
         assert!(
             !browser_profile_dir(&h.root, &bot.id).exists(),
             "never degrade to an isolated dir"
+        );
+    }
+
+    // ---------------------------------------------------------------------------
+    // Computer clone lazy-ensure (FIX-REG): PATCH warm-up + shared core
+    // ---------------------------------------------------------------------------
+
+    /// Minimal std-only fake `cua-driver`: `--version` prints the pinned
+    /// version; anything else speaks just enough MCP stdio (initialize /
+    /// tools/list with the core surface + `get_screen_size` / tools/call)
+    /// for a real registration + readiness probe to succeed end-to-end.
+    const FAKE_CUA_DRIVER_RS: &str = r##"
+use std::io::{BufRead, Write};
+fn extract_id(line: &str) -> Option<i64> {
+    let idx = line.find("\"id\"")?;
+    let rest = &line[idx + 4..];
+    let colon = rest.find(':')?;
+    let digits: String = rest[colon + 1..]
+        .chars()
+        .skip_while(|c| c.is_whitespace())
+        .take_while(|c| c.is_ascii_digit() || *c == '-')
+        .collect();
+    digits.parse().ok()
+}
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version") {
+        println!("cua-driver 0.73.7");
+        return;
+    }
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let Some(id) = extract_id(&line) else { continue };
+        let response = if line.contains("initialize") {
+            format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"protocolVersion":"2024-11-05","capabilities":{{}},"serverInfo":{{"name":"fake-cua","version":"0.73.7"}}}}}}"#)
+        } else if line.contains("tools/list") {
+            let tools = ["get_window_state", "get_desktop_state", "list_windows", "click", "type_text", "get_screen_size"]
+                .iter()
+                .map(|t| format!(r#"{{"name":"{t}","description":"fake","inputSchema":{{"type":"object"}}}}"#))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"tools":[{tools}]}}}}"#)
+        } else if line.contains("tools/call") {
+            format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{{"content":[{{"type":"text","text":"1920x1080"}}],"isError":false}}}}"#)
+        } else {
+            continue;
+        };
+        writeln!(stdout, "{response}").ok();
+        stdout.flush().ok();
+    }
+}
+"##;
+
+    /// Compile the fake driver into `home`'s pinned path (the resolver's
+    /// second candidate), so no developer-machine install can leak in.
+    fn write_fake_cua_driver(home: &FsPath) -> PathBuf {
+        let exe = pinned_driver_path(home);
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        let src = home.join("fake-cua-driver.rs");
+        std::fs::write(&src, FAKE_CUA_DRIVER_RS).unwrap();
+        let output = std::process::Command::new("rustc")
+            .arg(&src)
+            .arg("-o")
+            .arg(&exe)
+            .output()
+            .expect("rustc must be runnable to build the fake cua-driver");
+        assert!(
+            output.status.success(),
+            "fake cua-driver compile failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        exe
+    }
+
+    /// RAII guard for `KUMO_COMPUTER_DRIVER_BIN` (same pattern as the
+    /// `DriverBinGuard` in `server::tests`): points the resolver at the
+    /// fake driver for this test and restores the prior value on drop.
+    /// Held only around the ensure/start actions under test.
+    struct ComputerDriverBinGuard {
+        prior: Option<std::ffi::OsString>,
+    }
+
+    impl ComputerDriverBinGuard {
+        fn set_to(path: &FsPath) -> Self {
+            let prior = std::env::var_os(COMPUTER_DRIVER_BIN_ENV);
+            std::env::set_var(COMPUTER_DRIVER_BIN_ENV, path.as_os_str());
+            Self { prior }
+        }
+    }
+
+    impl Drop for ComputerDriverBinGuard {
+        fn drop(&mut self) {
+            match &self.prior {
+                Some(value) => std::env::set_var(COMPUTER_DRIVER_BIN_ENV, value),
+                None => std::env::remove_var(COMPUTER_DRIVER_BIN_ENV),
+            }
+        }
+    }
+
+    /// Polls the persisted profile until the PATCH warm-up's background
+    /// ensure has allowlisted the computer clone (eventually consistent,
+    /// like the browser wait above).
+    async fn wait_for_computer_allowlist(state: &AppState, bot_id: &str) -> BotProfile {
+        let server_id = computer_server_id(bot_id);
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            if let Some(bot) = state.bot_manager.get_bot(bot_id).await.unwrap() {
+                if bot.computer.mcp_servers.iter().any(|id| id == &server_id) {
+                    return bot;
+                }
+            }
+            assert!(
+                Instant::now() < deadline,
+                "computer clone for {bot_id} was never registered+allowlisted by the PATCH warm-up"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn update_into_computer_mode_registers_the_clone_in_background() {
+        let h = harness().await;
+        let exe = write_fake_cua_driver(&h.root);
+
+        // Created Off (no handler spawns), then switched to Computer via
+        // the PATCH handler: the warm-up spawn must register + allowlist
+        // the computer clone without blocking the response.
+        let (_, Json(created)) = create_bot(
+            State(h.state.clone()),
+            Json(create_request(
+                "Warm Bot",
+                Some(computer_config(ComputerMode::Off)),
+            )),
+        )
+        .await
+        .unwrap();
+        assert_eq!(created.computer.mode, ComputerMode::Off);
+
+        let _driver_env = ComputerDriverBinGuard::set_to(&exe);
+        let Json(computer_bot) = update_bot(
+            State(h.state.clone()),
+            Path(created.id.clone()),
+            Json(UpdateBotRequest {
+                computer: Some(computer_config(ComputerMode::Computer)),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(computer_bot.computer.mode, ComputerMode::Computer);
+
+        let server_id = computer_server_id(&created.id);
+        let stored = wait_for_computer_allowlist(&h.state, &created.id).await;
+        assert_eq!(stored.computer.mcp_servers, vec![server_id.clone()]);
+        let summary = h
+            .state
+            .mcp_manager
+            .get_server(&server_id)
+            .await
+            .expect("computer clone registered by the PATCH warm-up");
+        assert_eq!(summary.status, McpServerStatus::Connected);
+
+        // Second ensure: the healthy clone comes back AlreadyRegistered
+        // under the hood — same id, no respawn, allowlist stays single.
+        let again = crate::computer::session::ensure_computer_registered(&h.state, &created.id)
+            .await
+            .expect("second ensure is idempotent");
+        assert_eq!(again, server_id);
+        h.state.mcp_manager.remove_server(&server_id).await;
+        let stored = h
+            .state
+            .bot_manager
+            .get_bot(&created.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored
+                .computer
+                .mcp_servers
+                .iter()
+                .filter(|id| *id == &server_id)
+                .count(),
+            1,
+            "exactly one computer allowlist entry after two ensures"
+        );
+    }
+
+    #[tokio::test]
+    async fn start_registers_once_and_repeated_start_and_ensure_stay_idempotent() {
+        let h = harness().await;
+        let exe = write_fake_cua_driver(&h.root);
+        let bot = h
+            .state
+            .bot_manager
+            .create_bot(create_request(
+                "Start Twice Bot",
+                Some(computer_config(ComputerMode::Computer)),
+            ))
+            .await
+            .unwrap();
+        let server_id = computer_server_id(&bot.id);
+
+        let _driver_env = ComputerDriverBinGuard::set_to(&exe);
+        let deps = crate::computer::session::SessionDeps {
+            db: &h.state.db,
+            event_tx: &h.state.event_tx,
+            mcp: &h.state.mcp_manager,
+            bot_manager: &h.state.bot_manager,
+            agent: &h.state.agent_loop,
+        };
+        let first = h
+            .state
+            .computer_sessions
+            .start(&deps, &bot.id, ComputerMode::Computer, Some(&h.root))
+            .await
+            .expect("first start registers the clone");
+        assert_eq!(first.state, kumo_proto::ComputerSessionState::Ready);
+        assert_eq!(first.server_id, server_id);
+
+        // Idempotent fast path: a live Ready session is returned
+        // untouched — no respawn, no second allowlist write.
+        let second = h
+            .state
+            .computer_sessions
+            .start(&deps, &bot.id, ComputerMode::Computer, Some(&h.root))
+            .await
+            .expect("second start is idempotent");
+        assert_eq!(second.state, kumo_proto::ComputerSessionState::Ready);
+        assert_eq!(second.server_id, server_id);
+
+        // The shared ensure core, re-run directly, is likewise a no-op
+        // for the allowlist (AlreadyRegistered at the mcp layer).
+        let again = crate::computer::session::ensure_computer_registered(&h.state, &bot.id)
+            .await
+            .expect("ensure after start is idempotent");
+        assert_eq!(again, server_id);
+
+        h.state.mcp_manager.remove_server(&server_id).await;
+        let stored = h.state.bot_manager.get_bot(&bot.id).await.unwrap().unwrap();
+        assert_eq!(
+            stored.computer.mcp_servers,
+            vec![server_id],
+            "exactly one allowlist entry across start + start + ensure"
+        );
+    }
+
+    // ---------------------------------------------------------------------------
+    // LIFE-FIX-B: boot computer sweep, create ensure, mode-off cancel,
+    // warm-up failure throttle
+    // ---------------------------------------------------------------------------
+
+    #[test]
+    fn computer_sweep_targets_only_computer_and_vm() {
+        let bots = vec![
+            profile_with_mode("bot_off", ComputerMode::Off),
+            profile_with_mode("bot_browser", ComputerMode::Browser),
+            profile_with_mode("bot_computer", ComputerMode::Computer),
+            profile_with_mode("bot_vm", ComputerMode::Vm),
+        ];
+        let ids: Vec<&str> = computer_clone_targets(&bots)
+            .iter()
+            .map(|bot| bot.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["bot_computer", "bot_vm"]);
+    }
+
+    #[test]
+    fn mode_switch_cancels_turn_only_when_leaving_computer_or_vm() {
+        use ComputerMode::{Browser, Computer, Off, Vm};
+        // Switching away from the direct-shim surface cancels the turn
+        // before the teardown.
+        assert!(mode_switch_cancels_turn(Some(Computer), Off));
+        assert!(mode_switch_cancels_turn(Some(Computer), Browser));
+        assert!(mode_switch_cancels_turn(Some(Vm), Off));
+        assert!(mode_switch_cancels_turn(Some(Vm), Browser));
+        // Re-sending the current Off/Browser mode (a settings save) does
+        // not cancel a running turn.
+        assert!(!mode_switch_cancels_turn(Some(Off), Off));
+        assert!(!mode_switch_cancels_turn(Some(Browser), Off));
+        assert!(!mode_switch_cancels_turn(Some(Browser), Browser));
+        // Staying on Computer/Vm never reaches the teardown branch.
+        assert!(!mode_switch_cancels_turn(Some(Off), Computer));
+        assert!(!mode_switch_cancels_turn(Some(Computer), Computer));
+        assert!(!mode_switch_cancels_turn(Some(Computer), Vm));
+        // Unknown previous mode: the teardown still runs, so cancel.
+        assert!(mode_switch_cancels_turn(None, Off));
+        assert!(mode_switch_cancels_turn(None, Browser));
+    }
+
+    #[test]
+    fn computer_ensure_failure_throttle_suppresses_repeats_for_sixty_seconds() {
+        let mut failures: HashMap<String, Instant> = HashMap::new();
+        let t0 = Instant::now();
+        assert!(!computer_ensure_recently_failed(&failures, "bot_x", t0));
+
+        record_computer_ensure_failure(&mut failures, "bot_x", t0);
+
+        assert!(
+            computer_ensure_recently_failed(&failures, "bot_x", t0 + Duration::from_secs(59)),
+            "the same failure inside 60 s must not spawn again"
+        );
+        assert!(
+            !computer_ensure_recently_failed(
+                &failures,
+                "bot_x",
+                t0 + COMPUTER_ENSURE_FAILURE_THROTTLE
+            ),
+            "the throttle lifts exactly at the window edge"
+        );
+        assert!(
+            !computer_ensure_recently_failed(&failures, "bot_other", t0),
+            "throttling is per bot"
+        );
+        assert_eq!(COMPUTER_ENSURE_FAILURE_THROTTLE, Duration::from_secs(60));
+    }
+
+    #[tokio::test]
+    async fn create_in_computer_mode_spawns_the_computer_ensure() {
+        let h = harness().await;
+        let exe = write_fake_cua_driver(&h.root);
+
+        // Through the handler: `create_bot` must spawn the computer
+        // warm-up alongside the browser one, so a new Computer bot has
+        // its clone registered + allowlisted without waiting for a
+        // PATCH or an explicit `start`.
+        let _driver_env = ComputerDriverBinGuard::set_to(&exe);
+        let (status, Json(bot)) = create_bot(
+            State(h.state.clone()),
+            Json(create_request(
+                "Fresh Computer Bot",
+                Some(computer_config(ComputerMode::Computer)),
+            )),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(bot.computer.mode, ComputerMode::Computer);
+        let server_id = computer_server_id(&bot.id);
+        let stored = wait_for_computer_allowlist(&h.state, &bot.id).await;
+        assert_eq!(stored.computer.mcp_servers, vec![server_id.clone()]);
+        let summary = h
+            .state
+            .mcp_manager
+            .get_server(&server_id)
+            .await
+            .expect("computer clone registered by the create warm-up");
+        assert_eq!(summary.status, McpServerStatus::Connected);
+        h.state.mcp_manager.remove_server(&server_id).await;
+    }
+
+    #[tokio::test]
+    async fn startup_computer_sweep_registers_computer_and_vm_and_skips_off_and_browser() {
+        let h = harness().await;
+        let exe = write_fake_cua_driver(&h.root);
+
+        let computer_bot = h
+            .state
+            .bot_manager
+            .create_bot(create_request(
+                "Boot Computer",
+                Some(computer_config(ComputerMode::Computer)),
+            ))
+            .await
+            .unwrap();
+        let vm_bot = h
+            .state
+            .bot_manager
+            .create_bot(create_request(
+                "Boot Vm",
+                Some(computer_config(ComputerMode::Vm)),
+            ))
+            .await
+            .unwrap();
+        let browser_bot = h
+            .state
+            .bot_manager
+            .create_bot(create_request(
+                "Boot Browser",
+                Some(computer_config(ComputerMode::Browser)),
+            ))
+            .await
+            .unwrap();
+        let off_bot = h
+            .state
+            .bot_manager
+            .create_bot(create_request(
+                "Boot Off",
+                Some(computer_config(ComputerMode::Off)),
+            ))
+            .await
+            .unwrap();
+
+        let _driver_env = ComputerDriverBinGuard::set_to(&exe);
+        let report = sweep_computer_clones(h.state.clone()).await;
+
+        assert_eq!(report.targeted, 2);
+        assert_eq!(report.ensured, 2);
+        assert_eq!(report.failed, 0);
+
+        for bot in [&computer_bot, &vm_bot] {
+            let server_id = computer_server_id(&bot.id);
+            let stored = h.state.bot_manager.get_bot(&bot.id).await.unwrap().unwrap();
+            assert_eq!(
+                stored.computer.mcp_servers,
+                vec![server_id.clone()],
+                "boot sweep must allowlist the computer clone for {}",
+                bot.id
+            );
+            assert!(h.state.mcp_manager.get_server(&server_id).await.is_some());
+            // Registration only: no session was claimed or started.
+            assert!(!h.state.agent_loop.is_turn_active(&bot.id));
+            h.state.mcp_manager.remove_server(&server_id).await;
+        }
+
+        for bot in [&browser_bot, &off_bot] {
+            let server_id = computer_server_id(&bot.id);
+            let stored = h.state.bot_manager.get_bot(&bot.id).await.unwrap().unwrap();
+            assert!(
+                !stored.computer.mcp_servers.contains(&server_id),
+                "boot sweep must skip {} ({:?})",
+                bot.id,
+                bot.computer.mode
+            );
+            assert!(h.state.mcp_manager.get_server(&server_id).await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn startup_computer_sweep_counts_a_missing_driver_as_failed() {
+        let h = harness().await;
+        let bot = h
+            .state
+            .bot_manager
+            .create_bot(create_request(
+                "No Driver Bot",
+                Some(computer_config(ComputerMode::Computer)),
+            ))
+            .await
+            .unwrap();
+
+        // Env override pointing at nothing: unavailable, no fallback.
+        let _driver_env = ComputerDriverBinGuard::set_to(&h.root.join("no-such-driver"));
+        let report = sweep_computer_clones(h.state.clone()).await;
+
+        assert_eq!(report.targeted, 1);
+        assert_eq!(report.ensured, 0);
+        assert_eq!(report.failed, 1);
+        let server_id = computer_server_id(&bot.id);
+        assert!(h.state.mcp_manager.get_server(&server_id).await.is_none());
+        let stored = h.state.bot_manager.get_bot(&bot.id).await.unwrap().unwrap();
+        assert!(
+            stored.computer.mcp_servers.is_empty(),
+            "no allowlist entry without a registered clone"
+        );
+    }
+
+    // ---------------------------------------------------------------------------
+    // SEC-LIFE: PATCH/ensure lock race, warm-only shim teardown, lock prune
+    // ---------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn patch_off_waits_for_the_clone_lock_and_ensure_then_writes_nothing() {
+        // AUDIT-SEC #3 lost-update scenario, serialized by the shared
+        // per-bot clone lock: while an ensure-side holder owns the
+        // lock, a PATCH to `Off` must not land (its write would be
+        // overwritten by the ensure's stale snapshot). After the lock
+        // frees, the PATCH settles `Off`, and a subsequent ensure must
+        // fail closed — no allowlist entry, no resurrected `Computer`
+        // mode, and no registered shim left behind.
+        let h = harness().await;
+        let exe = write_fake_cua_driver(&h.root);
+        let bot = h
+            .state
+            .bot_manager
+            .create_bot(create_request(
+                "Patch Race Bot",
+                Some(computer_config(ComputerMode::Computer)),
+            ))
+            .await
+            .unwrap();
+
+        let _driver_env = ComputerDriverBinGuard::set_to(&exe);
+        let lock = clone_lock_for(&bot.id);
+        let guard = lock.lock_owned().await;
+
+        let patch_state = h.state.clone();
+        let patch_id = bot.id.clone();
+        let patch = tokio::spawn(async move {
+            update_bot(
+                State(patch_state),
+                Path(patch_id),
+                Json(UpdateBotRequest {
+                    computer: Some(computer_config(ComputerMode::Off)),
+                    ..Default::default()
+                }),
+            )
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let stored = h.state.bot_manager.get_bot(&bot.id).await.unwrap().unwrap();
+        assert_eq!(
+            stored.computer.mode,
+            ComputerMode::Computer,
+            "PATCH under a held clone lock must not have landed yet"
+        );
+
+        drop(guard);
+        let Json(updated) = patch
+            .await
+            .expect("PATCH task panicked")
+            .expect("PATCH must succeed");
+        assert_eq!(updated.computer.mode, ComputerMode::Off);
+
+        let server_id = computer_server_id(&bot.id);
+        let ensure = crate::computer::session::ensure_computer_registered(&h.state, &bot.id).await;
+        assert!(
+            ensure.is_err(),
+            "ensure against an Off bot must fail closed at the allowlist write"
+        );
+        let stored = h.state.bot_manager.get_bot(&bot.id).await.unwrap().unwrap();
+        assert_eq!(
+            stored.computer.mode,
+            ComputerMode::Off,
+            "the ensure must not resurrect the Off decision it raced"
+        );
+        assert!(
+            !stored.computer.mcp_servers.contains(&server_id),
+            "no allowlist entry is written once the mode is Off"
+        );
+        assert!(
+            h.state.mcp_manager.get_server(&server_id).await.is_none(),
+            "the ensure's just-registered clone is removed again"
+        );
+    }
+
+    #[tokio::test]
+    async fn mode_off_teardown_removes_a_warm_only_shim() {
+        // AUDIT-LIFE #6: a warm ensure registers the shim in the MCP
+        // manager; if the session record mirroring it is lost
+        // (`clone_active` false again), mode-off must still stop the
+        // shim. `forget` reproduces exactly that record-less state.
+        let h = harness().await;
+        let exe = write_fake_cua_driver(&h.root);
+        let bot = h
+            .state
+            .bot_manager
+            .create_bot(create_request(
+                "Warm Only Bot",
+                Some(computer_config(ComputerMode::Computer)),
+            ))
+            .await
+            .unwrap();
+
+        let _driver_env = ComputerDriverBinGuard::set_to(&exe);
+        let server_id = crate::computer::session::ensure_computer_registered(&h.state, &bot.id)
+            .await
+            .expect("warm ensure registers the clone");
+        assert!(
+            h.state.mcp_manager.get_server(&server_id).await.is_some(),
+            "precondition: the warm shim is registered"
+        );
+        h.state.computer_sessions.forget(&bot.id);
+        assert!(
+            h.state.mcp_manager.get_server(&server_id).await.is_some(),
+            "precondition: forgetting the record leaves the shim registered"
+        );
+
+        let Json(updated) = update_bot(
+            State(h.state.clone()),
+            Path(bot.id.clone()),
+            Json(UpdateBotRequest {
+                computer: Some(computer_config(ComputerMode::Off)),
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(updated.computer.mode, ComputerMode::Off);
+        assert!(
+            h.state.mcp_manager.get_server(&server_id).await.is_none(),
+            "mode-off teardown must remove the warm-only shim registration"
+        );
+    }
+
+    #[test]
+    fn forget_clone_lock_prunes_the_map_entry() {
+        // AUDIT-LIFE (lock pruning): teardown drops the bot's entry;
+        // the next `clone_lock_for` for a restored id creates a fresh
+        // lock object instead of resurrecting the pruned one.
+        let bot_id = format!("bot_prune_{}", Uuid::new_v4().simple());
+        let first = clone_lock_for(&bot_id);
+        {
+            let locks = BOT_CLONE_LOCKS.get().expect("lock map initialized");
+            let guard = locks.lock().unwrap_or_else(|p| p.into_inner());
+            assert!(guard.contains_key(&bot_id), "precondition: entry exists");
+        }
+        forget_clone_lock(&bot_id);
+        {
+            let locks = BOT_CLONE_LOCKS.get().expect("lock map initialized");
+            let guard = locks.lock().unwrap_or_else(|p| p.into_inner());
+            assert!(
+                !guard.contains_key(&bot_id),
+                "entry pruned by forget_clone_lock"
+            );
+        }
+        let second = clone_lock_for(&bot_id);
+        assert!(
+            !Arc::ptr_eq(&first, &second),
+            "a pruned lock is recreated fresh on demand"
         );
     }
 }

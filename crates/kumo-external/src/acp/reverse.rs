@@ -843,6 +843,7 @@ async fn elicitation_create(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kumo_proto::ComputerPermissionLevel;
 
     fn temp_root(tag: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -1046,6 +1047,7 @@ mod tests {
         let perm = AcpPermissionContext {
             approval_gate: gate.clone(),
             bot_id: "bot_reverse_terminal".to_string(),
+            permission_level: ComputerPermissionLevel::Sor,
             timeout: std::time::Duration::from_secs(10),
             workspace_root: root.clone(),
         };
@@ -1132,6 +1134,7 @@ mod tests {
         let perm = AcpPermissionContext {
             approval_gate: gate.clone(),
             bot_id: bot_id.to_string(),
+            permission_level: ComputerPermissionLevel::Sor,
             timeout: std::time::Duration::from_secs(10),
             workspace_root: root.clone(),
         };

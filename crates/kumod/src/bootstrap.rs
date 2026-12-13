@@ -265,6 +265,27 @@ pub async fn bootstrap_state(
         }
     });
 
+    // Computer clone restart sweep (the browser sweep's twin): the MCP
+    // registry is process-local, so after a restart a `Computer`/`Vm`
+    // bot's persisted allowlist named a clone that no longer existed and
+    // the bot reported `driver=ready` with zero computer tools.
+    // Registering every Computer/Vm clone again in the background
+    // restores the tools without starting a session (no silent
+    // auto-start); failures are per-bot WARNs inside the sweep and can
+    // never take the daemon down.
+    let computer_clone_sweep_state = state.clone();
+    tokio::spawn(async move {
+        let report = kumo_server::sweep_computer_clones(computer_clone_sweep_state).await;
+        if report.targeted > 0 {
+            info!(
+                targeted = report.targeted,
+                ensured = report.ensured,
+                failed = report.failed,
+                "computer clone restart sweep finished"
+            );
+        }
+    });
+
     Ok((state, channel_rx))
 }
 

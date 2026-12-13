@@ -29,6 +29,14 @@ pub const FRAME_TIMEOUT: Duration = Duration::from_secs(8);
 /// frame methods for discoverability).
 pub const COMPUTER_FRAME_TIMEOUT: Duration = FRAME_TIMEOUT;
 
+/// `POST /api/bots/{id}/computer/start` timeout: the server's start
+/// ceiling is ~95 s (driver resolve + clone registration + readiness
+/// probe), far above the 10 s default — every other computer call keeps
+/// [`DEFAULT_TIMEOUT`].
+pub const START_TIMEOUT: Duration = Duration::from_secs(120);
+/// `POST /api/bots/{id}/computer/start` timeout alias.
+pub const COMPUTER_START_TIMEOUT: Duration = START_TIMEOUT;
+
 /// Parsed `X-Kumo-Frame-*` / `X-Kumo-Driver-Reason` response headers.
 /// Missing headers parse to zero/empty (the 204 path carries only the age
 /// and reason).
@@ -119,7 +127,7 @@ impl KumoApiClient {
             Method::POST,
             &Self::bot_path(bot_id, "/computer/start"),
             Some(&empty_object()),
-            DEFAULT_TIMEOUT,
+            START_TIMEOUT,
         )
         .await
     }
@@ -420,5 +428,14 @@ mod tests {
         let empty = headers_from_getter(|_| Some("garbage".to_string()));
         assert_eq!(empty.seq, 0);
         assert_eq!(FRAME_TIMEOUT, Duration::from_secs(8));
+    }
+
+    #[test]
+    fn start_timeout_covers_the_server_start_ceiling() {
+        // Server start ceiling is ~95 s; the client must outwait it
+        // (and the 10 s default every other computer call keeps).
+        assert_eq!(START_TIMEOUT, Duration::from_secs(120));
+        assert_eq!(COMPUTER_START_TIMEOUT, START_TIMEOUT);
+        assert!(START_TIMEOUT > DEFAULT_TIMEOUT);
     }
 }

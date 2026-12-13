@@ -391,6 +391,7 @@ impl AppState {
             computer_frames: HashMap::new(),
             computer_frame_meta: HashMap::new(),
             computer_frame_errors: HashMap::new(),
+            computer_driver_reason: HashMap::new(),
             computer_frame_poll_stopped: HashSet::new(),
             computer_last_session_poll: HashMap::new(),
             computer_last_frame_poll: HashMap::new(),

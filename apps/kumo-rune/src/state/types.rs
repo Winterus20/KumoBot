@@ -752,6 +752,10 @@ pub enum ClientEvent {
     ComputerSessionFailed {
         bot_id: String,
         message: String,
+        /// HTTP status when the daemon answered (409 driver-token
+        /// family included); None for transport/decode failures. The
+        /// events arm uses it to pick the Turkish token mapping.
+        status: Option<u16>,
         op: ComputerSessionOp,
     },
     /// One frame poll answer: bytes on 200, empty bytes on 204 (no

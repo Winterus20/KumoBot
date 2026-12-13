@@ -2,6 +2,18 @@ use super::*;
 
 use crate::state::ComputerSessionOp;
 
+/// HTTP status behind a computer-session client error, when the
+/// daemon answered (the 409 driver-token family included); transport
+/// failures have no status. The state arm maps token messages to
+/// Turkish only on this signal.
+fn computer_error_status(err: &kumo_client::ClientError) -> Option<u16> {
+    match err {
+        kumo_client::ClientError::Http(api) => Some(api.status),
+        kumo_client::ClientError::Decode { status, .. } => Some(*status),
+        kumo_client::ClientError::Transport(_) => None,
+    }
+}
+
 pub(crate) fn base_url() -> String {
     // The browser has no process environment: the empty value resolves to
     // the same-origin base URL, exactly like an unset KUMO_BASE_URL natively.
@@ -1285,6 +1297,7 @@ pub(crate) async fn client_worker_loop(
                             Err(e) => {
                                 let _ = ev_tx.send(ClientEvent::ComputerSessionFailed {
                                     bot_id,
+                                    status: computer_error_status(&e),
                                     message: e.to_string(),
                                     op: ComputerSessionOp::Load,
                                 });
@@ -1299,6 +1312,7 @@ pub(crate) async fn client_worker_loop(
                             Err(e) => {
                                 let _ = ev_tx.send(ClientEvent::ComputerSessionFailed {
                                     bot_id,
+                                    status: computer_error_status(&e),
                                     message: e.to_string(),
                                     op: ComputerSessionOp::Start,
                                 });
@@ -1314,6 +1328,7 @@ pub(crate) async fn client_worker_loop(
                             Err(e) => {
                                 let _ = ev_tx.send(ClientEvent::ComputerSessionFailed {
                                     bot_id,
+                                    status: computer_error_status(&e),
                                     message: e.to_string(),
                                     op: ComputerSessionOp::Takeover,
                                 });
@@ -1329,6 +1344,7 @@ pub(crate) async fn client_worker_loop(
                             Err(e) => {
                                 let _ = ev_tx.send(ClientEvent::ComputerSessionFailed {
                                     bot_id,
+                                    status: computer_error_status(&e),
                                     message: e.to_string(),
                                     op: ComputerSessionOp::Stop,
                                 });
@@ -1397,6 +1413,23 @@ mod tests {
         assert_ne!(key, provider_model_load_key("acp_opencode", &base, true));
         // A different rail never dedupes against this one.
         assert_ne!(key, provider_model_load_key("acp_cline", &base, false));
+    }
+
+    #[test]
+    fn computer_error_status_carries_the_http_status() {
+        let http = kumo_client::ClientError::Http(kumo_client::ApiError::new(
+            409,
+            "driver unavailable: missing_binary",
+            "{}",
+        ));
+        assert_eq!(computer_error_status(&http), Some(409));
+        let decode_err = serde_json::from_str::<serde_json::Value>("not json").unwrap_err();
+        let decode = kumo_client::ClientError::Decode {
+            status: 422,
+            body_text: "x".to_string(),
+            source: decode_err,
+        };
+        assert_eq!(computer_error_status(&decode), Some(422));
     }
 
     #[test]

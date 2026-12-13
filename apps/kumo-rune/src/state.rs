@@ -583,6 +583,10 @@ pub struct AppState {
     pub computer_frames: HashMap<String, rune::Image>,
     pub computer_frame_meta: HashMap<String, (u64, u64, u32, u32)>,
     pub computer_frame_errors: HashMap<String, u32>,
+    /// Last 204 frame reason per bot (raw server token, mapped to
+    /// Turkish at render from `computer_labels`), so an endless
+    /// Waiting row can say why no frame arrives.
+    pub computer_driver_reason: HashMap<String, String>,
     pub computer_frame_poll_stopped: HashSet<String>,
     pub computer_last_session_poll: HashMap<String, f64>,
     pub computer_last_frame_poll: HashMap<String, f64>,

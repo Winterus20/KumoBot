@@ -51,12 +51,14 @@ fn action_button(
     label: &str,
     theme: &UiTheme,
     bot_id: &str,
+    disabled: bool,
     f: fn(&mut AppState, &str),
 ) -> El {
     let bot_id = bot_id.to_string();
     el().key(key.to_string())
         .role("button")
         .label(label.to_string())
+        .disabled(disabled)
         .focusable(true)
         .h(hit::SM)
         .px(12.0)
@@ -135,6 +137,8 @@ pub(crate) fn computer_card(
     frame_stopped: bool,
     pending_takeover: Option<ComputerTakeoverAction>,
     action_error: Option<&str>,
+    loading: bool,
+    driver_reason: Option<&str>,
 ) -> El {
     let mut card = col()
         .key("panel-computer")
@@ -147,6 +151,7 @@ pub(crate) fn computer_card(
         .child(kv("Durum", facts.status.to_string(), theme))
         .child(kv("Son senkron", facts.last_sync.to_string(), theme))
         .child(kv("Daemon", facts.daemon.to_string(), theme));
+    let profile_mode = profile.map(|p| p.computer.mode);
     if let Some(profile) = profile {
         let cfg = &profile.computer;
         card = card.child(kv(
@@ -169,41 +174,58 @@ pub(crate) fn computer_card(
             }
         }
     }
+    // Mode on but no snapshot yet: say so instead of drawing nothing
+    // (the error line below stays visible outside the session block).
+    if session.is_none() && profile_mode.is_some_and(|m| m != ComputerMode::Off) {
+        card = card.child(note_line(
+            "panel-computer-session-missing",
+            computer_labels::SESSION_INFO_UNAVAILABLE_LINE,
+            theme.text_secondary,
+            theme,
+        ));
+    }
     if let Some(session) = session {
+        // Effective mode: the selected bot's stored profile wins over
+        // the snapshot's (a fresh mode pick must not resurrect the old
+        // driver row / start gate from a stale DTO).
+        let effective_mode = profile_mode.unwrap_or(session.mode);
         card = card.child(kv_inner(
             Some("panel-computer-session"),
             "Oturum",
             computer_labels::session_state_label(session.state).to_string(),
             theme,
         ));
-        if !session.driver.available {
-            // Sürücü yok sebebi görünür (Faz C §7): the dictionary
-            // reason first, the server's one-line detail after it.
-            let reason = match session.driver.reason {
-                Some(r) => computer_labels::driver_reason_label(r).to_string(),
-                None => {
-                    computer_labels::session_state_label(ComputerSessionState::NoDriver).to_string()
-                }
-            };
-            let value = match session.driver.detail.as_deref() {
-                Some(detail) if !detail.trim().is_empty() => format!("{reason} — {detail}"),
-                _ => reason,
-            };
-            card = card.child(kv_inner(
-                Some("panel-computer-driver"),
-                "Sürücü",
-                value,
-                theme,
-            ));
-        } else if session.driver.source == Some(ComputerDriverSource::Path)
-            && !session.driver.identity_verified
-        {
-            card = card.child(kv_inner(
-                Some("panel-computer-driver-identity"),
-                "Sürücü",
-                computer_labels::DRIVER_UNVERIFIED_LINE.to_string(),
-                theme,
-            ));
+        // Browser mode has no computer driver: the row never draws
+        // there (the bot panel hides it the same way).
+        if effective_mode != ComputerMode::Browser {
+            if !session.driver.available {
+                // Sürücü yok sebebi görünür (Faz C §7): the dictionary
+                // reason first, the server's one-line detail after it.
+                let reason = match session.driver.reason {
+                    Some(r) => computer_labels::driver_reason_label(r).to_string(),
+                    None => computer_labels::session_state_label(ComputerSessionState::NoDriver)
+                        .to_string(),
+                };
+                let value = match session.driver.detail.as_deref() {
+                    Some(detail) if !detail.trim().is_empty() => format!("{reason} — {detail}"),
+                    _ => reason,
+                };
+                card = card.child(kv_inner(
+                    Some("panel-computer-driver"),
+                    "Sürücü",
+                    value,
+                    theme,
+                ));
+            } else if session.driver.source == Some(ComputerDriverSource::Path)
+                && !session.driver.identity_verified
+            {
+                card = card.child(kv_inner(
+                    Some("panel-computer-driver-identity"),
+                    "Sürücü",
+                    computer_labels::DRIVER_UNVERIFIED_LINE.to_string(),
+                    theme,
+                ));
+            }
         }
         // One "Kontrol" row for the holder fact: the human holding
         // control keeps the takeover line; `holder: None` (unwired,
@@ -292,10 +314,20 @@ pub(crate) fn computer_card(
                         .pixels_fit(img.pixels(), rune::SurfaceFit::Fit),
                 );
             }
+            // An endless Waiting names its last 204 reason (Turkish)
+            // beside the wait instead of spinning silently.
+            let frame_value = match (frame_state, driver_reason) {
+                (ComputerFrameState::Waiting, Some(reason)) => format!(
+                    "{} — {}",
+                    computer_labels::frame_label(frame_state),
+                    computer_labels::frame_reason_label(reason)
+                ),
+                _ => computer_labels::frame_label(frame_state),
+            };
             card = card.child(kv_inner(
                 Some("panel-computer-frame"),
                 "Kare",
-                computer_labels::frame_label(frame_state),
+                frame_value,
                 theme,
             ));
             if frame_stopped {
@@ -304,6 +336,7 @@ pub(crate) fn computer_card(
                     computer_labels::button::RETRY,
                     theme,
                     &session.bot_id,
+                    loading,
                     AppState::retry_computer_frame,
                 ));
             }
@@ -312,6 +345,7 @@ pub(crate) fn computer_card(
                 computer_labels::button::STOP,
                 theme,
                 &session.bot_id,
+                loading,
                 AppState::stop_computer_session,
             ));
             card = card.child(note_line(
@@ -319,6 +353,24 @@ pub(crate) fn computer_card(
                 computer_labels::button::STOP_ESC_HINT,
                 theme.text_faint,
                 theme,
+            ));
+        }
+        // Başlat: mode on but the session was never started (or has no
+        // driver verdict yet) — the one path that may spawn it. Without
+        // this button an Off/NoDriver session is a dead end.
+        if effective_mode != ComputerMode::Off
+            && matches!(
+                session.state,
+                ComputerSessionState::Off | ComputerSessionState::NoDriver
+            )
+        {
+            card = card.child(action_button(
+                "panel-computer-start",
+                computer_labels::button::START,
+                theme,
+                &session.bot_id,
+                loading,
+                AppState::start_computer_session,
             ));
         }
         if matches!(
@@ -330,17 +382,21 @@ pub(crate) fn computer_card(
                 computer_labels::button::RESTART,
                 theme,
                 &session.bot_id,
+                loading,
                 AppState::start_computer_session,
             ));
         }
-        if let Some(err) = action_error {
-            card = card.child(note_line(
-                "panel-computer-action-error",
-                err,
-                theme.danger,
-                theme,
-            ));
-        }
+    }
+    // The action error lives OUTSIDE the session block: a failed
+    // start/load whose snapshot never landed must still say so (its
+    // Turkish line lands here even with `session: None`).
+    if let Some(err) = action_error {
+        card = card.child(note_line(
+            "panel-computer-action-error",
+            err,
+            theme.danger,
+            theme,
+        ));
     }
     card
 }

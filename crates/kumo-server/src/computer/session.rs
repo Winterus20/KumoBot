@@ -8,7 +8,7 @@
 //! transition is published as a persisted `ComputerSessionChanged` event.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -62,6 +62,23 @@ pub struct SessionDeps<'a> {
 /// Why `start` failed; the handler maps it to a 409 with this message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StartFailure {
+    pub message: String,
+}
+
+/// Success arm of [`ComputerSessionManager::ensure_computer_registered`]:
+/// the clone is registered (or was already) and allowlisted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComputerRegistered {
+    pub server_id: String,
+    pub status: ComputerDriverStatus,
+}
+
+/// Failure arm of [`ComputerSessionManager::ensure_computer_registered`]:
+/// carries exactly the driver status and client-facing message `start`
+/// has always produced from Phase B, so the handler mapping is unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComputerEnsureFailure {
+    pub status: ComputerDriverStatus,
     pub message: String,
 }
 
@@ -162,6 +179,58 @@ pub fn disconnected_should_fire(
         .unwrap_or(false)
 }
 
+/// Pure reverse decision for the GET-time refresh (AUDIT-LIFE #2): a
+/// `Disconnected` session returns to `Ready` when its clone registration
+/// is believed present (`has_clone`), the MCP shim row reports
+/// `Connected`, and the last successful driver call is fresh (within
+/// [`COMPUTER_DISCONNECT_AFTER`]). This is the warm-ensure heal path: a
+/// successful warm registration stamps liveness and re-registers the
+/// shim but deliberately never settles a session state
+/// (`note_warm_registered` keeps `Disconnected`), so without this
+/// reverse transition the card would keep saying "Bağlantı koptu" while
+/// the tools already work again. No stamp never fires — liveness is
+/// never fabricated. Extracted beside [`disconnected_should_fire`] so
+/// the transition is unit-testable without a fake shim process.
+pub fn ready_restore_should_fire(
+    state: ComputerSessionState,
+    has_clone: bool,
+    mcp_connected: bool,
+    last_driver_ok_at: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if state != ComputerSessionState::Disconnected || !has_clone || !mcp_connected {
+        return false;
+    }
+    last_driver_ok_at
+        .map(|t| age_of(t, now) <= COMPUTER_DISCONNECT_AFTER)
+        .unwrap_or(false)
+}
+
+/// Driver status derived at snapshot time from registration +
+/// allowlist evidence (the `resolve_status` pattern without a path
+/// probe): a stale stored verdict (`Off`/`NotStarted` from before the
+/// clone was warmed) must not keep reporting the driver missing when
+/// the shim is in fact registered AND on this bot's allowlist. Both
+/// facts are required — either alone proves nothing about this bot.
+/// An already-available stored status (or missing evidence) passes
+/// through untouched; the stored source/version ride along when the
+/// derivation fires.
+pub(crate) fn derived_driver_status(
+    stored: &ComputerDriverStatus,
+    registered: bool,
+    allowlisted: bool,
+) -> ComputerDriverStatus {
+    if stored.available || !registered || !allowlisted {
+        return stored.clone();
+    }
+    ComputerDriverStatus {
+        available: true,
+        reason: None,
+        detail: None,
+        ..stored.clone()
+    }
+}
+
 #[cfg(test)]
 pub fn app_kind_from_list_apps(kind: Option<&str>) -> ComputerAppKind {
     match kind {
@@ -241,6 +310,51 @@ impl SessionInner {
                     | ComputerSessionState::Ready
                     | ComputerSessionState::Disconnected
             )
+    }
+
+    /// Record a successful warm registration (no explicit `start`):
+    /// the driver fields and the registration-presence flag become
+    /// truthful, but registration is NOT a session (contract §1.6) —
+    /// the state is never settled to `Ready` here. The one exception
+    /// retires a stale `NoDriver` verdict to `Off`: an available
+    /// driver beside a `NoDriver` state would contradict itself in
+    /// the same DTO.
+    pub(crate) fn note_warm_registered(&mut self, server_id: String, status: ComputerDriverStatus) {
+        self.driver = status;
+        self.server_id = server_id;
+        self.clone_active = true;
+        if self.state == ComputerSessionState::NoDriver {
+            self.set_state(ComputerSessionState::Off);
+        }
+    }
+
+    /// Reverse `Disconnected` transition (AUDIT-LIFE #2): settle back
+    /// to `Ready` when [`ready_restore_should_fire`] passes for the
+    /// caller-supplied MCP/liveness evidence. Returns whether the state
+    /// changed, so the snapshot path can emit the session event.
+    /// `note_warm_registered` alone never does this (registration is
+    /// not a session, §1.6) — only this GET-time refresh heals a
+    /// `Disconnected` record whose warm ensure proved the shim live
+    /// again. The frame stays cleared (the disconnect dropped it; a
+    /// stale frame must never resurrect with the state).
+    fn restore_ready_if_live(
+        &mut self,
+        mcp_connected: bool,
+        last_driver_ok_at: Option<Instant>,
+        now: Instant,
+    ) -> bool {
+        if ready_restore_should_fire(
+            self.state,
+            self.clone_active,
+            mcp_connected,
+            last_driver_ok_at,
+            now,
+        ) {
+            self.set_state(ComputerSessionState::Ready);
+            true
+        } else {
+            false
+        }
     }
 
     pub(crate) fn frame_age_ms(&self, now: Instant) -> Option<u64> {
@@ -656,6 +770,54 @@ impl ComputerSessionManager {
             // even when no explicit target bind ever happened.
             let notify_kind = self.sync_target_in(&mut inner);
             let transitioned = self.refresh_disconnected(deps, &mut inner).await;
+            // Fresh driver derivation: a record created (or left
+            // stale) before a warm/boot registration must not report
+            // the `Off`/`NotStarted` default beside a registered,
+            // allowlisted clone. Both facts gate the heal; the
+            // session state itself is never settled to `Ready` here
+            // (§1.6) — only a stale `NoDriver` verdict retires to
+            // `Off`, matching `note_warm_registered`. The `stopping`
+            // half mirrors the warm guard: stop's phase 1 already took
+            // `clone_active = false` under this lock and set `stopping`
+            // while teardown runs unlocked, so healing here would
+            // resurrect `clone_active = true` beside a shim already
+            // being torn down.
+            if matches!(mode, ComputerMode::Computer | ComputerMode::Vm)
+                && !inner.driver.available
+                && inner.state != ComputerSessionState::Starting
+                && !inner.stopping
+            {
+                let registered = matches!(
+                    deps.mcp.get_server(&inner.server_id).await,
+                    Some(summary)
+                        if !matches!(
+                            summary.status,
+                            McpServerStatus::Error | McpServerStatus::Disconnected
+                        )
+                );
+                if registered {
+                    let allowlisted = deps
+                        .bot_manager
+                        .get_bot(bot_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|bot| {
+                            bot.computer
+                                .mcp_servers
+                                .iter()
+                                .any(|id| id == &inner.server_id)
+                        });
+                    let derived = derived_driver_status(&inner.driver, registered, allowlisted);
+                    if derived.available {
+                        inner.driver = derived;
+                        inner.clone_active = true;
+                        if inner.state == ComputerSessionState::NoDriver {
+                            inner.set_state(ComputerSessionState::Off);
+                        }
+                    }
+                }
+            }
             let dto = inner.to_dto(
                 mode,
                 self.control_ref(),
@@ -674,6 +836,22 @@ impl ComputerSessionManager {
     }
 
     async fn refresh_disconnected(&self, deps: &SessionDeps<'_>, inner: &mut SessionInner) -> bool {
+        // AUDIT-LIFE #2 reverse transition: a warm ensure that revived
+        // the shim stamps fresh liveness but leaves the state
+        // `Disconnected` (registration is not a session) — heal it back
+        // to `Ready` here when the clone is `Connected` again and the
+        // liveness stamp is fresh, so the card stops reporting a dead
+        // connection while the tools work.
+        if inner.state == ComputerSessionState::Disconnected {
+            let mcp_connected = matches!(
+                deps.mcp.get_server(&inner.server_id).await,
+                Some(summary) if summary.status == McpServerStatus::Connected
+            );
+            let last_ok = self
+                .control_ref()
+                .and_then(|c| c.last_driver_ok_at(&inner.bot_id));
+            return inner.restore_ready_if_live(mcp_connected, last_ok, Instant::now());
+        }
         if inner.state != ComputerSessionState::Ready || !inner.clone_active {
             return false;
         }
@@ -853,6 +1031,109 @@ impl ComputerSessionManager {
             driver::stop_clone(deps.mcp, bot_id).await;
         }
 
+        // Resolve → register → allowlist, via the shared lazy-ensure
+        // core (the same code the PATCH warm-up and turn bootstrap
+        // call). `Some(generation)` keeps Phase B's in-flight status
+        // publish; every failure status/message is the core's, verbatim,
+        // so the 409 mapping below is unchanged.
+        let registered = match self
+            .ensure_computer_registered(deps, bot_id, home, Some(generation))
+            .await
+        {
+            Ok(registered) => registered,
+            Err(failure) => {
+                return Err(self
+                    .fail_start(
+                        &arc,
+                        deps,
+                        mode,
+                        generation,
+                        failure.status,
+                        failure.message,
+                    )
+                    .await);
+            }
+        };
+        let ComputerRegistered { server_id, status } = registered;
+
+        // Phase C (short lock): commit only if no stop intervened.
+        let dto = {
+            let mut inner = arc.lock().await;
+            if inner.start_generation != generation || inner.state != ComputerSessionState::Starting
+            {
+                None
+            } else {
+                inner.driver = status;
+                inner.server_id = server_id;
+                inner.clone_active = true;
+                inner.set_state(ComputerSessionState::Ready);
+                Some(inner.to_dto(
+                    mode,
+                    self.control_ref(),
+                    deps.agent.is_turn_active(bot_id),
+                    Instant::now(),
+                ))
+            }
+        };
+        let Some(dto) = dto else {
+            // Stopped while starting: discard the clone we just brought
+            // up (scope drop kills its shim); the stop already published
+            // the settled state.
+            driver::stop_clone(deps.mcp, bot_id).await;
+            return Err(StartFailure {
+                message: "start cancelled: session was stopped".to_string(),
+            });
+        };
+        self.note_driver_ok(bot_id);
+        emit_session_changed(deps, &dto).await;
+        Ok(dto)
+    }
+
+    /// Lazy-ensure the bot's computer clone registration (resolve →
+    /// register → allowlist), idempotent. This is the single Phase B
+    /// core shared by `start` (which owns the session claim/commit
+    /// around it) and by the warm-up paths that must make the computer
+    /// tools exist without a session lifecycle of their own: the
+    /// mode-switch PATCH spawn and a future turn bootstrap.
+    ///
+    /// Semantics, exactly as `start`'s Phase B has always behaved:
+    /// - driver resolution is fail-closed (`MissingBinary` /
+    ///   unsupported version / no data home → [`ComputerEnsureFailure`]
+    ///   with the same status and message `start` maps to its 409);
+    /// - registration is the direct-shim audit in `kumo-mcp`
+    ///   (`AlreadyRegistered` when a healthy clone is merely
+    ///   re-ensured: same id, no respawn);
+    /// - the allowlist write is the per-bot-locked, append-once
+    ///   `write_computer_allowlist_id` rule, fail-closed outside
+    ///   `Computer`/`Vm` modes (the registered clone is removed again
+    ///   when the write refuses).
+    ///
+    /// The whole resolve → register → allowlist sequence runs under the
+    /// per-bot clone lock (the browser ensure's lock), so a PATCH
+    /// warm-up racing a `start` for the same bot serializes instead of
+    /// double-registering one sham id; unrelated bots stay parallel.
+    ///
+    /// Session-state discipline: this never claims or settles a session.
+    /// With `start_generation = Some(gen)` (only `start` passes it) the
+    /// resolved driver status is published for GET readers exactly as
+    /// Phase B always did (generation-guarded, `Starting` only). Warm
+    /// calls (`None`) update the session record's driver fields on
+    /// success ([`SessionInner::note_warm_registered`]) — registering
+    /// a clone is not starting a session (§1.6: only explicit `start`
+    /// commits `Ready`, so the state stays `Off`), but the DTO's
+    /// driver must not keep reporting the stale `NotStarted` default
+    /// beside a live registration; liveness is likewise stamped after
+    /// a successful registration probe, as in `start`.
+    pub async fn ensure_computer_registered(
+        &self,
+        deps: &SessionDeps<'_>,
+        bot_id: &str,
+        home: Option<&Path>,
+        start_generation: Option<u64>,
+    ) -> Result<ComputerRegistered, ComputerEnsureFailure> {
+        let lock = crate::handlers::clone_lock_for(bot_id);
+        let _guard = lock.lock_owned().await;
+
         let Some(home) = home else {
             let status = ComputerDriverStatus {
                 available: false,
@@ -860,19 +1141,13 @@ impl ComputerSessionManager {
                 detail: Some("driver data home is unknown (in-memory database)".to_string()),
                 ..Default::default()
             };
-            return Err(self
-                .fail_start(
-                    &arc,
-                    deps,
-                    mode,
-                    generation,
-                    status,
-                    format!(
-                        "driver unavailable: {}",
-                        driver::reason_token(ComputerDriverUnavailableReason::MissingBinary)
-                    ),
-                )
-                .await);
+            return Err(ComputerEnsureFailure {
+                message: format!(
+                    "driver unavailable: {}",
+                    driver::reason_token(ComputerDriverUnavailableReason::MissingBinary)
+                ),
+                status,
+            });
         };
 
         let (resolution, mut status) = driver::resolve_status(home);
@@ -882,11 +1157,12 @@ impl ComputerSessionManager {
                 .unwrap_or(ComputerDriverUnavailableReason::MissingBinary);
             let message =
                 unavailable_message(reason, status.version.as_deref(), status.detail.as_deref());
-            return Err(self
-                .fail_start(&arc, deps, mode, generation, status, message)
-                .await);
+            return Err(ComputerEnsureFailure { status, message });
         }
-        Self::publish_start_status(&arc, generation, &status).await;
+        if let Some(generation) = start_generation {
+            let arc = self.session_for(bot_id);
+            Self::publish_start_status(&arc, generation, &status).await;
+        }
 
         let driver_path = resolution.path.clone().unwrap_or_default();
 
@@ -930,66 +1206,40 @@ impl ComputerSessionManager {
                         detail
                     )
                 };
-                return Err(self
-                    .fail_start(&arc, deps, mode, generation, status, message)
-                    .await);
+                return Err(ComputerEnsureFailure { status, message });
             }
         };
         // Liveness: registration's readiness probe is a successful
         // driver call; stamp it now so the GET-time `Disconnected` age
         // check has a baseline even before the first agent read or
-        // frame lands (the commit below stamps again, as before).
+        // frame lands (the `start` commit stamps again, as before).
         self.note_driver_ok(bot_id);
 
-        if let Err(err) = write_computer_allowlist_id(deps, bot_id, &server_id).await {
+        if let Err(err) = write_computer_allowlist_id_unlocked(deps, bot_id, &server_id).await {
             warn!(bot_id = %bot_id, error = %err, "could not allowlist the computer driver server");
             status.available = false;
             status.reason = Some(ComputerDriverUnavailableReason::HandshakeFailed);
             status.detail = Some(err);
             driver::stop_clone(deps.mcp, bot_id).await;
-            return Err(self
-                .fail_start(
-                    &arc,
-                    deps,
-                    mode,
-                    generation,
-                    status,
-                    "could not allowlist the driver server".to_string(),
-                )
-                .await);
+            return Err(ComputerEnsureFailure {
+                status,
+                message: "could not allowlist the driver server".to_string(),
+            });
         }
 
-        // Phase C (short lock): commit only if no stop intervened.
-        let dto = {
+        // Warm success: make the session record's driver fields
+        // truthful without claiming a session (see the doc above).
+        // An in-flight explicit start owns the record in that window,
+        // so the warm update yields to `Starting`/`stopping` there.
+        if start_generation.is_none() {
+            let arc = self.session_for(bot_id);
             let mut inner = arc.lock().await;
-            if inner.start_generation != generation || inner.state != ComputerSessionState::Starting
-            {
-                None
-            } else {
-                inner.driver = status;
-                inner.server_id = server_id;
-                inner.clone_active = true;
-                inner.set_state(ComputerSessionState::Ready);
-                Some(inner.to_dto(
-                    mode,
-                    self.control_ref(),
-                    deps.agent.is_turn_active(bot_id),
-                    Instant::now(),
-                ))
+            if inner.state != ComputerSessionState::Starting && !inner.stopping {
+                inner.note_warm_registered(server_id.clone(), status.clone());
             }
-        };
-        let Some(dto) = dto else {
-            // Stopped while starting: discard the clone we just brought
-            // up (scope drop kills its shim); the stop already published
-            // the settled state.
-            driver::stop_clone(deps.mcp, bot_id).await;
-            return Err(StartFailure {
-                message: "start cancelled: session was stopped".to_string(),
-            });
-        };
-        self.note_driver_ok(bot_id);
-        emit_session_changed(deps, &dto).await;
-        Ok(dto)
+        }
+
+        Ok(ComputerRegistered { server_id, status })
     }
 
     /// Publish the in-flight start's driver status for GET readers
@@ -1064,13 +1314,26 @@ impl ComputerSessionManager {
             // the session.
             inner.start_generation += 1;
             let generation = inner.start_generation;
-            let was_active = inner.clone_active
+            // AUDIT-LIFE #6: a warm-only registration can exist in the
+            // MCP manager while this record's `clone_active` is false
+            // (the record was forgotten/recreated, or the warm ensure
+            // yielded to an in-flight start and never stamped the
+            // record). Trusting `clone_active` alone made mode-off
+            // PATCHes and bot deletes return without ever stopping
+            // that shim — leaking its process and, on complete delete,
+            // blocking the profile-dir removal. Registration presence
+            // is therefore part of teardown ownership too.
+            let shim_registered = deps.mcp.get_server(&inner.server_id).await.is_some();
+            let mut was_active = inner.clone_active
                 || matches!(
                     inner.state,
                     ComputerSessionState::Starting
                         | ComputerSessionState::Ready
                         | ComputerSessionState::Disconnected
                 );
+            if shim_registered {
+                was_active = true;
+            }
             if was_active {
                 if let Some(control) = self.control_ref() {
                     control.stop(bot_id);
@@ -1080,13 +1343,48 @@ impl ComputerSessionManager {
             inner.clone_active = false;
             inner.frame = None;
             let previous = inner.state;
-            if had_clone {
+            if had_clone || shim_registered {
                 // Teardown owner: state settles in phase 3, after the
                 // old shim is actually down.
                 inner.stopping = true;
             }
-            (had_clone, generation, was_active, previous)
+            (
+                had_clone || shim_registered,
+                generation,
+                was_active,
+                previous,
+            )
         };
+
+        // AUDIT-LIFE #6 (one-line pattern): stop the shim
+        // unconditionally and idempotently BEFORE the `had_clone`
+        // branch — `stop_clone` on an absent registration is a cheap
+        // map-miss, and no teardown path (explicit stop, mode-off
+        // PATCH, bot delete via `teardown_computer_session`) may ever
+        // again skip it because the session record failed to mirror
+        // the registration. When this stop owns the teardown,
+        // `stopping` (set above) keeps a concurrent `start` polling
+        // instead of re-registering into the middle of the removal.
+        driver::stop_clone(deps.mcp, bot_id).await;
+
+        // SEC-D (V-SECD minor #3): stop returns the holder to `Bot`
+        // (`control.stop` in phase 1), so clear the relay takeover flag
+        // here — this single site covers both settle paths below (the
+        // inline `!had_clone` return and phase 3), including the
+        // mode-off/bot-delete teardown, which also lands here. Without
+        // it a leftover flag would make the proxy refuse mutations for
+        // up to its honoured-age lapse after a restart, even though the
+        // server holder is `Bot` again. Best-effort like hand-back: a
+        // failed clear only warns, leaving the proxy refusing mutations
+        // (the safe direction) until the flag lapses.
+        if let Err(err) =
+            sync_takeover_flag(deps.db, bot_id, ComputerTakeoverAction::HandBack).await
+        {
+            warn!(
+                bot_id = %bot_id, error = %err,
+                "takeover flag clear failed on stop; relay proxy keeps refusing mutations until the flag lapses"
+            );
+        }
 
         // No clone to tear down (never started, already stopped, or a
         // concurrent stop is the teardown owner): settle inline under
@@ -1129,9 +1427,9 @@ impl ComputerSessionManager {
             };
         }
 
-        // Phase 2 (no lock): tear the old clone down — dropping the
-        // registration drops its scope, which kills the direct shim.
-        driver::stop_clone(deps.mcp, bot_id).await;
+        // Phase 2 already ran above (the unconditional pre-branch
+        // `stop_clone`): dropping the registration drops its scope,
+        // which kills the direct shim.
 
         // Phase 3 (short lock): clear `stopping` and settle the state,
         // unless a later stop already settled it (generation moved —
@@ -1201,6 +1499,23 @@ impl ComputerSessionManager {
             }
         }
 
+        // SEC-D write-first gate for `take` (V-SECD major #1): the relay
+        // proxy probes the takeover flag file and reads a MISSING flag as
+        // `Bot` (see `kumo_mcp::proxy::probe_takeover_holder`), so the
+        // flag must land BEFORE the holder flips to `User`. If the write
+        // fails (unknown data home, unwritable flag) the takeover is NOT
+        // applied: `control.take` is never reached, the holder stays
+        // `Bot`, `request_id` is not consumed, and the error surfaces as
+        // the handler's 409 — a retry with the same `request_id` can
+        // still succeed. This also runs on replay: the holder is already
+        // `User`, and rewriting the flag before reporting the
+        // replayed/no-op success repairs a transient earlier write
+        // failure instead of leaving the proxy fail-open (missing flag
+        // reads `Bot`) for the whole takeover.
+        if matches!(action, ComputerTakeoverAction::Take) {
+            sync_takeover_flag(deps.db, bot_id, action).await?;
+        }
+
         let change = match action {
             ComputerTakeoverAction::Take => control.take(bot_id, request_id),
             ComputerTakeoverAction::HandBack => control.hand_back(bot_id, request_id),
@@ -1214,6 +1529,22 @@ impl ComputerSessionManager {
                 deps.agent.push_system_update(
                     bot_id,
                     "<system-update type=\"computer\">control returned; re-read state before acting</system-update>",
+                );
+            }
+        }
+        // Hand-back flag clearing stays best-effort AFTER the apply
+        // (applied and replay alike, so a replay retries a previously
+        // failed clear): a failure leaves the flag in place and the proxy
+        // keeps refusing mutations — the safe direction — until a retry,
+        // a later take → hand-back cycle, or the flag's honoured-age
+        // lapse. Take has no post-apply sync: its write already gated
+        // the apply above.
+        if matches!(action, ComputerTakeoverAction::HandBack) && (change.applied || change.replayed)
+        {
+            if let Err(err) = sync_takeover_flag(deps.db, bot_id, action).await {
+                warn!(
+                    bot_id = %bot_id, error = %err,
+                    "takeover flag clear failed after hand-back; relay proxy keeps refusing mutations until a retry clears the flag or it lapses"
                 );
             }
         }
@@ -1397,6 +1728,12 @@ fn unavailable_message(
 /// driver surface exists only in those modes, so a start that reaches
 /// this helper in `Off`/`Browser` mode is a bug and must surface as
 /// the start's 409, never as a silent success with no allowlist entry.
+///
+/// Test-only surface: production ensures hold the per-bot clone lock
+/// across register → allowlist and call the `_unlocked` body directly;
+/// this locking wrapper exists for the handler unit tests that pin the
+/// lock + fail-closed semantics in isolation.
+#[cfg(test)]
 pub async fn write_computer_allowlist_id(
     deps: &SessionDeps<'_>,
     bot_id: &str,
@@ -1404,6 +1741,18 @@ pub async fn write_computer_allowlist_id(
 ) -> Result<(), String> {
     let lock = crate::handlers::clone_lock_for(bot_id);
     let _guard = lock.lock_owned().await;
+    write_computer_allowlist_id_unlocked(deps, bot_id, server_id).await
+}
+
+/// `write_computer_allowlist_id` body without the per-bot lock, for
+/// callers that already hold [`crate::handlers::clone_lock_for`] across
+/// the whole ensure (register → allowlist) so a concurrent ensure for
+/// the same bot cannot interleave between the two steps.
+async fn write_computer_allowlist_id_unlocked(
+    deps: &SessionDeps<'_>,
+    bot_id: &str,
+    server_id: &str,
+) -> Result<(), String> {
     let bot = deps
         .bot_manager
         .get_bot(bot_id)
@@ -1433,6 +1782,67 @@ pub async fn write_computer_allowlist_id(
         .await
         .map_err(|err| format!("could not allowlist the driver server: {err}"))?;
     Ok(())
+}
+
+/// SEC-D relay holder flag sync: `take` writes, `hand_back`/stop clear
+/// the takeover flag the BOOT-RELAY proxy probes before forwarding
+/// mutations (`kumo_mcp::proxy`). The flag path is defined once in
+/// `kumo-mcp` ([`kumo_mcp::proxy::takeover_flag_path`]); this side only
+/// resolves the same daemon data home the handlers derive from SQLite's
+/// main database file (`resolve_data_home`'s derivation, repeated off
+/// `deps.db` because this layer has no `AppState` handle).
+///
+/// Honest failure semantics (V-SECD major #1 — the old "missing flag
+/// probes `Unknown`, mutations stay fail-closed" claim was wrong: a
+/// missing flag probes `Bot`, so a failed take-write used to leave the
+/// proxy fail-OPEN while the server holder was already `User`):
+/// - `Take`: returns `Err` when the home cannot be resolved or the
+///   write fails. `apply_takeover` propagates it BEFORE calling
+///   `control.take`, so a failed write means no takeover at all.
+/// - `HandBack` (and the stop clear): the caller treats `Err` as
+///   best-effort and only warns — a leftover flag keeps the proxy
+///   refusing mutations, which is the safe direction.
+///
+/// Replay/no-op `take` calls re-run this sync (see `apply_takeover`),
+/// so a transient failure is retried instead of persisting for the
+/// whole takeover; replayed `hand_back` calls re-run the clear.
+async fn sync_takeover_flag(
+    db: &Db,
+    bot_id: &str,
+    action: ComputerTakeoverAction,
+) -> Result<(), String> {
+    let db_file = db
+        .call(|conn| {
+            let mut stmt = conn.prepare("PRAGMA database_list")?;
+            let mut rows = stmt.query([])?;
+            let mut main_file: Option<String> = None;
+            while let Some(row) = rows.next()? {
+                let name: String = row.get(1)?;
+                let file: String = row.get(2)?;
+                if name == "main" && !file.is_empty() {
+                    main_file = Some(file);
+                }
+            }
+            Ok(main_file)
+        })
+        .await
+        .ok()
+        .flatten();
+    let home: Option<PathBuf> = db_file
+        .as_deref()
+        .and_then(|file| Path::new(file).parent())
+        .and_then(|parent| std::path::absolute(parent).ok());
+    let Some(home) = home else {
+        return Err(
+            "takeover flag sync unavailable: daemon data home is unknown (in-memory database)"
+                .to_string(),
+        );
+    };
+    let result = match action {
+        ComputerTakeoverAction::Take => kumo_mcp::proxy::write_takeover_flag(&home, bot_id),
+        ComputerTakeoverAction::HandBack => kumo_mcp::proxy::clear_takeover_flag(&home, bot_id),
+    };
+    result.map_err(|err| format!("takeover flag sync failed: {err}"))
 }
 
 /// Persist + broadcast one `ComputerSessionChanged` event (the approval
@@ -1502,6 +1912,34 @@ pub(crate) async fn sweep_sessions(
 pub async fn sweep_computer_sessions(state: AppState) -> ComputerSweepReport {
     let home = crate::handlers::resolve_data_home(&state).await;
     sweep_sessions(&state.computer_sessions, home.as_deref()).await
+}
+
+/// State-level lazy ensure: resolve → register → allowlist one bot's
+/// computer clone and return its server id (the `teardown_computer_session`
+/// counterpart for the mode-switch warm-up and any server-side turn
+/// bootstrap). The data home is derived from the live database exactly
+/// as `start` derives it; an in-memory database (no home) fails closed
+/// with the same `MissingBinary` verdict instead of inventing a path.
+///
+/// This registers the clone only — it never claims/commits a session, so
+/// a bot warmed this way still reports `Off`/`Stopped` until an explicit
+/// `start`. Safe to call repeatedly: a healthy clone re-ensures to the
+/// same id with no respawn and no duplicate allowlist entry.
+pub async fn ensure_computer_registered(state: &AppState, bot_id: &str) -> Result<String, String> {
+    let home = crate::handlers::resolve_data_home(state).await;
+    let deps = SessionDeps {
+        db: &state.db,
+        event_tx: &state.event_tx,
+        mcp: &state.mcp_manager,
+        bot_manager: &state.bot_manager,
+        agent: &state.agent_loop,
+    };
+    state
+        .computer_sessions
+        .ensure_computer_registered(&deps, bot_id, home.as_deref(), None)
+        .await
+        .map(|registered| registered.server_id)
+        .map_err(|failure| failure.message)
 }
 
 /// Synchronous computer teardown for the mode-off PATCH path and bot
@@ -1611,6 +2049,121 @@ mod tests {
             now
         ));
         assert!(!disconnected_should_fire(ready, false, true, stale, now));
+    }
+
+    #[test]
+    fn disconnected_restores_ready_after_warm_ensure() {
+        // AUDIT-LIFE #2: a successful warm ensure stamps liveness and
+        // re-registers the shim but (correctly) never settles `Ready`
+        // itself; the GET-time reverse transition then heals
+        // `Disconnected -> Ready` when the clone is `Connected` and
+        // the liveness stamp is fresh.
+        let now = Instant::now();
+        let fresh = Some(now);
+        let stale = Some(now - COMPUTER_DISCONNECT_AFTER - Duration::from_secs(1));
+        let available = ComputerDriverStatus {
+            available: true,
+            ..Default::default()
+        };
+        let mut inner = SessionInner::new("bot_1");
+        inner.state = ComputerSessionState::Disconnected;
+        inner.note_warm_registered("computer-bot_1".to_string(), available);
+        assert_eq!(
+            inner.state,
+            ComputerSessionState::Disconnected,
+            "warm registration alone never settles a session (§1.6)"
+        );
+        assert!(inner.clone_active, "warm ensure recorded the registration");
+
+        assert!(inner.restore_ready_if_live(true, fresh, now));
+        assert_eq!(inner.state, ComputerSessionState::Ready);
+
+        // Negative matrix on the pure decision.
+        let d = ComputerSessionState::Disconnected;
+        assert!(
+            !ready_restore_should_fire(d, true, false, fresh, now),
+            "a dead/absent clone never restores"
+        );
+        assert!(
+            !ready_restore_should_fire(d, true, true, stale, now),
+            "stale liveness never restores"
+        );
+        assert!(
+            !ready_restore_should_fire(d, true, true, None, now),
+            "no liveness stamp never restores (never fabricated)"
+        );
+        assert!(
+            !ready_restore_should_fire(d, false, true, fresh, now),
+            "no clone on record never restores"
+        );
+        assert!(
+            !ready_restore_should_fire(ComputerSessionState::Ready, true, true, fresh, now),
+            "only Disconnected restores"
+        );
+        // Exactly at the boundary restores (the disconnect side needs
+        // strictly older than the window).
+        assert!(ready_restore_should_fire(
+            d,
+            true,
+            true,
+            Some(now - COMPUTER_DISCONNECT_AFTER),
+            now
+        ));
+    }
+
+    #[test]
+    fn warm_registration_updates_driver_without_starting_a_session() {
+        // P0-2: after a warm ensure the snapshot must report the
+        // resolved (available) driver while the session state stays
+        // Off — registration is not a session (§1.6), and the stale
+        // `NotStarted` default must not survive it.
+        let available = ComputerDriverStatus {
+            available: true,
+            ..Default::default()
+        };
+        let mut inner = SessionInner::new("bot_1");
+        assert_eq!(inner.state, ComputerSessionState::Off);
+        assert!(!inner.driver.available, "the stale default starts false");
+        inner.note_warm_registered("computer-bot_1".to_string(), available);
+        let dto = inner.to_dto(ComputerMode::Computer, None, false, Instant::now());
+        assert_eq!(dto.state, ComputerSessionState::Off, "still not a session");
+        assert!(dto.driver.available, "the driver field tells the truth");
+        assert_eq!(dto.driver.reason, None);
+        assert!(inner.clone_active, "the registration is recorded");
+
+        // A stale NoDriver verdict retires to Off (never Ready) when
+        // the warm registration proves the driver available.
+        let mut inner = SessionInner::new("bot_1");
+        inner.state = ComputerSessionState::NoDriver;
+        inner.note_warm_registered(
+            "computer-bot_1".to_string(),
+            ComputerDriverStatus {
+                available: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(inner.state, ComputerSessionState::Off);
+    }
+
+    #[test]
+    fn derived_driver_status_needs_registration_and_allowlist() {
+        let stored = ComputerDriverStatus {
+            reason: Some(ComputerDriverUnavailableReason::NotStarted),
+            ..Default::default()
+        };
+        let healed = derived_driver_status(&stored, true, true);
+        assert!(healed.available);
+        assert_eq!(healed.reason, None);
+        // Either fact alone proves nothing about this bot.
+        assert!(!derived_driver_status(&stored, true, false).available);
+        assert!(!derived_driver_status(&stored, false, true).available);
+        assert!(!derived_driver_status(&stored, false, false).available);
+        // An available stored status passes through untouched.
+        let available = ComputerDriverStatus {
+            available: true,
+            ..Default::default()
+        };
+        assert!(derived_driver_status(&available, false, false).available);
     }
 
     #[test]
@@ -2006,6 +2559,282 @@ mod tests {
             ComputerControlHolder::Bot,
             "control.stop returns the holder to the bot"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // -----------------------------------------------------------------
+    // SEC-D write-first takeover flag gate (V-SECD major #1 + minor #3)
+    // -----------------------------------------------------------------
+
+    /// Minimal owners behind one [`SessionDeps`] for takeover tests.
+    /// Built exactly like the handlers test harness (same constructors);
+    /// only the pieces `apply_takeover`/`stop` touch are exercised (the
+    /// session record, the shared control, the flag file under the db
+    /// home) — no driver shim is ever spawned.
+    struct TakeoverDepsFixture {
+        db: Db,
+        event_tx: broadcast::Sender<kumo_proto::EventEnvelope>,
+        mcp: McpManager,
+        bot_manager: BotManager,
+        agent: AgentLoop,
+    }
+
+    impl TakeoverDepsFixture {
+        fn new(root: PathBuf, db: Db) -> Self {
+            let plugins_dir = root.join("plugins");
+            std::fs::create_dir_all(&plugins_dir).expect("plugins dir");
+            let vault =
+                kumo_security::Vault::open(root.join("vault.json"), Some("test-master-key"))
+                    .expect("test vault");
+            // No retained receiver: takeover/stop tests never consume
+            // events, and the emit paths ignore a failed send.
+            let (event_tx, _event_rx) = broadcast::channel::<kumo_proto::EventEnvelope>(128);
+            let approval_gate =
+                kumo_security::ApprovalGate::with_broadcaster(db.clone(), event_tx.clone());
+            let plugin_manager = kumo_hooks::PluginManager::new(
+                &plugins_dir,
+                db.clone(),
+                vault.clone(),
+                approval_gate.clone(),
+                event_tx.clone(),
+            );
+            let memory = kumo_memory::MemoryEngine::new(
+                db.clone(),
+                plugin_manager.clone(),
+                event_tx.clone(),
+                kumo_memory::MemoryConfig::default(),
+            );
+            let bot_manager = BotManager::new(db.clone(), event_tx.clone());
+            let mcp = McpManager::new();
+            let agent = AgentLoop::new(
+                db.clone(),
+                vault.clone(),
+                approval_gate.clone(),
+                plugin_manager.clone(),
+                memory.clone(),
+                bot_manager.clone(),
+                event_tx.clone(),
+                &root,
+                kumo_agent::AgentConfig::default(),
+            );
+            Self {
+                db,
+                event_tx,
+                mcp,
+                bot_manager,
+                agent,
+            }
+        }
+
+        fn deps(&self) -> SessionDeps<'_> {
+            SessionDeps {
+                db: &self.db,
+                event_tx: &self.event_tx,
+                mcp: &self.mcp,
+                bot_manager: &self.bot_manager,
+                agent: &self.agent,
+            }
+        }
+    }
+
+    fn takeover_temp_root(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "kumo_takeover_flag_{label}_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("temp root");
+        root
+    }
+
+    fn takeover_probe(root: &Path, bot_id: &str) -> kumo_mcp::proxy::TakeoverHolderProbe {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        kumo_mcp::proxy::probe_takeover_holder(root, bot_id, now)
+    }
+
+    async fn ready_takeover_manager(
+        control: Arc<ComputerControl>,
+        bot_id: &str,
+    ) -> ComputerSessionManager {
+        let manager = ComputerSessionManager::new(Some(control));
+        let arc = manager.session_for(bot_id);
+        let mut inner = arc.lock().await;
+        inner.state = ComputerSessionState::Ready;
+        inner.driver = ComputerDriverStatus {
+            available: true,
+            ..Default::default()
+        };
+        manager
+    }
+
+    #[tokio::test]
+    async fn take_with_unwritable_flag_is_refused_and_holder_stays_bot() {
+        // V-SECD major #1: a failed flag write must refuse the takeover
+        // BEFORE the holder flips — the proxy reads a missing flag as
+        // `Bot`, so applying first would leave it fail-open. The flag
+        // path is blocked with a directory so the write fails
+        // deterministically on every platform.
+        let bot = "bot_1";
+        let root = takeover_temp_root("unwritable");
+        let db = Db::open(root.join("kumo.db")).expect("file db");
+        let fixture = TakeoverDepsFixture::new(root.clone(), db);
+        let deps = fixture.deps();
+        let control = Arc::new(ComputerControl::new());
+        let manager = ready_takeover_manager(control.clone(), bot).await;
+
+        let flag = kumo_mcp::proxy::takeover_flag_path(&root, bot);
+        std::fs::create_dir_all(&flag).expect("flag blocker dir");
+
+        let err = manager
+            .apply_takeover(
+                &deps,
+                bot,
+                ComputerMode::Computer,
+                ComputerTakeoverAction::Take,
+                "r1",
+            )
+            .await
+            .unwrap_err();
+        assert!(err.contains("takeover"), "{err}");
+        assert_eq!(
+            control.holder(bot),
+            ComputerControlHolder::Bot,
+            "failed flag write must leave the holder with the bot"
+        );
+
+        // The failed attempt must not have consumed `request_id`: once
+        // the write can succeed, the same id applies (not a replay).
+        std::fs::remove_dir(&flag).expect("remove flag blocker");
+        let response = manager
+            .apply_takeover(
+                &deps,
+                bot,
+                ComputerMode::Computer,
+                ComputerTakeoverAction::Take,
+                "r1",
+            )
+            .await
+            .expect("retry with the same request_id succeeds");
+        assert!(response.applied, "{response:?}");
+        assert!(!response.replayed, "{response:?}");
+        assert_eq!(control.holder(bot), ComputerControlHolder::User);
+        assert_eq!(
+            takeover_probe(&root, bot),
+            kumo_mcp::proxy::TakeoverHolderProbe::User,
+            "the retry wrote the flag the proxy probes"
+        );
+
+        drop(manager);
+        drop(fixture);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn takeover_replay_rewrites_flag_and_stop_clears_it() {
+        // Replay retry: a flag lost after the first application is
+        // rewritten by the replayed `take` (pre-write runs before the
+        // replay verdict), so a transient write failure cannot persist
+        // fail-open for the whole takeover. Stop (minor #3) clears the
+        // flag because `control.stop` returns the holder to `Bot`.
+        let bot = "bot_1";
+        let root = takeover_temp_root("replay-stop");
+        let db = Db::open(root.join("kumo.db")).expect("file db");
+        let fixture = TakeoverDepsFixture::new(root.clone(), db);
+        let deps = fixture.deps();
+        let control = Arc::new(ComputerControl::new());
+        let manager = ready_takeover_manager(control.clone(), bot).await;
+        let flag = kumo_mcp::proxy::takeover_flag_path(&root, bot);
+
+        let first = manager
+            .apply_takeover(
+                &deps,
+                bot,
+                ComputerMode::Computer,
+                ComputerTakeoverAction::Take,
+                "r1",
+            )
+            .await
+            .expect("first take applies");
+        assert!(first.applied && !first.replayed, "{first:?}");
+        assert_eq!(
+            takeover_probe(&root, bot),
+            kumo_mcp::proxy::TakeoverHolderProbe::User
+        );
+
+        // Flag lost after applying (the transient-failure shape): the
+        // replayed take must rewrite it before answering.
+        std::fs::remove_file(&flag).expect("remove flag file");
+        assert_eq!(
+            takeover_probe(&root, bot),
+            kumo_mcp::proxy::TakeoverHolderProbe::Bot,
+            "missing flag reads Bot — the fail-open shape being repaired"
+        );
+        let replay = manager
+            .apply_takeover(
+                &deps,
+                bot,
+                ComputerMode::Computer,
+                ComputerTakeoverAction::Take,
+                "r1",
+            )
+            .await
+            .expect("replayed take answers");
+        assert!(!replay.applied && replay.replayed, "{replay:?}");
+        assert_eq!(control.holder(bot), ComputerControlHolder::User);
+        assert_eq!(
+            takeover_probe(&root, bot),
+            kumo_mcp::proxy::TakeoverHolderProbe::User,
+            "replay rewrote the missing flag"
+        );
+
+        // Hand-back clears (applied); a fresh take re-writes; stop then
+        // clears again even though no hand-back ran.
+        let back = manager
+            .apply_takeover(
+                &deps,
+                bot,
+                ComputerMode::Computer,
+                ComputerTakeoverAction::HandBack,
+                "r2",
+            )
+            .await
+            .expect("hand-back applies");
+        assert!(back.applied && !back.replayed, "{back:?}");
+        assert!(!flag.exists(), "hand-back cleared the flag");
+        assert_eq!(control.holder(bot), ComputerControlHolder::Bot);
+
+        let again = manager
+            .apply_takeover(
+                &deps,
+                bot,
+                ComputerMode::Computer,
+                ComputerTakeoverAction::Take,
+                "r3",
+            )
+            .await
+            .expect("second take applies");
+        assert!(again.applied, "{again:?}");
+        assert!(flag.exists(), "second take rewrote the flag");
+
+        let outcome = manager
+            .stop(&deps, bot, ComputerMode::Computer, false)
+            .await;
+        assert!(outcome.stopped, "stop reports the live session");
+        assert_eq!(control.holder(bot), ComputerControlHolder::Bot);
+        assert!(!flag.exists(), "stop cleared the takeover flag");
+        assert_eq!(
+            takeover_probe(&root, bot),
+            kumo_mcp::proxy::TakeoverHolderProbe::Bot
+        );
+
+        drop(manager);
+        drop(fixture);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -19,8 +19,8 @@ use copilot_sdk::types::{
 use copilot_sdk::PermissionDecision;
 use kumo_proto::{ApprovalDecision, DecideApprovalRequest, EventEnvelope, EventKind};
 use kumo_proto::{
-    ApprovalKind, BotProfile, ComputerConfig, ComputerMode, McpServerConfig, McpServerStatus,
-    McpServerSummary, McpToolInfo, ProviderModelInfo,
+    ApprovalKind, BotProfile, ComputerConfig, ComputerMode, ComputerPermissionLevel,
+    McpServerConfig, McpServerStatus, McpServerSummary, McpToolInfo, ProviderModelInfo,
 };
 use kumo_security::ApprovalGate;
 use serde_json::json;
@@ -139,6 +139,7 @@ async fn copilot_permission_handler_bridges_approve_and_deny_via_approval_gate()
     let handler = KumoCopilotPermissionHandler {
         approval_gate: gate,
         bot_id: "bot_cp".into(),
+        permission_level: ComputerPermissionLevel::Sor,
         timeout: Duration::from_secs(10),
         event_tx: None,
         cancel_notify: Arc::new(Notify::new()),
@@ -779,6 +780,36 @@ fn bot_with_computer(mode: ComputerMode, allowlist: &[&str]) -> BotProfile {
         ..Default::default()
     };
     bot
+}
+
+#[test]
+fn copilot_prompt_tail_carries_kumo_tool_priority_in_every_mode() {
+    // `run_turn_inner` applies `with_kumo_tool_priority` before either
+    // session attempt; the helper takes no computer config, so every mode
+    // (Off included) gets the tail exactly once, after the request text.
+    for mode in [
+        ComputerMode::Off,
+        ComputerMode::Browser,
+        ComputerMode::Computer,
+        ComputerMode::Vm,
+    ] {
+        let bot = bot_with_computer(mode, &[]);
+        assert_eq!(bot.computer.mode, mode);
+        let out = crate::manager::with_kumo_tool_priority("hello");
+        assert_eq!(
+            out,
+            format!(
+                "hello\n\n<system-update>{}</system-update>",
+                crate::manager::KUMO_TOOL_PRIORITY
+            ),
+            "mode {mode:?}"
+        );
+        assert_eq!(
+            out.matches(crate::manager::KUMO_TOOL_PRIORITY).count(),
+            1,
+            "mode {mode:?}"
+        );
+    }
 }
 
 fn mcp_candidate(id: &str, name: &str, command: &str, enabled: bool) -> McpServerConfig {

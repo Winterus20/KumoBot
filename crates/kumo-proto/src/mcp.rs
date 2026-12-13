@@ -396,6 +396,215 @@ pub fn frame_fingerprint(bytes: &[u8]) -> u64 {
     hash
 }
 
+/// Whole key segments (after camelCase/snake_case splitting, lowercased)
+/// whose values never belong on a durable approval row: model-typed free
+/// text and every credential-shaped field. Matching is by whole segment,
+/// never a substring, so `fingerprint` does not trip on `pin` — while
+/// `access_token`, `apiKey`, `client_secret` and `verification_code` all do
+/// trip on their `token`/`key`/`secret`/`code` segment.
+const APPROVAL_PAYLOAD_MASKED_KEY_SEGMENTS: &[&str] = &[
+    "text",
+    "value",
+    "input",
+    "password",
+    "passphrase",
+    "passwd",
+    "pwd",
+    "secret",
+    "token",
+    "key",
+    "code",
+    "auth",
+    "authorization",
+    "bearer",
+    "credential",
+    "credentials",
+    "private",
+    "pin",
+    "otp",
+    "args",
+];
+
+/// Compact key forms (segments joined, separators/case folded away) whose
+/// values stay readable on the approval card: envelope and identity fields
+/// plus the action-defining arguments a reviewer must see to consent
+/// informedly (`element_token`, `url`, coordinates, `command`, `path`).
+/// Checked before the masked-segment rule, so `element_token` — a snapshot
+/// handle, not a credential — survives even though it carries a `token`
+/// segment.
+const APPROVAL_PAYLOAD_SAFE_KEYS: &[&str] = &[
+    "action",
+    "button",
+    "command",
+    "count",
+    "cwd",
+    "delay",
+    "destination",
+    "elementtoken",
+    "filename",
+    "fingerprint",
+    "fullcommandtext",
+    "height",
+    "href",
+    "id",
+    "kind",
+    "label",
+    "mcpservername",
+    "name",
+    "operation",
+    "optionid",
+    "options",
+    "path",
+    "ref",
+    "selector",
+    "server",
+    "serverdisplayname",
+    "servername",
+    "sessionid",
+    "source",
+    "status",
+    "summary",
+    "title",
+    "tool",
+    "toolcall",
+    "toolcallid",
+    "toolname",
+    "tooltitle",
+    "type",
+    "url",
+    "width",
+    "x",
+    "y",
+];
+
+/// Argument-bag containers that are walked rather than masked wholesale:
+/// the bag itself is not a secret, its entries are judged one by one (so a
+/// safe `element_token`/`url` inside `args` stays readable while a typed
+/// `text`/`secret` beside it is masked). Compound keys carrying an `args`
+/// segment (`tool_args`) still mask wholesale via the segment rule.
+const APPROVAL_PAYLOAD_TRANSPARENT_ARG_KEYS: &[&str] = &["args", "arguments", "rawinput"];
+
+/// SEC-MASK: the mask replacing one sensitive value in a persisted or
+/// broadcast approval payload. The key and the value's character length
+/// stay visible (the approval card still shows what kind of action is
+/// being asked about); the value itself never does. Keeping the length is
+/// a conscious trade-off: it leaks only the size of the typed text, never
+/// any of it.
+fn masked_approval_payload_value(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(text) => {
+            serde_json::Value::String(format!("••• (masked length={})", text.chars().count()))
+        }
+        _ => serde_json::Value::String("••• (masked)".to_string()),
+    }
+}
+
+/// Split an object key into lowercased whole segments on separators and
+/// camelCase boundaries (`accessToken` → `["access", "token"]`,
+/// `raw_input` → `["raw", "input"]`).
+fn approval_payload_key_segments(key: &str) -> Vec<String> {
+    let chars: Vec<char> = key.chars().collect();
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    for (idx, &c) in chars.iter().enumerate() {
+        if !c.is_alphanumeric() {
+            if !current.is_empty() {
+                segments.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        if c.is_ascii_uppercase() && idx > 0 {
+            let prev = chars[idx - 1];
+            if prev.is_alphanumeric() {
+                let next_is_lower = chars
+                    .get(idx + 1)
+                    .is_some_and(|next| next.is_ascii_lowercase());
+                let boundary = prev.is_ascii_lowercase()
+                    || prev.is_ascii_digit()
+                    || (prev.is_ascii_uppercase() && next_is_lower);
+                if boundary && !current.is_empty() {
+                    segments.push(std::mem::take(&mut current));
+                }
+            }
+        }
+        current.extend(c.to_lowercase());
+    }
+    if !current.is_empty() {
+        segments.push(current);
+    }
+    segments
+}
+
+fn mask_approval_payload_entry(key: &str, value: &serde_json::Value) -> serde_json::Value {
+    let segments = approval_payload_key_segments(key);
+    let compact = segments.concat();
+    if APPROVAL_PAYLOAD_SAFE_KEYS.contains(&compact.as_str()) {
+        return mask_approval_payload_at(value, true);
+    }
+    if APPROVAL_PAYLOAD_TRANSPARENT_ARG_KEYS.contains(&compact.as_str()) {
+        return mask_approval_payload_at(value, false);
+    }
+    if segments
+        .iter()
+        .any(|segment| APPROVAL_PAYLOAD_MASKED_KEY_SEGMENTS.contains(&segment.as_str()))
+    {
+        return masked_approval_payload_value(value);
+    }
+    mask_approval_payload_at(value, false)
+}
+
+fn mask_approval_payload_at(value: &serde_json::Value, trusted: bool) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(map) => serde_json::Value::Object(
+            map.iter()
+                .map(|(key, entry)| (key.clone(), mask_approval_payload_entry(key, entry)))
+                .collect(),
+        ),
+        serde_json::Value::Array(items) => serde_json::Value::Array(
+            items
+                .iter()
+                .map(|item| mask_approval_payload_at(item, trusted))
+                .collect(),
+        ),
+        other => {
+            if trusted {
+                other.clone()
+            } else {
+                masked_approval_payload_value(other)
+            }
+        }
+    }
+}
+
+/// Returns `value` with every sensitive entry masked, recursively through
+/// nested objects and arrays — the single mask shared by the native
+/// computer-action payload (`kumo-agent`), the ACP permission payload and
+/// the Copilot permission payload (`kumo-external`), so no surface can
+/// drift from another.
+///
+/// The rule is a deliberate hybrid of the two pure shapes:
+///
+/// - a pure key **blocklist** (list the secret-shaped names) misses novel
+///   key spellings in untrusted external payloads, so it cannot stand
+///   alone on the ACP/Copilot surfaces where the adapter invents the keys;
+/// - a pure key **allowlist** (mask everything unlisted) would blind the
+///   approval card: the action-defining fields (`command`, `title`,
+///   `url`, …) are exactly what the reviewer consents to.
+///
+/// So: sensitive whole segments ([`APPROVAL_PAYLOAD_MASKED_KEY_SEGMENTS`],
+/// case-insensitive, any depth, arrays included) always mask; known-safe
+/// envelope/action keys ([`APPROVAL_PAYLOAD_SAFE_KEYS`]) stay readable;
+/// and every other scalar — a key nobody recognises — masks by default
+/// (allowlist-safe for scalars), while unknown containers are recursed
+/// into so their safe/sensitive entries are still judged individually.
+/// Argument bags (`args`/`arguments`/`rawInput`) are transparent
+/// containers: walked entry by entry, never kept raw. Non-string sensitive
+/// values mask without echoing them. Only the returned copy is masked;
+/// the caller keeps the original value for dispatch.
+pub fn mask_approval_payload_value(value: &serde_json::Value) -> serde_json::Value {
+    mask_approval_payload_at(value, false)
+}
+
 /// Version tag of the forbidden-tool **rule** itself: the exact set plus the
 /// pattern families above.
 ///
@@ -1317,6 +1526,95 @@ mod tests {
         assert_eq!(
             computer_surface_forbidden_tool("browser_script_snapshot"),
             None
+        );
+    }
+
+    #[test]
+    fn approval_payload_mask_covers_sensitive_segments_at_any_depth() {
+        // SEC-MASK: the shared mask (native + ACP + Copilot) — sensitive
+        // whole segments match case-insensitively at any depth, including
+        // inside argument bags and arrays; the raw values never survive.
+        let payload = serde_json::json!({
+            "sessionId": "sess-1",
+            "toolCall": {
+                "toolCallId": "tc-1",
+                "kind": "execute",
+                "title": "Type the thing",
+                "rawInput": {
+                    "text": "typed-secret-1",
+                    "Password": "typed-secret-2",
+                    "accessToken": "typed-secret-3",
+                    "api_key": "typed-secret-4",
+                    "verificationCode": "typed-secret-5",
+                    "args": ["typed-secret-6", { "client_secret": "typed-secret-7" }],
+                    "element_token": "s1:0",
+                    "url": "https://example.invalid/form",
+                    "x": 10,
+                },
+            },
+            "options": [{ "optionId": "once-id", "kind": "allow_once" }],
+        });
+
+        let masked = mask_approval_payload_value(&payload);
+        let rendered = masked.to_string();
+        for raw in [
+            "typed-secret-1",
+            "typed-secret-2",
+            "typed-secret-3",
+            "typed-secret-4",
+            "typed-secret-5",
+            "typed-secret-6",
+            "typed-secret-7",
+        ] {
+            assert!(
+                !rendered.contains(raw),
+                "raw value must be masked: {raw} — {rendered}"
+            );
+        }
+        assert!(rendered.contains("•••"), "the mask is stored: {rendered}");
+
+        // Safe identity/action keys stay readable for the reviewer —
+        // `element_token` is a snapshot handle despite its `token` part.
+        assert_eq!(
+            masked["toolCall"]["rawInput"]["element_token"],
+            serde_json::json!("s1:0")
+        );
+        assert_eq!(
+            masked["toolCall"]["rawInput"]["url"],
+            serde_json::json!("https://example.invalid/form")
+        );
+        assert_eq!(masked["toolCall"]["rawInput"]["x"], serde_json::json!(10));
+        assert_eq!(
+            masked["toolCall"]["title"],
+            serde_json::json!("Type the thing")
+        );
+        assert_eq!(
+            masked["options"][0]["optionId"],
+            serde_json::json!("once-id")
+        );
+
+        // Labels and lengths stay visible; non-string secrets never echo.
+        assert_eq!(
+            masked["toolCall"]["rawInput"]["text"],
+            serde_json::json!("••• (masked length=14)")
+        );
+        let numeric = mask_approval_payload_value(&serde_json::json!({ "token": 12345678 }));
+        assert!(
+            !numeric.to_string().contains("12345678"),
+            "numeric secret never echoes: {numeric}"
+        );
+
+        // Substring lookalikes are not segments: `fingerprint` stays open.
+        let lookalike = mask_approval_payload_value(&serde_json::json!({
+            "fingerprint": "fp-visible",
+            "url": "https://example.invalid",
+        }));
+        assert_eq!(lookalike["fingerprint"], serde_json::json!("fp-visible"));
+
+        // The caller's original payload is untouched (dispatch keeps it).
+        assert_eq!(
+            payload["toolCall"]["rawInput"]["text"],
+            serde_json::json!("typed-secret-1")
         );
     }
 

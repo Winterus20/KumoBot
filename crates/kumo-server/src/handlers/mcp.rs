@@ -35,6 +35,16 @@ pub async fn upsert_mcp_server(
 /// named `evil`, sidestepping the computer-surface gate), so ids with `__`,
 /// control characters or any character outside the registry alphabet are
 /// refused at the border with a 400.
+///
+/// AUDIT-SEC #3/#6 (prefix reservation): the `browser-` and `computer-`
+/// prefixes are reserved for the clone ensures — only they may register
+/// those ids (`browser_server_id` / `computer_server_id` in `kumo-mcp`),
+/// because the agent's surface gates key off exactly those prefixes. A
+/// user upsert spoofing either prefix could smuggle arbitrary tools past
+/// the browser/computer gates or shadow a bot's real clone, so prefixed
+/// ids are refused here too. The ensures register through
+/// `McpManager::add_or_update_server` directly and never pass through
+/// this handler, so they are unaffected.
 fn validate_mcp_server_id(id: &str) -> Result<(), String> {
     if id.trim().is_empty() {
         return Err("MCP server id cannot be empty".to_string());
@@ -64,6 +74,12 @@ fn validate_mcp_server_id(id: &str) -> Result<(), String> {
              '{bad}' is not allowed"
         ));
     }
+    if id.starts_with("browser-") || id.starts_with("computer-") {
+        return Err(format!(
+            "MCP server id '{id}' uses a reserved clone prefix ('browser-'/'computer-'): \
+             only the per-bot clone ensure may register those servers"
+        ));
+    }
     Ok(())
 }
 
@@ -73,8 +89,25 @@ mod tests {
 
     #[test]
     fn valid_server_ids_pass() {
-        for id in ["handler-test-mcp", "browser-ccddeeff", "github", "a_b-1"] {
+        for id in ["handler-test-mcp", "my-browser-proxy", "github", "a_b-1"] {
             assert!(validate_mcp_server_id(id).is_ok(), "{id} must be accepted");
+        }
+    }
+
+    #[test]
+    fn reserved_clone_prefixes_are_refused() {
+        // AUDIT-SEC #3/#6: only the clone ensures may register
+        // `browser-`/`computer-` ids; a user upsert spoofing either
+        // prefix would bypass the surface gates that key off them.
+        for id in [
+            "browser-ccddeeff",
+            "browser-",
+            "computer-12345678",
+            "computer-x",
+        ] {
+            let err =
+                validate_mcp_server_id(id).expect_err("reserved clone prefix must be rejected");
+            assert!(err.contains("reserved"), "names the reservation: {err}");
         }
     }
 

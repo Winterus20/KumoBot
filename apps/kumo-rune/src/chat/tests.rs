@@ -256,6 +256,8 @@ fn session_card_view(_s: &AppState, _cx: &mut Cx<AppState>) -> El {
         false,
         None,
         None,
+        false,
+        None,
     )
 }
 
@@ -288,6 +290,8 @@ fn handing_back_card_view(_s: &AppState, _cx: &mut Cx<AppState>) -> El {
         computer_card::frame_height_for_panel(344.0, 960, 540),
         false,
         Some(ComputerTakeoverAction::HandBack),
+        None,
+        false,
         None,
     )
 }
@@ -322,6 +326,160 @@ fn poll_fed_card_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
         computer_card::frame_height_for_panel(344.0, 960, 540),
         s.computer_frame_poll_stopped.contains("bot-1"),
         None,
+        None,
+        s.computer_loading.contains("bot-1"),
+        s.computer_driver_reason("bot-1"),
+    )
+}
+
+/// Off session in Computer mode, poll-fed loading so the Başlat
+/// button's disabled/in-flight state follows live state.
+fn off_card_view(s: &AppState, _cx: &mut Cx<AppState>) -> El {
+    let theme = UiTheme::new(false);
+    let session: ComputerSessionDto = serde_json::from_value(serde_json::json!({
+        "bot_id": "bot-1",
+        "server_id": "computer-aabbccdd",
+        "state": "off",
+        "mode": "computer",
+        "driver": { "available": true, "identity_verified": true },
+        "holder": "bot",
+        "frame": null,
+    }))
+    .expect("contract-shaped session DTO parses");
+    computer_card::computer_card(
+        &theme,
+        &ConnectionFacts {
+            status: "Bağlı",
+            last_sync: "12:40",
+            daemon: "ok · uptime 30 sn",
+        },
+        None,
+        Some(&session),
+        ComputerFrameState::Waiting,
+        None,
+        None,
+        computer_card::frame_height_for_panel(344.0, 960, 540),
+        false,
+        None,
+        None,
+        s.computer_loading.contains("bot-1"),
+        s.computer_driver_reason("bot-1"),
+    )
+}
+
+/// NoDriver session in Computer mode: Başlat must draw here too.
+fn no_driver_card_view(_s: &AppState, _cx: &mut Cx<AppState>) -> El {
+    let theme = UiTheme::new(false);
+    let session: ComputerSessionDto = serde_json::from_value(serde_json::json!({
+        "bot_id": "bot-1",
+        "server_id": "computer-aabbccdd",
+        "state": "no_driver",
+        "mode": "computer",
+        "driver": {
+            "available": false, "reason": "missing_binary",
+            "detail": "cua-driver bulunamadı"
+        },
+        "holder": "bot",
+        "frame": null,
+    }))
+    .expect("contract-shaped session DTO parses");
+    computer_card::computer_card(
+        &theme,
+        &ConnectionFacts {
+            status: "Bağlı",
+            last_sync: "12:40",
+            daemon: "ok · uptime 30 sn",
+        },
+        None,
+        Some(&session),
+        ComputerFrameState::Waiting,
+        None,
+        None,
+        computer_card::frame_height_for_panel(344.0, 960, 540),
+        false,
+        None,
+        None,
+        false,
+        None,
+    )
+}
+
+/// Browser-mode session whose driver verdict is unavailable: the
+/// driver row must never draw in this mode.
+fn browser_card_view(_s: &AppState, _cx: &mut Cx<AppState>) -> El {
+    let theme = UiTheme::new(false);
+    let session: ComputerSessionDto = serde_json::from_value(serde_json::json!({
+        "bot_id": "bot-1",
+        "server_id": "computer-aabbccdd",
+        "state": "bot_driving",
+        "mode": "browser",
+        "driver": { "available": false, "reason": "not_started" },
+        "holder": "bot",
+        "frame": null,
+    }))
+    .expect("contract-shaped session DTO parses");
+    computer_card::computer_card(
+        &theme,
+        &ConnectionFacts {
+            status: "Bağlı",
+            last_sync: "12:40",
+            daemon: "ok · uptime 30 sn",
+        },
+        None,
+        Some(&session),
+        ComputerFrameState::Waiting,
+        None,
+        None,
+        computer_card::frame_height_for_panel(344.0, 960, 540),
+        false,
+        None,
+        None,
+        false,
+        None,
+    )
+}
+
+/// Mode on, no snapshot, and a landed action error: both lines draw
+/// outside the (absent) session block.
+fn missing_session_card_view(_s: &AppState, _cx: &mut Cx<AppState>) -> El {
+    let theme = UiTheme::new(false);
+    let profile = kumo_proto::BotProfile {
+        id: "bot-1".to_string(),
+        name: "Alpha".to_string(),
+        role: kumo_proto::BotRole::Primary,
+        provider: kumo_proto::ProviderKind::OpenAiCompat,
+        model: "demo".to_string(),
+        base_url: None,
+        provider_config: None,
+        system_prompt: String::new(),
+        is_primary: true,
+        enabled_plugins: Vec::new(),
+        max_delegation_depth: 1,
+        appearance: kumo_proto::BotAppearance::default(),
+        computer: kumo_proto::ComputerConfig {
+            mode: kumo_proto::ComputerMode::Computer,
+            ..Default::default()
+        },
+        created_at: "2026-12-13T09:00:00Z".to_string(),
+        updated_at: "2026-12-13T09:00:00Z".to_string(),
+    };
+    computer_card::computer_card(
+        &theme,
+        &ConnectionFacts {
+            status: "Bağlı",
+            last_sync: "12:40",
+            daemon: "ok · uptime 30 sn",
+        },
+        Some(&profile),
+        None,
+        ComputerFrameState::Waiting,
+        None,
+        None,
+        computer_card::frame_height_for_panel(344.0, 960, 540),
+        false,
+        None,
+        Some("Sürücü bulunamadı"),
+        false,
         None,
     )
 }
@@ -363,6 +521,120 @@ fn handing_back_flight_says_so_on_the_card() {
         "a hand-back flight is named as a hand-back"
     );
     assert!(!live_text(&rt, "Devralınıyor…"), "and never as a takeover");
+}
+
+#[test]
+fn an_off_or_no_driver_session_draws_baslat_that_starts_once() {
+    // P0-1: mode on + Off/NoDriver must offer Başlat (the only path
+    // that may spawn the driver); a second click while in flight
+    // sends no second start.
+    for view in [off_card_view as fn(&AppState, &mut Cx<AppState>) -> El] {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut state = AppState::new();
+        state.cmd_tx = Some(tx);
+        let mut rt = Runtime::new(state, view, (600.0, 400.0), Env::new(true, 1.0));
+        rt.frame(1.0 / 60.0);
+        let start = find(&rt, "panel-computer-start");
+        assert!(live_text(&rt, button::START), "Başlat draws on Off");
+        click(&mut rt, centre(&start));
+        let mut starts = 0;
+        while let Ok(cmd) = rx.try_recv() {
+            if let crate::state::UiCommand::StartComputerSession { bot_id } = cmd {
+                assert_eq!(bot_id, "bot-1");
+                starts += 1;
+            }
+        }
+        assert_eq!(starts, 1, "the click sent exactly one start");
+        assert!(
+            rt.state.computer_loading.contains("bot-1"),
+            "in flight after the press"
+        );
+        let start_again = find(&rt, "panel-computer-start");
+        click(&mut rt, centre(&start_again));
+        let mut starts = 0;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, crate::state::UiCommand::StartComputerSession { .. }) {
+                starts += 1;
+            }
+        }
+        assert_eq!(starts, 0, "a press while loading sends no second start");
+    }
+
+    // NoDriver draws Başlat beside its reason row.
+    let mut rt = Runtime::new(
+        AppState::new(),
+        no_driver_card_view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(1.0 / 60.0);
+    find(&rt, "panel-computer-start");
+    find(&rt, "panel-computer-driver");
+    assert!(live_text(&rt, button::START), "Başlat draws on NoDriver");
+}
+
+#[test]
+fn browser_mode_never_draws_the_driver_row() {
+    let mut rt = Runtime::new(
+        AppState::new(),
+        browser_card_view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(1.0 / 60.0);
+    find(&rt, "panel-computer-session");
+    assert!(
+        !live(&rt, "panel-computer-driver"),
+        "no driver row in Browser"
+    );
+    assert!(
+        !live(&rt, "panel-computer-driver-identity"),
+        "no identity row in Browser"
+    );
+}
+
+#[test]
+fn a_missing_session_and_its_error_draw_outside_the_session_block() {
+    let mut rt = Runtime::new(
+        AppState::new(),
+        missing_session_card_view,
+        (600.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(1.0 / 60.0);
+    find(&rt, "panel-computer-session-missing");
+    assert!(
+        live_text(&rt, computer_labels::SESSION_INFO_UNAVAILABLE_LINE),
+        "session=None with mode on says so"
+    );
+    find(&rt, "panel-computer-action-error");
+    assert!(
+        live_text(&rt, "Sürücü bulunamadı"),
+        "the action error draws with no session at all"
+    );
+    assert!(!live(&rt, "panel-computer-session"));
+}
+
+#[test]
+fn a_waiting_frame_names_its_last_204_reason_in_turkish() {
+    let mut s = AppState::new();
+    s.apply_computer_frame_loaded(
+        "bot-1".to_string(),
+        3,
+        500,
+        960,
+        540,
+        Vec::new(),
+        Some("timeout".to_string()),
+    );
+    let mut rt = Runtime::new(s, poll_fed_card_view, (600.0, 400.0), Env::new(true, 1.0));
+    rt.frame(1.0 / 60.0);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref().is_some_and(|t| t.contains("Zaman aşımı")) && !e.exiting),
+        "the Waiting row carries the mapped 204 reason"
+    );
 }
 
 #[test]

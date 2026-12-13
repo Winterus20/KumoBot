@@ -12,6 +12,18 @@
 //! `mcp_servers` allowlist (already enforced structurally — hidden on the
 //! advertised tool list and rejected at dispatch) are intentionally left
 //! out so every request does not grow with fields that change no behavior.
+//!
+//! The Computer/Vm-only tail ([`computer_mode_suffix`], appended by
+//! `control::push_computer_status_for` on both the native and the external
+//! turn path) adds two things the base block deliberately does not: the
+//! driver's registration state ([`driver_status`]) and the UWP
+//! window-matching hint. The KumoBot-tools-first priority instruction is
+//! NOT repeated here: the general priority line lives in the external
+//! prompt builder (`KUMO_TOOL_PRIORITY` in `kumo-external`, appended
+//! unconditionally on that path) and already covers Computer/Vm, so
+//! carrying a computer-specific copy in this block would deliver the
+//! same rule twice in a row. Browser mode never gains these bytes and
+//! `Off` stays silent, so their request bytes are unchanged.
 
 use kumo_proto::{
     BrowserProfileKind, CaptchaPolicy, ComputerConfig, ComputerMode, ComputerPermissionLevel,
@@ -33,6 +45,90 @@ pub(crate) fn build_computer_status_update(config: &ComputerConfig) -> Option<St
         profile_str(config.browser_profile),
         captcha_str(config.captcha_policy),
     ))
+}
+
+/// Registration state of this bot's `computer-` driver server, as far as
+/// the agent can honestly know it at block-build time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DriverStatus {
+    /// A driver server is registered for this bot (allowlisted) and an
+    /// external tool provider is wired, so its tools are eligible to be
+    /// advertised.
+    Ready,
+    /// A provider is wired but no `computer-` server is allowlisted for
+    /// this bot, so the advertise filter hides every driver tool: the
+    /// driver has not been started/registered for this bot.
+    NotStarted,
+    /// No external tool provider is wired at all, so no MCP server (driver
+    /// included) can be listed or advertised.
+    Unavailable,
+}
+
+impl DriverStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            DriverStatus::Ready => "ready",
+            DriverStatus::NotStarted => "not_started",
+            DriverStatus::Unavailable => "unavailable",
+        }
+    }
+}
+
+/// Derives [`DriverStatus`] from the only two facts reachable synchronously
+/// at the push site: whether an [`ExternalToolProvider`] is wired into the
+/// agent loop, and whether the bot's `computer.mcp_servers` allowlist names
+/// a `computer-` server.
+///
+/// Honesty scope: the agent holds only `Arc<dyn ExternalToolProvider>`
+/// (async `list_tools`; the MCP manager's `list_servers`/`Connected` state
+/// is not reachable from this synchronous push, which runs before tool
+/// collection), so this is a *registration* derivation, not a liveness
+/// proof. The allowlist entry is nonetheless a real record: the server
+/// writes it only after the driver's registration handshake/readiness probe
+/// succeeded (`write_computer_allowlist_id`). The tools actually advertised
+/// in the same request remain the ground truth for what can be called.
+///
+/// [`ExternalToolProvider`]: kumo_provider::ExternalToolProvider
+pub(crate) fn driver_status(config: &ComputerConfig, external_tools_wired: bool) -> DriverStatus {
+    if !external_tools_wired {
+        return DriverStatus::Unavailable;
+    }
+    if config
+        .mcp_servers
+        .iter()
+        .any(|server_id| server_id.starts_with("computer-"))
+    {
+        DriverStatus::Ready
+    } else {
+        DriverStatus::NotStarted
+    }
+}
+
+/// UWP/Store hint (Computer/Vm only): `list_windows`' app filter sees the
+/// `ApplicationFrameHost` shim, not the UWP app, so it returns empty for
+/// Calculator-style apps; matching by window title is the working route.
+pub(crate) const UWP_HINT: &str = "uwp_hint=list_windows app filter may return empty for \
+    UWP/Store apps (ApplicationFrameHost); match by window title instead";
+
+/// Builds the Computer/Vm-only suffix: the driver registration state, the
+/// caller-supplied live control fields (`control=unwired`, or
+/// `holder=`/`parked=`[/`fresh_read=pending`]), then the fixed UWP hint.
+/// No priority line here: the general KumoBot-tools-first rule is
+/// appended by the external prompt builder (`KUMO_TOOL_PRIORITY` in
+/// `kumo-external`) on every external prompt, Computer/Vm included, so
+/// a computer-specific copy would duplicate it. This is the single
+/// source for the UWP hint text — native and external turns both reach
+/// the block through `control::push_computer_status_for`, so neither
+/// copies it. Never called for Browser/Off (their bytes stay unchanged).
+pub(crate) fn computer_mode_suffix(
+    config: &ComputerConfig,
+    external_tools_wired: bool,
+    live_fields: &str,
+) -> String {
+    format!(
+        " driver={}{live_fields} {UWP_HINT}",
+        driver_status(config, external_tools_wired).as_str()
+    )
 }
 
 fn mode_str(mode: ComputerMode) -> &'static str {
@@ -88,10 +184,16 @@ mod tests {
 
     #[test]
     fn off_mode_produces_no_block() {
-        // The default config is Off, and Off stays silent even when the
-        // remaining fields carry non-default values: no block, no bytes.
+        // Off stays silent even when the remaining fields carry
+        // non-default values: no block, no bytes. (The config default is
+        // Computer by user decision, so Off is constructed explicitly.)
         assert_eq!(
-            build_computer_status_update(&ComputerConfig::default()),
+            build_computer_status_update(&cfg(
+                ComputerMode::Off,
+                ComputerPermissionLevel::Rahat,
+                BrowserProfileKind::Isolated,
+                CaptchaPolicy::Try,
+            )),
             None
         );
         assert_eq!(
@@ -205,5 +307,87 @@ mod tests {
                 "config: {config:?}"
             );
         }
+    }
+
+    #[test]
+    fn driver_status_covers_ready_not_started_and_unavailable() {
+        // Ready: provider wired + a computer- driver allowlisted.
+        let mut ready = cfg(
+            ComputerMode::Computer,
+            ComputerPermissionLevel::Sor,
+            BrowserProfileKind::Isolated,
+            CaptchaPolicy::Try,
+        );
+        ready.mcp_servers = vec!["computer-ccddeeff".to_string()];
+        assert_eq!(driver_status(&ready, true), DriverStatus::Ready);
+        assert_eq!(DriverStatus::Ready.as_str(), "ready");
+
+        // The same verdict applies in Vm mode (driver server ids keep the
+        // computer- prefix there too).
+        let mut vm_ready = ready.clone();
+        vm_ready.mode = ComputerMode::Vm;
+        assert_eq!(driver_status(&vm_ready, true), DriverStatus::Ready);
+
+        // Not started: provider wired, but the allowlist names no
+        // computer- server (empty, or browser- only).
+        let mut not_started = ready.clone();
+        not_started.mcp_servers = Vec::new();
+        assert_eq!(driver_status(&not_started, true), DriverStatus::NotStarted);
+        not_started.mcp_servers = vec!["browser-ccddeeff".to_string()];
+        assert_eq!(driver_status(&not_started, true), DriverStatus::NotStarted);
+        assert_eq!(DriverStatus::NotStarted.as_str(), "not_started");
+
+        // Unavailable wins over the allowlist: with no provider wired no
+        // MCP server can be advertised, whatever the config claims.
+        assert_eq!(driver_status(&ready, false), DriverStatus::Unavailable);
+        assert_eq!(
+            driver_status(&not_started, false),
+            DriverStatus::Unavailable
+        );
+        assert_eq!(DriverStatus::Unavailable.as_str(), "unavailable");
+    }
+
+    #[test]
+    fn computer_mode_suffix_is_exact_and_carries_no_priority_line() {
+        let mut config = cfg(
+            ComputerMode::Computer,
+            ComputerPermissionLevel::Sor,
+            BrowserProfileKind::Real,
+            CaptchaPolicy::Handback,
+        );
+        config.mcp_servers = vec!["computer-ccddeeff".to_string()];
+        // Exact bytes: driver state + live fields + UWP hint only. The
+        // priority rule is not repeated here — the general line is
+        // appended by the external prompt builder (`KUMO_TOOL_PRIORITY`
+        // in `kumo-external`) and already covers Computer/Vm.
+        assert_eq!(
+            computer_mode_suffix(&config, true, " control=unwired"),
+            " driver=ready control=unwired \
+             uwp_hint=list_windows app filter may return empty for \
+             UWP/Store apps (ApplicationFrameHost); match by window title instead"
+        );
+
+        // The other registration states ride the same fixed tail.
+        let held_ready = computer_mode_suffix(&config, true, " holder=none parked=0");
+        assert!(held_ready.starts_with(" driver=ready holder=none parked=0 uwp_hint="));
+        config.mcp_servers = Vec::new();
+        let suffix = computer_mode_suffix(&config, true, " holder=none parked=0");
+        assert!(
+            suffix.starts_with(" driver=not_started holder=none parked=0 uwp_hint="),
+            "unexpected suffix: {suffix}"
+        );
+        assert!(
+            suffix.contains(UWP_HINT) && !suffix.contains("priority="),
+            "UWP hint stays, priority line must not be duplicated: {suffix}"
+        );
+        let suffix = computer_mode_suffix(&config, false, " control=unwired");
+        assert!(
+            suffix.starts_with(" driver=unavailable control=unwired uwp_hint="),
+            "unexpected suffix: {suffix}"
+        );
+        assert!(
+            suffix.contains(UWP_HINT) && !suffix.contains("priority="),
+            "UWP hint stays, priority line must not be duplicated: {suffix}"
+        );
     }
 }

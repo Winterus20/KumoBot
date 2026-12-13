@@ -10,6 +10,10 @@ import type { VmPlacement } from "./VmPlacement";
  *
  * Every field defaults individually, so `{}` (rows written before this
  * config existed) deserializes to the all-default configuration.
+ * The default mode is `Computer` with permission `Rahat` by user
+ * decision: new bots and bots with no stored computer config start
+ * with computer use on. A stored `"off"` always wins — the default
+ * never silently rewrites an explicit user choice.
  */
 export type ComputerConfig = { mode: ComputerMode, permission_level: ComputerPermissionLevel, browser_profile: BrowserProfileKind, captcha_policy: CaptchaPolicy, vm_placement: VmPlacement, mcp_servers: Array<string>, 
 /**

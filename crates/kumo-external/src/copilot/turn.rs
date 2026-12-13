@@ -126,7 +126,7 @@ pub(super) fn unsent_final_suffix<'a>(final_content: &'a str, streamed: &str) ->
 
 /// The Copilot session MCP servers a bot's computer config may receive:
 /// the shared scope rule
-/// (`crate::mcp_scope::scope_mcp_configs_with_forbidden_tools`, Major-3 + B1)
+/// (`crate::mcp_scope::scope_mcp_configs_for_external`, Major-3 + B1)
 /// — enabled general-purpose servers in every mode, plus enabled
 /// `browser-`/`computer-` surface servers only while `mode` is not Off,
 /// their id is named in `computer.mcp_servers`, and their tools are actually
@@ -138,6 +138,13 @@ pub(super) fn unsent_final_suffix<'a>(final_content: &'a str, streamed: &str) ->
 /// — the SDK spawns the server itself, so nothing of Kumo's would ever refuse
 /// the tool). `discovered` is the MCP manager's `list_servers()` view;
 /// general-purpose servers keep the previous not-yet-discovered behaviour.
+///
+/// The `computer-` driver rides the relay: the manager pre-rewrites its
+/// candidate config to the `kumod computer-proxy` shape before this call,
+/// and the relay-free scope keeps that shape (verified, unrewritten) —
+/// the proxy filters the driver's `tools/list` and re-gates calls, so the
+/// forbidden-tool drop does not apply to it. A *direct* driver config
+/// reaching this function without the proxy shape is dropped.
 ///
 /// Keying (F19): the SDK consumes `Map<String, McpServerConfig>` and its
 /// stdio config carries no display-name field, so the map key is the only
@@ -243,6 +250,13 @@ impl CopilotSdkManager {
         // not pushed anything to the caller yet, otherwise output would duplicate.
         let produced = Arc::new(AtomicBool::new(false));
 
+        // KumoBot-tools-first priority rides the user prompt tail (never the
+        // appended system message) so both Copilot entry points share the
+        // ACP path's single text source; idempotent against a prompt the
+        // caller already prioritised.
+        let prompt_owned = crate::manager::with_kumo_tool_priority(prompt);
+        let prompt = prompt_owned.as_str();
+
         let first = self
             .run_sdk_turn(
                 &client,
@@ -302,6 +316,7 @@ impl CopilotSdkManager {
         let perm_handler = Arc::new(KumoCopilotPermissionHandler {
             approval_gate: self.approval_gate.clone(),
             bot_id: bot.id.clone(),
+            permission_level: bot.computer.permission_level,
             timeout: COPILOT_APPROVAL_TIMEOUT,
             event_tx: Some(tx.clone()),
             cancel_notify: Arc::clone(&cancel_notify),

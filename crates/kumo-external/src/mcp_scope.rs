@@ -36,14 +36,25 @@
 //! `McpServerSummary::tools`). The signature carries the policy digest and
 //! the rule tag (see [`SIGNATURE_VERSION`]), so no pre-rule session and no
 //! session certified under an older policy is reused.
+//!
+//! The `computer-` driver is the exception that forced the relay: the
+//! real cua-driver advertises code-executing tools by design, so the
+//! whole-server drop above would remove the computer surface itself. It
+//! therefore reaches an external agent **only** as a relay proxy config
+//! (`kumod computer-proxy`, see `kumo_mcp::proxy`): `tools/list` is
+//! filtered and every call re-gated at the proxy, so the forbidden drop
+//! does not apply to it — the unverified drop (no observable, `Connected`
+//! tools/list at scope time) still does, and a direct driver config is
+//! never handed over at all ([`scope_mcp_configs_for_external`]).
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
+use kumo_mcp::proxy::{proxy_config_for_driver, ComputerProxyTarget, PROXY_ARG0};
 use kumo_proto::{
     computer_surface_allowed, computer_surface_forbidden_tool, is_computer_surface_server,
-    single_line_echo, ComputerConfig, McpServerConfig, McpServerStatus, McpServerSummary,
-    FORBIDDEN_TOOL_UNVERIFIABLE_NAME,
+    single_line_echo, ComputerConfig, ComputerPermissionLevel, McpServerConfig, McpServerStatus,
+    McpServerSummary, FORBIDDEN_TOOL_UNVERIFIABLE_NAME,
 };
 use tracing::debug;
 
@@ -70,45 +81,68 @@ pub(crate) fn scope_mcp_configs(
         .collect()
 }
 
-/// Tool-level scope for the external surfaces: [`scope_mcp_configs`] plus
-/// the forbidden-tool rule, which no mode or allowlist can override.
+/// Whether `server_id` names a per-bot cua-driver clone (`computer-…`).
+pub(crate) fn is_computer_driver_server(server_id: &str) -> bool {
+    server_id.starts_with("computer-")
+}
+
+/// Whether `config` already is a relay proxy config (its first arg is the
+/// `kumod computer-proxy` subcommand, [`PROXY_ARG0`]). The Copilot path
+/// pre-rewrites candidates in the manager and re-scopes here, so this
+/// shape check is what lets the second scope recognise its own relay.
+pub(crate) fn is_computer_proxy_config(config: &McpServerConfig) -> bool {
+    config
+        .args
+        .first()
+        .map(|arg| arg == PROXY_ARG0)
+        .unwrap_or(false)
+}
+
+/// [`scope_mcp_configs_with_forbidden_tools`] with the computer relayout:
+/// a verified `computer-` server is kept **as a relay proxy config**
+/// ([`proxy_config_for_driver`]) when `relay` is given, even though the
+/// driver advertises forbidden tools — the proxy filters its `tools/list`
+/// and re-gates every call, so the whole-server forbidden drop would only
+/// remove the surface itself. Without a relay target (or outside the
+/// proxy shape) a direct driver config is never handed to an external
+/// agent. The unverified drop is unchanged for every surface server,
+/// relay included: relaying an unobservable driver would hand the agent a
+/// server whose real tool set Kumo never verified.
 ///
-/// The ACP passthrough and the Copilot SDK session hand the agent a *server*
-/// list, not a tool list: the agent calls `tools/list` on its own and gets
-/// whatever the server advertises. Kumo therefore cannot hide a single tool
-/// on those surfaces — the honest equivalent of the native advertise filter
-/// is to refuse the whole server while it advertises a code-executing tool
-/// ([`kumo_proto::computer_surface_forbidden_tool`]: Playwright MCP's
-/// `browser_run_code_unsafe` / `browser_evaluate`, plus the name-pattern
-/// class). An external agent that never receives the server can never call
-/// the tool, in any mode.
-///
-/// `discovered` is the MCP manager's `tools/list` view
-/// (`McpManager::list_servers`, `McpServerSummary::tools`).
-///
-/// Fail-closed at the surface (finding: the old "keep a server we could not
-/// discover" rule was a hole, not a courtesy): a **computer-surface**
-/// server (`browser-`/`computer-` id) that is absent from `discovered`, or
-/// present but not `Connected`, or `Connected` with an empty tool list, is
-/// **dropped**. There is no second gate behind this one on the external
-/// surface — the agent spawns the server itself and talks to it directly,
-/// so "Kumo's own dispatch gate would still refuse the tool" is not a
-/// defence: Kumo never sees the call, so nothing would refuse it. An
-/// unverifiable surface server is exactly the case where the forbidden set
-/// cannot be checked against it.
-///
-/// General-purpose servers keep the previous behaviour: they are chosen by
-/// their `enabled` flag (mode-independent), and a server that Kumo has not
-/// discovered yet is still handed over — the agent spawns it, and the
-/// tool-level rule is re-checked on every candidate the loop does see.
-pub(crate) fn scope_mcp_configs_with_forbidden_tools(
+/// An already-proxy-shaped `computer-` config (pre-rewritten by the
+/// caller, e.g. the Copilot arm) is kept as-is once verified — the second
+/// scope pass must not rewrite a relay into a relay of a relay.
+pub(crate) fn scope_mcp_configs_for_external(
     computer: &ComputerConfig,
     candidates: &[McpServerConfig],
     discovered: &[McpServerSummary],
+    relay: Option<&ComputerProxyTarget>,
 ) -> Vec<McpServerConfig> {
-    scope_mcp_configs(computer, candidates)
-        .into_iter()
-        .filter(|config| match external_scope_drop(discovered, &config.id) {
+    let mut selected = Vec::new();
+    for config in scope_mcp_configs(computer, candidates) {
+        if is_computer_driver_server(&config.id) {
+            if discovery_for_server(discovered, &config.id).is_none() {
+                debug!(
+                    server = %single_line_echo(&config.id),
+                    reason = %ScopeDrop::UnverifiedSurfaceServer.describe(),
+                    "dropping MCP server from the external-surface list"
+                );
+                continue;
+            }
+            if is_computer_proxy_config(&config) {
+                selected.push(config);
+            } else if let Some(target) = relay {
+                selected.push(proxy_config_for_driver(target, &config));
+            } else {
+                debug!(
+                    server = %single_line_echo(&config.id),
+                    reason = %ScopeDrop::DirectDriverServer.describe(),
+                    "dropping MCP server from the external-surface list"
+                );
+            }
+            continue;
+        }
+        match external_scope_drop(discovered, &config.id) {
             Some(reason) => {
                 // Both echoed strings are peer-controlled (config id, and
                 // the server-advertised raw tool name inside
@@ -121,11 +155,26 @@ pub(crate) fn scope_mcp_configs_with_forbidden_tools(
                     reason = %reason.describe(),
                     "dropping MCP server from the external-surface list"
                 );
-                false
             }
-            None => true,
-        })
-        .collect()
+            None => selected.push(config),
+        }
+    }
+    selected
+}
+
+/// Tool-level scope without a relay target
+/// ([`scope_mcp_configs_for_external`] with `relay: None`): the
+/// forbidden-tool rule, which no mode or allowlist can override, plus the
+/// fail-closed unverified drop. A verified `computer-` server is dropped
+/// here unless its config already is proxy-shaped — a direct driver
+/// config never reaches an external agent; production callers that can
+/// build a [`ComputerProxyTarget`] use the relay-aware entry point.
+pub(crate) fn scope_mcp_configs_with_forbidden_tools(
+    computer: &ComputerConfig,
+    candidates: &[McpServerConfig],
+    discovered: &[McpServerSummary],
+) -> Vec<McpServerConfig> {
+    scope_mcp_configs_for_external(computer, candidates, discovered, None)
 }
 
 /// Why the tool-level scope refuses a server on the external surfaces.
@@ -142,6 +191,11 @@ pub(crate) enum ScopeDrop<'a> {
     /// at scope time (absent, not connected, or empty), so the forbidden
     /// rule cannot be checked against it.
     UnverifiedSurfaceServer,
+    /// A verified `computer-` driver server with no relay target: the
+    /// direct driver config must never be handed to an external agent
+    /// (the agent would spawn the real driver and see its forbidden
+    /// tools unfiltered), so without a proxy the server is dropped.
+    DirectDriverServer,
 }
 
 impl ScopeDrop<'_> {
@@ -162,6 +216,12 @@ impl ScopeDrop<'_> {
                  (absent, not connected, or no tools), so no code-executing tool can be ruled \
                  out"
                 .to_string()
+            }
+            Self::DirectDriverServer => {
+                "computer driver server would reach the external agent as a direct \
+                 driver config (unfiltered forbidden tools); only the relay proxy \
+                 config may be handed over"
+                    .to_string()
             }
         }
     }
@@ -237,7 +297,13 @@ pub(crate) fn forbidden_tool_for_server<'a>(
 ///   [`kumo_proto::forbidden_tool_policy_digest`]). A new field is a layout
 ///   change, so the tag moves; `v3` sessions were certified without the
 ///   policy and must be evicted exactly once.
-const SIGNATURE_VERSION: &str = "v4";
+/// - `v5` (SEC-FIX-A, AUDIT-SEC #4): the encoding gained the computer
+///   **permission level**. The level is captured in the spawn-time ACP
+///   permission context, so a live session spawned under `Rahat` must not
+///   survive a tightening to `Sor`/`Siki` (its auto-allow would outlive
+///   the user's change until the process died); `v4` sessions were
+///   certified without the level and must be evicted exactly once.
+const SIGNATURE_VERSION: &str = "v5";
 
 /// Domain separator for every digest in a signature. Hashing is
 /// domain-separated so the digest of one field can never be replayed as the
@@ -256,6 +322,12 @@ const HASH_LANES: u8 = 4;
 ///   live session even when the selected server list is byte-identical
 ///   (finding: a closed set that only ever grew was invisible to a
 ///   list-only signature), then
+/// - the computer **permission level** (SEC-FIX-A): unlike the mode (next
+///   bullet), the level is *not* visible in the `mcpServers` list — it is
+///   captured in the spawn-time ACP permission context, so a level change
+///   that leaves the active list byte-identical must still move this
+///   signature, or a live session spawned under `Rahat` would keep
+///   auto-allowing after the user tightened the bot to `Sor`/`Siki`, then
 /// - the **active** list only — never the raw config (mode is deliberately
 ///   *not* part of it, m1: a mode change that leaves the same set of servers
 ///   selected hands the agent the exact same `mcpServers` list, so reusing
@@ -277,18 +349,42 @@ const HASH_LANES: u8 = 4;
 ///
 /// Pure; reported sizes are byte lengths of the UTF-8 strings, which is
 /// exactly what the prefix counts.
-pub(crate) fn computer_signature(active: &[McpServerConfig]) -> String {
-    signature_with_policy(active, &kumo_proto::forbidden_tool_policy_digest())
+pub(crate) fn computer_signature(
+    permission_level: ComputerPermissionLevel,
+    active: &[McpServerConfig],
+) -> String {
+    signature_with_policy_and_level(
+        active,
+        &kumo_proto::forbidden_tool_policy_digest(),
+        permission_level,
+    )
+}
+
+/// Stable token for the permission level in the signature encoding.
+/// Hand-matched rather than derived from `{:?}`/serde, so the encoding
+/// stays stable across incidental format changes in `kumo-proto` (the
+/// tokens are the serde snake_case names the level already persists as).
+fn permission_level_token(level: ComputerPermissionLevel) -> &'static str {
+    match level {
+        ComputerPermissionLevel::Rahat => "rahat",
+        ComputerPermissionLevel::Sor => "sor",
+        ComputerPermissionLevel::Siki => "siki",
+    }
 }
 
 /// The encoding above with the policy digest injected, so a test can prove
 /// that a changed policy — not only a changed list — moves the signature.
-fn signature_with_policy(active: &[McpServerConfig], policy: &str) -> String {
+fn signature_with_policy_and_level(
+    active: &[McpServerConfig],
+    policy: &str,
+    permission_level: ComputerPermissionLevel,
+) -> String {
     let mut servers: Vec<&McpServerConfig> = active.iter().collect();
     servers.sort_by(|a, b| a.id.cmp(&b.id));
     let mut signature = String::new();
     push_field(&mut signature, SIGNATURE_VERSION);
     push_field(&mut signature, policy);
+    push_field(&mut signature, permission_level_token(permission_level));
     push_count(&mut signature, servers.len());
     for server in servers {
         push_field(&mut signature, &server.id);
@@ -366,6 +462,10 @@ mod tests {
     use kumo_proto::{McpServerStatus, McpServerSummary, McpToolInfo};
 
     use super::*;
+
+    /// Permission level for the signature tests that do not exercise a
+    /// level change (the level-change test passes each variant explicitly).
+    const LEVEL: ComputerPermissionLevel = ComputerPermissionLevel::Rahat;
 
     fn config(id: &str, enabled: bool) -> McpServerConfig {
         McpServerConfig {
@@ -680,14 +780,15 @@ mod tests {
     fn a_server_advertising_a_forbidden_tool_is_out_of_scope_in_every_mode() {
         // (e): the ACP/Copilot surface cannot hide one tool, so the whole
         // server goes — even when it is allowlisted and the mode is on.
-        let candidates = surface_candidates();
+        let mut candidates = surface_candidates();
+        candidates.push(config("browser-y", true));
         let discovered = [
             summary("alpha", &["create_issue"]),
             summary(
                 "browser-x",
                 &["browser_navigate", "browser_run_code_unsafe"],
             ),
-            summary("computer-y", &["browser_click"]),
+            summary("browser-y", &["browser_click"]),
         ];
 
         for mode in [
@@ -696,7 +797,7 @@ mod tests {
             ComputerMode::Computer,
             ComputerMode::Vm,
         ] {
-            let cfg = computer(mode, &["browser-x", "computer-y"]);
+            let cfg = computer(mode, &["browser-x", "browser-y"]);
             let selected = scope_mcp_configs_with_forbidden_tools(&cfg, &candidates, &discovered);
             let selected_ids = ids(&selected);
             assert!(
@@ -706,7 +807,7 @@ mod tests {
             // The mode rule is unchanged on top of the tool rule: a clean
             // surface server is handed over only in an on mode.
             assert_eq!(
-                selected_ids.contains(&"computer-y"),
+                selected_ids.contains(&"browser-y"),
                 kumo_proto::computer_surface_is_on(mode),
                 "mode {mode:?} keeps only the allowed clean surface server: {selected_ids:?}"
             );
@@ -718,7 +819,7 @@ mod tests {
 
         // The unfiltered scope would still hand the server over: the new
         // filter is what closes it, so both must exist and differ here.
-        let browser = computer(ComputerMode::Browser, &["browser-x", "computer-y"]);
+        let browser = computer(ComputerMode::Browser, &["browser-x", "browser-y"]);
         assert!(ids(&scope_mcp_configs(&browser, &candidates)).contains(&"browser-x"));
         assert!(!ids(&scope_mcp_configs_with_forbidden_tools(
             &browser,
@@ -726,6 +827,129 @@ mod tests {
             &discovered
         ))
         .contains(&"browser-x"));
+    }
+
+    fn relay_target() -> kumo_mcp::proxy::ComputerProxyTarget {
+        kumo_mcp::proxy::ComputerProxyTarget::new(
+            "bot-1",
+            std::path::PathBuf::from("/home/test"),
+            std::path::PathBuf::from("/bin/kumod"),
+        )
+    }
+
+    fn driver_candidate() -> McpServerConfig {
+        let mut cfg = config("computer-y", true);
+        cfg.command = "cua-driver".into();
+        cfg.args = vec!["mcp".to_string(), "--direct".to_string()];
+        cfg.env = BTreeMap::from([(
+            "HOME".to_string(),
+            "/home/test/computer/bot-1/cua-driver-home".to_string(),
+        )]);
+        cfg
+    }
+
+    #[test]
+    fn relay_keeps_a_forbidden_advertising_driver_as_proxy_config() {
+        // The whole point of the relay: the real driver advertises
+        // `run_script`, so the direct surface dropped it entirely. Through
+        // the proxy the server survives — as a proxy config, never direct.
+        let candidates = vec![config("alpha", true), driver_candidate()];
+        let discovered = [summary("computer-y", &["click", "run_script"])];
+        let cfg = computer(ComputerMode::Computer, &["computer-y"]);
+        let selected =
+            scope_mcp_configs_for_external(&cfg, &candidates, &discovered, Some(&relay_target()));
+        assert_eq!(ids(&selected), vec!["alpha", "computer-y"]);
+        let relayed = &selected[1];
+        assert_eq!(relayed.command, "/bin/kumod");
+        assert_eq!(relayed.args[0], "computer-proxy");
+        assert!(relayed
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--bot-id" && w[1] == "bot-1"));
+        assert!(relayed
+            .args
+            .windows(2)
+            .any(|w| w[0] == "--driver" && w[1] == "cua-driver"));
+        assert_eq!(
+            relayed.env.get("HOME").map(String::as_str),
+            Some("/home/test/computer/bot-1/cua-driver-home")
+        );
+        assert!(is_computer_proxy_config(relayed));
+    }
+
+    #[test]
+    fn relay_still_drops_an_unverified_driver() {
+        // The unverified drop is unchanged by the relay: no observable
+        // Connected tools/list at scope time means no handover at all.
+        let candidates = vec![config("alpha", true), driver_candidate()];
+        let cfg = computer(ComputerMode::Computer, &["computer-y"]);
+        for discovered in [
+            Vec::new(),
+            vec![summary_with(
+                "computer-y",
+                McpServerStatus::Error,
+                &["click"],
+            )],
+            vec![summary_with("computer-y", McpServerStatus::Connected, &[])],
+        ] {
+            let selected = scope_mcp_configs_for_external(
+                &cfg,
+                &candidates,
+                &discovered,
+                Some(&relay_target()),
+            );
+            assert_eq!(ids(&selected), vec!["alpha"], "discovered: {discovered:?}");
+        }
+    }
+
+    #[test]
+    fn direct_driver_config_is_never_handed_over_without_a_relay() {
+        // Even a driver advertising only clean tools must not reach an
+        // external agent directly: without a relay target it is dropped.
+        let candidates = vec![config("alpha", true), driver_candidate()];
+        let discovered = [summary("computer-y", &["click"])];
+        let cfg = computer(ComputerMode::Computer, &["computer-y"]);
+        let selected = scope_mcp_configs_for_external(&cfg, &candidates, &discovered, None);
+        assert_eq!(ids(&selected), vec!["alpha"]);
+        let legacy = scope_mcp_configs_with_forbidden_tools(&cfg, &candidates, &discovered);
+        assert_eq!(ids(&legacy), vec!["alpha"]);
+    }
+
+    #[test]
+    fn browser_forbidden_drop_is_unchanged_by_the_relay() {
+        // The relay exists for the `computer-` driver only; a `browser-`
+        // server advertising code execution is still dropped whole.
+        let candidates = vec![config("browser-x", true), driver_candidate()];
+        let discovered = [
+            summary(
+                "browser-x",
+                &["browser_navigate", "browser_run_code_unsafe"],
+            ),
+            summary("computer-y", &["click", "run_script"]),
+        ];
+        let cfg = computer(ComputerMode::Computer, &["browser-x", "computer-y"]);
+        let selected =
+            scope_mcp_configs_for_external(&cfg, &candidates, &discovered, Some(&relay_target()));
+        assert_eq!(ids(&selected), vec!["computer-y"]);
+    }
+
+    #[test]
+    fn proxy_shaped_config_survives_a_second_relay_free_scope() {
+        // The Copilot path pre-rewrites candidates in the manager and the
+        // session scope re-runs relay-free: a proxy-shaped config is kept
+        // verbatim (no relay-of-a-relay), still subject to verification.
+        let relayed =
+            kumo_mcp::proxy::proxy_config_for_driver(&relay_target(), &driver_candidate());
+        let candidates = vec![config("alpha", true), relayed.clone()];
+        let cfg = computer(ComputerMode::Vm, &["computer-y"]);
+        let discovered = [summary("computer-y", &["click", "run_script"])];
+        let selected = scope_mcp_configs_for_external(&cfg, &candidates, &discovered, None);
+        assert_eq!(ids(&selected), vec!["alpha", "computer-y"]);
+        assert_eq!(selected[1].command, "/bin/kumod");
+        assert_eq!(selected[1].args, relayed.args);
+
+        let unverified = scope_mcp_configs_for_external(&cfg, &candidates, &[], None);
+        assert_eq!(ids(&unverified), vec!["alpha"]);
     }
 
     #[test]
@@ -756,12 +980,18 @@ mod tests {
 
     #[test]
     fn signature_version_is_the_layout_tag_and_tracks_the_narrowed_list() {
-        // A new field (the policy digest) is a layout change, so the tag is
-        // v4 and no v3 session can be certified under it.
-        let empty = computer_signature(&[]);
+        // A new field is a layout change, so the tag is v5 (permission
+        // level, SEC-FIX-A) and no v4 session can be certified under it:
+        // a cached v4 signature can never equal a freshly computed one,
+        // which is what locks the old sessions into exactly one evict.
+        let empty = computer_signature(LEVEL, &[]);
         assert!(
-            empty.starts_with("2:v4"),
-            "signature layout tag must be v4: {empty}"
+            empty.starts_with("2:v5"),
+            "signature layout tag must be v5: {empty}"
+        );
+        assert!(
+            !empty.starts_with("2:v4"),
+            "no v4 signature may be produced any more: {empty}"
         );
         assert!(
             empty.contains(&kumo_proto::forbidden_tool_policy_digest()),
@@ -779,7 +1009,10 @@ mod tests {
             &[summary("browser-x", &["browser_run_code_unsafe"])],
         );
         assert_ne!(ids(&wide), ids(&narrowed));
-        assert_ne!(computer_signature(&wide), computer_signature(&narrowed));
+        assert_ne!(
+            computer_signature(LEVEL, &wide),
+            computer_signature(LEVEL, &narrowed)
+        );
     }
 
     #[test]
@@ -788,8 +1021,8 @@ mod tests {
         // byte-identical must still evict, otherwise a session created under
         // the old (smaller) forbidden set would be reused forever.
         let active = vec![config("alpha", true), config("browser-x", true)];
-        let current = computer_signature(&active);
-        let moved = signature_with_policy(&active, "policy-of-a-later-rule");
+        let current = computer_signature(LEVEL, &active);
+        let moved = signature_with_policy_and_level(&active, "policy-of-a-later-rule", LEVEL);
         assert_eq!(
             ids(&active),
             ids(&active),
@@ -802,9 +1035,9 @@ mod tests {
 
         // The policy field sits at the head, after the layout tag, and is
         // length-prefixed like every other field (no boundary confusion).
-        assert!(moved.starts_with("2:v4"));
+        assert!(moved.starts_with("2:v5"));
         assert!(
-            moved["2:v4".len()..].starts_with(&format!("{}:", "policy-of-a-later-rule".len())),
+            moved["2:v5".len()..].starts_with(&format!("{}:", "policy-of-a-later-rule".len())),
             "policy field is length-prefixed: {}",
             &moved[..32.min(moved.len())]
         );
@@ -812,9 +1045,47 @@ mod tests {
         // An empty list still carries the policy: the signature of nothing
         // is not a universal "no policy" certificate.
         assert_ne!(
-            computer_signature(&[]),
-            signature_with_policy(&[], "policy-of-a-later-rule")
+            computer_signature(LEVEL, &[]),
+            signature_with_policy_and_level(&[], "policy-of-a-later-rule", LEVEL)
         );
+    }
+
+    #[test]
+    fn signature_moves_with_the_permission_level_even_when_the_list_is_the_same() {
+        // SEC-FIX-A (AUDIT-SEC #4): the permission level is captured in
+        // the spawn-time ACP permission context, so tightening it
+        // (`Rahat` -> `Sor`/`Siki`) must move the signature even when the
+        // active MCP list is byte-identical — otherwise a live session
+        // spawned under `Rahat` would keep auto-allowing computer-surface
+        // requests after the change, until the process happened to die.
+        let active = vec![config("alpha", true), config("browser-x", true)];
+        let relaxed = computer_signature(ComputerPermissionLevel::Rahat, &active);
+        let asked = computer_signature(ComputerPermissionLevel::Sor, &active);
+        let strict = computer_signature(ComputerPermissionLevel::Siki, &active);
+        assert_ne!(
+            relaxed, asked,
+            "a level change alone must change the signature"
+        );
+        assert_ne!(relaxed, strict);
+        assert_ne!(asked, strict);
+
+        // Same level + same list -> identical signature, so the reuse
+        // fast path is preserved exactly (no spurious evict).
+        assert_eq!(
+            relaxed,
+            computer_signature(ComputerPermissionLevel::Rahat, &active.clone())
+        );
+
+        // An empty list still carries the level: the signature of nothing
+        // is not a level-agnostic certificate either.
+        assert_ne!(
+            computer_signature(ComputerPermissionLevel::Rahat, &[]),
+            computer_signature(ComputerPermissionLevel::Siki, &[])
+        );
+
+        // The level field is length-prefixed like every other field.
+        assert!(relaxed.contains("5:rahat"), "{relaxed}");
+        assert!(strict.contains("4:siki"), "{strict}");
     }
 
     #[test]
@@ -888,13 +1159,16 @@ mod tests {
         // do not exist — or an empty one — cannot evict a healthy session.
         let active = vec![config("alpha", true)];
         assert_eq!(
-            computer_signature(&active),
-            computer_signature(&active.clone())
+            computer_signature(LEVEL, &active),
+            computer_signature(LEVEL, &active.clone())
         );
 
         let empty_a: Vec<McpServerConfig> = Vec::new();
         let empty_b: Vec<McpServerConfig> = Vec::new();
-        assert_eq!(computer_signature(&empty_a), computer_signature(&empty_b));
+        assert_eq!(
+            computer_signature(LEVEL, &empty_a),
+            computer_signature(LEVEL, &empty_b)
+        );
     }
 
     #[test]
@@ -911,8 +1185,8 @@ mod tests {
         let browser_active = scope_mcp_configs(&browser_empty, &candidates);
         assert_eq!(ids(&off_active), ids(&browser_active));
         assert_eq!(
-            computer_signature(&off_active),
-            computer_signature(&browser_active),
+            computer_signature(LEVEL, &off_active),
+            computer_signature(LEVEL, &browser_active),
             "toggling the mode alone must not evict"
         );
 
@@ -922,8 +1196,8 @@ mod tests {
         let with_surface = scope_mcp_configs(&browser, &candidates);
         assert_eq!(ids(&with_surface), vec!["alpha", "browser-x"]);
         assert_ne!(
-            computer_signature(&off_active),
-            computer_signature(&with_surface)
+            computer_signature(LEVEL, &off_active),
+            computer_signature(LEVEL, &with_surface)
         );
     }
 
@@ -932,7 +1206,7 @@ mod tests {
         let a = vec![config("alpha", true), config("beta", true)];
         let mut b = a.clone();
         b.reverse();
-        assert_eq!(computer_signature(&a), computer_signature(&b));
+        assert_eq!(computer_signature(LEVEL, &a), computer_signature(LEVEL, &b));
     }
 
     #[test]
@@ -942,16 +1216,16 @@ mod tests {
         added.push(config("beta", true));
         let none: Vec<McpServerConfig> = Vec::new();
 
-        let base_sig = computer_signature(&base);
-        assert_ne!(base_sig, computer_signature(&added));
-        assert_ne!(base_sig, computer_signature(&none));
+        let base_sig = computer_signature(LEVEL, &base);
+        assert_ne!(base_sig, computer_signature(LEVEL, &added));
+        assert_ne!(base_sig, computer_signature(LEVEL, &none));
         // The `enabled` flag is deliberately not encoded: the active list
         // only ever contains enabled servers (`scope_mcp_configs` filters),
         // and the flag is not part of the ACP `mcpServers` shape handed to
         // the agent, so it cannot change what the session was created with.
         let mut same_shape = base.clone();
         same_shape[0].enabled = false;
-        assert_eq!(base_sig, computer_signature(&same_shape));
+        assert_eq!(base_sig, computer_signature(LEVEL, &same_shape));
     }
 
     #[test]
@@ -967,9 +1241,9 @@ mod tests {
         let mut reenv = plain.clone();
         reenv[0].env = BTreeMap::from([("KEY".to_string(), "value".to_string())]);
 
-        let base = computer_signature(&plain);
+        let base = computer_signature(LEVEL, &plain);
         for changed in [renamed, retargeted, rearged, reenv] {
-            assert_ne!(base, computer_signature(&changed));
+            assert_ne!(base, computer_signature(LEVEL, &changed));
         }
     }
 
@@ -987,7 +1261,7 @@ mod tests {
             ("EMPTY".to_string(), String::new()),
         ]);
 
-        let signature = computer_signature(&[server.clone()]);
+        let signature = computer_signature(LEVEL, &[server.clone()]);
         assert!(
             !signature.contains(secret),
             "raw env/arg value must not appear in the signature"
@@ -1003,8 +1277,8 @@ mod tests {
         let mut long_secret = server.clone();
         long_secret.env = BTreeMap::from([("API_KEY".to_string(), "x".repeat(4096))]);
         assert_eq!(
-            computer_signature(&[server]).len(),
-            computer_signature(&[long_secret]).len(),
+            computer_signature(LEVEL, &[server]).len(),
+            computer_signature(LEVEL, &[long_secret]).len(),
             "signature size must not grow with the env payload"
         );
     }
@@ -1027,8 +1301,8 @@ mod tests {
         let mut env_only = config("alpha", true);
         env_only.env = BTreeMap::from([("k".to_string(), String::new())]);
         assert_ne!(
-            computer_signature(&[args_only]),
-            computer_signature(&[env_only])
+            computer_signature(LEVEL, &[args_only]),
+            computer_signature(LEVEL, &[env_only])
         );
     }
 
@@ -1039,8 +1313,8 @@ mod tests {
         let two_ids = vec![config("a", true), config("b", true)];
         let one_combined_id = vec![config("a\u{1f}b", true)];
         assert_ne!(
-            computer_signature(&two_ids),
-            computer_signature(&one_combined_id)
+            computer_signature(LEVEL, &two_ids),
+            computer_signature(LEVEL, &one_combined_id)
         );
     }
 

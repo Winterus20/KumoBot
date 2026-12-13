@@ -2,7 +2,7 @@
 //! system-update state, usage-meter refresh, and turn cancellation/status.
 
 use super::computer_gate::ComputerControlPort;
-use super::computer_status::build_computer_status_update;
+use super::computer_status::{build_computer_status_update, computer_mode_suffix};
 use super::reroute::rail_target_for_bot;
 use super::support::{is_computer_block, is_usage_meter_block};
 use super::usage_meter::{build_usage_meter_update, TurnUsage};
@@ -80,6 +80,21 @@ impl AgentLoop {
             .read()
             .ok()
             .and_then(|guard| guard.clone())
+    }
+
+    /// Whether an external tool provider (the MCP surface) is wired at
+    /// all. Synchronous readability is the point: the computer-status
+    /// push runs before tool collection, and `list_tools` is async, so
+    /// driver registration is derived from this wiring bit plus the bot's
+    /// allowlist (`computer_status::driver_status`). A poisoned lock
+    /// reads as unwired (fail-closed: never claim a driver we cannot
+    /// confirm can be advertised).
+    fn external_tools_wired(&self) -> bool {
+        self.inner
+            .external_tools
+            .read()
+            .map(|guard| guard.is_some())
+            .unwrap_or(false)
     }
 
     /// Queues the hand-back notice (§4.4 step 2) at the message tail:
@@ -211,24 +226,30 @@ impl AgentLoop {
         // Live fields ride inside the same block (§4/§7 durum metni):
         // for Computer/Vm modes the model must see whether the control
         // lock is wired at all, who holds it, and whether a fresh read
-        // is pending. Browser mode never gains suffix bytes, and an
-        // unwired lock in a test/default build keeps `Off` silent.
+        // is pending, plus the driver registration state and the fixed
+        // UWP/priority hints (`computer_status::computer_mode_suffix` is
+        // the single source for that tail on both turn paths). Browser
+        // mode never gains suffix bytes, and an unwired lock in a
+        // test/default build keeps `Off` silent.
         let block = build_computer_status_update(&bot.computer).map(|block| {
             let suffix = match bot.computer.mode {
-                ComputerMode::Computer | ComputerMode::Vm => match self.computer_control() {
-                    None => " control=unwired".to_string(),
-                    Some(control) => {
-                        let mut suffix = format!(
-                            " holder={} parked={}",
-                            control.holder(bot_id).as_str(),
-                            control.parked_calls(bot_id)
-                        );
-                        if control.needs_fresh_read(bot_id) {
-                            suffix.push_str(" fresh_read=pending");
+                ComputerMode::Computer | ComputerMode::Vm => {
+                    let live_fields = match self.computer_control() {
+                        None => " control=unwired".to_string(),
+                        Some(control) => {
+                            let mut suffix = format!(
+                                " holder={} parked={}",
+                                control.holder(bot_id).as_str(),
+                                control.parked_calls(bot_id)
+                            );
+                            if control.needs_fresh_read(bot_id) {
+                                suffix.push_str(" fresh_read=pending");
+                            }
+                            suffix
                         }
-                        suffix
-                    }
-                },
+                    };
+                    computer_mode_suffix(&bot.computer, self.external_tools_wired(), &live_fields)
+                }
                 ComputerMode::Browser | ComputerMode::Off => String::new(),
             };
             if suffix.is_empty() {

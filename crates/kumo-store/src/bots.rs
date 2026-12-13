@@ -213,13 +213,37 @@ fn deserialize_computer_config(raw: Option<&str>) -> Result<ComputerConfig, serd
 /// Normalize a computer config before persistence: MCP server names are
 /// trimmed and empty entries dropped. Enum fields need no validation
 /// beyond serde's closed variant set.
+///
+/// AUDIT-SEC #6 (allowlist shape): every surviving entry must match
+/// `^[A-Za-z0-9_-]{1,64}$` — the same alphabet a server id needs to
+/// round-trip through the exposed MCP tool name — otherwise the whole
+/// config is refused with a `Validation` error instead of persisting a
+/// malformed allowlist entry. Repeated ids are deduped (first
+/// occurrence wins, order preserved): a duplicate entry carries no new
+/// authority, so it is dropped during normalization rather than
+/// failing an otherwise-valid write — including the internal ensure
+/// allowlist writes, which must stay idempotent.
 fn validate_computer_config(mut computer: ComputerConfig) -> StoreResult<ComputerConfig> {
-    computer.mcp_servers = computer
-        .mcp_servers
-        .into_iter()
-        .map(|server| server.trim().to_string())
-        .filter(|server| !server.is_empty())
-        .collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut servers = Vec::with_capacity(computer.mcp_servers.len());
+    for server in computer.mcp_servers.iter().map(|s| s.trim().to_string()) {
+        if server.is_empty() {
+            continue;
+        }
+        let shape_ok = server.len() <= 64
+            && server
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        if !shape_ok {
+            return Err(StoreError::Validation(format!(
+                "computer mcp_servers entry '{server}' must match ^[A-Za-z0-9_-]{{1,64}}$"
+            )));
+        }
+        if seen.insert(server.clone()) {
+            servers.push(server);
+        }
+    }
+    computer.mcp_servers = servers;
     Ok(computer)
 }
 
@@ -719,7 +743,7 @@ mod tests {
         assert_eq!(
             ComputerConfig::default(),
             ComputerConfig {
-                mode: ComputerMode::Off,
+                mode: ComputerMode::Computer,
                 permission_level: ComputerPermissionLevel::Rahat,
                 browser_profile: BrowserProfileKind::Isolated,
                 captcha_policy: CaptchaPolicy::Try,
@@ -754,6 +778,21 @@ mod tests {
         assert_eq!(partial.mode, ComputerMode::Vm);
         assert_eq!(partial.permission_level, ComputerPermissionLevel::Rahat);
         assert_eq!(partial.mcp_servers, vec!["playwright".to_string()]);
+
+        // A stored explicit Off always wins over the Computer default:
+        // the default only fills missing/keyless configs, it never
+        // silently rewrites a user's explicit choice.
+        let stored_off: ComputerConfig = serde_json::from_str(
+            r#"{"mode":"off","permission_level":"siki","browser_profile":"isolated","captcha_policy":"try","vm_placement":"local","mcp_servers":[],"visual_input":false}"#,
+        )
+        .unwrap();
+        assert_eq!(stored_off.mode, ComputerMode::Off);
+        assert_eq!(stored_off.permission_level, ComputerPermissionLevel::Siki);
+        assert_eq!(
+            deserialize_computer_config(Some(&serde_json::to_string(&stored_off).unwrap()))
+                .unwrap(),
+            stored_off
+        );
     }
 
     #[tokio::test]
@@ -772,6 +811,26 @@ mod tests {
 
         let defaulted = db.create_bot(create_req(None)).await.unwrap();
         assert_eq!(defaulted.computer, ComputerConfig::default());
+
+        // Explicitly stored Off stays Off after the default flip to
+        // Computer: only a missing config takes the new default.
+        let off_bot = db
+            .create_bot(create_req(Some(ComputerConfig {
+                mode: ComputerMode::Off,
+                permission_level: ComputerPermissionLevel::Siki,
+                ..Default::default()
+            })))
+            .await
+            .unwrap();
+        assert_eq!(off_bot.computer.mode, ComputerMode::Off);
+        assert_eq!(
+            off_bot.computer.permission_level,
+            ComputerPermissionLevel::Siki
+        );
+        assert_eq!(
+            db.get_bot(&off_bot.id).await.unwrap().unwrap().computer,
+            off_bot.computer
+        );
 
         let updated = db
             .update_bot(
@@ -824,6 +883,49 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(untouched.computer, ComputerConfig::default());
+    }
+
+    #[test]
+    fn computer_mcp_server_ids_shape_checked_and_deduped() {
+        // AUDIT-SEC #6: malformed allowlist entries are refused whole.
+        for bad in ["bad id", "bad/id", "bad.id", "ünïcode", "a__b c"] {
+            let config = ComputerConfig {
+                mcp_servers: vec![bad.to_string()],
+                ..Default::default()
+            };
+            let err = validate_computer_config(config).expect_err("malformed id must be rejected");
+            assert!(
+                matches!(err, StoreError::Validation(_)),
+                "shape refusal is a Validation error: {err:?}"
+            );
+        }
+        let long = "x".repeat(65);
+        let config = ComputerConfig {
+            mcp_servers: vec![long],
+            ..Default::default()
+        };
+        assert!(
+            validate_computer_config(config).is_err(),
+            "65-char id exceeds the 1..=64 shape and must be rejected"
+        );
+
+        // Dedupe (first wins, order preserved) on top of the existing
+        // trim / drop-empty normalization.
+        let config = ComputerConfig {
+            mcp_servers: vec![
+                " alpha ".into(),
+                "".into(),
+                "alpha".into(),
+                "beta-1".into(),
+                " beta-1 ".into(),
+            ],
+            ..Default::default()
+        };
+        let normalized = validate_computer_config(config).unwrap();
+        assert_eq!(
+            normalized.mcp_servers,
+            vec!["alpha".to_string(), "beta-1".to_string()]
+        );
     }
 
     #[tokio::test]

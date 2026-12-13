@@ -5,8 +5,8 @@ use async_trait::async_trait;
 use copilot_sdk::handler::{PermissionHandler, PermissionResult};
 use copilot_sdk::types::{PermissionRequestData, PermissionRequestKind, RequestId, SessionId};
 use kumo_proto::{
-    is_computer_surface_server, mcp_server_id_from_tool_name, mcp_surface_claim_from_tool_name,
-    ApprovalKind, ApprovalStatus,
+    is_computer_surface_server, mask_approval_payload_value, mcp_server_id_from_tool_name,
+    mcp_surface_claim_from_tool_name, ApprovalKind, ApprovalStatus, ComputerPermissionLevel,
 };
 use tokio::sync::{mpsc, Notify};
 
@@ -20,6 +20,13 @@ use super::COPILOT_APPROVAL_TIMEOUT;
 pub struct KumoCopilotPermissionHandler {
     pub approval_gate: ApprovalGate,
     pub bot_id: String,
+    /// The bot's computer permission level (set per turn in
+    /// `copilot::turn`). At `Rahat` a detected computer-surface request is
+    /// auto-allowed once with an audit line — the native gate's
+    /// `AutoAllowAudited` verdict (`kumo-agent/src/policy.rs`) — instead of
+    /// prompting; `Sor`/`Siki` keep the ask-first behavior. It never
+    /// affects shell/write/general requests.
+    pub permission_level: ComputerPermissionLevel,
     pub timeout: Duration,
     pub event_tx: Option<mpsc::Sender<ExternalAgentEvent>>,
     pub cancel_notify: Arc<Notify>,
@@ -77,9 +84,12 @@ pub fn copilot_approval_kind(data: &PermissionRequestData, summary: &str) -> App
 /// and the `rawInput`/`content` deep scan. The Copilot payload is the
 /// runtime's own structured shape with a strong `serverName` (below), and
 /// this surface's invariant does not rest on detection depth: every
-/// request goes through the explicit-none gate, is answered
-/// `approve_once` at most, and is never cached — detection only decides
-/// whether the row is raised as the hard no-grant `ComputerAction` kind.
+/// request goes through the explicit-none gate (the one exception is a
+/// detected computer-surface request at `Rahat`, auto-allowed once with
+/// an audit line and no gate row — still never a standing grant), is
+/// answered `approve_once` at most, and is never cached — detection
+/// decides whether the row is raised as the hard no-grant
+/// `ComputerAction` kind (or, at `Rahat`, skipped with an audit line).
 /// The ACP-only layers shrink a miss set that is already safe here.
 ///
 /// `serverName` is the strongest signal in practice: the Copilot session is
@@ -88,6 +98,14 @@ pub fn copilot_approval_kind(data: &PermissionRequestData, summary: &str) -> App
 /// are consulted too because the SDK host must not depend on one CLI
 /// version's payload shape.
 pub fn is_computer_surface_permission_request(data: &PermissionRequestData, summary: &str) -> bool {
+    permission_candidates(data, summary)
+        .iter()
+        .any(|candidate| candidate_names_computer_surface(candidate))
+}
+
+/// Every name-shaped string this request carries, summary first — the
+/// candidate set detection and the Rahat audit identity both read.
+fn permission_candidates<'a>(data: &'a PermissionRequestData, summary: &'a str) -> Vec<&'a str> {
     let inner = data.extra.get("permissionRequest").unwrap_or(&data.extra);
     let mut candidates: Vec<&str> = vec![summary];
     for key in [
@@ -110,8 +128,51 @@ pub fn is_computer_surface_permission_request(data: &PermissionRequestData, summ
         }
     }
     candidates
+}
+
+/// `(server_id, tool_name)` for the Rahat audit line, mirroring the native
+/// gate's fields: the tool is the request's explicit tool-name field
+/// (arguments never enter it), and the server is the surface server parsed
+/// from the first candidate naming one — the `serverName` id in practice —
+/// or empty when no candidate carries a server identity.
+fn computer_surface_audit_identity(
+    data: &PermissionRequestData,
+    summary: &str,
+) -> (String, String) {
+    let inner = data.extra.get("permissionRequest").unwrap_or(&data.extra);
+    let tool_name = ["toolName", "tool_name", "tool", "name"]
         .iter()
-        .any(|candidate| candidate_names_computer_surface(candidate))
+        .find_map(|key| inner.get(*key).and_then(|v| v.as_str()))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or_default()
+        .to_string();
+    let mut server_id = String::new();
+    for candidate in permission_candidates(data, summary) {
+        for token in candidate.split_whitespace() {
+            let token = token.trim_matches(|c: char| {
+                !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+            });
+            if token.is_empty() {
+                continue;
+            }
+            let lower = token.to_ascii_lowercase();
+            if let Some(server) = mcp_server_id_from_tool_name(&lower) {
+                if is_computer_surface_server(server) {
+                    server_id = server.to_string();
+                    break;
+                }
+            }
+            if is_computer_surface_server(&lower) {
+                server_id = token.to_string();
+                break;
+            }
+        }
+        if !server_id.is_empty() {
+            break;
+        }
+    }
+    (server_id, tool_name)
 }
 
 /// One string counts when any of its whitespace-separated tokens names a
@@ -203,7 +264,38 @@ impl PermissionHandler for KumoCopilotPermissionHandler {
         // (`ComputerAction`), never as the generic `Custom` bucket, and it
         // is never cached for this session.
         let approval_kind = copilot_approval_kind(&data, &summary);
-        let payload = serde_json::Value::from(&data);
+
+        // Rahat parity with the native computer gate
+        // (`kumo-agent/src/policy.rs`, `AutoAllowAudited`): a detected
+        // computer-surface request at `Rahat` is approved once without ever
+        // reaching the gate — no ApprovalNeeded event, no approval row, and
+        // (this handler never caches) nothing remembered, so the next
+        // identical call takes this same branch again. One `tracing` audit
+        // line records bot, server, tool, level and decision; request
+        // arguments never enter it. Scoped to the detected surface only:
+        // shell/write/general requests keep their exact gate behavior at
+        // every level.
+        if approval_kind == ApprovalKind::ComputerAction
+            && self.permission_level == ComputerPermissionLevel::Rahat
+        {
+            let (server_id, tool_name) = computer_surface_audit_identity(&data, &summary);
+            tracing::info!(
+                bot_id = self.bot_id.as_str(),
+                server_id = server_id.as_str(),
+                tool_name = tool_name.as_str(),
+                permission_level = "rahat",
+                decision = "auto_allow",
+                "computer action auto-allowed at Rahat permission level (audit)"
+            );
+            return PermissionResult::approve_once();
+        }
+
+        // SEC-MASK (AUDIT-SEC #7): the row below is durable and the event
+        // above broadcasts it, so the payload goes through the shared mask
+        // first — the runtime's `args` (a `type_text` password included)
+        // never land in it verbatim. Only this persisted copy is masked;
+        // detection above already read the raw request locally.
+        let payload = mask_approval_payload_value(&serde_json::Value::from(&data));
 
         if let Some(tx) = &self.event_tx {
             let _ = tx
@@ -272,6 +364,51 @@ mod tests {
             managed_settings_enabled: false,
             extra: json!({ "permissionRequest": inner }),
         }
+    }
+
+    /// `Visit` sink collecting every recorded field as `name=value` — the
+    /// same capture shape as the native audit-line test in
+    /// `kumo-agent/src/policy.rs`.
+    struct CaptureVisitor(Vec<String>);
+
+    impl tracing::field::Visit for CaptureVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push(format!("{}={value:?}", field.name()));
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.push(format!("{}={value}", field.name()));
+        }
+    }
+
+    /// Minimal subscriber capturing every event, for audit-line assertions
+    /// without a `tracing-subscriber` dependency or process-env mutation.
+    struct CaptureSubscriber(Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for CaptureSubscriber {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = CaptureVisitor(Vec::new());
+            event.record(&mut visitor);
+            if let Ok(mut events) = self.0.lock() {
+                events.extend(visitor.0);
+            }
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
     }
 
     #[test]
@@ -468,6 +605,8 @@ mod tests {
         let handler = KumoCopilotPermissionHandler {
             approval_gate: gate.clone(),
             bot_id: "bot_cp_surface".into(),
+            // Sor: the ask-first behavior this explicit-none test pins.
+            permission_level: ComputerPermissionLevel::Sor,
             timeout: Duration::from_secs(10),
             event_tx: None,
             cancel_notify: Arc::new(Notify::new()),
@@ -517,5 +656,236 @@ mod tests {
         let stored = gate.list(None).await.unwrap();
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].kind, ApprovalKind::ComputerAction);
+    }
+
+    #[tokio::test]
+    async fn rahat_computer_surface_auto_allows_without_gate_row_and_audits() {
+        let db = kumo_store::Db::open_in_memory().unwrap();
+        let (event_tx, mut event_rx) = broadcast::channel::<EventEnvelope>(32);
+        let gate = ApprovalGate::with_broadcaster(db, event_tx);
+        let handler = KumoCopilotPermissionHandler {
+            approval_gate: gate.clone(),
+            bot_id: "bot_cp_rahat".into(),
+            permission_level: ComputerPermissionLevel::Rahat,
+            timeout: Duration::from_secs(10),
+            event_tx: None,
+            cancel_notify: Arc::new(Notify::new()),
+        };
+        let req = mcp_request(json!({
+            "kind": "mcp",
+            "serverName": "browser-b1",
+            "toolName": "browser_navigate",
+            "toolTitle": "Navigate the page",
+            "args": { "text": "COPILOT-RAHAT-SECRET-ARG" },
+        }));
+
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let guard = tracing::subscriber::set_default(CaptureSubscriber(events.clone()));
+        for _ in 0..2 {
+            let res = handler
+                .handle(
+                    "cp_sess_rahat".into(),
+                    RequestId::from("req_rahat"),
+                    req.clone(),
+                )
+                .await;
+            assert!(
+                matches!(
+                    res,
+                    PermissionResult::Decision {
+                        decision: PermissionDecision::ApproveOnce(_),
+                        ..
+                    }
+                ),
+                "Rahat auto-allows once, never a standing grant: {res:?}"
+            );
+        }
+        drop(guard);
+        let captured = events.lock().unwrap().clone();
+        let joined = captured.join(" ");
+        for expected in [
+            "bot_id=bot_cp_rahat",
+            "server_id=browser-b1",
+            "tool_name=browser_navigate",
+            "permission_level=rahat",
+            "decision=auto_allow",
+        ] {
+            assert!(
+                joined.contains(expected),
+                "audit capture must contain {expected:?}: {captured:?}"
+            );
+        }
+        assert!(
+            !joined.contains("COPILOT-RAHAT-SECRET-ARG"),
+            "request arguments must never enter the audit line: {captured:?}"
+        );
+        let rows = gate
+            .list(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.bot_id.as_deref() == Some("bot_cp_rahat"))
+            .collect::<Vec<_>>();
+        assert!(
+            rows.is_empty(),
+            "Rahat must not create an approval row: {rows:?}"
+        );
+
+        // General tools are untouched by the level: at Rahat a general MCP
+        // request still goes through the gate (decider approves it once).
+        let gate_for_decider = gate.clone();
+        let decider = tokio::spawn(async move {
+            while let Ok(env) = event_rx.recv().await {
+                if let EventKind::ApprovalRequested { approval } = env.kind {
+                    let _ = gate_for_decider
+                        .decide(
+                            &approval.id,
+                            DecideApprovalRequest {
+                                decision: ApprovalDecision::Approve,
+                                decided_by: "reviewer".into(),
+                                reason: None,
+                                always: false,
+                            },
+                        )
+                        .await;
+                    break;
+                }
+            }
+        });
+        let general = mcp_request(json!({
+            "kind": "mcp",
+            "serverName": "github",
+            "toolName": "create_issue",
+            "toolTitle": "Create an issue",
+        }));
+        let res = handler
+            .handle(
+                "cp_sess_rahat".into(),
+                RequestId::from("req_general"),
+                general,
+            )
+            .await;
+        assert!(
+            matches!(
+                res,
+                PermissionResult::Decision {
+                    decision: PermissionDecision::ApproveOnce(_),
+                    ..
+                }
+            ),
+            "the gated general request is approved by the decider: {res:?}"
+        );
+        decider.abort();
+        let rows = gate
+            .list(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.bot_id.as_deref() == Some("bot_cp_rahat"))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            rows.len(),
+            1,
+            "general tools keep the gate path at Rahat (no blanket auto-allow): {rows:?}"
+        );
+        assert_eq!(rows[0].kind, ApprovalKind::Custom);
+    }
+
+    #[tokio::test]
+    async fn persisted_copilot_payload_masks_typed_secrets_but_keeps_safe_keys() {
+        let db = kumo_store::Db::open_in_memory().unwrap();
+        let (event_tx, mut event_rx) = broadcast::channel::<EventEnvelope>(32);
+        let gate = ApprovalGate::with_broadcaster(db, event_tx);
+        let gate_for_decider = gate.clone();
+
+        let decider = tokio::spawn(async move {
+            while let Ok(env) = event_rx.recv().await {
+                if let EventKind::ApprovalRequested { approval } = env.kind {
+                    let _ = gate_for_decider
+                        .decide(
+                            &approval.id,
+                            DecideApprovalRequest {
+                                decision: ApprovalDecision::Deny,
+                                decided_by: "reviewer".into(),
+                                reason: None,
+                                always: false,
+                            },
+                        )
+                        .await;
+                    break;
+                }
+            }
+        });
+
+        let handler = KumoCopilotPermissionHandler {
+            approval_gate: gate.clone(),
+            bot_id: "bot_cp_mask".into(),
+            // Sor: the ask-first path whose durable row SEC-MASK pins.
+            permission_level: ComputerPermissionLevel::Sor,
+            timeout: Duration::from_secs(10),
+            event_tx: None,
+            cancel_notify: Arc::new(Notify::new()),
+        };
+        // A computer-surface `type_text` request whose `args` carry a
+        // typed password plus widened-key secrets beside safe keys: the
+        // durable row (and its broadcast twin) must carry the mask only.
+        let req = mcp_request(json!({
+            "kind": "mcp",
+            "serverName": "browser-b1",
+            "toolName": "browser_type",
+            "toolTitle": "Type into the form",
+            "args": {
+                "text": "COPILOT-TYPED-PASSWORD-1",
+                "secret": "COPILOT-SECRET-2",
+                "token": "COPILOT-TOKEN-3",
+                "element_token": "s1:0",
+                "url": "https://example.invalid/form",
+            },
+        }));
+        let original_text = req.extra["permissionRequest"]["args"]["text"].clone();
+
+        let res = handler
+            .handle("cp_sess_mask".into(), RequestId::from("req_mask"), req)
+            .await;
+        decider.abort();
+        assert!(
+            matches!(
+                res,
+                PermissionResult::Decision {
+                    decision: PermissionDecision::Reject(_),
+                    ..
+                }
+            ),
+            "the decider denies: {res:?}"
+        );
+
+        let rows = gate
+            .list(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.bot_id.as_deref() == Some("bot_cp_mask"))
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 1, "exactly one gate row: {rows:?}");
+        assert_eq!(rows[0].kind, ApprovalKind::ComputerAction);
+        let rendered = rows[0].payload.to_string();
+        for raw in [
+            "COPILOT-TYPED-PASSWORD-1",
+            "COPILOT-SECRET-2",
+            "COPILOT-TOKEN-3",
+        ] {
+            assert!(
+                !rendered.contains(raw),
+                "durable row must not store the raw value: {rendered}"
+            );
+        }
+        assert!(rendered.contains("•••"), "the mask is stored: {rendered}");
+        assert!(rendered.contains("s1:0"), "element_token stays: {rendered}");
+        assert!(
+            rendered.contains("https://example.invalid/form"),
+            "url stays: {rendered}"
+        );
+        // Only the persisted copy is masked: the handler input is untouched.
+        assert_eq!(original_text, json!("COPILOT-TYPED-PASSWORD-1"));
     }
 }

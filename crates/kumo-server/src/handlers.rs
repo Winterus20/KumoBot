@@ -18,7 +18,8 @@ pub use approvals::{decide_approval, list_approvals};
 pub use bots::{
     cancel_bot, clear_bot, create_bot, delete_archived_bot, delete_archived_messages, delete_bot,
     list_archived_bots, list_bot_memories, list_bots, set_primary_bot, sweep_browser_clones,
-    update_bot, update_memory_pin, BrowserCloneSweep, CancelBotResponse,
+    sweep_computer_clones, update_bot, update_memory_pin, BrowserCloneSweep, CancelBotResponse,
+    ComputerCloneSweep,
 };
 pub(crate) use bots::{clone_lock_for, resolve_data_home};
 pub use computer::{

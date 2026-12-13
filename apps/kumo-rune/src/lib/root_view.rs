@@ -221,7 +221,6 @@ fn computer_takeover_toggle(s: &AppState, theme: &UiTheme, win_w: f32, win_h: f3
     let bot_id = bot_id.clone();
     let mut toggle = el()
         .key("computer-takeover-toggle")
-        .absolute(x, y)
         .w(w)
         .h(hit::MD)
         .role("button")
@@ -238,12 +237,30 @@ fn computer_takeover_toggle(s: &AppState, theme: &UiTheme, win_w: f32, win_h: f3
     if pending.is_none() {
         toggle = toggle.on_press(move |st: &mut AppState| st.toggle_computer_takeover(&bot_id));
     }
+    let pill = toggle.child(
+        rune::text(label.to_string())
+            .font(ts::LABEL)
+            .color(theme.text),
+    );
+    // The Esc hint rides under the pill too: Durdur's shortcut is only
+    // discoverable where the session is actually being driven.
     Some(
-        toggle.child(
-            rune::text(label.to_string())
-                .font(ts::LABEL)
-                .color(theme.text),
-        ),
+        rune::col()
+            .key("computer-takeover-wrap")
+            .absolute(x, y)
+            .w(w)
+            .gap(4.0)
+            .child(pill)
+            .child(
+                el().key("computer-takeover-esc-hint")
+                    .w_full()
+                    .center()
+                    .child(
+                        rune::text(crate::computer_labels::button::STOP_ESC_HINT.to_string())
+                            .font(ts::CAPTION)
+                            .color(theme.text_secondary),
+                    ),
+            ),
     )
 }
 
@@ -316,12 +333,15 @@ pub(super) fn palette_shortcut(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
         s.palette_open = false;
         return true;
     }
-    if matches!(ev.key, Key::Escape) && !tx.text_focused() {
+    if matches!(ev.key, Key::Escape) && s.tab == RailTab::Chat && !tx.text_focused() {
         // Durdur (Faz C §4.5): Esc stops the selected bot's computer
         // session — only here, where keys already mean "this window
         // has focus" (on_key_preview / AppSpec::on_key never fire for
-        // another app's window). Menus and the palette above keep
-        // their Esc priority; there is no global shortcut.
+        // another app's window), and only on the Chat tab (the guard
+        // above): on Providers/Settings/etc. Esc keeps its own tab
+        // meaning and never stops a session behind another screen.
+        // Menus and the palette above keep their Esc priority; there
+        // is no global shortcut.
         //
         // The text-focus guard is load-bearing (Rune dispatch,
         // crates/rune/src/runtime/input/focus/keys.rs `element_key_preview`
@@ -413,6 +433,17 @@ mod tests {
         assert!(
             s.computer_loading.contains("bot-1"),
             "stop_computer_session fired (loading marked)"
+        );
+    }
+
+    #[test]
+    fn esc_off_the_chat_tab_never_stops_the_session() {
+        let mut s = stoppable_state();
+        s.tab = RailTab::Providers;
+        assert!(!esc(&mut s), "Esc belongs to the Providers tab there");
+        assert!(
+            !s.computer_loading.contains("bot-1"),
+            "no stop fired off the Chat tab"
         );
     }
 

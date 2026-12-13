@@ -667,7 +667,30 @@ async fn start_with_mode_off_is_409() {
     let resp = get_with_router(&h.router, "/api/bots").await;
     let bots: Vec<BotProfile> = read_json(resp).await;
     let primary = &bots[0];
-    assert_eq!(primary.computer.mode, kumo_proto::ComputerMode::Off);
+    // The shared fixture's primary now carries the Computer default;
+    // switch it Off explicitly — this test pins the Off → 409 path.
+    h.state
+        .bot_manager
+        .update_bot(
+            &primary.id,
+            kumo_proto::UpdateBotRequest {
+                computer: Some(kumo_proto::ComputerConfig {
+                    mode: kumo_proto::ComputerMode::Off,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let stored = h
+        .state
+        .bot_manager
+        .get_bot(&primary.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.computer.mode, kumo_proto::ComputerMode::Off);
 
     let resp = post_json(
         &h,

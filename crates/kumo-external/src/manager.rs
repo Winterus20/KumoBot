@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use kumo_proto::{
-    AcpPreset, BotProfile, McpServerConfig, ProviderConfig, ProviderKind, ProviderModelInfo,
-    ProviderTestResponse,
+    AcpPreset, BotProfile, ComputerConfig, ComputerMode, ComputerPermissionLevel, McpServerConfig,
+    ProviderConfig, ProviderKind, ProviderModelInfo, ProviderTestResponse,
 };
 use kumo_store::{Db, ExternalSessionRecord};
 use tokio::sync::{mpsc, Mutex as AsyncMutex, Semaphore};
@@ -22,7 +22,7 @@ use super::acp::{
 };
 use super::codex_appserver::CodexAppServerManager;
 use super::copilot::CopilotSdkManager;
-use super::mcp_scope::{computer_signature, scope_mcp_configs_with_forbidden_tools};
+use super::mcp_scope::{computer_signature, scope_mcp_configs_for_external};
 use super::quota_probe::{
     probe_antigravity, probe_opencode_go, probe_tokenharbor, QuotaProbeResult,
 };
@@ -30,6 +30,75 @@ use super::{ExternalAgentEvent, ExternalError, ExternalResult};
 
 const MAX_CONCURRENT_EXTERNAL_TURNS: usize = 4;
 const ACP_PERMISSION_TIMEOUT: Duration = Duration::from_secs(300);
+/// Hard bound on one turn-bootstrap computer registration (driver resolve
+/// probe + shim handshake/readiness call): connect timeout inside the MCP
+/// manager plus probe margin. A bootstrap that exceeds it fails the
+/// computer surface for this turn honestly (no tools), never the turn.
+const COMPUTER_BOOTSTRAP_TIMEOUT: Duration = Duration::from_secs(35);
+
+/// Standing priority rule for external agents (ACP and Copilot): tools and
+/// context KumoBot provides in the session win over the runtime's built-in
+/// equivalents, with an explicit say-so fallback. Single text source for
+/// both paths; see [`with_kumo_tool_priority`].
+pub(crate) const KUMO_TOOL_PRIORITY: &str = "Tools and context provided by KumoBot in this session take priority over your built-in equivalents. When KumoBot provides a tool for a task, use it first; fall back to built-in tools only if the KumoBot tool is unavailable, and say so.";
+
+/// Appends [`KUMO_TOOL_PRIORITY`] at the prompt tail as a `<system-update>`,
+/// after any updates the agent layer already drained there (computer status,
+/// usage meter). Tail placement keeps `bot.system_prompt` byte-stable
+/// (prompt-cache discipline) and matches how every other KumoBot-injected
+/// block reaches an external runtime.
+///
+/// Unconditional by construction — no computer config or tool list is an
+/// input, so computer mode `Off` cannot suppress it (unlike the
+/// computer-status block, which stays silent when `Off`): the rule covers
+/// file, shell, browser, computer and memory surfaces alike, and its own
+/// wording is conditional ("when KumoBot provides a tool"), so it is a
+/// no-op instruction when KumoBot provides none. Idempotent: a prompt that
+/// already carries the sentence is returned unchanged, so layering this
+/// over an already-prioritised prompt never duplicates it.
+pub(crate) fn with_kumo_tool_priority(prompt: &str) -> String {
+    if prompt.contains(KUMO_TOOL_PRIORITY) {
+        prompt.to_string()
+    } else {
+        format!("{prompt}\n\n<system-update>{KUMO_TOOL_PRIORITY}</system-update>")
+    }
+}
+
+/// Whether a turn must bootstrap-register the bot's computer driver
+/// before scoping: exactly the modes that own a `computer-` clone
+/// (`Computer`/`Vm`). `Browser` registers its own surface elsewhere and
+/// `Off` never touches the driver.
+pub(crate) fn needs_computer_bootstrap(computer: &ComputerConfig) -> bool {
+    matches!(computer.mode, ComputerMode::Computer | ComputerMode::Vm)
+}
+
+/// Allowlist a just-ensured driver server id on this turn's config clone,
+/// append-once. The MCP-level ensure only *registers* the clone; the
+/// persisted profile allowlist is the server layer's write (PATCH
+/// warm-up / explicit start), so the external surfaces carry the id on
+/// their per-turn clone instead — scope then sees the same selection a
+/// persisted entry would produce.
+pub(crate) fn augment_allowlist_once(computer: &mut ComputerConfig, server_id: &str) {
+    if !computer.mcp_servers.iter().any(|id| id == server_id) {
+        computer.mcp_servers.push(server_id.to_string());
+    }
+}
+
+/// The prompt an ACP session receives: the bot's system prompt (when set)
+/// spoofed ahead of the user request, then the priority tail. Extracted as
+/// a pure function so the tail construction is testable without a session.
+pub(crate) fn acp_effective_prompt(system_prompt: &str, prompt: &str) -> String {
+    let base = if system_prompt.trim().is_empty() {
+        prompt.to_string()
+    } else {
+        format!(
+            "[System Instructions]\n{}\n\n[User Request]\n{}",
+            system_prompt.trim(),
+            prompt
+        )
+    };
+    with_kumo_tool_priority(&base)
+}
 
 /// Coordinates all external agent runtimes (ACP stdio CLIs and GitHub Copilot SDK).
 #[derive(Clone)]
@@ -54,6 +123,11 @@ pub struct ExternalAgentManager {
     /// Per-bot FIFO locks serializing turns on the persistent ACP process:
     /// one bot's ACP session serves a single prompt at a time.
     bot_locks: Arc<StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
+    /// Per-bot locks serializing turn-bootstrap driver registration, so
+    /// two concurrent turns for one bot cannot race the register audit
+    /// (get → remove → add). Separate from `bot_locks`: the Copilot arm
+    /// takes no bot lock, and the ACP arm must not self-deadlock.
+    ensure_locks: Arc<StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
     concurrency_limit: Arc<Semaphore>,
 }
 
@@ -86,8 +160,18 @@ struct PersistentAcp {
     /// server selected or dropped by the mode/allowlist rule), so the fast
     /// path must not reuse this process as-is. The mode itself is not part
     /// of the signature (F14 m1): an unchanged active list reuses the
-    /// session.
+    /// session. The permission level *is* part of it (SEC-FIX-A, v5):
+    /// unlike the mode it is not visible in the server list, it is baked
+    /// into the spawn-time permission context.
     computer_mcp_signature: String,
+    /// Computer permission level captured in the spawn-time
+    /// `AcpPermissionContext` this process was spawned with. The in-process
+    /// `session/resume` path cannot refresh that context (it only carries
+    /// the new `mcpServers` params), so a level change must evict this
+    /// process rather than resume it — the signature alone cannot express
+    /// that, because any signature mismatch routes to resume when the
+    /// agent advertises it.
+    permission_level: ComputerPermissionLevel,
     /// Advertised agent capabilities from this process's `initialize`
     /// response. The manager (not the transport) keeps them so that
     /// `session/load`, `session/resume` and `session/close` are only
@@ -115,6 +199,7 @@ impl ExternalAgentManager {
             codex,
             persistent_acp: Arc::new(StdMutex::new(HashMap::new())),
             bot_locks: Arc::new(StdMutex::new(HashMap::new())),
+            ensure_locks: Arc::new(StdMutex::new(HashMap::new())),
             concurrency_limit: Arc::new(Semaphore::new(MAX_CONCURRENT_EXTERNAL_TURNS)),
         }
     }
@@ -161,6 +246,113 @@ impl ExternalAgentManager {
             .entry(kumo_bot_id.to_string())
             .or_insert_with(|| Arc::new(AsyncMutex::new(())))
             .clone()
+    }
+
+    /// Returns (creating on first use) the lock serializing one bot's
+    /// turn-bootstrap driver registration.
+    fn ensure_lock(&self, kumo_bot_id: &str) -> Arc<AsyncMutex<()>> {
+        let mut locks = self
+            .ensure_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        locks
+            .entry(kumo_bot_id.to_string())
+            .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+            .clone()
+    }
+
+    /// The relay target for one bot's driver on the external surfaces:
+    /// this process's own exe (the agent spawns `kumod computer-proxy`
+    /// from it) plus the daemon data dir the driver home resolves under.
+    /// `None` when either is unavailable — scope then drops the driver
+    /// rather than handing its direct config over.
+    fn computer_proxy_target(
+        &self,
+        kumo_bot_id: &str,
+    ) -> Option<kumo_mcp::proxy::ComputerProxyTarget> {
+        let home = self.data_dir.clone()?;
+        let exe = std::env::current_exe().ok()?;
+        Some(kumo_mcp::proxy::ComputerProxyTarget::new(
+            kumo_bot_id,
+            home,
+            exe,
+        ))
+    }
+
+    /// Turn bootstrap: guarantee the bot's `computer-` clone is registered
+    /// before the turn scopes MCP servers, so a bot whose mode was turned
+    /// on before registration existed (or whose clone died) still gets its
+    /// surface this turn instead of silently running tool-less.
+    ///
+    /// Bounded by [`COMPUTER_BOOTSTRAP_TIMEOUT`]; on any failure (no MCP
+    /// manager, no data dir, driver unavailable, timeout) returns `None`
+    /// and the turn proceeds without computer tools — the status block's
+    /// `driver=not_started` derivation stays the honest signal, and the
+    /// scope's unverified drop keeps an unregistered driver out.
+    ///
+    /// Layering: this calls the `kumo-mcp` ensure directly (registration
+    /// only — driver resolve + clone audit) and allowlists the returned
+    /// id on the caller's per-turn config clone
+    /// ([`augment_allowlist_once`]). The persisted allowlist write needs
+    /// the server layer's `BotManager`, which `kumo-external` cannot
+    /// depend on (the server depends on this crate); registration is
+    /// idempotent, so a second turn re-ensures to the same id cheaply.
+    async fn ensure_computer_for_turn(
+        &self,
+        kumo_bot_id: &str,
+        computer: &ComputerConfig,
+    ) -> Option<String> {
+        if !needs_computer_bootstrap(computer) {
+            return None;
+        }
+        let Some(mcp) = self.mcp.clone() else {
+            warn!(
+                bot_id = kumo_bot_id,
+                "computer bootstrap skipped: no MCP manager wired"
+            );
+            return None;
+        };
+        let Some(home) = self.data_dir.clone() else {
+            warn!(
+                bot_id = kumo_bot_id,
+                "computer bootstrap skipped: no data dir configured, driver home unknown"
+            );
+            return None;
+        };
+        let lock = self.ensure_lock(kumo_bot_id);
+        let _guard = lock.lock().await;
+        let bot_id = kumo_bot_id.to_string();
+        match tokio::time::timeout(
+            COMPUTER_BOOTSTRAP_TIMEOUT,
+            kumo_mcp::computer_registration::ensure_computer_registered(&mcp, &bot_id, &home),
+        )
+        .await
+        {
+            Ok(Ok(server_id)) => {
+                debug!(
+                    bot_id = kumo_bot_id,
+                    server_id = %server_id,
+                    "computer driver ensured at turn bootstrap"
+                );
+                Some(server_id)
+            }
+            Ok(Err(detail)) => {
+                warn!(
+                    bot_id = kumo_bot_id,
+                    detail = %detail,
+                    "computer bootstrap failed; turn continues without computer tools"
+                );
+                None
+            }
+            Err(_) => {
+                warn!(
+                    bot_id = kumo_bot_id,
+                    timeout_secs = COMPUTER_BOOTSTRAP_TIMEOUT.as_secs(),
+                    "computer bootstrap timed out; turn continues without computer tools"
+                );
+                None
+            }
+        }
     }
 
     fn cached_acp(&self, kumo_bot_id: &str) -> Option<PersistentAcp> {
@@ -368,6 +560,11 @@ impl ExternalAgentManager {
             cwd: working_dir.to_path_buf(),
             isolated_profile,
             computer_mcp_signature: computer_mcp_signature.to_string(),
+            // The level this client was spawned with: `persist_acp_session`
+            // only runs for a client spawned (or reused/resumed under an
+            // equal level) during this turn, whose perm context was built
+            // from this same profile.
+            permission_level: bot.computer.permission_level,
             initialize: initialize.clone(),
         };
         // A poisoned lock (a panic while a cache entry was held) must not
@@ -533,20 +730,43 @@ impl ExternalAgentManager {
                 // the full enabled set (`enabled_configs`), and
                 // `run_turn_with_mcp_configs` applies the shared rule
                 // inside the Copilot manager (`scoped_copilot_mcp_servers`
-                // -> `mcp_scope::scope_mcp_configs_with_forbidden_tools`):
+                // -> `mcp_scope::scope_mcp_configs_for_external`):
                 // general servers follow `enabled` in every mode, surface
                 // servers need the mode on, their id allowlisted *and* a
                 // sourceable `tools/list` view (a surface server Kumo could
                 // not observe is dropped, fail-closed). No MCP manager =>
                 // no candidates and no discovery => no Kumo-configured
                 // servers in the session.
-                let (mcp_candidates, mcp_discovered) = match &self.mcp {
+                //
+                // Turn bootstrap first: a Computer/Vm bot's driver clone is
+                // ensured (bounded) *before* candidates/discovery are read,
+                // so the Connected summary is ready for the scope; the
+                // ensured id is allowlisted on this turn's profile clone.
+                // The driver candidate is then pre-rewritten to its relay
+                // proxy shape — the Copilot scope keeps that shape and
+                // drops any direct driver config.
+                let mut bot_owned = bot.clone();
+                if let Some(server_id) = self
+                    .ensure_computer_for_turn(kumo_bot_id, &bot.computer)
+                    .await
+                {
+                    augment_allowlist_once(&mut bot_owned.computer, &server_id);
+                }
+                let (mut mcp_candidates, mcp_discovered) = match &self.mcp {
                     Some(mcp) => (mcp.enabled_configs().await, mcp.list_servers().await),
                     None => (Vec::new(), Vec::new()),
                 };
+                if let Some(target) = self.computer_proxy_target(kumo_bot_id) {
+                    for candidate in &mut mcp_candidates {
+                        if candidate.id.starts_with("computer-") {
+                            *candidate =
+                                kumo_mcp::proxy::proxy_config_for_driver(&target, candidate);
+                        }
+                    }
+                }
                 self.copilot
                     .run_turn_with_mcp_configs(
-                        bot,
+                        &bot_owned,
                         kumo_bot_id,
                         prompt,
                         Some(&working_dir),
@@ -594,6 +814,13 @@ impl ExternalAgentManager {
                 let perm_ctx = AcpPermissionContext {
                     approval_gate: self.approval_gate.clone(),
                     bot_id: bot.id.clone(),
+                    // The bot's computer permission level, captured at spawn:
+                    // the permission context lives in the spawned client's
+                    // reader loop and is never refreshed in-process
+                    // (session/resume included). Reuse/resume below is
+                    // therefore gated on the cached level still matching
+                    // (SEC-FIX-A); a change evicts to a fresh spawn.
+                    permission_level: bot.computer.permission_level,
                     timeout: ACP_PERMISSION_TIMEOUT,
                     // Session working directory, per AcpPermissionContext's
                     // own contract — same root the reverse handlers and
@@ -621,7 +848,11 @@ impl ExternalAgentManager {
                 // could not observe at all (fail-closed: the agent spawns
                 // that server itself, so Kumo's own dispatch gate would
                 // never see the call). `list_servers()` is the discovery
-                // view for exactly that check.
+                // view for exactly that check. The one exception is the
+                // `computer-` driver, which advertises forbidden tools by
+                // design: it is handed over only as the relay proxy config
+                // (`kumod computer-proxy` filters its `tools/list` and
+                // re-gates calls), never as the direct driver config.
                 //
                 // The same scoped list feeds the fast-path signature, so
                 // disabling a server, editing its command/env, re-enabling
@@ -630,22 +861,41 @@ impl ExternalAgentManager {
                 // itself is not in the signature (F14 m1): it only matters
                 // through the list it selects, so a mode toggle that keeps
                 // the same active servers reuses the session instead of
-                // forcing a cold spawn.
+                // forcing a cold spawn. The permission level *is* in the
+                // signature (SEC-FIX-A): it is captured in the spawn-time
+                // permission context above (same source), so tightening it
+                // evicts a session spawned under the old level even when
+                // the active list is unchanged.
                 // `additional_directories` stays empty: the API is ready,
                 // but no turn source populates it yet.
+                // Turn bootstrap (before the scope below): guarantee a
+                // Computer/Vm bot's driver clone is registered so the
+                // Connected discovery summary is ready when the scope
+                // runs. Bounded; a failure leaves this turn tool-less for
+                // the computer surface (honest `not_started`), never
+                // blocks the turn itself.
+                let mut computer_cfg = bot.computer.clone();
+                if let Some(server_id) = self
+                    .ensure_computer_for_turn(kumo_bot_id, &bot.computer)
+                    .await
+                {
+                    augment_allowlist_once(&mut computer_cfg, &server_id);
+                }
+                let relay_target = self.computer_proxy_target(kumo_bot_id);
                 let active_mcp = match &self.mcp {
                     Some(mcp) => {
-                        let candidates = mcp.enabled_configs_for_bot(&bot.computer).await;
+                        let candidates = mcp.enabled_configs_for_bot(&computer_cfg).await;
                         let discovered = mcp.list_servers().await;
-                        scope_mcp_configs_with_forbidden_tools(
-                            &bot.computer,
+                        scope_mcp_configs_for_external(
+                            &computer_cfg,
                             &candidates,
                             &discovered,
+                            relay_target.as_ref(),
                         )
                     }
                     None => Vec::new(),
                 };
-                let computer_sig = computer_signature(&active_mcp);
+                let computer_sig = computer_signature(bot.computer.permission_level, &active_mcp);
                 let mcp_servers = mcp_configs_to_acp_json(&active_mcp);
                 let params = SessionNewParams {
                     cwd: working_dir.clone(),
@@ -654,15 +904,7 @@ impl ExternalAgentManager {
                 };
 
                 let effort = cfg.and_then(|c| c.acp_effort.as_deref());
-                let effective_prompt = if bot.system_prompt.trim().is_empty() {
-                    prompt.to_string()
-                } else {
-                    format!(
-                        "[System Instructions]\n{}\n\n[User Request]\n{}",
-                        bot.system_prompt.trim(),
-                        prompt
-                    )
-                };
+                let effective_prompt = acp_effective_prompt(&bot.system_prompt, prompt);
 
                 // Fast path: reuse the persistent client and its live session
                 // when the MCP signature, preset, cwd and profile all match.
@@ -681,20 +923,39 @@ impl ExternalAgentManager {
                 // context without a cold spawn. Agents without resume fall
                 // into the evict+terminate branch below and the fresh spawn
                 // gets the new params instead of forcing a session/load onto
-                // the stale process.
+                // the stale process. One exception (SEC-FIX-A): a changed
+                // permission level must evict even when resume is advertised
+                // — resume carries only the new `mcpServers`, never the new
+                // spawn-time permission context, so resuming in-process
+                // would keep the old level's auto-allow alive. The fresh
+                // spawn still re-attaches the stored session (load/resume
+                // there), so only the process, not the conversation, is lost.
                 let mut spawned_fresh = false;
                 let mut resolved: Option<(AcpClient, AcpSessionInfo, InitializeInfo)> = None;
                 if let Some(cached) = self.cached_acp(kumo_bot_id) {
                     let same_process_context = cached.preset == preset
                         && cached.cwd == working_dir
                         && cached.isolated_profile == isolated_profile;
-                    if cached.computer_mcp_signature == computer_sig && same_process_context {
+                    // Spawn-time level vs this turn's level (SEC-FIX-A). The
+                    // signature already encodes the level (v5), so the fast
+                    // path would fail on a change anyway; the explicit check
+                    // is what keeps the resume branch below from re-attaching
+                    // the stale permission context in-process.
+                    let same_permission_level =
+                        cached.permission_level == bot.computer.permission_level;
+                    if cached.computer_mcp_signature == computer_sig
+                        && same_process_context
+                        && same_permission_level
+                    {
                         resolved = Some((
                             cached.client.clone(),
                             cached.info.clone(),
                             cached.initialize.clone(),
                         ));
-                    } else if same_process_context && cached.initialize.supports_session_resume() {
+                    } else if same_process_context
+                        && same_permission_level
+                        && cached.initialize.supports_session_resume()
+                    {
                         // Same process, new MCP surface: session/resume
                         // re-attaches the existing session without replaying
                         // history (unlike session/load), so the turn keeps its
@@ -1524,6 +1785,46 @@ mod tests {
     }
 
     #[test]
+    fn computer_bootstrap_runs_only_in_computer_and_vm_modes() {
+        // Turn bootstrap (ensure before scope) is Computer/Vm-only: Off
+        // must never touch the driver, Browser owns a different surface.
+        for (mode, expected) in [
+            (ComputerMode::Off, false),
+            (ComputerMode::Browser, false),
+            (ComputerMode::Computer, true),
+            (ComputerMode::Vm, true),
+        ] {
+            let cfg = ComputerConfig {
+                mode,
+                ..Default::default()
+            };
+            assert_eq!(needs_computer_bootstrap(&cfg), expected, "mode {mode:?}");
+        }
+    }
+
+    #[test]
+    fn bootstrap_allowlist_augmentation_is_append_once() {
+        // The ensured id lands on the turn's config clone exactly once:
+        // a second bootstrap turn (AlreadyRegistered) must not duplicate
+        // the allowlist entry a persisted profile would never carry twice.
+        let mut cfg = ComputerConfig {
+            mode: ComputerMode::Computer,
+            ..Default::default()
+        };
+        augment_allowlist_once(&mut cfg, "computer-ccddeeff");
+        augment_allowlist_once(&mut cfg, "computer-ccddeeff");
+        assert_eq!(cfg.mcp_servers, vec!["computer-ccddeeff".to_string()]);
+        augment_allowlist_once(&mut cfg, "browser-aabbccdd");
+        assert_eq!(
+            cfg.mcp_servers,
+            vec![
+                "computer-ccddeeff".to_string(),
+                "browser-aabbccdd".to_string()
+            ]
+        );
+    }
+
+    #[test]
     fn preset_store_str_matches_proto_serde_names() {
         assert_eq!(preset_store_str(AcpPreset::OpenCode), "opencode");
         assert_eq!(preset_store_str(AcpPreset::Antigravity), "antigravity");
@@ -1554,6 +1855,44 @@ mod tests {
         let missing =
             prompt_stop_failure(&outcome(None)).expect("a missing stopReason must be flagged");
         assert!(missing.contains("stopReason"), "{missing}");
+    }
+
+    #[test]
+    fn kumo_tool_priority_text_is_exact_and_appended_once_at_the_tail() {
+        assert_eq!(
+            KUMO_TOOL_PRIORITY,
+            "Tools and context provided by KumoBot in this session take priority over your built-in equivalents. When KumoBot provides a tool for a task, use it first; fall back to built-in tools only if the KumoBot tool is unavailable, and say so."
+        );
+        let out = with_kumo_tool_priority("hello");
+        assert_eq!(
+            out,
+            format!("hello\n\n<system-update>{KUMO_TOOL_PRIORITY}</system-update>")
+        );
+        // Idempotent: re-applying over the tail never stacks a second copy.
+        assert_eq!(with_kumo_tool_priority(&out), out);
+        assert_eq!(out.matches(KUMO_TOOL_PRIORITY).count(), 1);
+    }
+
+    #[test]
+    fn acp_effective_prompt_carries_priority_tail_with_and_without_system_prompt() {
+        // No system prompt: the bare request still gains the tail. The
+        // builder takes no computer config, so mode Off cannot suppress it.
+        assert_eq!(
+            acp_effective_prompt("", "hello"),
+            format!("hello\n\n<system-update>{KUMO_TOOL_PRIORITY}</system-update>")
+        );
+        assert_eq!(
+            acp_effective_prompt("  \n ", "hello"),
+            format!("hello\n\n<system-update>{KUMO_TOOL_PRIORITY}</system-update>")
+        );
+        // With a system prompt the spoofed prefix is unchanged and the tail
+        // still lands last, after the user request.
+        assert_eq!(
+            acp_effective_prompt("be terse", "hello"),
+            format!(
+                "[System Instructions]\nbe terse\n\n[User Request]\nhello\n\n<system-update>{KUMO_TOOL_PRIORITY}</system-update>"
+            )
+        );
     }
 
     #[test]

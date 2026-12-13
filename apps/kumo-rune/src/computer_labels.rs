@@ -182,6 +182,120 @@ pub(crate) fn driver_reason_label(
     }
 }
 
+/// Turkish text for one server driver-reason token (`driver.rs`
+/// `reason_token`: the snake-case names inside 409 messages). The
+/// error line maps the token instead of printing the raw English.
+pub(crate) fn driver_token_label(token: &str) -> Option<&'static str> {
+    match token.trim().to_ascii_lowercase().as_str() {
+        "missing_binary" => Some("Sürücü bulunamadı"),
+        "unsupported_version" => Some("Sürücü sürümü desteklenmiyor"),
+        "unsupported_platform" => Some("Bu platformda sürücü yok"),
+        "incompatible" => Some("Sürücü uyumsuz"),
+        "spawn_failed" => Some("Sürücü başlatılamadı"),
+        "handshake_failed" => Some("Sürücüye bağlanılamadı"),
+        "not_started" => Some("Sürücü başlatılmadı"),
+        "disconnected" => Some("Bağlantı koptu"),
+        _ => None,
+    }
+}
+
+/// The action-error line for one computer-session failure: a 409
+/// driver-token message becomes its Turkish token line (single,
+/// consistent with the NoDriver DTO's reason — never the raw English
+/// token beside it); known server phrases map too; anything else
+/// (transport/decode text) passes through trimmed.
+pub(crate) fn computer_action_error_label(message: &str, status: Option<u16>) -> String {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return "Bilgisayar eylemi başarısız oldu.".to_string();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let driver_family = status == Some(409)
+        || lower.contains("driver unavailable")
+        || lower.starts_with("incompatible driver");
+    if driver_family {
+        // Trailing detail after the last ':' rides along only when it
+        // is not itself the token (the plain token case has none).
+        let detail = trimmed.rsplit_once(':').map(|(_, after)| after.trim());
+        let with_detail = |label: &'static str| match detail {
+            Some(d)
+                if !d.is_empty()
+                    && driver_token_label(d).is_none()
+                    && !d.eq_ignore_ascii_case(trimmed) =>
+            {
+                format!("{label} — {d}")
+            }
+            _ => label.to_string(),
+        };
+        if lower.starts_with("incompatible driver") {
+            return with_detail("Sürücü uyumsuz");
+        }
+        if lower.contains("unsupported version") {
+            let at = lower.find("unsupported version").expect("checked above");
+            let version = trimmed[at + "unsupported version".len()..].trim();
+            return if version.is_empty() {
+                "Sürücü sürümü desteklenmiyor".to_string()
+            } else {
+                format!("Sürücü sürümü desteklenmiyor — {version}")
+            };
+        }
+        for token in [
+            "missing_binary",
+            "unsupported_version",
+            "unsupported_platform",
+            "incompatible",
+            "spawn_failed",
+            "handshake_failed",
+            "not_started",
+            "disconnected",
+        ] {
+            if lower.contains(token) {
+                return with_detail(driver_token_label(token).expect("listed token"));
+            }
+        }
+    }
+    for (needle, label) in [
+        ("computer mode is off", "Bilgisayar modu kapalı"),
+        (
+            "computer mode is browser",
+            "Tarayıcı modunda sürücü kullanılamaz",
+        ),
+        ("start timed out", "Başlatma zaman aşımı"),
+        ("start cancelled", "Başlatma iptal edildi"),
+        (
+            "could not allowlist",
+            "Sürücü sunucusu izin listesine eklenemedi",
+        ),
+    ] {
+        if lower.contains(needle) {
+            return label.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Turkish text for the last 204 frame reason (`X-Kumo-Driver-Reason`
+/// tokens from the server frame path). Unknown reasons keep their
+/// own text — a new server token stays visible instead of vanishing.
+pub(crate) fn frame_reason_label(reason: &str) -> String {
+    let token = reason.trim().to_ascii_lowercase();
+    match token.as_str() {
+        "session not started" | "session_not_started" | "not_started" => {
+            "Oturum başlamadı".to_string()
+        }
+        "no bound window" => "Bağlı pencere yok".to_string(),
+        "timeout" => "Zaman aşımı".to_string(),
+        "frame too large" => "Kare çok büyük".to_string(),
+        _ => driver_token_label(&token)
+            .map(str::to_string)
+            .unwrap_or_else(|| reason.trim().to_string()),
+    }
+}
+
+/// Shown in place of the session row while the mode is on but no
+/// session snapshot has landed yet (the GET has not answered).
+pub(crate) const SESSION_INFO_UNAVAILABLE_LINE: &str = "Oturum bilgisi alınamadı";
+
 /// The line for a PATH-resolved driver whose identity was not verified
 /// (Faz C §1.4 / O-7): shown, never silently trusted.
 pub(crate) const DRIVER_UNVERIFIED_LINE: &str = "Sürücü kimliği doğrulanmadı (PATH)";
@@ -243,6 +357,7 @@ pub(crate) mod button {
     pub(crate) const TAKE_OVER: &str = "Devral";
     pub(crate) const HAND_BACK: &str = "Ajana geri ver";
     pub(crate) const STOP: &str = "Durdur";
+    pub(crate) const START: &str = "Başlat";
     pub(crate) const RETRY: &str = "Yeniden dene";
     pub(crate) const RESTART: &str = "Yeniden başlat";
     pub(crate) const OPEN_SCREEN: &str = "Ekranı aç";
@@ -270,17 +385,18 @@ pub(crate) mod button {
 
     /// Every action label in the dictionary, in the order the session
     /// card introduces them. Drawn today: TAKE_OVER / HAND_BACK (the
-    /// bottom-center toggle) and STOP / RETRY / RESTART (the card).
-    /// OPEN_SCREEN, LOGIN_DONE, SEND_AND_FILL and CANCEL are
+    /// bottom-center toggle) and START / STOP / RETRY / RESTART (the
+    /// card). OPEN_SCREEN, LOGIN_DONE, SEND_AND_FILL and CANCEL are
     /// pre-registered for their Faz C surfaces and are not drawn yet;
     /// they stay in ALL so the dictionary guards (uniqueness, banned
     /// synonyms, the card tests' absence asserts) cover them before
     /// any surface renders them.
-    pub(crate) const ALL: [&str; 9] = [
+    pub(crate) const ALL: [&str; 10] = [
         OPEN_SCREEN,
         TAKE_OVER,
         HAND_BACK,
         STOP,
+        START,
         LOGIN_DONE,
         SEND_AND_FILL,
         RETRY,
@@ -400,7 +516,7 @@ mod tests {
             11,
             "every session state has a label"
         );
-        assert_eq!(button::ALL.len(), 9, "every action has a label");
+        assert_eq!(button::ALL.len(), 10, "every action has a label");
     }
 
     #[test]
@@ -510,6 +626,11 @@ mod tests {
         // &'static list above — it joins as an owned line (count 1 is
         // the smallest honest sample).
         lines.push(parked_label(1));
+        lines.push(SESSION_INFO_UNAVAILABLE_LINE.to_string());
+        lines.push(frame_reason_label("session not started"));
+        lines.push(frame_reason_label("no bound window"));
+        lines.push(frame_reason_label("timeout"));
+        lines.push(frame_reason_label("frame too large"));
         lines
     }
 
@@ -600,6 +721,64 @@ mod tests {
         // current. The RAM picture stays; a retry success reopens it.
         assert!(frame_image_closed(ComputerFrameState::Failed, Some(120)));
         assert!(frame_image_closed(ComputerFrameState::Failed, None));
+    }
+
+    #[test]
+    fn start_label_is_the_card_start_action() {
+        assert_eq!(button::START, "Başlat");
+        assert!(button::ALL.contains(&button::START));
+    }
+
+    #[test]
+    fn driver_tokens_map_to_turkish_error_lines() {
+        // The 409 fail-start message becomes ONE Turkish line — the
+        // raw "driver unavailable: missing_binary" never sits beside
+        // the DTO's Turkish NoDriver reason.
+        assert_eq!(
+            computer_action_error_label("driver unavailable: missing_binary", Some(409)),
+            "Sürücü bulunamadı"
+        );
+        assert_eq!(
+            computer_action_error_label(
+                "driver unavailable: handshake_failed: connection refused",
+                Some(409)
+            ),
+            "Sürücüye bağlanılamadı — connection refused"
+        );
+        assert_eq!(
+            computer_action_error_label("incompatible driver: protocol mismatch", Some(409)),
+            "Sürücü uyumsuz — protocol mismatch"
+        );
+        assert_eq!(
+            computer_action_error_label("driver unavailable: unsupported version 0.1", Some(409)),
+            "Sürücü sürümü desteklenmiyor — 0.1"
+        );
+        assert_eq!(
+            computer_action_error_label("start timed out", Some(409)),
+            "Başlatma zaman aşımı"
+        );
+        // Non-409 transport text passes through untouched.
+        assert_eq!(
+            computer_action_error_label("transport error: refused", None),
+            "transport error: refused"
+        );
+        assert_eq!(
+            computer_action_error_label("  ", Some(409)),
+            "Bilgisayar eylemi başarısız oldu."
+        );
+    }
+
+    #[test]
+    fn frame_204_reasons_map_to_turkish() {
+        assert_eq!(
+            frame_reason_label("session not started"),
+            "Oturum başlamadı"
+        );
+        assert_eq!(frame_reason_label("no bound window"), "Bağlı pencere yok");
+        assert_eq!(frame_reason_label("timeout"), "Zaman aşımı");
+        assert_eq!(frame_reason_label("frame too large"), "Kare çok büyük");
+        // Unknown server tokens stay visible rather than vanishing.
+        assert_eq!(frame_reason_label("some new reason"), "some new reason");
     }
 
     #[test]

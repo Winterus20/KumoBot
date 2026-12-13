@@ -4,15 +4,15 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use kumo_proto::{
-    is_computer_surface_server, mcp_server_id_from_tool_name, mcp_surface_claim_from_tool_name,
-    ApprovalKind, ApprovalStatus,
+    is_computer_surface_server, mask_approval_payload_value, mcp_server_id_from_tool_name,
+    mcp_surface_claim_from_tool_name, ApprovalKind, ApprovalStatus, ComputerPermissionLevel,
 };
 use serde_json::{json, Value};
 use tokio::sync::Notify;
 
 use kumo_security::{ApprovalGate, ToolPolicyIdentity};
 
-use tracing::warn;
+use tracing::{info, warn};
 
 use crate::ExternalAgentEvent;
 
@@ -131,6 +131,14 @@ pub(super) async fn request_tool_approval_and_wait(
 pub struct AcpPermissionContext {
     pub approval_gate: ApprovalGate,
     pub bot_id: String,
+    /// The bot's computer permission level, captured when the ACP process
+    /// was spawned (the persistent-client reuse path keeps the spawn-time
+    /// value until the next fresh spawn). At `Rahat` a detected
+    /// computer-surface request is auto-allowed once with an audit line —
+    /// the native gate's `AutoAllowAudited` verdict
+    /// (`kumo-agent/src/policy.rs`) — instead of prompting; `Sor`/`Siki`
+    /// keep the ask-first behavior. It never affects shell/file requests.
+    pub permission_level: ComputerPermissionLevel,
     pub timeout: Duration,
     /// Absolute workspace root for the session. Reserved for
     /// workspace-scoped permission decisions; constructors must supply the
@@ -174,12 +182,14 @@ pub(super) async fn handle_permission_request(
     let policy_tool = policy_tool_name(tool_call, kind_str);
 
     // Computer-surface requests are explicit-none here too, and stricter:
-    // the session grant cache must never cover them, so every such action
-    // is re-asked at the gate (never auto-allowed from an earlier click in
-    // this session) and raised as a `ComputerAction`, the hard no-grant
-    // kind. ACP carries no trusted server identity, so detection reads the
-    // tool-name fields and title tokens; a false positive only costs a
-    // re-prompt, never a skipped one.
+    // the session grant cache must never cover them, and at `Sor`/`Siki`
+    // every such action is re-asked at the gate (never auto-allowed from an
+    // earlier click in this session) and raised as a `ComputerAction`, the
+    // hard no-grant kind. At `Rahat` the native parity rule applies instead
+    // (see the auto-allow branch below): no gate row and no cache entry,
+    // one audit line. ACP carries no trusted server identity, so detection
+    // reads the tool-name fields and title tokens; a false positive at
+    // `Sor`/`Siki` only costs a re-prompt, never a skipped one.
     let computer_surface = is_computer_surface_permission(tool_call, &title, &policy_tool);
     let approval_kind = if computer_surface {
         ApprovalKind::ComputerAction
@@ -192,18 +202,51 @@ pub(super) async fn handle_permission_request(
             let _ = tx
                 .send(ExternalAgentEvent::ApprovalNeeded {
                     summary: title,
-                    payload: tool_call.clone(),
+                    // SEC-MASK: the event consumer only displays the
+                    // payload, and it crosses the same persistence
+                    // boundary as the gate row — mask the copy here too,
+                    // so no raw typed/credential argument escapes on this
+                    // surface either (dispatch keeps `params` untouched).
+                    payload: mask_approval_payload_value(tool_call),
                 })
                 .await;
         }
         return choose_permission_outcome(&options, false, false, computer_surface);
     };
 
+    // Rahat parity with the native computer gate
+    // (`kumo-agent/src/policy.rs`, `AutoAllowAudited`): a detected
+    // computer-surface request at `Rahat` is allowed once without ever
+    // reaching the gate — no ApprovalNeeded event, no approval row, no
+    // session-cache entry (explicit-none is preserved by construction:
+    // nothing durable is recorded, and the next identical call takes this
+    // same branch again). One `tracing` audit line records bot, server,
+    // tool, level and decision; request arguments never enter it. The
+    // adapter still only ever receives its own `allow_once`/`allow`
+    // option — `allow_always` stays excluded on the surface. This branch
+    // is scoped to the detected surface only: shell/file requests below
+    // keep their exact existing gate/cache behavior at every level.
+    if computer_surface && ctx.permission_level == ComputerPermissionLevel::Rahat {
+        let audit_tool = permission_display_tool_name(tool_call, &policy_tool, &title)
+            .unwrap_or_else(|| policy_tool.clone());
+        let audit_server = computer_surface_server_id(tool_call, &title, &policy_tool, &audit_tool);
+        info!(
+            bot_id = ctx.bot_id.as_str(),
+            server_id = audit_server.as_str(),
+            tool_name = audit_tool.as_str(),
+            permission_level = "rahat",
+            decision = "auto_allow",
+            "computer action auto-allowed at Rahat permission level (audit)"
+        );
+        return choose_permission_outcome(&options, true, false, computer_surface);
+    }
+
     // Fast path: this exact action (bot + ACP session + kind + title) was
     // already allowed in this process, so the gate is skipped entirely (no
     // ApprovalNeeded event, no prompt, no DB write). Computer-surface
-    // requests never take this path (`computer_surface` above): each one
-    // is asked again.
+    // requests never take this path (`computer_surface` above): at
+    // `Sor`/`Siki` each one is asked again, at `Rahat` the branch above
+    // already returned.
     let grant_key = session_grant_key(&ctx.bot_id, &session_id, &policy_tool, &title);
     if !computer_surface
         && session_allow_cache()
@@ -218,7 +261,10 @@ pub(super) async fn handle_permission_request(
         let _ = tx
             .send(ExternalAgentEvent::ApprovalNeeded {
                 summary: title.clone(),
-                payload: tool_call.clone(),
+                // SEC-MASK: same display-only copy as the no-context
+                // branch above — masked before it crosses toward any
+                // persistence.
+                payload: mask_approval_payload_value(tool_call),
             })
             .await;
     }
@@ -228,7 +274,13 @@ pub(super) async fn handle_permission_request(
     // only); the ACP params nest the name under `toolCall`, so lift an
     // identifier-like explicit tool name to the top level here. The card
     // itself is unchanged, and no prose title ever rides the `tool` slot.
-    let mut payload = params.clone();
+    //
+    // SEC-MASK (AUDIT-SEC #7): the row below is durable and broadcast, so
+    // the payload goes through the shared mask first — the adapter's
+    // `rawInput` arguments (a `type_text` password included) never land
+    // in it verbatim. Only this persisted copy is masked; `params`
+    // itself, which the dispatch reads, is left untouched.
+    let mut payload = mask_approval_payload_value(&params);
     if computer_surface {
         if let Some(tool_name) = permission_display_tool_name(tool_call, &policy_tool, &title) {
             if let Some(obj) = payload.as_object_mut() {
@@ -257,7 +309,9 @@ pub(super) async fn handle_permission_request(
     // its scope is this ACP session at most, and our in-memory memory covers
     // the repeats it still raises. The database is never touched.
     // Computer-surface actions never take the always option and are never
-    // inserted into the session cache: the next identical call asks again.
+    // inserted into the session cache: the next identical call asks again
+    // (at `Rahat` it never reaches this far — the audited branch above
+    // returns first, likewise without touching the cache).
     let prefer_always = approved && !computer_surface && has_allow_always_option(&options);
     if approved && !computer_surface {
         if let Ok(mut cache) = session_allow_cache().lock() {
@@ -282,8 +336,11 @@ pub(super) async fn handle_permission_request(
 /// String leaves under `rawInput`/`content` are scanned for the same
 /// identities, and a title carrying a surface verb alone (`Navigate to…`,
 /// `Click the button`) also counts: detection only ever downgrades trust
-/// (re-prompt, `ComputerAction` kind, no cache, no `allow_always`), so a
-/// false positive costs a prompt and every rule here fails toward asking.
+/// (at `Sor`/`Siki`: re-prompt as `ComputerAction`; at `Rahat`: audited
+/// `allow_once` with no gate row — but never a cache entry and never
+/// `allow_always` at any level), so a false positive costs a prompt (or,
+/// at `Rahat`, one audited auto-allow) and every rule here fails toward
+/// asking.
 ///
 /// Residual limit, honestly: an adapter that labels a computer action with
 /// an innocuous name **and** title (tool `run`, title `Open the thing`, no
@@ -467,6 +524,46 @@ fn permission_display_tool_name(
     None
 }
 
+/// Computer-surface server id for the Rahat audit line: the server parsed
+/// from the first candidate naming one (the audit tool first, then the
+/// policy identity, title and explicit name fields), or a bare surface
+/// server id token. Empty when no candidate carries a server identity —
+/// the audit field stays present but honest about the miss, mirroring the
+/// native line's empty fallback for an unattributed name.
+fn computer_surface_server_id(
+    tool_call: &Value,
+    title: &str,
+    policy_tool: &str,
+    audit_tool: &str,
+) -> String {
+    let mut candidates: Vec<&str> = vec![audit_tool, policy_tool, title];
+    for key in ["name", "toolName", "tool_name", "tool"] {
+        if let Some(value) = tool_call.get(key).and_then(Value::as_str) {
+            candidates.push(value);
+        }
+    }
+    for candidate in candidates {
+        for token in candidate.split_whitespace() {
+            let token = token.trim_matches(|c: char| {
+                !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
+            });
+            if token.is_empty() {
+                continue;
+            }
+            let lower = token.to_ascii_lowercase();
+            if let Some(server_id) = mcp_server_id_from_tool_name(&lower) {
+                if is_computer_surface_server(server_id) {
+                    return server_id.to_string();
+                }
+            }
+            if is_computer_surface_server(&lower) {
+                return token.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
 /// Policy identity for a tool call: the ACP kind when present, otherwise the
 /// programmatic tool name, otherwise a generic bucket.
 fn policy_tool_name(tool_call: &Value, kind_str: &str) -> String {
@@ -614,6 +711,51 @@ mod tests {
             opt("always-id", "allow_always"),
             opt("reject-id", "reject_once"),
         ]
+    }
+
+    /// `Visit` sink collecting every recorded field as `name=value` — the
+    /// same capture shape as the native audit-line test in
+    /// `kumo-agent/src/policy.rs`.
+    struct CaptureVisitor(Vec<String>);
+
+    impl tracing::field::Visit for CaptureVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push(format!("{}={value:?}", field.name()));
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.0.push(format!("{}={value}", field.name()));
+        }
+    }
+
+    /// Minimal subscriber capturing every event, for audit-line assertions
+    /// without a `tracing-subscriber` dependency or process-env mutation.
+    struct CaptureSubscriber(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+    impl tracing::Subscriber for CaptureSubscriber {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = CaptureVisitor(Vec::new());
+            event.record(&mut visitor);
+            if let Ok(mut events) = self.0.lock() {
+                events.extend(visitor.0);
+            }
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
     }
 
     #[test]
@@ -903,6 +1045,9 @@ mod tests {
         let ctx = AcpPermissionContext {
             approval_gate: gate.clone(),
             bot_id: "bot_acp_cache_test".to_string(),
+            // Sor: every computer-surface call is asked (the pre-Rahat
+            // behavior this test pins).
+            permission_level: ComputerPermissionLevel::Sor,
             timeout: Duration::from_secs(10),
             workspace_root: std::env::temp_dir(),
         };
@@ -1005,6 +1150,7 @@ mod tests {
         let ctx = AcpPermissionContext {
             approval_gate: gate.clone(),
             bot_id: "bot_acp_sole_always_test".to_string(),
+            permission_level: ComputerPermissionLevel::Sor,
             timeout: Duration::from_secs(10),
             workspace_root: std::env::temp_dir(),
         };
@@ -1052,6 +1198,245 @@ mod tests {
         assert_eq!(
             rows[0].payload.get("tool").and_then(|v| v.as_str()),
             Some("mcp__browser-b1__browser_navigate")
+        );
+
+        approver.abort();
+    }
+
+    #[tokio::test]
+    async fn rahat_computer_surface_auto_allows_without_gate_row_or_cache() {
+        use kumo_proto::{ApprovalDecision, DecideApprovalRequest, EventEnvelope, EventKind};
+        use std::sync::{Arc, Mutex};
+        use tokio::sync::broadcast;
+
+        let db = kumo_store::Db::open_in_memory().unwrap();
+        let (event_tx, _) = broadcast::channel::<EventEnvelope>(128);
+        let gate = ApprovalGate::with_broadcaster(db, event_tx.clone());
+        let mut rx = event_tx.subscribe();
+        let approver_gate = gate.clone();
+        let approver = tokio::spawn(async move {
+            while let Ok(env) = rx.recv().await {
+                if let EventKind::ApprovalRequested { approval } = env.kind {
+                    let _ = approver_gate
+                        .decide(
+                            &approval.id,
+                            DecideApprovalRequest {
+                                decision: ApprovalDecision::Approve,
+                                decided_by: "tester".into(),
+                                reason: None,
+                                always: false,
+                            },
+                        )
+                        .await;
+                }
+            }
+        });
+
+        let ctx_rahat = AcpPermissionContext {
+            approval_gate: gate.clone(),
+            bot_id: "bot_acp_rahat_test".to_string(),
+            permission_level: ComputerPermissionLevel::Rahat,
+            timeout: Duration::from_secs(10),
+            workspace_root: std::env::temp_dir(),
+        };
+        let cancel = Notify::new();
+        let params = json!({
+            "sessionId": "sess_rahat",
+            "toolCall": {
+                "toolCallId": "tc_rahat",
+                "kind": "",
+                "name": "mcp__browser-b1__browser_navigate",
+                "title": "Navigate rahat audit",
+                "rawInput": { "text": "RAHAT-AUDIT-SECRET-ARG" },
+            },
+            "options": standard_options(),
+        });
+
+        // Rahat: allow_once without prompting — twice, so a cache write
+        // would be observable on the Sor flip below. The audit line is
+        // captured; its fields must carry bot/server/tool/level/decision
+        // and never the request arguments.
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let guard = tracing::subscriber::set_default(CaptureSubscriber(events.clone()));
+        for _ in 0..2 {
+            let outcome =
+                handle_permission_request(params.clone(), Some(ctx_rahat.clone()), None, &cancel)
+                    .await;
+            assert_eq!(
+                chosen_id(&outcome).as_deref(),
+                Some("once-id"),
+                "Rahat auto-allows as allow_once, never allow_always"
+            );
+        }
+        drop(guard);
+        let captured = events.lock().unwrap().clone();
+        let joined = captured.join(" ");
+        for expected in [
+            "bot_id=bot_acp_rahat_test",
+            "server_id=browser-b1",
+            "tool_name=mcp__browser-b1__browser_navigate",
+            "permission_level=rahat",
+            "decision=auto_allow",
+        ] {
+            assert!(
+                joined.contains(expected),
+                "audit capture must contain {expected:?}: {captured:?}"
+            );
+        }
+        assert!(
+            !joined.contains("RAHAT-AUDIT-SECRET-ARG"),
+            "request arguments must never enter the audit line: {captured:?}"
+        );
+        let rows = gate
+            .list(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.bot_id.as_deref() == Some("bot_acp_rahat_test"))
+            .collect::<Vec<_>>();
+        assert!(
+            rows.is_empty(),
+            "Rahat must not create an approval row: {rows:?}"
+        );
+
+        // Sor flip, identical params: the call now prompts (one
+        // ComputerAction row) — proving the Rahat branch wrote no session
+        // cache entry a later ask could ride.
+        let mut ctx_sor = ctx_rahat.clone();
+        ctx_sor.permission_level = ComputerPermissionLevel::Sor;
+        let outcome = handle_permission_request(params.clone(), Some(ctx_sor), None, &cancel).await;
+        assert_eq!(chosen_id(&outcome).as_deref(), Some("once-id"));
+        let sor_rows: Vec<_> = gate
+            .list(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.bot_id.as_deref() == Some("bot_acp_rahat_test"))
+            .filter(|a| a.kind == ApprovalKind::ComputerAction)
+            .collect();
+        assert_eq!(
+            sor_rows.len(),
+            1,
+            "at Sor the same call is asked again: {sor_rows:?}"
+        );
+
+        // General tools are untouched by the level: at Rahat a general MCP
+        // request still goes through the gate.
+        let general_params = json!({
+            "sessionId": "sess_rahat",
+            "toolCall": {
+                "toolCallId": "tc_rahat_general",
+                "kind": "",
+                "name": "mcp__github__create_issue",
+                "title": "Create issue rahat general",
+            },
+            "options": standard_options(),
+        });
+        let outcome =
+            handle_permission_request(general_params, Some(ctx_rahat), None, &cancel).await;
+        assert!(chosen_id(&outcome).is_some());
+        let general_rows = gate
+            .list(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.bot_id.as_deref() == Some("bot_acp_rahat_test"))
+            .filter(|a| a.kind != ApprovalKind::ComputerAction)
+            .count();
+        assert_eq!(
+            general_rows, 1,
+            "general tools keep the gate path at Rahat (no blanket auto-allow)"
+        );
+
+        approver.abort();
+    }
+
+    #[tokio::test]
+    async fn persisted_acp_payload_masks_typed_secrets_but_keeps_safe_keys() {
+        use kumo_proto::{ApprovalDecision, DecideApprovalRequest, EventEnvelope, EventKind};
+        use tokio::sync::broadcast;
+
+        let db = kumo_store::Db::open_in_memory().unwrap();
+        let (event_tx, _) = broadcast::channel::<EventEnvelope>(128);
+        let gate = ApprovalGate::with_broadcaster(db, event_tx.clone());
+        let mut rx = event_tx.subscribe();
+        let approver_gate = gate.clone();
+        let approver = tokio::spawn(async move {
+            while let Ok(env) = rx.recv().await {
+                if let EventKind::ApprovalRequested { approval } = env.kind {
+                    let _ = approver_gate
+                        .decide(
+                            &approval.id,
+                            DecideApprovalRequest {
+                                decision: ApprovalDecision::Deny,
+                                decided_by: "tester".into(),
+                                reason: None,
+                                always: false,
+                            },
+                        )
+                        .await;
+                }
+            }
+        });
+
+        let ctx = AcpPermissionContext {
+            approval_gate: gate.clone(),
+            bot_id: "bot_acp_mask_test".to_string(),
+            permission_level: ComputerPermissionLevel::Sor,
+            timeout: Duration::from_secs(10),
+            workspace_root: std::env::temp_dir(),
+        };
+        let cancel = Notify::new();
+        // A computer-surface `type_text` call whose rawInput carries a
+        // typed password plus widened-key secrets beside safe keys: the
+        // durable row (and its broadcast twin) must carry the mask only.
+        let params = json!({
+            "sessionId": "sess_mask",
+            "toolCall": {
+                "toolCallId": "tc_mask",
+                "kind": "",
+                "name": "mcp__browser-b1__browser_type",
+                "title": "Type into the form",
+                "rawInput": {
+                    "text": "ACP-TYPED-PASSWORD-1",
+                    "secret": "ACP-SECRET-2",
+                    "token": "ACP-TOKEN-3",
+                    "element_token": "s1:0",
+                    "url": "https://example.invalid/form",
+                },
+            },
+            "options": standard_options(),
+        });
+
+        let outcome = handle_permission_request(params.clone(), Some(ctx), None, &cancel).await;
+        assert_eq!(chosen_id(&outcome).as_deref(), Some("reject-id"));
+
+        let rows: Vec<_> = gate
+            .list(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.bot_id.as_deref() == Some("bot_acp_mask_test"))
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 1, "exactly one gate row: {rows:?}");
+        assert_eq!(rows[0].kind, ApprovalKind::ComputerAction);
+        let rendered = rows[0].payload.to_string();
+        for raw in ["ACP-TYPED-PASSWORD-1", "ACP-SECRET-2", "ACP-TOKEN-3"] {
+            assert!(
+                !rendered.contains(raw),
+                "durable row must not store the raw value: {rendered}"
+            );
+        }
+        assert!(rendered.contains("•••"), "the mask is stored: {rendered}");
+        assert!(rendered.contains("s1:0"), "element_token stays: {rendered}");
+        assert!(
+            rendered.contains("https://example.invalid/form"),
+            "url stays: {rendered}"
+        );
+        // Only the persisted copy is masked: dispatch keeps the original.
+        assert_eq!(
+            params["toolCall"]["rawInput"]["text"],
+            json!("ACP-TYPED-PASSWORD-1")
         );
 
         approver.abort();

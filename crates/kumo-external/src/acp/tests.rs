@@ -9,8 +9,8 @@ use crate::ExternalAgentEvent;
 use kumo_mcp::McpManager;
 use kumo_proto::{
     AcpPreset, ApprovalDecision, BotProfile, BotRole, ComputerConfig, ComputerMode,
-    CreateBotRequest, DecideApprovalRequest, EventEnvelope, EventKind, McpServerConfig,
-    ProviderConfig, ProviderKind,
+    ComputerPermissionLevel, CreateBotRequest, DecideApprovalRequest, EventEnvelope, EventKind,
+    McpServerConfig, ProviderConfig, ProviderKind,
 };
 use kumo_provider::resolve_cli_binary;
 use kumo_security::{ApprovalGate, PolicyEvidence, Vault};
@@ -364,6 +364,7 @@ rl.on("line", (line) => {
         Some(AcpPermissionContext {
             approval_gate: gate.clone(),
             bot_id: "bot_acp_1".into(),
+            permission_level: ComputerPermissionLevel::Sor,
             timeout: Duration::from_secs(10),
             workspace_root: temp_dir.clone(),
         }),
@@ -1910,6 +1911,7 @@ fn external_permission_ctx(
     AcpPermissionContext {
         approval_gate: gate,
         bot_id: bot_id.to_string(),
+        permission_level: ComputerPermissionLevel::Sor,
         timeout: Duration::from_secs(10),
         workspace_root: workspace.to_path_buf(),
     }

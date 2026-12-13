@@ -185,6 +185,8 @@ pub(super) fn right_panel(
         let frame_stopped = s.computer_frame_poll_stopped.contains(&bot_id);
         let pending_takeover = s.computer_pending_takeover.get(&bot_id).copied();
         let action_error = s.computer_action_error.get(&bot_id).map(String::as_str);
+        let loading = s.computer_loading.contains(&bot_id);
+        let driver_reason = s.computer_driver_reason(&bot_id);
         body = body.child(panel_section_header("Bilgisayar", theme)).child(
             crate::computer_card::computer_card(
                 theme,
@@ -198,6 +200,8 @@ pub(super) fn right_panel(
                 frame_stopped,
                 pending_takeover,
                 action_error,
+                loading,
+                driver_reason,
             ),
         );
         let prompts = [

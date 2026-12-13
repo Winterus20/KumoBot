@@ -9,6 +9,10 @@ use tracing_subscriber::EnvFilter;
 #[derive(Debug, Parser)]
 #[command(name = "kumod", version, about = "KumoBot 24/7 background daemon")]
 struct KumodArgs {
+    /// Optional subcommand. Without one, the daemon starts as before.
+    #[command(subcommand)]
+    command: Option<KumodCommand>,
+
     /// Interface/IP to bind HTTP + WebSocket server on.
     #[arg(long, env = "KUMO_HOST", default_value = "127.0.0.1")]
     host: String,
@@ -97,12 +101,57 @@ struct KumodArgs {
     auto_approve_plugins: bool,
 }
 
+#[derive(Debug, clap::Subcommand)]
+enum KumodCommand {
+    /// Relay proxy: speak MCP on stdio to an external agent, spawn the
+    /// bot's `cua-driver mcp --direct` child, and filter/gate its tools.
+    /// stdout is the protocol channel — tracing goes to stderr here.
+    ComputerProxy(ComputerProxyArgs),
+}
+
+/// Arguments of the `computer-proxy` relay subcommand (values are baked
+/// into the MCP server config the external surface hands the agent).
+#[derive(Debug, clap::Args)]
+struct ComputerProxyArgs {
+    /// Bot whose computer driver this relay serves.
+    #[arg(long)]
+    bot_id: String,
+
+    /// Daemon data home (`--data-dir` of the running kumod): the pinned
+    /// driver install and the bot's isolated driver home resolve under it.
+    #[arg(long, value_name = "DIR")]
+    home: PathBuf,
+
+    /// Resolved cua-driver binary. When omitted, the relay resolves it
+    /// under `--home` itself (pinned candidates → PATH, version-probed).
+    #[arg(long, value_name = "PATH")]
+    driver: Option<PathBuf>,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    let args = KumodArgs::parse();
+
+    // Relay mode first: stdout belongs to the MCP protocol, so the
+    // subscriber must write to stderr (the daemon default is stdout).
+    if let Some(KumodCommand::ComputerProxy(proxy)) = args.command {
+        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .init();
+        return kumo_mcp::proxy::run_computer_proxy_stdio(
+            &proxy.bot_id,
+            &proxy.home,
+            proxy.driver.as_deref(),
+        )
+        .await
+        .map_err(|err| anyhow::anyhow!("{err}"));
+    }
+
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    let args = KumodArgs::parse();
     let opts = DaemonOptions {
         host: args.host,
         port: args.port,
@@ -238,6 +287,48 @@ mod tests {
             ]
         );
         assert_eq!(args.shutdown_grace_secs, 3);
+    }
+
+    #[test]
+    fn computer_proxy_subcommand_parses_and_bare_kumod_stays_daemon_mode() {
+        let bare = KumodArgs::try_parse_from(["kumod"]).unwrap();
+        assert!(bare.command.is_none(), "bare kumod starts the daemon");
+
+        let relay = KumodArgs::try_parse_from([
+            "kumod",
+            "computer-proxy",
+            "--bot-id",
+            "bot_1234567890abcdef",
+            "--home",
+            "./var/data",
+            "--driver",
+            "/opt/cua-driver.exe",
+        ])
+        .unwrap();
+        match relay.command {
+            Some(KumodCommand::ComputerProxy(proxy)) => {
+                assert_eq!(proxy.bot_id, "bot_1234567890abcdef");
+                assert_eq!(proxy.home, PathBuf::from("./var/data"));
+                assert_eq!(proxy.driver, Some(PathBuf::from("/opt/cua-driver.exe")));
+            }
+            other => panic!("expected computer-proxy subcommand, got {other:?}"),
+        }
+
+        let no_driver = KumodArgs::try_parse_from([
+            "kumod",
+            "computer-proxy",
+            "--bot-id",
+            "bot_x",
+            "--home",
+            "./data",
+        ])
+        .unwrap();
+        match no_driver.command {
+            Some(KumodCommand::ComputerProxy(proxy)) => {
+                assert!(proxy.driver.is_none(), "driver resolves under home");
+            }
+            other => panic!("expected computer-proxy subcommand, got {other:?}"),
+        }
     }
 
     #[test]

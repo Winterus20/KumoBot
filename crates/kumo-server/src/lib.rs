@@ -19,7 +19,8 @@ pub use handlers::cleanup_unbound_uploads;
 
 pub use computer::{sweep_computer_sessions, ComputerSessionManager, ComputerSweepReport};
 pub use handlers::{
-    sweep_browser_clones, ApiError, BrowserCloneSweep, CancelBotResponse, DeleteVaultKeyResponse,
+    sweep_browser_clones, sweep_computer_clones, ApiError, BrowserCloneSweep, CancelBotResponse,
+    ComputerCloneSweep, DeleteVaultKeyResponse,
 };
 pub use router::{build_router, serve_with_shutdown};
 pub use state::{AppState, QuotaRefresher, ServerLimits, MAX_REQUEST_BODY_BYTES};

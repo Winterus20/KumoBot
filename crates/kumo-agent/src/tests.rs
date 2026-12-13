@@ -446,6 +446,21 @@ async fn infinite_loop_breaker_trips_on_repeated_identical_tool_calls() {
 #[tokio::test]
 async fn prompt_cache_keeps_system_prefix_fixed_and_appends_system_update_at_tail() {
     let env = AgentTestEnv::new("prompt_cache", AgentConfig::default()).await;
+    // Computer Off explicitly: the config default is Computer, and this
+    // test pins roster/meter tail positions with no computer block.
+    env.db
+        .update_bot(
+            &env.primary_bot.id,
+            kumo_proto::UpdateBotRequest {
+                computer: Some(ComputerConfig {
+                    mode: ComputerMode::Off,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
     let mock = Arc::new(MockProvider::from_turns([
         MockTurn::text("First reply"),
         MockTurn::text("Second reply"),
@@ -925,7 +940,10 @@ async fn off_transition_removes_the_computer_block_from_the_next_first_call() {
         .update_bot(
             &env.primary_bot.id,
             kumo_proto::UpdateBotRequest {
-                computer: Some(ComputerConfig::default()),
+                computer: Some(ComputerConfig {
+                    mode: ComputerMode::Off,
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
         )
@@ -993,7 +1011,10 @@ pub(crate) fn route_test_profile(
         enabled_plugins: Vec::new(),
         max_delegation_depth: 3,
         appearance: Default::default(),
-        computer: ComputerConfig::default(),
+        computer: ComputerConfig {
+            mode: ComputerMode::Off,
+            ..Default::default()
+        },
         created_at: "2026-01-01T00:00:00+00:00".into(),
         updated_at: updated_at.into(),
     }
@@ -1185,7 +1206,10 @@ async fn stale_route_is_cleared_and_the_db_profile_wins() {
             &env.bot_id,
             kumo_proto::UpdateBotRequest {
                 model: Some("db-model-v2".into()),
-                computer: Some(ComputerConfig::default()),
+                computer: Some(ComputerConfig {
+                    mode: ComputerMode::Off,
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
         )
@@ -1244,7 +1268,10 @@ async fn live_route_overlays_routing_fields_but_not_its_computer_snapshot() {
         .update_bot(
             &env.bot_id,
             kumo_proto::UpdateBotRequest {
-                computer: Some(ComputerConfig::default()),
+                computer: Some(ComputerConfig {
+                    mode: ComputerMode::Off,
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
         )
@@ -1850,7 +1877,10 @@ async fn computer_surface_mcp_tools_are_advertised_only_when_on_and_allowlisted(
 
     // Off: a `browser-` server is never advertised; the general server is.
     let mut bot = env.primary_bot.clone();
-    bot.computer = ComputerConfig::default();
+    bot.computer = ComputerConfig {
+        mode: ComputerMode::Off,
+        ..Default::default()
+    };
     let names = names_of(&env.agent.collect_tools_for_bot(&bot).await);
     assert!(
         !surface_shown(&names),
@@ -1903,9 +1933,14 @@ async fn dispatch_rejects_a_disallowed_computer_surface_tool_before_the_provider
     env.agent.set_external_tools(Arc::new(SurfaceExternalTools {
         calls: calls.clone(),
     }));
+    let mut ctx_bot = env.primary_bot.clone();
+    ctx_bot.computer = ComputerConfig {
+        mode: ComputerMode::Off,
+        ..Default::default()
+    };
     let ctx = TurnContext {
         bot_id: env.bot_id.clone(),
-        bot: env.primary_bot.clone(),
+        bot: ctx_bot,
         turn_id: "turn_surface_gate".into(),
         delegation_depth: 0,
         cancel: CancelToken::default(),
@@ -2264,6 +2299,129 @@ async fn computer_status_block_marks_unwired_control() {
             .iter()
             .any(|block| block.contains("mode=computer") && block.contains("control=unwired")),
         "unwired control is visible in the block: {drained:?}"
+    );
+}
+
+#[tokio::test]
+async fn computer_status_driver_registration_and_hints() {
+    // Unavailable: no external tool provider wired (fresh env), even
+    // though the allowlist names a driver server.
+    let env = AgentTestEnv::new("computer_status_driver_unavailable", AgentConfig::default()).await;
+    let mut bot = env.primary_bot.clone();
+    bot.computer = ComputerConfig {
+        mode: ComputerMode::Computer,
+        mcp_servers: vec!["computer-b1".to_string()],
+        ..Default::default()
+    };
+    env.agent.push_computer_status_for(&env.bot_id, &bot);
+    let drained = env.agent.drain_system_updates(&env.bot_id);
+    // No `priority=` line in this block: the general priority rule is
+    // appended by the external prompt builder (`KUMO_TOOL_PRIORITY` in
+    // `kumo-external`) and already covers Computer/Vm, so the computer
+    // block must not duplicate it.
+    assert!(
+        drained.iter().any(|block| {
+            block.contains("driver=unavailable")
+                && block.contains("control=unwired")
+                && block.contains("uwp_hint=")
+                && !block.contains("priority=")
+        }),
+        "unavailable driver + UWP hint, without priority line, in the block: {drained:?}"
+    );
+
+    // Not started: provider wired, but no computer- server allowlisted.
+    let env = AgentTestEnv::new("computer_status_driver_not_started", AgentConfig::default()).await;
+    env.agent.set_external_tools(Arc::new(MockExternalTools));
+    let mut bot = env.primary_bot.clone();
+    bot.computer = ComputerConfig {
+        mode: ComputerMode::Computer,
+        ..Default::default()
+    };
+    env.agent.push_computer_status_for(&env.bot_id, &bot);
+    let drained = env.agent.drain_system_updates(&env.bot_id);
+    assert!(
+        drained.iter().any(|block| {
+            block.contains("driver=not_started")
+                && block.contains("uwp_hint=")
+                && !block.contains("priority=")
+        }),
+        "not-started driver + UWP hint, without priority line, in the block: {drained:?}"
+    );
+
+    // Ready: provider wired + computer- allowlisted — in Computer mode
+    // and in Vm mode alike.
+    for (name, mode, mode_word) in [
+        (
+            "computer_status_driver_ready",
+            ComputerMode::Computer,
+            "mode=computer",
+        ),
+        (
+            "computer_status_driver_ready_vm",
+            ComputerMode::Vm,
+            "mode=vm",
+        ),
+    ] {
+        let env = AgentTestEnv::new(name, AgentConfig::default()).await;
+        env.agent.set_external_tools(Arc::new(MockExternalTools));
+        let mut bot = env.primary_bot.clone();
+        bot.computer = ComputerConfig {
+            mode,
+            mcp_servers: vec!["computer-b1".to_string()],
+            ..Default::default()
+        };
+        env.agent.push_computer_status_for(&env.bot_id, &bot);
+        let drained = env.agent.drain_system_updates(&env.bot_id);
+        assert!(
+            drained.iter().any(|block| {
+                block.contains(mode_word)
+                    && block.contains("driver=ready")
+                    && block.contains("uwp_hint=")
+                    && !block.contains("priority=")
+            }),
+            "ready driver + UWP hint, without priority line, in the {mode_word} block: {drained:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn computer_status_driver_and_hints_never_reach_browser_or_off() {
+    // Browser: the block is byte-identical to its pre-existing form — no
+    // driver field, no UWP hint, no priority line.
+    let env = AgentTestEnv::new("computer_status_browser_bytes", AgentConfig::default()).await;
+    let mut bot = env.primary_bot.clone();
+    bot.computer = ComputerConfig {
+        mode: ComputerMode::Browser,
+        mcp_servers: vec!["computer-b1".to_string()],
+        ..Default::default()
+    };
+    env.agent.push_computer_status_for(&env.bot_id, &bot);
+    let drained = env.agent.drain_system_updates(&env.bot_id);
+    let expected = "<system-update type=\"computer\">mode=browser permission=rahat \
+                    profile=isolated captcha=try</system-update>";
+    assert_eq!(drained, vec![expected.to_string()]);
+    assert!(
+        !drained.iter().any(|block| block.contains("driver=")
+            || block.contains("uwp_hint=")
+            || block.contains("priority=")),
+        "Browser block must not gain driver/hint bytes: {drained:?}"
+    );
+
+    // Off: still silent, even with a driver allowlisted.
+    let env = AgentTestEnv::new("computer_status_off_silent", AgentConfig::default()).await;
+    let mut bot = env.primary_bot.clone();
+    bot.computer = ComputerConfig {
+        mode: ComputerMode::Off,
+        mcp_servers: vec!["computer-b1".to_string()],
+        ..Default::default()
+    };
+    env.agent.push_computer_status_for(&env.bot_id, &bot);
+    let drained = env.agent.drain_system_updates(&env.bot_id);
+    assert!(
+        !drained
+            .iter()
+            .any(|block| block.contains("type=\"computer\"")),
+        "Off must queue no computer block: {drained:?}"
     );
 }
 
