@@ -23,11 +23,14 @@ pub struct KumoCopilotPermissionHandler {
     pub bot_id: String,
     /// The bot's computer permission level (set per turn in
     /// `copilot::turn`). At `Open` a detected computer-surface request is
-    /// auto-allowed once with an audit line — the native gate's
+    /// auto-allowed once with a durable audit row — the native gate's
     /// `AutoAllowAudited` verdict (`kumo-agent/src/policy.rs`) — instead of
     /// prompting; `AskAll` keep the ask-first behavior. It never
     /// affects shell/write/general requests.
     pub permission_level: ComputerPermissionLevel,
+    /// The store the `Open` audit row is written to; an unwritable row
+    /// denies the action instead of running it unrecorded.
+    pub db: kumo_store::Db,
     pub timeout: Duration,
     pub event_tx: Option<mpsc::Sender<ExternalAgentEvent>>,
     pub cancel_notify: Arc<Notify>,
@@ -86,11 +89,11 @@ pub fn copilot_approval_kind(data: &PermissionRequestData, summary: &str) -> App
 /// runtime's own structured shape with a strong `serverName` (below), and
 /// this surface's invariant does not rest on detection depth: every
 /// request goes through the explicit-none gate (the one exception is a
-/// detected computer-surface request at `Open`, auto-allowed once with
-/// an audit line and no gate row — still never a standing grant), is
+/// detected computer-surface request at `Open`, auto-allowed once with a
+/// durable audit row and no gate row — still never a standing grant), is
 /// answered `approve_once` at most, and is never cached — detection
 /// decides whether the row is raised as the hard no-grant
-/// `ComputerAction` kind (or, at `Open`, skipped with an audit line).
+/// `ComputerAction` kind (or, at `Open`, skipped with a stored decision).
 /// The ACP-only layers shrink a miss set that is already safe here.
 ///
 /// `serverName` is the strongest signal in practice: the Copilot session is
@@ -270,7 +273,7 @@ pub fn summarize_copilot_permission(data: &PermissionRequestData) -> String {
 impl PermissionHandler for KumoCopilotPermissionHandler {
     async fn handle(
         &self,
-        _session_id: SessionId,
+        session_id: SessionId,
         _request_id: RequestId,
         data: PermissionRequestData,
     ) -> PermissionResult {
@@ -285,24 +288,66 @@ impl PermissionHandler for KumoCopilotPermissionHandler {
         // computer-surface request at `Open` is approved once without ever
         // reaching the gate — no ApprovalNeeded event, no approval row, and
         // (this handler never caches) nothing remembered, so the next
-        // identical call takes this same branch again. One `tracing` audit
-        // line records bot, server, tool, level and decision; request
-        // arguments never enter it. Scoped to the detected surface only:
+        // identical call takes this same branch again. The decision itself
+        // **is** recorded: one durable `computer_action_audit` row (decision
+        // `auto_allow`, reason `open_mode`) through the shared helper in
+        // [`crate::audit`], the same row an ACP auto-allow writes. Bot,
+        // server, tool, level and decision are stored; request arguments
+        // never enter the row. Scoped to the detected surface only:
         // shell/write/general requests keep their exact gate behavior at
         // every level.
+        //
+        // Fail closed: an unwritable row means the auto-allow has no
+        // evidence behind it, so the runtime is told no instead of being
+        // approved silently.
         if approval_kind == ApprovalKind::ComputerAction
             && self.permission_level == ComputerPermissionLevel::Open
         {
             let (server_id, tool_name) = computer_surface_audit_identity(&data, &summary);
-            tracing::info!(
-                bot_id = self.bot_id.as_str(),
-                server_id = server_id.as_str(),
-                tool_name = tool_name.as_str(),
-                permission_level = "open",
-                decision = "auto_allow",
-                "computer action auto-allowed at Open permission level (audit)"
-            );
-            return PermissionResult::approve_once();
+            match crate::audit::record_open_mode_auto_allow(
+                &self.db,
+                crate::audit::ExternalComputerAction {
+                    bot_id: &self.bot_id,
+                    session_id: session_id.as_str(),
+                    server_id: &server_id,
+                    tool_name: &tool_name,
+                },
+            )
+            .await
+            {
+                Ok(()) => {
+                    tracing::info!(
+                        bot_id = self.bot_id.as_str(),
+                        server_id = server_id.as_str(),
+                        tool_name = tool_name.as_str(),
+                        permission_level = "open",
+                        decision = "auto_allow",
+                        "computer action auto-allowed at Open permission level (durable audit row written)"
+                    );
+                    return PermissionResult::approve_once();
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        bot_id = self.bot_id.as_str(),
+                        server_id = server_id.as_str(),
+                        tool_name = tool_name.as_str(),
+                        permission_level = "open",
+                        "computer action refused at Open: the audit row could not be written"
+                    );
+                    if let Some(tx) = &self.event_tx {
+                        let _ = tx
+                            .send(ExternalAgentEvent::ApprovalDeclined {
+                                summary,
+                                reason: Some("computer action audit unavailable".to_string()),
+                            })
+                            .await;
+                    }
+                    return PermissionResult::reject(Some(
+                        "Computer action refused: the audit row could not be written".to_string(),
+                    ));
+                }
+            }
         }
 
         // SEC-MASK (AUDIT-SEC #7): the row below is durable and the event
@@ -595,7 +640,7 @@ mod tests {
     async fn computer_action_request_is_explicit_none_and_never_becomes_durable() {
         let db = kumo_store::Db::open_in_memory().unwrap();
         let (event_tx, mut event_rx) = broadcast::channel::<EventEnvelope>(32);
-        let gate = ApprovalGate::with_broadcaster(db, event_tx);
+        let gate = ApprovalGate::with_broadcaster(db.clone(), event_tx);
         let gate_for_decider = gate.clone();
         let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen_for_decider = Arc::clone(&seen);
@@ -630,6 +675,7 @@ mod tests {
             bot_id: "bot_cp_surface".into(),
             // AskAll: the ask-first behavior this explicit-none test pins.
             permission_level: ComputerPermissionLevel::AskAll,
+            db: db.clone(),
             timeout: Duration::from_secs(10),
             event_tx: None,
             cancel_notify: Arc::new(Notify::new()),
@@ -685,11 +731,12 @@ mod tests {
     async fn open_computer_surface_auto_allows_without_gate_row_and_audits() {
         let db = kumo_store::Db::open_in_memory().unwrap();
         let (event_tx, mut event_rx) = broadcast::channel::<EventEnvelope>(32);
-        let gate = ApprovalGate::with_broadcaster(db, event_tx);
+        let gate = ApprovalGate::with_broadcaster(db.clone(), event_tx);
         let handler = KumoCopilotPermissionHandler {
             approval_gate: gate.clone(),
             bot_id: "bot_cp_open".into(),
             permission_level: ComputerPermissionLevel::Open,
+            db: db.clone(),
             timeout: Duration::from_secs(10),
             event_tx: None,
             cancel_notify: Arc::new(Notify::new()),
@@ -754,6 +801,31 @@ mod tests {
             "Open must not create an approval row: {rows:?}"
         );
 
+        // The durable half: two auto-allows left two stored `open_mode`
+        // rows with the same identities as the log line, and none of the
+        // runtime's `args`.
+        let trail = db
+            .list_computer_action_audit(Some("bot_cp_open"), 10)
+            .await
+            .unwrap();
+        assert_eq!(trail.len(), 2, "each auto-allow is stored: {trail:?}");
+        for row in &trail {
+            assert_eq!(row.decision, crate::audit::OPEN_MODE_DECISION);
+            assert_eq!(row.reason, crate::audit::OPEN_MODE_REASON);
+            assert_eq!(row.permission_level, crate::audit::OPEN_MODE_LEVEL);
+            assert_eq!(row.server_id, "browser-b1");
+            assert_eq!(row.tool_name, "browser_navigate");
+            assert_eq!(row.turn_id, "cp_sess_open", "the SDK session is the turn");
+            assert_eq!(row.risk, crate::audit::NO_RISK_CLAIM);
+            assert_eq!(row.hard_class, None);
+            assert_eq!(row.profile_kind, crate::audit::PROFILE_KIND_UNKNOWN);
+            assert_eq!(row.gate_kind, "mcp");
+            assert!(
+                !row.tool_name.contains("COPILOT-RAHAT-SECRET-ARG"),
+                "arguments never enter the stored row: {row:?}"
+            );
+        }
+
         // General tools are untouched by the level: at Open a general MCP
         // request still goes through the gate (decider approves it once).
         let gate_for_decider = gate.clone();
@@ -815,10 +887,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn open_computer_surface_is_rejected_when_the_audit_row_cannot_be_written() {
+        let db = kumo_store::Db::open_in_memory().unwrap();
+        let (event_tx, _) = broadcast::channel::<EventEnvelope>(32);
+        let gate = ApprovalGate::with_broadcaster(db.clone(), event_tx);
+        // Break the trail the way a broken store would.
+        db.call(|conn| {
+            conn.execute("DROP TABLE computer_action_audit", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let handler = KumoCopilotPermissionHandler {
+            approval_gate: gate.clone(),
+            bot_id: "bot_cp_open_noaudit".into(),
+            permission_level: ComputerPermissionLevel::Open,
+            db: db.clone(),
+            timeout: Duration::from_secs(10),
+            event_tx: None,
+            cancel_notify: Arc::new(Notify::new()),
+        };
+        let req = mcp_request(json!({
+            "kind": "mcp",
+            "serverName": "browser-b1",
+            "toolName": "browser_navigate",
+            "toolTitle": "Navigate the page",
+        }));
+
+        let res = handler
+            .handle("cp_sess_noaudit".into(), RequestId::from("req_noaudit"), req)
+            .await;
+        assert!(
+            matches!(
+                res,
+                PermissionResult::Decision {
+                    decision: PermissionDecision::Reject(_),
+                    ..
+                }
+            ),
+            "no durable record means no approval: {res:?}"
+        );
+        let rows = gate
+            .list(None)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|a| a.bot_id.as_deref() == Some("bot_cp_open_noaudit"))
+            .collect::<Vec<_>>();
+        assert!(
+            rows.is_empty(),
+            "the refused action never reached the gate either: {rows:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn persisted_copilot_payload_masks_typed_secrets_but_keeps_safe_keys() {
         let db = kumo_store::Db::open_in_memory().unwrap();
         let (event_tx, mut event_rx) = broadcast::channel::<EventEnvelope>(32);
-        let gate = ApprovalGate::with_broadcaster(db, event_tx);
+        let gate = ApprovalGate::with_broadcaster(db.clone(), event_tx);
         let gate_for_decider = gate.clone();
 
         let decider = tokio::spawn(async move {
@@ -845,6 +972,7 @@ mod tests {
             bot_id: "bot_cp_mask".into(),
             // AskAll: the ask-first path whose durable row SEC-MASK pins.
             permission_level: ComputerPermissionLevel::AskAll,
+            db: db.clone(),
             timeout: Duration::from_secs(10),
             event_tx: None,
             cancel_notify: Arc::new(Notify::new()),

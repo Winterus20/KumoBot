@@ -328,7 +328,7 @@ rl.on("line", (line) => {
 
     let db = Db::open_in_memory().unwrap();
     let (event_tx, mut event_rx) = broadcast::channel::<EventEnvelope>(64);
-    let gate = ApprovalGate::with_broadcaster(db, event_tx);
+    let gate = ApprovalGate::with_broadcaster(db.clone(), event_tx);
 
     // Auto-approve the incoming approval request from the mock ACP agent
     let gate_approver = gate.clone();
@@ -365,6 +365,7 @@ rl.on("line", (line) => {
             approval_gate: gate.clone(),
             bot_id: "bot_acp_1".into(),
             permission_level: ComputerPermissionLevel::AskAll,
+            db: db.clone(),
             timeout: Duration::from_secs(10),
             workspace_root: temp_dir.clone(),
         }),
@@ -1905,6 +1906,7 @@ async fn acp_fresh_spawn_prefers_session_load_when_both_lifecycle_calls_are_adve
 
 fn external_permission_ctx(
     gate: ApprovalGate,
+    db: Db,
     bot_id: &str,
     workspace: &Path,
 ) -> AcpPermissionContext {
@@ -1912,6 +1914,7 @@ fn external_permission_ctx(
         approval_gate: gate,
         bot_id: bot_id.to_string(),
         permission_level: ComputerPermissionLevel::AskAll,
+        db,
         timeout: Duration::from_secs(10),
         workspace_root: workspace.to_path_buf(),
     }
@@ -1939,7 +1942,7 @@ async fn external_agent_approval_is_explicit_none_and_never_writes_a_policy() {
     let gate = ApprovalGate::with_broadcaster(db.clone(), event_tx);
     let bot_id = format!("bot_ext_{}", Uuid::new_v4().simple());
     let session_id = format!("sess_{}", Uuid::new_v4().simple());
-    let perm_ctx = external_permission_ctx(gate.clone(), &bot_id, Path::new("."));
+    let perm_ctx = external_permission_ctx(gate.clone(), db.clone(), &bot_id, Path::new("."));
 
     let handler = tokio::spawn(async move {
         let cancel = Notify::new();
@@ -2006,7 +2009,7 @@ async fn session_allow_is_in_memory_and_stops_reasking_for_the_same_action() {
     let gate = ApprovalGate::with_broadcaster(db.clone(), event_tx);
     let bot_id = format!("bot_session_{}", Uuid::new_v4().simple());
     let session_id = format!("sess_{}", Uuid::new_v4().simple());
-    let perm_ctx = external_permission_ctx(gate.clone(), &bot_id, Path::new("."));
+    let perm_ctx = external_permission_ctx(gate.clone(), db.clone(), &bot_id, Path::new("."));
 
     let first_params = external_permission_params(&session_id, "Run cargo test");
     let first_ctx = perm_ctx.clone();

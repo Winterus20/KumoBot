@@ -303,7 +303,14 @@ pub(crate) fn forbidden_tool_for_server<'a>(
 ///   survive a tightening to `AskAll` (its auto-allow would outlive
 ///   the user's change until the process died); `v4` sessions were
 ///   certified without the level and must be evicted exactly once.
-const SIGNATURE_VERSION: &str = "v5";
+/// - `v6` (durable-audit parity): the level's **token encoding** changed.
+///   The `Open` auto-allow now writes a durable `computer_action_audit` row
+///   instead of only a log line, so a live session spawned under the old
+///   (row-less) meaning of `open` must be evicted rather than reused: its
+///   next auto-allow would still be silent. The field count and ordering are
+///   unchanged — only the token the level encodes to moved — which is
+///   exactly the case a version-only marker exists for.
+const SIGNATURE_VERSION: &str = "v6";
 
 /// Domain separator for every digest in a signature. Hashing is
 /// domain-separated so the digest of one field can never be replayed as the
@@ -982,14 +989,19 @@ mod tests {
 
     #[test]
     fn signature_version_is_the_layout_tag_and_tracks_the_narrowed_list() {
-        // A new field is a layout change, so the tag is v5 (permission
-        // level, SEC-FIX-A) and no v4 session can be certified under it:
-        // a cached v4 signature can never equal a freshly computed one,
-        // which is what locks the old sessions into exactly one evict.
+        // The tag moved to v6 with the durable-audit parity change: the
+        // `Open` level token now means "every auto-allow is stored", so no
+        // v5 session (spawned under the silent meaning) can be certified
+        // under it. A cached v5 signature can never equal a freshly computed
+        // one, which is what locks the old sessions into exactly one evict.
         let empty = computer_signature(LEVEL, &[]);
         assert!(
-            empty.starts_with("2:v5"),
-            "signature layout tag must be v5: {empty}"
+            empty.starts_with("2:v6"),
+            "signature layout tag must be v6: {empty}"
+        );
+        assert!(
+            !empty.starts_with("2:v5"),
+            "no v5 signature may be produced any more: {empty}"
         );
         assert!(
             !empty.starts_with("2:v4"),
@@ -1037,9 +1049,9 @@ mod tests {
 
         // The policy field sits at the head, after the layout tag, and is
         // length-prefixed like every other field (no boundary confusion).
-        assert!(moved.starts_with("2:v5"));
+        assert!(moved.starts_with("2:v6"));
         assert!(
-            moved["2:v5".len()..].starts_with(&format!("{}:", "policy-of-a-later-rule".len())),
+            moved["2:v6".len()..].starts_with(&format!("{}:", "policy-of-a-later-rule".len())),
             "policy field is length-prefixed: {}",
             &moved[..32.min(moved.len())]
         );

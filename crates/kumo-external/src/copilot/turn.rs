@@ -317,6 +317,7 @@ impl CopilotSdkManager {
             approval_gate: self.approval_gate.clone(),
             bot_id: bot.id.clone(),
             permission_level: bot.computer.permission_level,
+            db: self.db.clone(),
             timeout: COPILOT_APPROVAL_TIMEOUT,
             event_tx: Some(tx.clone()),
             cancel_notify: Arc::clone(&cancel_notify),

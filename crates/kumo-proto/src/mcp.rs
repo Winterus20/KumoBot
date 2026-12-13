@@ -699,18 +699,13 @@ const APPROVAL_PAYLOAD_SAFE_KEYS: &[&str] = &[
 const APPROVAL_PAYLOAD_TRANSPARENT_ARG_KEYS: &[&str] = &["args", "arguments", "rawinput"];
 
 /// SEC-MASK: the mask replacing one sensitive value in a persisted or
-/// broadcast approval payload. The key and the value's character length
-/// stay visible (the approval card still shows what kind of action is
-/// being asked about); the value itself never does. Keeping the length is
-/// a conscious trade-off: it leaks only the size of the typed text, never
-/// any of it.
-fn masked_approval_payload_value(value: &serde_json::Value) -> serde_json::Value {
-    match value {
-        serde_json::Value::String(text) => {
-            serde_json::Value::String(format!("••• (masked length={})", text.chars().count()))
-        }
-        _ => serde_json::Value::String("••• (masked)".to_string()),
-    }
+/// broadcast approval payload. Neither the value nor its **length** stays
+/// visible: the key still tells the approval card what kind of action is
+/// being asked about, and a fixed marker means the size of a typed password
+/// is not leaked either (a stored length is a fingerprint of the secret,
+/// small but useless to the reader).
+fn masked_approval_payload_value(_value: &serde_json::Value) -> serde_json::Value {
+    serde_json::Value::String("••• (masked)".to_string())
 }
 
 /// Split an object key into lowercased whole segments on separators and
@@ -2103,10 +2098,23 @@ mod tests {
             serde_json::json!("once-id")
         );
 
-        // Labels and lengths stay visible; non-string secrets never echo.
+        // Labels stay visible; neither the secret nor its length does — a
+        // stored length would still fingerprint the typed value.
         assert_eq!(
             masked["toolCall"]["rawInput"]["text"],
-            serde_json::json!("••• (masked length=14)")
+            serde_json::json!("••• (masked)")
+        );
+        let lengths = mask_approval_payload_value(&serde_json::json!({
+            "text": "short",
+            "secret": "a-much-longer-secret-value",
+        }));
+        assert_eq!(
+            lengths["text"], lengths["secret"],
+            "two secrets of different lengths mask to the identical marker: {lengths}"
+        );
+        assert!(
+            !lengths.to_string().contains("length"),
+            "the mask never reports a length: {lengths}"
         );
         let numeric = mask_approval_payload_value(&serde_json::json!({ "token": 12345678 }));
         assert!(

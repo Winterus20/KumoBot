@@ -135,11 +135,15 @@ pub struct AcpPermissionContext {
     /// The bot's computer permission level, captured when the ACP process
     /// was spawned (the persistent-client reuse path keeps the spawn-time
     /// value until the next fresh spawn). At `Open` a detected
-    /// computer-surface request is auto-allowed once with an audit line —
-    /// the native gate's `AutoAllowAudited` verdict
+    /// computer-surface request is auto-allowed once with a durable audit
+    /// row — the native gate's `AutoAllowAudited` verdict
     /// (`kumo-agent/src/policy.rs`) — instead of prompting; `AskAll`
     /// keep the ask-first behavior. It never affects shell/file requests.
     pub permission_level: ComputerPermissionLevel,
+    /// The store the `Open` audit row is written to. The external surface has
+    /// no gate row to carry it, so the durable evidence is written here; when
+    /// the write fails the action is denied rather than run unrecorded.
+    pub db: kumo_store::Db,
     pub timeout: Duration,
     /// Absolute workspace root for the session. Reserved for
     /// workspace-scoped permission decisions; constructors must supply the
@@ -187,8 +191,8 @@ pub(super) async fn handle_permission_request(
     // every such action is re-asked at the gate (never auto-allowed from an
     // earlier click in this session) and raised as a `ComputerAction`, the
     // hard no-grant kind. At `Open` the native parity rule applies instead
-    // (see the auto-allow branch below): no gate row and no cache entry,
-    // one audit line. ACP carries no trusted server identity, so detection
+    // (see the auto-allow branch below): no gate row and no cache entry, one
+    // durable audit row. ACP carries no trusted server identity, so detection
     // reads the tool-name fields and title tokens; a false positive at
     // `AskAll` only costs a re-prompt, never a skipped one.
     let computer_surface = is_computer_surface_permission(tool_call, &title, &policy_tool);
@@ -226,26 +230,69 @@ pub(super) async fn handle_permission_request(
     // computer-surface request at `Open` is allowed once without ever
     // reaching the gate — no ApprovalNeeded event, no approval row, no
     // session-cache entry (explicit-none is preserved by construction:
-    // nothing durable is recorded, and the next identical call takes this
-    // same branch again). One `tracing` audit line records bot, server,
-    // tool, level and decision; request arguments never enter it. The
-    // adapter still only ever receives its own `allow_once`/`allow`
-    // option — `allow_always` stays excluded on the surface. This branch
-    // is scoped to the detected surface only: shell/file requests below
-    // keep their exact existing gate/cache behavior at every level.
+    // nothing durable is granted, and the next identical call takes this
+    // same branch again). The decision itself **is** recorded: one durable
+    // `computer_action_audit` row (decision `auto_allow`, reason `open_mode`)
+    // through the shared helper in [`crate::audit`], so this surface keeps
+    // the same "what ran without asking me" answer the native gate keeps.
+    // Bot, server, tool, level and decision are stored; request arguments
+    // never enter the row. The adapter still only ever receives its own
+    // `allow_once`/`allow` option — `allow_always` stays excluded on the
+    // surface. This branch is scoped to the detected surface only:
+    // shell/file requests below keep their exact existing gate/cache
+    // behavior at every level.
+    //
+    // Fail closed: a row that could not be written means the auto-allow has
+    // no evidence behind it, so the request is refused (the same parity of
+    // the native gate's `audit_unavailable_denial`) instead of running
+    // silently.
     if computer_surface && ctx.permission_level == ComputerPermissionLevel::Open {
         let audit_tool = permission_display_tool_name(tool_call, &policy_tool, &title)
             .unwrap_or_else(|| policy_tool.clone());
         let audit_server = computer_surface_server_id(tool_call, &title, &policy_tool, &audit_tool);
-        info!(
-            bot_id = ctx.bot_id.as_str(),
-            server_id = audit_server.as_str(),
-            tool_name = audit_tool.as_str(),
-            permission_level = "open",
-            decision = "auto_allow",
-            "computer action auto-allowed at Open permission level (audit)"
-        );
-        return choose_permission_outcome(&options, true, false, computer_surface);
+        match crate::audit::record_open_mode_auto_allow(
+            &ctx.db,
+            crate::audit::ExternalComputerAction {
+                bot_id: &ctx.bot_id,
+                session_id: &session_id,
+                server_id: &audit_server,
+                tool_name: &audit_tool,
+            },
+        )
+        .await
+        {
+            Ok(()) => {
+                info!(
+                    bot_id = ctx.bot_id.as_str(),
+                    server_id = audit_server.as_str(),
+                    tool_name = audit_tool.as_str(),
+                    permission_level = "open",
+                    decision = "auto_allow",
+                    "computer action auto-allowed at Open permission level (durable audit row written)"
+                );
+                return choose_permission_outcome(&options, true, false, computer_surface);
+            }
+            Err(error) => {
+                // The action is not run: no durable record means no auto-allow.
+                warn!(
+                    error = %error,
+                    bot_id = ctx.bot_id.as_str(),
+                    server_id = audit_server.as_str(),
+                    tool_name = audit_tool.as_str(),
+                    permission_level = "open",
+                    "computer action refused at Open: the audit row could not be written"
+                );
+                if let Some(tx) = &event_tx {
+                    let _ = tx
+                        .send(ExternalAgentEvent::ApprovalDeclined {
+                            summary: title,
+                            reason: Some("computer action audit unavailable".to_string()),
+                        })
+                        .await;
+                }
+                return choose_permission_outcome(&options, false, false, computer_surface);
+            }
+        }
     }
 
     // Fast path: this exact action (bot + ACP session + kind + title) was
@@ -1064,7 +1111,7 @@ mod tests {
 
         let db = kumo_store::Db::open_in_memory().unwrap();
         let (event_tx, _) = broadcast::channel::<EventEnvelope>(128);
-        let gate = ApprovalGate::with_broadcaster(db, event_tx.clone());
+        let gate = ApprovalGate::with_broadcaster(db.clone(), event_tx.clone());
         let mut rx = event_tx.subscribe();
         let approver_gate = gate.clone();
         let approver = tokio::spawn(async move {
@@ -1091,6 +1138,7 @@ mod tests {
             // AskAll: every computer-surface call is asked (the pre-Open
             // behavior this test pins).
             permission_level: ComputerPermissionLevel::AskAll,
+            db: db.clone(),
             timeout: Duration::from_secs(10),
             workspace_root: std::env::temp_dir(),
         };
@@ -1169,7 +1217,7 @@ mod tests {
 
         let db = kumo_store::Db::open_in_memory().unwrap();
         let (event_tx, _) = broadcast::channel::<EventEnvelope>(128);
-        let gate = ApprovalGate::with_broadcaster(db, event_tx.clone());
+        let gate = ApprovalGate::with_broadcaster(db.clone(), event_tx.clone());
         let mut rx = event_tx.subscribe();
         let approver_gate = gate.clone();
         let approver = tokio::spawn(async move {
@@ -1194,6 +1242,7 @@ mod tests {
             approval_gate: gate.clone(),
             bot_id: "bot_acp_sole_always_test".to_string(),
             permission_level: ComputerPermissionLevel::AskAll,
+            db: db.clone(),
             timeout: Duration::from_secs(10),
             workspace_root: std::env::temp_dir(),
         };
@@ -1254,7 +1303,7 @@ mod tests {
 
         let db = kumo_store::Db::open_in_memory().unwrap();
         let (event_tx, _) = broadcast::channel::<EventEnvelope>(128);
-        let gate = ApprovalGate::with_broadcaster(db, event_tx.clone());
+        let gate = ApprovalGate::with_broadcaster(db.clone(), event_tx.clone());
         let mut rx = event_tx.subscribe();
         let approver_gate = gate.clone();
         let approver = tokio::spawn(async move {
@@ -1279,6 +1328,7 @@ mod tests {
             approval_gate: gate.clone(),
             bot_id: "bot_acp_open_test".to_string(),
             permission_level: ComputerPermissionLevel::Open,
+            db: db.clone(),
             timeout: Duration::from_secs(10),
             workspace_root: std::env::temp_dir(),
         };
@@ -1296,9 +1346,9 @@ mod tests {
         });
 
         // Open: allow_once without prompting — twice, so a cache write
-        // would be observable on the AskAll flip below. The audit line is
-        // captured; its fields must carry bot/server/tool/level/decision
-        // and never the request arguments.
+        // would be observable on the AskAll flip below. The log line is
+        // captured and the durable trail is read back: both must carry
+        // bot/server/tool/level/decision and never the request arguments.
         let events = Arc::new(Mutex::new(Vec::new()));
         let guard = tracing::subscriber::set_default(CaptureSubscriber(events.clone()));
         for _ in 0..2 {
@@ -1341,6 +1391,30 @@ mod tests {
             rows.is_empty(),
             "Open must not create an approval row: {rows:?}"
         );
+
+        // The durable half of the promise: two auto-allows left two stored
+        // `open_mode` decisions, carrying the same identities as the line
+        // and none of the arguments.
+        let trail = db
+            .list_computer_action_audit(Some("bot_acp_open_test"), 10)
+            .await
+            .unwrap();
+        assert_eq!(trail.len(), 2, "each auto-allow is stored: {trail:?}");
+        for row in &trail {
+            assert_eq!(row.decision, crate::audit::OPEN_MODE_DECISION);
+            assert_eq!(row.reason, crate::audit::OPEN_MODE_REASON);
+            assert_eq!(row.permission_level, crate::audit::OPEN_MODE_LEVEL);
+            assert_eq!(row.server_id, "browser-b1");
+            assert_eq!(row.tool_name, "mcp__browser-b1__browser_navigate");
+            assert_eq!(row.turn_id, "sess_open", "the ACP session is the turn");
+            assert_eq!(row.risk, crate::audit::NO_RISK_CLAIM);
+            assert_eq!(row.hard_class, None);
+            assert_eq!(row.gate_kind, "mcp");
+            assert!(
+                !row.tool_name.contains("OPEN-AUDIT-SECRET-ARG"),
+                "arguments never enter the stored row: {row:?}"
+            );
+        }
 
         // AskAll flip, identical params: the call now prompts (one
         // ComputerAction row) — proving the Open branch wrote no session
@@ -1396,13 +1470,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn open_computer_surface_is_refused_when_the_audit_row_cannot_be_written() {
+        use kumo_proto::EventEnvelope;
+        use tokio::sync::broadcast;
+
+        let db = kumo_store::Db::open_in_memory().unwrap();
+        let (event_tx, _) = broadcast::channel::<EventEnvelope>(128);
+        let gate = ApprovalGate::with_broadcaster(db.clone(), event_tx);
+        // Break the trail the way a broken store would: the Open branch must
+        // then refuse the action instead of running it unrecorded.
+        db.call(|conn| {
+            conn.execute("DROP TABLE computer_action_audit", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+
+        let ctx_open = AcpPermissionContext {
+            approval_gate: gate.clone(),
+            bot_id: "bot_acp_open_noaudit".to_string(),
+            permission_level: ComputerPermissionLevel::Open,
+            db: db.clone(),
+            timeout: Duration::from_secs(10),
+            workspace_root: std::env::temp_dir(),
+        };
+        let cancel = Notify::new();
+        let params = json!({
+            "sessionId": "sess_open_noaudit",
+            "toolCall": {
+                "toolCallId": "tc_open_noaudit",
+                "kind": "",
+                "name": "mcp__browser-b1__browser_navigate",
+                "title": "Navigate without a trail",
+            },
+            "options": standard_options(),
+        });
+
+        let outcome = handle_permission_request(params, Some(ctx_open), None, &cancel).await;
+        assert_eq!(
+            chosen_id(&outcome).as_deref(),
+            Some("reject-id"),
+            "no durable record means no auto-allow: the reject option is selected"
+        );
+        // Nothing was stored, because nothing could be.
+        let gate_rows = gate.list(None).await.unwrap();
+        assert!(
+            gate_rows.is_empty(),
+            "the refused action never reached the gate either: {gate_rows:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn persisted_acp_payload_masks_typed_secrets_but_keeps_safe_keys() {
         use kumo_proto::{ApprovalDecision, DecideApprovalRequest, EventEnvelope, EventKind};
         use tokio::sync::broadcast;
 
         let db = kumo_store::Db::open_in_memory().unwrap();
         let (event_tx, _) = broadcast::channel::<EventEnvelope>(128);
-        let gate = ApprovalGate::with_broadcaster(db, event_tx.clone());
+        let gate = ApprovalGate::with_broadcaster(db.clone(), event_tx.clone());
         let mut rx = event_tx.subscribe();
         let approver_gate = gate.clone();
         let approver = tokio::spawn(async move {
@@ -1427,6 +1552,7 @@ mod tests {
             approval_gate: gate.clone(),
             bot_id: "bot_acp_mask_test".to_string(),
             permission_level: ComputerPermissionLevel::AskAll,
+            db: db.clone(),
             timeout: Duration::from_secs(10),
             workspace_root: std::env::temp_dir(),
         };
@@ -1493,7 +1619,7 @@ mod tests {
 
         let db = kumo_store::Db::open_in_memory().unwrap();
         let (bcast_tx, mut bcast_rx) = broadcast::channel::<EventEnvelope>(128);
-        let gate = ApprovalGate::with_broadcaster(db, bcast_tx);
+        let gate = ApprovalGate::with_broadcaster(db.clone(), bcast_tx);
         let gate_for_decider = gate.clone();
         let approver = tokio::spawn(async move {
             while let Ok(env) = bcast_rx.recv().await {
@@ -1519,6 +1645,7 @@ mod tests {
             approval_gate: gate.clone(),
             bot_id: "bot_acp_mcp_open".to_string(),
             permission_level: ComputerPermissionLevel::Open,
+            db: db.clone(),
             timeout: Duration::from_secs(10),
             workspace_root: std::env::temp_dir(),
         };

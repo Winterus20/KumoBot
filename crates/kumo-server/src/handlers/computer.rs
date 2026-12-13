@@ -72,6 +72,19 @@ pub struct ComputerAuditQuery {
     pub limit: Option<u32>,
 }
 
+/// Query of the trail-wide endpoint: `bot_id` narrows the read, it never
+/// gates it.
+#[derive(Debug, Deserialize)]
+pub struct ComputerAuditTrailQuery {
+    /// Optional bot filter. Because the trail deliberately outlives a deleted
+    /// bot (no foreign key), this names a *scope*, not an entity: a bot id
+    /// that no longer exists still answers its rows, and an unknown id simply
+    /// matches nothing. Unset (or blank) reads the whole trail.
+    pub bot_id: Option<String>,
+    /// Same contract as the bot-scoped endpoint's `limit`.
+    pub limit: Option<u32>,
+}
+
 /// One durable audit row as the API returns it.
 ///
 /// The shape mirrors `kumo_store::ComputerActionAudit` field for field
@@ -92,6 +105,8 @@ pub struct ComputerAuditRow {
     pub risk: String,
     pub hard_class: Option<String>,
     pub profile_kind: String,
+    /// `builtin` or `mcp` (schema v22): which gate produced the row.
+    pub gate_kind: String,
     pub created_at: String,
 }
 
@@ -109,6 +124,7 @@ impl ComputerAuditRow {
             risk: row.risk,
             hard_class: row.hard_class,
             profile_kind: row.profile_kind,
+            gate_kind: row.gate_kind,
             created_at: row.created_at,
         }
     }
@@ -146,6 +162,39 @@ fn audit_limit(asked: Option<u32>) -> u32 {
     asked
         .unwrap_or(COMPUTER_AUDIT_DEFAULT_LIMIT)
         .clamp(1, COMPUTER_AUDIT_MAX_LIMIT)
+}
+
+/// `GET /api/computer-audit?bot_id=&limit=N` — the trail-wide read.
+///
+/// The bot-scoped endpoint above cannot answer for a bot that no longer
+/// exists (it 404s on `require_bot`), yet the trail is explicitly designed to
+/// outlive a deleted bot (no foreign key, see the store's contract): a user
+/// deleting a bot must still be able to read what it did. This route is the
+/// answer to that: `bot_id` is an optional **filter**, not an entity check —
+/// nothing here proves the bot exists, so a deleted bot's rows come back
+/// instead of a 404, and an id that never existed is simply an empty list.
+pub async fn list_computer_audit_trail(
+    State(state): State<AppState>,
+    Query(query): Query<ComputerAuditTrailQuery>,
+) -> Result<Json<Vec<ComputerAuditRow>>, ApiError> {
+    // A blank `bot_id` is "no scope asked", never a bot named "" — the empty
+    // string is exactly the token the store's gate kind uses for an
+    // unattributed row, so it must not be mistaken for a filter value.
+    let bot_id = query
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|id| !id.is_empty());
+    let limit = audit_limit(query.limit);
+    let rows = state
+        .db
+        .list_computer_action_audit(bot_id, limit)
+        .await?;
+    Ok(Json(
+        rows.into_iter()
+            .map(ComputerAuditRow::from_stored)
+            .collect(),
+    ))
 }
 
 /// `POST /api/bots/{id}/computer/start` — the only place the direct
@@ -1326,6 +1375,7 @@ mod tests {
         assert_eq!(rows[1].risk, "low");
         assert_eq!(rows[1].profile_kind, "isolated");
         assert_eq!(rows[1].tool_name, "mcp__browser-b1__browser_click");
+        assert_eq!(rows[1].gate_kind, "mcp", "a named server is an MCP tool");
         assert!(!rows[1].created_at.is_empty());
 
         // Limit 0 is clamped to one row, not to an empty answer.
@@ -1355,5 +1405,97 @@ mod tests {
             .await
             .expect_err("unknown bot must 404");
         assert_eq!(err.status, StatusCode::NOT_FOUND);
+    }
+
+    async fn audit_trail_rows(
+        state: &AppState,
+        bot_id: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<Vec<ComputerAuditRow>, ApiError> {
+        let Json(rows) = list_computer_audit_trail(
+            State(state.clone()),
+            Query(ComputerAuditTrailQuery {
+                bot_id: bot_id.map(str::to_string),
+                limit,
+            }),
+        )
+        .await?;
+        Ok(rows)
+    }
+
+    #[tokio::test]
+    async fn trail_endpoint_answers_a_deleted_bot_instead_of_404() {
+        let h = setup_state().await;
+        // A bot that no longer exists in `bots` at all is exactly what the
+        // trail is for: its rows were written before the delete and must stay
+        // readable. Nothing here calls `create_bot` for it on purpose.
+        let ghost = "bot_deleted_ghost";
+        h.state
+            .db
+            .insert_computer_action_audit(&audit_row(ghost, "auto_allow", Some("send")))
+            .await
+            .unwrap();
+        h.state
+            .db
+            .insert_computer_action_audit(&audit_row(ghost, "asked_approved", None))
+            .await
+            .unwrap();
+        // And a live bot's row, so the unfiltered read proves the global
+        // scope really is global.
+        let live = create_bot(&h.state, "StillHere", ComputerMode::Computer, None).await;
+        h.state
+            .db
+            .insert_computer_action_audit(&audit_row(&live.id, "asked_denied", Some("delete")))
+            .await
+            .unwrap();
+
+        // The deleted bot's trail comes back, newest first — no existence
+        // check anywhere on this path.
+        let ghost_rows = audit_trail_rows(&h.state, Some(ghost), None)
+            .await
+            .expect("a deleted bot must not 404");
+        assert_eq!(ghost_rows.len(), 2);
+        assert!(ghost_rows.iter().all(|row| row.bot_id == ghost));
+        assert_eq!(ghost_rows[0].decision, "asked_approved", "newest first");
+        assert_eq!(ghost_rows[1].hard_class.as_deref(), Some("send"));
+
+        // Unfiltered: every bot's decisions, the deleted one included.
+        let all = audit_trail_rows(&h.state, None, None).await.unwrap();
+        assert_eq!(all.len(), 3);
+        assert!(all.iter().any(|row| row.bot_id == ghost));
+        assert!(all.iter().any(|row| row.bot_id == live.id));
+
+        // The wire row carries the gate kind and every stored token.
+        let live_rows = audit_trail_rows(&h.state, Some(&live.id), None)
+            .await
+            .unwrap();
+        assert_eq!(live_rows.len(), 1);
+        assert_eq!(live_rows[0].decision, "asked_denied");
+        assert_eq!(live_rows[0].gate_kind, "mcp");
+        assert_eq!(live_rows[0].permission_level, "automatic");
+
+        // An id that never existed is an honest empty list, not an error.
+        let nobody = audit_trail_rows(&h.state, Some("bot_never_existed"), None)
+            .await
+            .expect("an unknown filter is not a failure");
+        assert!(nobody.is_empty());
+
+        // A blank filter is "no scope asked", never a bot named "".
+        for blank in [Some(""), Some("   ")] {
+            let unfiltered = audit_trail_rows(&h.state, blank, Some(2))
+                .await
+                .unwrap();
+            assert_eq!(unfiltered.len(), 2, "blank bot_id reads the whole trail");
+        }
+
+        // Same limit contract as the bot-scoped endpoint.
+        let one = audit_trail_rows(&h.state, Some(ghost), Some(0))
+            .await
+            .unwrap();
+        assert_eq!(one.len(), 1);
+        let capped = audit_trail_rows(&h.state, Some(ghost), Some(u32::MAX))
+            .await
+            .unwrap();
+        assert_eq!(capped.len(), 2, "the ceiling bounds, never errors");
     }
 }

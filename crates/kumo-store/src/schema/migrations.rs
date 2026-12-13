@@ -558,6 +558,48 @@ CREATE INDEX IF NOT EXISTS idx_computer_action_audit_created_at
 "#,
         add_columns: &[],
     },
+    Migration {
+        version: 22,
+        name: "computer_action_audit_gate_kind_and_indexes",
+        // Two things a v21 trail cannot express:
+        //
+        // 1. `gate_kind` (`builtin` | `mcp`): the gate's own kind, stored
+        //    instead of inferred from `server_id = ""`. v21 rows are
+        //    backfilled from exactly that old rule (`server_id` empty or
+        //    blank -> `builtin`, anything else -> `mcp`). The column starts
+        //    at `''` (not at a guessed default) so the backfill is
+        //    idempotent: only still-unclassified rows are touched, and every
+        //    insert after this migration writes an explicit token. Re-running
+        //    the migration therefore cannot re-label a row that was written
+        //    with a deliberate kind.
+        //
+        // 2. Indexes that serve the read ordering (`created_at DESC, rowid
+        //    DESC`) with the tiebreak spelled out: the rowid is what makes
+        //    two rows written in the same clock tick order deterministically,
+        //    so the read path's ordering and the index it scans now match
+        //    exactly. The bot-scoped index keeps its `bot_id` prefix (the
+        //    bot-scoped endpoint filters on it) and gains the same tiebreak.
+        //    The v21 index names are dropped: two indexes for one ordering
+        //    would only cost writes.
+        sql: r#"
+UPDATE computer_action_audit
+   SET gate_kind = CASE WHEN TRIM(server_id) = '' THEN 'builtin' ELSE 'mcp' END
+ WHERE gate_kind = '';
+
+DROP INDEX IF EXISTS idx_computer_action_audit_created_at;
+DROP INDEX IF EXISTS idx_computer_action_audit_bot_id;
+
+CREATE INDEX IF NOT EXISTS idx_computer_action_audit_created_at_rowid
+    ON computer_action_audit(created_at, rowid);
+CREATE INDEX IF NOT EXISTS idx_computer_action_audit_bot_created_at_rowid
+    ON computer_action_audit(bot_id, created_at, rowid);
+"#,
+        add_columns: &[(
+            "computer_action_audit",
+            "gate_kind",
+            "TEXT NOT NULL DEFAULT ''",
+        )],
+    },
 ];
 
 #[cfg(test)]
@@ -584,7 +626,7 @@ mod tests {
             migration.add_columns,
             &[("bots", "computer_json", "TEXT NOT NULL DEFAULT '{}'")]
         );
-        assert_eq!(MIGRATIONS.last().unwrap().version, 21);
+        assert_eq!(MIGRATIONS.last().unwrap().version, 22);
         let mut versions: Vec<i64> = MIGRATIONS.iter().map(|m| m.version).collect();
         versions.sort_unstable();
         versions.dedup();
@@ -606,7 +648,7 @@ mod tests {
                 ("approvals", "always", "INTEGER NOT NULL DEFAULT 0"),
             ]
         );
-        assert_eq!(MIGRATIONS.last().unwrap().version, 21);
+        assert_eq!(MIGRATIONS.last().unwrap().version, 22);
     }
 
     #[test]
@@ -656,7 +698,7 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(latest, 21);
+        assert_eq!(latest, 22);
     }
 
     #[test]
@@ -701,7 +743,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(name, "approval_policy_identity");
-        assert_eq!(latest, 21);
+        assert_eq!(latest, 22);
         // The pre-v19 row keeps NULL policy columns; migration v20 expires it
         // and the removed kind-native fallback never reads it again.
         let (policy_tool, policy_candidate, always): (Option<String>, Option<String>, i64) = conn
@@ -817,6 +859,8 @@ mod tests {
                 "hard_class",
                 "profile_kind",
                 "created_at",
+                // v22 appends the gate kind (see the v22 test below).
+                "gate_kind",
             ]
         );
         let (name, latest): (String, i64) = conn
@@ -844,8 +888,148 @@ mod tests {
         crate::schema::run_migrations(&mut conn).unwrap();
         assert_eq!(
             column_names(&conn, "computer_action_audit").len(),
-            12,
+            13,
             "re-running migrations must stay a no-op"
         );
+    }
+
+    /// Index names on one table, as SQLite reports them.
+    fn index_names(conn: &Connection, table: &str) -> Vec<String> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = ?1 \
+                 AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )
+            .unwrap();
+        let rows = stmt.query_map([table], |row| row.get::<_, String>(0)).unwrap();
+        rows.map(|r| r.unwrap()).collect()
+    }
+
+    #[test]
+    fn v22_adds_gate_kind_backfills_v21_rows_and_reapplies_cleanly() {
+        let migration = MIGRATIONS
+            .iter()
+            .find(|m| m.version == 22)
+            .expect("migration v22 exists");
+        assert_eq!(migration.name, "computer_action_audit_gate_kind_and_indexes");
+        assert_eq!(
+            migration.add_columns,
+            &[(
+                "computer_action_audit",
+                "gate_kind",
+                "TEXT NOT NULL DEFAULT ''"
+            )]
+        );
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::schema::run_migrations(&mut conn).unwrap();
+
+        // Shape a v21 trail: drop the column and the migration record, then
+        // write rows the old schema could have written (one per gate kind).
+        conn.execute_batch(
+            "ALTER TABLE computer_action_audit DROP COLUMN gate_kind;
+             DELETE FROM schema_migrations WHERE version >= 22;
+             INSERT INTO computer_action_audit (
+                 id, bot_id, turn_id, server_id, tool_name, permission_level,
+                 decision, reason, risk, hard_class, profile_kind, created_at
+             ) VALUES
+                 ('aud_old_builtin', 'bot_1', 'turn_1', '', 'shell_exec', 'open',
+                  'auto_allow', 'open_mode', 'none', 'shell', 'isolated',
+                  '2026-01-01T00:00:00+00:00'),
+                 ('aud_old_blank', 'bot_1', 'turn_1', '   ', 'shell_exec', 'open',
+                  'auto_allow', 'open_mode', 'none', NULL, 'isolated',
+                  '2026-01-01T00:00:02+00:00'),
+                 ('aud_old_mcp', 'bot_1', 'turn_1', 'browser-b1',
+                  'mcp__browser-b1__browser_click', 'automatic',
+                  'auto_allow', 'automatic_low_risk', 'low', NULL, 'isolated',
+                  '2026-01-01T00:00:01+00:00');",
+        )
+        .unwrap();
+        assert!(!column_names(&conn, "computer_action_audit")
+            .iter()
+            .any(|c| c == "gate_kind"));
+
+        crate::schema::run_migrations(&mut conn).unwrap();
+
+        assert_eq!(
+            column_names(&conn, "computer_action_audit")
+                .iter()
+                .filter(|c| *c == "gate_kind")
+                .count(),
+            1,
+            "v22 must add computer_action_audit.gate_kind exactly once"
+        );
+        // Backfill from the only identity v21 had: an empty server id.
+        let (builtin, blank, mcp): (String, String, String) = conn
+            .query_row(
+                "SELECT (SELECT gate_kind FROM computer_action_audit \
+                          WHERE id = 'aud_old_builtin'),
+                        (SELECT gate_kind FROM computer_action_audit \
+                          WHERE id = 'aud_old_blank'),
+                        (SELECT gate_kind FROM computer_action_audit \
+                          WHERE id = 'aud_old_mcp')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(builtin, "builtin", "server_id = '' was the builtin gate");
+        assert_eq!(
+            blank, "builtin",
+            "a blank server id names no server, so it is builtin too"
+        );
+        assert_eq!(mcp, "mcp", "a named server was an MCP tool");
+
+        // The read ordering's indexes carry the rowid tiebreak; the v21
+        // names are gone so writes are not paid twice for one ordering.
+        let indexes = index_names(&conn, "computer_action_audit");
+        assert_eq!(
+            indexes,
+            vec![
+                "idx_computer_action_audit_bot_created_at_rowid".to_string(),
+                "idx_computer_action_audit_created_at_rowid".to_string(),
+            ]
+        );
+        let bot_index_sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = \
+                 'idx_computer_action_audit_bot_created_at_rowid'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            bot_index_sql.contains("bot_id, created_at, rowid"),
+            "the bot-scoped index keeps its prefix and gains the tiebreak: {bot_index_sql}"
+        );
+
+        // Re-running is a no-op: the column stays single and the deliberate
+        // `mcp` token is never re-labelled by the backfill.
+        conn.execute(
+            "INSERT INTO computer_action_audit (
+                 id, bot_id, turn_id, server_id, tool_name, permission_level,
+                 decision, reason, risk, hard_class, profile_kind, gate_kind, created_at
+             ) VALUES ('aud_explicit', 'bot_2', 'turn_2', '', 'browser_read', 'open',
+                       'auto_allow', 'open_mode', 'none', NULL, 'unknown', 'mcp',
+                       '2026-01-02T00:00:00+00:00')",
+            [],
+        )
+        .unwrap();
+        crate::schema::run_migrations(&mut conn).unwrap();
+        assert_eq!(
+            column_names(&conn, "computer_action_audit")
+                .iter()
+                .filter(|c| *c == "gate_kind")
+                .count(),
+            1,
+            "re-running migrations must stay a no-op"
+        );
+        let explicit: String = conn
+            .query_row(
+                "SELECT gate_kind FROM computer_action_audit WHERE id = 'aud_explicit'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(explicit, "mcp", "an explicit token is never re-derived");
     }
 }
