@@ -7,6 +7,7 @@ mod recall;
 mod registry;
 mod shell;
 mod validation;
+mod weaken;
 
 #[cfg(test)]
 mod tests;

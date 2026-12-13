@@ -141,10 +141,13 @@ async fn fs_read_range_inside_large_file_returns_requested_lines() {
     )
     .await
     .unwrap();
+    // Numbered lines are unchanged; fs_read appends its whole-file anchor.
+    let (body, anchor) = out.rsplit_once("\n\n").expect("body and anchor");
     assert_eq!(
-        out,
+        body,
         "9001: row 9001 -- 0123456789abcdefghijklmnop\n9002: row 9002 -- 0123456789abcdefghijklmnop\n9003: row 9003 -- 0123456789abcdefghijklmnop"
     );
+    assert!(anchor.starts_with("[large.txt#"), "got {anchor}");
 }
 
 #[tokio::test]
@@ -184,10 +187,12 @@ async fn fs_read_truncation_reports_total_lines_and_next_range() {
     )
     .await
     .unwrap();
+    let (body, anchor) = tail.rsplit_once("\n\n").expect("body and anchor");
     assert_eq!(
-        tail,
+        body,
         "11999: row 11999 -- 0123456789abcdefghijklmnop\n12000: row 12000 -- 0123456789abcdefghijklmnop"
     );
+    assert!(anchor.starts_with("[large.txt#"), "got {anchor}");
 }
 
 #[tokio::test]
