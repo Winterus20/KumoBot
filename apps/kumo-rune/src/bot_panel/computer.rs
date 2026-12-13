@@ -816,7 +816,7 @@ mod tests {
         assert!(!has_key(&rt, "bot-computer-audit-empty"));
 
         // Empty: the honest line points at what fills it.
-        let mut s = panel_state();
+        let s = panel_state();
         let mut rt = Runtime::new(s, bot_panel_view, (1280.0, 800.0), Env::new(true, 1.0));
         rt.frame(1.0 / 60.0);
         assert!(has_key(&rt, "bot-computer-audit-empty"));

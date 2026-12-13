@@ -826,8 +826,9 @@ async fn native_first_call_includes_computer_status_before_usage_meter() {
 
     let recorded = mock.recorded_requests();
     assert_eq!(recorded.len(), 2);
-    let expected = "<system-update type=\"computer\">mode=browser permission=rahat \
-             profile=isolated captcha=try</system-update>";
+    let expected = "<system-update type=\"computer\">mode=browser permission=open \
+             profile=isolated captcha=try risk=ignored: open mode asks nothing, hard classes \
+             included; `risk` only labels the audit row</system-update>";
 
     // Regression: the cold first call must already carry the block (the
     // push used to happen in `collect_tools_for_bot`, after the drain).
@@ -2397,8 +2398,9 @@ async fn computer_status_driver_and_hints_never_reach_browser_or_off() {
     };
     env.agent.push_computer_status_for(&env.bot_id, &bot);
     let drained = env.agent.drain_system_updates(&env.bot_id);
-    let expected = "<system-update type=\"computer\">mode=browser permission=rahat \
-                    profile=isolated captcha=try</system-update>";
+    let expected = "<system-update type=\"computer\">mode=browser permission=open \
+                    profile=isolated captcha=try risk=ignored: open mode asks nothing, hard \
+                    classes included; `risk` only labels the audit row</system-update>";
     assert_eq!(drained, vec![expected.to_string()]);
     assert!(
         !drained.iter().any(|block| block.contains("driver=")

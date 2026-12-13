@@ -18,7 +18,18 @@
  * Legacy wire values stay readable and fold into the mode they behaved as:
  * `rahat` → [`Self::Open`] (the never-asking level), `sor` and `siki` →
  * [`Self::AskAll`] (they shared one asking branch). New writes should use
- * the three mode names; the aliases exist so rows written before the modes
- * keep their behaviour without a data migration.
+ * the three mode names.
+ *
+ * The fold picks the mode correctly, but it is **not** claimed to be
+ * behaviour-identical, and the one difference is deliberate: a stored
+ * `sor`/`siki` row now passes read-only computer calls without a prompt
+ * (the read exemption of [`Self::AskAll`] — the `// Reading.` partition of
+ * [`crate::COMPUTER_TOOL_ALLOWLIST`] plus the synthetic reads), where the
+ * asking branch those rows were written against had no read exemption and
+ * prompted for every call. No data migration rewrites those rows: the
+ * exemption is the intended rule for the mode, and the alias only chooses
+ * the mode, never the prompt rules inside it. A reader comparing an old
+ * `sor` audit trail with a new one must therefore expect read rows where the
+ * old trail shows prompts — no mode asks for a read today.
  */
 export type ComputerPermissionLevel = "ask_all" | "automatic" | "open";

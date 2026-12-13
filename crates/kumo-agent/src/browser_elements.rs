@@ -209,7 +209,6 @@ fn parse_snapshot_line(line: &str) -> Option<SnapshotElement> {
     };
     let reference = attribute_value(attributes, REF_ATTR)?;
     let role = header
-        .trim()
         .split_whitespace()
         .next()
         .filter(|token| !token.starts_with('"') && !token.ends_with(':'))

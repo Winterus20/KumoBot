@@ -466,7 +466,7 @@ fn first_class_for_words(words: &[String]) -> Option<HardClass> {
                 .any(|word| single.iter().any(|table| word == &element_word_key(table)))
                 || phrases
                     .iter()
-                    .any(|phrase| contains_phrase(words, *phrase))
+                    .any(|phrase| contains_phrase(words, phrase))
         })
         .or_else(|| {
             HardClass::ALL
@@ -2772,12 +2772,16 @@ mod tests {
             )
             .await;
         assert!(!is_error, "Otomatik + low runs the driver call: {out}");
-        let recorded = calls.lock().unwrap();
-        let click_args = recorded
-            .iter()
-            .find(|(name, _)| name == click)
-            .map(|(_, args)| args.clone())
-            .unwrap_or_else(|| panic!("the driver was never called: {recorded:?}"));
+        // The guard is scoped: the audit read below awaits, and a `MutexGuard`
+        // must not live across that point.
+        let click_args = {
+            let recorded = calls.lock().unwrap();
+            recorded
+                .iter()
+                .find(|(name, _)| name == click)
+                .map(|(_, args)| args.clone())
+                .unwrap_or_else(|| panic!("the driver was never called: {recorded:?}"))
+        };
         assert!(
             click_args.get("risk").is_none(),
             "the claim must never reach the driver: {click_args}"
@@ -3089,12 +3093,16 @@ mod tests {
             )
             .await;
         assert!(!is_error, "Açık runs the browser call: {out}");
-        let recorded = calls.lock().unwrap();
-        let click_args = recorded
-            .iter()
-            .find(|(name, _)| name == browser_click)
-            .map(|(_, args)| args.clone())
-            .unwrap_or_else(|| panic!("the browser provider was never called: {recorded:?}"));
+        // The guard is scoped: two audits await below, and a `MutexGuard` must
+        // not live across an await point.
+        let click_args = {
+            let recorded = calls.lock().unwrap();
+            recorded
+                .iter()
+                .find(|(name, _)| name == browser_click)
+                .map(|(_, args)| args.clone())
+                .unwrap_or_else(|| panic!("the browser provider was never called: {recorded:?}"))
+        };
         assert!(
             click_args.get("risk").is_none(),
             "the claim must never reach the browser server: {click_args}"
@@ -3111,7 +3119,6 @@ mod tests {
             3,
             "nothing else is added or dropped: {click_args}"
         );
-        drop(recorded);
         let rows = env.audit().await;
         assert_eq!(rows[0].decision, "auto_allow");
         assert_eq!(rows[0].reason, "open_mode");

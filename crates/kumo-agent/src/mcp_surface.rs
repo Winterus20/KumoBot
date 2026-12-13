@@ -156,6 +156,23 @@ pub(crate) fn forbidden_tool_denial(tool_name: &str) -> Option<String> {
     ))
 }
 
+/// Whether `raw_tool` is withheld from the **model surface on this server**.
+///
+/// The cua-driver mask ([`kumo_proto::MODEL_HIDDEN_COMPUTER_TOOLS`]) is a
+/// property of the `computer-` surface and of nothing else. A `browser-`
+/// (Playwright) server advertising a tool with the same name — `get_screen_size`
+/// is one — is naming a member of *its own* tool set, so the driver mask must
+/// not reach it; general-purpose servers are outside the surface entirely.
+///
+/// The server identity is therefore checked here, at the call site, before the
+/// mask is consulted: [`kumo_proto::is_model_visible_computer_tool`] carries the
+/// same prefix guard internally, and this local predicate keeps the rule visible
+/// to the gate that renders the denial instead of letting a future edit move the
+/// mask check above the `computer-` branch and leak it onto `browser-`.
+fn model_hidden_on_server(server_id: &str, raw_tool: &str) -> bool {
+    server_id.starts_with("computer-") && is_model_hidden_computer_tool(raw_tool)
+}
+
 /// The advertise-side decision, single-sourced from the dispatch gate:
 /// `true` exactly when [`computer_surface_denial`] would let this exposed
 /// tool name through.
@@ -231,7 +248,7 @@ pub(crate) fn computer_surface_denial(
                     // partition but lose the model surface: the reason is a
                     // visibility decision, not a safety one, and the text
                     // says so instead of pretending "unknown tool".
-                    if is_model_hidden_computer_tool(raw_tool) {
+                    if model_hidden_on_server(server_id, raw_tool) {
                         return Some(format!(
                             "MCP tool '{tool}' on server '{server}' is not exposed to the model \
                              surface (withheld driver-internal operating/diagnostic tool: KumoBot's \
@@ -1034,7 +1051,10 @@ mod tests {
         // driver partition but leave the model surface, and the two sides of
         // the gate agree on every one of them (advertise delegates to the
         // same verdict the dispatch gate renders).
-        let cfg = computer(ComputerMode::Computer, &["computer-ccddeeff"]);
+        let cfg = computer(
+            ComputerMode::Computer,
+            &["computer-ccddeeff", "browser-ccddeeff"],
+        );
         for hidden in kumo_proto::MODEL_HIDDEN_COMPUTER_TOOLS {
             let fqn = format_mcp_tool_name("computer-ccddeeff", hidden);
             assert!(!advertised(&cfg, &fqn), "{fqn} must not be advertised");
@@ -1064,9 +1084,25 @@ mod tests {
         let camel = format_mcp_tool_name("computer-ccddeeff", "getScreenSize");
         assert!(!advertised(&cfg, &camel));
         assert!(!callable(&cfg, &camel));
-        // The mask never reaches `browser-` or general servers.
+        // The mask never reaches `browser-` or general servers. The browser
+        // clone is allowlisted here so this pair isolates the mask: an
+        // un-allowlisted server would be refused by the allowlist rule, which
+        // says nothing about whether the driver mask leaked onto it.
         let browser = format_mcp_tool_name("browser-ccddeeff", "get_screen_size");
-        assert!(advertised(&cfg, &browser), "{browser}");
-        assert!(callable(&cfg, &browser), "{browser}");
+        assert!(
+            advertised(&cfg, &browser),
+            "{browser} refused: {:?}",
+            computer_surface_denial(&cfg, &browser)
+        );
+        assert!(
+            callable(&cfg, &browser),
+            "{browser} not callable: {:?}",
+            computer_surface_denial(&cfg, &browser)
+        );
+        // A general-purpose server is outside the computer surface entirely: a
+        // name that happens to match a withheld driver tool is its own tool.
+        let general = format_mcp_tool_name("github", "get_screen_size");
+        assert!(advertised(&cfg, &general), "{general} must be advertised");
+        assert!(callable(&cfg, &general), "{general} must be callable");
     }
 }

@@ -220,6 +220,26 @@ enum LightProbe {
 #[derive(Debug, Default)]
 struct LightPollState {
     title: Option<String>,
+    /// Title the enumeration reported on this tick, kept even when it
+    /// differs from `title` (the comparison baseline). A signal that the
+    /// following tree walk fails to confirm must not fire again on the
+    /// next tick: `acknowledge_seen_title` rebases `title` onto the value
+    /// this field holds.
+    seen_title: Option<String>,
+}
+
+impl LightPollState {
+    /// The confirmation walk contradicted the cheap signal: the tree
+    /// baseline did not move, so the enumeration-side title move is not a
+    /// tree change. Rebase the probe baseline onto the last seen title so
+    /// the *same* OS-side move cannot re-fire — unrebased, a single
+    /// title-only move costs one tree walk per tick for the rest of the
+    /// wait (the exact churn the light poll exists to avoid).
+    fn acknowledge_seen_title(&mut self) {
+        if let Some(seen) = self.seen_title.clone() {
+            self.title = Some(seen);
+        }
+    }
 }
 
 /// One revision-only probe: read `list_windows` and compare the target
@@ -270,6 +290,10 @@ async fn light_poll(
             None => return Ok(LightProbe::Changed),
         }
     }
+    // Record what this tick saw before comparing: the caller rebases the
+    // baseline onto this value when the confirmation walk contradicts the
+    // title signal.
+    poll.seen_title = entry.title.clone();
     match (poll.title.as_deref(), entry.title.as_deref()) {
         (Some(baseline), Some(current)) if baseline != current => Ok(LightProbe::Changed),
         (None, Some(current)) => {
@@ -446,6 +470,12 @@ pub(super) async fn execute_wait_for_change(
             ) {
                 break;
             }
+            // The walk contradicts the cheap signal: the tree baseline did
+            // not move. Rebase the probe's title baseline past the seen
+            // enumeration value, otherwise the same title-only move fires
+            // again on every following tick and each tick pays a full tree
+            // walk — exactly one confirmation walk is the contract.
+            light_state.acknowledge_seen_title();
         }
         // The light ticks never carried a tree, so exactly ONE verification
         // walk closes the wait: without it the result would have no

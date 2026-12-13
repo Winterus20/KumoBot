@@ -573,26 +573,45 @@ CREATE INDEX IF NOT EXISTS idx_computer_action_audit_created_at
         //    the migration therefore cannot re-label a row that was written
         //    with a deliberate kind.
         //
-        // 2. Indexes that serve the read ordering (`created_at DESC, rowid
-        //    DESC`) with the tiebreak spelled out: the rowid is what makes
-        //    two rows written in the same clock tick order deterministically,
-        //    so the read path's ordering and the index it scans now match
-        //    exactly. The bot-scoped index keeps its `bot_id` prefix (the
-        //    bot-scoped endpoint filters on it) and gains the same tiebreak.
-        //    The v21 index names are dropped: two indexes for one ordering
-        //    would only cost writes.
+        // 2. Ordering indexes that actually serve the reads. Both read
+        //    queries order by `created_at DESC, rowid DESC`
+        //    (`Db::list_computer_action_audit`), where the rowid is the
+        //    tiebreak that makes two rows written in the same clock tick
+        //    deterministic. `rowid` cannot be an index column at all: SQLite
+        //    rejects it with `no such column: rowid`. It does not need to be
+        //    one either - every index on a rowid table already carries the
+        //    rowid as its final key, ascending. Walking such an index
+        //    backwards therefore yields `created_at DESC, rowid DESC` exactly,
+        //    which is what the reads ask for.
+        //
+        //    Hence both indexes declare their columns in the default (ASC)
+        //    direction. Spelling `created_at DESC` would flip only the
+        //    declared column while the implicit rowid tail stays ASC, so the
+        //    read would have to settle the tiebreak with a
+        //    `USE TEMP B-TREE FOR ORDER BY` sort - measured, and asserted by
+        //    `v22_adds_gate_kind_backfills_v21_rows_and_reapplies_cleanly`.
+        //    The bot-scoped index keeps `bot_id` first (the bot-scoped read
+        //    filters on it) with the same ASC direction, same reason.
+        //
+        //    Dropped first: the v21 names, and the ``..._rowid`` names a
+        //    v22 draft may have written on a diverged database, so the final
+        //    state is the two indexes below rather than a leftover whose name
+        //    lies about its columns. `DROP ... IF EXISTS` + `CREATE ... IF
+        //    NOT EXISTS` keeps re-applying this migration a no-op.
         sql: r#"
 UPDATE computer_action_audit
    SET gate_kind = CASE WHEN TRIM(server_id) = '' THEN 'builtin' ELSE 'mcp' END
  WHERE gate_kind = '';
 
+DROP INDEX IF EXISTS idx_computer_action_audit_created_at_rowid;
+DROP INDEX IF EXISTS idx_computer_action_audit_bot_created_at_rowid;
 DROP INDEX IF EXISTS idx_computer_action_audit_created_at;
 DROP INDEX IF EXISTS idx_computer_action_audit_bot_id;
 
-CREATE INDEX IF NOT EXISTS idx_computer_action_audit_created_at_rowid
-    ON computer_action_audit(created_at, rowid);
-CREATE INDEX IF NOT EXISTS idx_computer_action_audit_bot_created_at_rowid
-    ON computer_action_audit(bot_id, created_at, rowid);
+CREATE INDEX IF NOT EXISTS idx_computer_action_audit_created_at_order
+    ON computer_action_audit(created_at);
+CREATE INDEX IF NOT EXISTS idx_computer_action_audit_bot_created_at_order
+    ON computer_action_audit(bot_id, created_at);
 "#,
         add_columns: &[(
             "computer_action_audit",
@@ -979,28 +998,56 @@ mod tests {
         );
         assert_eq!(mcp, "mcp", "a named server was an MCP tool");
 
-        // The read ordering's indexes carry the rowid tiebreak; the v21
-        // names are gone so writes are not paid twice for one ordering.
+        // The read ordering's indexes: plain columns, rowid only implicit.
+        // The v21 names and the `..._rowid` draft names are gone so writes are
+        // not paid twice for one ordering.
         let indexes = index_names(&conn, "computer_action_audit");
         assert_eq!(
             indexes,
             vec![
-                "idx_computer_action_audit_bot_created_at_rowid".to_string(),
-                "idx_computer_action_audit_created_at_rowid".to_string(),
+                "idx_computer_action_audit_bot_created_at_order".to_string(),
+                "idx_computer_action_audit_created_at_order".to_string(),
             ]
         );
         let bot_index_sql: String = conn
             .query_row(
                 "SELECT sql FROM sqlite_master WHERE name = \
-                 'idx_computer_action_audit_bot_created_at_rowid'",
+                 'idx_computer_action_audit_bot_created_at_order'",
                 [],
                 |r| r.get(0),
             )
             .unwrap();
         assert!(
-            bot_index_sql.contains("bot_id, created_at, rowid"),
-            "the bot-scoped index keeps its prefix and gains the tiebreak: {bot_index_sql}"
+            bot_index_sql.contains("bot_id, created_at"),
+            "the bot-scoped index keeps its prefix: {bot_index_sql}"
         );
+        assert!(
+            !bot_index_sql.to_lowercase().contains("rowid"),
+            "rowid is implicit in every index on a rowid table, never a column: {bot_index_sql}"
+        );
+
+        // The indexes have to serve `ORDER BY created_at DESC, rowid DESC`
+        // without a blocking sort; the ASC direction is what makes the
+        // backwards scan line up with the reads (a declared DESC column would
+        // leave the implicit ASC rowid tail out of order and force a b-tree).
+        for query in [
+            "EXPLAIN QUERY PLAN SELECT id FROM computer_action_audit \
+             ORDER BY created_at DESC, rowid DESC LIMIT 10",
+            "EXPLAIN QUERY PLAN SELECT id FROM computer_action_audit \
+             WHERE bot_id = 'bot_1' ORDER BY created_at DESC, rowid DESC LIMIT 10",
+        ] {
+            let mut stmt = conn.prepare(query).unwrap();
+            let detail: String = stmt
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect::<Vec<_>>()
+                .join(" | ");
+            assert!(
+                !detail.contains("TEMP B-TREE"),
+                "the v22 indexes must satisfy the read ordering: {query} -> {detail}"
+            );
+        }
 
         // Re-running is a no-op: the column stays single and the deliberate
         // `mcp` token is never re-labelled by the backfill.
@@ -1031,5 +1078,26 @@ mod tests {
             )
             .unwrap();
         assert_eq!(explicit, "mcp", "an explicit token is never re-derived");
+
+        // A diverged-name database re-applies `sql` directly, so it must
+        // converge a second time by itself: still exactly two ordering
+        // indexes and the explicit token untouched.
+        conn.execute_batch(migration.sql).unwrap();
+        assert_eq!(
+            index_names(&conn, "computer_action_audit"),
+            vec![
+                "idx_computer_action_audit_bot_created_at_order".to_string(),
+                "idx_computer_action_audit_created_at_order".to_string(),
+            ],
+            "re-applying the v22 SQL must not duplicate or re-add an index"
+        );
+        let explicit_again: String = conn
+            .query_row(
+                "SELECT gate_kind FROM computer_action_audit WHERE id = 'aud_explicit'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(explicit_again, "mcp");
     }
 }
