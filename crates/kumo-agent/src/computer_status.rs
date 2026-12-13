@@ -12,6 +12,12 @@
 //! `mcp_servers` allowlist (already enforced structurally — hidden on the
 //! advertised tool list and rejected at dispatch) are intentionally left
 //! out so every request does not grow with fields that change no behavior.
+//! The `risk` expectation is the one field added after that v1 set: the
+//! approval claim the action tool schemas advertise
+//! (`kumo-mcp::computer_middleware::schema`) is read by the gate, so the
+//! block states per mode whether a call must carry it and what happens when
+//! it does not — the mode decides that, and the model could not learn it
+//! from the tool schema alone.
 //!
 //! The Computer/Vm-only tail ([`computer_mode_suffix`], appended by
 //! `control::push_computer_status_for` on both the native and the external
@@ -39,12 +45,35 @@ pub(crate) fn build_computer_status_update(config: &ComputerConfig) -> Option<St
         return None;
     }
     Some(format!(
-        "<system-update type=\"computer\">mode={} permission={} profile={} captcha={}</system-update>",
+        "<system-update type=\"computer\">mode={} permission={} profile={} captcha={} {}</system-update>",
         mode_str(config.mode),
         permission_str(config.permission_level),
         profile_str(config.browser_profile),
         captcha_str(config.captcha_policy),
+        risk_expectation_str(config.permission_level),
     ))
+}
+
+/// What this mode expects of the model's `risk` claim, in one line of the
+/// block (the approval claim the action tool schemas advertise).
+///
+/// The expectation is mode-derived, never a fixed sentence: only Otomatik
+/// decides by the claim, so only there is it required. `ask_all` asks for
+/// every changing action regardless of the claim and `open` asks nothing —
+/// in both, the claim still lands in the durable audit row, which is what
+/// the text says instead of claiming a requirement the gate does not have.
+fn risk_expectation_str(level: ComputerPermissionLevel) -> &'static str {
+    match level {
+        ComputerPermissionLevel::Automatic => {
+            "risk=required: automatic mode requires every computer action to carry `risk` (\"low\" for a routine, harmless step, \"high\" for an irreversible or hard consequence); a call with no claim asks, and the hard class (send/delete/pay/share/publish/identity) always asks"
+        }
+        ComputerPermissionLevel::AskAll => {
+            "risk=optional: ask_all mode asks for every changing action regardless of the claim; `risk` only labels the audit row"
+        }
+        ComputerPermissionLevel::Open => {
+            "risk=ignored: open mode asks nothing, hard classes included; `risk` only labels the audit row"
+        }
+    }
 }
 
 /// Registration state of this bot's `computer-` driver server, as far as
@@ -221,8 +250,8 @@ mod tests {
             ))
             .as_deref(),
             Some(
-                "<system-update type=\"computer\">mode=browser permission=open \
-                 profile=isolated captcha=try</system-update>"
+                "<system-update type=\"computer\">mode=browser permission=open profile=isolated captcha=try \
+                 risk=ignored: open mode asks nothing, hard classes included; `risk` only labels the audit row</system-update>"
             )
         );
     }
@@ -238,8 +267,8 @@ mod tests {
             ))
             .as_deref(),
             Some(
-                "<system-update type=\"computer\">mode=computer permission=ask_all \
-                 profile=real captcha=handback</system-update>"
+                "<system-update type=\"computer\">mode=computer permission=ask_all profile=real captcha=handback \
+                 risk=optional: ask_all mode asks for every changing action regardless of the claim; `risk` only labels the audit row</system-update>"
             )
         );
     }
@@ -255,10 +284,47 @@ mod tests {
             ))
             .as_deref(),
             Some(
-                "<system-update type=\"computer\">mode=vm permission=ask_all \
-                 profile=isolated captcha=never</system-update>"
+                "<system-update type=\"computer\">mode=vm permission=ask_all profile=isolated captcha=never \
+                 risk=optional: ask_all mode asks for every changing action regardless of the claim; `risk` only labels the audit row</system-update>"
             )
         );
+    }
+
+    #[test]
+    fn automatic_mode_block_states_the_risk_requirement() {
+        // The claim is only decisive in Otomatik, so the block must say (a)
+        // what the two values mean and (b) that a missing claim asks — the
+        // exact facts the action tool schemas advertise.
+        let block = build_computer_status_update(&cfg(
+            ComputerMode::Computer,
+            ComputerPermissionLevel::Automatic,
+            BrowserProfileKind::Isolated,
+            CaptchaPolicy::Try,
+        ))
+        .expect("automatic mode produces a block");
+        assert_eq!(
+            block,
+            "<system-update type=\"computer\">mode=computer permission=automatic profile=isolated captcha=try \
+             risk=required: automatic mode requires every computer action to carry `risk` (\"low\" for a routine, harmless step, \"high\" for an irreversible or hard consequence); a call with no claim asks, and the hard class (send/delete/pay/share/publish/identity) always asks</system-update>"
+        );
+        assert!(block.contains("a call with no claim asks"), "{block}");
+    }
+
+    #[test]
+    fn risk_expectation_is_mode_derived_not_a_fixed_sentence() {
+        // Only Otomatik decides by the claim; the other two modes must not
+        // inherit the "required" wording.
+        assert!(risk_expectation_str(ComputerPermissionLevel::Automatic).starts_with("risk=required"));
+        assert!(risk_expectation_str(ComputerPermissionLevel::AskAll).starts_with("risk=optional"));
+        assert!(risk_expectation_str(ComputerPermissionLevel::Open).starts_with("risk=ignored"));
+        // The audit-row sentence is honest in both non-deciding modes: the
+        // gate records the claim there.
+        for level in [ComputerPermissionLevel::AskAll, ComputerPermissionLevel::Open] {
+            assert!(
+                risk_expectation_str(level).contains("audit row"),
+                "{level:?}"
+            );
+        }
     }
 
     #[test]
@@ -273,7 +339,7 @@ mod tests {
                     BrowserProfileKind::Real,
                     CaptchaPolicy::Never,
                 ),
-                "<system-update type=\"computer\">mode=browser permission=ask_all profile=real captcha=never</system-update>",
+                "<system-update type=\"computer\">mode=browser permission=ask_all profile=real captcha=never risk=optional: ask_all mode asks for every changing action regardless of the claim; `risk` only labels the audit row</system-update>",
             ),
             (
                 cfg(
@@ -282,7 +348,7 @@ mod tests {
                     BrowserProfileKind::Isolated,
                     CaptchaPolicy::Try,
                 ),
-                "<system-update type=\"computer\">mode=computer permission=automatic profile=isolated captcha=try</system-update>",
+                "<system-update type=\"computer\">mode=computer permission=automatic profile=isolated captcha=try risk=required: automatic mode requires every computer action to carry `risk` (\"low\" for a routine, harmless step, \"high\" for an irreversible or hard consequence); a call with no claim asks, and the hard class (send/delete/pay/share/publish/identity) always asks</system-update>",
             ),
             (
                 cfg(
@@ -291,7 +357,7 @@ mod tests {
                     BrowserProfileKind::Real,
                     CaptchaPolicy::Handback,
                 ),
-                "<system-update type=\"computer\">mode=vm permission=open profile=real captcha=handback</system-update>",
+                "<system-update type=\"computer\">mode=vm permission=open profile=real captcha=handback risk=ignored: open mode asks nothing, hard classes included; `risk` only labels the audit row</system-update>",
             ),
         ];
         for (config, expected) in cases {

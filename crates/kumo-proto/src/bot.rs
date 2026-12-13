@@ -528,8 +528,19 @@ pub enum ComputerMode {
 /// Legacy wire values stay readable and fold into the mode they behaved as:
 /// `rahat` → [`Self::Open`] (the never-asking level), `sor` and `siki` →
 /// [`Self::AskAll`] (they shared one asking branch). New writes should use
-/// the three mode names; the aliases exist so rows written before the modes
-/// keep their behaviour without a data migration.
+/// the three mode names.
+///
+/// The fold picks the mode correctly, but it is **not** claimed to be
+/// behaviour-identical, and the one difference is deliberate: a stored
+/// `sor`/`siki` row now passes read-only computer calls without a prompt
+/// (the read exemption of [`Self::AskAll`] — the `// Reading.` partition of
+/// [`crate::COMPUTER_TOOL_ALLOWLIST`] plus the synthetic reads), where the
+/// asking branch those rows were written against had no read exemption and
+/// prompted for every call. No data migration rewrites those rows: the
+/// exemption is the intended rule for the mode, and the alias only chooses
+/// the mode, never the prompt rules inside it. A reader comparing an old
+/// `sor` audit trail with a new one must therefore expect read rows where the
+/// old trail shows prompts — no mode asks for a read today.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS, Default)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
@@ -541,6 +552,17 @@ pub enum ComputerPermissionLevel {
     /// the hard-class baseline still asks regardless of that claim.
     Automatic,
     /// Açık: never asks, always audits.
+    ///
+    /// The sert sınıf (send / delete / pay / share / publish / identity, and
+    /// the `shell` class) does **not** ask here either: this mode is the user
+    /// saying "do not interrupt me", so content injected into a page or a
+    /// window can drive those actions too — a send, a delete or a payment
+    /// included. The mitigation is the record, not the prompt: every decision
+    /// (with its reason, the model's `risk` claim and the class) is written to
+    /// the durable computer-action audit row, so "Açık did it" stays provable
+    /// afterwards. The default level being Açık is a deliberate user decision
+    /// (see [`ComputerConfig`]); a bot that wants the prompts picks
+    /// [`Self::AskAll`] or [`Self::Automatic`].
     #[default]
     #[serde(alias = "rahat")]
     Open,

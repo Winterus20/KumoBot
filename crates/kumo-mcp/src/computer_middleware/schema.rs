@@ -1,7 +1,7 @@
 //! Tool schema augmentation and synthetic `batch_actions` descriptor for
 //! `computer-` (`cua-driver`) MCP servers.
 
-use kumo_proto::McpToolInfo;
+use kumo_proto::{McpToolInfo, COMPUTER_TOOL_ALLOWLIST};
 use serde_json::{json, Value};
 
 use super::{
@@ -15,6 +15,44 @@ use super::{
 /// (single action tools and batch steps share the wording).
 const CAPTION_PARAM_DESCRIPTION: &str =
     "short label shown next to the agent cursor while this step runs";
+
+/// The `// Reading.` prefix length of [`COMPUTER_TOOL_ALLOWLIST`] (proto
+/// `mcp.rs`), the same boundary `kumo-mcp::proxy` and the agent policy gate
+/// index with. The augmentation must not advertise the approval claim on a
+/// read: reads are exempt from the gate, so a `risk` field there would ask
+/// the model for a decision nothing consumes.
+///
+/// The boundary is pinned by `risk_claim_boundary_matches_the_proto_allowlist`
+/// below, so a reordered proto list fails loudly instead of silently widening
+/// or narrowing the advertised set.
+const COMPUTER_READING_SECTION_LEN: usize = 17;
+
+/// Whether `tool_name` is a `computer-` driver tool from the `// Actions.`
+/// partition of [`COMPUTER_TOOL_ALLOWLIST`] — a tool that mutates the desktop
+/// and therefore carries the KumoBot approval claim.
+///
+/// Exact whole-name match: this runs on the driver's own advertised names,
+/// the same matching rule [`BATCH_ALLOWED_TOOLS`] and [`CAPTION_ACTION_TOOLS`]
+/// use. Synthetics are not in the proto driver partition, so `batch_actions`
+/// advertises its claim in its own schema instead.
+fn is_driver_action_tool(tool_name: &str) -> bool {
+    COMPUTER_TOOL_ALLOWLIST
+        .iter()
+        .skip(COMPUTER_READING_SECTION_LEN)
+        .any(|action| *action == tool_name)
+}
+
+/// Schema description for the KumoBot-only `risk` approval claim.
+///
+/// This is the only place the model can learn what the gate expects, so the
+/// wording states all three facts the gate acts on: the claim is required in
+/// the automatic mode, a `low` claim never overrides the hard class, and a
+/// missing claim is an approval request rather than an implicit pass. The
+/// argument itself is stripped before the driver is called
+/// (`kumo-agent::computer_gate::driver_dispatch_args`), which the text says
+/// outright so the model does not expect the driver to read it.
+const RISK_PARAM_DESCRIPTION: &str =
+    "KumoBot approval claim (stripped before the driver call, so only KumoBot reads it): required in the automatic (Otomatik) approval mode — declare \"high\" when this action can have an irreversible or hard consequence (money, deletion, publishing, sending, sharing, signing in/out, changing the bot's own identity), \"low\" for a routine, harmless step. The hard class (send/delete/pay/share/publish/identity — gönder/sil/öde/paylaş/yayınla/kimlik) always asks in the asking modes whatever you declare, so a wrong \"low\" never widens that baseline. A call with no `risk` claim is treated as an approval request.";
 
 /// One-line default-path note appended to every tool `batch_actions` can
 /// wrap: multi-step work belongs in a batch, not in a call per step.
@@ -31,7 +69,9 @@ pub fn augment_computer_tool_schema(
     // Some driver schemas ship a bare `{"type": "object"}` with no
     // `properties` object; without this the KumoBot-only params below are
     // silently skipped and never advertised (the missing-`content_only`
-    // hole). Create the object for the tools that insert params.
+    // hole). Create the object for the tools that insert params, which
+    // includes every action tool (the bare ones there are exactly the tools
+    // that would otherwise lose the `risk` claim).
     if let (true, Some(obj)) = (
         matches!(
             tool_name,
@@ -45,7 +85,7 @@ pub fn augment_computer_tool_schema(
                 | "press_key"
                 | "hotkey"
                 | "set_value"
-        ),
+        ) || is_driver_action_tool(tool_name),
         input_schema.as_object_mut(),
     ) {
         let props = obj.entry("properties").or_insert_with(|| json!({}));
@@ -74,6 +114,20 @@ pub fn augment_computer_tool_schema(
                 json!({
                     "type": "string",
                     "description": CAPTION_PARAM_DESCRIPTION,
+                }),
+            );
+        }
+
+        // The approval claim the gate reads from this call's own arguments.
+        // Actions only: a read is exempt from the gate, so it advertises
+        // nothing extra.
+        if is_driver_action_tool(tool_name) {
+            props.insert(
+                "risk".to_string(),
+                json!({
+                    "type": "string",
+                    "enum": ["low", "high"],
+                    "description": RISK_PARAM_DESCRIPTION,
                 }),
             );
         }
@@ -233,7 +287,7 @@ pub fn augment_computer_tool_schema(
 pub fn synthetic_batch_actions_tool_json() -> Value {
     json!({
         "name": "batch_actions",
-        "description": "FIRST CHOICE for any task that needs two or more UI steps on the same window: execute a whole sequence (click, double_click, right_click, drag, scroll, type_text, press_key, hotkey, set_value, move_cursor, bring_to_front) in ONE tool call instead of one call per step. Every step enforces KumoBot's takeover, offscreen/chrome-overlap, and sensitive-form guards. Maximum 20 steps (25 total expanded actions with repeat). Pass `observe_after: true` to end the batch with a single fresh observation (`content_only` tree + revision) instead of a separate follow-up `get_window_state`: the batch's own read IS the post-state read (the dispatch gate skips its own post-read when the batch already observed), so a batch costs exactly ONE tree walk, not two.",
+        "description": "FIRST CHOICE for any task that needs two or more UI steps on the same window: execute a whole sequence (click, double_click, right_click, drag, scroll, type_text, press_key, hotkey, set_value, move_cursor, bring_to_front) in ONE tool call instead of one call per step. Every step enforces KumoBot's takeover, offscreen/chrome-overlap, and sensitive-form guards. Maximum 20 steps (25 total expanded actions with repeat). Pass `observe_after: true` to end the batch with a single fresh observation (`content_only` tree + revision) instead of a separate follow-up `get_window_state`: the batch's own read IS the post-state read (the dispatch gate skips its own post-read when the batch already observed), so a batch costs exactly ONE tree walk, not two. A batch is itself an action: declare its `risk` at the top level (required in the automatic approval mode, same rule as the single action tools).",
         "inputSchema": {
             "type": "object",
             "additionalProperties": false,
@@ -244,6 +298,7 @@ pub fn synthetic_batch_actions_tool_json() -> Value {
                 "session": { "type": "string", "description": "Optional session label passed through to steps." },
                 "delay_ms": { "type": "integer", "minimum": 0, "maximum": MAX_STEP_DELAY_MS, "default": DEFAULT_BATCH_STEP_DELAY_MS, "description": "Default pause in milliseconds between expanded steps (0-2000)." },
                 "stop_on_error": { "type": "boolean", "default": true, "description": "Stop immediately when a step fails (default true)." },
+                "risk": { "type": "string", "enum": ["low", "high"], "description": RISK_PARAM_DESCRIPTION },
                 "foreground_fallback": { "type": "boolean", "default": false, "description": "If a step fails with `background_unavailable`, retry that step with `delivery_mode: \"foreground\"`." },
                 "observe_after": { "type": "boolean", "default": false, "description": "If true, ends the batch with exactly ONE `get_window_state` (`content_only: true`; `include_screenshot` follows `observe_screenshot`) and returns the fresh revision and tree. This read is also the gate's post-state read, so the batch then costs one tree walk total; prefer it over a separate `get_window_state` after the batch." },
                 "observe_screenshot": { "type": "boolean", "default": false, "description": "If true and `observe_after` is true, the post-batch `get_window_state` also requests a screenshot (`include_screenshot: true`), pre-downscaled to the 1280x720 class (`max_width`/`max_height` override) so a following `zoom` can still use this read. Default false keeps the screenshot-free observe read." },
@@ -264,7 +319,7 @@ pub fn synthetic_batch_actions_tool_json() -> Value {
                             },
                             "args": {
                                 "type": "object",
-                                "description": "Arguments for that tool."
+                                "description": "Arguments for that tool. Declare the approval claim once, as the batch's top-level `risk` (`\"low\"`/`\"high\"`, the same rule as the single action tools): a `risk` key inside these args is tolerated for readability but is KumoBot's claim rather than a driver argument — it is stripped before the step reaches the driver, and the top-level claim is the one the approval gate reads."
                             },
                             "repeat": {
                                 "type": "integer",
@@ -332,6 +387,7 @@ pub fn synthetic_scroll_into_view_tool_json() -> Value {
             "required": ["element_token"],
             "properties": {
                 "element_token": { "type": "string", "description": "Element token from the last `get_window_state` read." },
+                "risk": { "type": "string", "enum": ["low", "high"], "description": RISK_PARAM_DESCRIPTION },
                 "max_scrolls": { "type": "integer", "minimum": 1, "maximum": 20, "default": 6, "description": "Maximum total scroll repetitions across re-read rounds (1-20, default 6)." },
                 "include_screenshot": { "type": "boolean", "default": true, "description": "Attach a screenshot to the final internal read (default true) so zoom keeps working; set false for text-only. When attached it is pre-downscaled to the 1280x720 class unless `max_width`/`max_height` say otherwise; the `capture_id`/`snapshot_id` in the header stay intact either way, so a following `zoom` still resolves." },
                 "max_width": { "type": "integer", "minimum": MIN_SCREENSHOT_LONG_EDGE, "maximum": MAX_SCREENSHOT_LONG_EDGE, "default": SCREENSHOT_WIDTH, "description": "Pre-downscale width bound of the final read's screenshot (default 1280). The driver applies the longer of width/height as its single long-edge bound." },
@@ -404,11 +460,87 @@ pub fn synthetic_list_screens_mcp_info(server_id: &str) -> McpToolInfo {
     synthetic_mcp_info(server_id, &synthetic_list_screens_tool_json())
 }
 
-/// Augment a full MCP `tools/list` JSON-RPC response for a `computer-` server.
+/// Whether `raw_tool` on a `browser-` (Playwright clone) server changes page
+/// or session state — the action side of the proto read partition.
+///
+/// The partition itself is [`kumo_proto::BROWSER_READ_TOOLS`] via
+/// [`kumo_proto::is_browser_read_tool`]: navigation, clicks, typing, form
+/// fills, key presses, uploads, dialog handling, tab/window actions and JS
+/// evaluation are actions; the snapshot/screenshot/find/console/network/wait
+/// family only observes. Reusing the proto predicate is what the approval
+/// gate itself asks, so the advertised claim set and the gated set cannot
+/// drift into two hand-kept name lists.
+fn is_browser_action_tool(raw_tool: &str) -> bool {
+    !kumo_proto::is_browser_read_tool(raw_tool)
+}
+
+/// Augment one `browser-` (Playwright clone) tool schema with the KumoBot
+/// approval claim, in place; returns the description to write back.
+///
+/// Why this exists: the gate (`kumo-agent::policy`) gates `browser-` tools
+/// too — a read is exempt, everything else asks or decides by the claim —
+/// but a Playwright schema has no way to state that claim, so in the
+/// automatic mode the model could not declare anything and every action
+/// would have had to fall back to a prompt (or, before the claim existed,
+/// pass silently). The claim is therefore advertised on exactly the action
+/// side of the proto read partition.
+///
+/// `risk` is inserted in the same shape the `computer-` driver tools use
+/// ([`RISK_PARAM_DESCRIPTION`]), including the `properties`-creation arm for
+/// a tool that ships a bare `{"type": "object"}`.
+pub fn augment_browser_tool_schema(
+    tool_name: &str,
+    description: Option<&str>,
+    input_schema: &mut Value,
+) -> Option<String> {
+    let mut updated_desc = description.map(str::to_string);
+    if !is_browser_action_tool(tool_name) {
+        return updated_desc;
+    }
+    if let Some(obj) = input_schema.as_object_mut() {
+        let props = obj.entry("properties").or_insert_with(|| json!({}));
+        if !props.is_object() {
+            *props = json!({});
+        }
+    }
+    if let Some(props) = input_schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+    {
+        props.insert(
+            "risk".to_string(),
+            json!({
+                "type": "string",
+                "enum": ["low", "high"],
+                "description": RISK_PARAM_DESCRIPTION,
+            }),
+        );
+    }
+    // The claim is invisible in a Playwright description, so the prose
+    // points at it once (idempotent: a re-augmentation must not stack it).
+    const BROWSER_RISK_NOTE: &str = "KUMOBOT ENHANCEMENTS: pass `risk` (\"low\" or \"high\") in this call — the automatic (Otomatik) approval mode requires it, a call with no claim asks, and the hard class always asks whatever you declare.";
+    let already = updated_desc
+        .as_deref()
+        .is_some_and(|d| d.contains("KUMOBOT ENHANCEMENTS: pass `risk`"));
+    if !already {
+        updated_desc = Some(match updated_desc {
+            Some(d) if !d.trim().is_empty() => format!("{d}\n\n{BROWSER_RISK_NOTE}"),
+            _ => BROWSER_RISK_NOTE.to_string(),
+        });
+    }
+    updated_desc
+}
+
+/// Augment a full MCP `tools/list` JSON-RPC response for a computer-surface
+/// server: the `computer-` driver gets the KumoBot parameters and the
+/// synthetic tools, a `browser-` (Playwright clone) server gets only the
+/// approval claim on its action tools (its own tool set is not ours to
+/// extend).
 pub fn augment_tools_list_response(response: &mut Value, server_id: &str) {
-    if !server_id.starts_with("computer-") {
+    if !kumo_proto::is_computer_surface_server(server_id) {
         return;
     }
+    let is_browser_surface = server_id.starts_with("browser-");
     let Some(tools) = response
         .get_mut("result")
         .and_then(|r| r.get_mut("tools"))
@@ -425,25 +557,29 @@ pub fn augment_tools_list_response(response: &mut Value, server_id: &str) {
         let Some(name) = tool.get("name").and_then(Value::as_str).map(str::to_string) else {
             continue;
         };
-        if name == "batch_actions" {
-            has_batch = true;
-            continue;
-        }
-        if name == "wait_for_change" {
-            has_wait = true;
-            continue;
-        }
-        if name == "scroll_into_view" {
-            has_scroll_into_view = true;
-            continue;
-        }
-        if name == "wait_for_window" {
-            has_wait_for_window = true;
-            continue;
-        }
-        if name == "list_screens" {
-            has_list_screens = true;
-            continue;
+        // Every synthetic below is a `computer-` driver addition; a
+        // `browser-` server never serves them.
+        if !is_browser_surface {
+            if name == "batch_actions" {
+                has_batch = true;
+                continue;
+            }
+            if name == "wait_for_change" {
+                has_wait = true;
+                continue;
+            }
+            if name == "scroll_into_view" {
+                has_scroll_into_view = true;
+                continue;
+            }
+            if name == "wait_for_window" {
+                has_wait_for_window = true;
+                continue;
+            }
+            if name == "list_screens" {
+                has_list_screens = true;
+                continue;
+            }
         }
         let existing_desc = tool
             .get("description")
@@ -459,7 +595,11 @@ pub fn augment_tools_list_response(response: &mut Value, server_id: &str) {
             .cloned()
             .or_else(|| tool.get("input_schema").cloned())
             .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
-        let new_desc = augment_computer_tool_schema(&name, existing_desc.as_deref(), &mut schema);
+        let new_desc = if is_browser_surface {
+            augment_browser_tool_schema(&name, existing_desc.as_deref(), &mut schema)
+        } else {
+            augment_computer_tool_schema(&name, existing_desc.as_deref(), &mut schema)
+        };
         if let Some(obj) = tool.as_object_mut() {
             obj.insert("inputSchema".to_string(), schema.clone());
             if had_snake_schema {
@@ -469,6 +609,9 @@ pub fn augment_tools_list_response(response: &mut Value, server_id: &str) {
                 obj.insert("description".to_string(), Value::String(desc));
             }
         }
+    }
+    if is_browser_surface {
+        return;
     }
     if !has_batch {
         tools.push(synthetic_batch_actions_tool_json());
@@ -889,5 +1032,282 @@ mod tests {
                 "{tool} must not advertise `caption`"
             );
         }
+    }
+
+    #[test]
+    fn risk_claim_boundary_matches_the_proto_allowlist() {
+        // The claim set is derived from the proto `// Actions.` partition,
+        // not from a private copy of names. Pinning the two boundary
+        // neighbours makes a reordered proto list fail here instead of
+        // silently advertising `risk` on a read (or losing it on an
+        // action).
+        assert_eq!(COMPUTER_READING_SECTION_LEN, 17);
+        assert_eq!(
+            COMPUTER_TOOL_ALLOWLIST[COMPUTER_READING_SECTION_LEN - 1],
+            "clipboard_read"
+        );
+        assert_eq!(COMPUTER_TOOL_ALLOWLIST[COMPUTER_READING_SECTION_LEN], "click");
+        for read in &COMPUTER_TOOL_ALLOWLIST[..COMPUTER_READING_SECTION_LEN] {
+            assert!(!is_driver_action_tool(read), "{read} is a read");
+        }
+        for action in &COMPUTER_TOOL_ALLOWLIST[COMPUTER_READING_SECTION_LEN..] {
+            assert!(is_driver_action_tool(action), "{action} is an action");
+        }
+        // Synthetics are not in the driver partition: `batch_actions`
+        // declares its claim in its own schema, not through this predicate.
+        assert!(!is_driver_action_tool("batch_actions"));
+        assert!(!is_driver_action_tool("scroll_into_view"));
+    }
+
+    #[test]
+    fn action_tools_advertise_the_risk_claim_and_reads_do_not() {
+        // The approval claim is the heart of the gate and was invisible to
+        // the model: every `computer-` action must advertise it, including
+        // on a bare `{"type": "object"}` driver schema (the arm that creates
+        // `properties`).
+        for action in &COMPUTER_TOOL_ALLOWLIST[COMPUTER_READING_SECTION_LEN..] {
+            let mut schema = json!({ "type": "object" });
+            augment_computer_tool_schema(action, Some("Act"), &mut schema);
+            let prop = &schema["properties"]["risk"];
+            assert_eq!(prop["type"], "string", "{action} must advertise `risk`");
+            assert_eq!(
+                prop["enum"],
+                json!(["low", "high"]),
+                "{action}: the claim is exactly low|high"
+            );
+            assert_eq!(
+                prop["description"].as_str(),
+                Some(RISK_PARAM_DESCRIPTION),
+                "{action}: one wording, no per-tool drift"
+            );
+        }
+
+        // Reads are exempt from the gate, so they must not advertise a
+        // claim nothing consumes — not even on the tools whose schema is
+        // otherwise augmented.
+        for read in &COMPUTER_TOOL_ALLOWLIST[..COMPUTER_READING_SECTION_LEN] {
+            let mut schema = json!({ "type": "object" });
+            augment_computer_tool_schema(read, Some("Read"), &mut schema);
+            assert!(
+                schema
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .is_none_or(|props| !props.contains_key("risk")),
+                "{read} is a read and must not advertise `risk`: {schema}"
+            );
+        }
+        let mut synthetic_read = json!({ "type": "object", "properties": {} });
+        augment_computer_tool_schema("wait_for_change", Some("Wait"), &mut synthetic_read);
+        assert!(
+            synthetic_read["properties"].get("risk").is_none(),
+            "synthetic reads are exempt too"
+        );
+
+        // `scroll_into_view` is an acting synthetic (it scrolls the desktop),
+        // so the gate treats it as an action and it must let the model
+        // declare the claim as well; the read synthetics above do not.
+        let scroll = synthetic_scroll_into_view_tool_json();
+        assert_eq!(
+            scroll["inputSchema"]["properties"]["risk"]["enum"],
+            json!(["low", "high"]),
+            "the acting synthetic advertises the claim"
+        );
+        assert_eq!(
+            scroll["inputSchema"]["properties"]["risk"]["description"].as_str(),
+            Some(RISK_PARAM_DESCRIPTION)
+        );
+    }
+
+    #[test]
+    fn risk_claim_description_states_the_gate_contract() {
+        // A model that cannot read the contract out of the description
+        // still declares nothing, which is the hole this field closes.
+        let desc = RISK_PARAM_DESCRIPTION;
+        assert!(
+            desc.contains("automatic") && desc.contains("Otomatik"),
+            "the mode the claim is required in must be named: {desc}"
+        );
+        assert!(
+            desc.contains("irreversible") && desc.contains("routine"),
+            "high/low must be stated in consequence terms: {desc}"
+        );
+        for class in ["send", "delete", "pay", "share", "publish", "identity"] {
+            assert!(
+                desc.contains(class),
+                "the hard class must be enumerable from the text: {class} missing in {desc}"
+            );
+        }
+        assert!(
+            desc.contains("whatever you declare"),
+            "a wrong `low` must not be advertised as widening the baseline: {desc}"
+        );
+        assert!(
+            desc.contains("no `risk` claim is treated as an approval request"),
+            "missing must read as asking, not as a pass: {desc}"
+        );
+        assert!(
+            desc.contains("stripped before the driver call"),
+            "the model must not expect the driver to read the claim: {desc}"
+        );
+    }
+
+    #[test]
+    fn batch_actions_schema_advertises_the_risk_claim_top_level_and_per_step() {
+        let def = synthetic_batch_actions_tool_json();
+        let props = &def["inputSchema"]["properties"];
+        assert_eq!(props["risk"]["type"], "string");
+        assert_eq!(props["risk"]["enum"], json!(["low", "high"]));
+        assert_eq!(
+            props["risk"]["description"].as_str(),
+            Some(RISK_PARAM_DESCRIPTION),
+            "the batch reuses the single-action wording"
+        );
+        // Every batch step is an action too: the step's own args carry the
+        // same claim shape, and the step-args description points at it.
+        let step_args = &props["steps"]["items"]["properties"]["args"];
+        assert_eq!(step_args["type"], "object");
+        assert!(
+            step_args["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("risk") && d.contains("top-level")),
+            "step args must document the per-step claim: {step_args}"
+        );
+        assert!(
+            def["description"]
+                .as_str()
+                .is_some_and(|d| d.contains("risk") && d.contains("automatic")),
+            "the batch description must name the claim too: {}",
+            def["description"]
+        );
+        // The top-level claim rides no structural `required` list: in
+        // `ask_all` every changing action asks anyway and `open` asks
+        // nothing, so the mode rule lives in the description instead of
+        // breaking those two modes' calls.
+        assert_eq!(def["inputSchema"]["required"], json!(["steps"]));
+    }
+
+    #[test]
+    fn browser_servers_advertise_the_risk_claim_on_actions_only() {
+        // The gate covers `browser-` (Playwright clone) tools too, so the
+        // claim must be visible there as well — on the action side of the
+        // proto read partition only.
+        let mut resp = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": { "tools": [
+                // Actions: page/session state changes.
+                { "name": "browser_click", "description": "Click", "inputSchema": { "type": "object" } },
+                { "name": "browser_type", "description": "Type", "inputSchema": { "type": "object", "properties": { "text": { "type": "string" } } } },
+                { "name": "browser_fill_form", "description": "Fill", "inputSchema": { "type": "object" } },
+                { "name": "browser_navigate", "description": "Go", "inputSchema": { "type": "object" } },
+                { "name": "browser_press_key", "description": "Key", "inputSchema": { "type": "object" } },
+                { "name": "browser_handle_dialog", "description": "Dialog", "inputSchema": { "type": "object" } },
+                // Reads: every name in the proto partition, never claimed.
+                { "name": "browser_snapshot", "description": "Snap", "inputSchema": { "type": "object" } },
+                { "name": "browser_take_screenshot", "description": "Shot", "inputSchema": { "type": "object" } },
+                { "name": "browser_find", "description": "Find", "inputSchema": { "type": "object" } },
+                { "name": "browser_console_messages", "description": "Console", "inputSchema": { "type": "object" } },
+                { "name": "browser_network_requests", "description": "Net", "inputSchema": { "type": "object" } },
+                { "name": "browser_wait_for", "description": "Wait", "inputSchema": { "type": "object" } }
+            ] }
+        });
+        augment_tools_list_response(&mut resp, "browser-ccddeeff");
+        let tools = resp["result"]["tools"].as_array().unwrap();
+        assert_eq!(
+            tools.len(),
+            12,
+            "a browser- server gains no synthetic computer tools"
+        );
+        for tool in tools {
+            let name = tool["name"].as_str().unwrap();
+            if kumo_proto::is_browser_read_tool(name) {
+                assert!(
+                    tool["inputSchema"]["properties"].get("risk").is_none(),
+                    "{name} is a browser read and must not advertise `risk`: {tool}"
+                );
+                continue;
+            }
+            let prop = &tool["inputSchema"]["properties"]["risk"];
+            assert_eq!(prop["type"], "string", "{name} must advertise `risk`");
+            assert_eq!(prop["enum"], json!(["low", "high"]), "{name}");
+            assert_eq!(
+                prop["description"].as_str(),
+                Some(RISK_PARAM_DESCRIPTION),
+                "{name}: the same wording as the driver tools"
+            );
+            assert!(
+                tool["description"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("KUMOBOT ENHANCEMENTS: pass `risk`")),
+                "{name}: the description must point at the claim: {tool}"
+            );
+        }
+        // A bare `{"type": "object"}` schema gains the properties object;
+        // a driver property that already exists is untouched.
+        assert_eq!(
+            tools[0]["inputSchema"]["properties"]["risk"]["enum"],
+            json!(["low", "high"]),
+            "the properties-creation arm runs for browser actions too"
+        );
+        assert_eq!(tools[1]["inputSchema"]["properties"]["text"]["type"], "string");
+        assert_eq!(tools[1]["inputSchema"]["properties"]["risk"]["type"], "string");
+        // No synthetic tool is appended, and no `computer-` key is invented
+        // on a Playwright schema (auto_scroll/content_only are driver-only).
+        for tool in resp["result"]["tools"].as_array().unwrap() {
+            for driver_key in ["content_only", "max_elements", "auto_scroll", "repeat"] {
+                assert!(
+                    tool["inputSchema"]["properties"].get(driver_key).is_none(),
+                    "{} must not gain the driver-only `{driver_key}`",
+                    tool["name"]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn browser_action_partition_reuses_the_proto_read_rule() {
+        // One source: the proto read partition. No second name list here.
+        for read in kumo_proto::BROWSER_READ_TOOLS {
+            assert!(!is_browser_action_tool(read), "{read} is a browser read");
+            let mut schema = json!({ "type": "object" });
+            augment_browser_tool_schema(read, Some("Read"), &mut schema);
+            assert!(
+                schema
+                    .get("properties")
+                    .and_then(Value::as_object)
+                    .is_none_or(|props| !props.contains_key("risk")),
+                "{read}: a read advertises no claim, and no `properties` is created"
+            );
+        }
+        for action in [
+            "browser_click",
+            "browser_type",
+            "browser_fill_form",
+            "browser_navigate",
+            "browser_press_key",
+            "browser_handle_dialog",
+            "browser_evaluate",
+            "browser_drag",
+            "browser_file_upload",
+            "browser_tab_close",
+        ] {
+            assert!(is_browser_action_tool(action), "{action} is an action");
+        }
+        // The proto matcher folds camelCase, and the claim rule reuses it:
+        // `browserSnapshot` is still the read, `browserClick` still the action.
+        assert!(!is_browser_action_tool("browserSnapshot"));
+        assert!(is_browser_action_tool("browserClick"));
+
+        // The prose note is added once: re-augmentation must not stack it.
+        let mut schema = json!({ "type": "object" });
+        let desc =
+            augment_browser_tool_schema("browser_click", Some("Click"), &mut schema)
+                .unwrap_or_default();
+        assert_eq!(desc.matches("KUMOBOT ENHANCEMENTS").count(), 1, "{desc}");
+        let mut again = json!({ "type": "object" });
+        let twice =
+            augment_browser_tool_schema("browser_click", Some(desc.as_str()), &mut again)
+                .unwrap_or_default();
+        assert_eq!(twice.matches("KUMOBOT ENHANCEMENTS").count(), 1, "{twice}");
     }
 }

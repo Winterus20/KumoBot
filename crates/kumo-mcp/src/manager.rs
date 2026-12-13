@@ -23,10 +23,10 @@ use kumo_provider::{ChatToolDef, ExternalToolProvider};
 
 use super::client::{call_output_from_result, McpClient};
 use super::computer_middleware::{
-    augment_computer_tool_schema, execute_computer_tool, synthetic_batch_actions_mcp_info,
-    synthetic_list_screens_mcp_info, synthetic_scroll_into_view_mcp_info,
-    synthetic_wait_for_change_mcp_info, synthetic_wait_for_window_mcp_info,
-    ComputerMiddlewareState, RawDriverInvoker,
+    augment_browser_tool_schema, augment_computer_tool_schema, execute_computer_tool,
+    synthetic_batch_actions_mcp_info, synthetic_list_screens_mcp_info,
+    synthetic_scroll_into_view_mcp_info, synthetic_wait_for_change_mcp_info,
+    synthetic_wait_for_window_mcp_info, ComputerMiddlewareState, RawDriverInvoker,
 };
 use super::{McpError, McpResult};
 
@@ -429,18 +429,33 @@ impl McpManager {
             if server.status != McpServerStatus::Connected {
                 continue;
             }
+            // Every computer-surface server is augmented, not only the
+            // `computer-` driver: a `browser-` (Playwright clone) action is
+            // gated by the same approval modes, so the native turn path has
+            // to advertise the same `risk` claim the relay does — otherwise
+            // the model using this path could never learn the argument.
+            let is_computer_surface = is_computer_surface_server(server_id);
             let is_computer_driver = server_id.starts_with("computer-");
             for tool in &server.tools {
                 let fqn = format_mcp_tool_name(server_id, &tool.name);
                 let mut input_schema = tool.input_schema.clone();
-                let desc_opt = if is_computer_driver {
+                let desc_opt = if !is_computer_surface {
+                    tool.description.clone()
+                } else if is_computer_driver {
                     augment_computer_tool_schema(
                         &tool.name,
                         tool.description.as_deref(),
                         &mut input_schema,
                     )
                 } else {
-                    tool.description.clone()
+                    // A `browser-` surface gets the approval claim only:
+                    // its tool set is Playwright's, not KumoBot's, so no
+                    // driver-only parameter and no synthetic tool is added.
+                    augment_browser_tool_schema(
+                        &tool.name,
+                        tool.description.as_deref(),
+                        &mut input_schema,
+                    )
                 };
                 let description = match desc_opt {
                     Some(desc) if !desc.trim().is_empty() => {
@@ -1293,6 +1308,34 @@ rl.on("line", (line) => {
         }
     }
 
+    /// `browser-` (Playwright clone) stub: bare `{"type": "object"}` schemas
+    /// for two actions and two reads from the proto read partition, so the
+    /// native surface's own claim advertisement is what the test measures.
+    const BROWSER_TOOLS_MOCK_JS: &str = r#"
+const readline = require("readline");
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on("line", (line) => {
+  if (!line.trim()) return;
+  let msg;
+  try { msg = JSON.parse(line); } catch { return; }
+  const reply = (id, result) =>
+    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id, result }) + "\n");
+  if (msg.method === "initialize") {
+    reply(msg.id, { protocolVersion: "2024-11-05", capabilities: { tools: {} },
+      serverInfo: { name: "browser-mock", version: "0.1.0" } });
+  } else if (msg.method === "tools/list") {
+    reply(msg.id, { tools: [
+      { name: "browser_click", description: "Click", inputSchema: { type: "object" } },
+      { name: "browser_navigate", description: "Go", inputSchema: { type: "object" } },
+      { name: "browser_snapshot", description: "Snap", inputSchema: { type: "object" } },
+      { name: "browser_find", description: "Find", inputSchema: { type: "object" } },
+    ] });
+  } else if (msg.method === "tools/call") {
+    reply(msg.id, { content: [{ type: "text", text: "ok" }], isError: false });
+  }
+});
+"#;
+
     #[tokio::test]
     async fn image_blocks_are_kept_but_not_for_the_model() {
         let manager = McpManager::with_timeout(std::time::Duration::from_secs(5));
@@ -1521,6 +1564,120 @@ rl.on("line", (line) => {
         );
         assert!(desc.contains("max_elements"), "{desc}");
         assert!(desc.contains("compact"), "{desc}");
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn native_tools_list_advertises_the_browser_risk_claim() {
+        // Same native surface (`McpManager::list_tool_defs` → bot tool
+        // collector), but on a `browser-` (Playwright clone) server: the
+        // approval gate gates those tools too, so the claim must be
+        // advertised here as well. Actions get it, the proto read partition
+        // does not, and no driver-only parameter is invented.
+        let manager = McpManager::with_timeout(std::time::Duration::from_secs(5));
+        manager
+            .add_or_update_server(node_mock_with("browser-ccddeeff", BROWSER_TOOLS_MOCK_JS))
+            .await;
+
+        let defs = manager.list_tool_defs().await;
+        // Four advertised Playwright tools and no synthetic `computer-` tool.
+        assert_eq!(defs.len(), 4, "{:?}", defs.iter().map(|d| &d.name).collect::<Vec<_>>());
+        for action in ["browser_click", "browser_navigate"] {
+            let fqn = format_mcp_tool_name("browser-ccddeeff", action);
+            let def = defs
+                .iter()
+                .find(|def| def.name == fqn)
+                .unwrap_or_else(|| panic!("{fqn} must be advertised"));
+            let prop = &def.input_schema["properties"]["risk"];
+            assert_eq!(prop["type"], "string", "{action}: {prop}");
+            assert_eq!(prop["enum"], serde_json::json!(["low", "high"]), "{action}");
+            assert!(
+                prop["description"]
+                    .as_str()
+                    .is_some_and(|d| d.contains("no `risk` claim is treated as an approval request")),
+                "{action}: the claim must state that a missing claim asks: {prop}"
+            );
+            assert!(
+                def.description.contains("KUMOBOT ENHANCEMENTS: pass `risk`"),
+                "{action}: {def:?}"
+            );
+            // The claim is the only KumoBot addition here.
+            for driver_key in ["content_only", "max_elements", "auto_scroll"] {
+                assert!(
+                    def.input_schema["properties"].get(driver_key).is_none(),
+                    "{action} must not gain the driver-only `{driver_key}`"
+                );
+            }
+        }
+        for read in ["browser_snapshot", "browser_find"] {
+            let fqn = format_mcp_tool_name("browser-ccddeeff", read);
+            let def = defs
+                .iter()
+                .find(|def| def.name == fqn)
+                .unwrap_or_else(|| panic!("{fqn} must be advertised"));
+            assert!(
+                def.input_schema["properties"].get("risk").is_none(),
+                "{read} is a browser read and must not advertise `risk`: {def:?}"
+            );
+            assert!(
+                !def.description.contains("KUMOBOT ENHANCEMENTS"),
+                "{read}: a read carries no claim note: {def:?}"
+            );
+        }
+        manager.shutdown_all().await;
+    }
+
+    #[tokio::test]
+    async fn computer_driver_claim_and_driver_params_survive_the_wider_gate() {
+        // Regression for the widened gate: a `computer-` server keeps its
+        // driver parameters AND now advertises the claim on its action tool
+        // (the read `get_window_state` takes none).
+        let manager = McpManager::with_timeout(std::time::Duration::from_secs(5));
+        manager
+            .add_or_update_server(node_mock_with("computer-eeff0011", GWS_MOCK_JS))
+            .await;
+
+        let defs = manager.list_tool_defs().await;
+        let click_fqn = format_mcp_tool_name("computer-eeff0011", "click");
+        let click = defs
+            .iter()
+            .find(|def| def.name == click_fqn)
+            .unwrap_or_else(|| panic!("{click_fqn} must be advertised"));
+        assert_eq!(
+            click.input_schema["properties"]["risk"]["enum"],
+            serde_json::json!(["low", "high"]),
+            "the driver action keeps its claim: {click:?}"
+        );
+        assert_eq!(
+            click.input_schema["properties"]["auto_scroll"]["type"],
+            "boolean",
+            "the widened gate must not lose the driver params: {click:?}"
+        );
+
+        let gws_fqn = format_mcp_tool_name("computer-eeff0011", "get_window_state");
+        let gws = defs
+            .iter()
+            .find(|def| def.name == gws_fqn)
+            .unwrap_or_else(|| panic!("{gws_fqn} must be advertised"));
+        assert_eq!(gws.input_schema["properties"]["content_only"]["type"], "boolean");
+        assert!(
+            gws.input_schema["properties"].get("risk").is_none(),
+            "a driver read must not advertise the claim: {gws:?}"
+        );
+        // The five synthetics still land on a `computer-` server only.
+        for synthetic in [
+            "batch_actions",
+            "wait_for_change",
+            "scroll_into_view",
+            "wait_for_window",
+            "list_screens",
+        ] {
+            let fqn = format_mcp_tool_name("computer-eeff0011", synthetic);
+            assert!(
+                defs.iter().any(|def| def.name == fqn),
+                "{synthetic} must stay advertised on a computer- server"
+            );
+        }
         manager.shutdown_all().await;
     }
 

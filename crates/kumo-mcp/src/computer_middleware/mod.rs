@@ -16,12 +16,12 @@ mod wait_scroll;
 pub mod win_focus;
 
 pub use schema::{
-    augment_computer_tool_schema, augment_tools_list_response, synthetic_batch_actions_mcp_info,
-    synthetic_batch_actions_tool_json, synthetic_list_screens_mcp_info,
-    synthetic_list_screens_tool_json, synthetic_scroll_into_view_mcp_info,
-    synthetic_scroll_into_view_tool_json, synthetic_wait_for_change_mcp_info,
-    synthetic_wait_for_change_tool_json, synthetic_wait_for_window_mcp_info,
-    synthetic_wait_for_window_tool_json,
+    augment_browser_tool_schema, augment_computer_tool_schema, augment_tools_list_response,
+    synthetic_batch_actions_mcp_info, synthetic_batch_actions_tool_json,
+    synthetic_list_screens_mcp_info, synthetic_list_screens_tool_json,
+    synthetic_scroll_into_view_mcp_info, synthetic_scroll_into_view_tool_json,
+    synthetic_wait_for_change_mcp_info, synthetic_wait_for_change_tool_json,
+    synthetic_wait_for_window_mcp_info, synthetic_wait_for_window_tool_json,
 };
 pub use visibility::{annotate_and_project_markdown, classify_web_element_visibility};
 

@@ -1085,9 +1085,16 @@ pub(super) async fn execute_batch_actions(
         }
         // A `caption` nested inside step args is never a driver argument:
         // strip it so it cannot leak on forward (the step-level field
-        // above is the only publishable one).
+        // above is the only publishable one). `risk` is the same kind of
+        // field: it is KumoBot's approval claim for the call, read by the
+        // gate from the caller's own arguments, and a driver with a strict
+        // input schema may reject the unknown key — so the forwarded step
+        // never carries it either. Only a step-level key is removed: a
+        // driver payload's own nested object keeps whatever `risk` it
+        // carries inside, because that object belongs to the driver.
         if let Some(obj) = step_args.as_object_mut() {
             obj.remove("caption");
+            obj.remove("risk");
         }
         parsed_steps.push(ParsedBatchStep {
             tool: tool.to_string(),
@@ -1488,6 +1495,46 @@ mod tests {
                 "{tool}: the driver must never see `caption`: {args}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn batch_step_risk_claim_is_stripped_before_the_driver_call() {
+        // `risk` is KumoBot's approval claim, read by the gate from the
+        // caller's own arguments; a step's copy must not reach the driver
+        // (a strict input schema may reject the unknown key). The top-level
+        // claim stays where the gate reads it: this executor never rewrites
+        // the caller's arguments.
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
+        let mut invoker = CaptionCapture::default();
+        let root = json!({
+            "delay_ms": 0,
+            "risk": "high",
+            "steps": [
+                { "tool": "click", "args": { "x": 1, "y": 2, "risk": "low" } },
+                { "tool": "scroll", "args": { "direction": "down" } }
+            ]
+        });
+        let res = execute_batch_actions(&mut state, &mut invoker, root.clone(), false)
+            .await
+            .unwrap();
+        assert_eq!(res["isError"], false, "{res}");
+        let calls = invoker.calls();
+        assert_eq!(calls.len(), 2);
+        for (tool, args) in &calls {
+            assert!(
+                args.get("risk").is_none(),
+                "{tool}: the driver must never see the step's `risk` claim: {args}"
+            );
+        }
+        assert_eq!(calls[0].1["x"], 1, "other step args are untouched");
+        assert_eq!(
+            calls[1].1["direction"], "down",
+            "the step without a claim keeps its own args"
+        );
+        // The caller's arguments — the copy the gate and the audit row read
+        // — are not mutated by the executor.
+        assert_eq!(root["risk"], "high");
+        assert_eq!(root["steps"][0]["args"]["risk"], "low");
     }
 
     #[tokio::test]
