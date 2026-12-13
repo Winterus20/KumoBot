@@ -1,4 +1,4 @@
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{DefaultHasher, Hasher};
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -380,7 +380,11 @@ impl ContentHasher {
     }
 
     fn update(&mut self, bytes: &[u8]) {
-        bytes.hash(&mut self.inner);
+        // `Hasher::write` is a byte stream, so feeding lines one at a time produces
+        // the same digest as one call over the concatenated bytes. Hashing a slice
+        // via `Hash` would add a per-call length prefix and make line-by-line and
+        // whole-file digests disagree.
+        self.inner.write(bytes);
     }
 
     fn finish(self) -> String {
