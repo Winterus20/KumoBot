@@ -231,7 +231,11 @@ async fn fs_read_multibyte_cut_never_emits_replacement_char() {
     // cut in the middle of a 3-byte character.
     let path = workspace.write("mb.txt", &"€".repeat(4000));
 
-    let raw = read_whole_file_capped(&path, 1000, 12_000).await.unwrap();
+    let (raw, hash) = read_whole_file_capped(&path, 1000, 12_000).await.unwrap();
+    assert!(
+        hash.is_none(),
+        "a budgeted read must not claim a whole-file digest"
+    );
     assert!(
         raw.contains("[truncated: kept 999 of 12000 bytes."),
         "got {raw:.80}"
