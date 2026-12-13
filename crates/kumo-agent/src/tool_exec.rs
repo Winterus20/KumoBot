@@ -184,11 +184,12 @@ impl AgentLoop {
                     .get("command")
                     .and_then(|v| v.as_str())
                     .unwrap_or("<unknown>");
+                // Sert-sınıf shell gate, mode-scoped: Açık runs without a
+                // prompt and writes the durable audit row, HerŞeyiSor and
+                // Otomatik keep asking (see `policy::require_shell_exec_approval`).
                 match self
-                    .require_tool_approval(
+                    .require_shell_exec_approval(
                         ctx,
-                        "shell_exec",
-                        ApprovalKind::ShellExec,
                         format!("Run shell command: {cmd_preview}"),
                         effective_args.clone(),
                     )
@@ -354,8 +355,8 @@ impl AgentLoop {
                     (denial, true)
                 } else {
                     // Pre-approval driver refusals, at this dispatch
-                    // surface and before any Sor/Siki prompt: a
-                    // computer-driver call in Browser/Off mode (§7) or
+                    // surface and before any HerŞeyiSor/Otomatik prompt:
+                    // a computer-driver call in Browser/Off mode (§7) or
                     // with unwired control (§4.2) is refused here, so
                     // the user is never prompted for a call that
                     // cannot run. Advertise parity is untouched — the
@@ -409,6 +410,20 @@ impl AgentLoop {
                                         // park). The unwired arm stays as
                                         // a fail-closed backstop (§4.2)
                                         // even though preflight ran first.
+                                        //
+                                        // The model's own `risk` claim is
+                                        // KumoBot's gate argument, not a
+                                        // driver argument: the gate above,
+                                        // the approval card and the audit
+                                        // row all read it from the original
+                                        // arguments, and the driver receives
+                                        // the stripped copy so a strict input
+                                        // schema cannot reject an unknown
+                                        // field.
+                                        let driver_args =
+                                            super::computer_gate::driver_dispatch_args(
+                                                &effective_args,
+                                            );
                                         match driver_control {
                                             None => (
                                                 super::computer_gate::CONTROL_UNWIRED_REFUSAL
@@ -445,7 +460,7 @@ impl AgentLoop {
                                                             &server_id,
                                                             &raw_tool,
                                                             other,
-                                                            effective_args.clone(),
+                                                            driver_args,
                                                             ctx.bot.computer.mode,
                                                             super::computer_gate::VisualPolicy {
                                                                 enabled: ctx

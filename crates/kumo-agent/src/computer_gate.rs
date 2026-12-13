@@ -640,6 +640,90 @@ fn is_form_write_tool(raw_tool: &str) -> bool {
     matches!(raw_tool, "type_text" | "set_value")
 }
 
+/// The click family of mutation tools: the class whose *element target* can
+/// itself name a sert-sınıf action (`Gönder`, `Sil`, `Delete`, `Pay`).
+///
+/// Typing into a field that happens to be labelled "Send" is not a send, so
+/// the form-write tools stay out of this family by construction; a click is
+/// the one mutation whose whole effect is "press this element".
+fn is_click_tool(raw_tool: &str) -> bool {
+    matches!(
+        raw_tool,
+        "click" | "double_click" | "right_click" | "browser_click"
+    )
+}
+
+/// Playwright argument carrying the target element's human-readable label
+/// (`browser_click` → `{ "element": "Send button", "ref": "s1e5" }`).
+const BROWSER_ELEMENT_LABEL_ARG: &str = "element";
+
+/// The name of the element a mutation click targets, or `None` when it cannot
+/// be resolved.
+///
+/// Two shapes cover the two surfaces:
+///
+/// - `computer-` drivers: the call carries an `element_token`, so the label
+///   comes from the last observation's element table through
+///   [`resolve_element_meta`]. That resolver already refuses stale or
+///   invalidated snapshots, so a name that cannot be proven current is not
+///   returned — a missing name is a missing signal, never a fabricated one.
+/// - `browser-` clones: Playwright's own `element` label describes the
+///   target the model is about to press.
+///
+/// The caller (the approval gate) uses this only to *escalate* a call into
+/// the sert-sınıf baseline; nothing here can widen an exemption.
+/// `control` is `None` when no `ComputerControl` is wired, which simply
+/// means no driver-side name can be proven.
+pub(crate) fn mutation_target_element_name(
+    server_id: &str,
+    raw_tool: &str,
+    args: &Value,
+    control: Option<&dyn ComputerControlPort>,
+    bot_id: &str,
+) -> Option<String> {
+    if !is_click_tool(raw_tool) {
+        return None;
+    }
+    if server_id.starts_with("browser-") {
+        return args
+            .get(BROWSER_ELEMENT_LABEL_ARG)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .map(str::to_string);
+    }
+    let token = args.get("element_token").and_then(Value::as_str)?;
+    let observation = control?.observation(bot_id)?;
+    resolve_element_meta(&observation, token)?
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+}
+
+/// Arguments for one `computer-` driver call: the model's own `risk` claim is
+/// removed before dispatch.
+///
+/// `risk` is a KumoBot gate argument
+/// ([`crate::policy::DECLARED_RISK_ARG`]), read by the approval gate from the
+/// call's original arguments. A cua-driver tool with a strict input schema may
+/// reject an unknown field (and then the model has to retry against a refusal
+/// it cannot understand), so the dispatch copy never carries it. Everything
+/// else is preserved byte-for-byte, and the original value stays untouched for
+/// the audit row and the approval card — both were already built from it.
+pub(crate) fn driver_dispatch_args(args: &Value) -> Value {
+    let Some(object) = args.as_object() else {
+        return args.clone();
+    };
+    if !object.contains_key(crate::policy::DECLARED_RISK_ARG) {
+        return args.clone();
+    }
+    let mut stripped = object.clone();
+    stripped.remove(crate::policy::DECLARED_RISK_ARG);
+    Value::Object(stripped)
+}
+
 /// The `(server_id, raw_tool)` pair of a `computer-` driver call, or
 /// `None` for every other tool (general MCP, `browser-` surface, builtin).
 pub(crate) fn computer_driver_call(tool_name: &str) -> Option<(String, String)> {
@@ -939,11 +1023,12 @@ fn resolve_element_meta<'a>(
 /// Pre-approval refusals for a computer-driver call: the §7 mode rule
 /// (the driver surface exists only in Bilgisayarım/Sanal Makine mode)
 /// and the §4.2 unwired-control refusal. `tool_exec` checks this at
-/// the dispatch surface BEFORE the Sor/Siki approval prompt, so the
-/// user is never prompted for a call that cannot run; this gate
-/// re-checks it (with `control_wired = true`, since it holds a live
-/// control) as defense in depth. Advertise parity is untouched: the
-/// surface/advertise verdicts in `mcp_surface` do not consult this.
+/// the dispatch surface BEFORE the three-mode approval gate (HerŞeyiSor /
+/// Otomatik / Açık) asks, so the user is never prompted for a call that
+/// cannot run; this gate re-checks it (with `control_wired = true`, since
+/// it holds a live control) as defense in depth. Advertise parity is
+/// untouched: the surface/advertise verdicts in `mcp_surface` do not
+/// consult this.
 pub(crate) fn computer_driver_preflight_denial(
     mode: ComputerMode,
     raw_tool: &str,
@@ -3147,6 +3232,156 @@ mod tests {
             ..password_meta
         };
         assert_eq!(classify_form_target(&plain_meta), Sensitivity::Normal);
+    }
+
+    #[test]
+    fn driver_dispatch_args_strips_only_the_risk_claim() {
+        // The model's own `risk` claim is KumoBot's gate argument: the driver
+        // copy must not carry it (a strict input schema may reject an
+        // unknown field), while everything else survives byte-for-byte and
+        // the caller's original value stays intact for the audit row/card.
+        let original = serde_json::json!({
+            "element_token": "s1:0",
+            "risk": "low",
+            "payload": { "risk": "nested" },
+        });
+        let dispatch = driver_dispatch_args(&original);
+        assert!(dispatch.get("risk").is_none(), "{dispatch}");
+        assert_eq!(
+            dispatch.get("element_token"),
+            Some(&serde_json::json!("s1:0"))
+        );
+        assert_eq!(
+            dispatch["payload"]["risk"],
+            serde_json::json!("nested"),
+            "a nested risk belongs to the driver's own payload"
+        );
+        assert_eq!(
+            original.get("risk"),
+            Some(&serde_json::json!("low")),
+            "the caller keeps the original arguments"
+        );
+
+        // No claim, or no object at all: the same value comes back unchanged.
+        for args in [
+            serde_json::json!({}),
+            serde_json::json!({ "element_token": "s1:0" }),
+            serde_json::json!(null),
+            serde_json::json!("not-an-object"),
+            serde_json::json!([1, 2, 3]),
+        ] {
+            assert_eq!(driver_dispatch_args(&args), args);
+        }
+        // The key is the gate's, whatever type the model put in it.
+        assert!(driver_dispatch_args(&serde_json::json!({ "risk": 0.5 }))
+            .get("risk")
+            .is_none());
+    }
+
+    #[test]
+    fn click_target_name_resolves_from_the_element_table_or_the_browser_label() {
+        let control = FakeControl::new();
+        control.seed(ObservationRecord {
+            pid: Some(42),
+            window_id: Some(1001),
+            ui_tree_revision: Some(7),
+            snapshot_id: Some("s1".to_string()),
+            elements: vec![
+                ElementMeta {
+                    element_token: "s1:0".into(),
+                    role: "Button".into(),
+                    name: Some("Gönder".into()),
+                    is_password: false,
+                    value: None,
+                },
+                ElementMeta {
+                    element_token: "s1:1".into(),
+                    role: "Button".into(),
+                    name: Some("   ".into()),
+                    is_password: false,
+                    value: None,
+                },
+            ],
+            ..ObservationRecord::default()
+        });
+
+        // A driver click resolves the label of the token it presses.
+        let click = serde_json::json!({ "element_token": "s1:0" });
+        let port: &dyn ComputerControlPort = &control;
+        assert_eq!(
+            mutation_target_element_name("computer-y", "click", &click, Some(port), BOT)
+                .as_deref(),
+            Some("Gönder")
+        );
+        // Only the click family: typing into or scrolling the same element
+        // is not a click, so its label proves no sert-sınıf class.
+        for tool in [
+            "type_text",
+            "set_value",
+            "scroll",
+            "invoke_menu",
+            "get_window_state",
+            "bring_to_front",
+        ] {
+            assert_eq!(
+                mutation_target_element_name("computer-y", tool, &click, Some(port), BOT),
+                None,
+                "{tool}"
+            );
+        }
+        // A blank label, an unknown token, or a token from another snapshot
+        // proves nothing (fail-closed: no name, no class).
+        for args in [
+            serde_json::json!({ "element_token": "s1:1" }),
+            serde_json::json!({ "element_token": "s2:0" }),
+            serde_json::json!({ "element_token": 7 }),
+            serde_json::json!({}),
+        ] {
+            assert_eq!(
+                mutation_target_element_name("computer-y", "click", &args, Some(port), BOT),
+                None,
+                "{args}"
+            );
+        }
+        // No wired control = no provable driver label.
+        assert_eq!(
+            mutation_target_element_name("computer-y", "click", &click, None, BOT),
+            None
+        );
+
+        // The browser surface's equivalent source is Playwright's own label.
+        assert_eq!(
+            mutation_target_element_name(
+                "browser-b1",
+                "browser_click",
+                &serde_json::json!({ "element": "Send message", "ref": "s1e5" }),
+                None,
+                BOT,
+            )
+            .as_deref(),
+            Some("Send message")
+        );
+        assert_eq!(
+            mutation_target_element_name(
+                "browser-b1",
+                "browser_click",
+                &serde_json::json!({ "element": "   " }),
+                None,
+                BOT,
+            ),
+            None
+        );
+        assert_eq!(
+            mutation_target_element_name(
+                "browser-b1",
+                "browser_navigate",
+                &serde_json::json!({ "element": "Send" }),
+                None,
+                BOT,
+            ),
+            None,
+            "navigation is not a click"
+        );
     }
 
     #[tokio::test]

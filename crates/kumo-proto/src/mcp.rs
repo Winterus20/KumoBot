@@ -379,6 +379,44 @@ pub const COMPUTER_SYNTHETIC_TOOLS: &[&str] = &[
 pub const COMPUTER_SYNTHETIC_READ_TOOLS: &[&str] =
     &["wait_for_change", "wait_for_window", "list_screens"];
 
+/// Playwright tools that only observe the browser: the read partition of a
+/// `browser-` server.
+///
+/// The computer-surface read split is normally derived from the
+/// `// Reading.` prefix of [`COMPUTER_TOOL_ALLOWLIST`], but that list is the
+/// cua-driver partition: a `browser-` server (the per-bot Playwright clone)
+/// is deliberately never squeezed through it, so it needs its own single
+/// source. Only tools that leave page and session state untouched belong
+/// here: navigation, clicks, typing, form fills, key presses, uploads,
+/// dialog handling, tab actions, resizing, media emulation and JS evaluation
+/// all stay on the asking side.
+///
+/// Matching is the normalized whole name (`forbidden_match_key`), the same
+/// rule as every other name list in this module (`browserSnapshot` folds to
+/// `browser_snapshot`), never a prefix or substring. This is a read
+/// exemption for the approval modes only: the forbidden-tool layer
+/// ([`computer_surface_forbidden_tool`]) already runs before it, so a
+/// code-exec name can never be listed here and still be refused.
+pub const BROWSER_READ_TOOLS: &[&str] = &[
+    "browser_snapshot",
+    "browser_take_screenshot",
+    "browser_find",
+    "browser_console_messages",
+    "browser_network_requests",
+    "browser_network_request",
+    "browser_wait_for",
+];
+
+/// Whether `raw_tool` names a read-only `browser-` tool (see
+/// [`BROWSER_READ_TOOLS`]). Attributed by name only; the caller decides on
+/// which server the name is being called.
+pub fn is_browser_read_tool(raw_tool: &str) -> bool {
+    let key = forbidden_match_key(raw_tool);
+    BROWSER_READ_TOOLS
+        .iter()
+        .any(|allowed| forbidden_match_key(allowed) == key)
+}
+
 /// Computer tools KumoBot **withholds from the model surface** while the driver
 /// still serves them (17 names: the operating/diagnostic pool of
 /// `brain/research/2026-12-13-computer-use-arac-optimizasyon.md` §5.2/§7).
@@ -1920,6 +1958,66 @@ mod tests {
         assert!(!is_computer_synthetic_read_tool("scroll_into_view"));
         assert!(!is_computer_synthetic_read_tool("batch_actions"));
         assert!(!is_computer_synthetic_read_tool("click"));
+    }
+
+    #[test]
+    fn browser_read_tools_are_observations_only() {
+        // The `browser-` read partition exists because the driver allowlist
+        // prefix cannot cover the Playwright clone; the two decisions must
+        // not drift, so both sides are pinned here.
+        for name in [
+            "browser_snapshot",
+            "browser_take_screenshot",
+            "browser_find",
+            "browser_console_messages",
+            "browser_network_requests",
+            "browser_network_request",
+            "browser_wait_for",
+        ] {
+            assert!(is_browser_read_tool(name), "{name} reads");
+            // Every read name is a real, callable Playwright tool: the
+            // forbidden layer must leave it alone, otherwise the read
+            // exemption would be dead policy data.
+            assert_eq!(computer_surface_forbidden_tool(name), None, "{name}");
+        }
+        // Driver spellings normalize like the rest of this module.
+        assert!(is_browser_read_tool("browserSnapshot"));
+        assert!(is_browser_read_tool("BROWSER_SNAPSHOT"));
+
+        // Everything that changes page or session state stays on the
+        // asking side, including look-alikes of a read name.
+        for name in [
+            "browser_click",
+            "browser_type",
+            "browser_navigate",
+            "browser_navigate_back",
+            "browser_fill_form",
+            "browser_press_key",
+            "browser_select_option",
+            "browser_drag",
+            "browser_hover",
+            "browser_drop",
+            "browser_file_upload",
+            "browser_handle_dialog",
+            "browser_tabs",
+            "browser_resize",
+            "browser_emulate_media",
+            "browser_close",
+            "browser_snapshot_action",
+            "snapshot",
+            "",
+        ] {
+            assert!(!is_browser_read_tool(name), "{name} is not a read");
+        }
+        // A read name never leaks into the driver partition: the list only
+        // describes `browser-` tools, and the 39-name allowlist is untouched.
+        assert_eq!(COMPUTER_TOOL_ALLOWLIST.len(), 39);
+        for name in BROWSER_READ_TOOLS {
+            assert!(
+                !COMPUTER_TOOL_ALLOWLIST.contains(name),
+                "{name} must not join the cua-driver allowlist"
+            );
+        }
     }
 
     #[test]
