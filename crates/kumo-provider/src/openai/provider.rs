@@ -190,6 +190,14 @@ impl ModelProvider for OpenAiCompatProvider {
 }
 
 /// Build the OpenAI-compatible `/chat/completions` JSON payload.
+///
+/// Prompt-cache breakpoints are deliberately not serialized. The rails this adapter serves
+/// (OpenAI, OpenRouter, TokenHarbor, Ollama, DeepSeek, Cline) cache prompt prefixes implicitly,
+/// and the explicit breakpoint fields (`prompt_cache_options` / `prompt_cache_breakpoint` on
+/// content parts, `prompt_cache_key` on the body) are newer-model / first-party-only additions:
+/// sending them unconditionally turns an unknown field into a 400 on strict proxies and drops
+/// caching on every rail. So `ChatMessage::cache_control` shapes message content only and never
+/// adds a field to this body.
 pub fn build_openai_request_body(req: &ProviderRequest, send_stream_options: bool) -> Value {
     let mut messages = Vec::new();
     if !req.system_prompt.is_empty() {

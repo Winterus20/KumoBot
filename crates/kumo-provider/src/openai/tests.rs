@@ -80,6 +80,47 @@ fn openai_tool_content_carries_image_url_data_uri() {
 }
 
 #[test]
+fn openai_compat_body_never_carries_a_cache_control_field() {
+    // Decision (not an oversight): this adapter serves rails that cache prompt
+    // prefixes implicitly (OpenAI, OpenRouter, TokenHarbor, Ollama, DeepSeek,
+    // Cline), and explicit breakpoint fields are newer-model/first-party only
+    // — an unknown field is a 400 on strict proxies. The cache hint must
+    // therefore shape content only and never reach this wire.
+    let mut req = request_with_tools();
+    req.messages = vec![
+        crate::ChatMessage {
+            cache_control: true,
+            ..crate::ChatMessage::user("read it")
+        },
+        crate::ChatMessage {
+            cache_control: true,
+            ..crate::ChatMessage::assistant(
+                "",
+                vec![kumo_proto::ToolCallDto {
+                    id: "call_1".into(),
+                    name: "fs_read".into(),
+                    arguments: json!({ "path": "a.txt" }),
+                }],
+            )
+        },
+        crate::ChatMessage {
+            cache_control: true,
+            ..crate::ChatMessage::tool_result("call_1", "contents")
+        },
+    ];
+
+    let body = build_openai_request_body(&req, true);
+    assert!(!body.to_string().contains("cache_control"), "body: {body}");
+    assert!(body.get("prompt_cache_key").is_none(), "body: {body}");
+    assert!(body.get("prompt_cache_options").is_none(), "body: {body}");
+    // The prefix still reaches the model unchanged, oldest first.
+    let msgs = body["messages"].as_array().unwrap();
+    assert_eq!(msgs[0]["role"], "system");
+    assert_eq!(msgs[1]["role"], "user");
+    assert_eq!(msgs[1]["content"], "read it");
+}
+
+#[test]
 fn tool_choice_none_serializes_to_none_on_the_openai_wire() {
     let mut req = request_with_tools();
     req.tool_choice = Some(ToolChoice::None);
