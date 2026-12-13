@@ -37,12 +37,12 @@ pub(crate) fn turn_completed_usage(turn: &TurnUsage) -> Option<TurnUsageDto> {
     })
 }
 
-/// Default number of consecutive failing tool results on one target before
-/// the non-progress breaker closes the turn.
+/// Default number of consecutive failing tool results before the
+/// non-progress breaker closes the turn.
 pub(crate) const DEFAULT_MAX_NON_PROGRESS_FAILURES: usize = 3;
-/// Environment override for the non-progress threshold, so a workspace can
-/// retune it without a proto or config-plumbing change. Read once per turn;
-/// an unparsable value falls back to the default.
+/// Environment fallback for the non-progress threshold, used only when
+/// `AgentConfig::max_non_progress_failures` is unset. Read once per turn; an
+/// unparsable value falls back to the default.
 pub(crate) const NON_PROGRESS_FAILURES_ENV: &str = "KUMO_MAX_NON_PROGRESS_FAILURES";
 
 /// Clamps the non-progress threshold into the range the loop can actually
@@ -55,26 +55,42 @@ pub(crate) fn effective_non_progress_threshold(
     requested.clamp(2, max_iterations.max(2))
 }
 
-/// The threshold requested by the environment, before clamping.
-pub(crate) fn requested_non_progress_threshold() -> usize {
+/// The threshold requested by the environment fallback, if any.
+pub(crate) fn env_non_progress_threshold() -> Option<usize> {
     std::env::var(NON_PROGRESS_FAILURES_ENV)
         .ok()
         .and_then(|value| value.trim().parse::<usize>().ok())
-        .unwrap_or(DEFAULT_MAX_NON_PROGRESS_FAILURES)
 }
 
-/// Counts consecutive **failing** tool results per (tool, target) pair.
+/// Resolves the effective threshold: `AgentConfig` wins, the environment is
+/// only the fallback, and the constant is the last resort. Pure so the
+/// precedence is testable without touching process-global state.
+pub(crate) fn resolve_non_progress_threshold(
+    config_value: Option<usize>,
+    env_value: Option<usize>,
+    max_iterations: usize,
+) -> usize {
+    let requested = config_value
+        .or(env_value)
+        .unwrap_or(DEFAULT_MAX_NON_PROGRESS_FAILURES);
+    effective_non_progress_threshold(requested, max_iterations)
+}
+
+/// Counts **consecutive failing** tool results across the turn.
 ///
 /// The identical-batch breaker above counts requests; this one counts
-/// outcomes, which is the signal a model stuck on one broken target emits:
+/// outcomes, which is the signal a model stuck on one broken action emits:
 /// the same edit rejected the same way, the same command exiting non-zero
-/// again. A success on the same target is progress and clears its count, so a
-/// retry loop that starts working is never broken; a successful call on one
-/// target never hides repeated failures on another.
+/// again. Any successful result — a successful edit, a listing that worked —
+/// is progress and resets the count, so a retry loop that starts working is
+/// never broken; consecutive failures are counted even across different
+/// targets, because three dead calls in a row with nothing working is the
+/// stuck state, not exploration.
 #[derive(Debug, Default)]
 pub(crate) struct NonProgressTracker {
     threshold: usize,
-    failures: HashMap<String, usize>,
+    consecutive_failures: usize,
+    last_key: Option<String>,
     tripped: Option<(String, usize)>,
 }
 
@@ -91,19 +107,26 @@ impl NonProgressTracker {
     /// interrupt: synthetic stubs for calls that never ran are not progress
     /// signals and must not be recorded here.
     pub(crate) fn record(&mut self, tc: &ToolCallDto, is_error: bool) {
-        let key = failure_key(tc);
         if !is_error {
-            self.failures.remove(&key);
+            self.consecutive_failures = 0;
+            self.last_key = None;
             return;
         }
-        let count = self.failures.entry(key.clone()).or_insert(0);
-        *count += 1;
-        if self.threshold > 0 && *count >= self.threshold && self.tripped.is_none() {
-            self.tripped = Some((key, *count));
+        let key = failure_key(tc);
+        self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+        self.last_key = Some(key);
+        if self.threshold > 0
+            && self.consecutive_failures >= self.threshold
+            && self.tripped.is_none()
+        {
+            if let Some(key) = self.last_key.clone() {
+                self.tripped = Some((key, self.consecutive_failures));
+            }
         }
     }
 
-    /// The trip, once: the target's key and how many failures it reached.
+    /// The trip, once: the last failing target's key and how many consecutive
+    /// failures it took.
     pub(crate) fn tripped(&self) -> Option<(&str, usize)> {
         self.tripped
             .as_ref()
@@ -140,6 +163,16 @@ fn clip_chars(text: &str, max: usize) -> String {
         return text.to_string();
     }
     text.chars().take(max).collect()
+}
+
+/// Whether this turn's close left persisted state worth verifying.
+///
+/// A completed turn claims work; a turn closed by a loop breaker persisted its
+/// failing tool results and may have left a half-done edit behind — both are
+/// exactly what a verification receipt is for. A cancelled, timed-out or
+/// hook-blocked turn claimed nothing, so it is not verified.
+pub(crate) fn turn_leaves_verifiable_state(result: &AgentResult<String>) -> bool {
+    matches!(result, Ok(_) | Err(AgentError::LoopBroken(_)))
 }
 
 /// The persisted tool message for one executed call: text only, by
@@ -286,13 +319,17 @@ impl AgentLoop {
                 .await;
         }
 
-        // Workspace verification receipt: scheduled only for a completed
-        // top-level turn, and only when the workspace opted in
-        // (`.kumo/verify.txt`). It runs on a spawned task, so the answer the
-        // user is waiting for is never held behind a test suite; the receipt
-        // is queued at the message tail of the next request (ADR 0004: the
-        // system-prompt prefix stays untouched).
-        self.schedule_verify_receipt(&ctx.bot_id, result.is_ok(), ctx.delegation_depth);
+        // Workspace verification receipt: scheduled only for a top-level turn
+        // that left persisted state (completed, or closed by a loop breaker),
+        // and only when the workspace opted in (`.kumo/verify.txt`). It runs on
+        // a spawned task, so the answer the user is waiting for is never held
+        // behind a test suite; the receipt is queued at the message tail of the
+        // next request (ADR 0004: the system-prompt prefix stays untouched).
+        self.schedule_verify_receipt(
+            &ctx.bot_id,
+            turn_leaves_verifiable_state(&result),
+            ctx.delegation_depth,
+        );
 
         result
     }
@@ -310,12 +347,16 @@ impl AgentLoop {
         let mut consecutive_identical: usize = 0;
         let max_iterations = self.inner.config.max_iterations.max(1);
         // Outcome-based breaker (companion to the identical-batch one below):
-        // repeated *failing* results on one target mean the model is retrying
-        // the same broken action, which the request signature cannot see when
-        // arguments drift by a character. The threshold is clamped against the
-        // iteration budget so the two limits never contradict each other.
-        let non_progress_threshold =
-            effective_non_progress_threshold(requested_non_progress_threshold(), max_iterations);
+        // repeated *failing* results mean the model is retrying broken actions,
+        // which the request signature cannot see when arguments drift. The
+        // threshold comes from `AgentConfig` (env only as fallback) and is
+        // clamped against the iteration budget so the two limits never
+        // contradict each other.
+        let non_progress_threshold = resolve_non_progress_threshold(
+            self.inner.config.max_non_progress_failures,
+            env_non_progress_threshold(),
+            max_iterations,
+        );
         let mut non_progress = NonProgressTracker::new(non_progress_threshold);
         // Optional turn-level deadline. Off by default: a legitimate turn may run a long
         // build, and killing it for elapsed time punishes work that is progressing. Each
@@ -977,12 +1018,12 @@ impl AgentLoop {
             // its own last error before the turn closes.
             if let Some((key, count)) = non_progress.tripped() {
                 let err_msg = format!(
-                    "non-progress loop breaker tripped: `{key}` produced {count} consecutive failing tool results with no successful result in between"
+                    "non-progress loop breaker tripped: {count} consecutive failing tool results with no successful result in between (last failure: `{key}`)"
                 );
                 self.push_system_update(
                     &ctx.bot_id,
                     format!(
-                        "<system-update type=\"loop_breaker\">\nturn closed after {count} consecutive failing results on `{key}`. Do not repeat that call unchanged: read the last error, change the target or the approach, or ask the user. A new turn starts from the persisted results above.\n</system-update>"
+                        "<system-update type=\"loop_breaker\">\nturn closed after {count} consecutive failing results with nothing succeeding in between (last failure on `{key}`). Do not repeat that call unchanged: read the last error, change the target or the approach, or ask the user. A new turn starts from the persisted results above.\n</system-update>"
                     ),
                 );
                 self.emit_persisted_event(
@@ -1096,10 +1137,12 @@ impl AgentLoop {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use crate::AgentConfig;
     use kumo_provider::{NormalizedUsage, ToolCallOutcome, ToolImageBlock};
     use std::collections::{HashMap, HashSet};
+    use std::path::PathBuf;
 
     fn reported_turn() -> TurnUsage {
         TurnUsage {
@@ -1241,7 +1284,8 @@ mod tests {
     }
 
     #[test]
-    fn text_path_unchanged_when_no_turn_images() {        // Yan tablo boşken iliştirme hiçbir şeyi değiştirmez (eski
+    fn text_path_unchanged_when_no_turn_images() {
+        // Yan tablo boşken iliştirme hiçbir şeyi değiştirmez (eski
         // metin yolu regresyonsuz).
         let messages = vec![ChatMessage::tool_result("c1", "tree")];
         let mut messages = messages;
@@ -1382,32 +1426,32 @@ mod tests {
     }
 
     #[test]
-    fn non_progress_breaker_never_trips_on_successful_or_mixed_results() {
-        // Reverse: progress (a success on the same target) resets the count,
-        // so two failures + success + two failures is not a loop.
+    fn non_progress_breaker_never_trips_when_a_success_separates_the_failures() {
+        // Reverse: any successful result is progress and resets the counter,
+        // so fail -> success -> fail -> fail never reaches the threshold even
+        // though three failures happened in the turn.
         let mut tracker = NonProgressTracker::new(DEFAULT_MAX_NON_PROGRESS_FAILURES);
-        let call = call_on("fs_edit", "path", "src/main.rs");
-        tracker.record(&call, true);
-        tracker.record(&call, true);
-        tracker.record(&call, false);
-        tracker.record(&call, true);
-        tracker.record(&call, true);
-        assert!(tracker.tripped().is_none());
-        assert!(
-            tracker.failures.is_empty() || tracker.failures.values().all(|count| *count < 3),
-            "no key may hold a tripping count"
-        );
+        let failing = call_on("fs_edit", "path", "src/main.rs");
+        let succeeding = call_on("fs_read", "path", "src/lib.rs");
+        tracker.record(&failing, true);
+        tracker.record(&failing, true);
+        tracker.record(&succeeding, false);
+        tracker.record(&failing, true);
+        tracker.record(&failing, true);
+        assert!(tracker.tripped().is_none(), "a success breaks the run");
     }
 
     #[test]
-    fn non_progress_breaker_keeps_distinct_targets_apart() {
-        // Reverse: three failures on three different files is three problems,
-        // not one stuck loop.
+    fn non_progress_counts_consecutive_failures_across_different_targets() {
+        // Positive: three dead calls in a row with nothing working is the
+        // stuck state, even when the model keeps changing the target.
         let mut tracker = NonProgressTracker::new(DEFAULT_MAX_NON_PROGRESS_FAILURES);
         for path in ["a.rs", "b.rs", "c.rs"] {
             tracker.record(&call_on("fs_edit", "path", path), true);
         }
-        assert!(tracker.tripped().is_none());
+        let (key, count) = tracker.tripped().expect("serial failures trip");
+        assert_eq!(count, 3);
+        assert!(key.contains("c.rs"), "the last failure is named: {key}");
     }
 
     #[test]
@@ -1422,6 +1466,39 @@ mod tests {
         );
         assert_eq!(effective_non_progress_threshold(9, 5), 5);
         assert_eq!(effective_non_progress_threshold(3, 1), 2);
+    }
+
+    #[test]
+    fn non_progress_threshold_prefers_config_over_the_environment() {
+        // `AgentConfig::max_non_progress_failures` wins; the env var is only
+        // the fallback, and the constant the last resort.
+        assert_eq!(resolve_non_progress_threshold(Some(10), Some(3), 25), 10);
+        assert_eq!(resolve_non_progress_threshold(Some(3), None, 25), 3);
+        assert_eq!(resolve_non_progress_threshold(None, Some(4), 25), 4);
+        assert_eq!(
+            resolve_non_progress_threshold(None, None, 25),
+            DEFAULT_MAX_NON_PROGRESS_FAILURES
+        );
+        // The iteration budget still caps a config that asks for more steps
+        // than the loop can run.
+        assert_eq!(resolve_non_progress_threshold(Some(40), None, 25), 25);
+    }
+
+    #[test]
+    fn loop_breaker_closures_are_verifiable_turns() {
+        // A breaker-closed turn persisted its failing results and may have left
+        // a half-done edit: it is exactly what a receipt is for. Cancellation
+        // and timeouts claimed nothing, so they are not verified.
+        assert!(turn_leaves_verifiable_state(&Ok("done".to_string())));
+        assert!(turn_leaves_verifiable_state(&Err(AgentError::LoopBroken(
+            "non-progress".into()
+        ))));
+        assert!(!turn_leaves_verifiable_state(&Err(AgentError::Cancelled(
+            "turn_1".into()
+        ))));
+        assert!(!turn_leaves_verifiable_state(&Err(
+            AgentError::TurnTimeout("late".into())
+        )));
     }
 
     #[test]
@@ -1445,5 +1522,159 @@ mod tests {
 
         let long = call_on("fs_edit", "path", &"x".repeat(400));
         assert!(failure_key(&long).chars().count() <= "fs_edit path=".chars().count() + 120);
+    }
+
+    // ---- live turns: the breaker and its reset are actually wired ----------
+
+    /// Minimal agent harness for the two turn-level tests below.
+    ///
+    /// It mirrors the shared test env's construction (in-memory store, temp
+    /// workspace, one primary bot) because the turn loop needs a real agent.
+    /// `pub(crate)` so the receipt tests in `verify` can drive the same
+    /// harness instead of duplicating it.
+    pub(crate) struct LoopEnv {
+        pub(crate) dir: PathBuf,
+        pub(crate) workspace: PathBuf,
+        pub(crate) agent: AgentLoop,
+        pub(crate) bot_id: String,
+    }
+
+    impl Drop for LoopEnv {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    impl LoopEnv {
+        pub(crate) async fn new(label: &str, config: AgentConfig) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "kumo_loop_{label}_{}",
+                uuid::Uuid::new_v4().simple()
+            ));
+            let workspace = dir.join("workspace");
+            let plugins_dir = dir.join("plugins");
+            std::fs::create_dir_all(&workspace).expect("workspace dir");
+            std::fs::create_dir_all(&plugins_dir).expect("plugins dir");
+
+            let db = kumo_store::Db::open_in_memory().expect("in-memory db");
+            let vault = kumo_security::Vault::open(dir.join("vault.json"), Some("loop-test-key"))
+                .expect("vault");
+            let (event_tx, _rx) = tokio::sync::broadcast::channel(128);
+            let gate = kumo_security::ApprovalGate::with_broadcaster(db.clone(), event_tx.clone());
+            let plugins = kumo_hooks::PluginManager::new(
+                &plugins_dir,
+                db.clone(),
+                vault.clone(),
+                gate.clone(),
+                event_tx.clone(),
+            );
+            let memory = kumo_memory::MemoryEngine::new(
+                db.clone(),
+                plugins.clone(),
+                event_tx.clone(),
+                kumo_memory::MemoryConfig::default(),
+            );
+            let bots = kumo_bots::BotManager::new(db.clone(), event_tx.clone());
+            let bot = bots
+                .create_bot(kumo_proto::CreateBotRequest {
+                    name: "Loop Probe".into(),
+                    role: Some(kumo_proto::BotRole::Primary),
+                    provider: kumo_proto::ProviderKind::OpenAiCompat,
+                    model: "test-default".into(),
+                    base_url: Some("http://localhost:11434/v1".into()),
+                    provider_config: None,
+                    system_prompt: "You are a loop-probe bot for tests.".to_string(),
+                    is_primary: Some(true),
+                    enabled_plugins: Some(Vec::new()),
+                    max_delegation_depth: Some(3),
+                    appearance: None,
+                    computer: None,
+                })
+                .await
+                .expect("bot");
+            let bot_id = bot.id.clone();
+            let agent = AgentLoop::new(
+                db,
+                vault,
+                gate,
+                plugins,
+                memory,
+                bots,
+                event_tx,
+                workspace.clone(),
+                config,
+            );
+            Self {
+                dir,
+                workspace,
+                agent,
+                bot_id,
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn non_progress_breaker_closes_a_real_turn_after_three_failing_calls() {
+        use kumo_provider::{MockProvider, MockTurn};
+        let env = LoopEnv::new("non_progress", AgentConfig::default()).await;
+        let mock = MockProvider::from_turns([
+            MockTurn::tool_call("c1", "fs_read", serde_json::json!({ "path": "missing-a.txt" })),
+            MockTurn::tool_call("c2", "fs_read", serde_json::json!({ "path": "missing-b.txt" })),
+            MockTurn::tool_call("c3", "fs_read", serde_json::json!({ "path": "missing-c.txt" })),
+        ]);
+        env.agent
+            .register_provider(&env.bot_id, std::sync::Arc::new(mock));
+
+        let err = env
+            .agent
+            .run_turn(&env.bot_id, "read three missing files")
+            .await
+            .expect_err("three serial failures must close the turn");
+        match &err {
+            AgentError::LoopBroken(msg) => {
+                assert!(msg.contains("non-progress"), "got {msg}");
+                assert!(
+                    msg.contains("missing-c.txt"),
+                    "the last failing target is named: {msg}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+
+        let queued = env.agent.drain_system_updates(&env.bot_id);
+        assert!(
+            queued
+                .iter()
+                .any(|update| update.contains("type=\"loop_breaker\"")),
+            "the model must be told why the turn closed: {queued:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_successful_call_keeps_a_real_turn_open_between_failures() {
+        use kumo_provider::{MockProvider, MockTurn};
+        let env = LoopEnv::new("progress", AgentConfig::default()).await;
+        std::fs::write(env.workspace.join("present.txt"), "readable").expect("fixture file");
+        let mock = MockProvider::from_turns([
+            MockTurn::tool_call("c1", "fs_read", serde_json::json!({ "path": "missing-a.txt" })),
+            MockTurn::tool_call("c2", "fs_read", serde_json::json!({ "path": "present.txt" })),
+            MockTurn::tool_call("c3", "fs_read", serde_json::json!({ "path": "missing-b.txt" })),
+            MockTurn::tool_call("c4", "fs_read", serde_json::json!({ "path": "missing-c.txt" })),
+        ]);
+        env.agent
+            .register_provider(&env.bot_id, std::sync::Arc::new(mock));
+
+        let result = env.agent.run_turn(&env.bot_id, "read, then read again").await;
+        assert!(
+            result.is_ok(),
+            "fail -> success -> fail -> fail is progress, not a loop: {result:?}"
+        );
+        let queued = env.agent.drain_system_updates(&env.bot_id);
+        assert!(
+            !queued
+                .iter()
+                .any(|update| update.contains("type=\"loop_breaker\"")),
+            "no loop break may be claimed: {queued:?}"
+        );
     }
 }

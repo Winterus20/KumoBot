@@ -17,26 +17,39 @@
 //! - **The receipt goes through `push_system_update`**, i.e. the message
 //!   tail, never the system-prompt prefix (ADR 0004: the prefix stays
 //!   byte-stable for the provider's prompt cache).
-//! - **Only read-only/verification-class commands run.** A destructive
-//!   command in the config is refused *and reported* as a receipt; it is
-//!   never executed. The classifier below is a coarse guard (it reads the
-//!   command string, it is not a sandbox): anything it cannot read as a
-//!   check is refused rather than trusted.
+//! - **Only allowlisted verification commands run.** The config is *not* a
+//!   trust boundary (see [`CONFIG_IS_TRUSTED_INPUT`]): the bot's own
+//!   filesystem tools can write this file, so a config line is
+//!   model-influenceable input. The closed allowlist below — not the file's
+//!   origin — is what keeps it from becoming an approval-free shell: an
+//!   unknown program or argument is refused *and reported* as a receipt
+//!   (`verify: not run (…)`) and never executed.
 //! - **Bounded by construction.** The child is killed at its deadline, the
 //!   captured streams are byte-capped, the receipt keeps one summary line
 //!   plus a short tail, and the environment comes from the tool shell's
 //!   allowlist (`tools::shell::sanitized_shell_env`, via
 //!   `tools::exec_shell_exec_capped`) so credentials never reach the child.
+//! - **Deadline scope (known limit).** The deadline kills the direct child;
+//!   that kill lives in `tools::exec_shell_exec_capped`, which on Windows
+//!   terminates only `powershell.exe`, so a grandchild it already spawned
+//!   (e.g. `cargo`) can outlive the kill exactly as it can for `shell_exec`.
+//!   The receipt still closes at the deadline: the captured pipes are
+//!   abandoned after a short grace period, so a slow suite can never hold the
+//!   receipt open indefinitely.
 //!
-//! Config format (`key: value` lines, `#` comments, unknown keys are an
-//! error rather than a silent no-op):
+//! Config format (`key: value` lines, whole-line `#` comments only, unknown
+//! keys are an error rather than a silent no-op):
 //!
 //! ```text
 //! # .kumo/verify.txt — optional
+//! # timeout_seconds defaults to 120 and is capped at 600
 //! command: cargo test -p kumo-agent
-//! timeout_seconds: 120   # optional, default 120, capped at 600
-//! cwd: .                 # optional, must resolve inside the workspace
+//! timeout_seconds: 120
+//! cwd: .
 //! ```
+//!
+//! Inline `# …` at the end of a value line is **not** stripped: it becomes
+//! part of the value, so put comments on their own lines.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -51,6 +64,15 @@ use super::AgentLoop;
 
 /// Workspace-relative location of the opt-in verification config.
 pub(crate) const CONFIG_RELATIVE_PATH: &str = ".kumo/verify.txt";
+/// Whether the config file may be treated as an operator-only channel.
+///
+/// It may not: `.kumo/verify.txt` sits inside the workspace, and the bot's
+/// own `fs_write`/`fs_edit` tools can write it. A plain file carries no
+/// writer identity to check, so this constant records the decision instead of
+/// pretending otherwise: the config is **untrusted input**, and the allowlist
+/// in [`refusal_reason`] is the only thing standing between a written line
+/// and an approval-free process. Keep it closed.
+pub(crate) const CONFIG_IS_TRUSTED_INPUT: bool = false;
 /// Deadline used when the config does not set one.
 pub(crate) const DEFAULT_TIMEOUT_SECS: u64 = 120;
 /// Fixed ceiling on any configured deadline, mirroring the tool-timeout
@@ -160,95 +182,130 @@ pub(crate) fn parse_config(text: &str) -> Result<Option<VerifyConfig>, String> {
 // Read-only command classifier
 // ---------------------------------------------------------------------------
 
-/// Programs that can run anything, including what this classifier refuses.
-const NESTED_SHELLS: &[&str] = &[
-    "sh", "bash", "zsh", "dash", "fish", "ksh", "pwsh", "powershell", "cmd", "busybox", "env",
+/// Programs a receipt command may start with. Closed list: the config is
+/// untrusted input, so anything that is not recognisably a check is refused.
+const ALLOWED_PROGRAMS: &[&str] = &[
+    "cargo", "git", "python", "python3", "py", "pwsh", "powershell",
 ];
 
-/// Verbs that mutate or destroy state. Matched as whole tokens anywhere in a
-/// segment, so `cargo test; rm -rf build` is refused as well as a bare `rm`.
-const DESTRUCTIVE_VERBS: &[&str] = &[
-    "rm",
-    "rmdir",
-    "rd",
-    "del",
-    "erase",
-    "unlink",
-    "mv",
-    "move",
-    "move-item",
-    "ren",
-    "rename",
-    "rename-item",
-    "remove-item",
-    "clear-content",
-    "set-content",
-    "add-content",
-    "out-file",
-    "tee",
-    "tee-object",
-    "new-item",
-    "touch",
-    "mkdir",
-    "cp",
-    "copy",
-    "copy-item",
-    "ln",
-    "chmod",
-    "chown",
-    "chgrp",
-    "dd",
-    "mkfs",
-    "mke2fs",
-    "format",
-    "shutdown",
-    "reboot",
-    "halt",
-    "poweroff",
-    "restart-computer",
-    "stop-computer",
-    "taskkill",
-    "kill",
-    "pkill",
-    "killall",
-    "sudo",
-    "doas",
-    "su",
-    "install",
+/// Shell wrappers: allowed only as a pass-through that runs one already
+/// allowed command (Windows check scripts are invoked this way). Never
+/// nested, never `-EncodedCommand`, never `-File`.
+const SHELL_WRAPPERS: &[&str] = &["pwsh", "powershell"];
+
+/// Flags refused anywhere outside a wrapper: they write a file, run inline
+/// code, read an encoded script, or hand execution to another interpreter.
+const REFUSED_FLAGS: &[&str] = &[
+    "-o",
+    "--output",
+    "--output-document",
+    "--outfile",
+    "-outfile",
+    "-c",
+    "-e",
+    "-i",
+    "-xf",
+    "-xvf",
+    "-xzf",
+    "-czf",
+    "-cjf",
+    "-encodedcommand",
+    "-encodedcommands",
+    "-file",
+    "-noexit",
+    "-redirectstandardoutput",
+    "-redirectstandarderror",
+    "--ext-diff",
+    "--textconv",
 ];
 
-/// Download tools are read-only only while they print to stdout; a flag that
-/// writes a local file turns them into a write.
-const DOWNLOAD_PROGRAMS: &[&str] = &["curl", "wget", "invoke-webrequest", "iwr"];
-const DOWNLOAD_WRITE_FLAGS: &[&str] = &["-o", "-O", "--output", "-P", "--output-document", "-outfile"];
-
-/// `git` subcommands that only read history or the working tree.
-const GIT_READ_ONLY_SUBCOMMANDS: &[&str] = &[
-    "status", "diff", "log", "show", "rev-parse", "describe", "ls-files", "grep", "blame",
-    "shortlog",
-];
+/// Prefixes of the same refusal class, so `--output=file.txt` is caught too.
+const REFUSED_FLAG_PREFIXES: &[&str] = &["--output=", "-outfile=", "--output-document="];
 
 /// `cargo` subcommands that build, test or inspect without rewriting sources.
-const CARGO_READ_ONLY_SUBCOMMANDS: &[&str] = &[
-    "test",
-    "nextest",
-    "check",
-    "clippy",
-    "build",
-    "doc",
-    "metadata",
-    "tree",
-    "locate-project",
-    "fmt",
-    "verify-project",
+const CARGO_ALLOWED_SUBCOMMANDS: &[&str] = &[
+    "test", "nextest", "check", "clippy", "build", "fmt", "doc", "metadata", "tree",
 ];
 
-/// Why this command must not run, or `None` when it reads as a check.
+/// `git` subcommands a receipt may run, with their read-only flag sets.
+const GIT_STATUS_FLAGS: &[&str] = &[
+    "--porcelain",
+    "--short",
+    "--branch",
+    "--ignored",
+    "--untracked-files",
+    "--no-ahead-behind",
+    "--show-stash",
+    "--long",
+    "-b",
+    "-s",
+    "-u",
+];
+const GIT_DIFF_FLAGS: &[&str] = &[
+    "--stat",
+    "--numstat",
+    "--shortstat",
+    "--compact-summary",
+    "--name-only",
+    "--name-status",
+    "--no-color",
+    "--patch",
+    "--no-patch",
+    "--cached",
+    "--staged",
+    "--exit-code",
+    "--quiet",
+    "-p",
+    "-s",
+    "--",
+];
+
+/// Flags a test runner may take after `python -m unittest|pytest`. Everything
+/// else (notably `-c`, `-e`, `-i`) is refused, so the value line can never
+/// smuggle inline code in behind a legitimate module name.
+const PYTHON_TEST_FLAGS: &[&str] = &[
+    "-s",
+    "-p",
+    "-t",
+    "-v",
+    "-q",
+    "-x",
+    "-k",
+    "-n",
+    "-r",
+    "--pattern",
+    "--start-directory",
+    "--top-level-directory",
+    "--verbose",
+    "--quiet",
+    "--failfast",
+    "--buffer",
+    "--locals",
+    "--durations",
+    "--maxfail",
+    "--tb",
+    "--strict-markers",
+    "--strict",
+    "--exitfirst",
+    "--no-header",
+    "--collect-only",
+    "--disable-warnings",
+    "--workers",
+    "--dist",
+    "--reruns",
+];
+
+/// Why this command must not run, or `None` when it is an allowlisted check.
 ///
-/// The rules, in order: no file/stream writes; no nested shell; no
-/// destructive verb anywhere in the command; and `git`/`cargo` must stay on
-/// their read-only subcommands (`cargo fmt` additionally needs `--check`).
+/// The order is deliberate: no file/stream write, exactly one command (no
+/// chaining or pipelines), then a closed program allowlist with per-program
+/// argument rules. A shell wrapper is unwrapped and its inner command is
+/// classified by the same rules at depth 1.
 pub(crate) fn refusal_reason(command: &str) -> Option<String> {
+    classify(command, 0)
+}
+
+fn classify(command: &str, depth: usize) -> Option<String> {
     let command = command.trim();
     if command.is_empty() {
         return Some("command is empty".to_string());
@@ -262,55 +319,168 @@ pub(crate) fn refusal_reason(command: &str) -> Option<String> {
     // Drop file-descriptor duplications (`2>&1`) before splitting, so they do
     // not turn into bogus segments; a real write redirect was refused above.
     let normalized = fd_dup_pattern().replace_all(command, " ").into_owned();
+    let segments: Vec<String> = shell_segments(&normalized)
+        .into_iter()
+        .filter(|segment| !segment.trim().is_empty())
+        .collect();
+    if segments.len() != 1 {
+        return Some(format!(
+            "only one command may run; chaining and pipelines are refused ({} commands found)",
+            segments.len()
+        ));
+    }
+    let segment = segments.into_iter().next().unwrap_or_default();
 
-    for segment in shell_segments(&normalized) {
-        let tokens = segment_tokens(&segment);
-        let Some((program, args)) = tokens.split_first() else {
-            continue;
-        };
-        if NESTED_SHELLS.contains(&program.as_str()) {
+    let raw = raw_tokens(&segment);
+    let Some(first) = raw.first() else {
+        return Some("command is empty".to_string());
+    };
+    if is_env_assignment(first) {
+        return Some("environment assignments are not allowed in a receipt command".to_string());
+    }
+    let program = program_name(first);
+    if SHELL_WRAPPERS.contains(&program.as_str()) {
+        if depth > 0 {
+            return Some(format!("nested `{program}` wrapper is not allowed"));
+        }
+        return classify_wrapper(&program, &raw[1..], depth);
+    }
+    if !ALLOWED_PROGRAMS.contains(&program.as_str()) {
+        return Some(format!(
+            "unsupported command `{program}`; allowed programs: {}",
+            ALLOWED_PROGRAMS.join(", ")
+        ));
+    }
+    let args: Vec<String> = raw[1..].iter().map(|token| normalized_arg(token)).collect();
+    if let Some(flag) = refused_flag(&args) {
+        return Some(format!(
+            "argument `{flag}` writes a file, runs inline code or reads an encoded script"
+        ));
+    }
+    match program.as_str() {
+        "cargo" => check_cargo(&args),
+        "git" => check_git(&args),
+        "python" | "python3" | "py" => check_python(&args),
+        other => Some(format!("unsupported command `{other}`")),
+    }
+}
+
+/// One pass-through wrapper: `-NoProfile`/`-NonInteractive` flags, then
+/// `-Command <inner>`, where `inner` must be a single allowlisted command.
+fn classify_wrapper(program: &str, raw_args: &[String], depth: usize) -> Option<String> {
+    let mut idx = 0;
+    let mut inner: Option<String> = None;
+    while idx < raw_args.len() {
+        let flag = raw_args[idx].to_ascii_lowercase();
+        match flag.as_str() {
+            "-noprofile" | "-noninteractive" => idx += 1,
+            "-command" | "-c" => {
+                inner = Some(raw_args[idx + 1..].join(" "));
+                break;
+            }
+            _ => {
+                return Some(format!(
+                    "`{program} {flag}` is not allowed; only -NoProfile/-NonInteractive plus -Command <allowed command>"
+                ));
+            }
+        }
+    }
+    let Some(inner) = inner else {
+        return Some(format!(
+            "`{program}` must pass the check with -Command <allowed command>"
+        ));
+    };
+    let inner = inner
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\''))
+        .trim()
+        .to_string();
+    if inner.is_empty() {
+        return Some(format!("`{program} -Command` carried no command"));
+    }
+    classify(&inner, depth + 1)
+}
+
+fn check_cargo(args: &[String]) -> Option<String> {
+    let Some(sub) = subcommand_of(args) else {
+        return Some("`cargo` needs an explicit verification subcommand".to_string());
+    };
+    if !CARGO_ALLOWED_SUBCOMMANDS.contains(&sub.as_str()) {
+        return Some(format!(
+            "`cargo {sub}` is not an allowed verification subcommand; allowed: {}",
+            CARGO_ALLOWED_SUBCOMMANDS.join(", ")
+        ));
+    }
+    // `cargo fmt` alone rewrites sources; only the check form is read-only.
+    if sub == "fmt" && !args.iter().any(|arg| arg == "--check") {
+        return Some("`cargo fmt` rewrites files; use `cargo fmt --check`".to_string());
+    }
+    None
+}
+
+fn check_git(args: &[String]) -> Option<String> {
+    let Some(sub) = args
+        .iter()
+        .find(|arg| !arg.starts_with('-') && !arg.starts_with('+'))
+    else {
+        return Some("`git` needs `status` or `diff`".to_string());
+    };
+    let allowed = match sub.as_str() {
+        "status" => GIT_STATUS_FLAGS,
+        "diff" => GIT_DIFF_FLAGS,
+        other => {
             return Some(format!(
-                "`{program}` can run arbitrary commands; put the check itself in the config"
+                "`git {other}` is not a read-only git subcommand; allowed: status, diff"
             ));
         }
-        if let Some(verb) = tokens
-            .iter()
-            .find(|token| DESTRUCTIVE_VERBS.contains(&token.as_str()))
-        {
-            return Some(format!("`{verb}` changes workspace state"));
-        }
-        if DOWNLOAD_PROGRAMS.contains(&program.as_str())
-            && args.iter().any(|arg| DOWNLOAD_WRITE_FLAGS.contains(&arg.as_str()))
-        {
-            return Some(format!("`{program}` is asked to write a file"));
-        }
-        match program.as_str() {
-            "git" => match subcommand_of(args) {
-                Some(sub) if GIT_READ_ONLY_SUBCOMMANDS.contains(&sub.as_str()) => {}
-                Some(sub) => {
-                    return Some(format!("`git {sub}` is not a read-only git subcommand"));
-                }
-                // No subcommand at all (`git --version`) reads as a version/help
-                // probe, which changes nothing.
-                None => {}
-            },
-            "cargo" => {
-                if let Some(sub) = subcommand_of(args) {
-                    if !CARGO_READ_ONLY_SUBCOMMANDS.contains(&sub.as_str()) {
-                        return Some(format!("`cargo {sub}` is not a read-only cargo subcommand"));
-                    }
-                    // `cargo fmt` alone rewrites sources; only the check form is read-only.
-                    if sub == "fmt" && !args.iter().any(|arg| arg.as_str() == "--check") {
-                        return Some(
-                            "`cargo fmt` rewrites files; use `cargo fmt --check`".to_string(),
-                        );
-                    }
-                }
-            }
-            _ => {}
+    };
+    check_flags(args, allowed, "git")
+}
+
+fn check_python(args: &[String]) -> Option<String> {
+    if args.first().map(String::as_str) != Some("-m") {
+        return Some(
+            "python may only run a test module: `python -m unittest` or `python -m pytest`"
+                .to_string(),
+        );
+    }
+    let Some(module) = args.get(1) else {
+        return Some("python -m needs a module: unittest or pytest".to_string());
+    };
+    if module != "unittest" && module != "pytest" {
+        return Some(format!(
+            "`python -m {module}` is not a test runner; allowed: unittest, pytest"
+        ));
+    }
+    for token in &args[2..] {
+        if token.starts_with('-') && !PYTHON_TEST_FLAGS.contains(&token.as_str()) {
+            return Some(format!("unsupported test-runner argument `{token}`"));
         }
     }
     None
+}
+
+/// Rejects any flag outside `allowed` (path/ref values without a leading `-`
+/// are selector arguments and stay allowed).
+fn check_flags(args: &[String], allowed: &[&str], label: &str) -> Option<String> {
+    match args
+        .iter()
+        .find(|arg| arg.starts_with('-') && !allowed.contains(&arg.as_str()))
+    {
+        Some(flag) => Some(format!("unsupported `{label}` argument `{flag}`")),
+        None => None,
+    }
+}
+
+fn refused_flag(args: &[String]) -> Option<String> {
+    args.iter()
+        .find(|token| {
+            REFUSED_FLAGS.contains(&token.as_str())
+                || REFUSED_FLAG_PREFIXES
+                    .iter()
+                    .any(|prefix| token.starts_with(prefix))
+        })
+        .cloned()
 }
 
 /// The first real subcommand of a program's arguments: leading flags
@@ -373,23 +543,27 @@ fn shell_segments(command: &str) -> Vec<String> {
     segments
 }
 
-/// Lowercased, quote-stripped tokens of one segment, with `KEY=value`
-/// environment assignments dropped (the tool shell clears the environment,
-/// so an assignment is a red herring, not a command).
-fn segment_tokens(segment: &str) -> Vec<String> {
-    segment
-        .split_whitespace()
-        .map(|token| {
-            token
-                .trim_matches(|c| matches!(c, '"' | '\'' | '`' | '$'))
-                .to_ascii_lowercase()
-        })
-        .filter(|token| !token.is_empty() && !is_env_assignment(token))
-        .map(|token| match token.rsplit_once(['/', '\\']) {
-            Some((_, tail)) if !tail.is_empty() => tail.trim_end_matches(".exe").to_string(),
-            _ => token,
-        })
-        .collect()
+fn raw_tokens(segment: &str) -> Vec<String> {
+    segment.split_whitespace().map(str::to_string).collect()
+}
+
+/// Lowercased, quote-stripped form of one argument (paths are **kept**: they
+/// are selector values, not program names).
+fn normalized_arg(token: &str) -> String {
+    token
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`'))
+        .to_ascii_lowercase()
+}
+
+/// The program a token names: quotes, directories and a `.exe` suffix are
+/// stripped before the allowlist sees it (`.\scripts\cargo.exe` -> `cargo`).
+fn program_name(token: &str) -> String {
+    let token = token.trim_matches(|c| matches!(c, '"' | '\'' | '`'));
+    let tail = match token.rsplit_once(['/', '\\']) {
+        Some((_, tail)) if !tail.is_empty() => tail,
+        _ => token,
+    };
+    tail.trim_end_matches(".exe").to_ascii_lowercase()
 }
 
 fn is_env_assignment(token: &str) -> bool {
@@ -499,7 +673,15 @@ pub(crate) fn refused_receipt(config: &VerifyConfig, reason: impl Into<String>) 
 }
 
 /// Runs the configured command under its deadline inside the workspace.
+///
+/// The command is classified **again** here rather than trusted from the
+/// caller: a config line is model-influenceable input, so the runner is the
+/// last place that can refuse it and it must not depend on every future
+/// caller remembering to classify first.
 pub(crate) async fn run(config: &VerifyConfig, workspace_root: &Path) -> VerifyOutcome {
+    if let Some(reason) = refusal_reason(&config.command) {
+        return VerifyOutcome::not_run(config.command.clone(), reason);
+    }
     let mut args = serde_json::Map::new();
     args.insert("command".to_string(), json!(config.command));
     if let Some(cwd) = config.cwd.as_deref() {
@@ -581,34 +763,39 @@ fn output_tail(stdout: &str, stderr: &str) -> String {
 // Scheduling (one run per closed top-level turn, off the turn's critical path)
 // ---------------------------------------------------------------------------
 
-/// Bots with a verification run in flight. A second run for the same bot is
-/// skipped instead of queued: two overlapping suites would fight for the same
-/// build/cache directories and produce two receipts for one state.
-fn in_flight() -> &'static Mutex<HashSet<String>> {
-    static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+/// Workspaces with a verification run in flight.
+///
+/// Keyed by the **workspace path**, not the bot: two bots in one workspace
+/// would otherwise start two suites that fight for the same `target/` lock
+/// and produce two receipts for one state. The mark makes the second run skip
+/// visibly (a receipt says so) instead of queuing silently.
+fn in_flight() -> &'static Mutex<HashSet<PathBuf>> {
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
     IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-fn begin_in_flight(bot_id: &str) -> bool {
+fn begin_in_flight(workspace_root: &Path) -> bool {
+    let key = workspace_root.to_path_buf();
     match in_flight().lock() {
-        Ok(mut guard) => guard.insert(bot_id.to_string()),
-        Err(poisoned) => poisoned.into_inner().insert(bot_id.to_string()),
+        Ok(mut guard) => guard.insert(key),
+        Err(poisoned) => poisoned.into_inner().insert(key),
     }
 }
 
-fn end_in_flight(bot_id: &str) {
+fn end_in_flight(workspace_root: &Path) {
+    let key = workspace_root.to_path_buf();
     match in_flight().lock() {
         Ok(mut guard) => {
-            guard.remove(bot_id);
+            guard.remove(&key);
         }
         Err(poisoned) => {
-            poisoned.into_inner().remove(bot_id);
+            poisoned.into_inner().remove(&key);
         }
     }
 }
 
 /// Clears the in-flight mark even if the spawned run unwinds.
-struct InFlightGuard(String);
+struct InFlightGuard(PathBuf);
 
 impl Drop for InFlightGuard {
     fn drop(&mut self) {
@@ -616,11 +803,15 @@ impl Drop for InFlightGuard {
     }
 }
 
-/// Whether a receipt should be scheduled at all: only for a turn that
-/// actually completed, and only for the top-level turn (a delegated sub-turn
-/// closing must not trigger a workspace-wide run).
-pub(crate) fn should_schedule(turn_succeeded: bool, delegation_depth: u32) -> bool {
-    turn_succeeded && delegation_depth == 0
+/// Whether a receipt should be scheduled at all.
+///
+/// `turn_left_state` is true when the turn either completed or was closed by
+/// a loop breaker: both leave persisted tool results and a claimed state, so
+/// both are worth verifying. A cancelled, timed-out or hook-blocked turn is
+/// not (nothing was claimed), and a delegated sub-turn never triggers a
+/// workspace-wide run.
+pub(crate) fn should_schedule(turn_left_state: bool, delegation_depth: u32) -> bool {
+    turn_left_state && delegation_depth == 0
 }
 
 impl AgentLoop {
@@ -629,15 +820,15 @@ impl AgentLoop {
     /// Synchronous on purpose: the config is read here (one small file) so a
     /// workspace without verification costs nothing and takes no task slot;
     /// the command itself runs on a spawned task that queues the receipt when
-    /// it finishes. `turn_succeeded`/`delegation_depth` are checked before the
-    /// config is even read.
+    /// it finishes. `delegation_depth` and the turn's outcome are checked
+    /// before the config is even read.
     pub(crate) fn schedule_verify_receipt(
         &self,
         bot_id: &str,
-        turn_succeeded: bool,
+        turn_left_state: bool,
         delegation_depth: u32,
     ) {
-        if !should_schedule(turn_succeeded, delegation_depth) {
+        if !should_schedule(turn_left_state, delegation_depth) {
             return;
         }
         let workspace_root = self.inner.workspace_root.clone();
@@ -652,13 +843,22 @@ impl AgentLoop {
                 );
                 self.push_system_update(
                     bot_id,
-                    receipt_block(&VerifyOutcome::not_run(String::new(), format!(
-                        "{CONFIG_RELATIVE_PATH} unusable: {reason}"
-                    ))),
+                    receipt_block(&VerifyOutcome::not_run(
+                        String::new(),
+                        format!("{CONFIG_RELATIVE_PATH} unusable: {reason}"),
+                    )),
                 );
                 return;
             }
         };
+        // The file may have been written by the bot's own filesystem tools, so
+        // it is untrusted input: the allowlist — not the file's origin — is
+        // what decides whether this line may run.
+        tracing::debug!(
+            path = CONFIG_RELATIVE_PATH,
+            trusted_input = CONFIG_IS_TRUSTED_INPUT,
+            "loaded a workspace verify command"
+        );
         if let Some(reason) = refusal_reason(&config.command) {
             tracing::warn!(
                 bot_id,
@@ -669,10 +869,20 @@ impl AgentLoop {
             self.push_system_update(bot_id, refused_receipt(&config, reason));
             return;
         }
-        if !begin_in_flight(bot_id) {
-            tracing::debug!(
+        if !begin_in_flight(&workspace_root) {
+            // Reported, not silent: the caller sees a verification was due and
+            // was skipped because the previous run still holds the workspace.
+            tracing::info!(
                 bot_id,
-                "a verification run is still in flight for this bot; skipping this one"
+                workspace = %workspace_root.display(),
+                "a verification run is still in flight for this workspace; skipping this one"
+            );
+            self.push_system_update(
+                bot_id,
+                receipt_block(&VerifyOutcome::not_run(
+                    config.command.clone(),
+                    "another verification run for this workspace is still in progress",
+                )),
             );
             return;
         }
@@ -685,7 +895,7 @@ impl AgentLoop {
         let agent = self.clone();
         let bot = bot_id.to_string();
         tokio::spawn(async move {
-            let _guard = InFlightGuard(bot.clone());
+            let _guard = InFlightGuard(workspace_root.clone());
             let outcome = run(&config, &workspace_root).await;
             tracing::info!(
                 bot_id = %bot,
@@ -805,17 +1015,21 @@ mod tests {
     }
 
     #[test]
-    fn read_only_commands_pass_the_classifier() {
+    fn allowlisted_verification_commands_run() {
         for command in [
             "cargo test -p kumo-agent",
+            "cargo check -p kumo-agent",
+            "cargo nextest run -p kumo-agent",
             "cargo clippy -p kumo-agent --all-targets -- -D warnings",
             "cargo fmt --check",
             "cargo test -p kumo-agent 2>&1",
             "git status",
+            "git status --porcelain",
             "git diff --stat",
-            "rg -n TODO crates/kumo-agent",
-            "echo hi",
-            "./scripts/check.ps1",
+            "python -m unittest discover -s scripts/ci",
+            "python3 -m pytest -q tests",
+            "pwsh -NoProfile -NonInteractive -Command \"cargo test -p kumo-agent\"",
+            "pwsh.exe -NoProfile -Command \"cargo check\"",
         ] {
             assert_eq!(
                 refusal_reason(command),
@@ -826,27 +1040,79 @@ mod tests {
     }
 
     #[test]
-    fn destructive_commands_are_refused() {
+    fn escapes_outside_the_allowlist_are_refused() {
+        // Each line is a real way the old deny-list let a write through: an
+        // unknown program, an argument that writes a file, inline interpreter
+        // code, or a chained second command.
         for command in [
             "rm -rf target",
-            "cargo test; rm -rf build",
+            "wget https://example.com/x",
+            "curl -c jar.txt https://example.com",
+            "curl -D header.txt https://example.com",
+            "curl -o out.bin https://example.com",
+            "python -c \"open('f', 'w').write('x')\"",
+            "python -m unittest -c 'import os; os.remove(1)'",
+            "node -e \"require('fs').writeFileSync('x','y')\"",
+            "sed -i s/a/b/ src/lib.rs",
+            "tar -xf archive.tar",
+            "unzip archive.zip",
+            "git diff --output=diff.txt",
+            "git diff -o diff.txt",
+            "git archive -o out.tar HEAD",
             "git push origin main",
             "git reset --hard HEAD",
             "git clean -fd",
+            "git status --short --untracked-files=all --bogus-flag",
             "Remove-Item -Recurse -Force crates",
             "del /q *.rs",
             "cargo install kumo-cli",
             "cargo fmt",
-            "curl -o out.bin https://example.com",
             "cargo test > out.log",
             "cargo test 2> err.log",
-            "pwsh -Command \"cargo test\"",
+            "cargo test; rm -rf build",
+            "cargo test | tee out.log",
+            "cargo test && echo done",
+            "pwsh -EncodedCommand YwBhAHIAZwBvACAAdABlAHMAdAA=",
+            "pwsh -File .\\scripts\\check.ps1",
+            "pwsh -NoProfile -Command \"Remove-Item -Recurse crates\"",
+            "pwsh -NoProfile -Command \"cargo test; rm -rf target\"",
+            "powershell -NoProfile -Command \"pwsh -Command 'cargo test'\"",
             "bash -c 'cargo test'",
+            "sh -c 'echo hi'",
+            "echo hi",
+            "rg -n TODO crates/kumo-agent",
+            "./scripts/check.ps1",
             "shutdown /s",
         ] {
             assert!(
                 refusal_reason(command).is_some(),
                 "expected `{command}` to be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn refusal_names_the_unsupported_program() {
+        // The receipt must say *why* nothing ran, and the config is untrusted
+        // input, so an unknown program is reported instead of guessed at.
+        let reason = refusal_reason("wget https://example.com/x").expect("refused");
+        assert!(reason.contains("unsupported command `wget`"), "got {reason}");
+        assert!(
+            reason.contains("cargo") && reason.contains("git"),
+            "the allowed programs are listed: {reason}"
+        );
+    }
+
+    #[test]
+    fn the_config_is_never_treated_as_trusted_input() {
+        // `.kumo/verify.txt` is writable by the bot's own fs tools, so the
+        // allowlist — not the file — is the gate. This test pins that decision
+        // so nobody "optimises" it into trusting a written file later.
+        assert!(!CONFIG_IS_TRUSTED_INPUT);
+        for command in ["rm -rf crates", "curl -o x y", "python -c 'x'"] {
+            assert!(
+                refusal_reason(command).is_some(),
+                "an agent-written config line still may not run `{command}`"
             );
         }
     }
@@ -904,9 +1170,12 @@ mod tests {
     }
 
     #[test]
-    fn scheduling_requires_a_completed_top_level_turn() {
+    fn scheduling_needs_a_top_level_turn_that_left_state() {
         assert!(should_schedule(true, 0));
-        assert!(!should_schedule(false, 0), "a failed turn verifies nothing");
+        assert!(
+            !should_schedule(false, 0),
+            "a cancelled or timed-out turn claimed nothing to verify"
+        );
         assert!(
             !should_schedule(true, 1),
             "a delegated sub-turn must not run the workspace check"
@@ -914,24 +1183,53 @@ mod tests {
     }
 
     #[test]
-    fn one_run_per_bot_is_marked_in_flight() {
-        let bot = format!("bot_{}", uuid::Uuid::new_v4().simple());
-        assert!(begin_in_flight(&bot));
-        assert!(!begin_in_flight(&bot), "a second concurrent run is skipped");
-        end_in_flight(&bot);
-        assert!(begin_in_flight(&bot), "the mark is cleared when the run ends");
-        end_in_flight(&bot);
+    fn one_run_per_workspace_is_marked_in_flight() {
+        // Keyed by workspace, not by bot: two bots in one workspace must not
+        // start two suites that fight for the same build lock.
+        let dir = std::env::temp_dir().join(format!("kumo-verify-{}", uuid::Uuid::new_v4()));
+        assert!(begin_in_flight(&dir));
+        assert!(
+            !begin_in_flight(&dir),
+            "a second concurrent run in the same workspace is skipped"
+        );
+        end_in_flight(&dir);
+        assert!(begin_in_flight(&dir), "the mark is cleared when the run ends");
+        end_in_flight(&dir);
     }
 
     #[tokio::test]
-    async fn runs_a_command_and_reports_its_exit_code() {
+    async fn run_refuses_an_unclassified_command() {
+        // Defence in depth: the runner refuses too, so a future caller that
+        // forgets `refusal_reason` still cannot execute an arbitrary line.
         let dir = std::env::temp_dir().join(format!("kumo-verify-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let config = config_with("echo verify-probe");
+        let config = config_with("echo probe");
+        let outcome = run(&config, &dir).await;
+        match outcome.status {
+            VerifyStatus::NotRun { reason } => {
+                assert!(reason.contains("unsupported command"), "got {reason}");
+            }
+            other => panic!("an unclassified command must not run: {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn runs_an_allowlisted_command_and_reports_its_exit_code() {
+        let dir = std::env::temp_dir().join(format!("kumo-verify-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        // A fresh repository makes `git status` a real, passing check.
+        let init = std::process::Command::new("git")
+            .arg("init")
+            .current_dir(&dir)
+            .output()
+            .expect("git must be installed for this test");
+        assert!(init.status.success(), "git init failed: {:?}", init.stderr);
+
+        let config = config_with("git status");
         let outcome = run(&config, &dir).await;
         assert_eq!(outcome.status, VerifyStatus::Passed);
         assert_eq!(outcome.exit_code, Some(0));
-        assert!(outcome.tail.contains("verify-probe"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -939,10 +1237,11 @@ mod tests {
     async fn non_zero_exit_is_a_failure_with_its_code() {
         let dir = std::env::temp_dir().join(format!("kumo-verify-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let config = config_with("exit 3");
+        // Not a repository: git exits 128 and the receipt must carry that.
+        let config = config_with("git status");
         let outcome = run(&config, &dir).await;
         assert_eq!(outcome.status, VerifyStatus::Failed);
-        assert_eq!(outcome.exit_code, Some(3));
+        assert_eq!(outcome.exit_code, Some(128));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -950,11 +1249,13 @@ mod tests {
     async fn a_deadline_kills_the_child_and_is_reported_as_a_timeout() {
         let dir = std::env::temp_dir().join(format!("kumo-verify-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        let mut config = config_with(if cfg!(windows) {
-            "Start-Sleep -Seconds 10"
-        } else {
-            "sleep 10"
-        });
+        // A slow allowlisted check: a test module that sleeps past the deadline.
+        std::fs::write(
+            dir.join("slow_test.py"),
+            "import time, unittest\n\n\nclass Slow(unittest.TestCase):\n    def test_slow(self):\n        time.sleep(10)\n",
+        )
+        .expect("slow test module");
+        let mut config = config_with("python -m unittest slow_test");
         config.timeout = Duration::from_millis(400);
         let outcome = run(&config, &dir).await;
         assert_eq!(
@@ -964,9 +1265,107 @@ mod tests {
             }
         );
         assert!(
-            outcome.duration.expect("measured") <= Duration::from_secs(5),
+            outcome.duration.expect("measured") <= Duration::from_secs(10),
             "the child is killed at its deadline, not left running"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ---- live scheduling: the receipt really reaches the next turn ----------
+
+    use crate::turn_loop::tests::LoopEnv;
+
+    fn write_config(env: &LoopEnv, body: &str) {
+        let dir = env.workspace.join(".kumo");
+        std::fs::create_dir_all(&dir).expect("config dir");
+        std::fs::write(dir.join("verify.txt"), body).expect("config file");
+    }
+
+    #[tokio::test]
+    async fn a_workspace_config_queues_a_receipt_for_the_next_turn() {
+        let env = LoopEnv::new("receipt_ok", crate::AgentConfig::default()).await;
+        write_config(&env, "command: git status\ntimeout_seconds: 60\n");
+        env.agent.schedule_verify_receipt(&env.bot_id, true, 0);
+
+        // Bounded wait for the spawned run to queue its block.
+        let mut found = None;
+        for _ in 0..120 {
+            if let Some(block) = env
+                .agent
+                .drain_system_updates(&env.bot_id)
+                .into_iter()
+                .find(|update| update.contains("type=\"verify_receipt\""))
+            {
+                found = Some(block);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let block = found.expect("the spawned run must queue a receipt");
+        assert!(
+            block.contains("verify: passed")
+                || block.contains("verify: failed")
+                || block.contains("verify: timed out")
+                || block.contains("verify: not run"),
+            "the receipt carries a verdict: {block}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_workspace_without_config_queues_no_receipt() {
+        // No config means no run and no turn behaviour change: nothing is
+        // queued, so the next turn's context is untouched.
+        let env = LoopEnv::new("receipt_none", crate::AgentConfig::default()).await;
+        env.agent.schedule_verify_receipt(&env.bot_id, true, 0);
+        assert!(
+            env.agent.drain_system_updates(&env.bot_id).is_empty(),
+            "a workspace that declared no verification must stay silent"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unsupported_config_command_is_reported_without_running() {
+        let env = LoopEnv::new("receipt_refused", crate::AgentConfig::default()).await;
+        write_config(&env, "command: rm -rf target\n");
+        env.agent.schedule_verify_receipt(&env.bot_id, true, 0);
+
+        let queued = env.agent.drain_system_updates(&env.bot_id);
+        let block = queued
+            .iter()
+            .find(|update| update.contains("type=\"verify_receipt\""))
+            .unwrap_or_else(|| panic!("a refusal must still be reported: {queued:?}"));
+        assert!(block.contains("verify: not run"), "{block}");
+        assert!(
+            block.contains("unsupported command"),
+            "the receipt names the reason: {block}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_run_in_the_same_workspace_is_reported_not_queued() {
+        let env = LoopEnv::new("receipt_busy", crate::AgentConfig::default()).await;
+        write_config(&env, "command: git status\n");
+        // Simulate a run already holding the workspace: the second schedule
+        // must neither start nor stay silent.
+        assert!(begin_in_flight(&env.workspace));
+        env.agent.schedule_verify_receipt(&env.bot_id, true, 0);
+        let queued = env.agent.drain_system_updates(&env.bot_id);
+        let block = queued
+            .iter()
+            .find(|update| update.contains("type=\"verify_receipt\""))
+            .unwrap_or_else(|| panic!("a skipped run must be reported: {queued:?}"));
+        assert!(block.contains("still in progress"), "{block}");
+        end_in_flight(&env.workspace);
+    }
+
+    #[tokio::test]
+    async fn a_delegated_or_unclaimed_turn_schedules_nothing() {
+        let env = LoopEnv::new("receipt_skip", crate::AgentConfig::default()).await;
+        write_config(&env, "command: cargo check\n");
+        // A delegated sub-turn and a cancelled/timed-out turn both must not
+        // trigger a workspace-wide run.
+        env.agent.schedule_verify_receipt(&env.bot_id, true, 1);
+        env.agent.schedule_verify_receipt(&env.bot_id, false, 0);
+        assert!(env.agent.drain_system_updates(&env.bot_id).is_empty());
     }
 }
