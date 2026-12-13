@@ -3799,6 +3799,9 @@ mod tests {
 
     #[test]
     fn overlay_exe_guard_only_accepts_kumod_binary() {
+        // Backslash separators only parse on Windows; on a case-sensitive
+        // POSIX path that whole string is one file name.
+        #[cfg(windows)]
         assert!(overlay_exe_is_kumod(Path::new(r"C:\opt\kumod\kumod.exe")));
         assert!(overlay_exe_is_kumod(Path::new("kumod")));
         assert!(overlay_exe_is_kumod(Path::new("/usr/local/bin/kumod")));
