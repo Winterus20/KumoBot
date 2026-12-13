@@ -967,24 +967,26 @@ mod tests {
     #[test]
     fn computer_driver_allowlist_gates_advertise_and_dispatch_together() {
         // Faz C §1.7/§7.2: on an allowlisted `computer-` server only the
-        // 37-tool model allowlist is shown and callable; everything else
+        // 39-tool model allowlist is shown and callable; everything else
         // (renamed runners included) is hidden and refused — and the
         // two sides agree by construction (one shared verdict).
         let cfg = computer(
             ComputerMode::Computer,
             &["computer-ccddeeff", "browser-ccddeeff"],
         );
-        for tool in ["click", "get_window_state", "type_text", "list_windows"] {
+        for tool in [
+            "click",
+            "get_window_state",
+            "type_text",
+            "list_windows",
+            "clipboard_read",
+            "clipboard_write",
+        ] {
             let fqn = format_mcp_tool_name("computer-ccddeeff", tool);
             assert!(advertised(&cfg, &fqn), "allowlisted tool shown: {fqn}");
             assert!(callable(&cfg, &fqn), "allowlisted tool callable: {fqn}");
         }
-        for tool in [
-            "run_script",
-            "evaluate_script",
-            "clipboard_read",
-            "set_config",
-        ] {
+        for tool in ["run_script", "evaluate_script", "set_config"] {
             let fqn = format_mcp_tool_name("computer-ccddeeff", tool);
             assert!(
                 !advertised(&cfg, &fqn),

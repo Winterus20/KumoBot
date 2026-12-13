@@ -173,6 +173,11 @@ pub struct ObservationRecord {
     /// or `content_only_applied: true`), so subsequent mutation post-reads
     /// preserve `content_only: true` instead of wiping web element tokens.
     pub content_only: bool,
+    /// `true` when the read requested the compact projection
+    /// (`compact: true` in the read args, or `compact_applied: true` in
+    /// the payload), so subsequent mutation post-reads preserve
+    /// `compact: true` instead of returning the full tree projection.
+    pub compact: bool,
 }
 
 /// Form-target sensitivity (§8).
@@ -271,6 +276,7 @@ struct GateLedger {
     app_kind: ComputerAppKind,
     last_read_desktop: bool,
     content_only: bool,
+    compact: bool,
     holder_notify: Arc<tokio::sync::Notify>,
 }
 
@@ -369,6 +375,7 @@ impl ComputerControlPort for SharedComputerControl {
                 fingerprint: self.lock.desktop_fingerprint(bot_id),
                 desktop: true,
                 content_only: false,
+                compact: false,
             });
         }
         let lock_observation = self.lock.observation(bot_id);
@@ -388,6 +395,7 @@ impl ComputerControlPort for SharedComputerControl {
                 fingerprint: self.lock.desktop_fingerprint(bot_id),
                 desktop: false,
                 content_only: ledger.is_some_and(|entry| entry.content_only),
+                compact: ledger.is_some_and(|entry| entry.compact),
             }),
             (None, Some(ledger)) => Some(ObservationRecord {
                 pid: None,
@@ -401,6 +409,7 @@ impl ComputerControlPort for SharedComputerControl {
                 // read writes both ledgers), so they are desktop-scoped.
                 desktop: true,
                 content_only: false,
+                compact: false,
             }),
         }
     }
@@ -414,6 +423,7 @@ impl ComputerControlPort for SharedComputerControl {
             entry.invalidated_snapshot_ids = observation.invalidated_snapshot_ids.clone();
             entry.last_read_desktop = observation.desktop;
             entry.content_only = !observation.desktop && observation.content_only;
+            entry.compact = !observation.desktop && observation.compact;
         }
         if observation.desktop {
             // Desktop-scoped read (§4.4 lists `get_desktop_state` right
@@ -516,6 +526,7 @@ impl ComputerControlPort for SharedComputerControl {
             entry.invalidated_snapshot_ids.clear();
             entry.last_read_desktop = false;
             entry.content_only = false;
+            entry.compact = false;
         }
         self.lock.note_observation(
             bot_id,
@@ -605,6 +616,7 @@ pub(crate) fn is_mutation_tool(raw_tool: &str) -> bool {
             | "set_window_frame"
             | "batch_actions"
             | "scroll_into_view"
+            | "clipboard_write"
     )
 }
 
@@ -685,6 +697,10 @@ fn observation_from_payload(payload: &ToolCallPayload, desktop: bool) -> Observa
     record.ui_tree_revision = field("ui_tree_revision").and_then(Value::as_u64);
     record.content_only = !desktop
         && field("content_only_applied")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    record.compact = !desktop
+        && field("compact_applied")
             .and_then(Value::as_bool)
             .unwrap_or(false);
     record.snapshot_id = field("snapshot_id")
@@ -1256,6 +1272,11 @@ pub(crate) async fn execute_computer_tool_call(
             {
                 obs.content_only = true;
             }
+            if raw_tool == "get_window_state"
+                && args.get("compact").and_then(Value::as_bool) == Some(true)
+            {
+                obs.compact = true;
+            }
             control.note_observation(bot_id, obs);
         } else if raw_tool == "bring_to_front" {
             if payload
@@ -1314,6 +1335,7 @@ pub(crate) async fn execute_computer_tool_call(
     };
     let preserve_content_only =
         raw_tool != "launch_app" && pre.as_ref().is_some_and(|obs| obs.content_only);
+    let preserve_compact = raw_tool != "launch_app" && pre.as_ref().is_some_and(|obs| obs.compact);
     // The window post-read asks for a screenshot exactly when the visual
     // policy allows forwarding (§4.4): same single post-read, no second
     // read. With `false` the driver returns no frame at all and the
@@ -1331,6 +1353,9 @@ pub(crate) async fn execute_computer_tool_call(
             });
             if preserve_content_only {
                 post_args["content_only"] = serde_json::json!(true);
+            }
+            if preserve_compact {
+                post_args["compact"] = serde_json::json!(true);
             }
             ("get_window_state", post_args)
         }
@@ -1364,6 +1389,9 @@ pub(crate) async fn execute_computer_tool_call(
     if let Some(mut post_observation) = post.clone() {
         if preserve_content_only && post_tool == "get_window_state" {
             post_observation.content_only = true;
+        }
+        if preserve_compact && post_tool == "get_window_state" {
+            post_observation.compact = true;
         }
         // §6.2 step 5: the post tree becomes the observation baseline.
         // A desktop post carries no window identity; keep the pre
@@ -1887,6 +1915,7 @@ mod tests {
             fingerprint: None,
             desktop: false,
             content_only: false,
+            compact: false,
         }
     }
 
@@ -4049,5 +4078,47 @@ mod tests {
         assert_eq!(launch_post_args["pid"], 99);
         assert_eq!(launch_post_args["window_id"], 2002);
         assert!(launch_post_args.get("content_only").is_none());
+    }
+
+    #[tokio::test]
+    async fn mutation_post_read_preserves_compact_projection() {
+        let control = FakeControl::new();
+        control.seed(ObservationRecord {
+            pid: Some(42),
+            window_id: Some(1001),
+            ui_tree_revision: Some(5),
+            compact: true,
+            ..ObservationRecord::default()
+        });
+        let provider = FakeProvider::new(vec![
+            (
+                "click",
+                payload(
+                    "clicked",
+                    Some(serde_json::json!({ "effect": "unverifiable" })),
+                ),
+            ),
+            (
+                "get_window_state",
+                payload("tree", Some(window_state_structured(8, "s2", ""))),
+            ),
+        ]);
+
+        let (_, is_err) = run(&provider, &control, "click", serde_json::json!({})).await;
+        assert!(!is_err);
+        let (_, post_args) = provider
+            .call_args
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|(n, _)| n.ends_with("__get_window_state"))
+            .cloned()
+            .expect("post get_window_state");
+        assert_eq!(post_args["compact"], true);
+        assert!(
+            control.observation(BOT).is_some_and(|obs| obs.compact),
+            "post-observation keeps the compact projection flag"
+        );
     }
 }

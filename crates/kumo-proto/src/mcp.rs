@@ -298,7 +298,7 @@ fn forbidden_code_exec_class(key: &str) -> Option<&'static str> {
 }
 
 /// The exact cua-driver (0.73.7) tools the model surface may see on a
-/// `computer-` server (37 names; Faz C contract §1.7).
+/// `computer-` server (39 names; Faz C contract §1.7).
 ///
 /// This is policy data, not driver configuration: the driver still advertises
 /// its full 63-tool surface and the dispatch gate plus the MCP manager's
@@ -325,6 +325,7 @@ pub const COMPUTER_TOOL_ALLOWLIST: &[&str] = &[
     "verify_state",
     "get_guide",
     "parse_visual_regions",
+    "clipboard_read",
     // Actions.
     "click",
     "double_click",
@@ -347,27 +348,36 @@ pub const COMPUTER_TOOL_ALLOWLIST: &[&str] = &[
     "set_agent_cursor_theme",
     "start_session",
     "end_session",
+    "clipboard_write",
 ];
 
 /// KumoBot-synthesized tools served by the computer middleware/relay
 /// (never forwarded as raw driver tools; every step runs through KumoBot gates).
 /// This list is separate from [`COMPUTER_TOOL_ALLOWLIST`] above, which
-/// stays the exact 37-name cua-driver partition (16 Reading + 21 Actions):
+/// stays the exact 39-name cua-driver partition (17 Reading + 22 Actions):
 /// synthetics join the model surface through the chain in
 /// [`is_model_surface_tool_allowed`] instead of inflating the driver
-/// partition. Class split: `wait_for_change` is a Reading tool,
-/// `scroll_into_view` (like `batch_actions`) is an Actions tool.
-pub const COMPUTER_SYNTHETIC_TOOLS: &[&str] =
-    &["batch_actions", "scroll_into_view", "wait_for_change"];
+/// partition. Class split: `wait_for_change`, `wait_for_window` and
+/// `list_screens` are Reading tools, `scroll_into_view` (like
+/// `batch_actions`) is an Actions tool.
+pub const COMPUTER_SYNTHETIC_TOOLS: &[&str] = &[
+    "batch_actions",
+    "scroll_into_view",
+    "wait_for_change",
+    "wait_for_window",
+    "list_screens",
+];
 
 /// KumoBot-synthesized tools that only read (never mutate the desktop):
 /// the Reading subset of [`COMPUTER_SYNTHETIC_TOOLS`]. `wait_for_change`
-/// polls reads until a change is observed; the other synthetics
-/// (`batch_actions`, `scroll_into_view`) act, so they stay mutations for
-/// takeover-holder purposes. Single source for the relay holder gate
-/// (`kumo-mcp::proxy`), whose mutation class must not refuse a read
-/// while the user holds control.
-pub const COMPUTER_SYNTHETIC_READ_TOOLS: &[&str] = &["wait_for_change"];
+/// polls reads until a change is observed, `wait_for_window` waits for a
+/// window to appear and `list_screens` enumerates displays; the other
+/// synthetics (`batch_actions`, `scroll_into_view`) act, so they stay
+/// mutations for takeover-holder purposes. Single source for the relay
+/// holder gate (`kumo-mcp::proxy`), whose mutation class must not refuse
+/// a read while the user holds control.
+pub const COMPUTER_SYNTHETIC_READ_TOOLS: &[&str] =
+    &["wait_for_change", "wait_for_window", "list_screens"];
 
 /// Whether `raw_tool` names a KumoBot-synthesized computer tool.
 pub fn is_computer_synthetic_tool(raw_tool: &str) -> bool {
@@ -1504,11 +1514,11 @@ mod tests {
 
     #[test]
     fn allowlist_never_contains_a_forbidden_tool() {
-        assert_eq!(COMPUTER_TOOL_ALLOWLIST.len(), 37);
+        assert_eq!(COMPUTER_TOOL_ALLOWLIST.len(), 39);
         let mut sorted: Vec<&&str> = COMPUTER_TOOL_ALLOWLIST.iter().collect();
         sorted.sort();
         sorted.dedup();
-        assert_eq!(sorted.len(), 37, "allowlist names are unique");
+        assert_eq!(sorted.len(), 39, "allowlist names are unique");
         for name in COMPUTER_TOOL_ALLOWLIST {
             assert_eq!(
                 computer_surface_forbidden_tool(name),
@@ -1571,9 +1581,14 @@ mod tests {
     fn synthetic_wait_and_scroll_tools_are_allowed_and_not_forbidden() {
         // Reading synthetic + Actions synthetic join via the synthetic
         // chain; the driver allowlist partition itself is unchanged.
-        assert_eq!(COMPUTER_SYNTHETIC_TOOLS.len(), 3);
-        assert_eq!(COMPUTER_TOOL_ALLOWLIST.len(), 37);
-        for name in ["wait_for_change", "scroll_into_view"] {
+        assert_eq!(COMPUTER_SYNTHETIC_TOOLS.len(), 5);
+        assert_eq!(COMPUTER_TOOL_ALLOWLIST.len(), 39);
+        for name in [
+            "wait_for_change",
+            "scroll_into_view",
+            "wait_for_window",
+            "list_screens",
+        ] {
             assert_eq!(computer_surface_forbidden_tool(name), None, "{name}");
             assert!(is_computer_synthetic_tool(name), "{name}");
             assert!(
@@ -1582,16 +1597,24 @@ mod tests {
             );
             assert!(
                 !COMPUTER_TOOL_ALLOWLIST.contains(&name),
-                "{name} stays out of the 37-name driver partition"
+                "{name} stays out of the 39-name driver partition"
             );
         }
         assert!(is_computer_synthetic_tool("waitForChange"));
         assert!(is_computer_synthetic_tool("scrollIntoView"));
-        // Read synthetics are exactly the Reading subset: `wait_for_change`
-        // reads, the other two act (`scroll_into_view` like `batch_actions`).
-        assert_eq!(COMPUTER_SYNTHETIC_READ_TOOLS, &["wait_for_change"]);
+        assert!(is_computer_synthetic_tool("waitForWindow"));
+        assert!(is_computer_synthetic_tool("listScreens"));
+        // Read synthetics are exactly the Reading subset: `wait_for_change`,
+        // `wait_for_window` and `list_screens` read, the other two act
+        // (`scroll_into_view` like `batch_actions`).
+        assert_eq!(
+            COMPUTER_SYNTHETIC_READ_TOOLS,
+            &["wait_for_change", "wait_for_window", "list_screens"]
+        );
         assert!(is_computer_synthetic_read_tool("wait_for_change"));
         assert!(is_computer_synthetic_read_tool("waitForChange"));
+        assert!(is_computer_synthetic_read_tool("wait_for_window"));
+        assert!(is_computer_synthetic_read_tool("list_screens"));
         assert!(!is_computer_synthetic_read_tool("scroll_into_view"));
         assert!(!is_computer_synthetic_read_tool("batch_actions"));
         assert!(!is_computer_synthetic_read_tool("click"));

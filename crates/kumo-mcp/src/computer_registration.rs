@@ -1567,8 +1567,8 @@ mod tests {
     }
 
     /// The forbidden complement of the allowlist (contract §1.7 table):
-    /// 2 composite runners, 12 browser-channel tools, clipboard ×2, config
-    /// ×2, update check, recording ×4, installers ×2, deprecated tree ×1.
+    /// 2 composite runners, 12 browser-channel tools, config ×2, update
+    /// check, recording ×4, installers ×2, deprecated tree ×1.
     const DRIVER_DENYLIST: &[&str] = &[
         "run_script",
         "run_steps",
@@ -1584,8 +1584,6 @@ mod tests {
         "browser_type",
         "get_browser_state",
         "page",
-        "clipboard_read",
-        "clipboard_write",
         "set_config",
         "get_config",
         "check_for_update",
@@ -2013,8 +2011,8 @@ mod tests {
 
         let allow: BTreeSet<&str> = COMPUTER_TOOL_ALLOWLIST.iter().copied().collect();
         let deny: BTreeSet<&str> = DRIVER_DENYLIST.iter().copied().collect();
-        assert_eq!(allow.len(), 37);
-        assert_eq!(deny.len(), 26);
+        assert_eq!(allow.len(), 39);
+        assert_eq!(deny.len(), 24);
         assert!(
             allow.is_disjoint(&deny),
             "allowlist ∩ denylist must be empty"
