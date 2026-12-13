@@ -7,13 +7,19 @@
 //! The decision itself is pure ([`lock_allows_mouse`] /
 //! [`lock_allows_key`]): an event passes iff it is injected
 //! (OS-set `LLMHF_INJECTED` / `LLKHF_INJECTED` flag — that is the
-//! agent's own `SendInput`, which must stay outside the lock), or,
-//! for the mouse only, iff the pointer is over the Devral pill, the
-//! × button, or an approval-card button while the card is visible
-//! (expanded by [`LOCK_SLOP_PX`]) so the user can still take over,
-//! stop the session, or answer a pending approval. The narration
-//! bubble is deliberately never in the pass-list: it is a readout,
-//! not a control. Every other hardware
+//! agent's own `SendInput`, which must stay outside the lock), or
+//! it is a mouse *move* (`WM_MOUSEMOVE`). Movement stays open by
+//! user decision ("hareket açık, tıklama kısıtlı"): swallowing
+//! moves made the user's pointer feel frozen system-wide (worst
+//! while the overlay windows were invisible), and a bare move
+//! cannot click, type, hand control back, or otherwise act — only
+//! the user watching the desktop needs the cursor to track. All
+//! other hardware mouse events (clicks, wheel) pass only over the
+//! Devral pill, the × button, or an approval-card button while the
+//! card is visible (expanded by [`LOCK_SLOP_PX`]) so the user can
+//! still take over, stop the session, or answer a pending
+//! approval. The narration bubble is deliberately never in the
+//! pass-list: it is a readout, not a control. Every other hardware
 //! keyboard event is swallowed; the secure attention sequence
 //! (Ctrl+Alt+Del / SAS) is handled by the OS on the secure desktop
 //! and cannot be intercepted by these hooks either way.
@@ -40,21 +46,28 @@ pub const LLMHF_INJECTED: u32 = 0x0000_0001;
 pub const LLKHF_INJECTED: u32 = 0x0000_0010;
 
 /// Whether a mouse event may pass the input lock. Injected events
-/// always pass. Hardware events pass only inside the pill, ×, or
-/// approval-card button rectangles (plus [`LOCK_SLOP_PX`]); a
-/// hidden button is `None` and never passes (rect edges are
-/// exclusive, like `RECT`). The approval rects are `Some` exactly
-/// while the approval card is visible, so its buttons stay
-/// clickable under the lock and dead the moment the card hides.
+/// always pass, and so do mouse *moves* (`is_move`, i.e.
+/// `WM_MOUSEMOVE`): movement stays open while clicks stay
+/// restricted — a move alone cannot act on the desktop, and
+/// swallowing moves froze the user's pointer system-wide. Every
+/// other hardware event (clicks, and the wheel: `WM_MOUSEWHEEL`
+/// is *not* a move, so the hook passes `is_move = false` for it)
+/// passes only inside the pill, ×, or approval-card button
+/// rectangles (plus [`LOCK_SLOP_PX`]); a hidden button is `None`
+/// and never passes (rect edges are exclusive, like `RECT`). The
+/// approval rects are `Some` exactly while the approval card is
+/// visible, so its buttons stay clickable under the lock and dead
+/// the moment the card hides.
 pub fn lock_allows_mouse(
     injected: bool,
+    is_move: bool,
     point: (i32, i32),
     pill: Option<MonitorRect>,
     close: Option<MonitorRect>,
     approval_allow: Option<MonitorRect>,
     approval_deny: Option<MonitorRect>,
 ) -> bool {
-    if injected {
+    if injected || is_move {
         return true;
     }
     pill.is_some_and(|rect| point_in_rect_with_slop(point, rect, LOCK_SLOP_PX))
@@ -352,6 +365,10 @@ mod imp {
     /// `HC_ACTION`: the only code for which `lParam` carries a
     /// valid hook struct; negative codes must be passed on.
     const HC_ACTION: i32 = 0;
+    /// `WM_MOUSEMOVE` (winuser.h): the only mouse message the lock
+    /// lets through everywhere ("hareket açık, tıklama kısıtlı").
+    /// `WM_MOUSEWHEEL` (0x020A) deliberately does not match here.
+    const WM_MOUSEMOVE: usize = 0x0200;
 
     static MOUSE_HOOK: AtomicUsize = AtomicUsize::new(0);
     static KEY_HOOK: AtomicUsize = AtomicUsize::new(0);
@@ -479,6 +496,7 @@ mod imp {
         let (pill, close, approval_allow, approval_deny) = STATE.rects();
         if lock_allows_mouse(
             injected,
+            w_param == WM_MOUSEMOVE,
             (info.pt.x, info.pt.y),
             pill,
             close,
@@ -547,18 +565,28 @@ mod tests {
     fn injected_mouse_always_passes() {
         assert!(lock_allows_mouse(
             true,
+            false,
             (0, 0),
             Some(pill()),
             Some(close()),
             None,
             None
         ));
-        assert!(lock_allows_mouse(true, (0, 0), None, None, None, None));
+        assert!(lock_allows_mouse(
+            true,
+            false,
+            (0, 0),
+            None,
+            None,
+            None,
+            None
+        ));
     }
 
     #[test]
     fn hardware_mouse_passes_on_pill_and_close() {
         assert!(lock_allows_mouse(
+            false,
             false,
             (960, 1050),
             Some(pill()),
@@ -567,6 +595,7 @@ mod tests {
             None
         ));
         assert!(lock_allows_mouse(
+            false,
             false,
             (1890, 30),
             Some(pill()),
@@ -579,6 +608,7 @@ mod tests {
         // including) right+slop / bottom+slop.
         assert!(lock_allows_mouse(
             false,
+            false,
             (872, 1032),
             Some(pill()),
             None,
@@ -586,6 +616,7 @@ mod tests {
             None
         ));
         assert!(!lock_allows_mouse(
+            false,
             false,
             (1052, 1072),
             Some(pill()),
@@ -599,6 +630,7 @@ mod tests {
     fn hardware_mouse_outside_buttons_is_swallowed() {
         assert!(!lock_allows_mouse(
             false,
+            false,
             (960, 540),
             Some(pill()),
             Some(close()),
@@ -607,6 +639,7 @@ mod tests {
         ));
         assert!(!lock_allows_mouse(
             false,
+            false,
             (0, 0),
             Some(pill()),
             Some(close()),
@@ -614,6 +647,7 @@ mod tests {
             None
         ));
         assert!(!lock_allows_mouse(
+            false,
             false,
             (1919, 1079),
             Some(pill()),
@@ -628,6 +662,7 @@ mod tests {
         // 4 px left of the pill passes, 5 px does not.
         assert!(lock_allows_mouse(
             false,
+            false,
             (868, 1050),
             Some(pill()),
             None,
@@ -635,6 +670,7 @@ mod tests {
             None
         ));
         assert!(!lock_allows_mouse(
+            false,
             false,
             (867, 1050),
             Some(pill()),
@@ -645,6 +681,7 @@ mod tests {
         // Right edge: `right + slop` stays exclusive.
         assert!(lock_allows_mouse(
             false,
+            false,
             (1051, 1050),
             Some(pill()),
             None,
@@ -652,6 +689,7 @@ mod tests {
             None
         ));
         assert!(!lock_allows_mouse(
+            false,
             false,
             (1052, 1050),
             Some(pill()),
@@ -662,6 +700,7 @@ mod tests {
         // Top edge of the ×, and just above it.
         assert!(lock_allows_mouse(
             false,
+            false,
             (1890, 8),
             None,
             Some(close()),
@@ -669,6 +708,7 @@ mod tests {
             None
         ));
         assert!(!lock_allows_mouse(
+            false,
             false,
             (1890, 7),
             None,
@@ -685,6 +725,7 @@ mod tests {
         // else, while the × stays clickable.
         assert!(!lock_allows_mouse(
             false,
+            false,
             (960, 1050),
             None,
             Some(close()),
@@ -693,6 +734,7 @@ mod tests {
         ));
         assert!(lock_allows_mouse(
             false,
+            false,
             (1890, 30),
             None,
             Some(close()),
@@ -701,6 +743,7 @@ mod tests {
         ));
         assert!(!lock_allows_mouse(
             false,
+            false,
             (1890, 30),
             Some(pill()),
             None,
@@ -708,6 +751,7 @@ mod tests {
             None
         ));
         assert!(!lock_allows_mouse(
+            false,
             false,
             (960, 1050),
             None,
@@ -730,6 +774,7 @@ mod tests {
         // even with the pill hidden (holder None).
         assert!(lock_allows_mouse(
             false,
+            false,
             (589, 498),
             None,
             None,
@@ -737,6 +782,7 @@ mod tests {
             Some(approval_deny())
         ));
         assert!(lock_allows_mouse(
+            false,
             false,
             (751, 498),
             None,
@@ -748,6 +794,7 @@ mod tests {
         // 5 px does not).
         assert!(lock_allows_mouse(
             false,
+            false,
             (508, 498),
             None,
             None,
@@ -755,6 +802,7 @@ mod tests {
             None
         ));
         assert!(!lock_allows_mouse(
+            false,
             false,
             (507, 498),
             None,
@@ -765,6 +813,7 @@ mod tests {
         // The card body above the buttons stays swallowed: only
         // the button rects (plus slop) pass, not the whole card.
         assert!(!lock_allows_mouse(
+            false,
             false,
             (589, 450),
             None,
@@ -780,6 +829,7 @@ mod tests {
         // sit are swallowed like anywhere else under the lock.
         assert!(!lock_allows_mouse(
             false,
+            false,
             (589, 498),
             None,
             None,
@@ -788,6 +838,7 @@ mod tests {
         ));
         assert!(!lock_allows_mouse(
             false,
+            false,
             (751, 498),
             Some(pill()),
             Some(close()),
@@ -795,7 +846,101 @@ mod tests {
             None
         ));
         // Injected events still pass everywhere, card or not.
-        assert!(lock_allows_mouse(true, (589, 498), None, None, None, None));
+        assert!(lock_allows_mouse(
+            true,
+            false,
+            (589, 498),
+            None,
+            None,
+            None,
+            None
+        ));
+    }
+
+    #[test]
+    fn hardware_mouse_move_passes_outside_buttons() {
+        // "hareket açık, tıklama kısıtlı": a hardware WM_MOUSEMOVE
+        // (`is_move = true`) passes everywhere, button rects or not.
+        assert!(lock_allows_mouse(
+            false,
+            true,
+            (960, 540),
+            Some(pill()),
+            Some(close()),
+            None,
+            None
+        ));
+        assert!(lock_allows_mouse(
+            false,
+            true,
+            (0, 0),
+            None,
+            None,
+            None,
+            None
+        ));
+        // Even over a hidden pill's old spot a move passes (it acts
+        // on nothing; only the pass-list clicks stay restricted).
+        assert!(lock_allows_mouse(
+            false,
+            true,
+            (960, 1050),
+            None,
+            None,
+            None,
+            None
+        ));
+    }
+
+    #[test]
+    fn hardware_mouse_wheel_outside_buttons_is_swallowed() {
+        // WM_MOUSEWHEEL (0x020A) is not a move: the hook passes
+        // `is_move = false` for it, so a wheel event outside the
+        // button rects is swallowed like a click there. (This is
+        // the `is_move = false` rect-outside shape, named for the
+        // wheel case it represents at the hook boundary.)
+        assert!(!lock_allows_mouse(
+            false,
+            false,
+            (960, 540),
+            Some(pill()),
+            Some(close()),
+            None,
+            None
+        ));
+        assert!(!lock_allows_mouse(
+            false,
+            false,
+            (960, 540),
+            None,
+            None,
+            None,
+            None
+        ));
+    }
+
+    #[test]
+    fn injected_mouse_move_still_passes() {
+        // Injected moves passed before and still do (both arms of
+        // `injected || is_move` admit them).
+        assert!(lock_allows_mouse(
+            true,
+            true,
+            (0, 0),
+            None,
+            None,
+            None,
+            None
+        ));
+        assert!(lock_allows_mouse(
+            true,
+            true,
+            (960, 540),
+            Some(pill()),
+            Some(close()),
+            None,
+            None
+        ));
     }
 
     #[test]

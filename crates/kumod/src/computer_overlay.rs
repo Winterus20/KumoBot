@@ -38,10 +38,14 @@ use std::time::Duration;
 mod approval;
 /// Narration bubble: pure visibility window and placement.
 mod bubble;
-/// Pure orbit-light geometry (`perimeter_point`, lap timing).
+/// Pure orbit-light geometry + comet sprites (`perimeter_point`,
+/// lap timing, directional beam generation).
 mod lights;
 /// Pure input-lock decision plus the Windows LL hooks.
 mod lock;
+/// Per-pixel-alpha presentation helpers (GDI alpha fixup, sprite
+/// blit, text background modes).
+mod sprite;
 
 /// Pill window size in logical pixels. Sized for the longer label
 /// ("Ajana geri ver") at the UI font size below.
@@ -67,6 +71,17 @@ pub const HTTP_TIMEOUT: Duration = Duration::from_secs(3);
 /// How long the pill stays disabled after a takeover click: until the
 /// holder actually changes (proven by a poll) or this elapses.
 pub const TAKEOVER_DISABLE: Duration = Duration::from_secs(3);
+/// Grace period for a continuously `Disconnected` session: the wire
+/// state drops to `disconnected` during ordinary gaps between tool
+/// calls (10 s+), so the overlay must not exit on the first such poll;
+/// only 120 s of uninterrupted disconnected time ends it.
+pub const DISCONNECTED_GRACE: Duration = Duration::from_secs(120);
+
+/// Whether a continuous disconnected stretch has exhausted
+/// [`DISCONNECTED_GRACE`] (`>=`, so exactly 120 s already exits).
+pub fn disconnected_grace_exceeded(elapsed: Duration) -> bool {
+    elapsed >= DISCONNECTED_GRACE
+}
 
 /// Session state as read from the DTO wire string. Mirrors
 /// `kumo_proto::ComputerSessionState` spellings; anything else is
@@ -108,7 +123,10 @@ pub fn parse_state_wire(wire: &str) -> StateKind {
 
 /// Whether a session in this state is live, i.e. the overlay panel
 /// belongs on screen. Everything outside the live set (Off, Stopped,
-/// Disconnected, NoDriver, Unknown) ends the overlay process.
+/// Disconnected, NoDriver, Unknown) is not-live; of those, only
+/// Off/Stopped/NoDriver/Unknown end the overlay immediately (see
+/// [`decide`]) — Disconnected gets the [`DISCONNECTED_GRACE`] period
+/// in the poll loop before it ends the process.
 pub fn is_live_state(state: StateKind) -> bool {
     matches!(
         state,
@@ -147,8 +165,16 @@ pub struct OverlayDecision {
 }
 
 /// Pure visibility decision: live state + holder -> panel.
+/// `Disconnected` is the one non-live exception: sessions flap into
+/// it during ordinary gaps between tool calls (the liveness window
+/// is seconds, model thinking is not), and the pill must stay
+/// clickable exactly then — so Disconnected keeps the same
+/// holder-driven panel as live states and never exits here. The
+/// poll loop's [`DISCONNECTED_GRACE`] deadline is what eventually
+/// exits a session that stays disconnected. Every other non-live
+/// state (Off/Stopped/NoDriver/Unknown) exits immediately as before.
 pub fn decide(state: StateKind, holder: HolderKind) -> OverlayDecision {
-    if !is_live_state(state) {
+    if state != StateKind::Disconnected && !is_live_state(state) {
         return OverlayDecision {
             should_exit: true,
             pill_visible: false,
@@ -895,6 +921,12 @@ mod http {
         /// Set by the first refresh that sees holder Bot, cleared
         /// when the holder leaves Bot; drives the orbit lights.
         pub orbit_started_at: Option<Instant>,
+        /// UI-thread light presentation caches: last ULW placement
+        /// (rect + travel direction) per light, written by the
+        /// orbit move and read back by `WM_PAINT` so a repaint
+        /// re-presents exactly what the last move presented.
+        pub shown_light0: Option<(MonitorRect, super::lights::LightDir)>,
+        pub shown_light1: Option<(MonitorRect, super::lights::LightDir)>,
     }
 
     impl Default for SharedState {
@@ -920,6 +952,8 @@ mod http {
                 bubble_rect: None,
                 shown_bubble_text: None,
                 orbit_started_at: None,
+                shown_light0: None,
+                shown_light1: None,
             }
         }
     }
@@ -982,11 +1016,16 @@ mod http {
     /// Poll loop: GET every second, store the snapshot, call `notify`
     /// (the Win32 layer posts `WM_APP + 0x10` there). Exits — via
     /// `exited` in the shared state — when the session leaves the live
-    /// set, when the bot is gone (404), or after
-    /// [`MAX_TRANSIENT_POLL_ERRORS`] consecutive failures.
+    /// set (Disconnected only after [`super::DISCONNECTED_GRACE`] of
+    /// continuous disconnected polls), when the bot is gone (404), or
+    /// after [`MAX_TRANSIENT_POLL_ERRORS`] consecutive failures.
     #[allow(dead_code)] // driven by the Win32 layer; fetch paths are test-covered
     pub fn poll_loop(shared: &Shared, notify: impl Fn()) {
         let mut consecutive_errors: u32 = 0;
+        // First poll instant of the current uninterrupted
+        // Disconnected stretch; `None` while live (reset on any
+        // non-Disconnected snapshot).
+        let mut disconnected_since: Option<Instant> = None;
         loop {
             match fetch_overlay_state(&shared.config) {
                 PollFetch::Snapshot {
@@ -996,7 +1035,23 @@ mod http {
                     narration,
                 } => {
                     consecutive_errors = 0;
-                    let decision = super::decide(state, holder);
+                    let mut decision = super::decide(state, holder);
+                    // Disconnected grace: `decide` never exits for
+                    // Disconnected, so the loop owns the deadline —
+                    // continuous disconnected time (reset whenever a
+                    // live state returns) past DISCONNECTED_GRACE
+                    // flips the decision to exit via the normal
+                    // exited+break path below.
+                    let grace_exceeded = if state == StateKind::Disconnected {
+                        let since = *disconnected_since.get_or_insert_with(Instant::now);
+                        super::disconnected_grace_exceeded(since.elapsed())
+                    } else {
+                        disconnected_since = None;
+                        false
+                    };
+                    if grace_exceeded {
+                        decision.should_exit = true;
+                    }
                     let should_exit = decision.should_exit;
                     {
                         let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -1263,7 +1318,7 @@ mod win32 {
     #![allow(clippy::upper_case_acronyms)]
 
     use std::ffi::c_void;
-    use std::sync::{Arc, OnceLock};
+    use std::sync::{Arc, Mutex, OnceLock};
 
     use tracing::{info, warn};
 
@@ -1274,7 +1329,6 @@ mod win32 {
     };
     use super::bubble::{bubble_rect_for_cursor, bubble_visible, BUBBLE_HEIGHT, BUBBLE_WIDTH};
     use super::http::{on_approval_click, on_close_click, on_pill_click, poll_loop, Shared};
-    use super::lights::LIGHT_SIZE;
     use super::{
         close_rect, pill_rect, HolderKind, MonitorRect, OverlayConfig, CLOSE_SIZE, EDGE_MARGIN,
         PILL_HEIGHT, PILL_WIDTH,
@@ -1286,6 +1340,7 @@ mod win32 {
     type HBRUSH = *mut c_void;
     type HRGN = *mut c_void;
     type HGDIOBJ = *mut c_void;
+    type HBITMAP = *mut c_void;
     type HMONITOR = *mut c_void;
 
     /// `WM_APP + 0x10`: the poll thread has a fresh snapshot.
@@ -1310,12 +1365,22 @@ mod win32 {
     const SW_HIDE: i32 = 0;
     const SW_SHOWNOACTIVATE: i32 = 4;
     const SWP_NOACTIVATE: u32 = 0x0010;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOSIZE: u32 = 0x0001;
 
     const MONITOR_DEFAULTTOPRIMARY: u32 = 2;
     /// `WDA_EXCLUDEFROMCAPTURE` (Windows 10 2004+): the window is
     /// excluded from screen-capture surfaces, so the agent's own
     /// screenshots never contain the overlay.
     const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
+    /// `ULW_ALPHA` (winuser.h): `UpdateLayeredWindow` takes
+    /// per-pixel alpha from the source surface bytes (with
+    /// `AlphaFormat = AC_SRC_ALPHA` in the blend function). This
+    /// is the *only* presentation path now: constant-alpha
+    /// `SetLayeredWindowAttributes` cannot express the comet
+    /// sprites' graded alpha, and GDI-painted surfaces need the
+    /// per-pixel fixup in the `sprite` module either way.
+    const ULW_ALPHA: u32 = 0x0000_0002;
 
     const TIMER_ID: usize = 1;
     /// ~33 ms UI-thread timer that repositions the orbit lights
@@ -1405,6 +1470,51 @@ mod win32 {
         hover_time: u32,
     }
 
+    /// `BLENDFUNCTION` (winuser.h) for `UpdateLayeredWindow`:
+    /// `blend_op`/`blend_flags` 0, full-opacity source constant,
+    /// `alpha_format = AC_SRC_ALPHA` (1) for premultiplied
+    /// per-pixel alpha.
+    #[allow(dead_code)] // fields are read by the OS across the FFI boundary
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct BlendFunction {
+        blend_op: u8,
+        blend_flags: u8,
+        source_constant_alpha: u8,
+        alpha_format: u8,
+    }
+
+    /// `BITMAPINFOHEADER` (wingdi.h), filled by us for
+    /// `CreateDIBSection`: 32 bpp, negative height = top-down so
+    /// row 0 is the window's top row and the buffer layout
+    /// matches `sprite`'s premultiplied BGRA sprites.
+    #[allow(dead_code)] // fields are read by the OS across the FFI boundary
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct BitmapInfoHeader {
+        size: u32,
+        width: i32,
+        height: i32,
+        planes: u16,
+        bit_count: u16,
+        compression: u32,
+        size_image: u32,
+        x_pels_per_meter: i32,
+        y_pels_per_meter: i32,
+        colors_used: u32,
+        colors_important: u32,
+    }
+
+    /// `BITMAPINFO` (wingdi.h): header plus one colour slot
+    /// (`BI_RGB` ignores it, but the struct must cover the
+    /// header the OS reads).
+    #[allow(dead_code)] // fields are read by the OS across the FFI boundary
+    #[repr(C)]
+    struct BitmapInfo {
+        header: BitmapInfoHeader,
+        colors: [u32; 1],
+    }
+
     #[link(name = "user32")]
     extern "system" {
         fn RegisterClassW(class: *const WndClass) -> u16;
@@ -1424,6 +1534,8 @@ mod win32 {
         ) -> HWND;
         fn DefWindowProcW(hwnd: HWND, msg: u32, w_param: usize, l_param: isize) -> isize;
         fn ShowWindow(hwnd: HWND, show: i32) -> i32;
+        fn SetProcessDpiAwarenessContext(context: *mut std::ffi::c_void) -> i32;
+        fn IsWindowVisible(hwnd: HWND) -> i32;
         fn DestroyWindow(hwnd: HWND) -> i32;
         fn PostQuitMessage(exit_code: i32);
         fn GetMessageW(msg: *mut Msg, hwnd: HWND, min: u32, max: u32) -> i32;
@@ -1435,7 +1547,6 @@ mod win32 {
         fn GetCursorPos(point: *mut Point) -> i32;
         fn BeginPaint(hwnd: HWND, paint: *mut PaintStruct) -> HDC;
         fn EndPaint(hwnd: HWND, paint: *const PaintStruct) -> i32;
-        fn SetWindowRgn(hwnd: HWND, region: HRGN, redraw: i32) -> i32;
         fn SetWindowPos(
             hwnd: HWND,
             after: HWND,
@@ -1449,6 +1560,18 @@ mod win32 {
         fn GetMonitorInfoW(monitor: HMONITOR, info: *mut MonitorInfo) -> i32;
         fn GetSystemMetrics(index: i32) -> i32;
         fn SetWindowDisplayAffinity(hwnd: HWND, affinity: u32) -> i32;
+        fn UpdateLayeredWindow(
+            hwnd: HWND,
+            dst_dc: HDC,
+            dst: *const Point,
+            size: *const Point, // SIZE {cx, cy} has Point's layout
+            src_dc: HDC,
+            src: *const Point,
+            key_color: u32,
+            blend: *const BlendFunction,
+            flags: u32,
+        ) -> i32;
+        fn GetWindowRect(hwnd: HWND, rect: *mut Rect) -> i32;
         fn TrackMouseEvent(track: *mut TrackMouseEvent) -> i32;
         fn LoadCursorW(instance: *mut c_void, cursor: *const u16) -> *mut c_void;
         fn SetTimer(hwnd: HWND, id: usize, milliseconds: u32, proc: *const c_void) -> usize;
@@ -1463,7 +1586,16 @@ mod win32 {
 
     #[link(name = "gdi32")]
     extern "system" {
-        fn CreateEllipticRgn(left: i32, top: i32, right: i32, bottom: i32) -> HRGN;
+        fn CreateCompatibleDC(dc: HDC) -> HDC;
+        fn CreateDIBSection(
+            dc: HDC,
+            info: *const BitmapInfo,
+            usage: u32,
+            bits: *mut *mut c_void,
+            section: *mut c_void,
+            offset: u32,
+        ) -> HBITMAP;
+        fn DeleteDC(dc: HDC) -> i32;
         fn CreateRoundRectRgn(
             left: i32,
             top: i32,
@@ -1494,6 +1626,7 @@ mod win32 {
             face: *const u16,
         ) -> HFONT;
         fn SetBkMode(dc: HDC, mode: i32) -> i32;
+        fn SetBkColor(dc: HDC, color: u32) -> u32;
         fn SetTextColor(dc: HDC, color: u32) -> u32;
         fn DrawTextW(dc: HDC, text: *const u16, length: i32, rect: *mut Rect, format: u32) -> i32;
     }
@@ -1590,10 +1723,254 @@ mod win32 {
                 || raw == shared.light1_hwnd.load(std::sync::atomic::Ordering::SeqCst))
     }
 
-    /// Reposition both orbit lights for the current lap phase.
-    /// Called from the refresh path (first show) and from the
-    /// 33 ms orbit timer; does nothing unless the holder is the
-    /// bot and the orbit clock is running.
+    /// One window's presentation surface: a compatible memory DC
+    /// holding a 32 bpp top-down DIB section, created once and
+    /// reused for the process lifetime (recreated only if the
+    /// required size ever changes). All painting happens into
+    /// this DC; [`LayeredSurface::present`] pushes it to the
+    /// layered window with `UpdateLayeredWindow`. The surface is
+    /// *not* dropped at exit (the OS reclaims the handles with
+    /// the process), so there is deliberately no `Drop` impl —
+    /// `destroy` exists only for the size-change recreation path.
+    struct LayeredSurface {
+        dc: HDC,
+        dib: HBITMAP,
+        old_bmp: HGDIOBJ,
+        bits: *mut u8,
+        bits_len: usize,
+        width: i32,
+        height: i32,
+    }
+
+    // SAFETY: GDI handles and the DIB bits are only ever touched on
+    // the overlay UI thread (every `LayeredSurface`/`SurfaceSet`
+    // access goes through the `SURFACES` mutex from that thread's
+    // paint/refresh paths); the mutex makes the set itself safe to
+    // share, this impl only satisfies the `Send` bound it requires.
+    unsafe impl Send for LayeredSurface {}
+
+    impl LayeredSurface {
+        fn create(width: i32, height: i32) -> Option<Self> {
+            if width <= 0 || height <= 0 {
+                return None;
+            }
+            let bits_len = usize::try_from(width)
+                .ok()?
+                .checked_mul(usize::try_from(height).ok()?)?
+                .checked_mul(4)?;
+            // SAFETY: plain GDI surface creation on our own
+            // compatible DC; every fallible step is null-checked
+            // before the surface is handed out.
+            unsafe {
+                let dc = CreateCompatibleDC(std::ptr::null_mut());
+                if dc.is_null() {
+                    return None;
+                }
+                let mut info: BitmapInfo = std::mem::zeroed();
+                info.header.size = std::mem::size_of::<BitmapInfoHeader>() as u32;
+                info.header.width = width;
+                info.header.height = -height; // top-down rows
+                info.header.planes = 1;
+                info.header.bit_count = 32;
+                info.header.compression = 0; // BI_RGB
+                let mut bits_ptr: *mut c_void = std::ptr::null_mut();
+                let dib = CreateDIBSection(
+                    dc,
+                    &info,
+                    0, // DIB_RGB_COLORS
+                    &mut bits_ptr,
+                    std::ptr::null_mut(),
+                    0,
+                );
+                if dib.is_null() || bits_ptr.is_null() {
+                    DeleteDC(dc);
+                    return None;
+                }
+                let old_bmp = SelectObject(dc, dib);
+                let surface = Self {
+                    dc,
+                    dib,
+                    old_bmp,
+                    bits: bits_ptr.cast::<u8>(),
+                    bits_len,
+                    width,
+                    height,
+                };
+                // CreateDIBSection does not guarantee zeroed
+                // bits for BI_RGB; start transparent black.
+                std::ptr::write_bytes(surface.bits, 0, surface.bits_len);
+                Some(surface)
+            }
+        }
+
+        /// Release the GDI handles (size-change path only) and
+        /// reset to the empty state.
+        fn destroy(&mut self) {
+            let dc = std::mem::replace(&mut self.dc, std::ptr::null_mut());
+            let dib = std::mem::replace(&mut self.dib, std::ptr::null_mut());
+            let old_bmp = std::mem::replace(&mut self.old_bmp, std::ptr::null_mut());
+            self.bits = std::ptr::null_mut();
+            self.bits_len = 0;
+            self.width = 0;
+            self.height = 0;
+            // SAFETY: handles are ours from `create`; the stock
+            // bitmap is selected back before the DIB is deleted.
+            unsafe {
+                if !dc.is_null() {
+                    if !old_bmp.is_null() {
+                        SelectObject(dc, old_bmp);
+                    }
+                    if !dib.is_null() {
+                        DeleteObject(dib);
+                    }
+                    DeleteDC(dc);
+                } else if !dib.is_null() {
+                    DeleteObject(dib);
+                }
+            }
+        }
+
+        /// Recreate at a new size when needed; `true` when the
+        /// surface is usable at (`width`, `height`) afterwards.
+        fn ensure_size(&mut self, width: i32, height: i32) -> bool {
+            if self.width == width && self.height == height && !self.dc.is_null() {
+                return true;
+            }
+            self.destroy();
+            match Self::create(width, height) {
+                Some(surface) => {
+                    *self = surface;
+                    true
+                }
+                None => false,
+            }
+        }
+
+        /// Reset every pixel to transparent black (the unpainted
+        /// state `fix_alpha_in_place` reads as alpha 0).
+        fn clear(&mut self) {
+            if !self.bits.is_null() && self.bits_len > 0 {
+                // SAFETY: bits/bits_len came from CreateDIBSection.
+                unsafe {
+                    std::ptr::write_bytes(self.bits, 0, self.bits_len);
+                }
+            }
+        }
+
+        fn bits_slice_mut(&mut self) -> &mut [u8] {
+            if self.bits.is_null() {
+                &mut []
+            } else {
+                // SAFETY: bits_len is the section's exact size.
+                unsafe { std::slice::from_raw_parts_mut(self.bits, self.bits_len) }
+            }
+        }
+
+        /// Present the surface as the window's pixels at
+        /// (`x`, `y`) with size (`width`, `height`) — ULW owns
+        /// geometry, so callers never move/resize layered windows
+        /// with `SetWindowPos`. The source is the surface's
+        /// top-left; `width`/`height` may be smaller than the
+        /// surface (the lights present one orientation's slice of
+        /// their square max-size surface).
+        fn present(&self, hwnd: HWND, x: i32, y: i32, width: i32, height: i32) -> bool {
+            if self.dc.is_null() {
+                return false;
+            }
+            let blend = BlendFunction {
+                blend_op: 0,
+                blend_flags: 0,
+                source_constant_alpha: 255,
+                alpha_format: 1, // AC_SRC_ALPHA (premultiplied)
+            };
+            let dst = Point { x, y };
+            let size = Point {
+                x: width,
+                y: height,
+            };
+            let src = Point { x: 0, y: 0 };
+            // SAFETY: hwnd/src_dc/blend are this thread's own
+            // objects, valid for the call; null dst_dc means the
+            // window surface is updated directly.
+            let ok = unsafe {
+                UpdateLayeredWindow(
+                    hwnd,
+                    std::ptr::null_mut(),
+                    &dst,
+                    &size,
+                    self.dc,
+                    &src,
+                    0,
+                    &blend,
+                    ULW_ALPHA,
+                )
+            };
+            if ok == 0 {
+                // SAFETY: plain last-error read after the failure.
+                let err = unsafe { GetLastError() };
+                warn!(
+                    error_code = err,
+                    hwnd = hwnd as usize,
+                    "UpdateLayeredWindow failed; overlay window may not appear"
+                );
+                false
+            } else {
+                true
+            }
+        }
+    }
+
+    /// Every window's surface, created lazily on first render and
+    /// then kept for the process lifetime. Guarded by a mutex
+    /// purely for static storage; all access happens on the UI
+    /// thread.
+    #[derive(Default)]
+    struct SurfaceSet {
+        pill: Option<LayeredSurface>,
+        close: Option<LayeredSurface>,
+        light0: Option<LayeredSurface>,
+        light1: Option<LayeredSurface>,
+        approval: Option<LayeredSurface>,
+        bubble: Option<LayeredSurface>,
+    }
+
+    static SURFACES: OnceLock<Mutex<SurfaceSet>> = OnceLock::new();
+
+    fn surfaces() -> &'static Mutex<SurfaceSet> {
+        SURFACES.get_or_init(|| Mutex::new(SurfaceSet::default()))
+    }
+
+    /// Raise one window to the top of the topmost band *without*
+    /// touching geometry: `SetWindowPos` with `NOMOVE | NOSIZE`
+    /// changes only z-order, so it can never fight ULW's
+    /// position/size. This is the sole remaining `SetWindowPos`
+    /// role besides window creation.
+    fn raise_topmost(hwnd: HWND) {
+        if hwnd.is_null() {
+            return;
+        }
+        // SAFETY: our own window; NOACTIVATE keeps focus where it
+        // is, NOMOVE/NOSIZE keeps the ULW geometry untouched.
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                (-1_isize) as HWND,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+            );
+        }
+    }
+
+    /// Reposition + repaint both orbit lights for the current
+    /// lap phase. ULW is the single geometry source: each light's
+    /// placement (rect + direction) is cached in the shared state,
+    /// its sprite surface presented at that rect, and only then
+    /// is z-order reasserted. Called from the refresh path (first
+    /// show) and from the 33 ms orbit timer; does nothing unless
+    /// the holder is the bot and the orbit clock is running.
     fn move_orbit_lights(shared: &Shared) {
         let started_at = {
             let guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
@@ -1608,30 +1985,67 @@ mod win32 {
             return;
         };
         let monitor = primary_monitor_rect();
-        let points = super::lights::orbit_points(monitor, started_at.elapsed());
-        let topmost = (-1_isize) as HWND;
+        let placements = super::lights::orbit_placements(monitor, started_at.elapsed());
         let lights = [
             shared.light0_hwnd.load(std::sync::atomic::Ordering::SeqCst),
             shared.light1_hwnd.load(std::sync::atomic::Ordering::SeqCst),
         ];
-        for (raw, point) in lights.iter().zip(points) {
+        for (index, (raw, placement)) in lights.iter().zip(placements).enumerate() {
             if *raw == 0 {
                 continue;
             }
-            let (x, y) = super::lights::light_top_left(point);
-            // SAFETY: our own windows; NOACTIVATE keeps focus
-            // where it is, and the topmost insert-after keeps the
-            // lights on top of the desktop.
+            {
+                let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                if index == 0 {
+                    guard.shown_light0 = Some(placement);
+                } else {
+                    guard.shown_light1 = Some(placement);
+                }
+            }
+            let hwnd = *raw as HWND;
+            render_window(hwnd, false, None);
+            raise_topmost(hwnd);
+        }
+    }
+
+    /// Re-assert HWND_TOPMOST for the visible non-light windows on
+    /// the orbit tick. Geometry is ULW-owned, so this uses only
+    /// `NOMOVE | NOSIZE` (see [`raise_topmost`]) and never moves or
+    /// resizes a window. An activated window in the topmost band (the
+    /// chat app while the user talks to it) otherwise slides above
+    /// a static pill between poll refreshes: the lights never
+    /// vanished because their 33 ms timer re-raises them, the pill
+    /// (raised only on poll refresh) did — it sat visibly correct
+    /// in enumeration yet never composited above the active chat.
+    fn reassert_topmost(shared: &Shared) {
+        let topmost = (-1_isize) as HWND;
+        let windows = [
+            shared.pill_hwnd.load(std::sync::atomic::Ordering::SeqCst),
+            shared.close_hwnd.load(std::sync::atomic::Ordering::SeqCst),
+            shared
+                .approval_hwnd
+                .load(std::sync::atomic::Ordering::SeqCst),
+            shared.bubble_hwnd.load(std::sync::atomic::Ordering::SeqCst),
+        ];
+        for raw in windows {
+            if raw == 0 {
+                continue;
+            }
+            let hwnd = raw as HWND;
+            // SAFETY: our own windows; NOMOVE/NOSIZE keeps geometry,
+            // NOACTIVATE keeps focus where it is.
             unsafe {
-                SetWindowPos(
-                    *raw as HWND,
-                    topmost,
-                    x,
-                    y,
-                    LIGHT_SIZE,
-                    LIGHT_SIZE,
-                    SWP_NOACTIVATE,
-                );
+                if IsWindowVisible(hwnd) != 0 {
+                    SetWindowPos(
+                        hwnd,
+                        topmost,
+                        0,
+                        0,
+                        0,
+                        0,
+                        SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                    );
+                }
             }
         }
     }
@@ -1652,6 +2066,13 @@ mod win32 {
     /// Windows) is logged and tolerated: the overlay still works,
     /// it just becomes visible to the agent's screenshots.
     fn apply_display_affinity(hwnd: HWND) {
+        // Support/diagnostic opt-out: with
+        // KUMO_OVERLAY_CAPTURE_EXCLUDE=0 the exclusion is skipped
+        // (windows then appear in screenshots/captures — the point
+        // when verifying rendering headlessly). Default: excluded.
+        if std::env::var("KUMO_OVERLAY_CAPTURE_EXCLUDE").as_deref() == Ok("0") {
+            return;
+        }
         // SAFETY: hwnd is a window this process just created.
         let ok = unsafe { SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) };
         if ok == 0 {
@@ -1713,7 +2134,6 @@ mod win32 {
 
         let monitor = primary_monitor_rect();
         let now = std::time::Instant::now();
-        let topmost = (-1_isize) as HWND;
         let bot_holds = snapshot
             .as_ref()
             .is_some_and(|snap| snap.holder == HolderKind::Bot && !snap.decision.should_exit);
@@ -1722,34 +2142,25 @@ mod win32 {
 
         match &snapshot {
             Some(snap) if snap.decision.pill_visible => {
-                // SAFETY: pill is this thread's window; NOACTIVATE
-                // keeps focus exactly where the agent/user left it.
+                // ULW owns geometry + pixels: render presents the
+                // surface at the pill rect, ShowWindow only flips
+                // visibility, raise_topmost only fixes z-order.
+                // Painting reads the snapshot directly, so no
+                // InvalidateRect round-trip is needed to move or
+                // relabel the pill (a later WM_PAINT re-renders
+                // the same content idempotently).
+                render_window(pill, false, Some((pill_r.left, pill_r.top)));
+                // SAFETY: showing our own window without activation.
                 unsafe {
-                    SetWindowPos(
-                        pill,
-                        topmost,
-                        pill_r.left,
-                        pill_r.top,
-                        PILL_WIDTH,
-                        PILL_HEIGHT,
-                        SWP_NOACTIVATE,
-                    );
                     ShowWindow(pill, SW_SHOWNOACTIVATE);
                 }
+                raise_topmost(pill);
                 let label = snap.decision.pill_label.map(str::to_string);
                 let disabled = shared.pill_disabled_now(now);
-                let changed = {
+                {
                     let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-                    let changed = guard.shown_label != label || guard.shown_disabled != disabled;
                     guard.shown_label = label;
                     guard.shown_disabled = disabled;
-                    changed
-                };
-                if changed {
-                    // SAFETY: repaint request on our own window.
-                    unsafe {
-                        InvalidateRect(pill, std::ptr::null(), 0);
-                    }
                 }
             }
             _ => {
@@ -1762,31 +2173,18 @@ mod win32 {
 
         match &snapshot {
             Some(snap) if snap.decision.close_visible => {
-                // SAFETY: NOACTIVATE placement of our own window.
+                // ULW presents at the close rect; see the pill
+                // branch above for the geometry/visibility/z split.
+                render_window(close, true, Some((close_r.left, close_r.top)));
+                // SAFETY: showing our own window without activation.
                 unsafe {
-                    SetWindowPos(
-                        close,
-                        topmost,
-                        close_r.left,
-                        close_r.top,
-                        CLOSE_SIZE,
-                        CLOSE_SIZE,
-                        SWP_NOACTIVATE,
-                    );
                     ShowWindow(close, SW_SHOWNOACTIVATE);
                 }
+                raise_topmost(close);
                 let stop_disabled = shared.stop_disabled_now(now);
-                let changed = {
+                {
                     let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-                    let changed = guard.shown_stop_disabled != stop_disabled;
                     guard.shown_stop_disabled = stop_disabled;
-                    changed
-                };
-                if changed {
-                    // SAFETY: repaint request on our own window.
-                    unsafe {
-                        InvalidateRect(close, std::ptr::null(), 0);
-                    }
                 }
             }
             _ => {
@@ -1835,38 +2233,25 @@ mod win32 {
                     }
                 };
                 approval_button_rects = Some(absolute_button_rects(card_r));
-                // SAFETY: NOACTIVATE placement of our own window.
+                // ULW presents at the card rect; see the pill
+                // branch for the geometry/visibility/z split. The
+                // countdown text is painted from the snapshot at
+                // render time, so each refresh repaints it fresh.
+                render_window(approval_hwnd, false, Some((card_r.left, card_r.top)));
+                // SAFETY: showing our own window without activation.
                 unsafe {
-                    SetWindowPos(
-                        approval_hwnd,
-                        topmost,
-                        card_r.left,
-                        card_r.top,
-                        APPROVAL_WIDTH,
-                        APPROVAL_HEIGHT,
-                        SWP_NOACTIVATE,
-                    );
                     ShowWindow(approval_hwnd, SW_SHOWNOACTIVATE);
                 }
+                raise_topmost(approval_hwnd);
                 let remaining = pending
                     .deadline_unix_ms
                     .map(|deadline| remaining_seconds(deadline, now_unix_ms()))
                     .unwrap_or(-1);
-                let changed = {
+                {
                     let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-                    let changed = guard.shown_approval_id.as_deref() != Some(pending.id.as_str())
-                        || guard.shown_approval_summary.as_ref() != Some(&pending.summary)
-                        || guard.shown_approval_remaining != remaining;
                     guard.shown_approval_id = Some(pending.id.clone());
                     guard.shown_approval_summary = Some(pending.summary.clone());
                     guard.shown_approval_remaining = remaining;
-                    changed
-                };
-                if changed {
-                    // SAFETY: repaint request on our own window.
-                    unsafe {
-                        InvalidateRect(approval_hwnd, std::ptr::null(), 0);
-                    }
                 }
             } else {
                 // SAFETY: hiding our own window.
@@ -1910,30 +2295,17 @@ mod win32 {
                         }
                     }
                 };
-                // SAFETY: NOACTIVATE placement of our own window.
+                // ULW presents at the bubble rect; see the pill
+                // branch for the geometry/visibility/z split.
+                render_window(bubble_hwnd, false, Some((bubble_r.left, bubble_r.top)));
+                // SAFETY: showing our own window without activation.
                 unsafe {
-                    SetWindowPos(
-                        bubble_hwnd,
-                        topmost,
-                        bubble_r.left,
-                        bubble_r.top,
-                        BUBBLE_WIDTH,
-                        BUBBLE_HEIGHT,
-                        SWP_NOACTIVATE,
-                    );
                     ShowWindow(bubble_hwnd, SW_SHOWNOACTIVATE);
                 }
-                let changed = {
+                raise_topmost(bubble_hwnd);
+                {
                     let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-                    let changed = guard.shown_bubble_text.as_ref() != Some(&narration.text);
                     guard.shown_bubble_text = Some(narration.text.clone());
-                    changed
-                };
-                if changed {
-                    // SAFETY: repaint request on our own window.
-                    unsafe {
-                        InvalidateRect(bubble_hwnd, std::ptr::null(), 0);
-                    }
                 }
             } else {
                 // SAFETY: hiding our own window.
@@ -1992,6 +2364,8 @@ mod win32 {
             {
                 let mut guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
                 guard.orbit_started_at = None;
+                guard.shown_light0 = None;
+                guard.shown_light1 = None;
             }
             // SAFETY: hiding our own windows.
             unsafe {
@@ -2060,6 +2434,15 @@ mod win32 {
 
     /// Draw `text` into `rect` (mutated by DrawTextW per the format
     /// flags), restoring the previous font afterwards.
+    ///
+    /// Text background: `BK_TRANSPARENT` (1) so glyph boxes are
+    /// never filled — the old code passed mode `2`, which is
+    /// `BK_OPAQUE` and filled every glyph box with the DC's
+    /// default white background (the white boxes seen in captures
+    /// despite the "TRANSPARENT" comment). As a second line of
+    /// defence the DC background colour is also set to the fill
+    /// colour behind the text (`bk_color`), so even a driver that
+    /// ignored the mode would paint an invisible box.
     fn draw_text(
         dc: HDC,
         text: &str,
@@ -2067,17 +2450,19 @@ mod win32 {
         format: u32,
         font: HFONT,
         color: (u8, u8, u8),
+        bk_color: (u8, u8, u8),
     ) {
         let wide_text = wide(text);
-        // SAFETY: dc/font are the paint DC and a font this process
-        // created (or null, which keeps the stock font selected).
+        // SAFETY: dc/font are the surface DC and a font this
+        // process created (or null, which keeps the stock font).
         unsafe {
             let old_font = if font.is_null() {
                 std::ptr::null_mut()
             } else {
                 SelectObject(dc, font)
             };
-            SetBkMode(dc, 2); // TRANSPARENT
+            SetBkMode(dc, super::sprite::BK_TRANSPARENT);
+            SetBkColor(dc, color_ref(bk_color));
             SetTextColor(dc, color_ref(color));
             DrawTextW(dc, wide_text.as_ptr(), -1, rect, format);
             if !font.is_null() {
@@ -2142,6 +2527,7 @@ mod win32 {
             0x20,
             title_font,
             COLOR_TEXT,
+            COLOR_BG,
         );
         if !title_font.is_null() {
             // SAFETY: font created by make_font above.
@@ -2165,6 +2551,7 @@ mod win32 {
             0x40010,
             summary_font,
             COLOR_TEXT,
+            COLOR_BG,
         );
         if !summary_font.is_null() {
             // SAFETY: font created by make_font above.
@@ -2190,6 +2577,7 @@ mod win32 {
                 0x22, // DT_RIGHT | DT_SINGLELINE
                 count_font,
                 COLOR_TEXT_DISABLED,
+                COLOR_BG,
             );
             if !count_font.is_null() {
                 // SAFETY: font created by make_font above.
@@ -2219,6 +2607,7 @@ mod win32 {
                 0x1 | 0x4 | 0x20,
                 button_font,
                 COLOR_TEXT,
+                fill,
             );
         }
         if !button_font.is_null() {
@@ -2270,7 +2659,15 @@ mod win32 {
             bottom: height - 10,
         };
         // DT_LEFT | DT_TOP | DT_WORDBREAK | DT_WORD_ELLIPSIS
-        draw_text(dc, &text, &mut text_rect, 0x40010, font, COLOR_TEXT);
+        draw_text(
+            dc,
+            &text,
+            &mut text_rect,
+            0x40010,
+            font,
+            COLOR_TEXT,
+            COLOR_BG,
+        );
         if !font.is_null() {
             // SAFETY: font created by make_font above.
             unsafe {
@@ -2279,98 +2676,56 @@ mod win32 {
         }
     }
 
-    /// GDI paint: rounded-rect fill + 1 px border + centered label.
-    /// All GDI objects created here are deleted before returning.
-    fn paint_window(hwnd: HWND, close_button: bool) {
-        let shared = shared();
+    /// Pill/× GDI paint into a surface DC: rounded-rect fill +
+    /// 1 px border + centered label. All GDI objects created here
+    /// are deleted before returning.
+    fn paint_pill_close(dc: HDC, width: i32, height: i32, close_button: bool) {
         let now = std::time::Instant::now();
-        // SAFETY: BeginPaint/EndPaint pair on our own window.
+        let (label, disabled, hovered) = match shared() {
+            Some(shared) => {
+                let guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                if close_button {
+                    let stop_disabled = guard.stop_clicked_at.is_some_and(|at| {
+                        now.saturating_duration_since(at) < std::time::Duration::from_secs(3)
+                    });
+                    ("\u{00D7}".to_string(), stop_disabled, guard.hover_close)
+                } else {
+                    let label = guard
+                        .snapshot
+                        .as_ref()
+                        .and_then(|s| s.decision.pill_label)
+                        .unwrap_or_default()
+                        .to_string();
+                    let disabled = guard.snapshot.as_ref().is_some_and(|s| {
+                        super::http::takeover_disabled_at(
+                            guard.takeover_holder_at_click,
+                            guard.takeover_clicked_at,
+                            s.holder,
+                            now,
+                        )
+                    });
+                    (label, disabled, guard.hover_pill)
+                }
+            }
+            None => (String::new(), false, false),
+        };
+
+        let bg = if disabled {
+            COLOR_BG_DISABLED
+        } else if hovered {
+            COLOR_BG_HOVER
+        } else {
+            COLOR_BG
+        };
+        let text_color = if disabled {
+            COLOR_TEXT_DISABLED
+        } else {
+            COLOR_TEXT
+        };
+
+        // SAFETY: region+brushes+font created and deleted here;
+        // FillRgn/FrameRgn on null handles are skipped by the guards.
         unsafe {
-            let mut paint: PaintStruct = std::mem::zeroed();
-            let dc = BeginPaint(hwnd, &mut paint);
-            if dc.is_null() {
-                return;
-            }
-            let mut client = Rect::default();
-            GetClientRect(hwnd, &mut client);
-            let width = (client.right - client.left).max(1);
-            let height = (client.bottom - client.top).max(1);
-
-            // Orbit lights are a plain bright disc: the elliptic
-            // window region already clips painting to the circle,
-            // so filling the client rect is enough (no label).
-            if shared.is_some_and(|shared| is_light_window(hwnd, shared)) {
-                let region = CreateEllipticRgn(0, 0, width, height);
-                let brush = CreateSolidBrush(color_ref(super::lights::LIGHT_COLOR));
-                if !region.is_null() && !brush.is_null() {
-                    FillRgn(dc, region, brush);
-                }
-                if !brush.is_null() {
-                    DeleteObject(brush);
-                }
-                if !region.is_null() {
-                    DeleteObject(region);
-                }
-                EndPaint(hwnd, &paint);
-                return;
-            }
-
-            // Approval card and narration bubble have their own
-            // layouts; both must be dispatched before the pill/×
-            // label path below would misread them as the pill.
-            if shared.is_some_and(|shared| is_approval_window(hwnd, shared)) {
-                paint_approval_card(dc, width, height);
-                EndPaint(hwnd, &paint);
-                return;
-            }
-            if shared.is_some_and(|shared| is_bubble_window(hwnd, shared)) {
-                paint_bubble(dc, width, height);
-                EndPaint(hwnd, &paint);
-                return;
-            }
-
-            let (label, disabled, hovered) = match shared {
-                Some(shared) => {
-                    let guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
-                    if close_button {
-                        let stop_disabled = guard.stop_clicked_at.is_some_and(|at| {
-                            now.saturating_duration_since(at) < std::time::Duration::from_secs(3)
-                        });
-                        ("\u{00D7}".to_string(), stop_disabled, guard.hover_close)
-                    } else {
-                        let label = guard
-                            .snapshot
-                            .as_ref()
-                            .and_then(|s| s.decision.pill_label)
-                            .unwrap_or_default()
-                            .to_string();
-                        let disabled = guard.snapshot.as_ref().is_some_and(|s| {
-                            super::http::takeover_disabled_at(
-                                guard.takeover_holder_at_click,
-                                guard.takeover_clicked_at,
-                                s.holder,
-                                now,
-                            )
-                        });
-                        (label, disabled, guard.hover_pill)
-                    }
-                }
-                None => (String::new(), false, false),
-            };
-
-            let bg = if disabled {
-                COLOR_BG_DISABLED
-            } else if hovered {
-                COLOR_BG_HOVER
-            } else {
-                COLOR_BG
-            };
-            let text_color = if disabled {
-                COLOR_TEXT_DISABLED
-            } else {
-                COLOR_TEXT
-            };
-
             let region = CreateRoundRectRgn(0, 0, width, height, 18, 18);
             let bg_brush = CreateSolidBrush(color_ref(bg));
             if !region.is_null() && !bg_brush.is_null() {
@@ -2380,38 +2735,25 @@ mod win32 {
             if !region.is_null() && !border_brush.is_null() {
                 FrameRgn(dc, region, border_brush, 1, 1);
             }
-
-            let font_height = if close_button { -22 } else { -15 };
-            let face = wide("Segoe UI");
-            let font = CreateFontW(
-                font_height,
-                0,
-                0,
-                0,
-                600, // FW_SEMIBOLD
-                0,
-                0,
-                0,
-                1, // DEFAULT_CHARSET
-                0,
-                0,
-                0,
-                0,
-                face.as_ptr(),
-            );
-            let old_font = if font.is_null() {
-                std::ptr::null_mut()
-            } else {
-                SelectObject(dc, font)
+            let font = make_font(if close_button { -22 } else { -15 }, 600);
+            let mut text_rect = Rect {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: height,
             };
-            SetBkMode(dc, 2); // TRANSPARENT
-            SetTextColor(dc, color_ref(text_color));
-            let text = wide(&label);
-            let mut text_rect = client;
-            // DT_CENTER | DT_VCENTER | DT_SINGLELINE
-            DrawTextW(dc, text.as_ptr(), -1, &mut text_rect, 0x1 | 0x4 | 0x20);
+            // DT_CENTER | DT_VCENTER | DT_SINGLELINE; background
+            // colour behind the glyphs is the fill itself.
+            draw_text(
+                dc,
+                &label,
+                &mut text_rect,
+                0x1 | 0x4 | 0x20,
+                font,
+                text_color,
+                bg,
+            );
             if !font.is_null() {
-                SelectObject(dc, old_font);
                 DeleteObject(font);
             }
             if !bg_brush.is_null() {
@@ -2423,6 +2765,181 @@ mod win32 {
             if !region.is_null() {
                 DeleteObject(region);
             }
+        }
+    }
+
+    /// Which presentation surface a window renders into.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SurfaceKind {
+        Pill,
+        Close,
+        Light(usize),
+        Approval,
+        Bubble,
+    }
+
+    /// Paint one window into its memory surface and present it
+    /// with `UpdateLayeredWindow` — the single path that gives a
+    /// window pixels, position and size. `dst` is the requested
+    /// top-left for the fixed-size windows (the light windows
+    /// ignore it and use their cached placement); `None` falls
+    /// back to the window's current rect. Lights blit their
+    /// cached premultiplied comet sprite (no alpha fixup — the
+    /// graded alpha *is* the sprite); every other window is
+    /// GDI-painted into the surface DC and then alpha-fixed
+    /// (painted RGB -> opaque, cleared black -> transparent).
+    /// Returns whether ULW accepted the presentation.
+    fn render_window(hwnd: HWND, close_button: bool, dst: Option<(i32, i32)>) -> bool {
+        let Some(shared) = shared() else {
+            return false;
+        };
+        let kind = if is_light_window(hwnd, shared) {
+            SurfaceKind::Light(
+                if hwnd as usize == shared.light0_hwnd.load(std::sync::atomic::Ordering::SeqCst) {
+                    0
+                } else {
+                    1
+                },
+            )
+        } else if is_approval_window(hwnd, shared) {
+            SurfaceKind::Approval
+        } else if is_bubble_window(hwnd, shared) {
+            SurfaceKind::Bubble
+        } else if close_button {
+            SurfaceKind::Close
+        } else {
+            SurfaceKind::Pill
+        };
+
+        let mut light_dir: Option<super::lights::LightDir> = None;
+        let (dst_x, dst_y, width, height, surface_width, surface_height);
+        match kind {
+            SurfaceKind::Light(index) => {
+                let placement = {
+                    let guard = shared.state.lock().unwrap_or_else(|p| p.into_inner());
+                    if index == 0 {
+                        guard.shown_light0
+                    } else {
+                        guard.shown_light1
+                    }
+                };
+                let Some((rect, dir)) = placement else {
+                    return false;
+                };
+                light_dir = Some(dir);
+                dst_x = rect.left;
+                dst_y = rect.top;
+                width = rect.right - rect.left;
+                height = rect.bottom - rect.top;
+                // One square max-size surface serves both
+                // orientations: the presented slice is
+                // `width` x `height` from its top-left.
+                surface_width = super::lights::LIGHT_LONG;
+                surface_height = super::lights::LIGHT_LONG;
+            }
+            _ => {
+                let (x, y) = match dst {
+                    Some(position) => position,
+                    None => {
+                        let mut window_rect = Rect::default();
+                        // SAFETY: plain out-param query on our own window.
+                        unsafe {
+                            GetWindowRect(hwnd, &mut window_rect);
+                        }
+                        (window_rect.left, window_rect.top)
+                    }
+                };
+                dst_x = x;
+                dst_y = y;
+                let (fallback_w, fallback_h) = match kind {
+                    SurfaceKind::Pill => (PILL_WIDTH, PILL_HEIGHT),
+                    SurfaceKind::Close => (CLOSE_SIZE, CLOSE_SIZE),
+                    SurfaceKind::Approval => (APPROVAL_WIDTH, APPROVAL_HEIGHT),
+                    SurfaceKind::Bubble => (BUBBLE_WIDTH, BUBBLE_HEIGHT),
+                    SurfaceKind::Light(_) => (super::lights::LIGHT_LONG, super::lights::LIGHT_LONG),
+                };
+                // The client size (set by the last ULW present)
+                // is authoritative; the constants only seed a
+                // paint that lands before the first present.
+                let mut client = Rect::default();
+                // SAFETY: plain out-param query on our own window.
+                unsafe {
+                    GetClientRect(hwnd, &mut client);
+                }
+                let client_w = client.right - client.left;
+                let client_h = client.bottom - client.top;
+                width = if client_w > 0 { client_w } else { fallback_w };
+                height = if client_h > 0 { client_h } else { fallback_h };
+                surface_width = width;
+                surface_height = height;
+            }
+        }
+
+        let mut set = surfaces().lock().unwrap_or_else(|p| p.into_inner());
+        let slot = match kind {
+            SurfaceKind::Pill => &mut set.pill,
+            SurfaceKind::Close => &mut set.close,
+            SurfaceKind::Light(0) => &mut set.light0,
+            SurfaceKind::Light(_) => &mut set.light1,
+            SurfaceKind::Approval => &mut set.approval,
+            SurfaceKind::Bubble => &mut set.bubble,
+        };
+        if slot.is_none() {
+            *slot = LayeredSurface::create(surface_width, surface_height);
+        }
+        let Some(surface) = slot.as_mut() else {
+            warn!("computer overlay: presentation surface creation failed");
+            return false;
+        };
+        if !surface.ensure_size(surface_width, surface_height) {
+            warn!("computer overlay: presentation surface resize failed");
+            return false;
+        }
+        surface.clear();
+        if let Some(dir) = light_dir {
+            let sprite = super::lights::comet_sprite(dir);
+            super::sprite::blit_sprite_rows(
+                surface.bits_slice_mut(),
+                surface_width as usize,
+                &sprite.pixels,
+                sprite.width as usize,
+                sprite.height as usize,
+            );
+            surface.present(hwnd, dst_x, dst_y, width, height)
+        } else {
+            let dc = surface.dc;
+            match kind {
+                SurfaceKind::Approval => paint_approval_card(dc, width, height),
+                SurfaceKind::Bubble => paint_bubble(dc, width, height),
+                _ => paint_pill_close(dc, width, height, close_button),
+            }
+            super::sprite::fix_alpha_in_place(surface.bits_slice_mut());
+            surface.present(hwnd, dst_x, dst_y, width, height)
+        }
+    }
+
+    /// `WM_PAINT` entry: the `BeginPaint`/`EndPaint` pair
+    /// validates the window's update region, but nothing is drawn
+    /// to the paint DC — drawing there would write the layered
+    /// surface at GDI alpha 0 (the original invisibility bug).
+    /// Instead the window is rendered into its memory surface
+    /// and presented with ULW at its current window position
+    /// (lights re-present their cached placement).
+    fn paint_window(hwnd: HWND, close_button: bool) {
+        // SAFETY: BeginPaint/EndPaint pair on our own window.
+        unsafe {
+            let mut paint: PaintStruct = std::mem::zeroed();
+            let paint_dc = BeginPaint(hwnd, &mut paint);
+            if paint_dc.is_null() {
+                return;
+            }
+            let mut window_rect = Rect::default();
+            GetWindowRect(hwnd, &mut window_rect);
+            render_window(
+                hwnd,
+                close_button,
+                Some((window_rect.left, window_rect.top)),
+            );
             EndPaint(hwnd, &paint);
         }
     }
@@ -2552,6 +3069,7 @@ mod win32 {
             WM_TIMER => {
                 if _w_param == ORBIT_TIMER_ID {
                     if let Some(shared) = shared() {
+                        reassert_topmost(shared);
                         move_orbit_lights(shared);
                     }
                 } else if let Some(shared) = shared() {
@@ -2584,8 +3102,8 @@ mod win32 {
     /// lights, the approval card, and the narration bubble — and
     /// hand them their regions (rounded rects for the buttons so
     /// clicks outside the shape fall through to the window
-    /// underneath; ellipses for the lights, which are
-    /// click-transparent anyway).
+    /// underneath; the lights get none — click-transparent with a
+    /// per-direction ULW size and sprite-shaped alpha).
     fn create_windows(shared: &Shared) -> Result<(), String> {
         let class_name = wide("KumoComputerOverlay");
         // SAFETY: plain module-handle query for this process.
@@ -2681,8 +3199,13 @@ mod win32 {
         // rects).
         let light_ex_style = ex_style | WS_EX_TRANSPARENT;
         let create_light = |phase: f64| -> HWND {
-            let (x, y) =
-                super::lights::light_top_left(super::lights::perimeter_point(monitor, phase));
+            // Seed rect only (the window is hidden): the first ULW
+            // present in the refresh path sets the real placement
+            // and size for the phase's edge.
+            let (seed, _) = super::lights::light_placement(
+                monitor,
+                super::lights::perimeter_point(monitor, phase),
+            );
             // SAFETY: created hidden like the buttons; shown later
             // via SW_SHOWNOACTIVATE from the refresh path.
             unsafe {
@@ -2691,10 +3214,10 @@ mod win32 {
                     class_name.as_ptr(),
                     pill_title.as_ptr(),
                     WS_POPUP,
-                    x,
-                    y,
-                    LIGHT_SIZE,
-                    LIGHT_SIZE,
+                    seed.left,
+                    seed.top,
+                    seed.right - seed.left,
+                    seed.bottom - seed.top,
                     std::ptr::null_mut(),
                     std::ptr::null_mut(),
                     module,
@@ -2803,6 +3326,12 @@ mod win32 {
             hwnd
         };
 
+        // No constant-alpha call: every window is presented
+        // per-pixel through UpdateLayeredWindow (ULW_ALPHA) from
+        // its memory surface on first render, which is also what
+        // makes the windows show at all (a GDI-painted layered
+        // surface sits at alpha 0 until ULW presents it).
+
         shared
             .pill_hwnd
             .store(pill_hwnd as usize, std::sync::atomic::Ordering::SeqCst);
@@ -2822,31 +3351,14 @@ mod win32 {
             .bubble_hwnd
             .store(bubble_hwnd as usize, std::sync::atomic::Ordering::SeqCst);
 
-        // SAFETY: SetWindowRgn takes ownership of each region.
-        unsafe {
-            let pill_region = CreateRoundRectRgn(0, 0, PILL_WIDTH, PILL_HEIGHT, 18, 18);
-            if !pill_region.is_null() {
-                SetWindowRgn(pill_hwnd, pill_region, 1);
-            }
-            let close_region = CreateRoundRectRgn(0, 0, CLOSE_SIZE, CLOSE_SIZE, 18, 18);
-            if !close_region.is_null() {
-                SetWindowRgn(close_hwnd, close_region, 1);
-            }
-            for light in [light0_hwnd, light1_hwnd] {
-                let light_region = CreateEllipticRgn(0, 0, LIGHT_SIZE, LIGHT_SIZE);
-                if !light_region.is_null() {
-                    SetWindowRgn(light, light_region, 1);
-                }
-            }
-            let approval_region = CreateRoundRectRgn(0, 0, APPROVAL_WIDTH, APPROVAL_HEIGHT, 24, 24);
-            if !approval_region.is_null() {
-                SetWindowRgn(approval_hwnd, approval_region, 1);
-            }
-            let bubble_region = CreateRoundRectRgn(0, 0, BUBBLE_WIDTH, BUBBLE_HEIGHT, 24, 24);
-            if !bubble_region.is_null() {
-                SetWindowRgn(bubble_hwnd, bubble_region, 1);
-            }
-        }
+        // No SetWindowRgn on any overlay window: a window region
+        // plus UpdateLayeredWindow presentation does not composite
+        // on this Windows build (lights without a region render;
+        // pill/close/card/bubble with one never reach the screen
+        // despite visible windows and painted surfaces — proven by
+        // live screenshot). Rounded corners come from the surface
+        // alpha instead (paint fills inside the roundrect, corners
+        // stay alpha 0 and ULW shows exactly that).
         Ok(())
     }
 
@@ -2872,6 +3384,28 @@ mod win32 {
     }
 
     pub fn run(config: OverlayConfig) -> Result<(), String> {
+        // Per-monitor DPI awareness FIRST, before any window exists:
+        // monitor rects, window placement and — critically — the
+        // low-level hook points must all live in one coordinate
+        // space. Unaware, the hook delivered physical points while
+        // the lock rects were virtualized logical ones, so hardware
+        // clicks on the pill (outside their logical rects on a
+        // scaled display) were swallowed by our own lock and the
+        // Devral button never received them (injected clicks
+        // bypassed the rect check, masking the bug in tests).
+        // SAFETY: plain context switch on our own fresh process.
+        unsafe {
+            let ok = SetProcessDpiAwarenessContext((-4_isize) as *mut std::ffi::c_void);
+            if ok == 0 {
+                // SAFETY: plain last-error read right after failure.
+                let err = GetLastError();
+                warn!(
+                    error_code = err,
+                    "SetProcessDpiAwarenessContext(PER_MONITOR_AWARE_V2) failed; \
+                     overlay coordinates may mismatch on scaled displays"
+                );
+            }
+        }
         let shared = Arc::new(Shared::new(config));
         SHARED
             .set(Arc::clone(&shared))
@@ -2984,7 +3518,6 @@ mod tests {
         for state in [
             StateKind::Off,
             StateKind::Stopped,
-            StateKind::Disconnected,
             StateKind::NoDriver,
             StateKind::Unknown,
         ] {
@@ -2993,9 +3526,40 @@ mod tests {
                 let decision = decide(state, holder);
                 assert!(decision.should_exit, "{state:?}/{holder:?}");
                 assert!(!decision.pill_visible, "{state:?}/{holder:?}");
+                assert_eq!(decision.pill_label, None, "{state:?}/{holder:?}");
                 assert!(!decision.close_visible, "{state:?}/{holder:?}");
             }
         }
+    }
+
+    #[test]
+    fn decision_disconnected_keeps_panel_by_holder() {
+        // Disconnected is not live, but `decide` alone must not exit
+        // (the poll loop owns the 120 s grace deadline) and must not
+        // hide the panel either: sessions flap into Disconnected
+        // during ordinary gaps between tool calls, and the pill has
+        // to stay clickable exactly then.
+        assert!(!is_live_state(StateKind::Disconnected));
+        let bot = decide(StateKind::Disconnected, HolderKind::Bot);
+        assert!(!bot.should_exit);
+        assert!(bot.pill_visible && bot.close_visible);
+        assert_eq!(bot.pill_label, Some(LABEL_TAKE));
+        let user = decide(StateKind::Disconnected, HolderKind::User);
+        assert!(!user.should_exit);
+        assert!(user.pill_visible && user.close_visible);
+        assert_eq!(user.pill_label, Some(LABEL_HAND_BACK));
+        let none = decide(StateKind::Disconnected, HolderKind::None);
+        assert!(!none.should_exit);
+        assert!(!none.pill_visible && none.close_visible);
+        assert_eq!(none.pill_label, None);
+    }
+
+    #[test]
+    fn disconnected_grace_exceeded_at_exactly_120_seconds() {
+        assert!(!disconnected_grace_exceeded(Duration::ZERO));
+        assert!(!disconnected_grace_exceeded(Duration::from_secs(119)));
+        assert!(disconnected_grace_exceeded(Duration::from_secs(120)));
+        assert!(disconnected_grace_exceeded(Duration::from_secs(121)));
     }
 
     #[test]
