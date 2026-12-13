@@ -190,11 +190,22 @@ async fn scenario_b_idempotent_approval_sync() {
     assert_eq!(status, 200);
     let turn_id = extract_json_string(&msg_resp, "turn_id").unwrap();
 
-    // Wait for `approval_requested` over WebSocket
-    let approval_id = loop {
-        let frame = ws.next_text_frame(Duration::from_secs(5)).await;
-        if frame.contains("\"type\":\"approval_requested\"") {
-            break extract_json_string(&frame, "id").expect("approval id in WS frame");
+    // Wait for `approval_requested` over WebSocket. Bounded: an approval that
+    // never arrives must fail loudly instead of parking the test forever (the
+    // default permission level is `Open`, which raises none).
+    let approval_id = {
+        let mut waits = 0u32;
+        loop {
+            let frame = ws.next_text_frame(Duration::from_secs(5)).await;
+            if frame.contains("\"type\":\"approval_requested\"") {
+                break extract_json_string(&frame, "id").expect("approval id in WS frame");
+            }
+            waits += 1;
+            assert!(
+                waits <= 6,
+                "no approval_requested frame after {waits} waits; the bot must be at \
+                 AskAll/Automatic for shell_exec to ask (frame tail: {frame})"
+            );
         }
     };
 
