@@ -16,7 +16,7 @@ pub fn primary_management_tool_defs() -> Vec<ChatToolDef> {
         },
         ChatToolDef {
             name: "bot_delegate".to_string(),
-            description: "Delegate a focused sub-task to another bot by bot_id or name and return its result."
+            description: "Delegate a focused sub-task to another bot by bot_id or name and return its result. With role=\"qa\" the target bot instead runs a fixed verification pass: it receives the caller's declaration, the changed files, and the verification command, runs that command through the normal Approval Gate, and returns only a structured verdict {\"verdict\":\"pass|fail\",\"command\":…,\"exit_code\":…,\"reason\":…,\"evidence\":…}. A fail verdict comes back as repair guidance: re-run that same command after fixing it, the work is not done until it passes."
                 .to_string(),
             input_schema: json!({
                 "type": "object",
@@ -27,7 +27,21 @@ pub fn primary_management_tool_defs() -> Vec<ChatToolDef> {
                     },
                     "prompt": {
                         "type": "string",
-                        "description": "Task instructions for the target bot"
+                        "description": "Task instructions for the target bot; for role=\"qa\", the declaration of what changed and what must be verified"
+                    },
+                    "role": {
+                        "type": "string",
+                        "enum": ["qa"],
+                        "description": "Optional delegate role. \"qa\" runs a verification pass instead of a normal sub-task and answers with a structured verdict; omit for a plain delegation"
+                    },
+                    "changed_files": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Only for role=\"qa\": files the caller claims to have changed"
+                    },
+                    "verify_command": {
+                        "type": "string",
+                        "description": "Only for role=\"qa\": the verification command that must pass; the QA pass runs exactly this command"
                     }
                 },
                 "required": ["target_bot", "prompt"]
