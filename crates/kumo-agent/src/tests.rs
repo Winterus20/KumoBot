@@ -2211,7 +2211,7 @@ async fn surface_tool_without_control_is_fail_closed() {
 
 #[tokio::test]
 async fn unwired_and_browser_mode_refusals_precede_any_approval_prompt() {
-    // Küçük #7: Sor/Siki'de önce prompt sonra ret olmamalı — mode ve
+    // Küçük #7: HerŞeyiSor/Otomatik'te önce prompt sonra ret olmamalı — mode ve
     // wired kontrolleri approval öncesinde (dispatch surface) reddeder.
     // Onay satırı hiç oluşmazsa ve çağrı beklemeden dönerse sıra doğrudur.
     let env = AgentTestEnv::new("computer_preflight", AgentConfig::default()).await;
@@ -2244,11 +2244,11 @@ async fn unwired_and_browser_mode_refusals_precede_any_approval_prompt() {
         (outcome.text, outcome.is_error)
     }
 
-    // (a) Computer modu + Sor + unwired: wired ret prompt öncesi.
+    // (a) Computer modu + HerŞeyiSor + unwired: wired ret prompt öncesi.
     let mut bot = env.primary_bot.clone();
     bot.computer = ComputerConfig {
         mode: ComputerMode::Computer,
-        permission_level: ComputerPermissionLevel::Sor,
+        permission_level: ComputerPermissionLevel::AskAll,
         mcp_servers: vec!["computer-b1".to_string()],
         ..Default::default()
     };
@@ -2263,9 +2263,9 @@ async fn unwired_and_browser_mode_refusals_precede_any_approval_prompt() {
         "no approval row may be created for an unwired call"
     );
 
-    // (b) Browser modu + Siki + unwired: mode ret prompt öncesi (mode metni).
+    // (b) Browser modu + Otomatik + unwired: mode ret prompt öncesi (mode metni).
     bot.computer.mode = ComputerMode::Browser;
-    bot.computer.permission_level = ComputerPermissionLevel::Siki;
+    bot.computer.permission_level = ComputerPermissionLevel::Automatic;
     let (output, is_error) = call_click(bot, env.agent.clone()).await;
     assert!(is_error, "Browser mode must refuse the driver: {output}");
     assert!(

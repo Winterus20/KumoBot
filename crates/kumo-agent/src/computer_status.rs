@@ -140,11 +140,14 @@ fn mode_str(mode: ComputerMode) -> &'static str {
     }
 }
 
-fn permission_str(level: ComputerPermissionLevel) -> &'static str {
+/// Wire token of the bot's computer approval mode (`ask_all` / `automatic` /
+/// `open`), the same token the durable computer-action audit row stores and
+/// the live `tracing` decision line prints.
+pub(crate) fn permission_str(level: ComputerPermissionLevel) -> &'static str {
     match level {
-        ComputerPermissionLevel::Rahat => "rahat",
-        ComputerPermissionLevel::Sor => "sor",
-        ComputerPermissionLevel::Siki => "siki",
+        ComputerPermissionLevel::AskAll => "ask_all",
+        ComputerPermissionLevel::Automatic => "automatic",
+        ComputerPermissionLevel::Open => "open",
     }
 }
 
@@ -190,7 +193,7 @@ mod tests {
         assert_eq!(
             build_computer_status_update(&cfg(
                 ComputerMode::Off,
-                ComputerPermissionLevel::Rahat,
+                ComputerPermissionLevel::Open,
                 BrowserProfileKind::Isolated,
                 CaptchaPolicy::Try,
             )),
@@ -199,7 +202,7 @@ mod tests {
         assert_eq!(
             build_computer_status_update(&cfg(
                 ComputerMode::Off,
-                ComputerPermissionLevel::Siki,
+                ComputerPermissionLevel::AskAll,
                 BrowserProfileKind::Real,
                 CaptchaPolicy::Never,
             )),
@@ -212,13 +215,13 @@ mod tests {
         assert_eq!(
             build_computer_status_update(&cfg(
                 ComputerMode::Browser,
-                ComputerPermissionLevel::Rahat,
+                ComputerPermissionLevel::Open,
                 BrowserProfileKind::Isolated,
                 CaptchaPolicy::Try,
             ))
             .as_deref(),
             Some(
-                "<system-update type=\"computer\">mode=browser permission=rahat \
+                "<system-update type=\"computer\">mode=browser permission=open \
                  profile=isolated captcha=try</system-update>"
             )
         );
@@ -229,13 +232,13 @@ mod tests {
         assert_eq!(
             build_computer_status_update(&cfg(
                 ComputerMode::Computer,
-                ComputerPermissionLevel::Sor,
+                ComputerPermissionLevel::AskAll,
                 BrowserProfileKind::Real,
                 CaptchaPolicy::Handback,
             ))
             .as_deref(),
             Some(
-                "<system-update type=\"computer\">mode=computer permission=sor \
+                "<system-update type=\"computer\">mode=computer permission=ask_all \
                  profile=real captcha=handback</system-update>"
             )
         );
@@ -246,13 +249,13 @@ mod tests {
         assert_eq!(
             build_computer_status_update(&cfg(
                 ComputerMode::Vm,
-                ComputerPermissionLevel::Siki,
+                ComputerPermissionLevel::AskAll,
                 BrowserProfileKind::Isolated,
                 CaptchaPolicy::Never,
             ))
             .as_deref(),
             Some(
-                "<system-update type=\"computer\">mode=vm permission=siki \
+                "<system-update type=\"computer\">mode=vm permission=ask_all \
                  profile=isolated captcha=never</system-update>"
             )
         );
@@ -260,44 +263,35 @@ mod tests {
 
     #[test]
     fn every_variant_maps_to_its_snake_case_word() {
-        // Cross combinations so each enum variant appears in an exact
-        // full-string assertion at least once.
+        // Cross combinations so each of the three approval modes appears in
+        // an exact full-string assertion at least once.
         let cases: Vec<(ComputerConfig, &str)> = vec![
             (
                 cfg(
                     ComputerMode::Browser,
-                    ComputerPermissionLevel::Sor,
+                    ComputerPermissionLevel::AskAll,
                     BrowserProfileKind::Real,
                     CaptchaPolicy::Never,
                 ),
-                "<system-update type=\"computer\">mode=browser permission=sor profile=real captcha=never</system-update>",
+                "<system-update type=\"computer\">mode=browser permission=ask_all profile=real captcha=never</system-update>",
             ),
             (
                 cfg(
                     ComputerMode::Computer,
-                    ComputerPermissionLevel::Siki,
+                    ComputerPermissionLevel::Automatic,
                     BrowserProfileKind::Isolated,
                     CaptchaPolicy::Try,
                 ),
-                "<system-update type=\"computer\">mode=computer permission=siki profile=isolated captcha=try</system-update>",
+                "<system-update type=\"computer\">mode=computer permission=automatic profile=isolated captcha=try</system-update>",
             ),
             (
                 cfg(
                     ComputerMode::Vm,
-                    ComputerPermissionLevel::Rahat,
+                    ComputerPermissionLevel::Open,
                     BrowserProfileKind::Real,
                     CaptchaPolicy::Handback,
                 ),
-                "<system-update type=\"computer\">mode=vm permission=rahat profile=real captcha=handback</system-update>",
-            ),
-            (
-                cfg(
-                    ComputerMode::Vm,
-                    ComputerPermissionLevel::Sor,
-                    BrowserProfileKind::Isolated,
-                    CaptchaPolicy::Handback,
-                ),
-                "<system-update type=\"computer\">mode=vm permission=sor profile=isolated captcha=handback</system-update>",
+                "<system-update type=\"computer\">mode=vm permission=open profile=real captcha=handback</system-update>",
             ),
         ];
         for (config, expected) in cases {
@@ -307,6 +301,14 @@ mod tests {
                 "config: {config:?}"
             );
         }
+        // The token is the same one the audit row stores.
+        for (level, token) in [
+            (ComputerPermissionLevel::AskAll, "ask_all"),
+            (ComputerPermissionLevel::Automatic, "automatic"),
+            (ComputerPermissionLevel::Open, "open"),
+        ] {
+            assert_eq!(permission_str(level), token);
+        }
     }
 
     #[test]
@@ -314,7 +316,7 @@ mod tests {
         // Ready: provider wired + a computer- driver allowlisted.
         let mut ready = cfg(
             ComputerMode::Computer,
-            ComputerPermissionLevel::Sor,
+            ComputerPermissionLevel::AskAll,
             BrowserProfileKind::Isolated,
             CaptchaPolicy::Try,
         );
@@ -351,7 +353,7 @@ mod tests {
     fn computer_mode_suffix_is_exact_and_carries_no_priority_line() {
         let mut config = cfg(
             ComputerMode::Computer,
-            ComputerPermissionLevel::Sor,
+            ComputerPermissionLevel::AskAll,
             BrowserProfileKind::Real,
             CaptchaPolicy::Handback,
         );

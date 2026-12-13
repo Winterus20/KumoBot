@@ -724,7 +724,7 @@ mod tests {
     fn custom_computer() -> ComputerConfig {
         ComputerConfig {
             mode: ComputerMode::Browser,
-            permission_level: ComputerPermissionLevel::Sor,
+            permission_level: ComputerPermissionLevel::Automatic,
             browser_profile: BrowserProfileKind::Real,
             captcha_policy: CaptchaPolicy::Handback,
             vm_placement: VmPlacement::Vps,
@@ -757,7 +757,7 @@ mod tests {
             ComputerConfig::default(),
             ComputerConfig {
                 mode: ComputerMode::Computer,
-                permission_level: ComputerPermissionLevel::Rahat,
+                permission_level: ComputerPermissionLevel::Open,
                 browser_profile: BrowserProfileKind::Isolated,
                 captcha_policy: CaptchaPolicy::Try,
                 vm_placement: VmPlacement::Local,
@@ -771,7 +771,7 @@ mod tests {
         let json = serialize_computer_config(&custom).unwrap();
         assert_eq!(
             json,
-            r#"{"mode":"browser","permission_level":"sor","browser_profile":"real","captcha_policy":"handback","vm_placement":"vps","mcp_servers":["playwright","vision"],"visual_input":true,"approval_timeout_secs":120}"#
+            r#"{"mode":"browser","permission_level":"automatic","browser_profile":"real","captcha_policy":"handback","vm_placement":"vps","mcp_servers":["playwright","vision"],"visual_input":true,"approval_timeout_secs":120}"#
         );
         assert_eq!(
             deserialize_computer_config(Some(&json)).unwrap(),
@@ -790,18 +790,23 @@ mod tests {
         let partial: ComputerConfig =
             serde_json::from_str(r#"{"mode":"vm","mcp_servers":["playwright"]}"#).unwrap();
         assert_eq!(partial.mode, ComputerMode::Vm);
-        assert_eq!(partial.permission_level, ComputerPermissionLevel::Rahat);
+        assert_eq!(partial.permission_level, ComputerPermissionLevel::Open);
         assert_eq!(partial.mcp_servers, vec!["playwright".to_string()]);
 
         // A stored explicit Off always wins over the Computer default:
         // the default only fills missing/keyless configs, it never
-        // silently rewrites a user's explicit choice.
+        // silently rewrites a user's explicit choice. The legacy `siki`
+        // level still decodes — folded onto `AskAll`, the branch it shared
+        // with `sor` before the three modes existed.
         let stored_off: ComputerConfig = serde_json::from_str(
             r#"{"mode":"off","permission_level":"siki","browser_profile":"isolated","captcha_policy":"try","vm_placement":"local","mcp_servers":[],"visual_input":false}"#,
         )
         .unwrap();
         assert_eq!(stored_off.mode, ComputerMode::Off);
-        assert_eq!(stored_off.permission_level, ComputerPermissionLevel::Siki);
+        assert_eq!(
+            stored_off.permission_level,
+            ComputerPermissionLevel::AskAll
+        );
         assert_eq!(
             deserialize_computer_config(Some(&serde_json::to_string(&stored_off).unwrap()))
                 .unwrap(),
@@ -831,7 +836,7 @@ mod tests {
         let off_bot = db
             .create_bot(create_req(Some(ComputerConfig {
                 mode: ComputerMode::Off,
-                permission_level: ComputerPermissionLevel::Siki,
+                permission_level: ComputerPermissionLevel::AskAll,
                 ..Default::default()
             })))
             .await
@@ -839,7 +844,7 @@ mod tests {
         assert_eq!(off_bot.computer.mode, ComputerMode::Off);
         assert_eq!(
             off_bot.computer.permission_level,
-            ComputerPermissionLevel::Siki
+            ComputerPermissionLevel::AskAll
         );
         assert_eq!(
             db.get_bot(&off_bot.id).await.unwrap().unwrap().computer,
@@ -852,7 +857,7 @@ mod tests {
                 UpdateBotRequest {
                     computer: Some(ComputerConfig {
                         mode: ComputerMode::Computer,
-                        permission_level: ComputerPermissionLevel::Siki,
+                        permission_level: ComputerPermissionLevel::AskAll,
                         captcha_policy: CaptchaPolicy::Never,
                         vm_placement: VmPlacement::Cloud,
                         mcp_servers: vec!["  padded  ".into(), " ".into()],
@@ -867,7 +872,7 @@ mod tests {
         assert_eq!(updated.computer.mode, ComputerMode::Computer);
         assert_eq!(
             updated.computer.permission_level,
-            ComputerPermissionLevel::Siki
+            ComputerPermissionLevel::AskAll
         );
         assert_eq!(updated.computer.captcha_policy, CaptchaPolicy::Never);
         assert_eq!(updated.computer.vm_placement, VmPlacement::Cloud);

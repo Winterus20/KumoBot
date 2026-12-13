@@ -2,5 +2,23 @@
 
 /**
  * How readily a bot must ask before a computer action.
+ *
+ * Three modes by owner decision:
+ *
+ * - `AskAll` (HerŞeyiSor): every changing computer action asks first,
+ *   while reads pass without a prompt (the read partition is the
+ *   `// Reading.` section of [`crate::COMPUTER_TOOL_ALLOWLIST`] plus the
+ *   synthetic read tools);
+ * - `Automatic` (Otomatik): the model states the risk in the tool's own
+ *   `risk` argument (`"low"` / `"high"`), so no extra model round trip is
+ *   needed; the hard-class baseline overrides that claim;
+ * - `Open` (Açık): nothing asks; every decision is still recorded in the
+ *   durable computer-action audit log.
+ *
+ * Legacy wire values stay readable and fold into the mode they behaved as:
+ * `rahat` → [`Self::Open`] (the never-asking level), `sor` and `siki` →
+ * [`Self::AskAll`] (they shared one asking branch). New writes should use
+ * the three mode names; the aliases exist so rows written before the modes
+ * keep their behaviour without a data migration.
  */
-export type ComputerPermissionLevel = "rahat" | "sor" | "siki";
+export type ComputerPermissionLevel = "ask_all" | "automatic" | "open";

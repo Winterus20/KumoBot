@@ -22,10 +22,10 @@ pub struct KumoCopilotPermissionHandler {
     pub approval_gate: ApprovalGate,
     pub bot_id: String,
     /// The bot's computer permission level (set per turn in
-    /// `copilot::turn`). At `Rahat` a detected computer-surface request is
+    /// `copilot::turn`). At `Open` a detected computer-surface request is
     /// auto-allowed once with an audit line — the native gate's
     /// `AutoAllowAudited` verdict (`kumo-agent/src/policy.rs`) — instead of
-    /// prompting; `Sor`/`Siki` keep the ask-first behavior. It never
+    /// prompting; `AskAll` keep the ask-first behavior. It never
     /// affects shell/write/general requests.
     pub permission_level: ComputerPermissionLevel,
     pub timeout: Duration,
@@ -86,11 +86,11 @@ pub fn copilot_approval_kind(data: &PermissionRequestData, summary: &str) -> App
 /// runtime's own structured shape with a strong `serverName` (below), and
 /// this surface's invariant does not rest on detection depth: every
 /// request goes through the explicit-none gate (the one exception is a
-/// detected computer-surface request at `Rahat`, auto-allowed once with
+/// detected computer-surface request at `Open`, auto-allowed once with
 /// an audit line and no gate row — still never a standing grant), is
 /// answered `approve_once` at most, and is never cached — detection
 /// decides whether the row is raised as the hard no-grant
-/// `ComputerAction` kind (or, at `Rahat`, skipped with an audit line).
+/// `ComputerAction` kind (or, at `Open`, skipped with an audit line).
 /// The ACP-only layers shrink a miss set that is already safe here.
 ///
 /// `serverName` is the strongest signal in practice: the Copilot session is
@@ -105,7 +105,7 @@ pub fn is_computer_surface_permission_request(data: &PermissionRequestData, summ
 }
 
 /// Every name-shaped string this request carries, summary first — the
-/// candidate set detection and the Rahat audit identity both read.
+/// candidate set detection and the Open audit identity both read.
 fn permission_candidates<'a>(data: &'a PermissionRequestData, summary: &'a str) -> Vec<&'a str> {
     let inner = data.extra.get("permissionRequest").unwrap_or(&data.extra);
     let mut candidates: Vec<&str> = vec![summary];
@@ -131,7 +131,7 @@ fn permission_candidates<'a>(data: &'a PermissionRequestData, summary: &'a str) 
     candidates
 }
 
-/// `(server_id, tool_name)` for the Rahat audit line, mirroring the native
+/// `(server_id, tool_name)` for the Open audit line, mirroring the native
 /// gate's fields: the tool is the request's explicit tool-name field
 /// (arguments never enter it), and the server is the surface server parsed
 /// from the first candidate naming one — the `serverName` id in practice —
@@ -280,9 +280,9 @@ impl PermissionHandler for KumoCopilotPermissionHandler {
         // is never cached for this session.
         let approval_kind = copilot_approval_kind(&data, &summary);
 
-        // Rahat parity with the native computer gate
+        // Open parity with the native computer gate
         // (`kumo-agent/src/policy.rs`, `AutoAllowAudited`): a detected
-        // computer-surface request at `Rahat` is approved once without ever
+        // computer-surface request at `Open` is approved once without ever
         // reaching the gate — no ApprovalNeeded event, no approval row, and
         // (this handler never caches) nothing remembered, so the next
         // identical call takes this same branch again. One `tracing` audit
@@ -291,16 +291,16 @@ impl PermissionHandler for KumoCopilotPermissionHandler {
         // shell/write/general requests keep their exact gate behavior at
         // every level.
         if approval_kind == ApprovalKind::ComputerAction
-            && self.permission_level == ComputerPermissionLevel::Rahat
+            && self.permission_level == ComputerPermissionLevel::Open
         {
             let (server_id, tool_name) = computer_surface_audit_identity(&data, &summary);
             tracing::info!(
                 bot_id = self.bot_id.as_str(),
                 server_id = server_id.as_str(),
                 tool_name = tool_name.as_str(),
-                permission_level = "rahat",
+                permission_level = "open",
                 decision = "auto_allow",
-                "computer action auto-allowed at Rahat permission level (audit)"
+                "computer action auto-allowed at Open permission level (audit)"
             );
             return PermissionResult::approve_once();
         }
@@ -628,8 +628,8 @@ mod tests {
         let handler = KumoCopilotPermissionHandler {
             approval_gate: gate.clone(),
             bot_id: "bot_cp_surface".into(),
-            // Sor: the ask-first behavior this explicit-none test pins.
-            permission_level: ComputerPermissionLevel::Sor,
+            // AskAll: the ask-first behavior this explicit-none test pins.
+            permission_level: ComputerPermissionLevel::AskAll,
             timeout: Duration::from_secs(10),
             event_tx: None,
             cancel_notify: Arc::new(Notify::new()),
@@ -682,14 +682,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rahat_computer_surface_auto_allows_without_gate_row_and_audits() {
+    async fn open_computer_surface_auto_allows_without_gate_row_and_audits() {
         let db = kumo_store::Db::open_in_memory().unwrap();
         let (event_tx, mut event_rx) = broadcast::channel::<EventEnvelope>(32);
         let gate = ApprovalGate::with_broadcaster(db, event_tx);
         let handler = KumoCopilotPermissionHandler {
             approval_gate: gate.clone(),
-            bot_id: "bot_cp_rahat".into(),
-            permission_level: ComputerPermissionLevel::Rahat,
+            bot_id: "bot_cp_open".into(),
+            permission_level: ComputerPermissionLevel::Open,
             timeout: Duration::from_secs(10),
             event_tx: None,
             cancel_notify: Arc::new(Notify::new()),
@@ -707,8 +707,8 @@ mod tests {
         for _ in 0..2 {
             let res = handler
                 .handle(
-                    "cp_sess_rahat".into(),
-                    RequestId::from("req_rahat"),
+                    "cp_sess_open".into(),
+                    RequestId::from("req_open"),
                     req.clone(),
                 )
                 .await;
@@ -720,17 +720,17 @@ mod tests {
                         ..
                     }
                 ),
-                "Rahat auto-allows once, never a standing grant: {res:?}"
+                "Open auto-allows once, never a standing grant: {res:?}"
             );
         }
         drop(guard);
         let captured = events.lock().unwrap().clone();
         let joined = captured.join(" ");
         for expected in [
-            "bot_id=bot_cp_rahat",
+            "bot_id=bot_cp_open",
             "server_id=browser-b1",
             "tool_name=browser_navigate",
-            "permission_level=rahat",
+            "permission_level=open",
             "decision=auto_allow",
         ] {
             assert!(
@@ -747,14 +747,14 @@ mod tests {
             .await
             .unwrap()
             .into_iter()
-            .filter(|a| a.bot_id.as_deref() == Some("bot_cp_rahat"))
+            .filter(|a| a.bot_id.as_deref() == Some("bot_cp_open"))
             .collect::<Vec<_>>();
         assert!(
             rows.is_empty(),
-            "Rahat must not create an approval row: {rows:?}"
+            "Open must not create an approval row: {rows:?}"
         );
 
-        // General tools are untouched by the level: at Rahat a general MCP
+        // General tools are untouched by the level: at Open a general MCP
         // request still goes through the gate (decider approves it once).
         let gate_for_decider = gate.clone();
         let decider = tokio::spawn(async move {
@@ -783,7 +783,7 @@ mod tests {
         }));
         let res = handler
             .handle(
-                "cp_sess_rahat".into(),
+                "cp_sess_open".into(),
                 RequestId::from("req_general"),
                 general,
             )
@@ -804,12 +804,12 @@ mod tests {
             .await
             .unwrap()
             .into_iter()
-            .filter(|a| a.bot_id.as_deref() == Some("bot_cp_rahat"))
+            .filter(|a| a.bot_id.as_deref() == Some("bot_cp_open"))
             .collect::<Vec<_>>();
         assert_eq!(
             rows.len(),
             1,
-            "general tools keep the gate path at Rahat (no blanket auto-allow): {rows:?}"
+            "general tools keep the gate path at Open (no blanket auto-allow): {rows:?}"
         );
         assert_eq!(rows[0].kind, ApprovalKind::Custom);
     }
@@ -843,8 +843,8 @@ mod tests {
         let handler = KumoCopilotPermissionHandler {
             approval_gate: gate.clone(),
             bot_id: "bot_cp_mask".into(),
-            // Sor: the ask-first path whose durable row SEC-MASK pins.
-            permission_level: ComputerPermissionLevel::Sor,
+            // AskAll: the ask-first path whose durable row SEC-MASK pins.
+            permission_level: ComputerPermissionLevel::AskAll,
             timeout: Duration::from_secs(10),
             event_tx: None,
             cancel_notify: Arc::new(Notify::new()),

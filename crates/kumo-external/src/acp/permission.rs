@@ -134,10 +134,10 @@ pub struct AcpPermissionContext {
     pub bot_id: String,
     /// The bot's computer permission level, captured when the ACP process
     /// was spawned (the persistent-client reuse path keeps the spawn-time
-    /// value until the next fresh spawn). At `Rahat` a detected
+    /// value until the next fresh spawn). At `Open` a detected
     /// computer-surface request is auto-allowed once with an audit line —
     /// the native gate's `AutoAllowAudited` verdict
-    /// (`kumo-agent/src/policy.rs`) — instead of prompting; `Sor`/`Siki`
+    /// (`kumo-agent/src/policy.rs`) — instead of prompting; `AskAll`
     /// keep the ask-first behavior. It never affects shell/file requests.
     pub permission_level: ComputerPermissionLevel,
     pub timeout: Duration,
@@ -183,14 +183,14 @@ pub(super) async fn handle_permission_request(
     let policy_tool = policy_tool_name(tool_call, kind_str);
 
     // Computer-surface requests are explicit-none here too, and stricter:
-    // the session grant cache must never cover them, and at `Sor`/`Siki`
+    // the session grant cache must never cover them, and at `AskAll`
     // every such action is re-asked at the gate (never auto-allowed from an
     // earlier click in this session) and raised as a `ComputerAction`, the
-    // hard no-grant kind. At `Rahat` the native parity rule applies instead
+    // hard no-grant kind. At `Open` the native parity rule applies instead
     // (see the auto-allow branch below): no gate row and no cache entry,
     // one audit line. ACP carries no trusted server identity, so detection
     // reads the tool-name fields and title tokens; a false positive at
-    // `Sor`/`Siki` only costs a re-prompt, never a skipped one.
+    // `AskAll` only costs a re-prompt, never a skipped one.
     let computer_surface = is_computer_surface_permission(tool_call, &title, &policy_tool);
     let approval_kind = if computer_surface {
         ApprovalKind::ComputerAction
@@ -221,9 +221,9 @@ pub(super) async fn handle_permission_request(
         return choose_permission_outcome(&options, false, false, computer_surface);
     };
 
-    // Rahat parity with the native computer gate
+    // Open parity with the native computer gate
     // (`kumo-agent/src/policy.rs`, `AutoAllowAudited`): a detected
-    // computer-surface request at `Rahat` is allowed once without ever
+    // computer-surface request at `Open` is allowed once without ever
     // reaching the gate — no ApprovalNeeded event, no approval row, no
     // session-cache entry (explicit-none is preserved by construction:
     // nothing durable is recorded, and the next identical call takes this
@@ -233,7 +233,7 @@ pub(super) async fn handle_permission_request(
     // option — `allow_always` stays excluded on the surface. This branch
     // is scoped to the detected surface only: shell/file requests below
     // keep their exact existing gate/cache behavior at every level.
-    if computer_surface && ctx.permission_level == ComputerPermissionLevel::Rahat {
+    if computer_surface && ctx.permission_level == ComputerPermissionLevel::Open {
         let audit_tool = permission_display_tool_name(tool_call, &policy_tool, &title)
             .unwrap_or_else(|| policy_tool.clone());
         let audit_server = computer_surface_server_id(tool_call, &title, &policy_tool, &audit_tool);
@@ -241,9 +241,9 @@ pub(super) async fn handle_permission_request(
             bot_id = ctx.bot_id.as_str(),
             server_id = audit_server.as_str(),
             tool_name = audit_tool.as_str(),
-            permission_level = "rahat",
+            permission_level = "open",
             decision = "auto_allow",
-            "computer action auto-allowed at Rahat permission level (audit)"
+            "computer action auto-allowed at Open permission level (audit)"
         );
         return choose_permission_outcome(&options, true, false, computer_surface);
     }
@@ -252,7 +252,7 @@ pub(super) async fn handle_permission_request(
     // already allowed in this process, so the gate is skipped entirely (no
     // ApprovalNeeded event, no prompt, no DB write). Computer-surface
     // requests never take this path (`computer_surface` above): at
-    // `Sor`/`Siki` each one is asked again, at `Rahat` the branch above
+    // At `AskAll` each one is asked again; at `Open` the branch above
     // already returned.
     let grant_key = session_grant_key(&ctx.bot_id, &session_id, &policy_tool, &title);
     if !computer_surface
@@ -327,7 +327,7 @@ pub(super) async fn handle_permission_request(
     // the repeats it still raises. The database is never touched.
     // Computer-surface actions never take the always option and are never
     // inserted into the session cache: the next identical call asks again
-    // (at `Rahat` it never reaches this far — the audited branch above
+    // (at `Open` it never reaches this far — the audited branch above
     // returns first, likewise without touching the cache).
     let prefer_always = approved && !computer_surface && has_allow_always_option(&options);
     if approved && !computer_surface {
@@ -353,10 +353,10 @@ pub(super) async fn handle_permission_request(
 /// String leaves under `rawInput`/`content` are scanned for the same
 /// identities, and a title carrying a surface verb alone (`Navigate to…`,
 /// `Click the button`) also counts: detection only ever downgrades trust
-/// (at `Sor`/`Siki`: re-prompt as `ComputerAction`; at `Rahat`: audited
+/// (at `AskAll`: re-prompt as `ComputerAction`; at `Open`: audited
 /// `allow_once` with no gate row — but never a cache entry and never
 /// `allow_always` at any level), so a false positive costs a prompt (or,
-/// at `Rahat`, one audited auto-allow) and every rule here fails toward
+/// at `Open`, one audited auto-allow) and every rule here fails toward
 /// asking.
 ///
 /// Residual limit, honestly: an adapter that labels a computer action with
@@ -567,7 +567,7 @@ fn permission_display_tool_name(
     None
 }
 
-/// Computer-surface server id for the Rahat audit line: the server parsed
+/// Computer-surface server id for the Open audit line: the server parsed
 /// from the first candidate naming one (the audit tool first, then the
 /// policy identity, title and explicit name fields), or a bare surface
 /// server id token. Empty when no candidate carries a server identity —
@@ -1088,9 +1088,9 @@ mod tests {
         let ctx = AcpPermissionContext {
             approval_gate: gate.clone(),
             bot_id: "bot_acp_cache_test".to_string(),
-            // Sor: every computer-surface call is asked (the pre-Rahat
+            // AskAll: every computer-surface call is asked (the pre-Open
             // behavior this test pins).
-            permission_level: ComputerPermissionLevel::Sor,
+            permission_level: ComputerPermissionLevel::AskAll,
             timeout: Duration::from_secs(10),
             workspace_root: std::env::temp_dir(),
         };
@@ -1193,7 +1193,7 @@ mod tests {
         let ctx = AcpPermissionContext {
             approval_gate: gate.clone(),
             bot_id: "bot_acp_sole_always_test".to_string(),
-            permission_level: ComputerPermissionLevel::Sor,
+            permission_level: ComputerPermissionLevel::AskAll,
             timeout: Duration::from_secs(10),
             workspace_root: std::env::temp_dir(),
         };
@@ -1247,7 +1247,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rahat_computer_surface_auto_allows_without_gate_row_or_cache() {
+    async fn open_computer_surface_auto_allows_without_gate_row_or_cache() {
         use kumo_proto::{ApprovalDecision, DecideApprovalRequest, EventEnvelope, EventKind};
         use std::sync::{Arc, Mutex};
         use tokio::sync::broadcast;
@@ -1275,50 +1275,50 @@ mod tests {
             }
         });
 
-        let ctx_rahat = AcpPermissionContext {
+        let ctx_open = AcpPermissionContext {
             approval_gate: gate.clone(),
-            bot_id: "bot_acp_rahat_test".to_string(),
-            permission_level: ComputerPermissionLevel::Rahat,
+            bot_id: "bot_acp_open_test".to_string(),
+            permission_level: ComputerPermissionLevel::Open,
             timeout: Duration::from_secs(10),
             workspace_root: std::env::temp_dir(),
         };
         let cancel = Notify::new();
         let params = json!({
-            "sessionId": "sess_rahat",
+            "sessionId": "sess_open",
             "toolCall": {
-                "toolCallId": "tc_rahat",
+                "toolCallId": "tc_open",
                 "kind": "",
                 "name": "mcp__browser-b1__browser_navigate",
-                "title": "Navigate rahat audit",
-                "rawInput": { "text": "RAHAT-AUDIT-SECRET-ARG" },
+                "title": "Navigate open audit",
+                "rawInput": { "text": "OPEN-AUDIT-SECRET-ARG" },
             },
             "options": standard_options(),
         });
 
-        // Rahat: allow_once without prompting — twice, so a cache write
-        // would be observable on the Sor flip below. The audit line is
+        // Open: allow_once without prompting — twice, so a cache write
+        // would be observable on the AskAll flip below. The audit line is
         // captured; its fields must carry bot/server/tool/level/decision
         // and never the request arguments.
         let events = Arc::new(Mutex::new(Vec::new()));
         let guard = tracing::subscriber::set_default(CaptureSubscriber(events.clone()));
         for _ in 0..2 {
             let outcome =
-                handle_permission_request(params.clone(), Some(ctx_rahat.clone()), None, &cancel)
+                handle_permission_request(params.clone(), Some(ctx_open.clone()), None, &cancel)
                     .await;
             assert_eq!(
                 chosen_id(&outcome).as_deref(),
                 Some("once-id"),
-                "Rahat auto-allows as allow_once, never allow_always"
+                "Open auto-allows as allow_once, never allow_always"
             );
         }
         drop(guard);
         let captured = events.lock().unwrap().clone();
         let joined = captured.join(" ");
         for expected in [
-            "bot_id=bot_acp_rahat_test",
+            "bot_id=bot_acp_open_test",
             "server_id=browser-b1",
             "tool_name=mcp__browser-b1__browser_navigate",
-            "permission_level=rahat",
+            "permission_level=open",
             "decision=auto_allow",
         ] {
             assert!(
@@ -1327,7 +1327,7 @@ mod tests {
             );
         }
         assert!(
-            !joined.contains("RAHAT-AUDIT-SECRET-ARG"),
+            !joined.contains("OPEN-AUDIT-SECRET-ARG"),
             "request arguments must never enter the audit line: {captured:?}"
         );
         let rows = gate
@@ -1335,60 +1335,61 @@ mod tests {
             .await
             .unwrap()
             .into_iter()
-            .filter(|a| a.bot_id.as_deref() == Some("bot_acp_rahat_test"))
+            .filter(|a| a.bot_id.as_deref() == Some("bot_acp_open_test"))
             .collect::<Vec<_>>();
         assert!(
             rows.is_empty(),
-            "Rahat must not create an approval row: {rows:?}"
+            "Open must not create an approval row: {rows:?}"
         );
 
-        // Sor flip, identical params: the call now prompts (one
-        // ComputerAction row) — proving the Rahat branch wrote no session
+        // AskAll flip, identical params: the call now prompts (one
+        // ComputerAction row) — proving the Open branch wrote no session
         // cache entry a later ask could ride.
-        let mut ctx_sor = ctx_rahat.clone();
-        ctx_sor.permission_level = ComputerPermissionLevel::Sor;
-        let outcome = handle_permission_request(params.clone(), Some(ctx_sor), None, &cancel).await;
+        let mut ctx_ask_all = ctx_open.clone();
+        ctx_ask_all.permission_level = ComputerPermissionLevel::AskAll;
+        let outcome =
+            handle_permission_request(params.clone(), Some(ctx_ask_all), None, &cancel).await;
         assert_eq!(chosen_id(&outcome).as_deref(), Some("once-id"));
-        let sor_rows: Vec<_> = gate
+        let ask_all_rows: Vec<_> = gate
             .list(None)
             .await
             .unwrap()
             .into_iter()
-            .filter(|a| a.bot_id.as_deref() == Some("bot_acp_rahat_test"))
+            .filter(|a| a.bot_id.as_deref() == Some("bot_acp_open_test"))
             .filter(|a| a.kind == ApprovalKind::ComputerAction)
             .collect();
         assert_eq!(
-            sor_rows.len(),
+            ask_all_rows.len(),
             1,
-            "at Sor the same call is asked again: {sor_rows:?}"
+            "at AskAll the same call is asked again: {ask_all_rows:?}"
         );
 
-        // General tools are untouched by the level: at Rahat a general MCP
+        // General tools are untouched by the level: at Open a general MCP
         // request still goes through the gate.
         let general_params = json!({
-            "sessionId": "sess_rahat",
+            "sessionId": "sess_open",
             "toolCall": {
-                "toolCallId": "tc_rahat_general",
+                "toolCallId": "tc_open_general",
                 "kind": "",
                 "name": "mcp__github__create_issue",
-                "title": "Create issue rahat general",
+                "title": "Create issue open general",
             },
             "options": standard_options(),
         });
         let outcome =
-            handle_permission_request(general_params, Some(ctx_rahat), None, &cancel).await;
+            handle_permission_request(general_params, Some(ctx_open), None, &cancel).await;
         assert!(chosen_id(&outcome).is_some());
         let general_rows = gate
             .list(None)
             .await
             .unwrap()
             .into_iter()
-            .filter(|a| a.bot_id.as_deref() == Some("bot_acp_rahat_test"))
+            .filter(|a| a.bot_id.as_deref() == Some("bot_acp_open_test"))
             .filter(|a| a.kind != ApprovalKind::ComputerAction)
             .count();
         assert_eq!(
             general_rows, 1,
-            "general tools keep the gate path at Rahat (no blanket auto-allow)"
+            "general tools keep the gate path at Open (no blanket auto-allow)"
         );
 
         approver.abort();
@@ -1425,7 +1426,7 @@ mod tests {
         let ctx = AcpPermissionContext {
             approval_gate: gate.clone(),
             bot_id: "bot_acp_mask_test".to_string(),
-            permission_level: ComputerPermissionLevel::Sor,
+            permission_level: ComputerPermissionLevel::AskAll,
             timeout: Duration::from_secs(10),
             workspace_root: std::env::temp_dir(),
         };
@@ -1486,7 +1487,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_tool_cua_names_auto_allow_at_rahat_and_approved_emits_no_declined_event() {
+    async fn mcp_tool_cua_names_auto_allow_at_open_and_approved_emits_no_declined_event() {
         use kumo_proto::{ApprovalDecision, DecideApprovalRequest, EventEnvelope, EventKind};
         use tokio::sync::{broadcast, mpsc};
 
@@ -1514,15 +1515,15 @@ mod tests {
 
         let (ev_tx, mut ev_rx) = mpsc::channel::<ExternalAgentEvent>(32);
         let cancel = Notify::new();
-        let ctx_rahat = AcpPermissionContext {
+        let ctx_open = AcpPermissionContext {
             approval_gate: gate.clone(),
-            bot_id: "bot_acp_mcp_rahat".to_string(),
-            permission_level: ComputerPermissionLevel::Rahat,
+            bot_id: "bot_acp_mcp_open".to_string(),
+            permission_level: ComputerPermissionLevel::Open,
             timeout: Duration::from_secs(10),
             workspace_root: std::env::temp_dir(),
         };
 
-        // Bare cua-driver tool names like "MCP Tool get_window_state" must auto-allow under Rahat
+        // Bare cua-driver tool names like "MCP Tool get_window_state" must auto-allow under Open
         // without creating approval rows or emitting ApprovalDeclined.
         for title in [
             "MCP Tool get_window_state",
@@ -1530,7 +1531,7 @@ mod tests {
             "Bilgisayar (cua-driver): list_windows",
         ] {
             let params = json!({
-                "sessionId": "sess_rahat_mcp",
+                "sessionId": "sess_open_mcp",
                 "toolCall": {
                     "toolCallId": "tc_1",
                     "kind": "",
@@ -1540,7 +1541,7 @@ mod tests {
             });
             let outcome = handle_permission_request(
                 params,
-                Some(ctx_rahat.clone()),
+                Some(ctx_open.clone()),
                 Some(ev_tx.clone()),
                 &cancel,
             )
@@ -1550,7 +1551,7 @@ mod tests {
 
         // Approved general request emits ApprovalNeeded, NEVER ApprovalDeclined.
         let general_params = json!({
-            "sessionId": "sess_rahat_mcp",
+            "sessionId": "sess_open_mcp",
             "toolCall": {
                 "toolCallId": "tc_gen",
                 "kind": "",
@@ -1560,7 +1561,7 @@ mod tests {
             "options": standard_options(),
         });
         let outcome =
-            handle_permission_request(general_params, Some(ctx_rahat), Some(ev_tx), &cancel).await;
+            handle_permission_request(general_params, Some(ctx_open), Some(ev_tx), &cancel).await;
         assert_eq!(chosen_id(&outcome).as_deref(), Some("always-id"));
 
         let mut saw_needed = false;

@@ -139,7 +139,7 @@ async fn copilot_permission_handler_bridges_approve_and_deny_via_approval_gate()
     let handler = KumoCopilotPermissionHandler {
         approval_gate: gate,
         bot_id: "bot_cp".into(),
-        permission_level: ComputerPermissionLevel::Sor,
+        permission_level: ComputerPermissionLevel::AskAll,
         timeout: Duration::from_secs(10),
         event_tx: None,
         cancel_notify: Arc::new(Notify::new()),

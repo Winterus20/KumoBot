@@ -528,6 +528,36 @@ CREATE TABLE IF NOT EXISTS ui_prefs (
         sql: "UPDATE approvals SET status = 'expired' WHERE status = 'pending';",
         add_columns: &[],
     },
+    Migration {
+        version: 21,
+        name: "computer_action_audit",
+        // Durable audit trail for the three-mode computer approval policy
+        // (HerŞeyiSor / Otomatik / Açık): one row per gate decision, including
+        // the ones that never asked. No foreign key on purpose — the trail
+        // must outlive a deleted bot.
+        sql: r#"
+CREATE TABLE IF NOT EXISTS computer_action_audit (
+    id TEXT PRIMARY KEY,
+    bot_id TEXT NOT NULL,
+    turn_id TEXT NOT NULL,
+    server_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    permission_level TEXT NOT NULL,
+    decision TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    risk TEXT NOT NULL,
+    hard_class TEXT,
+    profile_kind TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_computer_action_audit_bot_id
+    ON computer_action_audit(bot_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_computer_action_audit_created_at
+    ON computer_action_audit(created_at);
+"#,
+        add_columns: &[],
+    },
 ];
 
 #[cfg(test)]
@@ -554,7 +584,7 @@ mod tests {
             migration.add_columns,
             &[("bots", "computer_json", "TEXT NOT NULL DEFAULT '{}'")]
         );
-        assert_eq!(MIGRATIONS.last().unwrap().version, 20);
+        assert_eq!(MIGRATIONS.last().unwrap().version, 21);
         let mut versions: Vec<i64> = MIGRATIONS.iter().map(|m| m.version).collect();
         versions.sort_unstable();
         versions.dedup();
@@ -576,7 +606,7 @@ mod tests {
                 ("approvals", "always", "INTEGER NOT NULL DEFAULT 0"),
             ]
         );
-        assert_eq!(MIGRATIONS.last().unwrap().version, 20);
+        assert_eq!(MIGRATIONS.last().unwrap().version, 21);
     }
 
     #[test]
@@ -626,7 +656,7 @@ mod tests {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(latest, 20);
+        assert_eq!(latest, 21);
     }
 
     #[test]
@@ -671,7 +701,7 @@ mod tests {
             )
             .unwrap();
         assert_eq!(name, "approval_policy_identity");
-        assert_eq!(latest, 20);
+        assert_eq!(latest, 21);
         // The pre-v19 row keeps NULL policy columns; migration v20 expires it
         // and the removed kind-native fallback never reads it again.
         let (policy_tool, policy_candidate, always): (Option<String>, Option<String>, i64) = conn
@@ -756,6 +786,65 @@ mod tests {
                 .filter(|c| *c == "computer_json")
                 .count(),
             1,
+            "re-running migrations must stay a no-op"
+        );
+    }
+
+    #[test]
+    fn v21_creates_the_computer_action_audit_table_and_reapplies_cleanly() {
+        let migration = MIGRATIONS
+            .iter()
+            .find(|m| m.version == 21)
+            .expect("migration v21 exists");
+        assert_eq!(migration.name, "computer_action_audit");
+        assert!(migration.add_columns.is_empty());
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::schema::run_migrations(&mut conn).unwrap();
+
+        assert_eq!(
+            column_names(&conn, "computer_action_audit"),
+            vec![
+                "id",
+                "bot_id",
+                "turn_id",
+                "server_id",
+                "tool_name",
+                "permission_level",
+                "decision",
+                "reason",
+                "risk",
+                "hard_class",
+                "profile_kind",
+                "created_at",
+            ]
+        );
+        let (name, latest): (String, i64) = conn
+            .query_row(
+                "SELECT (SELECT name FROM schema_migrations WHERE version = 21),
+                        (SELECT MAX(version) FROM schema_migrations)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(name, "computer_action_audit");
+        assert_eq!(latest, MIGRATIONS.last().unwrap().version);
+
+        // The trail has no foreign key to bots: a deleted bot's decisions
+        // must stay answerable.
+        let fk_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_foreign_key_list('computer_action_audit')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(fk_count, 0, "audit rows outlive their bot");
+
+        crate::schema::run_migrations(&mut conn).unwrap();
+        assert_eq!(
+            column_names(&conn, "computer_action_audit").len(),
+            12,
             "re-running migrations must stay a no-op"
         );
     }

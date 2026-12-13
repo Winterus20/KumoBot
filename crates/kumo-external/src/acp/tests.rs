@@ -364,7 +364,7 @@ rl.on("line", (line) => {
         Some(AcpPermissionContext {
             approval_gate: gate.clone(),
             bot_id: "bot_acp_1".into(),
-            permission_level: ComputerPermissionLevel::Sor,
+            permission_level: ComputerPermissionLevel::AskAll,
             timeout: Duration::from_secs(10),
             workspace_root: temp_dir.clone(),
         }),
@@ -1911,7 +1911,7 @@ fn external_permission_ctx(
     AcpPermissionContext {
         approval_gate: gate,
         bot_id: bot_id.to_string(),
-        permission_level: ComputerPermissionLevel::Sor,
+        permission_level: ComputerPermissionLevel::AskAll,
         timeout: Duration::from_secs(10),
         workspace_root: workspace.to_path_buf(),
     }
