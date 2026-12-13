@@ -8,7 +8,7 @@ use serde_json::Value;
 use tokio::process::Command;
 
 use super::filesystem::resolve_workspace_path;
-use super::shell::sanitized_shell_env;
+use super::shell::{check_secret_paths, sanitized_shell_env};
 
 // ---------------------------------------------------------------------------
 // Background shell jobs
@@ -69,6 +69,12 @@ pub async fn spawn_background_shell(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "shell_exec requires non-empty string 'command'".to_string())?;
+
+    // Same fail-closed floor as the foreground path: `on_timeout="background"`
+    // reaches this function without passing through `exec_shell_exec_capped`, so
+    // the airlock has to be applied here as well or it is one argument away from
+    // being optional.
+    check_secret_paths(command)?;
 
     let cwd = match args.get("cwd").and_then(|v| v.as_str()) {
         Some(rel) if !rel.trim().is_empty() => resolve_workspace_path(workspace_root, rel)?,
