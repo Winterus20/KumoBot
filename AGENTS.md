@@ -49,9 +49,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 - Etiketler: `v<versiyon>-pre-alpha.N` (şimdi) → alpha kriteri tutunca `-alpha.N` → stabilde soneksiz. Etiket anı (onay sonrası): `main`'e anlamlı kod değişikliği girmiş bir iş paketi merge olduğunda (yalnız belge değişimi etiketletmez); aynı sürümde sayaç artar, kırıcı paket varsa MINOR'a geçilir. Sonek düşürme ve `1.0.0` (yalnız proto sözleşmesi + şema sürekliliği sözü verildiğinde) ayrıca sorulur.
 - DB şema sürümü ve Rune pin'i uygulama sürümünden bağımsızdır; biri artarken ötekiler artmak zorunda değildir.
 
-## Modül Bölme Eşiği
-- Tetikleyici impl satırıdır (testler ayrı sayılır): 800+ satırda bölmeyi sor, 1200+ satırda planlı böl. `lib.rs` kökü ince kalır (<300 satır; mod + re-export). Veri/tablo dosyaları (ikon kataloğu, fiyat tablosu, migration listesi) istisnadır.
-- Bölme sorumluluğa göre yapılır; `pub use` facade ile public yollar aynı kalır, davranış değişmez (refactor dalı + PR).
+## Modül Bölme Standardı
+- **Ölçüm:** impl satırı = ilk `#[cfg(test)] mod ...tests` başlangıcı öncesi fiziksel satır (boş satır dahil; işaret yoksa toplam satır). Test-only dosyalar (`tests.rs`, `*_tests.rs`, `tests/` altı) ayrıca sayılır. Üretilmiş çıktı (`apps/kumo-ui/src/generated/`) ve vendored `.agents/` ölçüme girmez.
+- **Eşikler:** impl **800+** → dosyaya dokunan agent iş raporunda bölme önerisi sunar (dosya + impl satırı + eşik/sinyal + sorumluluk kümeleri + bölme haritası + risk). **1200+** → planlı bölme: saf refactor dalı + PR, `pub use` facade ile public yollar aynı, davranış değişmez, özellik değişikliğiyle karıştırılmaz. Eşiği aşan dosyaya impl ekleyen agent ölçümü iş bitiminde yapar; sessizce geçilmez.
+- **Boyut tek başına yetmez:** öneriye ek sinyal gerekir — birden çok sorumluluk kümesi, ~400+ satırlık tek fonksiyon/metot, sık çakışma. Tek sorumluluklu ve nadir dokunulan dosya izlenir, bölme dayatılmaz.
+- **Test dosyaları:** test-only **1500+** satırsa konu/fake ailelerine göre bölme önerilir (öncelik düşük; ortak fake'ler ortak modda kalır).
+- **İstisnalar:** veri/tablo dosyaları (ikon kataloğu, fiyat tablosu, migration listesi, bildirimsel katalog kurucuları) ve donmuş `kumo-proto` DTO dosyaları bölünmez (sözleşme/ts-rs riski). Kök `lib.rs`/`main.rs` ince kalır (<300 impl satırı; mod + re-export).
+- **Sıcak alan ertelemesi:** üzerinde aktif iş bulunan dosya (sürmekte olan feature dalı, kirli ağaç) refactor edilmez; öneri "dal iner inmez" notuyla bırakılır. Önce davranış işi biter, sonra saf bölme.
 
 ## Derleme/Test Hızı (ajan kuralları)
 - **Önce dara:** Düzenleme döngüsünde `-Fast -Package <crate>` (yalnız check); commit öncesi `-Medium` (check+test); tam kapı (`check.ps1` varsayılanı: test+clippy+drift) yalnız onaylı push/teslim öncesi. Telefonda `-Medium`/tam kapı koşulmaz; yalnız hedefli tek-crate check (bkz. CI maddesindeki ayrım).
