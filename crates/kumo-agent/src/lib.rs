@@ -74,6 +74,14 @@ use uuid::Uuid;
 pub struct AgentConfig {
     pub max_iterations: usize,
     pub max_identical_tool_calls: usize,
+    /// Consecutive failing tool results that close a turn as a loop (`None`
+    /// falls back to `KUMO_MAX_NON_PROGRESS_FAILURES`, then 3).
+    ///
+    /// Separate from `max_identical_tool_calls`: that one counts identical
+    /// *requests*, this one counts failing *outcomes*, which is the signal a
+    /// model produces when it keeps retrying one broken action with drifting
+    /// arguments. Clamped into `[2, max_iterations]` at the loop.
+    pub max_non_progress_failures: Option<usize>,
     pub approval_wait_timeout: Duration,
     pub enable_prompt_cache: bool,
     pub max_tokens: Option<u32>,
@@ -111,6 +119,7 @@ impl Default for AgentConfig {
         Self {
             max_iterations: 25,
             max_identical_tool_calls: 3,
+            max_non_progress_failures: None,
             approval_wait_timeout: Duration::from_secs(300),
             enable_prompt_cache: true,
             max_tokens: Some(4096),
