@@ -157,8 +157,76 @@ pub fn pinned_driver_bin_path(home: &Path) -> PathBuf {
         .join("cua-driver.exe")
 }
 
+/// Standard user-profile install: `<profile>/.cua-driver/packages/current/cua-driver.exe`
+/// (`current` is a junction to the active release, e.g. `0.73.7-…`). This
+/// is **not** a pinned `<data_home>/tools` location: it is checked after
+/// the pinned candidates and before PATH, with `identity_verified=false`.
+pub fn profile_driver_path(profile_home: &Path) -> PathBuf {
+    profile_home
+        .join(".cua-driver")
+        .join("packages")
+        .join("current")
+        .join("cua-driver.exe")
+}
+
+/// Standard per-user Programs install:
+/// `<LOCALAPPDATA>/Programs/Cua/cua-driver/bin/cua-driver.exe`. Also an
+/// unverified (non-pinned) candidate, after
+/// [`profile_driver_path`] and before PATH.
+pub fn localappdata_driver_path(local_appdata: &Path) -> PathBuf {
+    local_appdata
+        .join("Programs")
+        .join("Cua")
+        .join("cua-driver")
+        .join("bin")
+        .join("cua-driver.exe")
+}
+
+/// User-profile root: `HOME` first, `USERPROFILE` as fallback (the driver
+/// home's own resolution order; an empty value counts as unset). Pure over
+/// the env values so tests never mutate the process environment. This is
+/// the *user profile* root, never the kumod data home.
+pub(crate) fn profile_home_from_env(
+    home: Option<&OsStr>,
+    userprofile: Option<&OsStr>,
+) -> Option<PathBuf> {
+    home.filter(|v| !v.is_empty())
+        .or_else(|| userprofile.filter(|v| !v.is_empty()))
+        .map(PathBuf::from)
+}
+
+/// `LOCALAPPDATA` root, falling back to `<profile>/AppData/Local` when the
+/// variable is unset/empty. Pure (see [`profile_home_from_env`]).
+pub(crate) fn local_appdata_from_env(
+    local_appdata: Option<&OsStr>,
+    profile_home: Option<&Path>,
+) -> Option<PathBuf> {
+    local_appdata
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            profile_home.map(|profile| profile.join("AppData").join("Local"))
+        })
+}
+
+/// Live user-profile roots: (`HOME`→`USERPROFILE`, `LOCALAPPDATA` with the
+/// `<profile>/AppData/Local` fallback).
+fn live_profile_roots() -> (Option<PathBuf>, Option<PathBuf>) {
+    let profile = profile_home_from_env(
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("USERPROFILE").as_deref(),
+    );
+    let local = local_appdata_from_env(
+        std::env::var_os("LOCALAPPDATA").as_deref(),
+        profile.as_deref(),
+    );
+    (profile, local)
+}
+
 // ---------------------------------------------------------------------------
-// Driver resolution (§1.4: env → pinned → PATH → none, fail-closed)
+// Driver resolution (§1.4 + standard installs: env → pinned → user-profile
+// standard install → PATH → none, fail-closed; the version probe in
+// `apply_version_probe` applies to every selected candidate alike)
 // ---------------------------------------------------------------------------
 
 /// Where the resolved driver binary came from.
@@ -167,6 +235,10 @@ pub fn pinned_driver_bin_path(home: &Path) -> PathBuf {
 /// variants are deliberately identical (`Env`, `Pinned`, `Path`) so the
 /// single conversion point in `kumo-server` can match exhaustively —
 /// adding a proto variant then fails compilation there instead of drifting.
+/// A user-profile standard install therefore travels as `Path` (the same
+/// unverified honesty class as a PATH hit: `identity_verified=false`),
+/// with the `detail` line naming the exact profile path and stating it
+/// is not a pinned install.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriverSource {
     Env,
@@ -215,9 +287,10 @@ impl ComputerDriverUnavailableReason {
 }
 
 /// Outcome of driver resolution: candidate selection plus the one-shot
-/// version probe. `identity_verified` is `false` for a PATH-resolved binary
-/// (no runtime signature check is performed — contract §1.4/O-7); the
-/// honest fact travels in `detail` for the DTO.
+/// version probe. `identity_verified` is `false` for a PATH-resolved or
+/// user-profile-standard-install binary (no runtime signature check is
+/// performed — contract §1.4/O-7); the honest fact travels in `detail`
+/// for the DTO.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DriverResolution {
     pub path: Option<PathBuf>,
@@ -279,6 +352,28 @@ pub(crate) fn resolve_driver_from(
     path_var: Option<&OsStr>,
     path_ext: Option<&OsStr>,
 ) -> DriverResolution {
+    // No user-profile roots injected: existing callers/tests stay hermetic
+    // and never accidentally resolve the operator machine's real install.
+    resolve_driver_from_with_profile(home, env_override, path_var, path_ext, None, None)
+}
+
+/// [`resolve_driver_from`] with explicit user-profile roots injected (pure,
+/// so order/fallback tests never touch the process environment). Order:
+/// env → pinned `<home>/tools` → user-profile standard installs
+/// ([`profile_driver_path`], then [`localappdata_driver_path`]) → PATH.
+/// Profile hits are **not** pinned: `source` is `Path` (the proto has no
+/// profile variant), `identity_verified` is `false`, and the detail names
+/// the exact path. The version probe ([`resolve_driver`]) applies to a
+/// profile hit exactly as to any other candidate — fail-closed, no
+/// fall-through to PATH on an out-of-range version.
+pub(crate) fn resolve_driver_from_with_profile(
+    home: &Path,
+    env_override: Option<&str>,
+    path_var: Option<&OsStr>,
+    path_ext: Option<&OsStr>,
+    profile_home: Option<&Path>,
+    local_appdata: Option<&Path>,
+) -> DriverResolution {
     let mut checked: Vec<String> = Vec::new();
 
     if let Some(raw) = env_override.map(str::trim).filter(|v| !v.is_empty()) {
@@ -315,6 +410,39 @@ pub(crate) fn resolve_driver_from(
                 reason: None,
                 detail: None,
                 identity_verified: true,
+                checked,
+            };
+        }
+    }
+
+    // User-profile standard installs (stock installer locations), after
+    // pinned and before PATH. Not pinned: same honesty class as PATH —
+    // source `Path`, identity unverified, detail names the exact path.
+    let mut profile_candidates: Vec<PathBuf> = Vec::new();
+    if let Some(profile) = profile_home {
+        profile_candidates.push(profile_driver_path(profile));
+    }
+    if let Some(local) = local_appdata {
+        profile_candidates.push(localappdata_driver_path(local));
+    }
+    if profile_candidates.is_empty() {
+        checked.push("user-profile install (HOME/USERPROFILE unset)".to_string());
+    }
+    for candidate in profile_candidates {
+        checked.push(format!("user-profile {}", candidate.display()));
+        if candidate.is_file() {
+            return DriverResolution {
+                path: Some(candidate.clone()),
+                source: Some(DriverSource::Path),
+                version: None,
+                reason: None,
+                detail: Some(format!(
+                    "driver resolved from user-profile standard install {}; \
+                     identity not verified (no runtime signature check); \
+                     not a pinned install",
+                    candidate.display()
+                )),
+                identity_verified: false,
                 checked,
             };
         }
@@ -450,17 +578,22 @@ fn apply_version_probe(mut resolution: DriverResolution) -> DriverResolution {
 
 /// Resolve the driver using the live process environment (contract §1.4):
 /// env `KUMO_COMPUTER_DRIVER_BIN` → pinned `<home>/tools` candidates →
-/// PATH → `MissingBinary`. The selected binary's `--version` is probed
-/// once; out-of-range refuses.
+/// user-profile standard installs (`HOME`→`USERPROFILE` profile, then
+/// `LOCALAPPDATA`) → PATH → `MissingBinary`. The selected binary's
+/// `--version` is probed once; out-of-range refuses (fail-closed, for
+/// profile candidates exactly as for pinned/PATH).
 pub fn resolve_driver(home: &Path) -> DriverResolution {
     let env_override = std::env::var(COMPUTER_DRIVER_BIN_ENV).ok();
     let path_var = std::env::var_os("PATH");
     let path_ext = std::env::var_os("PATHEXT");
-    let selected = resolve_driver_from(
+    let (profile_home, local_appdata) = live_profile_roots();
+    let selected = resolve_driver_from_with_profile(
         home,
         env_override.as_deref(),
         path_var.as_deref(),
         path_ext.as_deref(),
+        profile_home.as_deref(),
+        local_appdata.as_deref(),
     );
     apply_version_probe(selected)
 }
@@ -1132,9 +1265,20 @@ pub async fn ensure_computer_registered(
 ) -> Result<String, String> {
     let resolution = resolve_driver(home);
     if let Some(reason) = resolution.reason {
-        return Err(resolution
+        let detail = resolution
             .detail
-            .unwrap_or_else(|| format!("driver unavailable: {}", reason.slug())));
+            .unwrap_or_else(|| format!("driver unavailable: {}", reason.slug()));
+        // Diagnosable from the kumod log alone: bot + machine-readable
+        // reason + the full probe detail (checked locations / version).
+        // (Clone-registration failures below already warn with bot_id +
+        // detail inside `ensure_computer_clone_with_config`.)
+        warn!(
+            bot_id = %bot_id,
+            reason = %reason.slug(),
+            detail = %detail,
+            "computer driver unavailable; registration skipped"
+        );
+        return Err(detail);
     }
     let Some(driver_path) = resolution.path else {
         return Err(resolution
@@ -1604,6 +1748,130 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn driver_resolution_profile_after_pinned_before_path() {
+        let home = temp_home("resolve_profile");
+        let pinned = pinned_driver_path(&home);
+        let profile_home = home.join("profile");
+        let profile_bin = profile_driver_path(&profile_home);
+        let local_appdata = home.join("localappdata");
+        let local_bin = localappdata_driver_path(&local_appdata);
+        let path_dir = home.join("pathdir");
+        let path_bin = path_dir.join("cua-driver.exe");
+        write_file(&profile_bin);
+        write_file(&local_bin);
+        write_file(&path_bin);
+        let path_var = std::env::join_paths([&path_dir]).unwrap();
+        let path_ext = std::ffi::OsString::from(".EXE");
+        let resolve = |home: &Path| {
+            resolve_driver_from_with_profile(
+                home,
+                None,
+                Some(path_var.as_os_str()),
+                Some(path_ext.as_os_str()),
+                Some(&profile_home),
+                Some(&local_appdata),
+            )
+        };
+
+        // Profile standard install beats PATH, loses to nothing else here:
+        // unverified (Path honesty class), detail names the exact path,
+        // and `checked` narrates pinned → profile → PATH order.
+        let got = resolve(&home);
+        assert_eq!(got.source, Some(DriverSource::Path));
+        assert_eq!(got.path.as_deref(), Some(profile_bin.as_path()));
+        assert!(!got.identity_verified, "profile install must be unverified");
+        let detail = got.detail.as_deref().unwrap_or("");
+        assert!(detail.contains("user-profile"), "detail: {detail}");
+        assert!(detail.contains("not verified"), "detail: {detail}");
+        assert!(detail.contains("not a pinned install"), "detail: {detail}");
+        let pos = |needle: &str| {
+            got.checked
+                .iter()
+                .position(|entry| entry.contains(needle))
+                .unwrap_or_else(|| panic!("checked lacks {needle:?}: {:?}", got.checked))
+        };
+        // `checked` stops at the hit (PATH is never reached — that is the
+        // precedence proof: a PATH binary exists yet the profile path won).
+        assert!(
+            pos("cua-driver-0.73.7") < pos(".cua-driver"),
+            "checked order pinned < profile: {:?}",
+            got.checked
+        );
+
+        // LOCALAPPDATA Programs install is the second profile candidate.
+        std::fs::remove_file(&profile_bin).unwrap();
+        let got = resolve(&home);
+        assert_eq!(got.path.as_deref(), Some(local_bin.as_path()));
+        assert!(!got.identity_verified);
+
+        // Pinned still wins over both profile candidates.
+        write_file(&profile_bin);
+        write_file(&pinned);
+        let got = resolve(&home);
+        assert_eq!(got.source, Some(DriverSource::Pinned));
+        assert_eq!(got.path.as_deref(), Some(pinned.as_path()));
+        assert!(got.identity_verified);
+
+        // No profile roots injected: hermetic (no real-machine profile),
+        // and the checked list says so honestly.
+        let got = resolve_driver_from(
+            &home,
+            None,
+            Some(path_var.as_os_str()),
+            Some(path_ext.as_os_str()),
+        );
+        assert_eq!(got.path.as_deref(), Some(pinned.as_path()));
+        std::fs::remove_file(&pinned).unwrap();
+        let got = resolve_driver_from(&home, None, None, None);
+        assert_eq!(got.path, None);
+        assert!(got
+            .checked
+            .iter()
+            .any(|entry| entry.contains("HOME/USERPROFILE unset")));
+
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn profile_roots_home_then_userprofile_fallback() {
+        let home_dir = std::env::temp_dir().join("kumo_profile_home");
+        let user_dir = std::env::temp_dir().join("kumo_profile_user");
+        let home_os = home_dir.as_os_str();
+        let user_os = user_dir.as_os_str();
+        let empty = std::ffi::OsStr::new("");
+
+        // HOME wins; empty HOME falls back to USERPROFILE (the driver
+        // home's own order); both unset/empty → no profile root.
+        assert_eq!(
+            profile_home_from_env(Some(home_os), Some(user_os)),
+            Some(home_dir.clone())
+        );
+        assert_eq!(
+            profile_home_from_env(Some(empty), Some(user_os)),
+            Some(user_dir.clone())
+        );
+        assert_eq!(profile_home_from_env(None, Some(user_os)), Some(user_dir.clone()));
+        assert_eq!(profile_home_from_env(Some(empty), Some(empty)), None);
+        assert_eq!(profile_home_from_env(None, None), None);
+
+        // LOCALAPPDATA set wins; unset falls back under the profile.
+        let local_dir = std::env::temp_dir().join("kumo_localappdata");
+        assert_eq!(
+            local_appdata_from_env(Some(local_dir.as_os_str()), Some(&user_dir)),
+            Some(local_dir.clone())
+        );
+        assert_eq!(
+            local_appdata_from_env(None, Some(&user_dir)),
+            Some(user_dir.join("AppData").join("Local"))
+        );
+        assert_eq!(
+            local_appdata_from_env(Some(empty), Some(&user_dir)),
+            Some(user_dir.join("AppData").join("Local"))
+        );
+        assert_eq!(local_appdata_from_env(None, None), None);
     }
 
     #[test]
