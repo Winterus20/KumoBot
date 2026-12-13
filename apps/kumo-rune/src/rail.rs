@@ -44,9 +44,9 @@ pub const RAIL_W_WIDE: f32 = SIDEBAR_MIN_W;
 const SIDEBAR_GRIP_W: f32 = 8.0;
 const SIDEBAR_STEP_W: f32 = 8.0;
 const BOT_BTN: f32 = 60.0;
-/// Selected-bot wash in every left-rail layout: a faint tint only,
-/// never an outline — selection must not shout (user pick).
-const BOT_SELECTED_WASH: f32 = 0.08;
+/// Selected-bot wash in every left-rail layout: a soft identity tint
+/// paired with the left-edge active indicator pill.
+const BOT_SELECTED_WASH: f32 = 0.12;
 const BOT_AVATAR: f32 = 52.0;
 const ICON_W_WIDE: f32 = 60.0;
 const ROW_AVATAR: f32 = 44.0;
@@ -140,20 +140,24 @@ fn shell(width: f32, px: f32, theme: &UiTheme) -> El {
         .shrink_by(0.0)
         .h_full()
         .px(px)
-        .py(12.0)
-        .gap(6.0)
+        .py(14.0)
+        .gap(8.0)
         // Chrome recedes: the rail takes the deepest step so the chat surface
         // (the content) is the lightest thing in the window.
         .fill(theme.canvas)
         .system_material(SystemMaterial::Sidebar)
         .clip_x()
-        .border_sides([0.0, 1.0, 0.0, 0.0], theme.border_strong)
+        .border_sides([0.0, 1.0, 0.0, 0.0], theme.border)
 }
 
 fn divider(theme: &UiTheme) -> El {
     el().w_full()
         .center()
-        .child(el().w(28.0).h(1.0).fill(theme.border))
+        .child(el().w(28.0).h(1.0).fill(theme.separator))
+}
+
+fn expanded_divider(theme: &UiTheme) -> El {
+    el().w_full().h(1.0).fill(theme.separator)
 }
 
 /// One rail icon button (utility row): square hit box, 20pt glyph, full
@@ -182,7 +186,10 @@ fn icon_btn(
         .radius(radius::ROW)
         .fill(with_alpha(theme.text, 0.0))
         .hover(theme.hover_fill)
+        .hover_scale(1.05)
+        .press_scale(0.94)
         .token_hover_motion(mot::hover(), mot::hover())
+        .token_press_motion(mot::press(), mot::press())
         .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
         .center()
         .child(icon(ic, 20.0).color(theme.text_secondary))
@@ -223,7 +230,10 @@ fn tab_button(
         .radius(radius::ROW)
         .fill(with_alpha(theme.text, 0.0))
         .hover(theme.hover_fill)
+        .hover_scale(1.05)
+        .press_scale(0.94)
         .token_hover_motion(mot::hover(), mot::hover())
+        .token_press_motion(mot::press(), mot::press())
         .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
         .motion_intent(MotionIntent::COMPOSITE | MotionIntent::OVERSHOOT)
         .center()
@@ -366,7 +376,8 @@ fn bot_secondary(id: String) -> impl Fn(&mut AppState, rune::PointerPress, &mut 
 fn bot_button(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
     let selected = s.selected_bot.as_deref() == Some(bot.id.as_str());
     let (ident, _ink) = bot_list::bot_identity_pair(bot);
-    el().key(format!("bot-{}", bot.id))
+    let mut btn = el()
+        .key(format!("bot-{}", bot.id))
         .role("button")
         .label(bot.name.clone())
         .help(bot_help(bot, s))
@@ -386,11 +397,26 @@ fn bot_button(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
         .focus_ring(FOCUS_RING_WIDTH, -FOCUS_RING_OFFSET, theme.focus_ring)
         .transition(Transition::opacity().springs(mot::pair(mot::settle())))
         .hover(theme.hover_fill)
+        .hover_scale(1.05)
+        .press_scale(0.94)
         .token_hover_motion(mot::hover(), mot::hover())
+        .token_press_motion(mot::press(), mot::press())
         .center()
         .on_press(bot_press(bot.id.clone()))
-        .on_secondary_press(bot_secondary(bot.id.clone()))
-        .child(avatar_wrap(bot, s, theme, BOT_AVATAR))
+        .on_secondary_press(bot_secondary(bot.id.clone()));
+    if selected {
+        btn = btn.child(
+            el().key("bot-active-bar")
+                .matched("bot-active-bar")
+                .matched_in_place()
+                .matched_motion(mot::row())
+                .pin(Some(0.0), Some(14.0), None, Some(14.0))
+                .w(3.0)
+                .radius(radius::ROW)
+                .fill(ident),
+        );
+    }
+    btn.child(avatar_wrap(bot, s, theme, BOT_AVATAR))
 }
 
 /// Right-edge resize grip (wide layouts only; the narrow rail is fixed,
@@ -584,43 +610,53 @@ fn bot_card(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
     let (ident, _ink) = bot_list::bot_identity_pair(bot);
     let selected = s.selected_bot.as_deref() == Some(bot.id.as_str());
     let wrap = avatar_wrap(bot, s, theme, CARD_AVATAR);
-    el().key(format!("bot-{}", bot.id))
+    let mut card = el()
+        .key(format!("bot-{}", bot.id))
         .role("button")
         .label(bot.name.clone())
         .help(bot_help(bot, s))
         .help_side(Side::Right)
         .focusable(true)
-        .w(168.0)
-        .h(152.0)
-        .min_w(168.0)
-        .max_w(168.0)
-        .shrink_by(0.0)
+        .w_full()
+        .padding(14.0)
         .radius(radius::CARD)
         .fill(if selected {
-            with_alpha(ident, BOT_SELECTED_WASH)
+            theme.selected_fill
         } else {
-            with_alpha(theme.text, 0.0)
+            theme.raised
         })
+        .border(1.0, theme.border)
         .focus_ring(FOCUS_RING_WIDTH, -FOCUS_RING_OFFSET, theme.focus_ring)
         .transition(Transition::opacity().springs(mot::pair(mot::settle())))
         .hover(theme.hover_fill)
         .token_hover_motion(mot::hover(), mot::hover())
         .center()
         .on_press(bot_press(bot.id.clone()))
-        .on_secondary_press(bot_secondary(bot.id.clone()))
-        .child(
-            col()
-                .gap(8.0)
-                .child(el().w_full().center().child(wrap))
-                .child(
-                    el().w_full().center().child(
-                        text(bot.name.clone())
-                            .font(ts::TITLE)
-                            .color(theme.text)
-                            .truncate(),
-                    ),
+        .on_secondary_press(bot_secondary(bot.id.clone()));
+    if selected {
+        card = card.child(
+            el().key(format!("bot-active-bar-{}", bot.id))
+                .pin(Some(0.0), Some(18.0), None, Some(18.0))
+                .w(3.0)
+                .radius(radius::ROW)
+                .fill(ident),
+        );
+    }
+    card.child(
+        col()
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .child(el().w_full().center().child(wrap))
+            .child(
+                el().w_full().min_w(0.0).center().child(
+                    text(bot.name.clone())
+                        .font(ts::TITLE)
+                        .color(theme.text)
+                        .truncate(),
                 ),
-        )
+            ),
+    )
 }
 
 /// Expanded-layout bot row (the pre-merge bot-list row, compacted):
@@ -668,7 +704,7 @@ fn expanded_bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
         name_col = name_col.child(prow);
     }
 
-    row()
+    let mut r = row()
         .key(format!("bot-{}", bot.id))
         .role("button")
         .label(bot.name.clone())
@@ -677,7 +713,7 @@ fn expanded_bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
         .focusable(true)
         .w_full()
         .h(60.0)
-        .px(10.0)
+        .px(12.0)
         .gap(12.0)
         .radius(radius::ROW)
         .fill(if selected {
@@ -692,8 +728,17 @@ fn expanded_bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
         .hover_group()
         .center_y()
         .on_press(bot_press(bot.id.clone()))
-        .on_secondary_press(bot_secondary(bot.id.clone()))
-        .child(avatar_wrap(bot, s, theme, ROW_AVATAR))
+        .on_secondary_press(bot_secondary(bot.id.clone()));
+    if selected {
+        r = r.child(
+            el().key(format!("bot-active-bar-{}", bot.id))
+                .pin(Some(0.0), Some(12.0), None, Some(12.0))
+                .w(3.0)
+                .radius(radius::ROW)
+                .fill(ident),
+        );
+    }
+    r.child(avatar_wrap(bot, s, theme, ROW_AVATAR))
         .child(name_col)
         .child(
             el().key(format!("bot-approval-badge-{}", bot.id))
@@ -809,9 +854,11 @@ fn render_expanded(s: &AppState, kit: &Kit, theme: &UiTheme, width: f32, win_w: 
             row()
                 .key("rail-header")
                 .w_full()
-                .h(hit::MD)
-                .gap(6.0)
+                .h(hit::SM)
+                .px(4.0)
+                .gap(8.0)
                 .center_y()
+                .child(text("Botlar").font(ts::MICRO).color(theme.text_secondary))
                 .child(el().grow(1.0))
                 .child(
                     icon_btn(
@@ -820,8 +867,8 @@ fn render_expanded(s: &AppState, kit: &Kit, theme: &UiTheme, width: f32, win_w: 
                         "Yeni Bot",
                         &icons::PLUS,
                         theme,
-                        hit::MD,
-                        hit::MD,
+                        hit::SM,
+                        hit::SM,
                     )
                     .on_press(|st: &mut AppState| st.open_bot_create()),
                 ),
@@ -835,7 +882,7 @@ fn render_expanded(s: &AppState, kit: &Kit, theme: &UiTheme, width: f32, win_w: 
                 // (icon lands ~10pt from the edge, one box total).
                 .px(2.0)
                 .radius(radius::ROW)
-                .fill(theme.surface)
+                .fill(theme.inset)
                 .border(1.0, theme.border)
                 .focus_within_ring(FOCUS_RING_WIDTH, 0.0, theme.focus_ring)
                 .center_y()
@@ -860,7 +907,7 @@ fn render_expanded(s: &AppState, kit: &Kit, theme: &UiTheme, width: f32, win_w: 
                 ),
         );
     if let Some(bot) = card_bot {
-        out = out.child(el().w_full().center().child(bot_card(bot, s, theme)));
+        out = out.child(bot_card(bot, s, theme));
     }
     out = out.child(
         col()
@@ -871,53 +918,71 @@ fn render_expanded(s: &AppState, kit: &Kit, theme: &UiTheme, width: f32, win_w: 
             .scroll(ScrollSpec::default())
             .child(rows),
     );
-    // Bottom-left stack (same order as collapsed): Panels, Plugins, Usage,
-    // Settings, then the status dot under them. No Sohbet/Sağlayıcılar
-    // tab: the card/rows above are the chat entries, providers live in
-    // Settings.
-    out.child(divider(theme))
-        .child(tab_button(
-            RailTab::Panels,
-            s,
-            theme,
-            hit::MD,
-            hit::MD,
-            ident_fill,
-            ident_ink,
-        ))
-        .child(tab_button(
-            RailTab::Plugins,
-            s,
-            theme,
-            hit::MD,
-            hit::MD,
-            ident_fill,
-            ident_ink,
-        ))
-        .child(tab_button(
-            RailTab::Usage,
-            s,
-            theme,
-            hit::MD,
-            hit::MD,
-            ident_fill,
-            ident_ink,
-        ))
-        .child(tab_button(
-            RailTab::Settings,
-            s,
-            theme,
-            hit::MD,
-            hit::MD,
-            ident_fill,
-            ident_ink,
-        ))
+    let status_text = match &s.last_sync_hhmm {
+        Some(hhmm) => format!("{} · {hhmm}", s.connection.label()),
+        None => s.connection.label().to_string(),
+    };
+    // Bottom utility row (Panels, Plugins, Usage, Settings) + status line.
+    out.child(expanded_divider(theme))
         .child(
-            el().key("rail-status-left")
+            row()
+                .key("rail-utility-row")
                 .w_full()
-                .h(8.0)
-                .px(18.0)
-                .child(status_dot(s, theme)),
+                .gap(4.0)
+                .center_y()
+                .child(tab_button(
+                    RailTab::Panels,
+                    s,
+                    theme,
+                    hit::MD,
+                    hit::MD,
+                    ident_fill,
+                    ident_ink,
+                ))
+                .child(tab_button(
+                    RailTab::Plugins,
+                    s,
+                    theme,
+                    hit::MD,
+                    hit::MD,
+                    ident_fill,
+                    ident_ink,
+                ))
+                .child(tab_button(
+                    RailTab::Usage,
+                    s,
+                    theme,
+                    hit::MD,
+                    hit::MD,
+                    ident_fill,
+                    ident_ink,
+                ))
+                .child(el().grow(1.0))
+                .child(tab_button(
+                    RailTab::Settings,
+                    s,
+                    theme,
+                    hit::MD,
+                    hit::MD,
+                    ident_fill,
+                    ident_ink,
+                )),
+        )
+        .child(
+            row()
+                .key("rail-status-left")
+                .w_full()
+                .px(6.0)
+                .py(2.0)
+                .gap(8.0)
+                .center_y()
+                .child(status_dot(s, theme))
+                .child(
+                    text(status_text)
+                        .font(ts::CAPTION)
+                        .color(theme.text_secondary)
+                        .truncate(),
+                ),
         )
         .child(resize_handle(s, theme, win_w))
 }

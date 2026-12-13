@@ -15,7 +15,7 @@
 use rune::{col, el, row, text, Edge, Stagger, Transition};
 
 use crate::mot;
-use crate::theme::ts;
+use crate::theme::{radius, ts};
 
 /// Beat between one title word and the next (the Stagger doc example gap).
 const WORD_STAGGER_SECS: f32 = 0.06;
@@ -29,12 +29,17 @@ fn split_words(title: &str) -> Vec<&str> {
 /// The empty-state hero. reduced swaps every animated layer for a plain
 /// column: title, subtitle, accent rule, nothing moving.
 pub fn hero(title: &str, sub: &str, theme: &crate::theme::UiTheme, reduced: bool) -> rune::El {
-    let rule = el().key("hero-rule").w(32.0).h(2.0).fill(theme.accent);
+    let rule = el()
+        .key("hero-rule")
+        .w(36.0)
+        .h(2.0)
+        .radius(radius::ROW)
+        .fill(theme.accent);
 
     if reduced {
         return col()
             .key("empty-state-hero")
-            .gap(12.0)
+            .gap(14.0)
             .center()
             .child(text(title).font(ts::DOC).color(theme.text))
             .child(text(sub).font(ts::BODY).color(theme.text_secondary))
@@ -62,7 +67,7 @@ pub fn hero(title: &str, sub: &str, theme: &crate::theme::UiTheme, reduced: bool
 
     col()
         .key("empty-state-hero")
-        .gap(12.0)
+        .gap(14.0)
         .center()
         .child(word_row)
         .child(text(sub).font(ts::BODY).color(theme.text_secondary))

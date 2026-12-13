@@ -58,13 +58,17 @@ fn memory_label(m: MemoryPermission) -> &'static str {
     }
 }
 
-fn badge(label: &str, color: rune::Color) -> El {
-    el().h(20.0)
+fn badge(theme: &UiTheme, label: &str, color: rune::Color) -> El {
+    row()
+        .h(22.0)
         .px(8.0)
+        .gap(6.0)
         .radius(radius::SHEET)
-        .fill(with_alpha(color, 0.16))
-        .center()
-        .child(text(label).font(ts::CAPTION).color(color))
+        .fill(theme.inset)
+        .border(1.0, with_alpha(color, 0.35))
+        .center_y()
+        .child(el().size(8.0, 8.0).radius(radius::ROW).fill(color))
+        .child(text(label).font(ts::CAPTION).color(theme.text))
 }
 
 fn plugin_matches(s: &AppState, p: &PluginSummary) -> bool {
@@ -90,12 +94,13 @@ fn plugin_card(s: &AppState, kit: &Kit, theme: &UiTheme, p: &PluginSummary) -> E
     let mut card = col()
         .key(format!("plugin-{}", p.id))
         .w_full()
-        .gap(8.0)
-        .padding(14.0)
+        .gap(10.0)
+        .padding(16.0)
         .radius(radius::CARD)
         .fill(theme.card)
         .border(1.0, theme.border)
-        .shadow(4.0, 16.0, theme.shadow_color())
+        .hover_border(theme.border_strong)
+        .token_hover_motion(mot::hover(), mot::hover())
         .child(
             row()
                 .w_full()
@@ -113,7 +118,7 @@ fn plugin_card(s: &AppState, kit: &Kit, theme: &UiTheme, p: &PluginSummary) -> E
                         .color(theme.text_faint),
                 )
                 .child(el().grow(1.0))
-                .child(badge(status_label(p.status), color)),
+                .child(badge(theme, status_label(p.status), color)),
         );
     if let Some(desc) = p.description.as_deref().filter(|d| !d.is_empty()) {
         card = card.child(
@@ -125,41 +130,88 @@ fn plugin_card(s: &AppState, kit: &Kit, theme: &UiTheme, p: &PluginSummary) -> E
     }
     // Manifest facts: tools/panels, permissions, limits. Secret *names* are
     // counted only; declared http domains are shown (they are not secrets).
-    card = card.child(
-        text(
-            format!(
-                "{} araç · {} panel · kv {} · bellek {} · {} izin (hook) · {} alan adı · {} sır adı · {} MB / {} ms",
-                p.registered_tools.len(),
-                p.registered_panels.len(),
-                kv_label(p.permissions.kv),
-                memory_label(p.permissions.memory),
+    let mut caps = col()
+        .w_full()
+        .gap(6.0)
+        .padding(10.0)
+        .radius(radius::ROW)
+        .fill(theme.inset)
+        .border(1.0, theme.separator)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(
+                    text(format!(
+                        "{} araç · {} panel · kv {} · bellek {}",
+                        p.registered_tools.len(),
+                        p.registered_panels.len(),
+                        kv_label(p.permissions.kv),
+                        memory_label(p.permissions.memory),
+                    ))
+                    .font(ts::CAPTION)
+                    .color(theme.text_secondary)
+                    .truncate(),
+                )
+                .child(el().grow(1.0))
+                .child(
+                    text(format!(
+                        "{} MB · {} ms",
+                        p.limits.memory_mb, p.limits.cpu_ms_per_call,
+                    ))
+                    .font(ts::MONO)
+                    .color(theme.text_faint),
+                ),
+        )
+        .child(
+            text(format!(
+                "{} izin (hook) · {} alan adı · {} sır adı",
                 p.permissions.hooks.len(),
                 p.permissions.http_domains.len(),
                 p.permissions.secrets.len(),
-                p.limits.memory_mb,
-                p.limits.cpu_ms_per_call,
-            ),
-        )
-        .font(ts::CAPTION)
-        .color(theme.text_faint)
-        .truncate(),
-    );
+            ))
+            .font(ts::CAPTION)
+            .color(theme.text_faint)
+            .truncate(),
+        );
     if !p.permissions.http_domains.is_empty() {
-        card = card.child(
-            text(p.permissions.http_domains.join(", "))
-                .font(ts::CAPTION)
-                .color(theme.text_faint)
-                .truncate(),
+        caps = caps.child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    text("Alan adları:")
+                        .font(ts::CAPTION)
+                        .color(theme.text_faint),
+                )
+                .child(
+                    col().grow(1.0).min_w(0.0).child(
+                        text(p.permissions.http_domains.join(", "))
+                            .font(ts::MONO)
+                            .color(theme.text_secondary)
+                            .wrap(),
+                    ),
+                ),
         );
     }
     if !p.registered_tools.is_empty() {
-        card = card.child(
-            text(format!("Araçlar: {}", p.registered_tools.join(", ")))
-                .font(ts::CAPTION)
-                .color(theme.text_secondary)
-                .truncate(),
+        caps = caps.child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .child(text("Araçlar:").font(ts::CAPTION).color(theme.text_faint))
+                .child(
+                    col().grow(1.0).min_w(0.0).child(
+                        text(p.registered_tools.join(", "))
+                            .font(ts::MONO)
+                            .color(theme.text_secondary)
+                            .wrap(),
+                    ),
+                ),
         );
     }
+    card = card.child(caps);
     if let Some(err) = p.error_message.as_deref().filter(|e| !e.is_empty()) {
         card = card.child(
             text(err.to_string())
@@ -231,7 +283,7 @@ fn plugin_card(s: &AppState, kit: &Kit, theme: &UiTheme, p: &PluginSummary) -> E
                 .build(kit),
         );
     }
-    card.child(actions)
+    card.child(Divider::horizontal().build(kit)).child(actions)
 }
 
 fn log_level_color(theme: &UiTheme, level: &str) -> rune::Color {
@@ -268,7 +320,9 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     let mut header = row()
         .key("plugins-header")
         .w_full()
-        .gap(10.0)
+        .px(24.0)
+        .py(16.0)
+        .gap(12.0)
         .center_y()
         .child(
             col()
@@ -295,7 +349,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             .h(hit::SM)
             .px(10.0)
             .radius(radius::ROW)
-            .fill(theme.card)
+            .fill(theme.inset)
             .border(1.0, theme.border)
             .hover(theme.hover_fill)
             .token_hover_motion(mot::hover(), mot::hover())
@@ -338,11 +392,9 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
-        .px(20.0)
-        .py(16.0)
-        .gap(12.0)
         .fill(theme.surface)
-        .child(header);
+        .child(header)
+        .child(Divider::horizontal().build(kit));
 
     if let Some(err) = &s.plugins_error {
         root = root.child(
@@ -351,11 +403,13 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .role("alert")
                 .w_full()
                 .gap(8.0)
-                .padding(10.0)
-                .radius(radius::ROW)
-                .fill(with_alpha(theme.danger, 0.14))
+                .px(24.0)
+                .py(10.0)
+                .fill(with_alpha(theme.danger, 0.12))
+                .border_sides([0.0, 0.0, 1.0, 0.0], with_alpha(theme.danger, 0.28))
                 .center_y()
-                .child(text(err.clone()).font(ts::BODY).color(theme.danger).wrap())
+                .child(text(err.clone()).font(ts::LABEL).color(theme.text).wrap())
+                .child(el().grow(1.0))
                 .child(
                     Button::new("Tekrar dene")
                         .variant(ButtonVariant::Ghost)
@@ -436,12 +490,14 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
 
     let log_panel = log_panel(s, kit, theme);
 
-    root.child(Divider::horizontal().build(kit)).child(
+    root.child(
         row()
             .key("plugins-body")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
+            .px(24.0)
+            .py(20.0)
             .gap(16.0)
             .child(list_scroll)
             .child(log_panel),

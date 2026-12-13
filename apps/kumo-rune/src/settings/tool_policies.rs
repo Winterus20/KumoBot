@@ -81,11 +81,31 @@ fn policy_row(idx: usize, policy: &ToolPolicyDto, s: &AppState, kit: &Kit, theme
     let scope = scope_label(&policy.scope);
     let day = granted_day(&policy.created_at);
     let (cwd, pattern_text) = pattern_display(policy.pattern.as_deref());
+    let scope_badge = el()
+        .h(20.0)
+        .px(8.0)
+        .radius(radius::SHEET)
+        .fill(if policy.scope == "always" {
+            with_alpha(theme.accent, 0.14)
+        } else {
+            theme.card
+        })
+        .border(
+            1.0,
+            if policy.scope == "always" {
+                with_alpha(theme.accent, 0.30)
+            } else {
+                theme.border
+            },
+        )
+        .center()
+        .shrink_by(0.0)
+        .child(text(scope).font(ts::CAPTION).color(theme.text_secondary));
     col()
         .key(format!("tool-policy-{idx}"))
         .w_full()
-        .gap(4.0)
-        .padding(10.0)
+        .gap(6.0)
+        .padding(12.0)
         .radius(radius::ROW)
         .fill(theme.inset)
         .border(1.0, theme.border)
@@ -120,14 +140,17 @@ fn policy_row(idx: usize, policy: &ToolPolicyDto, s: &AppState, kit: &Kit, theme
                         st.revoke_tool_policy(&tool, pattern.as_deref());
                     })
                     .build(kit)
-                    .key(format!("tool-policy-revoke-{idx}")),
+                    .key(format!("tool-policy-revoke-{idx}"))
+                    .shrink_by(0.0),
                 ),
         )
         .child(
-            text(format!("{} · {}", scope, day))
-                .font(ts::MONO)
-                .color(theme.text_faint)
-                .truncate(),
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(scope_badge)
+                .child(text(day).font(ts::MONO).color(theme.text_faint).truncate()),
         )
 }
 
@@ -140,12 +163,14 @@ pub(super) fn tool_policies_section(s: &AppState, kit: &Kit, theme: &UiTheme) ->
         .selected_bot_profile()
         .map(|b| b.name.clone())
         .or_else(|| s.selected_bot.clone());
-    let mut out = card("settings-tool-policies", theme).child(section_header_with_icon(
-        &icons::APPROVALS,
-        "İzinler",
-        "Onay kartındaki \"Her zaman izin ver\" ile kaydedilen kalıcı izinler. Geri alınan izin bir sonraki çağrıda yeniden sorulur.",
-        theme,
-    ));
+    let mut out = card("settings-tool-policies", theme)
+        .child(section_header_with_icon(
+            &icons::APPROVALS,
+            "İzinler",
+            "Onay kartındaki \"Her zaman izin ver\" ile kaydedilen kalıcı izinler. Geri alınan izin bir sonraki çağrıda yeniden sorulur.",
+            theme,
+        ))
+        .child(card_divider("settings-tool-policies-divider", theme));
     out = out.child(
         row()
             .key("tool-policies-list-header")
@@ -155,6 +180,7 @@ pub(super) fn tool_policies_section(s: &AppState, kit: &Kit, theme: &UiTheme) ->
             .child(
                 col()
                     .grow(1.0)
+                    .min_w(0.0)
                     .gap(2.0)
                     .child(
                         text("Kalıcı izinler")
@@ -177,7 +203,8 @@ pub(super) fn tool_policies_section(s: &AppState, kit: &Kit, theme: &UiTheme) ->
                     .disabled(s.selected_bot.is_none())
                     .on_press(|st: &mut AppState| st.request_tool_policies_load(true))
                     .build(kit)
-                    .key("tool-policies-reload"),
+                    .key("tool-policies-reload")
+                    .shrink_by(0.0),
             ),
     );
     if let Some(e) = &s.tool_policies_error {

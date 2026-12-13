@@ -53,18 +53,13 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
 
 ## 3. Yüzey ve renk disiplini
 
-- Dört kademeli yüzey rampası: canvas (kuyu) → surface (krom) → raised (okuma
-  yüzeyi/kart) → overlay (geçici katmanlar). Yükseldikçe iki görünümde de açılır.
-- Komşu kademeler en az 1.35 WCAG kontrastını geçer (scripts/ui-audit/ramp.py
-  sabitleri theme.rs'den yeniden türetir; kod ve denetim sürüklenemez).
-- Tek accent rengi; bot başına kimlik accent'i botun gövde rengidir ve kullanıcı balonu, gönder düğmesi ile seçili bot satırında taşınır (metin mürekkebi kontrastla çift olarak seçilir, gövde koyulaştırılabilir). Etkileşim durumu (focus/hover) ile küçük seçim göstergeleri (check ikonu, seçim kenarlığı, "yeni" rozeti) global accent'te kalır; kimlik rengi dolu yüzeylerde yaşar: rail seçim hapı, sağ panel Bot/İş sekmeleri, SDUI panel çipleri, tema ve onay segmentleri, gönder düğmesi, kullanıcı balonu, sağlayıcı simge karosu, seçili bot satırı ile palet seçim hapının yıkaması. Durum renkleri (success/warning/danger) yalnız işlevsel
-  anlam taşır, dekor değil.
+- Dört kademeli tonal yüzey rampası (**Obsidian Dark** & **Porcelain Light**): `canvas` (kuyu) → `surface` (krom ve sohbet zemini) → `raised` (akış içi kartlar, araç satırları, composer) → `overlay` (geçici katmanlar). Koyu temada arduvaz-obsidyen basamaklar (`canvas < surface < raised < overlay`), açık temada porselen basamaklar (`canvas < surface <= raised <= overlay`) kullanılır.
+- Katman ayrımı mekanik 1.35 kontrast sıçramasıyla değil, **monotonik tonal yükseliş + 1 px hairline kenarlıklar + yalnız geçici overlay katmanlarında yumuşak gölge** ile kurulur (`scripts/ui-audit/ramp.py` sabitleri doğrudan `theme.rs`'den okur; kod ve denetim sürüklenemez).
+- Tek accent rengi; bot başına kimlik accent'i botun gövde rengidir ve seçili bot satırı ile kimlik işaretlerinde taşınır (metin mürekkebi kontrastla çift olarak seçilir, gövde koyulaştırılabilir). Etkileşim durumu (focus/hover) ile küçük seçim göstergeleri (check ikonu, seçim kenarlığı, "yeni" rozeti) global accent'te kalır; kullanıcı balonu ise `surface` üzerinde hafif bir accent yıkaması (`bubble_fill`) taşır. Durum renkleri (success/warning/danger) yalnız işlevsel anlam taşır, dekor değil.
 - Hiyerarşi renkten değil mürekkepten kurulur: seçili satır, açık hap ve vurgu durumu birincil mürekkep + dolgu yükselişiyle okunur; accent yalnız tik, nokta ve odak gibi küçük işaretlerde harcanır (MausBot kuralı). İki çerçeve aynı anda renkli parlamaz.
 - Mürekkep basamakları yüzeye göre çözülür: birincil metin her yerde 7:1,
-  ikincil metin 7:1, en soluk katman 4.5:1 (canvas/surface/raised üzerinde;
-  overlay yalnız birincil ya da accent mürekkep taşır).
-- Kenarlık ince ve işlevseldir: hairline varsayılan, border_strong yalnız aynı
-  tondaki iki dolgunun dikişinde.
+  ikincil metin `canvas`/`surface`/`raised` üzerinde 7:1 (`overlay` üzerinde >= 4.5:1), en soluk katman tüm yüzeylerde 4.5:1, odak halkası her yüzeyde >= 3:1 (WCAG 1.4.11).
+- Kenarlık ince ve işlevseldir: `border` ve `separator` ince hairline varsayılandır, `border_strong` yalnız aynı tondaki iki dolgunun dikişinde.
 - Yeni renk icat edilmez; çağrı yeri token adı söyler, alfa gerekiyorsa
   with_alpha kullanılır.
 
@@ -91,15 +86,16 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
 
 ## 6. Ekran desenleri (özet)
 
-- Timeline: gün ayırıcıları, kullanıcı balonu botun kimlik renginde dolu ve sağda, asistan cevabı raised blokta (düşünme/araç izi balonsuz üstte),
-  Worked for katlı satırı, araç çağrı satırları. Timeline sanallaştırılır.
-- Ekran dili (2026-12-11 genişletme): sayfa başlıkları DOC adımında; istatistik değerleri DOC; içerik kartları CARD radius + raised dolgu + hairline kenarlık (aynı ölçü her ekranda: sağlayıcı, eklenti, ayarlar, kullanım, SDUI). Simge karosu dolu kimlik yüzeyidir; durum rozetleri semantik renkte hap kalır.
+- Timeline (**OpenBot / GrokBot / MausBot** mesaj deseni): gün ayırıcıları iki yandan `separator` hairline ile çerçeveli hap, kullanıcı balonu sağda hafif accent yıkaması (`bubble_fill`) + ince kenarlık. Düşünme ve araç izleri üstte sakin ve balonsuz durur (düşünme izi sol dikey kılavuz çizgisiyle, araç çağrı satırları kompakt `raised` + hairline satırda); **asistan nihai cevabı ise yumuşak yuvarlatılmış `theme.raised` balonu içinde** (`SHEET` radius, `1 px` `theme.border`, `px(16) py(12)`) yaşar, içindeki markdown tabloları aynı `theme.raised` başlık dolgusu ve `separator` kurallarıyla akışa karışır. `Worked for` katlı satırı altında durur. Timeline sanallaştırılır.
+- Ekran dili (2026-12-11 genişletme, 2026-12-12 tonal güncelleme): sayfa başlıkları DOC adımında; istatistik değerleri DOC; **akış içi içerik kartları** (onay kartı, sağlayıcı, eklenti, ayarlar, kullanım, SDUI) `CARD` radius + düz `raised` dolgu + 1 px hairline kenarlık taşır, **gölge taşımaz**. Yumuşak gölgeler yalnız geçici `overlay` katmanlarına (menüler, popover'lar, CommandPalette, sağ çekmece) ayrılır. Simge karosu dolu kimlik yüzeyidir; durum rozetleri semantik renkte hap kalır.
 - Sağ panel: Bot/İş sekmeleri kimlik dolgulu; İş akışı satırında durum işareti semantik renkli (✓ success, ! danger, … accent), araç adı ve hedefi ikincil mono tek satır. Panel üstünde dişli (Bot sekmesi) + kapat başlığı ve kimlik bloğu (büyük avatar, ad, sağlayıcı·model satırı; ana botta yıldız) durur; İş sekmesi Aktivite listesinin üstünde Konuşma özeti, Bilgisayar (bağlantı/son senkron/daemon) kartı ve composer taslağını dolduran Dene önerileri taşır — rutinler/konular gibi bizde olmayan veriler uydurulmaz.
 - İkon düğmesi standardı: erişilebilir ad her zaman taşınır (label); yalnız simgeyse işlevi anlatan tooltip (help, sistem gecikmesiyle) eklenir, görünür metni olan düğmede tooltip gerekmez (NN/g: etiketi yalnız tooltip'e saklamayın). Durum katmanları: hover dolgusu + hover motion (mot tokenı), klavye odak halkası; basılı durumu çerçevesi sunmaz, hover/odak karşılar. Boyut: birincil gezintide 44 (hit MD), yoğun satır içinde en az 32 (hit SM) — 24 altına inilmez (WCAG 2.5.8 AA); seçim durumu dolgu + metin/ikon değişikliğiyle (renk tek başına değil), devre dışı hâl solukluk + odak dışılığıyla gösterilir (composer gönder deseni).
-- SDUI blokları chat kart diliyle aynıdır: liste işareti kimlik renginde, tablo başlığı dolgulu bant değil ikincil metin + hairline, kartlar raised + gölge.
+- SDUI blokları düz kart diliyle uyumludur: liste işareti kimlik renginde, tablo başlığı `inset` dolgulu ince başlık + `separator` kuralları, akış içi kartlar düz `raised` + hairline kenarlık (gölge yalnız overlay üzerinde).
 - Boş/yükleniyor/hata yüzeyleri dürüst kalır: sahte işlev üretilmez, hiyerarşi DOC/TITLE/LABEL basamaklarıyla korunur.
 - Onay: modal değil. Karar konuşma içinde, tam karar noktasında kart olarak
-  durur; kart beklerken composer kullanılabilir. Üç yol: Bir kez izin ver
+  durur (`SHEET` radius, `theme.card` dolgu, ince `warning` hairline kenarlık +
+  sol üst tür rozeti; yuvarlatılmış köşelerden taşan kenar şeridi kullanılmaz);
+  kart beklerken composer kullanılabilir. Üç yol: Bir kez izin ver
   (birincil), Her zaman izin ver, Reddet. Karar sonrası kart tek satırlı
   karar satırına daralır.
 - Kuyruk: meşgulken yazılan mesaj FIFO kuyruğa girer; composer üstünde tek
@@ -115,9 +111,7 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
 - Model ikamesi: sağlayıcı seçilen model yerine başkasını çalıştırırsa
   (veya `auto` somut modele çözümlenirse) tur satırı tek satır not taşır
   ("Seçilen X yerine Y kullanıldı"); pill istenen modeli göstermeye devam eder.
-- Composer: şekli bozulmayan hap, taban 48 ve en çok 160 büyür. Ekler ve
-  bağlam çipleri hapın üstünde aynı dilde. Gönder hazırken dolu accent,
-  yazı yokken pasif; ajan çalışırken Stop'a döner.
+- Composer: okuma ölçüsüne (`READING_MEASURE`, en fazla 760 pt) hizalı ortalanmış **iki satırlı hap** (`SHEET` radius, `composer_fill`, hairline kenarlık + odak halkası). Üst satırda otomatik büyüyen (1–6 satır) düz metin alanı; alt araç çubuğunda ekle (`+`), onay modu segmenti, kısayol ipucu ve gönder/durdur düğmesi (hazırken dolu accent, yazı yokken pasif, ajan çalışırken Stop'a döner). Ekler, kuyruk ve bağlam çipleri aynı ortalanmış ölçü içinde hapın üstünde durur.
 - CommandPalette (Ctrl+K): üst ortada en çok 560 overlay kart, Popover malzeme,
   tek birincil odak arama alanında; klavye gezintisi oklar/Enter/Escape,
   Escape odağı çağıran öğeye geri verir.
@@ -157,22 +151,36 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
 
 ## 7. Motion ilkeleri
 
-- Spring yalnız src/mot.rs tokenlarından: open (büyük yüzey), hover (işaret
-  geri bildirimi), row (satır ve kök), settle (küçük kontroller), morph_in
-  (görünüm geçişi), travel ve panel (sıfır sekme: etiket/panel taşması titreme
-  olarak okunur, yaşam olarak değil), handover (0.12 sn panele geçiş vuruşu).
-- Çıkış girișten %32 kısadır (EXIT_RATIO 0.68). Ham Spring::new mot.rs dışında
-  yazılmaz; görüldüğü yerde denetim hatasıdır.
+- Spring yalnız `src/mot.rs` tokenlarından: `open` (büyük yüzey), `hover` (işaret
+  geri bildirimi), `press` (dokunsal basma/bırakma tepkisi), `popover` (yüzen
+  menü, palet ve devralma hapı geçişi), `chip` (kayan paylaşılan hap ve sekme
+  göstergesi), `expand` (akordeon, çekmece ve kart yüksekliği açılışı), `row`
+  (satır ve kök), `settle` (küçük kontroller), `morph_in` (görünüm geçişi),
+  `travel` ve `panel` (sıfır sekme: etiket/panel taşması titreme olarak okunur,
+  yaşam olarak değil), `handover` (0.12 sn panele geçiş vuruşu), `STAGGER_STEP`
+  (sıralı giriş adımı gecikmesi).
+- Çıkış girişten %32 kısadır (`EXIT_RATIO` 0.68). Ham `Spring::new` /
+  `Spring::from_response` `mot.rs` dışında yazılmaz; görüldüğü yerde denetim
+  hatasıdır.
+- Dokunsal mikro-etkileşimler: düğme, çip, segment ve satırlarda `hover_scale` /
+  `press_scale` ve `token_hover_motion` / `token_press_motion` (`mot::hover()`,
+  `mot::press()`) kullanılır; segment ve sekme göstergeleri `matched_in_place` +
+  `mot::chip()` (veya `mot::row()`) ile kayarak taşınır. Devre dışı (disabled)
+  kontroller basma/hover ölçeği almaz, vuruş alanı ve erişilebilir `label`
+  korunur.
 - Değer değişir, yerleşim kayar: satır yüksekliği, panel genişliği, kart
-  daralması layout spring'iyle; liste satırı replace yerine aynı öğenin
-  durum değişimiyle (balance/present ayrımı).
-- Bilerek değişmeyenler: streaming metni harf harf animasyona bağlanmaz;
-  ilk açılışta hiçbir şey kayarak gelmez; sürükleme sırasında animasyon yok,
-  yalnız bırakınca.
+  daralması ve akordeon açılışı layout spring'iyle (`animate_layout` +
+  `mot::expand()`); liste satırı replace yerine aynı öğenin durum değişimiyle
+  (balance/present ayrımı).
+- Bilerek değişmeyenler (streaming animasyonu yasağı): streaming metni ve token
+  akışı asla harf harf / kelime kelime animasyona bağlanmaz (akış okunaklı ve
+  durağan kalır); ilk açılışta hiçbir şey kayarak gelmez; sürükleme sırasında
+  animasyon yok, yalnız bırakınca.
 - Azaltılmış hareket: avatar son duruşunda devinimsiz kalır; hero gibi
-  sunumsal katmanlar geçişsiz düz yerleşime döner.
-- Motion ölçülür: RUNE_MOTION_GATE ile önce/sonra kare ölçümü, kapı raporu
-  (docs/14-motion-plan.md, motion gate report). Ölçüm yoksa "iyileşti" yazılmaz.
+  sunumsal katmanlar ve sıralı girişler (`STAGGER_STEP`) geçişsiz düz yerleşime
+  döner.
+- Motion ölçülür: `RUNE_MOTION_GATE` ile önce/sonra kare ölçümü, kapı raporu
+  (`docs/14-motion-plan.md`, motion gate report). Ölçüm yoksa "iyileşti" yazılmaz.
 
 ## 8. Avatar ilkeleri (2026-12-11 güncellemesi)
 

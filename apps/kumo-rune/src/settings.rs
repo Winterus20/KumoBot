@@ -43,7 +43,7 @@ fn card(key: &str, theme: &UiTheme) -> El {
         .key(key.to_string())
         .w_full()
         .gap(14.0)
-        .padding(16.0)
+        .padding(18.0)
         .radius(radius::CARD)
         .fill(theme.card)
         .border(1.0, theme.border)
@@ -93,6 +93,14 @@ fn section_header_with_icon(
 /// Hairline rule between a card's header block and its body rows.
 fn card_divider(key: &str, theme: &UiTheme) -> El {
     el().key(key.to_string()).w_full().h(1.0).fill(theme.border)
+}
+
+/// Subtle hairline rule between rows inside a card section.
+fn row_divider(key: &str, theme: &UiTheme) -> El {
+    el().key(key.to_string())
+        .w_full()
+        .h(1.0)
+        .fill(theme.separator)
 }
 
 /// Recessed empty/loading note inside a list card (same inset + ROW +
@@ -145,6 +153,7 @@ fn switch_row(
     row()
         .key(key.to_string())
         .w_full()
+        .py(2.0)
         .gap(12.0)
         .center_y()
         .child(
@@ -183,17 +192,13 @@ fn theme_segment(s: &AppState, theme: &UiTheme) -> El {
         .unwrap_or((theme.accent, theme.accent_fg));
     let seg = |pref: ThemePref| {
         let active = s.theme_pref == pref;
-        let fill = if active {
-            bot_fill
-        } else {
-            with_alpha(theme.text, 0.0)
-        };
         let ink = if active {
             bot_ink
         } else {
             theme.text_secondary
         };
-        el().key(format!("theme-{}", pref.label()))
+        let mut item = el()
+            .key(format!("theme-{}", pref.label()))
             .role("button")
             .label(format!("Tema: {}", pref.label()))
             .focusable(true)
@@ -201,18 +206,33 @@ fn theme_segment(s: &AppState, theme: &UiTheme) -> El {
             .h(28.0)
             .px(10.0)
             .radius(radius::CARD)
-            .fill(fill)
+            .fill(with_alpha(theme.text, 0.0))
             .hover(theme.hover_fill)
             .token_hover_motion(mot::hover(), mot::hover())
+            .press_scale(0.96)
+            .token_press_motion(mot::press(), mot::press())
+            .motion_intent(MotionIntent::COMPOSITE | MotionIntent::OVERSHOOT)
             .center()
-            .on_press(move |st: &mut AppState| st.set_theme_pref(pref))
-            .child(
-                row()
-                    .gap(6.0)
-                    .center_y()
-                    .child(icon(theme_icon(pref), 14.0).color(ink))
-                    .child(text(pref.label()).font(ts::LABEL).color(ink)),
-            )
+            .on_press(move |st: &mut AppState| st.set_theme_pref(pref));
+        if active {
+            item = item.child(
+                el().key("theme-segment-pill")
+                    .matched("theme-segment-pill")
+                    .matched_in_place()
+                    .matched_motion(mot::chip())
+                    .pin(Some(-10.0), Some(0.0), Some(-10.0), Some(0.0))
+                    .radius(radius::CARD)
+                    .fill(bot_fill),
+            );
+        }
+        item.child(
+            row()
+                .key(format!("theme-label-{}", pref.label()))
+                .gap(6.0)
+                .center_y()
+                .child(icon(theme_icon(pref), 14.0).color(ink))
+                .child(text(pref.label()).font(ts::LABEL).color(ink)),
+        )
     };
     row()
         .key("theme-segment")
@@ -222,6 +242,7 @@ fn theme_segment(s: &AppState, theme: &UiTheme) -> El {
         .padding(4.0)
         .radius(radius::SHEET)
         .fill(theme.inset)
+        .border(1.0, theme.border)
         .child(seg(ThemePref::System))
         .child(seg(ThemePref::Light))
         .child(seg(ThemePref::Dark))
@@ -241,6 +262,7 @@ fn appearance_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             "Tema ve davranış tercihleri bu cihazda saklanır.",
             theme,
         ))
+        .child(card_divider("settings-appearance-header-divider", theme))
         .child(
             row()
                 .key("settings-theme-row")
@@ -272,66 +294,76 @@ fn appearance_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             |st: &mut AppState| st.toggle_avatar_motion(),
         ))
         .child(card_divider("settings-behaviour-divider", theme))
-        .child(switch_row(
-            "settings-pref-thinking",
-            "Düşünme blokları varsayılan açık",
-            "Yeni düşünme blokları açık başlar; elle kapatılan blok kapalı kalır.",
-            s.rune_prefs.default_open_thinking,
-            kit,
-            theme,
-            |st: &mut AppState| {
-                let next = !st.rune_prefs.default_open_thinking;
-                st.set_default_open_thinking(next);
-            },
-        ))
-        .child(switch_row(
-            "settings-pref-approval",
-            "Onay detayı varsayılan açık",
-            "Yeni onay kartlarının detayı açık başlar.",
-            s.rune_prefs.default_open_approval,
-            kit,
-            theme,
-            |st: &mut AppState| {
-                let next = !st.rune_prefs.default_open_approval;
-                st.set_default_open_approval(next);
-            },
-        ))
-        .child(switch_row(
-            "settings-pref-avatar-gaze",
-            "Avatar bakış takibi",
-            "İmleç avatarın üstündeyken bakışı izler; sol panel satırlarında ve önizlemede.",
-            s.rune_prefs.avatar_gaze_enabled,
-            kit,
-            theme,
-            |st: &mut AppState| {
-                let next = !st.rune_prefs.avatar_gaze_enabled;
-                st.set_avatar_gaze_enabled(next);
-            },
-        ))
-        .child(switch_row(
-            "settings-pref-stick-bottom",
-            "Sohbeta yapışık kaydırma (stick-bottom)",
-            "Yeni iletiler gelince sohbet dibe yapışık kalır; yukarı kaydırınca bırakır.",
-            s.rune_prefs.chat_stick_bottom,
-            kit,
-            theme,
-            |st: &mut AppState| {
-                let next = !st.rune_prefs.chat_stick_bottom;
-                st.set_chat_stick_bottom(next);
-            },
-        ))
-        .child(switch_row(
-            "settings-pref-send-shortcut",
-            "Gönder: Ctrl+Enter",
-            "Açıkken Ctrl+Enter gönderir ve Enter satır atlar; kapalıyken Enter gönderir.",
-            s.rune_prefs.send_shortcut_ctrl_enter,
-            kit,
-            theme,
-            |st: &mut AppState| {
-                let next = !st.rune_prefs.send_shortcut_ctrl_enter;
-                st.set_send_shortcut_ctrl_enter(next);
-            },
-        ))
+        .child(
+            col()
+                .key("settings-behaviour-list")
+                .w_full()
+                .gap(10.0)
+                .child(switch_row(
+                    "settings-pref-thinking",
+                    "Düşünme blokları varsayılan açık",
+                    "Yeni düşünme blokları açık başlar; elle kapatılan blok kapalı kalır.",
+                    s.rune_prefs.default_open_thinking,
+                    kit,
+                    theme,
+                    |st: &mut AppState| {
+                        let next = !st.rune_prefs.default_open_thinking;
+                        st.set_default_open_thinking(next);
+                    },
+                ))
+                .child(row_divider("settings-pref-thinking-divider", theme))
+                .child(switch_row(
+                    "settings-pref-approval",
+                    "Onay detayı varsayılan açık",
+                    "Yeni onay kartlarının detayı açık başlar.",
+                    s.rune_prefs.default_open_approval,
+                    kit,
+                    theme,
+                    |st: &mut AppState| {
+                        let next = !st.rune_prefs.default_open_approval;
+                        st.set_default_open_approval(next);
+                    },
+                ))
+                .child(row_divider("settings-pref-approval-divider", theme))
+                .child(switch_row(
+                    "settings-pref-avatar-gaze",
+                    "Avatar bakış takibi",
+                    "İmleç avatarın üstündeyken bakışı izler; sol panel satırlarında ve önizlemede.",
+                    s.rune_prefs.avatar_gaze_enabled,
+                    kit,
+                    theme,
+                    |st: &mut AppState| {
+                        let next = !st.rune_prefs.avatar_gaze_enabled;
+                        st.set_avatar_gaze_enabled(next);
+                    },
+                ))
+                .child(row_divider("settings-pref-avatar-gaze-divider", theme))
+                .child(switch_row(
+                    "settings-pref-stick-bottom",
+                    "Sohbeta yapışık kaydırma (stick-bottom)",
+                    "Yeni iletiler gelince sohbet dibe yapışık kalır; yukarı kaydırınca bırakır.",
+                    s.rune_prefs.chat_stick_bottom,
+                    kit,
+                    theme,
+                    |st: &mut AppState| {
+                        let next = !st.rune_prefs.chat_stick_bottom;
+                        st.set_chat_stick_bottom(next);
+                    },
+                ))
+                .child(row_divider("settings-pref-stick-bottom-divider", theme))
+                .child(switch_row(
+                    "settings-pref-send-shortcut",
+                    "Gönder: Ctrl+Enter",
+                    "Açıkken Ctrl+Enter gönderir ve Enter satır atlar; kapalıyken Enter gönderir.",
+                    s.rune_prefs.send_shortcut_ctrl_enter,
+                    kit,
+                    theme,
+                    |st: &mut AppState| {
+                        let next = !st.rune_prefs.send_shortcut_ctrl_enter;
+                        st.set_send_shortcut_ctrl_enter(next);
+                    },
+                )),
+        )
 }
 
 fn kv_row(key: &str, value: String, value_color: rune::Color, theme: &UiTheme) -> El {
@@ -339,6 +371,7 @@ fn kv_row(key: &str, value: String, value_color: rune::Color, theme: &UiTheme) -
         .key(format!("daemon-kv-{key}"))
         .w_full()
         .gap(12.0)
+        .center_y()
         .child(
             el().w(150.0).child(
                 text(key.to_string())
@@ -406,6 +439,7 @@ fn daemon_section(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) -> El 
             "Base URL, sağlık durumu ve event cursor konumu.",
             theme,
         ))
+        .child(card_divider("settings-daemon-header-divider", theme))
         .child(
             col()
                 .key("daemon-url-field")
@@ -473,25 +507,38 @@ fn daemon_section(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) -> El 
         .w_full()
         .gap(6.0)
         .child(field_label("Durum", theme))
-        .child(kv_row(
-            "Aktif base URL",
-            s.daemon_base_url.clone(),
-            theme.text,
-            theme,
-        ))
-        .child(kv_row(
-            "Bağlantı",
-            s.connection.label().to_string(),
-            theme.text,
-            theme,
-        ))
-        .child(kv_row("Sağlık", health_text, health_color, theme))
-        .child(kv_row(
-            "Event cursor",
-            format!("{} · {}", s.daemon_cursor, crate::cursor_dir().display()),
-            theme.text,
-            theme,
-        ));
+        .child(
+            col()
+                .key("daemon-status-list")
+                .w_full()
+                .padding(10.0)
+                .gap(8.0)
+                .radius(radius::ROW)
+                .fill(theme.inset)
+                .border(1.0, theme.border)
+                .child(kv_row(
+                    "Aktif base URL",
+                    s.daemon_base_url.clone(),
+                    theme.text,
+                    theme,
+                ))
+                .child(row_divider("daemon-kv-divider-0", theme))
+                .child(kv_row(
+                    "Bağlantı",
+                    s.connection.label().to_string(),
+                    theme.text,
+                    theme,
+                ))
+                .child(row_divider("daemon-kv-divider-1", theme))
+                .child(kv_row("Sağlık", health_text, health_color, theme))
+                .child(row_divider("daemon-kv-divider-2", theme))
+                .child(kv_row(
+                    "Event cursor",
+                    format!("{} · {}", s.daemon_cursor, crate::cursor_dir().display()),
+                    theme.text,
+                    theme,
+                )),
+        );
     out = out
         .child(apply_buttons)
         .child(card_divider("settings-daemon-divider", theme))
@@ -549,16 +596,18 @@ fn shortcut_row(chord: &str, action: &str, idx: usize, theme: &UiTheme) -> El {
     row()
         .key(format!("settings-shortcut-{idx}"))
         .w_full()
+        .py(2.0)
         .gap(10.0)
         .center_y()
         .child(
             el().key(format!("settings-shortcut-key-{idx}"))
                 .h(18.0)
-                .px(5.0)
+                .px(6.0)
                 .radius(radius::ROW)
                 .fill(theme.inset)
                 .border(1.0, theme.border)
                 .center()
+                .shrink_by(0.0)
                 .child(
                     text(chord.to_string())
                         .font(ts::MICRO)
@@ -566,7 +615,7 @@ fn shortcut_row(chord: &str, action: &str, idx: usize, theme: &UiTheme) -> El {
                 ),
         )
         .child(
-            col().grow(1.0).child(
+            col().grow(1.0).min_w(0.0).child(
                 text(action.to_string())
                     .font(ts::LABEL)
                     .color(theme.text)
@@ -577,18 +626,25 @@ fn shortcut_row(chord: &str, action: &str, idx: usize, theme: &UiTheme) -> El {
 
 /// Keyboard shortcuts card (read-only mirror of the palette list).
 fn shortcuts_section(s: &AppState, theme: &UiTheme) -> El {
-    let mut out = card("settings-shortcuts", theme)
+    let mut list = col().key("settings-shortcuts-list").w_full().gap(8.0);
+    for (idx, (chord, action)) in shortcut_rows(s).iter().enumerate() {
+        if idx > 0 {
+            list = list.child(row_divider(
+                &format!("settings-shortcut-divider-{idx}"),
+                theme,
+            ));
+        }
+        list = list.child(shortcut_row(chord, action, idx, theme));
+    }
+    card("settings-shortcuts", theme)
         .child(section_header_with_icon(
             &icons::BULLET_LIST,
             "Klavye kısayolları",
             "Komut paletinde de listelenen kısayollar. Kısayollar sabittir; yeniden bağlama yoktur.",
             theme,
         ))
-        .child(card_divider("settings-shortcuts-divider", theme));
-    for (idx, (chord, action)) in shortcut_rows(s).iter().enumerate() {
-        out = out.child(shortcut_row(chord, action, idx, theme));
-    }
-    out
+        .child(card_divider("settings-shortcuts-divider", theme))
+        .child(list)
 }
 
 /// Jump straight to the providers screen — the transition the old
@@ -628,7 +684,8 @@ fn settings_nav_item(section: SettingsSection, s: &AppState, theme: &UiTheme) ->
     } else {
         theme.text_secondary
     };
-    el().key(format!("settings-nav-{}", section.key()))
+    let mut item = el()
+        .key(format!("settings-nav-{}", section.key()))
         .role("button")
         .label(section.label().to_string())
         .focusable(true)
@@ -637,13 +694,12 @@ fn settings_nav_item(section: SettingsSection, s: &AppState, theme: &UiTheme) ->
         .h(hit::MD)
         .px(10.0)
         .radius(radius::ROW)
-        .fill(if active {
-            theme.hover_fill
-        } else {
-            with_alpha(theme.text, 0.0)
-        })
+        .fill(with_alpha(theme.text, 0.0))
         .hover(theme.hover_fill)
         .token_hover_motion(mot::hover(), mot::hover())
+        .press_scale(0.98)
+        .token_press_motion(mot::press(), mot::press())
+        .motion_intent(MotionIntent::COMPOSITE | MotionIntent::OVERSHOOT)
         .on_press(move |st: &mut AppState| {
             if section == SettingsSection::Providers {
                 open_providers_screen(st);
@@ -651,24 +707,38 @@ fn settings_nav_item(section: SettingsSection, s: &AppState, theme: &UiTheme) ->
                 st.open_settings_section(section);
             }
             st.settings_nav_open = false;
-        })
-        .child(
-            row()
-                .w_full()
-                .gap(10.0)
-                .center_y()
-                .child(icon(settings_section_icon(section), 16.0).color(ink))
-                .child(
-                    col()
-                        .grow(1.0)
-                        .child(text(section.label()).font(ts::LABEL).color(ink)),
-                )
-                .child(if active {
-                    icon(&icons::CHECK, 14.0).color(theme.accent)
-                } else {
-                    el().size(14.0, 14.0)
-                }),
-        )
+        });
+    if active {
+        item = item.child(
+            el().key("settings-nav-pill")
+                .matched("settings-nav-pill")
+                .matched_in_place()
+                .matched_motion(mot::row())
+                .pin(Some(-10.0), Some(0.0), Some(-10.0), Some(0.0))
+                .radius(radius::ROW)
+                .fill(theme.selected_fill)
+                .border(1.0, theme.border),
+        );
+    }
+    item.child(
+        row()
+            .key(format!("settings-nav-row-{}", section.key()))
+            .w_full()
+            .h_full()
+            .gap(10.0)
+            .center_y()
+            .child(icon(settings_section_icon(section), 16.0).color(ink))
+            .child(
+                col()
+                    .grow(1.0)
+                    .child(text(section.label()).font(ts::LABEL).color(ink)),
+            )
+            .child(if active {
+                icon(&icons::CHECK, 14.0).color(theme.accent)
+            } else {
+                el().size(14.0, 14.0)
+            }),
+    )
 }
 
 /// The section list (wide side column and narrow drawer share it).
@@ -744,8 +814,9 @@ fn settings_search_block(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     let mut out = col()
         .key("settings-search-wrap")
         .w_full()
-        .px(16.0)
-        .py(10.0)
+        .px(24.0)
+        .py(12.0)
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
         .child(
             col()
                 .key("settings-search")
@@ -757,6 +828,7 @@ fn settings_search_block(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                     TextInput::new(&s.settings_search_edit)
                         .width(None)
                         .plain()
+                        .leading_icon(&icons::MAGNIFYING_GLASS)
                         .placeholder("Ayar ara…")
                         .label("Ayar ara")
                         .on_edit(|st: &mut AppState| &mut st.settings_search_edit)
@@ -769,7 +841,11 @@ fn settings_search_block(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         );
     if !s.settings_search_query.trim().is_empty() {
         let hits = settings_search_hits(&s.settings_search_query);
-        let mut results = col().key("settings-search-results").w_full().gap(2.0);
+        let mut results = col()
+            .key("settings-search-results")
+            .w_full()
+            .pt(6.0)
+            .gap(4.0);
         if hits.is_empty() {
             results = results.child(empty_note("settings-search-empty", "Sonuç yok.", theme));
         }
@@ -787,6 +863,7 @@ fn settings_search_block(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                         .px(10.0)
                         .radius(radius::ROW)
                         .fill(theme.inset)
+                        .border(1.0, theme.border)
                         .hover(theme.hover_fill)
                         .token_hover_motion(mot::hover(), mot::hover())
                         .on_press(move |st: &mut AppState| {
@@ -867,10 +944,11 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) -> El {
     let mut header = row()
         .key("settings-header")
         .w_full()
-        .px(16.0)
-        .py(12.0)
-        .gap(10.0)
-        .fill(theme.card)
+        .px(24.0)
+        .py(20.0)
+        .gap(12.0)
+        .fill(theme.surface)
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.separator)
         .center_y()
         .child(section_icon_tile(&icons::SETTINGS, theme))
         .child(
@@ -911,7 +989,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool) -> El {
                     .w_full()
                     .px(12.0)
                     .py(12.0)
-                    .fill(theme.card)
+                    .fill(theme.surface)
                     .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
                     .child(settings_nav_list(s, theme)),
             );

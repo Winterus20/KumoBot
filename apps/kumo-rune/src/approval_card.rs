@@ -4,11 +4,22 @@
 //! so it has two); decided approvals collapse to a one-line decision row.
 
 use kumo_proto::{ApprovalDecision, ApprovalKind, ApprovalRequest, ApprovalStatus};
-use rune::{col, row, text, Curve, Easing, El, MotionIntent, Transition};
+use rune::{col, el, row, text, Curve, Easing, El, MotionIntent, Transition};
 use rune_kit::{Button, ButtonVariant, Kit};
 
+use crate::mot;
 use crate::state::{time_label, AppState};
-use crate::theme::{radius, ts, UiTheme};
+use crate::theme::{radius, ts, with_alpha, UiTheme};
+
+fn kind_badge_label(kind: ApprovalKind) -> &'static str {
+    match kind {
+        ApprovalKind::ShellExec => "Komut",
+        ApprovalKind::FsWrite => "Dosya",
+        ApprovalKind::ComputerAction => "Bilgisayar",
+        ApprovalKind::PluginPermission => "Eklenti",
+        ApprovalKind::Custom => "Eylem",
+    }
+}
 
 fn kind_title(kind: ApprovalKind, summary: &str) -> String {
     // ComputerAction titles never echo the free-form producer summary:
@@ -411,6 +422,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, a: &ApprovalRequest, con
     // lands with (14 pt card padding → 6 pt row padding, so the title rises 8 pt) cannot
     // be eased here; it is declared STEP, like the words' CUT above.
     card.animate_layout()
+        .motion(mot::expand())
         .motion_intent(MotionIntent::STEP)
         // What the card held leaves quickly and in place: a 0.12 s fade rather than the
         // default 0.24 s, so the buttons and the detail block are gone before the next
@@ -439,6 +451,7 @@ fn decision_row(
         .py(6.0)
         .gap(8.0)
         .center_y()
+        .child(el().size(6.0, 6.0).radius(radius::ROW).fill(ink))
         // The decision words replace the card's question on the same row: a deliberate
         // in-place swap, declared CUT (no roll for a one-line verdict).
         .child(
@@ -497,6 +510,7 @@ fn pending_card(
         .padding(10.0)
         .radius(radius::ROW)
         .fill(theme.inset)
+        .border(1.0, theme.border)
         .child(text(shown).font(ts::MONO).color(theme.text).wrap());
     if has_more {
         let id2 = a.id.clone();
@@ -557,18 +571,43 @@ fn pending_card(
     }
     actions = actions.child(deny);
 
+    let badge = row()
+        .key(format!("approval-badge-{}", a.id))
+        .px(8.0)
+        .py(3.0)
+        .gap(5.0)
+        .radius(radius::ROW)
+        .fill(with_alpha(theme.warning, 0.14))
+        .center_y()
+        .child(el().size(6.0, 6.0).radius(radius::ROW).fill(theme.warning))
+        .child(
+            text(kind_badge_label(a.kind))
+                .font(ts::MICRO)
+                .color(theme.text),
+        );
+
     let mut card = col()
         .key(format!("approval-{}", a.id))
         .role("group")
         .label(headline.clone())
         .w_full()
         .gap(10.0)
-        .padding(14.0)
-        .radius(radius::CARD)
+        .padding(16.0)
+        .radius(radius::SHEET)
         .fill(theme.card)
-        .border(1.0, theme.border)
+        .border(
+            1.0,
+            with_alpha(theme.warning, if theme.dark { 0.34 } else { 0.42 }),
+        )
+        .transition(
+            Transition::scale(0.98)
+                .combined(Transition::offset(0.0, 8.0))
+                .combined(Transition::opacity())
+                .springs(mot::pair(mot::popover())),
+        )
         // Flat like every in-conversation card: only floating layers
         // (menu, palette) cast shadows; this card sits in the reading flow.
+        .child(row().w_full().center_y().child(badge))
         .child(
             text(headline)
                 .font(ts::TITLE)

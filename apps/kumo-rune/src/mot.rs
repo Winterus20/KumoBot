@@ -15,6 +15,9 @@ use rune::{Spring, SpringPair};
 /// Exit runs 32 % shorter than the entrance (reference: 0.34 s out, 0.50 s in).
 pub const EXIT_RATIO: f32 = 0.68;
 
+/// Stagger delay step (seconds) between sequenced entrance items (e.g. prompt cards).
+pub const STAGGER_STEP: f32 = 0.035;
+
 /// A large surface opening: right panel, command-palette card.
 pub fn open() -> Spring {
     Spring::from_response(0.5, 0.72)
@@ -23,6 +26,26 @@ pub fn open() -> Spring {
 /// Pointer feedback: hover fills and hover scale.
 pub fn hover() -> Spring {
     Spring::from_response(0.2, 0.7)
+}
+
+/// Tactile press/release feedback: crisp button and pill detents.
+pub fn press() -> Spring {
+    Spring::from_response(0.14, 0.78)
+}
+
+/// Floating surfaces: menus, command palette, and takeover pill transitions.
+pub fn popover() -> Spring {
+    Spring::from_response(0.28, 0.82)
+}
+
+/// Sliding shared-element pills and segment/tab indicator travel.
+pub fn chip() -> Spring {
+    Spring::from_response(0.25, 0.74)
+}
+
+/// Accordion, drawer, and container layout expansion.
+pub fn expand() -> Spring {
+    Spring::from_response(0.32, 0.86)
 }
 
 /// Avatar cursor-follow look (gaze x/y + attention). Same response as

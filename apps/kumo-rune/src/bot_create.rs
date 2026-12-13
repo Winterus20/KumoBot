@@ -7,12 +7,12 @@
 //! screen owns vault keys per provider.
 
 use kumo_proto::ProviderKind;
-use rune::{col, row, text, El, ScrollSpec, TextEdit};
+use rune::{col, el, row, text, El, ScrollSpec, TextEdit};
 use rune_kit::{Button, ButtonVariant, Kit, TextArea, TextInput};
 
 use crate::bot_panel::{chip, field_label, field_shell, provider_kind_label};
 use crate::state::AppState;
-use crate::theme::{ts, UiTheme};
+use crate::theme::{radius, ts, UiTheme};
 
 fn create_key(field: &str) -> String {
     crate::state::bot_create_key(field)
@@ -159,18 +159,24 @@ pub fn view(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .key("bot-create-content")
         .w_full()
         .max_w(crate::chat::READING_MEASURE)
-        .px(20.0)
-        .py(20.0)
+        .padding(24.0)
         .gap(16.0)
-        .child(text("Yeni bot").font(ts::TITLE).color(theme.text))
+        .radius(radius::CARD)
+        .fill(theme.card)
+        .border(1.0, theme.border)
         .child(
-            text(
-                "Bir isim verin, sağlayıcı ve model seçin. API anahtarını \
-                 botu oluşturduktan sonra Sağlayıcılar ekranından ekleyebilirsiniz.",
-            )
-            .font(ts::LABEL)
-            .color(theme.text_secondary)
-            .wrap(),
+            col()
+                .gap(4.0)
+                .child(text("Yeni bot").font(ts::DOC).color(theme.text))
+                .child(
+                    text(
+                        "Bir isim verin, sağlayıcı ve model seçin. API anahtarını \
+                         botu oluşturduktan sonra Sağlayıcılar ekranından ekleyebilirsiniz.",
+                    )
+                    .font(ts::LABEL)
+                    .color(theme.text_secondary)
+                    .wrap(),
+                ),
         )
         .child(text_field(
             s,
@@ -216,34 +222,37 @@ pub fn view(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         );
     }
 
-    content = content.child(
-        row()
-            .key("bot-create-actions")
-            .w_full()
-            .gap(8.0)
-            .child(
-                Button::new("Vazgeç")
-                    .variant(ButtonVariant::Ghost)
-                    .disabled(submitting)
-                    .on_press(|st: &mut AppState| st.close_bot_create())
+    content = content
+        .child(el().w_full().h(1.0).fill(theme.separator))
+        .child(
+            row()
+                .key("bot-create-actions")
+                .w_full()
+                .gap(8.0)
+                .child(el().grow(1.0))
+                .child(
+                    Button::new("Vazgeç")
+                        .variant(ButtonVariant::Ghost)
+                        .disabled(submitting)
+                        .on_press(|st: &mut AppState| st.close_bot_create())
+                        .build(kit)
+                        .key("bot-create-cancel"),
+                )
+                .child(
+                    Button::new(if submitting {
+                        "Oluşturuluyor…"
+                    } else {
+                        "Botu oluştur"
+                    })
+                    .variant(ButtonVariant::Submit)
+                    .disabled(!can_submit)
+                    .on_press(|st: &mut AppState| {
+                        st.submit_bot_create();
+                    })
                     .build(kit)
-                    .key("bot-create-cancel"),
-            )
-            .child(
-                Button::new(if submitting {
-                    "Oluşturuluyor…"
-                } else {
-                    "Botu oluştur"
-                })
-                .variant(ButtonVariant::Submit)
-                .disabled(!can_submit)
-                .on_press(|st: &mut AppState| {
-                    st.submit_bot_create();
-                })
-                .build(kit)
-                .key("bot-create-submit"),
-            ),
-    );
+                    .key("bot-create-submit"),
+                ),
+        );
 
     col()
         .key("bot-create-scroll")
@@ -255,6 +264,8 @@ pub fn view(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             col()
                 .key("bot-create-center")
                 .w_full()
+                .px(20.0)
+                .py(24.0)
                 .center()
                 .child(content),
         )

@@ -136,12 +136,13 @@ fn empty_state(s: &AppState, theme: &UiTheme) -> El {
     // gate reports the width step on the box as well as on the words.
     let mut inner = col()
         .key("empty-state")
-        .gap(12.0)
+        .gap(16.0)
+        .px(20.0)
         .center()
         .motion(mot::travel())
         .motion_intent(MotionIntent::CUT | MotionIntent::STEP);
     if let Some(p) = s.selected_bot_profile() {
-        inner = inner.child(avatar_slot(p, s, theme, 64.0, true));
+        inner = inner.child(avatar_slot(p, s, theme, 68.0, true));
         // The WP1 hero (bound here, its only call site) carries the
         // greeting the sentence used to; reduced motion gets the plain
         // column with no reveal layer.
@@ -159,7 +160,7 @@ fn empty_state(s: &AppState, theme: &UiTheme) -> El {
             // shifting when a busy turn's presence row arrives.
             inner = inner.child(el().key("turn-presence-reserve").w_full().h(28.0));
         }
-        inner = inner.child(starter_chips(p, theme));
+        inner = inner.child(starter_chips(p, theme, s.avatar_motion_off()));
     } else if s.connection == ConnectionStatus::Connecting {
         inner = inner.child(sentence("Bağlanıyor…".to_string()));
     } else {
@@ -253,7 +254,13 @@ fn turn_presence(s: &AppState, theme: &UiTheme) -> Option<El> {
                 .color(theme.text_faint),
         );
     }
-    Some(row_el)
+    Some(
+        row_el.transition(
+            Transition::offset(0.0, 6.0)
+                .combined(Transition::opacity())
+                .springs(mot::pair(mot::settle())),
+        ),
+    )
 }
 
 /// The presence slot at the foot of the scroll stack: same reading
@@ -363,16 +370,19 @@ fn orphan_send_errors(s: &AppState, theme: &UiTheme, content_w: f32) -> El {
 /// hairline, ROW radius - composer.rs token/attachment chips); the
 /// label rides the palette-row grow/truncate wrapper so a narrow
 /// window truncates instead of overflowing.
-fn starter_chips(p: &kumo_proto::BotProfile, theme: &UiTheme) -> El {
+fn starter_chips(p: &kumo_proto::BotProfile, theme: &UiTheme, reduced: bool) -> El {
     let prompts = [
         "Son yaptığın işi özetle",
         "Bu projede ilgili dosyaları bul ve açıkla",
         "Şu hatayı araştır: ",
     ];
+    let stagger = rune::Stagger::new(mot::STAGGER_STEP);
+    let n_prompts = prompts.len();
     let mut col_el = col()
         .key("empty-starters")
         .w_full()
-        .gap(6.0)
+        .gap(8.0)
+        .pt(4.0)
         .center()
         .child(
             text(format!("{} ile ilk işin:", p.name))
@@ -382,40 +392,61 @@ fn starter_chips(p: &kumo_proto::BotProfile, theme: &UiTheme) -> El {
         );
     for (i, prompt) in prompts.iter().enumerate() {
         let prompt_text = prompt.to_string();
-        col_el = col_el.child(
-            row()
-                .key(format!("empty-prompt-{i}"))
-                .role("button")
-                .label(prompt_text.clone())
-                .focusable(true)
-                .w_full()
-                .min_w(0.0)
-                .max_w(360.0)
-                .h(44.0)
-                .px(10.0)
-                .radius(radius::ROW)
-                .fill(theme.inset)
-                .border(1.0, theme.separator)
-                .hover(theme.hover_fill)
-                .token_hover_motion(mot::hover(), mot::hover())
-                .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
-                .center_y()
-                .on_press(move |st: &mut AppState, tx: &mut Tx| {
-                    st.draft.text = prompt_text.clone();
-                    let n = st.draft.text.chars().count();
-                    st.draft.anchor = n;
-                    st.draft.focus = n;
-                    tx.focus_when_shown("composer-input", false);
-                })
-                .child(
-                    col().grow(1.0).min_w(0.0).child(
-                        text(prompt.to_string())
-                            .font(ts::LABEL)
-                            .color(theme.text)
-                            .truncate(),
-                    ),
+        let mut chip = row()
+            .key(format!("empty-prompt-{i}"))
+            .role("button")
+            .label(prompt_text.clone())
+            .focusable(true)
+            .w_full()
+            .min_w(0.0)
+            .max_w(360.0)
+            .h(hit::MD)
+            .px(14.0)
+            .gap(10.0)
+            .radius(radius::CARD)
+            .fill(theme.raised)
+            .border(1.0, theme.border)
+            .hover_group()
+            .hover(theme.hover_fill)
+            .hover_border(theme.border_strong)
+            .press_scale(0.985)
+            .token_hover_motion(mot::hover(), mot::hover())
+            .token_press_motion(mot::press(), mot::press())
+            .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+            .center_y()
+            .on_press(move |st: &mut AppState, tx: &mut Tx| {
+                st.draft.text = prompt_text.clone();
+                let n = st.draft.text.chars().count();
+                st.draft.anchor = n;
+                st.draft.focus = n;
+                tx.focus_when_shown("composer-input", false);
+            })
+            .child(
+                col().grow(1.0).min_w(0.0).child(
+                    text(prompt.to_string())
+                        .font(ts::LABEL)
+                        .color(theme.text)
+                        .truncate(),
                 ),
-        );
+            )
+            .child(
+                icon(&icons::CHEVRON_DOWN, 14.0)
+                    .color(theme.text_faint)
+                    .rotate(-std::f32::consts::FRAC_PI_2)
+                    .group_scale(1.15)
+                    .group_color(theme.text)
+                    .group_motion(mot::hover(), mot::hover()),
+            );
+        if !reduced {
+            chip = chip
+                .transition(
+                    Transition::offset(0.0, 10.0)
+                        .combined(Transition::opacity())
+                        .springs(mot::pair(mot::open())),
+                )
+                .enter_delay(stagger.delay(i, n_prompts));
+        }
+        col_el = col_el.child(chip);
     }
     col_el
 }
@@ -431,8 +462,19 @@ fn render_item(
         TimelineItem::Day(day) => row()
             .key(format!("day-{day}"))
             .w_full()
-            .center()
-            .child(text(day.clone()).font(ts::CAPTION).color(theme.text_faint)),
+            .gap(12.0)
+            .py(4.0)
+            .center_y()
+            .child(el().grow(1.0).h(1.0).fill(theme.separator))
+            .child(
+                el().px(10.0)
+                    .py(3.0)
+                    .radius(radius::SHEET)
+                    .fill(theme.inset)
+                    .border(1.0, theme.separator)
+                    .child(text(day.clone()).font(ts::CAPTION).color(theme.text_faint)),
+            )
+            .child(el().grow(1.0).h(1.0).fill(theme.separator)),
         TimelineItem::User(i) => {
             let (fill, ink) = s
                 .selected_bot_profile()
@@ -463,11 +505,11 @@ fn user_row(
     bubble_fill: rune::Color,
     bubble_ink: rune::Color,
 ) -> El {
-    // Bubble cap: 85% of the real content width. Without max_w/min_w(0) the
+    // Bubble cap: 78% of the real content width. Without max_w/min_w(0) the
     // column took the text's unwrapped intrinsic width (450pt at 412pt
     // window, right edge 526) and `.wrap()` never engaged; the cap makes
     // the wrap see a bounded width and the text wraps inside the bubble.
-    let bubble_max = (content_w * 0.85).max(0.0);
+    let bubble_max = (content_w * 0.78).max(0.0);
     let mut bubble_body = col().gap(4.0).min_w(0.0);
     if !m.text.is_empty() {
         bubble_body = bubble_body.child(
@@ -530,16 +572,20 @@ fn user_row(
                 .key(format!("bubble-{}", m.id))
                 .min_w(0.0)
                 .max_w(bubble_max)
-                .px(14.0)
+                .px(16.0)
                 .py(10.0)
-                .radius(radius::CARD)
+                .radius(radius::SHEET)
                 // The user's own voice in the bot's saturated identity ground
                 // (visual refresh 2026-12-11; the pair clears 4.5:1 by
-                // construction in avatar::color::identity_pair). The border
-                // carries the fill colour so the metric box is unchanged.
+                // construction in avatar::color::identity_pair).
                 .fill(bubble_fill)
-                .border(1.0, bubble_fill)
+                .border(1.0, with_alpha(bubble_fill, 0.85))
                 .child(bubble_body),
+        )
+        .transition(
+            Transition::offset(0.0, 8.0)
+                .combined(Transition::opacity())
+                .springs(mot::pair(mot::row())),
         );
     // Failed send (spec §6: problem and fix on one line, never a
     // red-painted bubble): a danger-semantics line under the bubble
@@ -628,8 +674,6 @@ fn markdown_style(kit: &Kit, theme: &UiTheme) -> MarkdownStyle {
         .heading_font(4, ts::TITLE)
         .table_outline(None)
         .table_rules(theme.separator)
-        // The header band takes the card's own fill, so the table rides the
-        // prose instead of stamping a darker slab across the card.
         .table_header_fill(theme.raised)
         .table_header_text(theme.text_secondary)
         .table_header_weight(600.0)
@@ -647,6 +691,26 @@ pub(super) fn newest_streaming_is(s: &AppState, bot_id: &str, msg_id: &str) -> b
         .rev()
         .find(|x| x.bot_id == bot_id && x.streaming)
         .is_some_and(|x| x.id == msg_id)
+}
+
+#[inline(never)]
+fn assistant_text_bubble(
+    key: String,
+    content: &str,
+    kit: &Kit,
+    theme: &UiTheme,
+    streaming: bool,
+) -> El {
+    col()
+        .key(key)
+        .w_full()
+        .min_w(0.0)
+        .radius(radius::SHEET)
+        .fill(theme.raised)
+        .border(1.0, theme.border)
+        .px(16.0)
+        .py(12.0)
+        .child(markdown_el(content, kit, theme, streaming))
 }
 
 fn assistant_row(s: &AppState, kit: &Kit, theme: &UiTheme, m: &ChatMsg) -> El {
@@ -753,18 +817,13 @@ fn assistant_row(s: &AppState, kit: &Kit, theme: &UiTheme, m: &ChatMsg) -> El {
             body = body.child(block);
         } else if let MsgSegment::Text(t) = &segs[i] {
             if !t.is_empty() {
-                body = body.child(
-                    col()
-                        .key(format!("text-{}-{i}", m.id))
-                        .w_full()
-                        .min_w(0.0)
-                        .radius(radius::CARD)
-                        .fill(theme.raised)
-                        .border(1.0, theme.separator)
-                        .px(14.0)
-                        .py(12.0)
-                        .child(markdown_el(t, kit, theme, m.streaming)),
-                );
+                body = body.child(assistant_text_bubble(
+                    format!("text-{}-{i}", m.id),
+                    t,
+                    kit,
+                    theme,
+                    m.streaming,
+                ));
             }
             i += 1;
         } else {
@@ -792,18 +851,13 @@ fn assistant_row(s: &AppState, kit: &Kit, theme: &UiTheme, m: &ChatMsg) -> El {
             .collect();
         if let Some(suffix) = m.text.strip_prefix(&seg_text) {
             if !suffix.is_empty() {
-                body = body.child(
-                    col()
-                        .key(format!("text-{}-extra", m.id))
-                        .w_full()
-                        .min_w(0.0)
-                        .radius(radius::CARD)
-                        .fill(theme.raised)
-                        .border(1.0, theme.separator)
-                        .px(14.0)
-                        .py(12.0)
-                        .child(markdown_el(suffix, kit, theme, m.streaming)),
-                );
+                body = body.child(assistant_text_bubble(
+                    format!("text-{}-extra", m.id),
+                    suffix,
+                    kit,
+                    theme,
+                    m.streaming,
+                ));
             }
         }
     }
@@ -1256,6 +1310,8 @@ fn thinking_block(b: ThinkingBlock<'_>) -> El {
         .w_full()
         .min_w(0.0)
         .gap(4.0)
+        .animate_layout()
+        .motion(mot::expand())
         .child(
             row()
                 .key(format!("thinking-{msg_id}-{seg_idx}", msg_id = m.id))
@@ -1272,8 +1328,15 @@ fn thinking_block(b: ThinkingBlock<'_>) -> El {
                 .px(6.0)
                 .center_y()
                 .radius(radius::ROW)
+                .fill(if open {
+                    theme.inset
+                } else {
+                    with_alpha(theme.text, 0.0)
+                })
                 .hover(theme.hover_fill)
+                .press_scale(0.985)
                 .token_hover_motion(mot::hover(), mot::hover())
+                .token_press_motion(mot::press(), mot::press())
                 .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
                 .on_press({
                     let key = key.clone();
@@ -1296,6 +1359,8 @@ fn thinking_block(b: ThinkingBlock<'_>) -> El {
             .key(format!("thinking-body-{msg_id}-{seg_idx}", msg_id = m.id))
             .grow(1.0)
             .min_w(0.0)
+            .pl(12.0)
+            .border_sides([0.0, 0.0, 0.0, 2.0], theme.border)
             .gap(4.0);
         if !think_text.is_empty() {
             inner = inner.child(
@@ -1314,7 +1379,12 @@ fn thinking_block(b: ThinkingBlock<'_>) -> El {
                 .key(format!("thinking-indent-{msg_id}-{seg_idx}", msg_id = m.id))
                 .w_full()
                 .min_w(0.0)
-                .child(el().w(14.0))
+                .pl(6.0)
+                .transition(
+                    Transition::reveal(Edge::Top)
+                        .combined(Transition::opacity())
+                        .springs(mot::pair(mot::expand())),
+                )
                 .child(inner),
         );
     }
@@ -1377,6 +1447,7 @@ fn tool_row(theme: &UiTheme, msg_id: &str, idx: usize, t: &ToolLine) -> El {
         .h(hit::SM)
         .center_y()
         .gap(8.0)
+        .child(el().size(6.0, 6.0).radius(radius::ROW).fill(status_ink))
         .child(text(status).font(ts::LABEL).color(status_ink))
         .child(text(display_name).font(ts::MONO).color(theme.text));
     if !clean_target.is_empty() {
@@ -1395,6 +1466,11 @@ fn tool_row(theme: &UiTheme, msg_id: &str, idx: usize, t: &ToolLine) -> El {
         .label(accessible)
         .w_full()
         .min_w(0.0)
+        .px(10.0)
+        .py(8.0)
+        .radius(radius::ROW)
+        .fill(theme.raised)
+        .border(1.0, theme.separator)
         .gap(4.0)
         .child(head);
     let waiting = || {
@@ -1462,15 +1538,26 @@ fn tool_row(theme: &UiTheme, msg_id: &str, idx: usize, t: &ToolLine) -> El {
 /// segments below, so this row no longer repeats them as a separate
 /// group (that repetition put every call of the turn under one wall of
 /// boxes, detached from the thinking and text it happened between).
-fn worked_row(_s: &AppState, theme: &UiTheme, m: &ChatMsg) -> El {
+fn worked_row(s: &AppState, theme: &UiTheme, m: &ChatMsg) -> El {
     let any_running = m.tools.iter().any(|t| !t.done);
-    col()
+    let has_avatar = s.selected_bot_profile().is_some();
+    let mut row_el = row()
         .key(format!("worked-{}", m.id))
         .w_full()
         .min_w(0.0)
-        .child(
-            text(worked_summary_label(m.worked_secs, any_running))
-                .font(ts::CAPTION)
-                .color(theme.text_secondary),
-        )
+        .gap(6.0)
+        .center_y();
+    if has_avatar {
+        row_el = row_el.pl(38.0);
+    }
+    if any_running {
+        row_el = row_el.child(el().size(6.0, 6.0).radius(radius::ROW).fill(theme.accent));
+    } else {
+        row_el = row_el.child(icon(&icons::CHECK, 12.0).color(theme.text_faint));
+    }
+    row_el.child(
+        text(worked_summary_label(m.worked_secs, any_running))
+            .font(ts::CAPTION)
+            .color(theme.text_secondary),
+    )
 }

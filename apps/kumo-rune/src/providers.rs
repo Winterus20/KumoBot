@@ -19,7 +19,7 @@ use kumo_proto::{
     AcpPreset, ProviderAuthKind, ProviderCatalogEntry, ProviderInstallAction, ProviderInstallKind,
     ProviderInstallState, ProviderKind, ProviderLoginAction, ProviderLoginPhase, ProviderSetupStep,
 };
-use rune::{col, el, icon, row, text, El, Key, ScrollSpec, TextEdit};
+use rune::{col, el, icon, row, text, Edge, El, Key, ScrollSpec, TextEdit, Transition};
 use rune_kit::{
     Button, ButtonVariant, ControlSize, Divider, Kit, Progress, Skeleton, Spinner, TextInput,
 };
@@ -286,9 +286,26 @@ fn install_output_block(
         .key(format!("provider-install-output-{rail_id}"))
         .w_full()
         .min_w(0.0)
-        .gap(6.0);
+        .gap(6.0)
+        .animate_layout()
+        .motion(mot::expand())
+        .transition(
+            Transition::reveal(Edge::Top)
+                .combined(Transition::opacity())
+                .springs(mot::pair(mot::expand())),
+        );
     if expanded || lines.len() <= 1 {
-        out = out.child(labeled_mono(theme, "Çıktı", &last_lines(trimmed, 10)));
+        let mut block = labeled_mono(theme, "Çıktı", &last_lines(trimmed, 10));
+        if expanded && lines.len() > 1 {
+            block = block
+                .key(format!("provider-install-output-full-{rail_id}"))
+                .transition(
+                    Transition::reveal(Edge::Top)
+                        .combined(Transition::opacity())
+                        .springs(mot::pair(mot::expand())),
+                );
+        }
+        out = out.child(block);
     } else {
         let last = lines.last().copied().unwrap_or("");
         out = out
@@ -575,7 +592,12 @@ fn pending_login(
     let mut out = col()
         .key(format!("provider-login-{}", entry.id))
         .w_full()
-        .gap(10.0);
+        .gap(10.0)
+        .transition(
+            Transition::reveal(Edge::Top)
+                .combined(Transition::opacity())
+                .springs(mot::pair(mot::expand())),
+        );
     if let Some(session) = s.provider_login_sessions.get(&entry.id) {
         if let Some(url) = &session.authorization_url {
             let open_url = url.clone();
@@ -1487,25 +1509,25 @@ fn section_heading(
     heading: &str,
     info: &ProviderStatusInfo,
 ) -> El {
+    let dot_color = info.tone.color(theme);
     row()
         .key(format!("provider-section-head-{}", entry.id))
         .w_full()
         .gap(8.0)
         .center_y()
+        .child(text(heading.to_string()).font(ts::TITLE).color(theme.text))
+        .child(el().grow(1.0))
         .child(
-            el().size(8.0, 8.0)
-                .radius(radius::ROW)
-                .fill(info.tone.color(theme)),
-        )
-        .child(
-            text(heading.to_string())
-                .font(ts::LABEL)
-                .color(theme.text_secondary),
-        )
-        .child(
-            text(info.badge.clone())
-                .font(ts::CAPTION)
-                .color(info.tone.color(theme)),
+            row()
+                .h(22.0)
+                .px(8.0)
+                .gap(6.0)
+                .radius(radius::SHEET)
+                .fill(theme.inset)
+                .border(1.0, with_alpha(dot_color, 0.35))
+                .center_y()
+                .child(el().size(8.0, 8.0).radius(radius::ROW).fill(dot_color))
+                .child(text(info.badge.clone()).font(ts::CAPTION).color(theme.text)),
         )
 }
 
@@ -1609,7 +1631,7 @@ fn detail_inner(
             .role("group")
             .label(h.label.clone())
             .w_full()
-            .gap(10.0)
+            .gap(12.0)
             .padding(16.0)
             .radius(radius::CARD)
             .fill(theme.card)
@@ -1617,7 +1639,7 @@ fn detail_inner(
         None => col()
             .key(format!("provider-section-body-{}", entry.id))
             .w_full()
-            .gap(10.0),
+            .gap(12.0),
     };
     if let Some(h) = &header {
         let dot_color = h.pill_tone.color(theme);
@@ -1658,17 +1680,18 @@ fn detail_inner(
                         .key(format!("provider-pill-{}", entry.id))
                         .role("img")
                         .label(h.pill_label.clone())
-                        .h(22.0)
-                        .px(8.0)
+                        .h(24.0)
+                        .px(10.0)
                         .gap(6.0)
-                        .radius(radius::CARD)
+                        .radius(radius::SHEET)
                         .fill(theme.inset)
+                        .border(1.0, with_alpha(dot_color, 0.35))
                         .center_y()
                         .child(el().size(8.0, 8.0).radius(radius::ROW).fill(dot_color))
                         .child(
                             text(h.pill_label.clone())
                                 .font(ts::CAPTION)
-                                .color(dot_color),
+                                .color(theme.text),
                         ),
                 ),
         );
@@ -1811,7 +1834,9 @@ fn detail_inner(
         }
         out = out.child(vault_key_controls(s, kit, theme, entry, disabled));
     }
-    out = out.child(setup_section(s, kit, theme, entry, disabled));
+    out = out
+        .child(Divider::horizontal().build(kit))
+        .child(setup_section(s, kit, theme, entry, disabled));
 
     // CLI removal rides in the common detail block (not the Ready
     // setup section): an installed-but-signed-out card keeps it too.
@@ -1819,7 +1844,7 @@ fn detail_inner(
     // the installing block, so the removal block steps aside entirely.
     if !s.provider_install_jobs.contains_key(&entry.id) {
         if let Some(block) = uninstall_controls(s, kit, theme, entry, disabled) {
-            out = out.child(block);
+            out = out.child(Divider::horizontal().build(kit)).child(block);
         }
     }
 
@@ -1933,6 +1958,7 @@ fn detail_inner(
         out = out.child(strip);
     }
     if s.provider_models_open.contains(&entry.id) {
+        out = out.child(Divider::horizontal().build(kit));
         if let Some(models) = s.provider_models.get(&entry.id) {
             let mut block = col()
                 .key(format!("provider-models-{}", entry.id))
@@ -2271,7 +2297,7 @@ fn detail_inner(
                     let mut rows = col()
                         .key(format!("provider-models-list-{}", entry.id))
                         .w_full()
-                        .gap(2.0);
+                        .gap(4.0);
                     for model_id in &view_ids {
                         let Some(model) = models.iter().find(|m| m.id == *model_id) else {
                             continue;
@@ -2360,9 +2386,24 @@ fn detail_inner(
                             .px(10.0)
                             .gap(8.0)
                             .radius(radius::ROW)
-                            .fill(with_alpha(theme.text, 0.0))
+                            .fill(if visible {
+                                theme.inset
+                            } else {
+                                with_alpha(theme.text, 0.0)
+                            })
+                            .border(
+                                1.0,
+                                if visible {
+                                    theme.border
+                                } else {
+                                    theme.separator
+                                },
+                            )
                             .hover(theme.hover_fill)
+                            .hover_border(theme.border_strong)
                             .token_hover_motion(mot::hover(), mot::hover())
+                            .press_scale(0.985)
+                            .token_press_motion(mot::press(), mot::press())
                             .center_y()
                             .on_press(move |st: &mut AppState| {
                                 if !toggle_busy {
@@ -2689,6 +2730,7 @@ fn rail_row(
         .unwrap_or((theme.accent, theme.accent_fg));
     let is_ready = info.group == ProviderGroup::Ready;
     let pick_id = entry.id.clone();
+    let dot_color = info.tone.color(theme);
     el().key(format!("provider-rail-{}", entry.id))
         .role("button")
         .label(format!(
@@ -2705,12 +2747,23 @@ fn rail_row(
         .gap(10.0)
         .radius(radius::ROW)
         .fill(if selected {
-            theme.selected_fill
+            theme.raised
         } else {
             with_alpha(theme.text, 0.0)
         })
+        .border(
+            1.0,
+            if selected {
+                theme.border
+            } else {
+                with_alpha(theme.text, 0.0)
+            },
+        )
         .hover(theme.hover_fill)
+        .hover_border(theme.border_strong)
         .token_hover_motion(mot::hover(), mot::hover())
+        .press_scale(0.985)
+        .token_press_motion(mot::press(), mot::press())
         .center_y()
         .on_press(move |st: &mut AppState| st.providers_selected = Some(pick_id.clone()))
         .child(
@@ -2719,7 +2772,7 @@ fn rail_row(
                 .label(label.to_string())
                 .size(36.0, 36.0)
                 .radius(radius::CARD)
-                .fill(if is_ready { ident_fill } else { theme.inset })
+                .fill(if is_ready { ident_fill } else { theme.surface })
                 .center()
                 .child(provider_tile_glyph(
                     entry,
@@ -2742,16 +2795,22 @@ fn rail_row(
                         .truncate(),
                 )
                 .child(
-                    text(info.row2.clone())
-                        .font(ts::CAPTION)
-                        .color(info.tone.color(theme))
-                        .truncate(),
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(el().size(8.0, 8.0).radius(radius::ROW).fill(dot_color))
+                        .child(
+                            text(info.row2.clone())
+                                .font(ts::CAPTION)
+                                .color(if selected {
+                                    theme.text
+                                } else {
+                                    theme.text_secondary
+                                })
+                                .truncate(),
+                        ),
                 ),
-        )
-        .child(
-            el().size(8.0, 8.0)
-                .radius(radius::ROW)
-                .fill(info.tone.color(theme)),
         )
 }
 
@@ -2760,8 +2819,8 @@ fn loading_pane(kit: &Kit, theme: &UiTheme) -> El {
         .key("providers-loading-content")
         .w_full()
         .max_w(CONTENT_WIDTH)
-        .px(16.0)
-        .py(12.0)
+        .px(24.0)
+        .py(20.0)
         .gap(12.0);
     for i in 0..5 {
         rows = rows.child(
@@ -2830,9 +2889,9 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             row()
                 .key("providers-header")
                 .w_full()
-                .px(16.0)
-                .py(12.0)
-                .gap(10.0)
+                .px(24.0)
+                .py(16.0)
+                .gap(12.0)
                 .center_y()
                 .child(
                     el().key("providers-back")
@@ -2950,9 +3009,9 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             .key("providers-content")
             .w_full()
             .max_w(CONTENT_WIDTH)
-            .px(16.0)
-            .py(12.0)
-            .gap(12.0);
+            .px(24.0)
+            .py(20.0)
+            .gap(16.0);
         if let Some(err) = &s.providers_error {
             list = list.child(
                 row()
@@ -3077,7 +3136,14 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         // Two-pane body: grouped rail (248) + the selected detail.
         let visible = visible_providers(s);
         let selected_row = pick_default(&visible, s.providers_selected.as_deref());
-        let mut rail = col().key("providers-rail").w(248.0).gap(2.0);
+        let mut rail = col()
+            .key("providers-rail")
+            .w(248.0)
+            .padding(8.0)
+            .gap(4.0)
+            .radius(radius::CARD)
+            .fill(theme.inset)
+            .border(1.0, theme.border);
         if visible.is_empty() {
             rail = rail
                 .child(
@@ -3107,10 +3173,11 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 rail = rail.child(
                     text(format!("{} · {}", group.title(), group_rows.len()))
                         .key(format!("providers-group-{}", group.title()))
-                        .font(ts::LABEL)
-                        .color(theme.text_secondary)
-                        .px(10.0)
-                        .py(6.0),
+                        .font(ts::MICRO)
+                        .color(theme.text_faint)
+                        .px(8.0)
+                        .pt(6.0)
+                        .pb(2.0),
                 );
                 for row in group_rows {
                     let is_selected =
@@ -3126,7 +3193,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 }
             }
         }
-        let mut body = row().key("providers-body").w_full().gap(12.0).child(rail);
+        let mut body = row().key("providers-body").w_full().gap(16.0).child(rail);
         if let Some(row) = selected_row {
             // One card per row: a merged pair renders the product card
             // with both member sections; anything else is the plain

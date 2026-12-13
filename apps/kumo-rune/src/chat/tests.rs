@@ -1132,7 +1132,16 @@ fn thinking_block_opens_to_rows_with_args_and_result() {
 /// the waiting placeholder and no result box.
 #[test]
 fn running_tool_row_shows_waiting_placeholder() {
-    let mut rt = runtime();
+    // Same taller 1200 pt harness as `thinking_block_opens_to_rows_with_args_and_result`:
+    // the assistant response card + two-row composer push `thinking-m2-0`
+    // above the fold at 800 pt, so the toggle press needs the taller viewport.
+    let mut rt = Runtime::new(
+        AppState::new(),
+        chat_view,
+        (1280.0, 1200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(1.0 / 60.0);
     rt.update(|s: &mut AppState, _tx| {
         s.load_demo();
         for seg in &mut s.messages[1].segments {

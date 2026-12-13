@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use kumo_proto::{ProviderUsageSummary, QuotaSummary, TelemetrySummary};
 use rune::{col, el, row, text, Edge, El, MotionIntent, ScrollSpec, Transition};
-use rune_kit::{Button, ButtonVariant, Kit, Progress, Spinner};
+use rune_kit::{Button, ButtonVariant, Divider, Kit, Progress, Spinner};
 
 use crate::mot;
 use crate::state::{AppState, ConnectionStatus, UiCommand};
@@ -35,11 +35,9 @@ pub fn render(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
-        .fill(theme.canvas)
-        .px(24.0)
-        .py(20.0)
-        .gap(16.0)
-        .child(header(s, kit, theme));
+        .fill(theme.surface)
+        .child(header(s, kit, theme))
+        .child(Divider::horizontal().build(kit));
     if s.connection == ConnectionStatus::Offline && s.usage.is_some() {
         root = root.child(
             row()
@@ -47,11 +45,11 @@ pub fn render(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme) -> El {
                 .role("status")
                 .label("Çevrimdışı")
                 .w_full()
-                .px(12.0)
-                .py(8.0)
-                .radius(radius::ROW)
+                .px(24.0)
+                .py(10.0)
                 .gap(8.0)
-                .fill(with_alpha(theme.danger, 0.08))
+                .fill(with_alpha(theme.danger, 0.12))
+                .border_sides([0.0, 0.0, 1.0, 0.0], with_alpha(theme.danger, 0.28))
                 .center_y()
                 .child(
                     text("Çevrimdışı: gösterilen veriler son başarılı yenilemeden kalma.")
@@ -82,6 +80,8 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     row()
         .key("usage-header")
         .w_full()
+        .px(24.0)
+        .py(16.0)
         .gap(12.0)
         .center_y()
         .child(
@@ -123,26 +123,33 @@ fn body(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     if is_empty(summary) {
         return empty_panel(kit, theme);
     }
-    let mut out = col()
+    let mut content = col()
+        .key("usage-content")
+        .w_full()
+        .max_w(960.0)
+        .px(24.0)
+        .py(20.0)
+        .gap(16.0);
+    if let Some(err) = s.usage_error.as_deref() {
+        content = content.child(stale_banner(err, theme));
+    }
+    content = content.child(summary_section(summary, theme));
+    if let Some(q) = &summary.quota {
+        content = content.child(overall_quota(q, kit, theme));
+    }
+    content = content.child(providers_section(summary, kit, theme));
+    col()
         .key("usage-body")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .gap(16.0)
         // The body moves down when a banner opens above it: that is a layout step
         // the app means, so declare it (travel = no bounce) instead of letting the
         // inherited row spring overshoot it by 43 pt.
         .motion(mot::travel())
         .motion_intent(MotionIntent::CUT | MotionIntent::STEP)
-        .scroll(ScrollSpec::default());
-    if let Some(err) = s.usage_error.as_deref() {
-        out = out.child(stale_banner(err, theme));
-    }
-    out = out.child(summary_section(summary, theme));
-    if let Some(q) = &summary.quota {
-        out = out.child(overall_quota(q, kit, theme));
-    }
-    out.child(providers_section(summary, kit, theme))
+        .scroll(ScrollSpec::default())
+        .child(col().key("usage-center").w_full().center().child(content))
 }
 
 fn centered(key: &str, theme: &UiTheme, inner: El) -> El {
@@ -151,6 +158,8 @@ fn centered(key: &str, theme: &UiTheme, inner: El) -> El {
         .w_full()
         .grow(1.0)
         .min_h(0.0)
+        .px(24.0)
+        .py(20.0)
         .center()
         .child(
             col()
@@ -163,7 +172,7 @@ fn centered(key: &str, theme: &UiTheme, inner: El) -> El {
                 .center()
                 .child(inner),
         )
-        .fill(theme.canvas)
+        .fill(theme.surface)
 }
 
 fn panel_texts(theme: &UiTheme, title: &str, title_color: rune::Color, body: &str) -> El {
@@ -315,6 +324,11 @@ fn stale_banner(err: &str, theme: &UiTheme) -> El {
         .gap(8.0)
         .fill(with_alpha(theme.warning, 0.14))
         .center_y()
+        .transition(
+            Transition::reveal(Edge::Top)
+                .combined(Transition::opacity())
+                .springs(mot::pair(mot::settle())),
+        )
         .child(
             text(format!("Son yenileme başarısız oldu: {}", err))
                 .font(ts::LABEL)
@@ -327,12 +341,7 @@ fn summary_section(t: &TelemetrySummary, theme: &UiTheme) -> El {
     let mut panel = col()
         .key("usage-summary")
         .w_full()
-        .gap(12.0)
-        .padding(14.0)
-        .radius(radius::CARD)
-        .fill(theme.card)
-        .border(1.0, theme.border)
-        .shadow(4.0, 16.0, theme.shadow_color())
+        .gap(10.0)
         .child(
             text("Telemetri özeti")
                 .font(ts::MICRO)
@@ -341,18 +350,18 @@ fn summary_section(t: &TelemetrySummary, theme: &UiTheme) -> El {
         .child(
             row()
                 .w_full()
-                .gap(12.0)
-                .child(stat(
+                .gap(10.0)
+                .child(kpi_tile(
                     theme,
                     "Girdi tokenları",
                     &fmt_int(t.total_prompt_tokens),
                 ))
-                .child(stat(
+                .child(kpi_tile(
                     theme,
                     "Çıktı tokenları",
                     &fmt_int(t.total_completion_tokens),
                 ))
-                .child(stat(
+                .child(kpi_tile(
                     theme,
                     "Önbellek tokenları",
                     &fmt_int(t.total_cached_tokens),
@@ -361,51 +370,102 @@ fn summary_section(t: &TelemetrySummary, theme: &UiTheme) -> El {
         .child(
             row()
                 .w_full()
-                .gap(12.0)
-                .child(stat(
+                .gap(10.0)
+                .child(kpi_tile(
                     theme,
                     "Tahmini maliyet",
                     &fmt_usd(t.estimated_cost_usd),
                 ))
-                .child(stat(theme, "Aktif bot", &fmt_int(u64::from(t.active_bots))))
-                .child(stat(
+                .child(kpi_tile(
+                    theme,
+                    "Aktif bot",
+                    &fmt_int(u64::from(t.active_bots)),
+                ))
+                .child(kpi_tile(
                     theme,
                     "Aktif eklenti",
                     &fmt_int(u64::from(t.active_plugins)),
                 )),
         );
-    if t.cost_unknown_records > 0 {
-        panel = panel.child(note(
-            theme,
-            &format!(
-                "{} kayıtta doğrulanmış fiyat yok; toplam maliyet alt sınırdır.",
-                fmt_int(t.cost_unknown_records)
-            ),
-        ));
-    }
-    if t.estimated_usage_records > 0 {
-        panel = panel.child(note(
-            theme,
-            &format!(
-                "{} kayıt yerel tahmindir; sağlayıcı bildirimi değildir.",
-                fmt_int(t.estimated_usage_records)
-            ),
-        ));
+    if t.cost_unknown_records > 0 || t.estimated_usage_records > 0 {
+        let mut notes = col()
+            .w_full()
+            .gap(4.0)
+            .padding(10.0)
+            .radius(radius::ROW)
+            .fill(theme.inset)
+            .border(1.0, theme.border);
+        if t.cost_unknown_records > 0 {
+            notes = notes.child(note(
+                theme,
+                &format!(
+                    "{} kayıtta doğrulanmış fiyat yok; toplam maliyet alt sınırdır.",
+                    fmt_int(t.cost_unknown_records)
+                ),
+            ));
+        }
+        if t.estimated_usage_records > 0 {
+            notes = notes.child(note(
+                theme,
+                &format!(
+                    "{} kayıt yerel tahmindir; sağlayıcı bildirimi değildir.",
+                    fmt_int(t.estimated_usage_records)
+                ),
+            ));
+        }
+        panel = panel.child(notes);
     }
     panel
+}
+
+fn kpi_tile(theme: &UiTheme, label: &str, value: &str) -> El {
+    col()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .gap(4.0)
+        .padding(14.0)
+        .radius(radius::CARD)
+        .fill(theme.card)
+        .border(1.0, theme.border)
+        .hover_border(theme.border_strong)
+        .token_hover_motion(mot::hover(), mot::hover())
+        .child(
+            text(label.to_string())
+                .font(ts::LABEL)
+                .color(theme.text_secondary)
+                .truncate(),
+        )
+        .child(
+            text(value.to_string())
+                .font(ts::DOC)
+                .color(theme.text)
+                .truncate(),
+        )
 }
 
 fn stat(theme: &UiTheme, label: &str, value: &str) -> El {
     col()
         .grow(1.0)
+        .min_w(0.0)
         .min_h(0.0)
-        .gap(2.0)
+        .gap(4.0)
+        .padding(10.0)
+        .radius(radius::ROW)
+        .fill(theme.inset)
+        .border(1.0, theme.separator)
         .child(
             text(label.to_string())
                 .font(ts::LABEL)
-                .color(theme.text_secondary),
+                .color(theme.text_secondary)
+                .truncate(),
         )
-        .child(text(value.to_string()).font(ts::DOC).color(theme.text))
+        .child(
+            text(value.to_string())
+                .font(ts::DOC)
+                .color(theme.text)
+                .truncate(),
+        )
 }
 
 fn note(theme: &UiTheme, text: &str) -> El {

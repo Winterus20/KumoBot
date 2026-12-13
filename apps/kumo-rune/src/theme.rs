@@ -4,37 +4,36 @@
 //! height, font size and line height comes from this module; call sites name a
 //! token instead of inventing a number, so the interface reads as one system.
 //!
-//! Surface ramp (elevation grows lighter in BOTH appearances):
+//! Surface ramp (Obsidian Dark & Porcelain Light — tonal elevation + 1px hairlines):
 //!
 //! | level     | role                                        | dark      | light     |
 //! |-----------|---------------------------------------------|-----------|-----------|
-//! | `canvas`  | the well behind everything (`inset` too)    | `#07080b` | `#9ca0a2` |
-//! | `surface` | chrome: rail, bot list, header, composer bar| `#27282b` | `#bababd` |
-//! | `raised`  | the reading sheet, cards, panels            | `#3c3e40` | `#d8d9db` |
-//! | `overlay` | floating layers: palette, drawer, right panel| `#505254`| `#fafbfc` |
+//! | `canvas`  | the well behind everything (`inset` base)   | `#0D0E11` | `#F1F3F6` |
+//! | `surface` | chrome: rail, bot list, header, chat ground | `#141519` | `#FAFBFD` |
+//! | `raised`  | cards, tool rows, composer pill             | `#1C1E24` | `#FFFFFF` |
+//! | `overlay` | floating layers: palette, drawer, right panel| `#23262E`| `#FFFFFF` |
 //!
-//! Every adjacent pair clears 1.35 WCAG contrast (computed by
-//! `scripts/ui-audit/ramp.py`, which prints the constants below; the audit
-//! re-derives the ratios from this file so the report and the code cannot drift).
-//! 1.35 cannot be reached by nudging #1a1a1a toward #212121: WCAG divides by
-//! luminance + 0.05, so four levels need a 1.35^3 = 2.46x luminance span.
+//! Elevation separates via monotonic tonal stepping, 1px hairline borders, and
+//! soft drop shadows on overlay layers only (computed and verified by
+//! `scripts/ui-audit/ramp.py`, which reads the constants below directly so the
+//! audit and the code cannot drift).
 //!
-//! Ink tiers are solved against the surfaces they are painted on: `text` clears
-//! 7:1 everywhere, `text_secondary` 7:1 on canvas/surface/raised, `text_faint`
-//! 4.5:1 on canvas/surface/raised (not on `overlay`, which carries primary or
-//! accent ink only).
+//! Ink tiers clear strict WCAG contrast against the surfaces they sit on:
+//! `text` >= 7:1 everywhere, `text_secondary` >= 7:1 on canvas/surface/raised
+//! (>= 4.5:1 on overlay), `text_faint` >= 4.5:1 everywhere, and `focus_ring`
+//! >= 3:1 (WCAG 1.4.11) everywhere.
 
 use rune::{tok::type_, Color, TextStyle};
 use rune_kit::{Kit, Palette, PaletteFocus, PaletteSeed, Radius, StateColors, Type};
 
-/// Surface ramp, darkest first. `canvas`, `surface`, `raised`, `overlay`.
-const DARK_SURFACES: [u32; 4] = [0x07080B, 0x27282B, 0x3C3E40, 0x505254];
+/// Surface ramp, darkest (canvas) first: `canvas`, `surface`, `raised`, `overlay`.
+const DARK_SURFACES: [u32; 4] = [0x0D0E11, 0x141519, 0x1C1E24, 0x23262E];
 /// Ink ramp: `text`, `secondary`, `faint`, `focus` ring.
-const DARK_INKS: [u32; 4] = [0xF2F4F7, 0xD3D6DC, 0xA8ADB4, 0x6CB2E8];
+const DARK_INKS: [u32; 4] = [0xF3F4F6, 0xA6ADB9, 0x8A919E, 0x60A5FA];
 /// Surface ramp, darkest (canvas) first.
-const LIGHT_SURFACES: [u32; 4] = [0x9CA0A2, 0xBABABD, 0xD8D9DB, 0xFAFBFC];
+const LIGHT_SURFACES: [u32; 4] = [0xF1F3F6, 0xFAFBFD, 0xFFFFFF, 0xFFFFFF];
 /// Ink ramp: `text`, `secondary`, `faint`, `focus` ring.
-const LIGHT_INKS: [u32; 4] = [0x111417, 0x22262B, 0x32363B, 0x0C4A8A];
+const LIGHT_INKS: [u32; 4] = [0x111318, 0x4B5260, 0x646C7A, 0x1D4ED8];
 
 /// Corner radii: exactly four steps. No other value is written in the app.
 ///
@@ -108,10 +107,10 @@ pub mod ts {
     pub const DOC: TextStyle = TextStyle::new(17.0, 600.0).lh(lh::DOC);
 }
 
-/// How far `inset` sits below `surface`, as a linear mix toward the canvas. 0.40
-/// keeps it above the near-black floor (N1: relative luminance <= 0.012) while
-/// still reading as a recess.
-const INSET_DEPTH: f32 = 0.40;
+/// How far dark `inset` sits below `surface`, as a linear mix toward `canvas`.
+/// 0.55 creates a crisp recessed well inside `#141519` while staying clear of the
+/// pure-void floor (`NEAR_BLACK_L = 0.002`).
+const INSET_DEPTH: f32 = 0.55;
 
 /// Focus ring: width and offset in points, drawn outside the control.
 pub const FOCUS_RING_WIDTH: f32 = 2.0;
@@ -223,19 +222,36 @@ impl UiTheme {
         let focus_ring = token(inks[3]);
         let (accent, accent_fg, success, warning, danger) = if dark {
             (
-                rgb(0x4D, 0xA3, 0xE8),
-                rgb(0x06, 0x12, 0x1F),
-                rgb(0x6C, 0xCB, 0x5F),
-                rgb(0xE8, 0xB9, 0x3E),
-                rgb(0xFF, 0x8A, 0x7A),
+                rgb(0x5B, 0x9C, 0xF6),
+                rgb(0x09, 0x11, 0x1E),
+                rgb(0x34, 0xD3, 0x99),
+                rgb(0xFB, 0xBF, 0x24),
+                rgb(0xF8, 0x71, 0x71),
             )
         } else {
             (
-                rgb(0x0A, 0x4E, 0x8C),
-                rgb(0xFA, 0xFB, 0xFC),
-                rgb(0x0F, 0x66, 0x14),
-                rgb(0x7A, 0x46, 0x00),
-                rgb(0xA3, 0x1F, 0x12),
+                rgb(0x25, 0x63, 0xEB),
+                rgb(0xFF, 0xFF, 0xFF),
+                rgb(0x15, 0x80, 0x3D),
+                rgb(0xB4, 0x53, 0x09),
+                rgb(0xDC, 0x26, 0x26),
+            )
+        };
+        let (border, border_strong, separator, hover_fill, selected_fill) = if dark {
+            (
+                with_alpha(text, 0.09),
+                with_alpha(text, 0.18),
+                with_alpha(text, 0.06),
+                with_alpha(text, 0.055),
+                rgb(0x26, 0x2A, 0x34),
+            )
+        } else {
+            (
+                with_alpha(text, 0.10),
+                with_alpha(text, 0.18),
+                with_alpha(text, 0.07),
+                with_alpha(text, 0.045),
+                rgb(0xE8, 0xED, 0xF5),
             )
         };
         UiTheme {
@@ -246,11 +262,13 @@ impl UiTheme {
             overlay,
             sidebar_fill: surface,
             card: raised,
-            // Recessed, NOT the canvas: a field or a tool-output box sits one small
-            // step below the surface it is on (#1E1F21 on #27282A, 1.12:1). The old
-            // inset = canvas painted near-black holes into the chat surface (the
-            // user read them as empty space).
-            inset: mix(surface, canvas, INSET_DEPTH),
+            // Recessed surface: dark mixes `surface` toward `canvas` (0.55),
+            // light uses cool porcelain `#EBEEF3` below `#FAFBFD`.
+            inset: if dark {
+                mix(surface, canvas, INSET_DEPTH)
+            } else {
+                rgb(0xEB, 0xEE, 0xF3)
+            },
             // The composer pill sits one step above the chat surface: the
             // typing well reads as one raised control on the continuous pane,
             // sealed by its hairline. The recess inside it (the segment,
@@ -259,22 +277,16 @@ impl UiTheme {
             text,
             text_secondary,
             text_faint,
-            // Hairlines: `fg` at low alpha, so a border reads on every level.
-            // 11 % / 7 % keeps the seam present but recessive (reference
-            // apps sit at 7-12 %); `border_strong` is only for the rail seam
-            // between two fills of the same tone.
-            border: with_alpha(text, 0.11),
-            border_strong: with_alpha(text, 0.24),
-            separator: with_alpha(text, 0.07),
+            border,
+            border_strong,
+            separator,
             accent,
             accent_fg,
             success,
             warning,
             danger,
-            // States are a lift, not a new colour: the row rises one level.
-            // 6 % ink is the calm hover every reference chat app uses.
-            hover_fill: with_alpha(text, 0.06),
-            selected_fill: raised,
+            hover_fill,
+            selected_fill,
             focus_ring,
         }
     }
@@ -369,24 +381,22 @@ impl UiTheme {
         kit
     }
 
-    /// The user's own message: a wash of the accent over the surface, so their
-    /// voice reads apart from the assistant's text without leaving the family.
-    /// A quieter wash than before (16 % dark / 13 % light), still well clear
-    /// of the 1.35 neighbour floor (N3).
+    /// The user's own message: a subtle accent wash over the surface, so their
+    /// voice reads apart from the assistant's cardless prose without leaving the family.
     pub fn bubble_fill(&self) -> Color {
         mix(
             self.surface,
             self.accent,
-            if self.dark { 0.16 } else { 0.13 },
+            if self.dark { 0.18 } else { 0.12 },
         )
     }
 
-    /// Drop-shadow ink for a raised or floating layer.
+    /// Drop-shadow ink for floating overlay layers.
     pub fn shadow_color(&self) -> Color {
         if self.dark {
-            with_alpha(rgb(0x00, 0x00, 0x00), 0.55)
+            with_alpha(rgb(0x00, 0x00, 0x00), 0.48)
         } else {
-            with_alpha(rgb(0x1A, 0x18, 0x10), 0.28)
+            with_alpha(rgb(0x0F, 0x17, 0x2A), 0.12)
         }
     }
 }

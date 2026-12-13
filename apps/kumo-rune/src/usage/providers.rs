@@ -33,32 +33,60 @@ fn provider_section(p: &ProviderUsageSummary, kit: &Kit, theme: &UiTheme) -> El 
         )
         .child(el().grow(1.0));
     if p.estimated {
-        head = head.child(text("tahminî").font(ts::LABEL).color(theme.warning));
+        head = head.child(
+            row()
+                .h(22.0)
+                .px(8.0)
+                .gap(6.0)
+                .radius(radius::SHEET)
+                .fill(theme.inset)
+                .border(1.0, with_alpha(theme.warning, 0.35))
+                .center_y()
+                .child(el().size(8.0, 8.0).radius(radius::ROW).fill(theme.warning))
+                .child(text("tahminî").font(ts::CAPTION).color(theme.text)),
+        );
     }
     if let Some(w) = p.wallet_usd {
         head = head.child(
-            text(format!("Cüzdan: {}", fmt_usd(w)))
-                .font(ts::LABEL)
-                .color(theme.text_secondary),
+            el().h(22.0)
+                .px(8.0)
+                .radius(radius::ROW)
+                .fill(theme.inset)
+                .border(1.0, theme.separator)
+                .center()
+                .child(
+                    text(format!("Cüzdan: {}", fmt_usd(w)))
+                        .font(ts::CAPTION)
+                        .color(theme.text_secondary),
+                ),
         );
     }
     if let Some(n) = p.today_requests {
         head = head.child(
-            text(format!("Bugün: {} istek", fmt_int(n)))
-                .font(ts::LABEL)
-                .color(theme.text_secondary),
+            el().h(22.0)
+                .px(8.0)
+                .radius(radius::ROW)
+                .fill(theme.inset)
+                .border(1.0, theme.separator)
+                .center()
+                .child(
+                    text(format!("Bugün: {} istek", fmt_int(n)))
+                        .font(ts::CAPTION)
+                        .color(theme.text_secondary),
+                ),
         );
     }
 
     let mut card = col()
         .key(format!("usage-provider-{}", p.rail_id))
         .w_full()
-        .gap(10.0)
-        .padding(14.0)
+        .gap(12.0)
+        .padding(16.0)
         .radius(radius::CARD)
         .fill(theme.card)
         .border(1.0, theme.border)
-        .shadow(4.0, 16.0, theme.shadow_color())
+        .hover_border(theme.border_strong)
+        .token_hover_motion(mot::hover(), mot::hover())
         .child(head);
     if p.windows.is_empty() {
         card = card.child(
@@ -78,10 +106,10 @@ fn provider_section(p: &ProviderUsageSummary, kit: &Kit, theme: &UiTheme) -> El 
             ));
         }
     }
-    card = card.child(
+    card = card.child(Divider::horizontal().build(kit)).child(
         row()
             .w_full()
-            .gap(12.0)
+            .gap(10.0)
             .child(stat(theme, "Girdi", &fmt_int(p.total_prompt_tokens)))
             .child(stat(theme, "Çıktı", &fmt_int(p.total_completion_tokens)))
             .child(stat(theme, "Önbellek", &fmt_int(p.total_cached_tokens)))

@@ -24,12 +24,11 @@ pub fn render_block(
             let mut out = col()
                 .key(format!("sdui-card-{path}"))
                 .w_full()
-                .gap(8.0)
-                .padding(12.0)
+                .gap(10.0)
+                .padding(16.0)
                 .radius(radius::CARD)
                 .fill(theme.card)
                 .border(1.0, theme.border)
-                .shadow(4.0, 16.0, theme.shadow_color())
                 .child(text(title.clone()).font(ts::TITLE).color(theme.text).wrap());
             if let Some(subtitle) = subtitle {
                 out = out.child(
@@ -74,12 +73,13 @@ pub fn render_block(
             let mut out = col()
                 .key(format!("sdui-stat-{path}"))
                 .w_full()
-                .gap(2.0)
-                .padding(12.0)
+                .gap(4.0)
+                .padding(14.0)
                 .radius(radius::CARD)
                 .fill(theme.inset)
+                .border(1.0, theme.border)
                 .child(label_row)
-                .child(text(value.clone()).font(ts::TITLE).color(ink));
+                .child(text(value.clone()).font(ts::DOC).color(ink));
             if let Some(hint) = hint {
                 out = out.child(text(hint.clone()).font(ts::CAPTION).color(theme.text_faint));
             }
@@ -89,12 +89,11 @@ pub fn render_block(
             let mut out = col()
                 .key(format!("sdui-list-{path}"))
                 .w_full()
-                .gap(6.0)
-                .padding(12.0)
+                .gap(8.0)
+                .padding(14.0)
                 .radius(radius::CARD)
                 .fill(theme.card)
-                .border(1.0, theme.border)
-                .shadow(4.0, 16.0, theme.shadow_color());
+                .border(1.0, theme.border);
             if items.is_empty() {
                 out = out.child(text("Liste boş.").font(ts::LABEL).color(theme.text_faint));
             }
@@ -125,8 +124,7 @@ pub fn render_block(
                 .w_full()
                 .radius(radius::CARD)
                 .fill(theme.card)
-                .border(1.0, theme.border)
-                .shadow(4.0, 16.0, theme.shadow_color());
+                .border(1.0, theme.border);
             let cols = if headers.is_empty() {
                 rows.first().map(|r| r.len()).unwrap_or(0)
             } else {

@@ -3,7 +3,7 @@
 //! clear-chat confirmation card (destructive actions always ask first).
 
 use kumo_proto::BotProfile;
-use rune::{col, el, icon, row, text, El, Side, SystemMaterial, Transition};
+use rune::{col, el, icon, row, text, Edge, El, Side, SystemMaterial, Transition};
 use rune_kit::{Button, ButtonVariant, Kit, TextInput};
 
 use crate::avatar::live::LiveAvatar;
@@ -34,15 +34,16 @@ pub fn working_dot(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
     el().key(format!("bot-working-dot-{}", bot.id))
         .pin(None, None, Some(3.0), Some(3.0))
         .size(8.0, 8.0)
-        .radius(4.0)
+        .radius(radius::ROW)
         .fill(with_alpha(theme.success, alpha.clamp(0.35, 0.95)))
         .border(1.5, theme.surface)
 }
 
 fn bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
     let selected = s.selected_bot.as_deref() == Some(bot.id.as_str());
+    let (ident, _ink) = slots::bot_identity_pair(bot);
     let fill = if selected {
-        with_alpha(slots::bot_identity_pair(bot).0, 0.08)
+        with_alpha(ident, 0.12)
     } else {
         with_alpha(theme.text, 0.0)
     };
@@ -85,7 +86,7 @@ fn bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
     // would hold this column at its widest line and push the approval badge
     // past the row fill onto the canvas; the explicit zero restores the
     // shrink so the texts ellipsize inside the row instead.
-    let mut name_col = col().grow(1.0).min_w(0.0).gap(2.0).child(
+    let mut name_col = col().grow(1.0).min_w(0.0).gap(3.0).child(
         text(bot.name.clone())
             .font(ts::TITLE)
             .color(theme.text)
@@ -119,14 +120,14 @@ fn bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
         }
         name_col = name_col.child(prow);
     }
-    row()
+    let mut r = row()
         .key(format!("bot-{}", bot.id))
         .role("button")
         .label(bot.name.clone())
         .focusable(true)
         .w_full()
         .h(hit::XL)
-        .px(10.0)
+        .px(12.0)
         .gap(12.0)
         .radius(radius::ROW)
         .fill(fill)
@@ -138,7 +139,9 @@ fn bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
         // on the hover token, so the row tints in and out instead of showing
         // nothing under the pointer.
         .hover(theme.hover_fill)
+        .press_scale(0.985)
         .token_hover_motion(mot::hover(), mot::hover())
+        .token_press_motion(mot::press(), mot::press())
         // The trailing chevron below reveals with this group (and with
         // keyboard focus on the row), so no AppState hover field is needed.
         .hover_group()
@@ -166,8 +169,17 @@ fn bot_row(bot: &BotProfile, s: &AppState, theme: &UiTheme) -> El {
                 });
                 tx.focus_when_shown("bot-context-menu-clear", false);
             }
-        })
-        .child(avatar_cell)
+        });
+    if selected {
+        r = r.child(
+            el().key(format!("bot-active-bar-{}", bot.id))
+                .pin(Some(0.0), Some(12.0), None, Some(12.0))
+                .w(3.0)
+                .radius(radius::ROW)
+                .fill(ident),
+        );
+    }
+    r.child(avatar_cell)
         .child(name_col)
         .child(right)
         // Trailing disclosure chevron: invisible at rest, it fades in on the
@@ -195,22 +207,24 @@ fn clear_confirm(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     col()
         .key("clear-confirm")
         .w_full()
-        .gap(8.0)
-        .padding(12.0)
+        .gap(10.0)
+        .padding(16.0)
         .radius(radius::CARD)
-        .fill(theme.raised)
+        .fill(theme.overlay)
         .border(1.0, theme.border)
-        .shadow(6.0, 20.0, theme.shadow_color())
+        .shadow(0.0, 16.0, theme.shadow_color())
         .child(text("Konuşmayı temizle").font(ts::TITLE).color(theme.text))
         .child(
             text(format!("{name} konuşması arşivlenecek. Emin misiniz?"))
-                .font(ts::BODY)
+                .font(ts::LABEL)
                 .color(theme.text_secondary)
                 .wrap(),
         )
         .child(
             row()
+                .w_full()
                 .gap(8.0)
+                .child(el().grow(1.0))
                 .child(
                     Button::new("Vazgeç")
                         .variant(ButtonVariant::Ghost)
@@ -251,6 +265,12 @@ pub fn clear_confirm_overlay(
         .key("clear-confirm-overlay")
         .absolute(x, y)
         .w(320.0)
+        .transition(
+            Transition::scale(0.96)
+                .combined(Transition::offset(0.0, -4.0))
+                .combined(Transition::opacity())
+                .springs(mot::pair(mot::popover())),
+        )
         .child(clear_confirm(s, kit, theme))
 }
 
@@ -298,12 +318,13 @@ pub fn context_menu_overlay(s: &AppState, theme: &UiTheme, win_w: f32, win_h: f3
                 .radius(radius::CARD)
                 .fill(theme.overlay)
                 .system_material(SystemMaterial::Popover)
-                .shadow(12.0, 40.0, theme.shadow_color())
+                .shadow(0.0, 16.0, theme.shadow_color())
                 .border(1.0, theme.border)
                 .transition(
                     Transition::scale(0.96)
+                        .combined(Transition::offset(0.0, -4.0))
                         .combined(Transition::opacity())
-                        .springs(mot::pair(mot::open())),
+                        .springs(mot::pair(mot::popover())),
                 )
                 .focus_return(format!("bot-{bot_id}"))
                 .on_press(|_st: &mut AppState| {})
@@ -384,7 +405,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 // On the near-black chrome the search field is the one control
                 // that has to read as a field: it takes the surface step.
                 .radius(radius::ROW)
-                .fill(theme.surface)
+                .fill(theme.inset)
                 .border(1.0, theme.border)
                 .focus_within_ring(FOCUS_RING_WIDTH, 0.0, theme.focus_ring)
                 .center_y()
@@ -518,7 +539,8 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         out = out.child(clear_confirm(s, kit, theme));
     }
 
-    out.child(text("Araçlar").font(ts::MICRO).color(theme.text_secondary))
+    out.child(el().w_full().h(1.0).fill(theme.separator))
+        .child(text("Araçlar").font(ts::MICRO).color(theme.text_secondary))
         .child(
             Button::new("Eklentiler")
                 .variant(ButtonVariant::Ghost)
@@ -566,15 +588,21 @@ pub fn drawer_overlay(s: &AppState, kit: &Kit, theme: &UiTheme, win_w: f32, win_
                 // the lighter overlay tone, an edge hairline and a shadow.
                 .fill(theme.overlay)
                 .border_sides([0.0, 1.0, 0.0, 0.0], theme.border)
-                .shadow(8.0, 32.0, theme.shadow_color())
+                .shadow(4.0, 20.0, theme.shadow_color())
+                .transition(
+                    Transition::move_edge(Edge::Leading)
+                        .combined(Transition::opacity())
+                        .springs(mot::pair(mot::panel())),
+                )
                 .on_press(|_st: &mut AppState| {})
                 .child(
                     row()
                         .key("bot-drawer-header")
                         .w_full()
-                        .px(12.0)
-                        .py(8.0)
+                        .px(14.0)
+                        .py(10.0)
                         .gap(8.0)
+                        .border_sides([0.0, 0.0, 1.0, 0.0], theme.separator)
                         .center_y()
                         .child(text("Botlar").font(ts::MICRO).color(theme.text_secondary))
                         .child(el().grow(1.0))

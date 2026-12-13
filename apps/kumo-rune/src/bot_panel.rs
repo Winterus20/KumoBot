@@ -22,7 +22,7 @@
 
 use kumo_proto::{AcpPreset, BotDeleteMode, BotProfile, BotRole, ProviderKind, WireProtocol};
 use rune::{col, el, icon, row, text, El, ScrollSpec, TextEdit};
-use rune_kit::{Button, ButtonVariant, Divider, Kit, Switch, TextArea, TextInput};
+use rune_kit::{Button, ButtonVariant, Kit, Switch, TextArea, TextInput};
 
 use crate::gorunum_editoru;
 use crate::icons;
@@ -108,7 +108,7 @@ pub(crate) fn ensure_bot_edits(s: &mut AppState) -> bool {
 
 fn section_header(title: &str, desc: &str, theme: &UiTheme) -> El {
     col()
-        .gap(2.0)
+        .gap(3.0)
         .child(text(title.to_string()).font(ts::TITLE).color(theme.text))
         .child(
             text(desc.to_string())
@@ -116,6 +116,10 @@ fn section_header(title: &str, desc: &str, theme: &UiTheme) -> El {
                 .color(theme.text_secondary)
                 .wrap(),
         )
+}
+
+fn section_divider(theme: &UiTheme) -> El {
+    el().w_full().h(1.0).fill(theme.separator)
 }
 
 pub(crate) fn field_label(label: &str, theme: &UiTheme) -> El {
@@ -205,7 +209,7 @@ pub(crate) fn chip(
         theme.inset
     };
     let ink = if selected {
-        theme.accent
+        theme.text
     } else {
         theme.text_secondary
     };
@@ -215,13 +219,20 @@ pub(crate) fn chip(
         .label(label.to_string())
         .focusable(true)
         .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
-        .h(30.0)
-        .px(10.0)
+        .h(hit::SM)
+        .px(12.0)
         .radius(radius::ROW)
         .fill(fill)
         .border(1.0, border)
         .hover(theme.hover_fill)
+        .hover_border(if selected {
+            theme.accent
+        } else {
+            theme.border_strong
+        })
+        .press_scale(0.96)
         .token_hover_motion(mot::hover(), mot::hover())
+        .token_press_motion(mot::press(), mot::press())
         .center()
         .on_press(on_press)
         .child(
@@ -312,7 +323,7 @@ fn profile_section(
     let mut out = col()
         .key("bot-profile")
         .w_full()
-        .gap(12.0)
+        .gap(14.0)
         .child(section_header(
             "Profil",
             "Ad, rol ve birincil bot anahtarı. Değişiklikler anında kaydedilir.",
@@ -380,7 +391,7 @@ fn select_provider(st: &mut AppState, kind: ProviderKind, preset: Option<AcpPres
 }
 
 pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
-    let mut content = col().key("bot-panel-content").w_full().gap(18.0).py(4.0);
+    let mut content = col().key("bot-panel-content").w_full().gap(16.0).py(6.0);
     match s.selected_bot_profile().cloned() {
         None => {
             content = content.child(
@@ -394,14 +405,21 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
             let bot_id = profile.id.clone();
             content = content
                 .child(profile_section(s, kit, theme, &bot_id, &profile))
+                .child(section_divider(theme))
                 .child(provider_section(s, kit, theme, &bot_id))
+                .child(section_divider(theme))
                 .child(advanced_section(s, kit, theme, &bot_id))
+                .child(section_divider(theme))
                 .child(system_prompt_section(s, kit, theme, &bot_id))
+                .child(section_divider(theme))
                 .child(plugins_section(s, kit, theme))
+                .child(section_divider(theme))
                 .child(delegation_section(s, kit, theme))
+                .child(section_divider(theme))
                 .child(computer_section(s, kit, theme))
+                .child(section_divider(theme))
                 .child(appearance_section(s, kit, theme))
-                .child(Divider::horizontal().build(kit))
+                .child(section_divider(theme))
                 .child(danger_section(s, kit, theme, &profile));
         }
     }

@@ -22,7 +22,7 @@
 use std::sync::Arc;
 
 use kumo_proto::{UiBadgeTone, UiBlock, UiFormField};
-use rune::{col, el, row, text, El, ScrollSpec};
+use rune::{col, el, row, text, El, MotionIntent, ScrollSpec};
 use rune_kit::{Button, ButtonVariant, Divider, Kit, TextField};
 
 use crate::mot;
@@ -43,8 +43,7 @@ pub fn render(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme) -> El {
         .min_h(0.0)
         .h_full()
         .fill(theme.surface)
-        .child(header(s, kit, theme))
-        .child(Divider::horizontal().build(kit));
+        .child(header(s, kit, theme));
     if let Some(error) = &s.panel_error {
         root = root.child(status_strip(
             theme,
@@ -87,7 +86,8 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .px(16.0)
         .gap(8.0)
         .center_y()
-        .fill(theme.card)
+        .fill(theme.surface)
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.separator)
         .child(text("Paneller").font(ts::DOC).color(theme.text));
     if !s.panels.is_empty() {
         out = out.child(
@@ -158,82 +158,103 @@ fn body(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme) -> El {
             .selected_bot_profile()
             .map(crate::bot_list::bot_identity_pair)
             .unwrap_or((theme.accent, theme.accent_fg));
-        let mut chips = row()
-            .key("sdui-selector")
-            .w_full()
-            .px(16.0)
-            .py(8.0)
-            .gap(6.0);
+        let mut chips = row().key("sdui-selector").w_full().gap(6.0);
         for panel in &s.panels {
             let selected = s.selected_panel.as_deref() == Some(panel.id.as_str());
-            let fill = if selected {
-                ident_fill
-            } else {
-                with_alpha(theme.text, 0.0)
-            };
+            let border = if selected { ident_fill } else { theme.border };
             let ink = if selected {
                 ident_ink
             } else {
                 theme.text_secondary
             };
             let id = panel.id.clone();
-            chips = chips.child(
-                el().key(format!("sdui-chip-{}", panel.id))
-                    .role("button")
-                    .label(panel.title.clone())
-                    .focusable(true)
-                    .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
-                    .h(28.0)
-                    .px(10.0)
-                    .radius(radius::CARD)
-                    .fill(fill)
-                    .hover(theme.hover_fill)
-                    .token_hover_motion(mot::hover(), mot::hover())
-                    .center()
-                    .on_press(move |st: &mut AppState| st.select_panel(&id))
-                    .child(text(panel.title.clone()).font(ts::LABEL).color(ink)),
+            let mut chip = el()
+                .key(format!("sdui-chip-{}", panel.id))
+                .role("button")
+                .label(panel.title.clone())
+                .focusable(true)
+                .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                .h(28.0)
+                .px(10.0)
+                .radius(radius::CARD)
+                .fill(theme.inset)
+                .border(1.0, border)
+                .hover(theme.hover_fill)
+                .token_hover_motion(mot::hover(), mot::hover())
+                .press_scale(0.96)
+                .token_press_motion(mot::press(), mot::press())
+                .motion_intent(MotionIntent::COMPOSITE | MotionIntent::OVERSHOOT)
+                .center()
+                .on_press(move |st: &mut AppState| st.select_panel(&id));
+            if selected {
+                chip = chip.child(
+                    el().key("sdui-tab-pill")
+                        .matched("sdui-tab-pill")
+                        .matched_in_place()
+                        .matched_motion(mot::chip())
+                        .pin(Some(-10.0), Some(0.0), Some(-10.0), Some(0.0))
+                        .radius(radius::CARD)
+                        .fill(ident_fill),
+                );
+            }
+            chip = chip.child(
+                text(panel.title.clone())
+                    .key(format!("sdui-chip-label-{}", panel.id))
+                    .font(ts::LABEL)
+                    .color(ink),
             );
+            chips = chips.child(chip);
         }
-        out = out.child(chips);
+        out = out.child(
+            col().w_full().center().child(
+                col()
+                    .w_full()
+                    .max_w(crate::chat::READING_MEASURE)
+                    .px(24.0)
+                    .pt(12.0)
+                    .child(chips),
+            ),
+        );
     }
     match s.selected_panel() {
         Some(panel) => {
             out = out.child(
-                row()
-                    .key("sdui-panel-header")
-                    .w_full()
-                    .px(16.0)
-                    .py(8.0)
-                    .gap(8.0)
-                    .center_y()
-                    .child(text(panel.title.clone()).font(ts::TITLE).color(theme.text))
-                    .child(badge_el(theme, &panel.plugin_id, UiBadgeTone::Neutral))
-                    .child(el().grow(1.0))
-                    .child(
-                        text(panel.updated_at.clone())
-                            .font(ts::CAPTION)
-                            .color(theme.text_faint),
-                    ),
+                col().w_full().center().child(
+                    row()
+                        .key("sdui-panel-header")
+                        .w_full()
+                        .max_w(crate::chat::READING_MEASURE)
+                        .px(24.0)
+                        .pt(12.0)
+                        .pb(4.0)
+                        .gap(8.0)
+                        .center_y()
+                        .child(text(panel.title.clone()).font(ts::TITLE).color(theme.text))
+                        .child(badge_el(theme, &panel.plugin_id, UiBadgeTone::Neutral))
+                        .child(el().grow(1.0))
+                        .child(
+                            text(panel.updated_at.clone())
+                                .font(ts::CAPTION)
+                                .color(theme.text_faint),
+                        ),
+                ),
             );
-            let mut blocks = col()
-                .key("sdui-scroll")
+            let mut content = col()
+                .key("sdui-content")
                 .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .px(16.0)
-                .py(12.0)
-                .gap(12.0)
-                .scroll(ScrollSpec::default())
-                .shrink();
+                .max_w(crate::chat::READING_MEASURE)
+                .px(24.0)
+                .py(16.0)
+                .gap(12.0);
             if panel.blocks.is_empty() {
-                blocks = blocks.child(
+                content = content.child(
                     text("Bu panel boş.")
                         .font(ts::LABEL)
                         .color(theme.text_secondary),
                 );
             }
             for (i, block) in panel.blocks.iter().enumerate() {
-                blocks = blocks.child(render_block(
+                content = content.child(render_block(
                     s,
                     kit,
                     theme,
@@ -242,6 +263,14 @@ fn body(s: &AppState, kit: &Arc<Kit>, theme: &UiTheme) -> El {
                     &i.to_string(),
                 ));
             }
+            let blocks = col()
+                .key("sdui-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .shrink()
+                .child(col().key("sdui-center").w_full().center().child(content));
             out.child(blocks)
         }
         None => out.child(empty_body(s, kit, theme)),
@@ -285,12 +314,15 @@ fn badge_el(theme: &UiTheme, label: &str, tone: UiBadgeTone) -> El {
     row()
         .role("status")
         .label(label.to_string())
-        .h(24.0)
+        .h(22.0)
         .px(8.0)
-        .radius(radius::CARD)
-        .fill(with_alpha(ink, 0.16))
-        .center()
-        .child(text(label.to_string()).font(ts::LABEL).color(ink))
+        .gap(6.0)
+        .radius(radius::SHEET)
+        .fill(theme.inset)
+        .border(1.0, with_alpha(ink, 0.35))
+        .center_y()
+        .child(el().size(8.0, 8.0).radius(radius::ROW).fill(ink))
+        .child(text(label.to_string()).font(ts::CAPTION).color(theme.text))
 }
 
 fn tone_color(theme: &UiTheme, tone: UiBadgeTone) -> rune::Color {

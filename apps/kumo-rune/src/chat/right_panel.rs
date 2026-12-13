@@ -8,11 +8,11 @@ fn panel_card(key: &str, theme: &UiTheme) -> El {
     col()
         .key(key.to_string())
         .w_full()
-        .padding(12.0)
-        .gap(8.0)
+        .padding(14.0)
+        .gap(10.0)
         .radius(radius::CARD)
         .fill(theme.raised)
-        .border(1.0, theme.separator)
+        .border(1.0, theme.border)
 }
 
 fn panel_section_header(title: &str, theme: &UiTheme) -> El {
@@ -42,33 +42,43 @@ pub(super) fn right_panel(
         .gap(2.0)
         .padding(3.0)
         .radius(radius::CARD)
-        .fill(theme.inset);
+        .fill(theme.inset)
+        .border(1.0, theme.separator);
     for (i, name) in tabs.iter().enumerate() {
         let selected = s.right_panel_tab == i;
-        segment = segment.child(
-            el().key(format!("rptab-{i}"))
-                .role("button")
-                .label(name.to_string())
-                .focusable(true)
-                .grow(1.0)
-                .h(hit::SM)
-                .radius(radius::ROW)
-                .fill(if selected {
-                    theme.selected_fill
-                } else {
-                    with_alpha(theme.text, 0.0)
-                })
-                .hover(theme.hover_fill)
-                .token_hover_motion(mot::hover(), mot::hover())
-                .center()
-                .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
-                .on_press(move |st: &mut AppState| st.right_panel_tab = i)
-                .child(text(*name).font(ts::LABEL).color(if selected {
-                    theme.text
-                } else {
-                    theme.text_secondary
-                })),
-        );
+        let mut tab_btn = el()
+            .key(format!("rptab-{i}"))
+            .role("button")
+            .label(name.to_string())
+            .focusable(true)
+            .grow(1.0)
+            .h(hit::SM)
+            .radius(radius::ROW)
+            .fill(with_alpha(theme.text, 0.0))
+            .hover(theme.hover_fill)
+            .press_scale(0.96)
+            .token_hover_motion(mot::hover(), mot::hover())
+            .token_press_motion(mot::press(), mot::press())
+            .center()
+            .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+            .on_press(move |st: &mut AppState| st.right_panel_tab = i);
+        if selected {
+            tab_btn = tab_btn.child(
+                el().key("right-panel-tab-pill")
+                    .matched("right-panel-tab-pill")
+                    .matched_in_place()
+                    .matched_motion(mot::chip())
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .radius(radius::ROW)
+                    .fill(theme.selected_fill),
+            );
+        }
+        tab_btn = tab_btn.child(text(*name).font(ts::LABEL).color(if selected {
+            theme.text
+        } else {
+            theme.text_secondary
+        }));
+        segment = segment.child(tab_btn);
     }
     let mut tab_row = row()
         .key("right-panel-tabbar")
@@ -221,17 +231,22 @@ pub(super) fn right_panel(
         for (i, prompt) in prompts.iter().enumerate() {
             let prompt_text = prompt.to_string();
             dene_card = dene_card.child(
-                el().key(format!("right-panel-prompt-{i}"))
+                row()
+                    .key(format!("right-panel-prompt-{i}"))
                     .role("button")
                     .label(prompt_text.clone())
                     .focusable(true)
                     .w_full()
                     .h(44.0)
                     .px(10.0)
+                    .gap(8.0)
                     .radius(radius::ROW)
                     .fill(with_alpha(theme.text, 0.0))
                     .hover(theme.hover_fill)
+                    .hover_group()
+                    .press_scale(0.985)
                     .token_hover_motion(mot::hover(), mot::hover())
+                    .token_press_motion(mot::press(), mot::press())
                     .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
                     .center_y()
                     .on_press(move |st: &mut AppState, tx: &mut Tx| {
@@ -242,10 +257,20 @@ pub(super) fn right_panel(
                         tx.focus_when_shown("composer-input", false);
                     })
                     .child(
-                        text(prompt.to_string())
-                            .font(ts::LABEL)
-                            .color(theme.text)
-                            .truncate(),
+                        el().grow(1.0).min_w(0.0).child(
+                            text(prompt.to_string())
+                                .font(ts::LABEL)
+                                .color(theme.text)
+                                .truncate(),
+                        ),
+                    )
+                    .child(
+                        icon(&icons::CHEVRON_DOWN, 14.0)
+                            .color(theme.text_faint)
+                            .icon_rotation(-std::f32::consts::FRAC_PI_2)
+                            .group_opacity(0.45, 1.0)
+                            .group_scale(1.15)
+                            .group_motion(mot::hover(), mot::hover()),
                     ),
             );
         }
@@ -323,7 +348,10 @@ pub(super) fn right_panel(
                 .radius(radius::ROW)
                 .fill(with_alpha(theme.text, 0.0))
                 .hover(theme.hover_fill)
+                .hover_scale(1.06)
+                .press_scale(0.94)
                 .token_hover_motion(mot::hover(), mot::hover())
+                .token_press_motion(mot::press(), mot::press())
                 .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
                 .center()
                 .on_press(|st: &mut AppState| st.right_panel_tab = 0)
@@ -340,7 +368,10 @@ pub(super) fn right_panel(
                 .radius(radius::ROW)
                 .fill(with_alpha(theme.text, 0.0))
                 .hover(theme.hover_fill)
+                .hover_scale(1.06)
+                .press_scale(0.94)
                 .token_hover_motion(mot::hover(), mot::hover())
+                .token_press_motion(mot::press(), mot::press())
                 .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
                 .center()
                 .on_press(|st: &mut AppState| st.right_panel_open = false)
@@ -377,10 +408,18 @@ pub(super) fn right_panel(
         } else {
             "Çalışan bot".to_string()
         };
+        let dot_color = if busy_now {
+            theme.accent
+        } else if bot.is_primary {
+            theme.success
+        } else {
+            theme.text_faint
+        };
         let mut ident_col = col()
             .key("right-panel-identity")
             .w_full()
-            .gap(4.0)
+            .gap(6.0)
+            .pb(4.0)
             .child(el().w_full().center().child(wrap))
             .child(
                 el().w_full().center().child(
@@ -393,26 +432,38 @@ pub(super) fn right_panel(
             )
             .child(
                 el().w_full().center().child(
-                    text(format!(
-                        "{} · {}",
-                        crate::bot_panel::provider_kind_label(bot.provider),
-                        bot.model
-                    ))
-                    .font(ts::MONO)
-                    .color(theme.text_secondary)
-                    .truncate(),
+                    row()
+                        .px(10.0)
+                        .py(4.0)
+                        .max_w((width - 28.0).max(0.0))
+                        .min_w(0.0)
+                        .radius(radius::SHEET)
+                        .fill(theme.inset)
+                        .border(1.0, theme.separator)
+                        .center_y()
+                        .child(
+                            text(format!(
+                                "{} · {}",
+                                crate::bot_panel::provider_kind_label(bot.provider),
+                                bot.model
+                            ))
+                            .font(ts::MONO)
+                            .color(theme.text_secondary)
+                            .truncate(),
+                        ),
                 ),
             );
         ident_col = ident_col.child(
             el().w_full().center().child(
                 row()
+                    .px(8.0)
+                    .py(3.0)
                     .gap(6.0)
+                    .radius(radius::SHEET)
+                    .fill(theme.inset)
+                    .border(1.0, theme.separator)
                     .center_y()
-                    .child(el().size(6.0, 6.0).radius(radius::ROW).fill(if busy_now {
-                        theme.accent
-                    } else {
-                        with_alpha(theme.text, 0.0)
-                    }))
+                    .child(el().size(6.0, 6.0).radius(radius::ROW).fill(dot_color))
                     .child(
                         text(status_caption)
                             .font(ts::CAPTION)
@@ -434,7 +485,7 @@ pub(super) fn right_panel(
         .fill(theme.overlay)
         .system_material(SystemMaterial::Popover)
         .border_sides([1.0, 0.0, 0.0, 0.0], theme.border)
-        .shadow(-8.0, 28.0, theme.shadow_color());
+        .shadow(-4.0, 20.0, theme.shadow_color());
     if !drawer {
         panel = panel.child(header_row);
     }

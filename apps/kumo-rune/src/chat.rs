@@ -9,7 +9,7 @@ use rune::{
     col, el, icon, row, text, Cursor, Drag, Edge, El, GrowthSpec, Key, MotionIntent, Phase,
     ScrollSpec, Side, SpringPair, SystemMaterial, Transition, Tx,
 };
-use rune_kit::{Button, ButtonVariant, Divider, Kit, Markdown, MarkdownStyle, TextInput};
+use rune_kit::{Button, ButtonVariant, Kit, Markdown, MarkdownStyle, TextInput};
 
 use crate::approval_card;
 use crate::bot_list::avatar_slot;
@@ -120,7 +120,7 @@ pub fn column(
         // beside it (rail + bot list, the canvas step) recedes instead of
         // out-shining the conversation (user feedback, 2026-12-10).
         .fill(theme.surface)
-        .child(header(s, kit, theme, narrow, safe_top));
+        .child(header(s, theme, narrow, safe_top));
     if s.connection != ConnectionStatus::Live {
         main = main.child(status_strip(s, kit, theme));
     }
@@ -171,7 +171,7 @@ pub fn column(
 // state::helpers now: the projection resolves row text at build time
 // there, and the pill reads the same words through the import above.
 
-fn header(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_top: f32) -> El {
+fn header(s: &AppState, theme: &UiTheme, narrow: bool, safe_top: f32) -> El {
     let profile = s.selected_bot_profile();
     let bot_name = profile.map(|b| b.name.clone()).unwrap_or_default();
     let model = profile.map(|b| b.model.clone()).unwrap_or_default();
@@ -200,6 +200,11 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_top: f32)
         // A chip one step up from the header, not a hole in it.
         .fill(theme.raised)
         .border(1.0, pill_border)
+        .hover(theme.hover_fill)
+        .hover_border(theme.border_strong)
+        .press_scale(0.96)
+        .token_hover_motion(mot::hover(), mot::hover())
+        .token_press_motion(mot::press(), mot::press())
         .center_y()
         .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
         // The pill's width is the bot name's width, and the name arrives from the
@@ -268,7 +273,10 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_top: f32)
             },
         )
         .hover(theme.hover_fill)
+        .hover_border(theme.border_strong)
+        .press_scale(0.96)
         .token_hover_motion(mot::hover(), mot::hover())
+        .token_press_motion(mot::press(), mot::press())
         .center_y()
         .on_press(|st: &mut AppState, tx: &mut rune::Tx| {
             st.toggle_header_model_menu();
@@ -291,11 +299,17 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_top: f32)
                 .motion(mot::travel())
                 .motion_intent(MotionIntent::CUT | MotionIntent::STEP),
         )
-        .child(icon(&icons::CHEVRON_DOWN, 12.0).color(if menu_open {
-            theme.text
-        } else {
-            theme.text_secondary
-        }));
+        .child(
+            icon(&icons::CHEVRON_DOWN, 12.0)
+                .color(if menu_open {
+                    theme.text
+                } else {
+                    theme.text_secondary
+                })
+                .icon_rotation(if menu_open { std::f32::consts::PI } else { 0.0 })
+                .motion(mot::chip())
+                .rotate_motion(mot::chip()),
+        );
     // Icon-only since docs/15 Faz 3: one layout-right glyph, the state rides
     // in ink + fill (open = accent on selected_fill), the words live in the
     // tooltip and the accessible name. Same element either way: the glyph
@@ -322,8 +336,12 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_top: f32)
         } else {
             with_alpha(theme.text, 0.0)
         })
+        .border(1.0, with_alpha(theme.text, 0.0))
         .hover(theme.hover_fill)
+        .hover_border(theme.border_strong)
+        .press_scale(0.96)
         .token_hover_motion(mot::hover(), mot::hover())
+        .token_press_motion(mot::press(), mot::press())
         .center()
         .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
         // Opening lands on the Bot tab first (approved design); closing
@@ -345,7 +363,7 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_top: f32)
 
     let mut bar = row()
         .w_full()
-        .h(48.0)
+        .h(52.0)
         .px(16.0)
         .gap(8.0)
         .center_y()
@@ -357,10 +375,22 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_top: f32)
         // Working word beside the bot pill (rail preview pattern): the
         // header says the turn is running in words, not colour alone.
         bar = bar.child(
-            text("Çalışıyor…")
-                .key("header-bot-working")
-                .font(ts::CAPTION)
-                .color(theme.text_secondary),
+            row()
+                .key("header-working-pill")
+                .h(24.0)
+                .px(10.0)
+                .gap(6.0)
+                .radius(radius::SHEET)
+                .fill(with_alpha(theme.accent, 0.12))
+                .border(1.0, with_alpha(theme.accent, 0.24))
+                .center_y()
+                .child(el().size(6.0, 6.0).radius(radius::ROW).fill(theme.accent))
+                .child(
+                    text("Çalışıyor…")
+                        .key("header-bot-working")
+                        .font(ts::CAPTION)
+                        .color(theme.text_secondary),
+                ),
         );
     }
     if narrow {
@@ -381,9 +411,8 @@ fn header(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_top: f32)
         // Safe-area top inset (notch/browser chrome): zero on desktop.
         .pt(safe_top)
         .fill(theme.surface)
-        .border_sides([0.0, 0.0, 1.0, 0.0], theme.border)
+        .border_sides([0.0, 0.0, 1.0, 0.0], theme.separator)
         .child(bar)
-        .child(Divider::horizontal().build(kit))
 }
 
 /// Row heights of the picker: one line when the endpoint reported no
@@ -1106,12 +1135,13 @@ pub fn model_menu_overlay(
         .radius(radius::CARD)
         .fill(theme.overlay)
         .system_material(SystemMaterial::Popover)
-        .shadow(12.0, 40.0, theme.shadow_color())
+        .shadow(0.0, 16.0, theme.shadow_color())
         .border(1.0, theme.border)
         .transition(
             Transition::scale(0.96)
+                .combined(Transition::offset(0.0, -6.0))
                 .combined(Transition::opacity())
-                .springs(mot::pair(mot::open())),
+                .springs(mot::pair(mot::popover())),
         )
         .focus_return("header-model-pill")
         .child(

@@ -18,7 +18,9 @@ const PANE_HANDOVER_SECS: f32 = 0.12;
 
 fn animated_pane(pane: El) -> El {
     pane.transition(
-        Transition::opacity().springs(SpringPair::new(mot::morph_in(), mot::handover())),
+        Transition::scale(0.985)
+            .combined(Transition::opacity())
+            .springs(SpringPair::new(mot::morph_in(), mot::handover())),
     )
     .enter_delay(PANE_HANDOVER_SECS)
 }
@@ -165,8 +167,8 @@ pub(super) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         root = root.child(toggle);
     }
     if s.palette_open {
-        // Slice 3+4: the card grows in on the OPEN spring from 96 % and leaves on its
-        // 32 % shorter exit (`mot::pair`), instead of the default crossfade.
+        // Wave 2: the card drops in on `mot::popover()` from 96 % + -8 pt and leaves
+        // on its 32 % shorter exit (`mot::pair`), instead of the default crossfade.
         // Task-8: the card hands focus back to the composer when it goes, whatever
         // closed it (Escape, Enter on an item, a row press, a second Ctrl+K) —
         // `El::focus_return` restores the keyed trigger as a modal/menu does, so
@@ -175,8 +177,9 @@ pub(super) fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             command_palette::render(s, &kit, &theme, narrow, win_w)
                 .transition(
                     Transition::scale(0.96)
+                        .combined(Transition::offset(0.0, -8.0))
                         .combined(Transition::opacity())
-                        .springs(mot::pair(mot::open())),
+                        .springs(mot::pair(mot::popover())),
                 )
                 .focus_return("composer-input"),
         );
@@ -244,6 +247,15 @@ fn computer_takeover_toggle(s: &AppState, theme: &UiTheme, win_w: f32, win_h: f3
         .border(1.0, theme.separator)
         .shadow(0.0, 8.0, theme.shadow_color())
         .hover(theme.hover_fill)
+        .hover_scale(1.03)
+        .press_scale(0.97)
+        .token_hover_motion(mot::hover(), mot::hover())
+        .token_press_motion(mot::press(), mot::press())
+        .transition(
+            Transition::offset(0.0, 12.0)
+                .combined(Transition::opacity())
+                .springs(mot::pair(mot::popover())),
+        )
         .disabled(pending.is_some())
         .center()
         .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring);

@@ -13,7 +13,7 @@ use crate::state::{AppState, DraftAttachStatus, LastTurnUsage};
 use crate::theme::{hit, radius, ts, with_alpha, UiTheme, FOCUS_RING_OFFSET, FOCUS_RING_WIDTH};
 
 fn queue_strip(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
-    let mut out = col().key("queue-strip").gap(6.0);
+    let mut out = col().key("queue-strip").w_full().gap(6.0);
     for (i, item) in s.queue.iter().enumerate() {
         out = out.child(
             row()
@@ -24,7 +24,7 @@ fn queue_strip(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .gap(8.0)
                 .radius(radius::ROW)
                 .fill(theme.inset)
-                .border(1.0, theme.separator)
+                .border(1.0, theme.border)
                 .center_y()
                 // A queued draft rises into the strip instead of appearing above it.
                 .transition(
@@ -38,7 +38,7 @@ fn queue_strip(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                         .color(theme.text_secondary),
                 )
                 .child(
-                    col().grow(1.0).child(
+                    col().grow(1.0).min_w(0.0).child(
                         text(item.text.clone())
                             .font(ts::LABEL)
                             .color(theme.text)
@@ -172,19 +172,27 @@ fn token_chip(s: &AppState, theme: &UiTheme) -> Option<El> {
             .key("composer-token-chip")
             .label(short.clone())
             .help(detail)
+            .w_full()
             .h(hit::SM)
             .px(12.0)
             .gap(8.0)
             .radius(radius::ROW)
             .fill(theme.inset)
-            .border(1.0, theme.separator)
+            .border(1.0, theme.border)
             .center_y()
+            .transition(
+                Transition::offset(0.0, -6.0)
+                    .combined(Transition::opacity())
+                    .springs(mot::pair(mot::settle())),
+            )
             // Non-interactive display: tooltip only, no hover glow (hover would imply pressable).
             .child(
-                text(short)
-                    .font(ts::LABEL)
-                    .color(theme.text_secondary)
-                    .truncate(),
+                col().grow(1.0).min_w(0.0).child(
+                    text(short)
+                        .font(ts::LABEL)
+                        .color(theme.text_secondary)
+                        .truncate(),
+                ),
             ),
     )
 }
@@ -192,7 +200,7 @@ fn token_chip(s: &AppState, theme: &UiTheme) -> Option<El> {
 /// Draft attachment chips: one row per file with upload state, retry on
 /// failure, and removal. Editing a queued draft restores its chips here.
 fn attachments_strip(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
-    let mut out = col().key("draft-attachments").gap(6.0);
+    let mut out = col().key("draft-attachments").w_full().gap(6.0);
     for att in &s.draft_attachments {
         let size = att
             .size_bytes
@@ -210,22 +218,30 @@ fn attachments_strip(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         };
         let mut chip = row()
             .key(format!("draft-att-{}", att.local_id))
+            .w_full()
             .h(hit::SM)
             .px(12.0)
             .gap(8.0)
             .radius(radius::ROW)
             .fill(theme.inset)
-            .border(1.0, theme.separator)
+            .border(1.0, theme.border)
             .center_y()
+            .transition(
+                Transition::offset(0.0, -6.0)
+                    .combined(Transition::opacity())
+                    .springs(mot::pair(mot::settle())),
+            )
             .child(
-                text(line)
-                    .font(ts::LABEL)
-                    .color(if failed {
-                        theme.warning
-                    } else {
-                        theme.text_secondary
-                    })
-                    .truncate(),
+                col().grow(1.0).min_w(0.0).child(
+                    text(line)
+                        .font(ts::LABEL)
+                        .color(if failed {
+                            theme.warning
+                        } else {
+                            theme.text_secondary
+                        })
+                        .truncate(),
+                ),
             );
         if failed {
             let retry_id = att.local_id.clone();
@@ -257,17 +273,18 @@ fn segment(s: &AppState, theme: &UiTheme) -> El {
         .unwrap_or((theme.accent, theme.accent_fg));
     let seg = |auto: bool, label2: &'static str| {
         let active = s.approval_mode_auto == auto;
-        let fill = if active {
-            bot_fill
-        } else {
-            with_alpha(theme.text, 0.0)
-        };
         let ink = if active {
             bot_ink
         } else {
             theme.text_secondary
         };
-        el().role("button")
+        let mut btn = el()
+            .key(if auto {
+                "approval-seg-auto"
+            } else {
+                "approval-seg-ask"
+            })
+            .role("button")
             .label(if auto {
                 "Onay modu: Otomatik"
             } else {
@@ -277,21 +294,37 @@ fn segment(s: &AppState, theme: &UiTheme) -> El {
             .h(hit::XS)
             .px(10.0)
             .radius(radius::CARD)
-            .fill(fill)
+            .fill(with_alpha(theme.text, 0.0))
             .hover(theme.hover_fill)
             .token_hover_motion(mot::hover(), mot::hover())
+            .press_scale(0.96)
+            .token_press_motion(mot::press(), mot::press())
             .center()
             .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
-            .on_press(move |st: &mut AppState| st.approval_mode_auto = auto)
-            .child(
-                row()
-                    .gap(5.0)
-                    .center_y()
-                    .child(
-                        icon(if auto { &icons::ZAP } else { &icons::APPROVALS }, 13.0).color(ink),
-                    )
-                    .child(text(label2).font(ts::LABEL).color(ink)),
-            )
+            .on_press(move |st: &mut AppState| st.approval_mode_auto = auto);
+        if active {
+            btn = btn.child(
+                el().key("approval-mode-pill")
+                    .matched("approval-mode-pill")
+                    .matched_in_place()
+                    .matched_motion(mot::chip())
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .radius(radius::CARD)
+                    .fill(bot_fill),
+            );
+        }
+        btn.child(
+            row()
+                .key(if auto {
+                    "approval-seg-auto-label"
+                } else {
+                    "approval-seg-ask-label"
+                })
+                .gap(5.0)
+                .center_y()
+                .child(icon(if auto { &icons::ZAP } else { &icons::APPROVALS }, 13.0).color(ink))
+                .child(text(label2).font(ts::LABEL).color(ink)),
+        )
     };
     row()
         .key("approval-mode-segment")
@@ -305,10 +338,10 @@ fn segment(s: &AppState, theme: &UiTheme) -> El {
             }
         ))
         .gap(2.0)
-        .padding(4.0)
+        .padding(2.0)
         .radius(radius::SHEET)
         .fill(theme.inset)
-        .border(1.0, theme.separator)
+        .border(1.0, theme.border)
         .child(seg(false, "Sor"))
         .child(seg(true, "Otomatik"))
 }
@@ -319,18 +352,16 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_botto
         .map(|b| s.is_bot_busy(&b.id))
         .unwrap_or(false);
 
-    let mut out = col()
-        .key("composer-zone")
+    let mut inner = col()
         .w_full()
+        .max_w(crate::chat::READING_MEASURE)
         .gap(8.0)
-        .px(16.0)
-        .pt(12.0)
-        // Safe-area bottom inset (home indicator/browser chrome): zero on desktop.
-        .pb(12.0 + safe_bottom);
+        .animate_layout()
+        .motion(mot::expand());
     if !s.queue.is_empty() {
         // Slice 3+4: the queue strip opens from its top edge (it is 0 → 36 pt per row)
         // instead of growing by a whole row in one frame.
-        out = out.child(
+        inner = inner.child(
             queue_strip(s, kit, theme).transition(
                 Transition::reveal(Edge::Top)
                     .combined(Transition::opacity())
@@ -339,23 +370,22 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_botto
         );
     }
     if !s.draft_attachments.is_empty() {
-        out = out.child(attachments_strip(s, kit, theme));
+        inner = inner.child(attachments_strip(s, kit, theme));
     }
     if let Some(note) = &s.bench_note {
-        out = out.child(text(note.clone()).font(ts::CAPTION).color(theme.text_faint));
+        inner = inner.child(text(note.clone()).font(ts::CAPTION).color(theme.text_faint));
     }
     // Last-turn token chip: present only when per-turn usage exists in
     // state (see `last_turn_usage`); absent data leaves layout untouched.
     if let Some(chip) = token_chip(s, theme) {
-        out = out.child(chip);
+        inner = inner.child(chip);
     }
 
     // One identity for both states: Send and Stop are the same icon-only
     // button (arrow-up / filled square), so a busy flip recolours the
     // element that is already there instead of replacing it. The full
     // label rides in the tooltip and the accessible name (rail pattern);
-    // hit::SM matches the attach button beside it and keeps the pill at
-    // its old height.
+    // hit::SM matches the attach button beside it.
     // spec.md:119: "yazı yokken soluk ve pasiftir" — an empty draft must
     // not look pressable: disabled drops focus and the press (guarded
     // below) and dims the button to 40% opacity, the old Submit skin's
@@ -368,11 +398,16 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_botto
         .map(crate::bot_list::bot_identity_pair)
         .unwrap_or((theme.accent, theme.accent_fg));
     let (send_label, send_fill, send_ink, send_glyph) = if busy {
-        ("Durdur", theme.raised, theme.danger, &icons::STOP)
+        (
+            "Durdur",
+            with_alpha(theme.danger, 0.14),
+            theme.danger,
+            &icons::STOP,
+        )
     } else {
         ("Gönder", accent_fill, accent_ink, &icons::ARROW_UP)
     };
-    let send = el()
+    let mut send = el()
         .key("composer-send")
         .role("button")
         .label(send_label)
@@ -384,6 +419,14 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_botto
         .size(hit::SM, hit::SM)
         .radius(radius::ROW)
         .fill(send_fill)
+        .border(
+            1.0,
+            if busy {
+                with_alpha(theme.danger, 0.30)
+            } else {
+                with_alpha(theme.text, 0.0)
+            },
+        )
         .hover(theme.hover_fill)
         .token_hover_motion(mot::hover(), mot::hover())
         .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
@@ -391,7 +434,15 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_botto
         // Send ↔ Stop is one button in two states: the glyph swaps in place
         // (CUT), the fill follows on the inherited spring. No second
         // element, no matched flight.
-        .motion_intent(MotionIntent::CUT)
+        .motion_intent(MotionIntent::CUT);
+    if !send_disabled {
+        send = send
+            .hover_scale(1.06)
+            .press_scale(0.92)
+            .hover_brightness(1.08)
+            .token_press_motion(mot::press(), mot::press());
+    }
+    let send = send
         .on_press(move |st: &mut AppState| {
             if send_disabled {
                 return;
@@ -408,91 +459,109 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme, narrow: bool, safe_botto
         Some(b) if !b.name.is_empty() => format!("{} için mesaj yazın…", b.name),
         _ => "Mesaj yazın…".to_string(),
     };
-    let mut bar = row()
+    let attach = el()
+        .key("composer-attach")
+        .role("button")
+        .label("Ekle")
+        .help("Ekle")
+        .focusable(true)
+        .size(hit::SM, hit::SM)
+        .radius(radius::ROW)
+        .fill(theme.inset)
+        .border(1.0, theme.separator)
+        .hover(theme.hover_fill)
+        .hover_scale(1.06)
+        .press_scale(0.93)
+        .token_hover_motion(mot::hover(), mot::hover())
+        .token_press_motion(mot::press(), mot::press())
+        .center()
+        .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+        .on_press(|_st: &mut AppState, tx: &mut rune::Tx| {
+            let mut options = rune::FileDialogOptions::new();
+            options.title = "Dosya seç".to_string();
+            tx.pick_files(options, |st: &mut AppState, result, _tx| {
+                if let Ok(Some(handles)) = result {
+                    st.attach_file_handles(&handles);
+                }
+            });
+        })
+        .child(icon(&icons::PLUS, 18.0).color(theme.text_secondary));
+
+    let input_row = col().w_full().min_w(0.0).px(2.0).child(
+        TextArea::new(&s.draft)
+            .plain()
+            .auto_grow(1, 6)
+            .width(None)
+            .placeholder(composer_placeholder)
+            .label("Mesaj")
+            // Ctrl+Enter-send preference: plain Return inserts a newline and
+            // primary-modifier+Return submits (vendor TextArea semantics);
+            // off (the default) keeps Enter-to-send exactly as before.
+            .return_inserts_newline(s.rune_prefs.send_shortcut_ctrl_enter)
+            // Task-8: the model accessor makes the draft field focusable
+            // (Rune focuses a text field only when `input.access` exists)
+            // and is where the palette hands focus back to on close.
+            .on_edit(|st: &mut AppState| &mut st.draft)
+            .on_submit(|st: &mut AppState, _tx: &mut rune::Tx| st.send_or_queue_draft())
+            .on_input_paste(
+                |st: &mut AppState, content: &rune::ClipboardContent, _tx: &mut rune::Tx| {
+                    if !content.files().is_empty() {
+                        st.attach_paths(content.files());
+                        return true;
+                    }
+                    if let Some(image) = content.image() {
+                        let bytes = image.png().to_vec();
+                        st.attach_bytes("pano-gorseli.png", Some("image/png"), bytes);
+                        return true;
+                    }
+                    false
+                },
+            )
+            .build(kit)
+            // Task-8: where the command palette hands focus back.
+            .key("composer-input"),
+    );
+
+    let mut toolbar = row().w_full().gap(8.0).center_y().child(attach);
+    if !narrow {
+        // <600pt: the Ask/Auto segment (~110pt) leaves the row so the
+        // textarea keeps a usable share of the ~356pt column.
+        toolbar = toolbar.child(segment(s, theme));
+    }
+    toolbar = toolbar.child(el().grow(1.0));
+    if !narrow {
+        let hint = if s.rune_prefs.send_shortcut_ctrl_enter {
+            "Ctrl+Enter ile gönder"
+        } else {
+            "Enter ile gönder"
+        };
+        toolbar = toolbar.child(text(hint).font(ts::CAPTION).color(theme.text_faint));
+    }
+    toolbar = toolbar.child(send);
+
+    let pill = col()
         .key("composer")
         .w_full()
-        .px(12.0)
+        .px(14.0)
         .py(10.0)
         .gap(8.0)
         .radius(radius::SHEET)
         .fill(theme.composer_fill)
         .border(1.0, theme.border)
-        // The pill is one step above the pane (`composer_fill` = raised)
-        // and sealed by its hairline, so no shadow is needed here; the
-        // recesses inside it (segment, chips) stay `inset`.
-        .center_y()
-        .child(
-            el().key("composer-attach")
-                .role("button")
-                .label("Ekle")
-                .help("Ekle")
-                .focusable(true)
-                .size(hit::SM, hit::SM)
-                .radius(radius::SHEET)
-                // Hover makes the attach target obvious under the
-                // pointer (send-button pattern): tint fades in on the
-                // hover token instead of the glyph sitting inert.
-                .fill(with_alpha(theme.text, 0.0))
-                .hover(theme.hover_fill)
-                .token_hover_motion(mot::hover(), mot::hover())
-                .center()
-                .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
-                .on_press(|_st: &mut AppState, tx: &mut rune::Tx| {
-                    let mut options = rune::FileDialogOptions::new();
-                    options.title = "Dosya seç".to_string();
-                    tx.pick_files(options, |st: &mut AppState, result, _tx| {
-                        if let Ok(Some(handles)) = result {
-                            st.attach_file_handles(&handles);
-                        }
-                    });
-                })
-                .child(icon(&icons::PLUS, 18.0).color(theme.text_secondary)),
-        )
-        .child(
-            col().grow(1.0).min_w(0.0).child(
-                TextArea::new(&s.draft)
-                    .plain()
-                    .auto_grow(1, 6)
-                    .width(None)
-                    .placeholder(composer_placeholder)
-                    .label("Mesaj")
-                    // Ctrl+Enter-send preference: plain Return inserts a newline and
-                    // primary-modifier+Return submits (vendor TextArea semantics);
-                    // off (the default) keeps Enter-to-send exactly as before.
-                    .return_inserts_newline(s.rune_prefs.send_shortcut_ctrl_enter)
-                    // Task-8: the model accessor makes the draft field focusable
-                    // (Rune focuses a text field only when `input.access` exists)
-                    // and is where the palette hands focus back to on close.
-                    .on_edit(|st: &mut AppState| &mut st.draft)
-                    .on_submit(|st: &mut AppState, _tx: &mut rune::Tx| st.send_or_queue_draft())
-                    .on_input_paste(
-                        |st: &mut AppState,
-                         content: &rune::ClipboardContent,
-                         _tx: &mut rune::Tx| {
-                            if !content.files().is_empty() {
-                                st.attach_paths(content.files());
-                                return true;
-                            }
-                            if let Some(image) = content.image() {
-                                let bytes = image.png().to_vec();
-                                st.attach_bytes("pano-gorseli.png", Some("image/png"), bytes);
-                                return true;
-                            }
-                            false
-                        },
-                    )
-                    .build(kit)
-                    // Task-8: where the command palette hands focus back.
-                    .key("composer-input"),
-            ),
-        );
-    if !narrow {
-        // <600pt: the Ask/Auto segment (~110pt) leaves the row so the
-        // textarea keeps a usable share of the ~356pt column. Dictation is
-        // not implemented yet, so no dead button is rendered for it.
-        bar = bar.child(segment(s, theme));
-    }
-    out.child(bar.child(send))
+        .focus_within_ring(FOCUS_RING_WIDTH, 0.0, theme.focus_ring)
+        .shadow(0.0, 4.0, theme.shadow_color())
+        .child(input_row)
+        .child(toolbar);
+
+    col()
+        .key("composer-zone")
+        .w_full()
+        .px(20.0)
+        .pt(8.0)
+        // Safe-area bottom inset (home indicator/browser chrome): zero on desktop.
+        .pb(16.0 + safe_bottom)
+        .center()
+        .child(inner.child(pill))
 }
 
 #[cfg(test)]
