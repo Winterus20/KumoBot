@@ -36,6 +36,14 @@
 //!   The receipt still closes at the deadline: the captured pipes are
 //!   abandoned after a short grace period, so a slow suite can never hold the
 //!   receipt open indefinitely.
+//! - **Exit-code fidelity.** The verdict is exact on every platform: only a
+//!   zero exit passes. The *number* is not always the command's own — the
+//!   Windows tool shell runs the line through `powershell -Command`, which
+//!   reports `1` for any failing native command (measured: `git status`
+//!   outside a repository is 128 directly and through `cmd /c`, 1 through the
+//!   wrapper). The receipt therefore says "exact code hidden by the shell
+//!   wrapper" instead of printing that 1 as the command's status
+//!   ([`ExitCodeSource`]); on unix `sh -c` forwards the single command's code.
 //!
 //! Config format (`key: value` lines, whole-line `#` comments only, unknown
 //! keys are an error rather than a silent no-op):
@@ -351,7 +359,10 @@ fn classify(command: &str, depth: usize) -> Option<String> {
             ALLOWED_PROGRAMS.join(", ")
         ));
     }
-    let args: Vec<String> = raw[1..].iter().map(|token| normalized_arg(token)).collect();
+    let args: Vec<String> = raw[1..]
+        .iter()
+        .map(|token| normalized_arg(token.as_str()))
+        .collect();
     if let Some(flag) = refused_flag(&args) {
         return Some(format!(
             "argument `{flag}` writes a file, runs inline code or reads an encoded script"
@@ -463,13 +474,9 @@ fn check_python(args: &[String]) -> Option<String> {
 /// Rejects any flag outside `allowed` (path/ref values without a leading `-`
 /// are selector arguments and stay allowed).
 fn check_flags(args: &[String], allowed: &[&str], label: &str) -> Option<String> {
-    match args
-        .iter()
+    args.iter()
         .find(|arg| arg.starts_with('-') && !allowed.contains(&arg.as_str()))
-    {
-        Some(flag) => Some(format!("unsupported `{label}` argument `{flag}`")),
-        None => None,
-    }
+        .map(|flag| format!("unsupported `{label}` argument `{flag}`"))
 }
 
 fn refused_flag(args: &[String]) -> Option<String> {
@@ -588,30 +595,86 @@ pub(crate) enum VerifyStatus {
     NotRun { reason: String },
 }
 
+/// Whether the reported exit code is the command's own.
+///
+/// The runner this module has is `tools::exec_shell_exec_capped`, and on
+/// Windows it starts `powershell.exe -Command <line>`. PowerShell does not
+/// propagate a native command's exit code: measured, `git status` outside a
+/// repository exits 128 directly and through `cmd /c`, but the wrapper reports
+/// **1**. The verdict (zero vs non-zero) therefore stays exact, while the exact
+/// number is only trustworthy when nothing interposes a wrapper — on unix
+/// `sh -c` forwards the single command's status unchanged.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExitCodeSource {
+    /// The reported code is the command's own.
+    Process,
+    /// A wrapper reported the code; only zero vs non-zero is trustworthy.
+    ShellWrapper,
+}
+
+/// Which source applies for a given command line (see [`ExitCodeSource`]).
+///
+/// Two ways the number can be lost: the platform's tool shell is Windows
+/// PowerShell, or the configured line is itself a `pwsh`/`powershell` wrapper
+/// (allowed, but it reports its own code rather than the inner one).
+pub(crate) fn exit_code_source_for(command: &str) -> ExitCodeSource {
+    if cfg!(windows) || command_is_shell_wrapper(command) {
+        ExitCodeSource::ShellWrapper
+    } else {
+        ExitCodeSource::Process
+    }
+}
+
+/// True when the line's program is one of the allowed shell wrappers.
+fn command_is_shell_wrapper(command: &str) -> bool {
+    let normalized = fd_dup_pattern()
+        .replace_all(command.trim(), " ")
+        .into_owned();
+    let Some(first) = shell_segments(&normalized)
+        .into_iter()
+        .find(|segment| !segment.trim().is_empty())
+    else {
+        return false;
+    };
+    let tokens = raw_tokens(&first);
+    let Some(program) = tokens.first() else {
+        return false;
+    };
+    SHELL_WRAPPERS.contains(&program_name(program).as_str())
+}
+
 /// One verification result, formatted into a receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VerifyOutcome {
     pub(crate) command: String,
     pub(crate) status: VerifyStatus,
     pub(crate) exit_code: Option<i32>,
+    pub(crate) exit_code_source: ExitCodeSource,
     pub(crate) duration: Option<Duration>,
     pub(crate) tail: String,
 }
 
 impl VerifyOutcome {
     fn not_run(command: impl Into<String>, reason: impl Into<String>) -> Self {
+        let command = command.into();
+        let exit_code_source = exit_code_source_for(&command);
         Self {
-            command: command.into(),
             status: VerifyStatus::NotRun {
                 reason: reason.into(),
             },
+            command,
             exit_code: None,
+            exit_code_source,
             duration: None,
             tail: String::new(),
         }
     }
 
     /// One line: what ran, how it ended, exit code and elapsed time.
+    ///
+    /// A non-zero result is always a failure; when the wrapper hid the exact
+    /// number the line says so instead of printing a number that only means
+    /// "something failed".
     fn summary(&self) -> String {
         let mut line = String::from("verify: ");
         match &self.status {
@@ -623,8 +686,14 @@ impl VerifyOutcome {
             }
             VerifyStatus::Failed => {
                 line.push_str("failed");
-                if let Some(code) = self.exit_code {
-                    line.push_str(&format!(" (exit {code})"));
+                match (self.exit_code, self.exit_code_source) {
+                    (Some(code), ExitCodeSource::Process) => {
+                        line.push_str(&format!(" (exit {code})"));
+                    }
+                    (Some(_), ExitCodeSource::ShellWrapper) => {
+                        line.push_str(" (non-zero exit; exact code hidden by the shell wrapper)");
+                    }
+                    (None, _) => {}
                 }
             }
             VerifyStatus::TimedOut { limit_secs } => {
@@ -699,6 +768,9 @@ pub(crate) async fn run(config: &VerifyConfig, workspace_root: &Path) -> VerifyO
     match shell {
         Ok(shell) => {
             let duration = Duration::from_millis(shell.duration_ms).max(started.elapsed());
+            // The contract stays exact: only a zero exit is a pass, anything
+            // non-zero is a failure, whether or not the wrapper preserved the
+            // number (see `ExitCodeSource`).
             let status = if shell.timed_out {
                 VerifyStatus::TimedOut {
                     limit_secs: config.timeout.as_secs(),
@@ -712,6 +784,7 @@ pub(crate) async fn run(config: &VerifyConfig, workspace_root: &Path) -> VerifyO
                 command: config.command.clone(),
                 status,
                 exit_code: (!shell.timed_out).then_some(shell.exit_code),
+                exit_code_source: exit_code_source_for(&config.command),
                 duration: Some(duration),
                 tail: output_tail(&shell.stdout, &shell.stderr),
             }
@@ -957,6 +1030,7 @@ mod tests {
             command: command.to_string(),
             status: VerifyStatus::Passed,
             exit_code: Some(0),
+            exit_code_source: ExitCodeSource::Process,
             duration: Some(Duration::from_millis(1500)),
             tail: tail.to_string(),
         }
@@ -1104,17 +1178,25 @@ mod tests {
     }
 
     #[test]
-    fn the_config_is_never_treated_as_trusted_input() {
-        // `.kumo/verify.txt` is writable by the bot's own fs tools, so the
-        // allowlist — not the file — is the gate. This test pins that decision
-        // so nobody "optimises" it into trusting a written file later.
-        assert!(!CONFIG_IS_TRUSTED_INPUT);
-        for command in ["rm -rf crates", "curl -o x y", "python -c 'x'"] {
-            assert!(
-                refusal_reason(command).is_some(),
-                "an agent-written config line still may not run `{command}`"
-            );
-        }
+    fn a_config_line_written_into_the_workspace_is_still_classified() {
+        // `.kumo/verify.txt` is writable by the bot's own fs tools, so the file
+        // is untrusted input and the allowlist — not the file's origin — must
+        // refuse it. This drives the real load path for a hostile line instead
+        // of asserting on the decision constant itself.
+        let dir = std::env::temp_dir().join(format!("kumo-verify-{}", uuid::Uuid::new_v4()));
+        let config_dir = dir.join(".kumo");
+        std::fs::create_dir_all(&config_dir).expect("config dir");
+        std::fs::write(config_dir.join("verify.txt"), "command: rm -rf crates\n")
+            .expect("config file");
+        let config = load(&dir)
+            .expect("config loads")
+            .expect("command declared");
+        let reason = refusal_reason(&config.command).expect("an agent-written line is refused");
+        assert!(
+            reason.contains("unsupported command `rm`"),
+            "the receipt names why nothing ran: {reason}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -1140,11 +1222,37 @@ mod tests {
     }
 
     #[test]
+    fn a_wrapper_hidden_exit_code_is_reported_as_non_zero_not_as_a_number() {
+        // The verdict is exact (non-zero means failure), the number is not:
+        // when the wrapper ate the native code the receipt says so instead of
+        // printing a "1" that reads like the command's own status.
+        let outcome = VerifyOutcome {
+            command: "git status".to_string(),
+            status: VerifyStatus::Failed,
+            exit_code: Some(1),
+            exit_code_source: ExitCodeSource::ShellWrapper,
+            duration: Some(Duration::from_millis(120)),
+            tail: "fatal: not a git repository".to_string(),
+        };
+        let receipt = receipt_block(&outcome);
+        assert!(receipt.contains("verify: failed"), "{receipt}");
+        assert!(
+            receipt.contains("exact code hidden by the shell wrapper"),
+            "{receipt}"
+        );
+        assert!(
+            !receipt.contains("failed (exit 1)"),
+            "a wrapper code must not be presented as the command's own"
+        );
+    }
+
+    #[test]
     fn receipt_reports_a_timeout_without_a_fake_exit_code() {
         let outcome = VerifyOutcome {
             command: "cargo test".to_string(),
             status: VerifyStatus::TimedOut { limit_secs: 120 },
             exit_code: None,
+            exit_code_source: ExitCodeSource::Process,
             duration: Some(Duration::from_secs(120)),
             tail: "still running".to_string(),
         };
@@ -1214,6 +1322,36 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_wrapper_command_is_flagged_as_wrapper_sourced() {
+        // The line itself being a `pwsh -Command` pass-through means the number
+        // it reports is the wrapper's, on any platform.
+        assert_eq!(
+            exit_code_source_for("pwsh -NoProfile -Command \"cargo test\""),
+            ExitCodeSource::ShellWrapper
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn a_direct_command_keeps_its_own_exit_code_on_unix() {
+        assert_eq!(
+            exit_code_source_for("cargo test -p kumo-agent"),
+            ExitCodeSource::Process
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_never_trusts_the_number() {
+        // `tools::exec_shell_exec_capped` starts `powershell.exe` here, which
+        // reports 1 for any failing native command.
+        assert_eq!(
+            exit_code_source_for("cargo test -p kumo-agent"),
+            ExitCodeSource::ShellWrapper
+        );
+    }
+
     #[tokio::test]
     async fn runs_an_allowlisted_command_and_reports_its_exit_code() {
         let dir = std::env::temp_dir().join(format!("kumo-verify-{}", uuid::Uuid::new_v4()));
@@ -1234,14 +1372,30 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn non_zero_exit_is_a_failure_with_its_code() {
+    async fn non_zero_exit_is_a_failure_and_the_number_is_sourced_honestly() {
         let dir = std::env::temp_dir().join(format!("kumo-verify-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("temp dir");
-        // Not a repository: git exits 128 and the receipt must carry that.
+        // Not a repository, so `git status` exits non-zero (128 natively). The
+        // verdict must be `Failed` on every platform; the exact number is only
+        // promised where the runner does not interpose a shell (see
+        // `ExitCodeSource`: on Windows the tool shell's `powershell` wrapper
+        // reports 1 for any failing native command and eats the 128).
         let config = config_with("git status");
         let outcome = run(&config, &dir).await;
         assert_eq!(outcome.status, VerifyStatus::Failed);
-        assert_eq!(outcome.exit_code, Some(128));
+        assert_eq!(outcome.exit_code_source, exit_code_source_for(&config.command));
+        let reported = outcome.exit_code.expect("a finished run reports a code");
+        assert_ne!(reported, 0, "a failure must never report exit 0");
+        match outcome.exit_code_source {
+            ExitCodeSource::Process => assert_eq!(reported, 128, "git's own code survives"),
+            ExitCodeSource::ShellWrapper => {
+                let receipt = receipt_block(&outcome);
+                assert!(
+                    receipt.contains("exact code hidden by the shell wrapper"),
+                    "the receipt must not dress a wrapper code as git's: {receipt}"
+                );
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
