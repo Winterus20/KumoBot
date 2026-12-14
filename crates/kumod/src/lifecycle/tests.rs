@@ -2,7 +2,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use kumo_proto::{BotProfile, BotRole, CreateBotRequest, ProviderKind};
+use kumo_proto::{
+    BotProfile, BotRole, ComputerConfig, ComputerPermissionLevel, CreateBotRequest, ProviderKind,
+};
 use kumo_provider::{MockProvider, MockTurn, ProviderStreamChunk};
 
 use super::*;
@@ -80,7 +82,10 @@ async fn ensure_primary_bot(daemon: &RunningDaemon) -> BotProfile {
         .state
         .bot_manager
         .create_bot(CreateBotRequest {
-            computer: None,
+            computer: Some(ComputerConfig {
+                permission_level: ComputerPermissionLevel::AskAll,
+                ..Default::default()
+            }),
             name: "Kumo Prime".to_string(),
             role: Some(BotRole::Primary),
             provider: ProviderKind::OpenAiCompat,
