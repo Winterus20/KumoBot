@@ -100,11 +100,17 @@ impl AppState {
 
     /// Select a Settings pane. The İzinler pane lists the selected bot's
     /// durable grants, so entering it (and only it) fires the fetch; an
-    /// already-loaded list for the same bot is not refetched.
+    /// already-loaded list for the same bot is not refetched. Entering
+    /// Sağlayıcılar likewise kicks the one-shot catalog load (the same
+    /// ensure the Providers tab used), so an offline first opening
+    /// queues `LoadProviders` instead of sitting on the loading pane.
     pub fn open_settings_section(&mut self, section: SettingsSection) {
         self.settings_section = section;
         if section == SettingsSection::Permissions {
             self.request_tool_policies_load(false);
+        }
+        if section == SettingsSection::Providers {
+            self.ensure_providers_loaded();
         }
     }
 

@@ -77,7 +77,7 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
 - Radius dört adımdır (FLUSH dahil gerçek bir adımdır: kenara dayanan paneller
   bilinçli köşesizdir). Ölçek dışı değer yazılmaz. Nokta/rozet gibi daireler
   kare kutuda ROW yarıçapıyla çizilir, beşinci değer icat edilmez.
-- Sabit iskelet: genişte sürüklenebilir tek rail (varsayılan dar 80: üstte Ara ve Yeni Bot ikonları, ortada kayan bot avatarları — seçili bot kimlik yıkaması + kenarlık, meşgul noktası ve onay rozeti avatar köşesinde; en altta Paneller, Eklentiler, Kullanım, Ayarlar dizilimi + bağlantı noktası (Kullanım Ayarlar'ın üstünde, Eklentiler onun üstünde; Sağlayıcılar Ayarlar içinden açılan alt ekrandır); sağ kenardan 260pt eşiğinin üstüne çekilince bırakılan tam genişlikte geniş düzen: arama alanı + ana bot (is_primary) kartı + öteki botların satırları, tavan 480; eşiğin altında bırakmak 80'e tam daraltır), darde (<600) rail 56 + 280'lik bot listesi çekmecesi; sohbet header 48 tek satır, sağ panel
+- Sabit iskelet: genişte sürüklenebilir tek rail (varsayılan dar 80: üstte Ara ve Yeni Bot ikonları, ortada kayan bot avatarları — seçili bot kimlik yıkaması + kenarlık, meşgul noktası ve onay rozeti avatar köşesinde; en altta Paneller, Eklentiler, Kullanım, Ayarlar dizilimi + bağlantı noktası (Kullanım Ayarlar'ın üstünde, Eklentiler onun üstünde; Sağlayıcılar Ayarlar'ın bir bölümüdür, sağ bölmede açılır); sağ kenardan 260pt eşiğinin üstüne çekilince bırakılan tam genişlikte geniş düzen: arama alanı + ana bot (is_primary) kartı + öteki botların satırları, tavan 480; eşiğin altında bırakmak 80'e tam daraltır), darde (<600) rail 56 + 280'lik bot listesi çekmecesi; sohbet header 48 tek satır, sağ panel
   koşullu 320-400 (varsayılan 344), pencere asgari 960x640, okuma ölçüsü en
   fazla 760 ve ortalanmış. Ayrıntılar design/spec.md §2.
 - Dar kırılım (600 altı): bot avatarları düşer, liste header hapından açılan çekmecede yaşar; sohbet kolonu sıkışmaz.
@@ -123,7 +123,7 @@ sabit dolgu taşır. Malzeme yoksa düz karşılık devreye girer, yerleşim de�
   `rune-prefs.json`'a sürükleme bırakılınca / adım değişiminde yazılır;
   native'de geçerli, wasm'de oturum içidir).
 - Sol rail sürüklenebilir bir bölücüdür: sağ kenardaki tutamaç 80-480pt arası sürüklenir (separator rolü; klavye okları adım atar ve düzen sınırında modu değiştirir, Home/End uçlar, çift tık 80'e döner; sohbet 360pt altına sıkışmaz). Eşik 260pt'dir: sürükleme bu eşiği geçince geniş düzene geçer; altında bırakmak 80pt'ye tam daraltır, üstünde bırakılan genişlik aynen kalır (ara genişliğe sıçrama yok). Sürükleme boyu kök spring düşer. Genişlik kalıcıdır (sağ panel gibi `rune-prefs.json`'a bırakınca/adımda yazılır; wasm'de oturum içi).
-- Sağlayıcılar (liste + detay, 2026-12-12): 760 ölçüsünde kart duvarı yerine
+- Sağlayıcılar (liste + detay, Ayarlar bölümü içinde sağ bölmede açılır; 2026-12-12, gömme 2026-12-14): 760 ölçüsünde kart duvarı yerine
   durum gruplu ray (Sürüyor/Hazır/Kurulum gerekli/Giriş gerekli/Anahtar gerekli/
   Kullanılamıyor) + seçili sağlayıcının tek detay paneli var. Durum tek
   sözlükten (nokta + metin birlikte) üç yüzeye de yazılır; detayda en fazla

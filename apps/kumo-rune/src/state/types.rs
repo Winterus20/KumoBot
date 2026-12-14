@@ -58,7 +58,6 @@ impl ThemePref {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RailTab {
     Chat,
-    Providers,
     Usage,
     Plugins,
     Panels,
@@ -66,9 +65,8 @@ pub enum RailTab {
 }
 
 impl RailTab {
-    pub const ALL: [RailTab; 6] = [
+    pub const ALL: [RailTab; 5] = [
         RailTab::Chat,
-        RailTab::Providers,
         RailTab::Usage,
         RailTab::Plugins,
         RailTab::Panels,
@@ -78,7 +76,6 @@ impl RailTab {
     pub fn label(self) -> &'static str {
         match self {
             RailTab::Chat => "Sohbet",
-            RailTab::Providers => "Sağlayıcılar",
             RailTab::Usage => "Kullanım",
             RailTab::Plugins => "Eklentiler",
             RailTab::Panels => "Paneller",

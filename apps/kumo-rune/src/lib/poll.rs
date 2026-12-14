@@ -171,14 +171,9 @@ pub(super) fn poll_app(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         changed = true;
     }
     // The catalog (and with it the background model prefetch) starts as soon
-    // as the daemon answers, instead of waiting for the Providers screen or
-    // the model menu to be opened.
+    // as the daemon answers, instead of waiting for the model menu to be
+    // opened.
     if s.connection == ConnectionStatus::Live && s.ensure_providers_loaded() {
-        changed = true;
-    }
-    // First entry to the Providers tab auto-loads the catalog once
-    // (task-24); a refresh failure keeps the error visible for retry.
-    if s.tab == RailTab::Providers && s.ensure_providers_loaded() {
         changed = true;
     }
     // Pending provider logins auto-poll their status (~4 s) so the
@@ -208,8 +203,6 @@ pub(super) fn poll_app(s: &mut AppState, now: f64, tx: &mut Tx) -> bool {
         None
     };
     let ticked = s.tick_live_avatars(now);
-    // Providers scrolls inside the main pane while the rail still steps mascots.
-    // Do not commit every poll frame during that scroll (RUNE_PERF_WARN).
     let avatar_surface = matches!(
         s.tab,
         RailTab::Chat | RailTab::Settings | RailTab::Panels | RailTab::Usage | RailTab::Plugins

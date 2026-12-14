@@ -52,17 +52,17 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. **Oturum başında tam m
 
 <!-- BEGIN GENERATED:research -->
 - [research/README.md](research/README.md) — araştırma standardı ve kök docs/ köprüsü; tam harita ve docs listesi orada.
-Toplam 90 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+Toplam 95 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+- [Ayarlar Paneli — Sağlayıcı Gömme + Panel Cilasası Planı (ONAYLANDI)](research/2026-12-14-ayarlar-paneli-plan.md)
+- [Ayarlar Paneli — En İyi Pratikler (Birincil Kaynak Araştırması)](research/2026-12-14-ayarlar-paneli-en-iyi-pratikler.md)
+- [Ayarlar Paneli + Sağlayıcılar Ekranı - Mevcut Durum Haritası](research/2026-12-14-ayarlar-paneli-mevcut-durum.md)
+- [MCP klon süreçleri: tembel başlatma + boşta uyutma (idle eviction) - test kalıp…](research/2026-12-14-mcp-klon-test-ve-ornekler.md)
+- [MCP Klon Yaşam Döngüsü Haritası — tembel başlatma + boşta uyutma araştırması](research/2026-12-14-mcp-klon-yasam-dongusu.md)
 - [Prompt Cache'ini Kırmadan Modele Kullanım ve Bütçe Göstermek](research/usage-meter-injection.md)
 - [Reason (reason.bot) — Web Arayüzü UI Dili Araştırması](research/ui-2026-12-09/reason.md)
 - [Reason Machine mi, Reason (reason.bot) mi? — UI araştırması](research/ui-2026-12-09/reason-machine.md)
-- [OpenBot UI Dili Araştırması](research/ui-2026-12-09/openbot.md)
 - [Rakozo (Rakazo) ve MausBot — UI Dili Araştırması](research/ui-2026-12-09/rakozo-mausbot.md)
 - [Mockup anti-slop incelemesi: Reason iskeleti ve Slab iskeleti](research/ui-2026-12-09/mockup-review.md)
-- [Liquid Glass araştırması ve KumoBot için "AI slop olmadan cam" kural seti](research/ui-2026-12-09/liquid-glass.md)
-- [Grok ve GrokBot Arayüzleri — UI Dili Araştırması](research/ui-2026-12-09/grokbot.md)
-- [KumoBot Mevcut Web Arayüzü Denetimi — current-ui-audit](research/ui-2026-12-09/current-ui-audit.md)
-- [KumoBot Web Arayüzü Görsel Yenileme — Kodlama Planı](research/ui-2026-12-09/coding-plan.md)
 <!-- END GENERATED:research -->
 
 ---
@@ -70,7 +70,9 @@ Toplam 90 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 212 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 214 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-14** — [2026-12-14 — Ayarlar > Sağlayıcılar Gömme (sağ bölmede açılış)](log/2026-12-14-ayarlar-saglayici-gomme.md)
+- **2026-12-14** — [MCP Klon Tembel Başlatma + Boşta Uyutma (2026-12-14)](log/2026-12-14-mcp-klon-tembel-uyutma.md)
 - **2026-12-14** — [2026-12-14 — Konuşma temizleme: harici (ACP) oturumu da sıfırlanıyor](log/2026-12-14-konusma-silme-acp-oturum.md)
 - **2026-12-14** — [2026-12-14 — KumoBot Uygulama İkonu (`E3 — Silk Hammock`) ve Native Rune Entegrasyonu](log/2026-12-14-uygulama-ikonu.md)
 - **2026-12-14** — [2026-12-14 — Computer Use: onay üçlüsü, araç sadeleştirme, hız ve etiket](log/2026-12-14-computer-use-onay-uclu-hiz-etiket.md)
@@ -84,8 +86,6 @@ Toplam 212 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-13** — [2026-12-13 — Harness Entegrasyon Araştırması (angelX / Nomos / Andorra Code)](log/2026-12-13-harness-entegrasyon-arastirmasi.md)
 - **2026-12-13** — [Global görev akışı: brief → paralel araştırma → plan tartışması → orkestrasyon → verifier…](log/2026-12-13-global-gorev-akisi-arastir-tartis-orkestre-dogrula-kapi.md)
 - **2026-12-13** — [2026-12-13 — Masaüstü overlay genişlemesi: onay kartı, anlatım balonu, girdi kilidi, onay…](log/2026-12-13-desktop-overlay-onay-anlatim-kilit.md)
-- **2026-12-13** — [2026-12-13 — Computer Use Middleware, Görünürlük Koruması ve Onay/Durum Senkronu](log/2026-12-13-computer-use-middleware-ve-senkron.md)
-- **2026-12-13** — [2026-12-13 — Computer Use Wave 3 (Faz C artıkları + Faz D hazırlığı)](log/2026-12-13-computer-use-faz-d-hazirlik.md)
 <!-- END GENERATED:log -->
 
 ---
