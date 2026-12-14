@@ -1,5 +1,5 @@
-<p align="center">
-  <img src="./scripts/web-assets/icon-512.png" width="120" alt="KumoBot">
+﻿<p align="center">
+  <img src="./scripts/web-assets/icon-512.png?v=2" width="120" alt="KumoBot">
 </p>
 
 <h1 align="center">KumoBot</h1>
