@@ -116,6 +116,8 @@ function Write-HtmlEntry {
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="description" content="KumoBot - arka plan ajani paneli">
 <link rel="manifest" href="./manifest.webmanifest">
+<link rel="icon" type="image/svg+xml" href="./icon.svg">
+<link rel="icon" href="./favicon.ico" sizes="any">
 <link rel="apple-touch-icon" href="./apple-touch-icon.png">
 <title>KumoBot</title>
 <style>
@@ -341,7 +343,7 @@ try {
         Write-Host "    $manifestPath"
         $webAssetsDir = Join-Path $repoRoot "scripts\web-assets"
         if (Test-Path -LiteralPath $webAssetsDir) {
-            foreach ($iconName in @("icon-192.png", "icon-512.png", "apple-touch-icon.png")) {
+            foreach ($iconName in @("icon.svg", "favicon.ico", "icon-192.png", "icon-512.png", "apple-touch-icon.png")) {
                 $iconSrc = Join-Path $webAssetsDir $iconName
                 if (Test-Path -LiteralPath $iconSrc) { Copy-Item -LiteralPath $iconSrc -Destination $outDir -Force }
             }

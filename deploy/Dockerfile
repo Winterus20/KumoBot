@@ -32,6 +32,7 @@ RUN set -eu; \
     mkdir -p /web; \
     wasm-bindgen --target web --out-dir /web target/wasm32-unknown-unknown/release/kumo_rune.wasm; \
     cp scripts/web-assets/index.html scripts/web-assets/manifest.webmanifest \
+       scripts/web-assets/icon.svg scripts/web-assets/favicon.ico \
        scripts/web-assets/icon-192.png scripts/web-assets/icon-512.png \
        scripts/web-assets/apple-touch-icon.png /web/; \
     find "${CARGO_HOME:-$HOME/.cargo}/git/checkouts" -path '*/assets/web/Inter-*.ttf' -exec cp {} /web/ \; || true; \
