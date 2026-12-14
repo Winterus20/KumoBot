@@ -433,6 +433,42 @@ impl ExternalAgentManager {
         cached.client.terminate().await;
     }
 
+    /// Invalidates a bot's persistent ACP external session so the next
+    /// external turn starts a brand-new agent session instead of resuming
+    /// or loading the old conversation: the cached ACP process (if any) is
+    /// evicted via [`Self::evict_persistent_acp`], and the stored
+    /// `external_sessions` row is deleted.
+    ///
+    /// Scope is ACP only: Copilot and Codex create a fresh session per
+    /// turn, so they hold no resumable state to invalidate.
+    ///
+    /// Serialized by the per-bot lock (held by a turn for its whole
+    /// duration on the ACP arm): the chat-clear handler's active-turn
+    /// check is a TOCTOU snapshot — a turn can start while the handler
+    /// awaits the memory flush — but the lock makes invalidation wait for
+    /// any such turn to finish, and any turn starting afterwards waits
+    /// for invalidation, so a turn's eviction-retry or
+    /// `persist_acp_session` cannot resurrect the cache entry or the
+    /// stored row after the clear. The only caller (the clear handler)
+    /// holds no lock, so this cannot self-deadlock.
+    pub async fn invalidate_external_session(&self, kumo_bot_id: &str) -> ExternalResult<()> {
+        let bot_lock = self.bot_lock(kumo_bot_id);
+        let _bot_guard = bot_lock.lock().await;
+        if let Some(cached) = self.cached_acp(kumo_bot_id) {
+            self.evict_persistent_acp(kumo_bot_id, &cached).await;
+        }
+        self.db
+            .delete_external_session(kumo_bot_id)
+            .await
+            .map_err(|err| ExternalError::ProcessFailed {
+                code: None,
+                message: format!(
+                    "failed to delete external session for bot {kumo_bot_id}: {err}"
+                ),
+            })?;
+        Ok(())
+    }
+
     /// Spawn a fresh ACP process and run the ACP handshake on it. Returns
     /// the parsed `initialize` response too: its capabilities gate the
     /// `session/load`, `session/resume` and `session/close` calls, and the
@@ -2021,5 +2057,78 @@ mod tests {
             assert!(Path::new(value).is_dir(), "{value} must exist");
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn invalidate_external_session_deletes_stored_record() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let temp_dir = std::env::temp_dir().join(format!(
+            "kumo_invalidate_external_session_{}_{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+
+        let db = Db::open_in_memory().unwrap();
+        let vault = Vault::open(temp_dir.join("vault.json"), Some("test-master-key")).unwrap();
+        let (event_tx, _event_rx) =
+            tokio::sync::broadcast::channel::<kumo_proto::EventEnvelope>(128);
+        let gate = ApprovalGate::with_broadcaster(db.clone(), event_tx);
+        let manager = ExternalAgentManager::new(vault, gate, &temp_dir, db.clone());
+
+        // The external_sessions foreign key requires the bot row to exist.
+        db.with_conn_sync(|conn| {
+            conn.execute(
+                r#"
+                INSERT INTO bots (
+                    id, name, role, provider, model, system_prompt, created_at, updated_at
+                ) VALUES ('bot_ext_invalidate', 'External', 'worker', 'acp_external', 'auto',
+                          'You are external.', '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z')
+                "#,
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let record = ExternalSessionRecord {
+            bot_id: "bot_ext_invalidate".into(),
+            preset: "opencode".into(),
+            session_id: "ses_clear_me".into(),
+            cwd: temp_dir.to_string_lossy().to_string(),
+            model: "opencode/free".into(),
+            effort: None,
+            updated_at: String::new(),
+        };
+        db.upsert_external_session(&record).await.unwrap();
+        assert_eq!(
+            db.get_external_session("bot_ext_invalidate")
+                .await
+                .unwrap()
+                .map(|stored| stored.session_id),
+            Some("ses_clear_me".to_string()),
+            "seeded stored session must be readable before invalidation"
+        );
+
+        manager
+            .invalidate_external_session("bot_ext_invalidate")
+            .await
+            .unwrap();
+
+        assert_eq!(
+            db.get_external_session("bot_ext_invalidate").await.unwrap(),
+            None,
+            "invalidate must delete the stored external session row"
+        );
+
+        // Idempotent: a second invalidation (no cached process, no row) is Ok.
+        manager
+            .invalidate_external_session("bot_ext_invalidate")
+            .await
+            .unwrap();
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

@@ -983,6 +983,8 @@ async fn remove_bot_computer_dir(path: &FsPath, bot_id: &str) {
 
 /// Clears a bot's chat: durable facts are flushed to memory first, then the active
 /// messages are archived (kept in the vault) and the bot compaction state is reset.
+/// The bot's persistent ACP external session is invalidated too, so the next
+/// external turn starts a brand-new agent session instead of resuming the old one.
 pub async fn clear_bot(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -998,6 +1000,7 @@ pub async fn clear_bot(
     let flushed_memories = state.agent_loop.flush_bot_facts(&id).await?;
     let archived_messages = state.db.archive_bot_messages(&id).await?;
     state.db.update_bot_compaction(&id, None, None).await?;
+    state.agent_loop.invalidate_external_session(&id).await?;
     Ok(Json(ClearChatResponse {
         bot_id: id,
         archived_messages,
