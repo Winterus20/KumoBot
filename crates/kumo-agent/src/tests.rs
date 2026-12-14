@@ -4232,3 +4232,292 @@ async fn is_turn_active_reflects_external_turns_as_well_as_native_cancels() {
     }
     assert!(!env.agent.is_turn_active(&env.bot_id));
 }
+
+// ---------------------------------------------------------------------------
+// fs_edit / fs_write approval overrides (hi-g)
+// ---------------------------------------------------------------------------
+
+/// Harness for the file-write approval gate: every `FsWrite` prompt is
+/// recorded (summary included) and answered from the `approve` flag, so a
+/// test can switch between deny and approve mid-run. Durable grants are
+/// installed with [`AgentLoop::set_tool_policy`] — the same bot-scoped
+/// `always` row the server records on an "always" click.
+struct WriteApprovalEnv {
+    env: AgentTestEnv,
+    ctx: TurnContext,
+    summaries: Arc<Mutex<Vec<String>>>,
+    approve: Arc<AtomicBool>,
+    approver: tokio::task::JoinHandle<()>,
+}
+
+impl WriteApprovalEnv {
+    async fn new(label: &str) -> Self {
+        let env = AgentTestEnv::new(
+            label,
+            AgentConfig {
+                approval_wait_timeout: Duration::from_secs(10),
+                ..Default::default()
+            },
+        )
+        .await;
+        let ctx = TurnContext {
+            bot_id: env.bot_id.clone(),
+            bot: env.primary_bot.clone(),
+            turn_id: format!("turn_{label}"),
+            delegation_depth: 0,
+            cancel: CancelToken::default(),
+            route_switches: Arc::new(Mutex::new(0)),
+        };
+        let summaries: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let approve = Arc::new(AtomicBool::new(false));
+
+        let mut rx = env.event_tx.subscribe();
+        let gate = env.gate.clone();
+        let seen = summaries.clone();
+        let approve_flag = approve.clone();
+        let approver = tokio::spawn(async move {
+            while let Ok(ev) = rx.recv().await {
+                if let EventKind::ApprovalRequested { approval } = ev.kind {
+                    if approval.kind != ApprovalKind::FsWrite {
+                        continue;
+                    }
+                    seen.lock().unwrap().push(approval.summary.clone());
+                    let _ = gate
+                        .decide(
+                            &approval.id,
+                            DecideApprovalRequest {
+                                decision: if approve_flag.load(Ordering::SeqCst) {
+                                    ApprovalDecision::Approve
+                                } else {
+                                    ApprovalDecision::Deny
+                                },
+                                decided_by: "test_user".into(),
+                                reason: None,
+                                always: false,
+                            },
+                        )
+                        .await;
+                }
+            }
+        });
+
+        Self {
+            env,
+            ctx,
+            summaries,
+            approve,
+            approver,
+        }
+    }
+
+    /// Installs the durable bot-scoped `always` grant for a `fs_write`/`fs_edit`
+    /// path pattern and asserts it really landed in the store.
+    async fn grant(&self, tool: &str, pattern: &str) {
+        self.env
+            .agent
+            .set_tool_policy(Some(self.env.bot_id.as_str()), tool, "always", Some(pattern))
+            .await
+            .unwrap();
+        let stored = self
+            .env
+            .db
+            .find_tool_policy(Some(self.env.bot_id.as_str()), tool)
+            .await
+            .unwrap()
+            .expect("the durable grant row must exist");
+        assert_eq!(stored.pattern.as_deref(), Some(pattern));
+    }
+
+    async fn call(&self, tool: &str, args: serde_json::Value) -> (String, bool) {
+        let outcome = self
+            .env
+            .agent
+            .execute_single_tool(
+                &self.ctx,
+                &kumo_proto::ToolCallDto {
+                    id: format!("call_{tool}"),
+                    name: tool.into(),
+                    arguments: args,
+                },
+            )
+            .await
+            .expect("dispatch must not fail as an agent error");
+        (outcome.text, outcome.is_error)
+    }
+
+    fn prompts(&self) -> Vec<String> {
+        self.summaries.lock().unwrap().clone()
+    }
+
+    fn file(&self, rel: &str) -> std::path::PathBuf {
+        self.env.workspace.join(rel)
+    }
+}
+
+impl Drop for WriteApprovalEnv {
+    fn drop(&mut self) {
+        self.approver.abort();
+    }
+}
+
+/// (a) A durable "always" grant covers writing the path, never the model-typed
+/// gate-override flags: a flagged `fs_write` prompts, and a denial leaves the
+/// file untouched.
+#[tokio::test]
+async fn flag_bearing_fs_write_prompts_even_with_a_durable_grant() {
+    let h = WriteApprovalEnv::new("flag_grant_write").await;
+    let target = h.file("notes.txt");
+    std::fs::write(&target, "keep me").unwrap();
+
+    // The grant this test attacks: a durable "always" row for this exact path.
+    h.grant("fs_write", "notes.txt").await;
+
+    // Same path, same grant, but the model asks to disable the test-weakening
+    // gate: the grant cannot cover that, so the prompt appears and the denial
+    // is the model-visible result with no executor run.
+    h.approve.store(false, Ordering::SeqCst);
+    let (out, err) = h
+        .call(
+            "fs_write",
+            json!({
+                "path": "notes.txt",
+                "content": "no assertion here",
+                "allow_test_weakening": true,
+            }),
+        )
+        .await;
+    assert!(err, "a denied flagged write is a tool error: {out}");
+    assert!(out.contains("denied"), "one-line denial: {out}");
+    assert_eq!(
+        h.prompts().len(),
+        1,
+        "the stored grant must not short-circuit a flag-bearing call"
+    );
+    assert!(
+        h.prompts()[0].contains("allow_test_weakening"),
+        "the card names the flag the human is asked to allow: {:?}",
+        h.prompts()[0]
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "keep me",
+        "a denied write must never execute"
+    );
+}
+
+/// (b) Regression: a flag-free call keeps the historical behaviour exactly —
+/// the stored grant means no prompt.
+#[tokio::test]
+async fn unflagged_fs_write_still_reuses_the_durable_grant() {
+    let h = WriteApprovalEnv::new("unflagged_grant_write").await;
+    let target = h.file("notes.txt");
+    h.grant("fs_write", "notes.txt").await;
+
+    let (out, err) = h
+        .call(
+            "fs_write",
+            json!({ "path": "notes.txt", "content": "granted" }),
+        )
+        .await;
+    assert!(!err, "the granted write runs: {out}");
+    assert_eq!(
+        h.prompts().len(),
+        0,
+        "a flag-free call must reuse the grant instead of prompting"
+    );
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "granted");
+}
+
+/// (c) An approved flagged `fs_edit` runs and reports the override, so the
+/// model (and the transcript) can see the gate was lifted on purpose.
+#[tokio::test]
+async fn approved_flag_bearing_fs_edit_runs_and_reports_the_override() {
+    let h = WriteApprovalEnv::new("flag_grant_edit").await;
+    let target = h.file("sample.rs");
+    std::fs::write(&target, "fn main() {}\n").unwrap();
+
+    // A stored grant for this exact path would previously have let a
+    // flagged edit reach the executor with no human in the loop.
+    h.grant("fs_edit", "sample.rs").await;
+
+    h.approve.store(true, Ordering::SeqCst);
+    let (out, err) = h
+        .call(
+            "fs_edit",
+            json!({
+                "path": "sample.rs",
+                "old_string": "fn main() {}",
+                "new_string": "fn main() { todo!() }",
+                "allow_test_weakening": true,
+            }),
+        )
+        .await;
+    assert!(!err, "the approved edit runs: {out}");
+    assert_eq!(
+        h.prompts().len(),
+        1,
+        "a flag-bearing edit prompts despite the stored grant"
+    );
+    assert!(
+        h.prompts()[0].contains("allow_test_weakening"),
+        "the card names the flag: {:?}",
+        h.prompts()[0]
+    );
+    assert!(
+        out.contains("test-weakening gate overridden by allow_test_weakening:true"),
+        "the result reports the override: {out}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "fn main() { todo!() }\n"
+    );
+}
+
+/// The `.kumo/` half of the same rule: a grant for the path still prompts a
+/// `allow_protected_write` call, and a denial never creates the file there.
+#[tokio::test]
+async fn protected_write_flag_cannot_ride_a_stored_grant() {
+    let h = WriteApprovalEnv::new("protected_flag_grant").await;
+    let target = h.file(".kumo/approvals.json");
+    h.grant("fs_write", ".kumo/approvals.json").await;
+
+    // Flag-free: the grant applies (no prompt) and the executor's own
+    // protected-path gate is all that is left — it refuses, proving the grant
+    // really is consulted for ordinary calls.
+    h.approve.store(false, Ordering::SeqCst);
+    let (out, err) = h
+        .call(
+            "fs_write",
+            json!({ "path": ".kumo/approvals.json", "content": "{}" }),
+        )
+        .await;
+    assert!(err, "the protected-path gate refuses: {out}");
+    assert!(out.contains("operator-managed"), "gate wording: {out}");
+    assert_eq!(h.prompts().len(), 0, "a granted flag-free write asks nothing");
+    assert!(!target.exists(), "the flag-free refusal wrote nothing");
+
+    // Flagged: the same grant must not skip the prompt; the denial keeps the
+    // operator-managed directory untouched.
+    let (out, err) = h
+        .call(
+            "fs_write",
+            json!({
+                "path": ".kumo/approvals.json",
+                "content": "{}",
+                "allow_protected_write": true,
+            }),
+        )
+        .await;
+    assert!(err && out.contains("denied"), "denied flagged write: {out}");
+    assert_eq!(
+        h.prompts().len(),
+        1,
+        "the grant must not short-circuit a protected-write prompt"
+    );
+    assert!(
+        h.prompts()[0].contains("allow_protected_write"),
+        "the card names the flag: {:?}",
+        h.prompts()[0]
+    );
+    assert!(!target.exists(), "a denied protected write never executes");
+}

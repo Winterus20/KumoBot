@@ -920,36 +920,79 @@ impl AgentLoop {
         summary: String,
         args: serde_json::Value,
     ) -> AgentResult<Result<(), String>> {
+        self.require_tool_approval_core(ctx, tool_name, kind, summary, args, false)
+            .await
+    }
+
+    /// Same gate, but no stored `allow always` grant may short-circuit it: the
+    /// prompt is raised every time.
+    ///
+    /// Used when the model's own arguments carry a gate-override flag
+    /// (`allow_test_weakening` / `allow_protected_write` on `fs_edit` and
+    /// `fs_write`). A durable grant for a path is a permission to write that
+    /// file; it is never a permission to switch off the test-weakening gate or
+    /// the operator-managed `.kumo/` protection. Without this variant the
+    /// model could set the flag itself and, on a path it already holds a grant
+    /// for, weaken tests or write into `.kumo/` with no human in the loop.
+    ///
+    /// The identity still travels to the gate, so a human "allow always" click
+    /// on a flagged prompt records the path grant for the ordinary,
+    /// flag-free calls that follow.
+    pub(crate) async fn require_tool_approval_without_grant(
+        &self,
+        ctx: &TurnContext,
+        tool_name: &str,
+        kind: ApprovalKind,
+        summary: String,
+        args: serde_json::Value,
+    ) -> AgentResult<Result<(), String>> {
+        self.require_tool_approval_core(ctx, tool_name, kind, summary, args, true)
+            .await
+    }
+
+    /// `force_prompt` skips the durable-grant lookup entirely; every other
+    /// step (identity derivation, prompt, wait, denial text) is shared.
+    async fn require_tool_approval_core(
+        &self,
+        ctx: &TurnContext,
+        tool_name: &str,
+        kind: ApprovalKind,
+        summary: String,
+        args: serde_json::Value,
+        force_prompt: bool,
+    ) -> AgentResult<Result<(), String>> {
         let identity = ToolPolicyIdentity::from_gated_args_in_workspace(
             tool_name,
             kind,
             Some(self.inner.workspace_root.as_path()),
             &args,
         );
-        match &identity {
-            Some(id) => {
-                if self
-                    .tool_policy_allows(ctx, id.tool_name(), id.candidate())
-                    .await
+        if !force_prompt {
+            match &identity {
+                Some(id) => {
+                    if self
+                        .tool_policy_allows(ctx, id.tool_name(), id.candidate())
+                        .await
+                    {
+                        return Ok(Ok(()));
+                    }
+                }
+                // Shell and file identities are fail-closed: when the gate
+                // cannot build one (blank/escaping argument, NUL byte), no
+                // durable grant may apply. Kinds without a kind-native
+                // identity (model switches, plugin permissions) still consult
+                // manually managed policies by the historical candidate.
+                None if !matches!(
+                    kind,
+                    ApprovalKind::ShellExec | ApprovalKind::FsWrite | ApprovalKind::ComputerAction
+                ) && self
+                    .tool_policy_allows(ctx, tool_name, policy_candidate(&args))
+                    .await =>
                 {
                     return Ok(Ok(()));
                 }
+                None => {}
             }
-            // Shell and file identities are fail-closed: when the gate cannot
-            // build one (blank/escaping argument, NUL byte), no durable grant
-            // may apply. Kinds without a kind-native identity (model
-            // switches, plugin permissions) still consult manually managed
-            // policies by the historical candidate.
-            None if !matches!(
-                kind,
-                ApprovalKind::ShellExec | ApprovalKind::FsWrite | ApprovalKind::ComputerAction
-            ) && self
-                .tool_policy_allows(ctx, tool_name, policy_candidate(&args))
-                .await =>
-            {
-                return Ok(Ok(()));
-            }
-            None => {}
         }
         self.await_tool_approval(ctx, kind, summary, args, identity.as_ref())
             .await

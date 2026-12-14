@@ -132,12 +132,12 @@ impl AgentLoop {
                     .and_then(|v| v.as_str())
                     .unwrap_or("<unknown>");
                 match self
-                    .require_tool_approval(
+                    .require_file_write_approval(
                         ctx,
                         "fs_write",
-                        ApprovalKind::FsWrite,
-                        format!("Write file '{path_preview}'"),
-                        effective_args.clone(),
+                        "Write file",
+                        path_preview,
+                        &effective_args,
                     )
                     .await?
                 {
@@ -159,12 +159,12 @@ impl AgentLoop {
                     .and_then(|v| v.as_str())
                     .unwrap_or("<unknown>");
                 match self
-                    .require_tool_approval(
+                    .require_file_write_approval(
                         ctx,
                         "fs_edit",
-                        ApprovalKind::FsWrite,
-                        format!("Edit file '{path_preview}'"),
-                        effective_args.clone(),
+                        "Edit file",
+                        path_preview,
+                        &effective_args,
                     )
                     .await?
                 {
@@ -648,6 +648,64 @@ impl AgentLoop {
             images: tool_images,
         })
     }
+
+    /// Approval gate for `fs_edit`/`fs_write`.
+    ///
+    /// The model sets `allow_test_weakening`/`allow_protected_write` itself, and
+    /// both flags switch off a guard the human owns: the test-weakening gate and
+    /// the operator-managed `.kumo/` write protection. A durable "allow always"
+    /// grant for a path is a permission to write that file, not a permission to
+    /// turn those guards off, so a flagged call goes through
+    /// [`Self::require_tool_approval_without_grant`] and every flagged call
+    /// reaches the human. The flag is named in the summary, so the card shows
+    /// the override the human is actually approving rather than a plain write.
+    ///
+    /// A flag-free call keeps the historical behaviour exactly: a stored grant
+    /// skips the prompt.
+    async fn require_file_write_approval(
+        &self,
+        ctx: &TurnContext,
+        tool_name: &str,
+        verb: &str,
+        path: &str,
+        args: &serde_json::Value,
+    ) -> AgentResult<Result<(), String>> {
+        let overrides = write_gate_overrides(args);
+        let summary = if overrides.is_empty() {
+            format!("{verb} '{path}'")
+        } else {
+            format!(
+                "{verb} '{path}' — the model is asking to override: {}",
+                overrides.join(", ")
+            )
+        };
+        if overrides.is_empty() {
+            self.require_tool_approval(ctx, tool_name, ApprovalKind::FsWrite, summary, args.clone())
+                .await
+        } else {
+            self.require_tool_approval_without_grant(
+                ctx,
+                tool_name,
+                ApprovalKind::FsWrite,
+                summary,
+                args.clone(),
+            )
+            .await
+        }
+    }
+}
+
+/// Gate-override flags set on a file-write call, spelled exactly as the tool
+/// schemas spell them so the approval card matches what the model sent.
+///
+/// Only an explicit JSON `true` counts: schema validation runs before dispatch
+/// and rejects any other type, and this check is fail-closed on its own —
+/// absent, `null` or non-boolean values override nothing.
+fn write_gate_overrides(args: &serde_json::Value) -> Vec<&'static str> {
+    ["allow_test_weakening", "allow_protected_write"]
+        .into_iter()
+        .filter(|flag: &&str| args.get(*flag).and_then(|v| v.as_bool()) == Some(true))
+        .collect()
 }
 
 /// m3 (plugin impersonation): `Some(rejection)` when a **plugin** tool claims
