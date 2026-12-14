@@ -52,7 +52,9 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. **Oturum başında tam m
 
 <!-- BEGIN GENERATED:research -->
 - [research/README.md](research/README.md) — araştırma standardı ve kök docs/ köprüsü; tam harita ve docs listesi orada.
-Toplam 97 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+Toplam 99 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+- [Computer use'a decision model (eylem kararı veren küçük/hızlı model veya karar …](research/2026-12-14-computer-use-decision-model-dis.md)
+- [Computer-Use Maliyet Haritası (2026-12-14, kod kanıtlı)](research/2026-12-14-computer-use-decision-model-repo.md)
 - [Ayarlar Paneli — Sağlayıcı Gömme + Panel Cilasası Planı (ONAYLANDI)](research/2026-12-14-ayarlar-paneli-plan.md)
 - [Ayarlar Paneli + Sağlayıcılar Ekranı - Mevcut Durum Haritası](research/2026-12-14-ayarlar-paneli-mevcut-durum.md)
 - [Ayarlar Paneli — En İyi Pratikler (Birincil Kaynak Araştırması)](research/2026-12-14-ayarlar-paneli-en-iyi-pratikler.md)
@@ -61,8 +63,6 @@ Toplam 97 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 - [MCP klon süreçleri: tembel başlatma + boşta uyutma (idle eviction) - test kalıp…](research/2026-12-14-mcp-klon-test-ve-ornekler.md)
 - [MCP Klon Yaşam Döngüsü Haritası — tembel başlatma + boşta uyutma araştırması](research/2026-12-14-mcp-klon-yasam-dongusu.md)
 - [Computer Use Master Planı](research/2026-12-12-computer-use-master-plan.md)
-- [Harness Entegrasyon Planı](research/2026-12-13-harness-entegrasyon-plani.md)
-- [Harness Entegrasyon Araştırması](research/2026-12-13-harness-entegrasyon-arastirmasi.md)
 <!-- END GENERATED:research -->
 
 ---
@@ -70,7 +70,8 @@ Toplam 97 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 216 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 217 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-14** — [2026-12-14 — Computer Use: decision model araştırması (kod değişikliği yok)](log/2026-12-14-computer-use-decision-model-arastirmasi.md)
 - **2026-12-14** — [Kilo CLI güncelleme düzeltmesi (2026-12-14)](log/2026-12-14-kilo-cli-guncelleme-duzeltme.md)
 - **2026-12-14** — [2026-12-14 — Konuşma temizleme: harici (ACP) oturumu da sıfırlanıyor](log/2026-12-14-konusma-silme-acp-oturum.md)
 - **2026-12-14** — [2026-12-14 — Ayarlar > Sağlayıcılar Gömme (sağ bölmede açılış)](log/2026-12-14-ayarlar-saglayici-gomme.md)
@@ -85,7 +86,6 @@ Toplam 216 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-13** — [2026-12-13 — Overlay görünmezliği + DPI tıklama düzeltmesi (canlı doğrulamalı)](log/2026-12-13-overlay-gorunmezlik-dpi-duzeltme.md)
 - **2026-12-13** — [Kapı ajanı: ağır doğrulama ana ajanın çağırdığı ayrı ajan; ana ajan büyük görevde yalnız …](log/2026-12-13-kapi-ajani-ve-ana-ajan-orkestrasyon.md)
 - **2026-12-13** — [2026-12-13 — Harness Entegrasyonu Uygulaması (7 paket, paralel)](log/2026-12-13-harness-entegrasyon-uygulamasi.md)
-- **2026-12-13** — [2026-12-13 — Harness Entegrasyon Araştırması (angelX / Nomos / Andorra Code)](log/2026-12-13-harness-entegrasyon-arastirmasi.md)
 <!-- END GENERATED:log -->
 
 ---
