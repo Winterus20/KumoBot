@@ -248,6 +248,10 @@ pub(super) fn palette_shortcut(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> 
         s.palette_open = false;
         return true;
     }
+    if matches!(ev.key, Key::Escape) && s.bot_edit.gorunum_open {
+        s.bot_edit.gorunum_open = false;
+        return true;
+    }
     false
 }
 
@@ -318,6 +322,26 @@ mod tests {
         s.palette_open = true;
         assert!(esc(&mut s));
         assert!(!s.palette_open, "the palette took the Esc");
+
+        // Avatar appearance popover open (palette closed): Esc closes
+        // it — the avatar press that opened it never moves focus inside
+        // the card, so the card's own key preview cannot own this.
+        let mut s = live_session();
+        s.bot_edit.gorunum_open = true;
+        assert!(esc(&mut s));
+        assert!(!s.bot_edit.gorunum_open, "the appearance popover took the Esc");
+
+        // Palette and popover both open: the palette (above) wins and
+        // the popover survives for the next Esc.
+        let mut s = live_session();
+        s.palette_open = true;
+        s.bot_edit.gorunum_open = true;
+        assert!(esc(&mut s));
+        assert!(!s.palette_open, "the palette took the Esc first");
+        assert!(
+            s.bot_edit.gorunum_open,
+            "the popover survives while the palette took the Esc"
+        );
     }
 
     /// The window no longer owns a Durdur shortcut: stopping a computer

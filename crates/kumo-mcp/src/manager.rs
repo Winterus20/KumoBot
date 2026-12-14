@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use kumo_proto::{
@@ -29,6 +29,8 @@ use super::computer_middleware::{
     synthetic_wait_for_window_mcp_info, ComputerMiddlewareState, RawDriverInvoker,
 };
 use super::{McpError, McpResult};
+
+mod idle;
 
 /// Optional holder-check callback wired by `kumod` (`(bot_id, tool_name) -> Option<refusal>`)
 /// so native `batch_actions` / `scroll` repeat loops abort immediately on user takeover.
@@ -74,6 +76,10 @@ struct ManagedServer {
     scope: Option<McpServerScope>,
     tools: Vec<McpToolInfo>,
     error_message: Option<String>,
+    // Idle eviction only drops the process/scope; the record and its tools
+    // stay so the first real call can wake the same server in place.
+    dormant: bool,
+    last_used_at: Option<Instant>,
 }
 
 impl ManagedServer {
@@ -81,7 +87,13 @@ impl ManagedServer {
         McpServerSummary {
             id: self.config.id.clone(),
             name: self.config.name.clone(),
-            status: self.status,
+            // Dormant is manager-internal: outwardly it reads as a plain
+            // disconnected server with its tools still advertised.
+            status: if self.dormant {
+                McpServerStatus::Disconnected
+            } else {
+                self.status
+            },
             tools: self.tools.clone(),
             error_message: self.error_message.clone(),
         }
@@ -133,6 +145,17 @@ pub struct McpManager {
         Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<ComputerMiddlewareState>>>>>,
     computer_holder_guard: Arc<std::sync::RwLock<Option<ComputerHolderGuard>>>,
     computer_caption_sink: Arc<std::sync::RwLock<Option<ComputerCaptionSink>>>,
+    // Idle-clone lifecycle state (see `manager/idle.rs`): a setter override
+    // for the eviction timeout, one spawn lock per server id, the lazily
+    // started reaper handle aborted by `shutdown_all`, a counter of calls
+    // currently dispatched to each evictable clone, and a permanent closed
+    // flag set by `shutdown_all` so a late wake/registration cannot revive
+    // the reaper.
+    clone_idle_timeout_override: Arc<std::sync::RwLock<Option<Duration>>>,
+    clone_spawn_locks: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    clone_idle_reaper: Arc<std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    clone_in_flight_counters: Arc<std::sync::Mutex<HashMap<String, usize>>>,
+    clone_idle_closed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl std::fmt::Debug for McpManager {
@@ -161,6 +184,11 @@ impl McpManager {
             computer_middleware: Arc::new(std::sync::Mutex::new(HashMap::new())),
             computer_holder_guard: Arc::new(std::sync::RwLock::new(None)),
             computer_caption_sink: Arc::new(std::sync::RwLock::new(None)),
+            clone_idle_timeout_override: Arc::new(std::sync::RwLock::new(None)),
+            clone_spawn_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            clone_idle_reaper: Arc::new(std::sync::Mutex::new(None)),
+            clone_in_flight_counters: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            clone_idle_closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -202,6 +230,42 @@ impl McpManager {
         )
     }
 
+    /// Connect timeout for one server: `computer-` drivers get the long
+    /// ceiling unless a shorter explicit timeout was configured.
+    fn connect_timeout_for(&self, server_id: &str) -> Duration {
+        if server_id.starts_with("computer-")
+            && self.request_timeout >= DEFAULT_REQUEST_TIMEOUT
+        {
+            self.request_timeout.max(COMPUTER_REQUEST_TIMEOUT)
+        } else {
+            self.request_timeout
+        }
+    }
+
+    /// Shared connect + `tools/list` used by registration and by idle wake,
+    /// so a woken clone is spawned exactly like a freshly registered one.
+    async fn connect_and_list(
+        &self,
+        config: &McpServerConfig,
+        connect_timeout: Duration,
+    ) -> McpResult<(McpClient, Vec<McpToolInfo>)> {
+        let client = match McpClient::connect(config, connect_timeout).await {
+            Ok(client) => client,
+            Err(err) => {
+                warn!(server_id = %config.id, error = %err, "MCP server connect failed");
+                return Err(err);
+            }
+        };
+        match client.list_tools().await {
+            Ok(tools) => Ok((client, tools)),
+            Err(err) => {
+                client.kill_sync();
+                warn!(server_id = %config.id, error = %err, "MCP tools/list failed");
+                Err(err)
+            }
+        }
+    }
+
     /// Register or update an MCP server configuration and connect if `enabled == true`.
     ///
     /// Connection or handshake failures never crash the caller: the server is recorded with
@@ -209,6 +273,19 @@ impl McpManager {
     pub async fn add_or_update_server(&self, config: McpServerConfig) -> McpServerSummary {
         let server_id = config.id.clone();
         self.clear_computer_middleware(&server_id);
+
+        // Serialize spawns per evictable clone so registration cannot race
+        // an idle wake (or a second registration) for the same process.
+        let evictable = idle::clone_is_evictable(&server_id, &config);
+        let spawn_lock = if evictable {
+            Some(self.spawn_lock_for(&server_id))
+        } else {
+            None
+        };
+        let _spawn_guard = match &spawn_lock {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
 
         // Mark `Starting` and drop any previous `McpServerScope` cleanly before spawning.
         {
@@ -225,6 +302,8 @@ impl McpManager {
                     scope: None,
                     tools: Vec::new(),
                     error_message: None,
+                    dormant: false,
+                    last_used_at: None,
                 },
             );
             reg.rebuild_tool_index();
@@ -239,45 +318,56 @@ impl McpManager {
                 .expect("server just inserted");
         }
 
-        let connect_timeout = if server_id.starts_with("computer-")
-            && self.request_timeout >= DEFAULT_REQUEST_TIMEOUT
-        {
-            self.request_timeout.max(COMPUTER_REQUEST_TIMEOUT)
-        } else {
-            self.request_timeout
-        };
-
-        match McpClient::connect(&config, connect_timeout).await {
-            Ok(client) => match client.list_tools().await {
-                Ok(tools) => {
-                    info!(
-                        server_id = %server_id,
-                        tool_count = tools.len(),
-                        "connected MCP stdio server"
-                    );
+        let connect_timeout = self.connect_timeout_for(&server_id);
+        match self.connect_and_list(&config, connect_timeout).await {
+            Ok((client, tools)) => {
+                info!(
+                    server_id = %server_id,
+                    tool_count = tools.len(),
+                    "connected MCP stdio server"
+                );
+                let mut client = Some(client);
+                let mut tools = Some(tools);
+                let summary = {
                     let mut reg = self.inner.write().await;
-                    if let Some(entry) = reg.servers.get_mut(&server_id) {
-                        entry.status = McpServerStatus::Connected;
-                        entry.scope = Some(McpServerScope::new(client));
-                        entry.tools = tools;
-                        entry.error_message = None;
+                    // A manager closed by `shutdown_all` must not gain a
+                    // live clone scope from a late-finishing registration:
+                    // no reaper would ever evict it. Checked under the
+                    // install lock, so shutdown either wins first (flag
+                    // set, client dropped below) or reaps this scope.
+                    let closed = evictable
+                        && self
+                            .clone_idle_closed
+                            .load(std::sync::atomic::Ordering::SeqCst);
+                    if !closed {
+                        if let Some(entry) = reg.servers.get_mut(&server_id) {
+                            entry.status = McpServerStatus::Connected;
+                            entry.scope = Some(McpServerScope::new(
+                                client.take().expect("client not yet installed"),
+                            ));
+                            entry.tools = tools.take().expect("tools not yet installed");
+                            entry.error_message = None;
+                            entry.dormant = false;
+                            entry.last_used_at = Some(Instant::now());
+                        }
                     }
                     reg.rebuild_tool_index();
                     reg.servers
                         .get(&server_id)
                         .map(ManagedServer::summary)
                         .expect("server exists")
-                }
-                Err(err) => {
+                };
+                // Closed case: kill the just-connected client and leave
+                // the record dry (Starting, no scope) instead of Error.
+                if let Some(client) = client.take() {
                     client.kill_sync();
-                    warn!(server_id = %server_id, error = %err, "MCP tools/list failed");
-                    self.mark_server_error(&server_id, err.to_string()).await
                 }
-            },
-            Err(err) => {
-                warn!(server_id = %server_id, error = %err, "MCP server connect failed");
-                self.mark_server_error(&server_id, err.to_string()).await
+                if evictable {
+                    self.ensure_clone_idle_reaper_started();
+                }
+                summary
             }
+            Err(err) => self.mark_server_error(&server_id, err.to_string()).await,
         }
     }
 
@@ -288,6 +378,8 @@ impl McpManager {
             entry.scope = None;
             entry.tools.clear();
             entry.error_message = Some(message);
+            entry.dormant = false;
+            entry.last_used_at = None;
         }
         reg.rebuild_tool_index();
         reg.servers
@@ -305,6 +397,7 @@ impl McpManager {
     /// Remove an MCP server and drop its `McpServerScope` (killing its OS process).
     pub async fn remove_server(&self, server_id: &str) -> bool {
         self.clear_computer_middleware(server_id);
+        self.forget_clone_spawn_lock(server_id);
         let mut reg = self.inner.write().await;
         let removed = reg.servers.remove(server_id);
         reg.rebuild_tool_index();
@@ -324,7 +417,9 @@ impl McpManager {
         let mut changed = false;
 
         for server in reg.servers.values_mut() {
-            if server.status == McpServerStatus::Connected {
+            // A dormant clone has no scope by design: it must not be
+            // demoted to Error or lose its tools here.
+            if server.status == McpServerStatus::Connected && !server.dormant {
                 let alive = server
                     .scope
                     .as_ref()
@@ -500,7 +595,13 @@ impl McpManager {
     async fn resolve_tool_client(
         &self,
         tool_fqn: &str,
-    ) -> McpResult<(String, String, McpClient, Option<String>)> {
+    ) -> McpResult<(
+        String,
+        String,
+        McpClient,
+        Option<String>,
+        Option<idle::CloneInFlightGuard>,
+    )> {
         let reg = self.inner.read().await;
         let (server_id, raw_name) = reg
             .tool_index
@@ -520,6 +621,15 @@ impl McpManager {
             });
         }
 
+        // Dormant records are internally Connected but have no process:
+        // report them disconnected instead of leaking that fiction here.
+        if server.dormant {
+            return Err(McpError::ServerUnavailable {
+                server_id,
+                status: McpServerStatus::Disconnected,
+            });
+        }
+
         let client = server
             .scope
             .as_ref()
@@ -528,9 +638,16 @@ impl McpManager {
                 server_id: server_id.clone(),
                 status: server.status,
             })?;
+        // Track the call before the read lock drops, so eviction can never
+        // reclaim the process between taking this client and dispatch.
+        let in_flight_guard = if idle::clone_is_evictable(&server_id, &server.config) {
+            Some(self.begin_clone_call(&server_id))
+        } else {
+            None
+        };
         let bot_id = bot_id_from_driver_config(&server.config);
 
-        Ok((server_id, raw_name, client, bot_id))
+        Ok((server_id, raw_name, client, bot_id, in_flight_guard))
     }
 
     /// Last-line computer-surface gate, applied before anything is sent to
@@ -618,26 +735,42 @@ impl McpManager {
     ) -> McpResult<crate::client::McpCallOutput> {
         let fqn = format_mcp_tool_name(server_id, tool_name);
         Self::computer_surface_gate(server_id, tool_name, &fqn)?;
-        let client = {
+        let (client, _in_flight_guard) = {
             let reg = self.inner.read().await;
             let server = reg
                 .servers
                 .get(server_id)
                 .ok_or_else(|| McpError::ServerNotFound(server_id.to_string()))?;
+            // Passive preview polls must not wake (or stamp) a dormant
+            // clone; unavailable is the existing no-frame path upstream.
+            if server.dormant {
+                return Err(McpError::ServerUnavailable {
+                    server_id: server_id.to_string(),
+                    status: McpServerStatus::Disconnected,
+                });
+            }
             if server.status != McpServerStatus::Connected {
                 return Err(McpError::ServerUnavailable {
                     server_id: server_id.to_string(),
                     status: server.status,
                 });
             }
-            server
+            let client = server
                 .scope
                 .as_ref()
                 .map(|s| s.client().clone())
                 .ok_or_else(|| McpError::ServerUnavailable {
                     server_id: server_id.to_string(),
                     status: server.status,
-                })?
+                })?;
+            // Guard only on the live path and still under the read lock,
+            // so eviction cannot reclaim the process mid-capture.
+            let guard = if idle::clone_is_evictable(server_id, &server.config) {
+                Some(self.begin_clone_call(server_id))
+            } else {
+                None
+            };
+            (client, guard)
         };
         match client.call_tool(tool_name, args).await {
             Ok(output) => Ok(output),
@@ -710,26 +843,41 @@ impl McpManager {
                 message,
             });
         }
-        let client = {
+        let (client, _in_flight_guard) = {
             let reg = self.inner.read().await;
             let server = reg
                 .servers
                 .get(server_id)
                 .ok_or_else(|| McpError::ServerNotFound(server_id.to_string()))?;
+            // Internal probes neither wake nor stamp a dormant clone.
+            if server.dormant {
+                return Err(McpError::ServerUnavailable {
+                    server_id: server_id.to_string(),
+                    status: McpServerStatus::Disconnected,
+                });
+            }
             if server.status != McpServerStatus::Connected {
                 return Err(McpError::ServerUnavailable {
                     server_id: server_id.to_string(),
                     status: server.status,
                 });
             }
-            server
+            let client = server
                 .scope
                 .as_ref()
                 .map(|s| s.client().clone())
                 .ok_or_else(|| McpError::ServerUnavailable {
                     server_id: server_id.to_string(),
                     status: server.status,
-                })?
+                })?;
+            // Guard only on the live path and still under the read lock,
+            // so eviction cannot reclaim the process mid-probe.
+            let guard = if idle::clone_is_evictable(server_id, &server.config) {
+                Some(self.begin_clone_call(server_id))
+            } else {
+                None
+            };
+            (client, guard)
         };
         match client.call_tool(tool_name, args).await {
             Ok(output) => Ok(output),
@@ -767,7 +915,10 @@ impl McpManager {
         tool_fqn: &str,
         args: Value,
     ) -> McpResult<(String, String, crate::client::McpCallOutput)> {
-        let (server_id, raw_name, client, bot_id) = self.resolve_tool_client(tool_fqn).await?;
+        // Real model calls wake a dormant clone; frame/probe paths do not.
+        self.wake_if_dormant_for_tool(tool_fqn).await?;
+        let (server_id, raw_name, client, bot_id, _in_flight_guard) =
+            self.resolve_tool_client(tool_fqn).await?;
         Self::computer_surface_gate(&server_id, &raw_name, tool_fqn)?;
 
         if server_id.starts_with("computer-") {
@@ -796,6 +947,9 @@ impl McpManager {
                         .get("isError")
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
+                    if _in_flight_guard.is_some() {
+                        self.stamp_server_used(&server_id).await;
+                    }
                     return Ok((
                         server_id,
                         raw_name,
@@ -830,7 +984,12 @@ impl McpManager {
         }
 
         match client.call_tool(&raw_name, args).await {
-            Ok(output) => Ok((server_id, raw_name, output)),
+            Ok(output) => {
+                if _in_flight_guard.is_some() {
+                    self.stamp_server_used(&server_id).await;
+                }
+                Ok((server_id, raw_name, output))
+            }
             Err(
                 err @ (McpError::ProcessExited { .. } | McpError::Timeout { .. } | McpError::Io(_)),
             ) => {
@@ -872,6 +1031,7 @@ impl McpManager {
 
     /// Gracefully shut down all running MCP child processes.
     pub async fn shutdown_all(&self) {
+        self.stop_clone_idle_reaper();
         let scopes: Vec<McpServerScope> = {
             let mut reg = self.inner.write().await;
             let mut out = Vec::new();
@@ -885,6 +1045,8 @@ impl McpManager {
                     server.status = McpServerStatus::Disconnected;
                 }
                 server.tools.clear();
+                server.dormant = false;
+                server.last_used_at = None;
             }
             reg.rebuild_tool_index();
             out

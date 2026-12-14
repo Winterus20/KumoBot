@@ -130,6 +130,8 @@ Ctrl+K her yerden paleti açar. Palet, pencere üst ortasında, en fazla 560px g
 
 ### 3.9 Sağ panel yuvası
 
+> Tarihsel not (2026-12-14): Bu bölüm ilk niyeti kaydeder; güncel yapı için `DESIGN.md` §6 ve kod esastır.
+
 Panel kalıcı bir üçüncü kolon değildir; işe özel açılan bir yuvadır. Faz 1'de yalnız İş sekmesinin içeriği tanımlanır, Dosyalar ve Tarayıcı sekmeleri kabuk ve sekme listesi olarak durur; içerikleri sonraki dilimlere aittir.
 
 - İş sekmesi: aktivite satırları (saat, fiil, hedef, durum ikonu) ve canlı terminal önizlemesi. Terminal bloğu inset mono yüzeydedir ve son çıktıyı gösterir; panel kapalıyken iş sürer, panel açılınca güncel durum görünür.

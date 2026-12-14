@@ -292,6 +292,7 @@ pub struct AppState {
     pub header_prefs_server_loaded: bool,
     pub right_panel_open: bool,
     pub right_panel_tab: usize,
+    pub panel_activity_expanded: bool,
     /// Side-slot width of the chat right panel (pt), as the user left it with
     /// the panel's left-edge grip (`chat::right_panel`). Kept unclamped here:
     /// `chat::panel_width` clamps it to the drag limits and to the room the

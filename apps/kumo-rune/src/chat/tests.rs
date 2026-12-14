@@ -154,11 +154,185 @@ fn panel_header_identity_gear_and_close() {
 }
 
 #[test]
+fn avatar_opens_the_appearance_popover_and_close_paths_dismiss_it() {
+    let mut rt = runtime();
+    rt.update(|s: &mut AppState, _tx| s.load_demo());
+    tick(&mut rt);
+    open_panel(&mut rt);
+    assert!(!live(&rt, "right-panel-avatar-menu"), "menu starts closed");
+    // The identity avatar is a button: pressing it opens the appearance
+    // popover (the editor body that used to be a Bot form section).
+    let avatar = centre(&find(&rt, "right-panel-avatar"));
+    click(&mut rt, avatar);
+    for _ in 0..30 {
+        tick(&mut rt);
+    }
+    find(&rt, "right-panel-avatar-menu");
+    assert!(rt.state.bot_edit.gorunum_open, "avatar press opens the menu");
+    // Close button dismisses it.
+    let close = centre(&find(&rt, "right-panel-avatar-close"));
+    click(&mut rt, close);
+    for _ in 0..40 {
+        tick(&mut rt);
+    }
+    assert!(!rt.state.bot_edit.gorunum_open, "close button closes the menu");
+    assert!(!live(&rt, "right-panel-avatar-menu"));
+    // Reopen, then a scrim tap (panel corner, outside the card) dismisses.
+    let avatar = centre(&find(&rt, "right-panel-avatar"));
+    click(&mut rt, avatar);
+    for _ in 0..30 {
+        tick(&mut rt);
+    }
+    assert!(live(&rt, "right-panel-avatar-menu"), "menu reopened");
+    let panel = panel_rect(&rt);
+    click(&mut rt, (panel[0] + panel[2] - 4.0, panel[1] + 4.0));
+    for _ in 0..40 {
+        tick(&mut rt);
+    }
+    assert!(!rt.state.bot_edit.gorunum_open, "scrim tap closes the menu");
+    assert!(!live(&rt, "right-panel-avatar-menu"));
+}
+
+#[test]
+fn escape_inside_the_popover_card_closes_it() {
+    let mut rt = runtime();
+    rt.update(|s: &mut AppState, _tx| s.load_demo());
+    tick(&mut rt);
+    open_panel(&mut rt);
+    let avatar = centre(&find(&rt, "right-panel-avatar"));
+    click(&mut rt, avatar);
+    for _ in 0..30 {
+        tick(&mut rt);
+    }
+    find(&rt, "right-panel-avatar-menu");
+    // Move focus inside the card, the way tabbing into its controls
+    // lands: the card's key preview owns Escape from there. (Focus
+    // resting on the avatar button is the root shortcut's case, pinned
+    // in lib/root_view's Esc tests — this harness mounts no root view,
+    // so the root branch cannot receive the key here.)
+    rt.update(|_s: &mut AppState, tx: &mut rune::Tx| {
+        tx.focus("right-panel-avatar-close", false);
+    });
+    tick(&mut rt);
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::default(),
+    });
+    tick(&mut rt);
+    assert!(
+        !rt.state.bot_edit.gorunum_open,
+        "Escape inside the card closes the popover"
+    );
+}
+
+#[test]
+fn bot_switch_resets_the_activity_expansion_and_closes_the_popover() {
+    let mut rt = runtime();
+    rt.update(|s: &mut AppState, _tx| {
+        s.load_demo();
+        s.panel_activity_expanded = true;
+        s.bot_edit.gorunum_open = true;
+    });
+    tick(&mut rt);
+    open_panel(&mut rt);
+    find(&rt, "right-panel-avatar-menu");
+    // Switching bots is select_bot's work (the rail, drawer and palette
+    // digit all land there): the outgoing bot's expanded feed and open
+    // appearance popover must not ride along to the incoming bot.
+    rt.update(|s: &mut AppState, _tx| s.select_bot("bot-2"));
+    for _ in 0..10 {
+        tick(&mut rt);
+    }
+    assert!(
+        !rt.state.panel_activity_expanded,
+        "the expansion belongs to the outgoing bot"
+    );
+    assert!(
+        !rt.state.bot_edit.gorunum_open,
+        "the popover closes on a bot switch"
+    );
+    assert!(!live(&rt, "right-panel-avatar-menu"));
+}
+
+/// Live İş activity rows (the panel keys them by their chronological
+/// index, so the count does not depend on scroll position).
+fn live_activity_rows(rt: &Runtime<AppState>) -> usize {
+    rt.elements()
+        .iter()
+        .filter(|e| {
+            !e.exiting
+                && e.key
+                    .as_deref()
+                    .is_some_and(|k| k.starts_with("panel-activity-row-"))
+        })
+        .count()
+}
+
+#[test]
+fn activity_defaults_to_the_last_six_rows_and_the_toggle_expands() {
+    let mut rt = runtime();
+    rt.update(|s: &mut AppState, _tx| {
+        s.load_demo();
+        s.messages.clear();
+        for i in 0..8 {
+            let tool = ToolLine {
+                name: format!("tool{i}"),
+                target: format!("hedef{i}"),
+                output: String::new(),
+                is_error: false,
+                done: true,
+            };
+            s.messages
+                .push(segment_msg(&format!("act{i}"), vec![], vec![tool], "mesaj"));
+        }
+        s.rebuild_timeline();
+    });
+    tick(&mut rt);
+    open_panel(&mut rt);
+    let work_tab = centre(&find(&rt, "rptab-1"));
+    click(&mut rt, work_tab);
+    for _ in 0..10 {
+        tick(&mut rt);
+    }
+    assert_eq!(
+        live_activity_rows(&rt),
+        6,
+        "only the last six activity rows mount by default"
+    );
+    find(&rt, "panel-activity-row-7");
+    assert!(
+        !live(&rt, "panel-activity-row-0"),
+        "the oldest rows stay folded behind the toggle"
+    );
+    assert!(live_text(&rt, "Tümünü göster (8)"));
+    // The toggle expands to the whole feed…
+    let toggle = centre(&find(&rt, "panel-activity-toggle"));
+    click(&mut rt, toggle);
+    for _ in 0..10 {
+        tick(&mut rt);
+    }
+    assert!(rt.state.panel_activity_expanded, "toggle expands the feed");
+    assert_eq!(live_activity_rows(&rt), 8, "the full feed mounts expanded");
+    assert!(live_text(&rt, "Daha az göster"));
+    // …and folds back to the last six.
+    let toggle = centre(&find(&rt, "panel-activity-toggle"));
+    click(&mut rt, toggle);
+    for _ in 0..10 {
+        tick(&mut rt);
+    }
+    assert!(!rt.state.panel_activity_expanded, "toggle folds the feed back");
+    assert_eq!(live_activity_rows(&rt), 6);
+}
+
+#[test]
 fn try_asking_prompt_fills_the_composer() {
     let mut rt = runtime();
-    // The selected bot runs in Browser mode: the computer card reads its
-    // real settings (Mod, permission level, browser profile) under the
-    // connection rows.
+    // The selected bot runs in Browser mode with a real profile: the
+    // İş computer section must NOT echo those settings back as rows —
+    // Mod / İzin seviyesi / Profil stay editable in the Bot tab (their
+    // summary rides on that expander's header). Only live nodes count:
+    // the Bot tab is unmounting on the way to İş, and its picker labels
+    // linger as exiting nodes until their exit spring lands.
     rt.update(|s: &mut AppState, _tx| {
         s.load_demo();
         if let Some(b) = s.bots.iter_mut().find(|b| b.id == "bot-1") {
@@ -171,17 +345,15 @@ fn try_asking_prompt_fills_the_composer() {
     open_panel(&mut rt);
     let work_tab = centre(&find(&rt, "rptab-1"));
     click(&mut rt, work_tab);
-    for _ in 0..5 {
+    for _ in 0..40 {
         tick(&mut rt);
     }
     // Real sections mount above the activity feed.
     find(&rt, "panel-conversation");
     find(&rt, "panel-computer");
-    // The computer card's settings rows mirror the selected bot's profile.
-    // Only live nodes count: the Bot tab's own picker text is still fading
-    // out here and must not stand in for the card's rows. The expected
-    // strings come from the one dictionary, not typed here.
-    let expected = [
+    // No settings echo on the İş section: neither the labels nor their
+    // dictionary values draw there any more.
+    let echoed = [
         "Mod",
         computer_labels::mode_label(kumo_proto::ComputerMode::Browser),
         "İzin seviyesi",
@@ -189,28 +361,11 @@ fn try_asking_prompt_fills_the_composer() {
         "Profil",
         computer_labels::profile_label(kumo_proto::BrowserProfileKind::Real),
     ];
-    for expected in expected {
+    for echoed in echoed {
         assert!(
-            live_text(&rt, expected),
-            "computer card row rendered: {expected}"
+            !live_text(&rt, echoed),
+            "settings echo must not draw on İş: {echoed}"
         );
-    }
-    // Mode Off: Mod stays (reading Kapalı); the permission and profile
-    // rows leave with the mode. Exiting nodes linger in the element list
-    // while their exit spring runs (~0.34 s here), so the row asserts
-    // below count live nodes only; the settle loop still lets the tree
-    // reach its final shape.
-    rt.update(|s: &mut AppState, _tx| {
-        if let Some(b) = s.bots.iter_mut().find(|b| b.id == "bot-1") {
-            b.computer.mode = kumo_proto::ComputerMode::Off;
-        }
-    });
-    for _ in 0..40 {
-        tick(&mut rt);
-    }
-    assert!(live_text(&rt, "Kapalı"), "Mod row stays and reads Kapalı");
-    for gone in ["İzin seviyesi", "Profil"] {
-        assert!(!live_text(&rt, gone), "row leaves at mode Off: {gone}");
     }
     let prompt = centre(&find(&rt, "right-panel-prompt-0"));
     click(&mut rt, prompt);
@@ -522,9 +677,10 @@ fn missing_session_card_view(_s: &AppState, _cx: &mut Cx<AppState>) -> El {
 
 #[test]
 fn frame_height_follows_the_panel_width_and_the_capture_aspect() {
-    // Default 344 pt panel: 292 pt of picture width at 16:9.
+    // Default 344 pt panel: 316 pt of picture width at 16:9 (panel
+    // padding only — the section is flat now, no card padding).
     let h = computer_card::frame_height_for_panel(344.0, 960, 540);
-    assert!((h - 164.25).abs() < 0.01, "16:9 at panel width: {h}");
+    assert!((h - 177.75).abs() < 0.01, "16:9 at panel width: {h}");
     // A portrait capture clamps instead of growing a giant box.
     assert_eq!(
         computer_card::frame_height_for_panel(344.0, 540, 960),
@@ -533,13 +689,13 @@ fn frame_height_follows_the_panel_width_and_the_capture_aspect() {
     );
     // A narrow drawer clamps at the floor.
     assert_eq!(
-        computer_card::frame_height_for_panel(200.0, 960, 540),
+        computer_card::frame_height_for_panel(150.0, 960, 540),
         96.0,
         "narrow panels keep a usable strip"
     );
     // Unknown dims fall back to 16:9.
     let h = computer_card::frame_height_for_panel(344.0, 0, 0);
-    assert!((h - 164.25).abs() < 0.01, "unknown dims read as 16:9: {h}");
+    assert!((h - 177.75).abs() < 0.01, "unknown dims read as 16:9: {h}");
 }
 
 #[test]
@@ -829,6 +985,8 @@ fn dragging_past_the_limits_stops_at_them() {
 
 /// Sections inside the panel were measured for the 344 pt panel; a
 /// widened one must hand the extra width to them, not leave it empty.
+/// The appearance editor is measured where it lives now: inside the
+/// avatar popover, whose pin width follows the widened panel.
 #[test]
 fn wide_panel_sections_fill_the_extra_width() {
     let mut rt = runtime();
@@ -842,9 +1000,19 @@ fn wide_panel_sections_fill_the_extra_width() {
     }
     let panel = panel_rect(&rt);
     assert!((panel[2] - PANEL_MAX_W).abs() < 0.5);
-    // Content width after the panel's 14 pt padding; the two body cards
-    // share their w_full row minus the 6 pt gap.
-    let expected_card = (PANEL_MAX_W - 28.0 - 6.0) / 2.0;
+    // The appearance editor lives in the avatar popover now (not a Bot
+    // form section): open it through the identity avatar button. Its
+    // content width is the panel minus the popover's 14 pt pins on both
+    // sides and the card's 10 pt padding on both sides.
+    let avatar = centre(&find(&rt, "right-panel-avatar"));
+    click(&mut rt, avatar);
+    // Let the popover's entry spring land before measuring rects.
+    for _ in 0..40 {
+        tick(&mut rt);
+    }
+    find(&rt, "right-panel-avatar-menu");
+    // The two body cards share their w_full row minus the 6 pt gap.
+    let expected_card = (PANEL_MAX_W - 28.0 - 20.0 - 6.0) / 2.0;
     let card = find(&rt, "appearance-body-Otomatik");
     assert!(
         (card.rect[2] - expected_card).abs() < 1.0,
@@ -853,7 +1021,7 @@ fn wide_panel_sections_fill_the_extra_width() {
     );
     // The mood column takes the room left of the fixed 132 pt preview
     // tile (the row's 20 pt gap included), and the pill stretches with it.
-    let expected_mood = PANEL_MAX_W - 28.0 - 132.0 - 20.0;
+    let expected_mood = PANEL_MAX_W - 28.0 - 20.0 - 132.0 - 20.0;
     let mood = find(&rt, "appearance-mood");
     assert!(
         (mood.rect[2] - expected_mood).abs() < 1.0,

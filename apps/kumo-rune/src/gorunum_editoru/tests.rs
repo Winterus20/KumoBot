@@ -160,3 +160,42 @@ fn gorunum_shuffle_pick_stays_in_whitelist() {
         ));
     }
 }
+
+fn render_section_view(s: &AppState, cx: &mut rune::Cx<AppState>) -> El {
+    let theme = UiTheme::new(s.theme_pref.is_dark(cx.system_dark()));
+    let kit = std::sync::Arc::new(theme.kit());
+    render_section(s, &kit, &theme)
+}
+
+/// The section is the avatar popover body now: it keeps every picker
+/// subsection but carries no outer "Görünüm" heading of its own — the
+/// popover supplies the title.
+#[test]
+fn gorunum_section_is_popover_body_without_outer_heading() {
+    use rune::{ElementInfo, Env, Runtime};
+
+    let mut s = AppState::new();
+    s.load_demo();
+    let mut rt = Runtime::new(s, render_section_view, (800.0, 1200.0), Env::new(true, 1.0));
+    rt.frame(1.0 / 60.0);
+    let elements: Vec<ElementInfo> = rt.elements();
+    for key in [
+        "appearance-section",
+        "appearance-body",
+        "appearance-mood",
+        "appearance-bodies",
+        "appearance-hues",
+        "appearance-image-row",
+    ] {
+        assert!(
+            elements.iter().any(|e| e.key.as_deref() == Some(key)),
+            "subsection key {key} survives in the popover body"
+        );
+    }
+    assert!(
+        !elements
+            .iter()
+            .any(|e| e.text.as_deref() == Some("Görünüm")),
+        "no outer Görünüm heading repeats inside the popover body"
+    );
+}
