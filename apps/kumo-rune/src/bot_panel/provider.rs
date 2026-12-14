@@ -1,15 +1,46 @@
 use super::*;
 
+/// Header summary of the closed Sağlayıcı expander: the selected
+/// provider's catalogue label (the kind label when the catalogue has
+/// no matching entry) plus the drafted model, read from the same draft
+/// the fields below edit.
+fn provider_summary(s: &AppState) -> String {
+    let label = s
+        .providers
+        .iter()
+        .find(|e| e.provider == s.bot_edit.provider && e.acp_preset == s.bot_edit.acp_preset)
+        .map(|e| e.label.clone())
+        .unwrap_or_else(|| provider_kind_label(s.bot_edit.provider).to_string());
+    let model = s.bot_edit.model.trim();
+    if model.is_empty() {
+        label
+    } else {
+        format!("{label} · {model}")
+    }
+}
+
 pub(super) fn provider_section(s: &AppState, kit: &Kit, theme: &UiTheme, bot_id: &str) -> El {
+    let open = s.bot_edit.provider_open;
     let mut out = col()
         .key("bot-provider")
         .w_full()
         .gap(12.0)
-        .child(section_header(
+        .child(expander_header(
+            "bot-provider-toggle",
             "Sağlayıcı",
-            "Sağlayıcı ve model seçimi. Model listesi yüklenemezse serbest metin kullanın.",
+            Some(provider_summary(s)),
+            open,
             theme,
+            |st: &mut AppState| {
+                st.bot_edit.provider_open = !st.bot_edit.provider_open;
+            },
         ));
+    if let Some(err) = error_line(s, "provider", theme) {
+        out = out.child(err);
+    }
+    if !open {
+        return out;
+    }
 
     // Provider picker: catalog rows when loaded (kind + ACP preset come
     // from the entry), ProviderKind chips as the honest fallback.
@@ -106,24 +137,33 @@ pub(super) fn provider_section(s: &AppState, kit: &Kit, theme: &UiTheme, bot_id:
                 .w_full()
                 .gap(2.0)
                 .child(row_el.child(text(visible_label).font(ts::LABEL).color(ink).truncate()));
-            if !available {
-                if let Some(detail) = entry.status_detail.as_ref().filter(|d| !d.is_empty()) {
-                    cell = cell.child(
-                        text(detail.clone())
-                            .px(10.0)
-                            .font(ts::LABEL)
-                            .color(theme.text_secondary)
-                            .wrap(),
-                    );
-                }
+            // The row itself stays one line (name + short status tag).
+            // A second descriptive line belongs only to the row whose
+            // step is actually running or that failed: the busy words
+            // for an installing provider, the server detail for an
+            // unusable one. Every other row just wears its tag.
+            let detail = match info.group {
+                crate::providers::ProviderGroup::Installing => Some(info.row2.clone()),
+                crate::providers::ProviderGroup::Unavailable => entry
+                    .status_detail
+                    .as_ref()
+                    .filter(|d| !d.is_empty())
+                    .cloned(),
+                _ => None,
+            };
+            if let Some(detail) = detail.filter(|d| !d.is_empty()) {
+                cell = cell.child(
+                    text(detail)
+                        .px(10.0)
+                        .font(ts::LABEL)
+                        .color(theme.text_secondary)
+                        .wrap(),
+                );
             }
             picker = picker.child(cell);
         }
     }
     out = out.child(picker);
-    if let Some(err) = error_line(s, "provider", theme) {
-        out = out.child(err);
-    }
 
     out = out.child(text_field(
         s,
@@ -429,48 +469,16 @@ fn cli_profile_field(s: &AppState, theme: &UiTheme) -> El {
 
 pub(super) fn advanced_section(s: &AppState, kit: &Kit, theme: &UiTheme, bot_id: &str) -> El {
     let open = s.bot_edit.advanced_open;
-    let mut out = col().key("bot-advanced").w_full().gap(12.0).child(
-        el().key("bot-advanced-toggle")
-            .role("button")
-            .label("Gelişmiş")
-            .focusable(true)
-            .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
-            .w_full()
-            .h(36.0)
-            .radius(radius::ROW)
-            .center_y()
-            .on_press(|st: &mut AppState| {
-                st.bot_edit.advanced_open = !st.bot_edit.advanced_open;
-            })
-            .child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        col()
-                            .grow(1.0)
-                            .gap(2.0)
-                            .child(text("Gelişmiş").font(ts::TITLE).color(theme.text))
-                            .child(
-                                text("Sağlayıcıya özel bağlantı ve ACP alanları.")
-                                    .font(ts::LABEL)
-                                    .color(theme.text_secondary),
-                            ),
-                    )
-                    .child(
-                        icon(
-                            if open {
-                                &icons::CHEVRON_DOWN
-                            } else {
-                                &icons::PLUS
-                            },
-                            16.0,
-                        )
-                        .color(theme.text_secondary),
-                    ),
-            ),
-    );
+    let mut out = col().key("bot-advanced").w_full().gap(12.0).child(expander_header(
+        "bot-advanced-toggle",
+        "Gelişmiş",
+        Some("Sağlayıcıya özel bağlantı ve ACP alanları.".to_string()),
+        open,
+        theme,
+        |st: &mut AppState| {
+            st.bot_edit.advanced_open = !st.bot_edit.advanced_open;
+        },
+    ));
 
     if let Some(err) = error_line(s, "provider_config", theme) {
         out = out.child(err);
@@ -623,12 +631,33 @@ pub(super) fn advanced_section(s: &AppState, kit: &Kit, theme: &UiTheme, bot_id:
                 .color(theme.text_secondary),
         );
     }
+    // Delegasyon derinliği lives inside Gelişmiş now (its own stepper,
+    // unchanged); the divider keeps it readable as its own block.
+    out = out
+        .child(section_divider(theme))
+        .child(super::sections::delegation_section(s, kit, theme));
     out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provider_summary_reads_catalogue_label_and_drafted_model() {
+        // No catalogue loaded: the kind label stands in for the provider.
+        let mut s = AppState::new();
+        s.bot_edit.provider = ProviderKind::OpenAiCompat;
+        s.bot_edit.model = "gpt-x".to_string();
+        assert_eq!(provider_summary(&s), "OpenAI uyumlu · gpt-x");
+        s.bot_edit.model.clear();
+        assert_eq!(provider_summary(&s), "OpenAI uyumlu");
+
+        // With the catalogue loaded, the matching entry's label wins.
+        let mut s = AppState::new();
+        s.load_demo();
+        assert_eq!(provider_summary(&s), "OpenAI · demo-model");
+    }
 
     #[test]
     fn isolated_profile_support_matrix() {

@@ -1,10 +1,12 @@
 //! Appearance editor (plan 11 D16, task-27): bot başına görünüm formu --
 //! body / hue / mood seçimi ve fotoğraf data URL alanı.
 //!
-//! Giriş noktası: sağ panel Bot sekmesinin "Görünüm" bölümü
-//! (bot_panel.rs -> gorunum_editoru::render_section). Eski tam ekran
-//! RailTab::Appearance sekmesi kaldırıldı; bölüm kendi başına bir ekran
-//! değildir, Kaydet butonu yoktur. Bot seçimi AppState::select_bot
+//! Giriş noktası: sağ panel kimlik bloğundaki avatara tıklanınca açılan
+//! "Görünüm" kişiselleştirme menüsünün gövdesi
+//! (gorunum_editoru::render_section, sabit imza). Menü başlığını veren
+//! çağırandır; bu gövde bölüm başlığı/açıklama tekrarı taşımaz. Eski tam
+//! ekran RailTab::Appearance sekmesi kaldırıldı; bölüm kendi başına bir
+//! ekran değildir, Kaydet butonu yoktur. Bot seçimi AppState::select_bot
 //! üzerinden akar ve taslağı yeniden tohumlar (state.rs
 //! sync_appearance_draft).
 //!
@@ -82,11 +84,7 @@ pub fn render_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .grow(1.0)
         .min_w(0.0)
         .gap(6.0)
-        .child(section_title(
-            theme,
-            "İfade",
-            "Otomatik nötr demektir; Mutlu gülümsemeyi açar.",
-        ));
+        .child(section_title(theme, "İfade", ""));
     mood_col = mood_col.child(mood_picker(s, theme));
     if dirty {
         // Same unkeyed-sibling pattern as the validation row: the first
@@ -113,11 +111,7 @@ pub fn render_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     body = body.child(
         col()
             .gap(6.0)
-            .child(section_title(
-                theme,
-                "Gövde",
-                "Otomatik, cloud silüetine düşer.",
-            ))
+            .child(section_title(theme, "Gövde", ""))
             .child(body_picker(s, theme))
             .child(
                 row().key("appearance-shuffle-row").gap(8.0).child(
@@ -141,11 +135,7 @@ pub fn render_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     body = body.child(
         col()
             .gap(6.0)
-            .child(section_title(
-                theme,
-                "Renk tonu",
-                "Otomatik, bot kimliğinden veya galeri renginden gelir.",
-            ))
+            .child(section_title(theme, "Renk tonu", ""))
             .child(hue_picker(s, theme)),
     );
 
@@ -156,7 +146,7 @@ pub fn render_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         .child(section_title(
             theme,
             "Fotoğraf",
-            "Fotoğraf seçin veya data:image/ data URL yapıştırın. Fotoğraf, üretilen gövdenin yerine geçer.",
+            "data:image/ data URL yapıştırın; üretilen gövdenin yerine geçer.",
         ))
         .child(
             row()

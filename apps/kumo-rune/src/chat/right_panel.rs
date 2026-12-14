@@ -4,21 +4,16 @@ use super::*;
 /// whole chat pane the panel shares: the resize grip clamps drags against it.
 /// The narrow drawer reuses the same content at its own fixed width and gets no
 /// grip (a drawer that can be dragged wider is not a drawer).
-fn panel_card(key: &str, theme: &UiTheme) -> El {
-    col()
-        .key(key.to_string())
-        .w_full()
-        .padding(14.0)
-        .gap(10.0)
-        .radius(radius::CARD)
-        .fill(theme.raised)
-        .border(1.0, theme.border)
-}
-
 fn panel_section_header(title: &str, theme: &UiTheme) -> El {
     text(title.to_string())
         .font(ts::LABEL)
         .color(theme.text_secondary)
+}
+
+/// Hairline between İş sections (the bot form's separator rule): the
+/// body column's 14 pt gap does the spacing, this only draws the line.
+fn panel_separator(theme: &UiTheme) -> El {
+    el().w_full().h(1.0).fill(theme.separator)
 }
 
 pub(super) fn right_panel(
@@ -134,33 +129,34 @@ pub(super) fn right_panel(
         } else {
             s.cached_time_label(&bot_id)
         };
-        body = body.child(panel_section_header("Konuşma", theme)).child(
-            panel_card("panel-conversation", theme).child(
-                row()
-                    .w_full()
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        el().grow(1.0).min_w(0.0).child(
-                            row()
-                                .w_full()
-                                .gap(6.0)
-                                .center_y()
-                                .child(el().size(6.0, 6.0).radius(radius::ROW).fill(if busy_now {
-                                    theme.accent
-                                } else {
-                                    with_alpha(theme.text, 0.0)
-                                }))
-                                .child(
-                                    text(preview_text)
-                                        .font(ts::LABEL)
-                                        .color(theme.text)
-                                        .truncate(),
-                                ),
-                        ),
-                    )
-                    .child(text(time_text).font(ts::CAPTION).color(theme.text_faint)),
-            ),
+        // Conversation summary as one flat strip (status dot + one-line
+        // preview + time at the right edge) — no card shell around it.
+        body = body.child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .child(panel_section_header("Konuşma", theme))
+                .child(
+                    row()
+                        .key("panel-conversation")
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(el().size(6.0, 6.0).radius(radius::ROW).fill(if busy_now {
+                            theme.accent
+                        } else {
+                            with_alpha(theme.text, 0.0)
+                        }))
+                        .child(
+                            el().grow(1.0).min_w(0.0).child(
+                                text(preview_text)
+                                    .font(ts::LABEL)
+                                    .color(theme.text)
+                                    .truncate(),
+                            ),
+                        )
+                        .child(text(time_text).font(ts::CAPTION).color(theme.text_faint)),
+                ),
         );
         let daemon_value = if let Some(h) = &s.daemon_health {
             format!("{} · uptime {} sn", h.status, h.uptime_secs)
@@ -169,10 +165,11 @@ pub(super) fn right_panel(
         } else {
             "—".to_string()
         };
-        // The card owns the connection block (Durum/Son senkron/Daemon) plus
-        // the selected bot's real computer settings and, once a session
-        // snapshot has landed, its live rows (Faz C): the frame polls
-        // only while this panel is visible (state/computer.rs gates it).
+        // The section owns the connection block (Durum/Son senkron/Daemon)
+        // and, once a session snapshot has landed, its live rows (Faz C):
+        // the frame polls only while this panel is visible
+        // (state/computer.rs gates it). Stored settings are not echoed
+        // here — they stay editable in the Bot tab.
         let last_sync = s
             .last_sync_hhmm
             .clone()
@@ -201,32 +198,40 @@ pub(super) fn right_panel(
         let action_error = s.computer_action_error.get(&bot_id).map(String::as_str);
         let loading = s.computer_stopping.contains(&bot_id);
         let driver_reason = s.computer_driver_reason(&bot_id);
-        body = body.child(panel_section_header("Bilgisayar", theme)).child(
-            crate::computer_card::computer_card(
-                theme,
-                &facts,
-                s.selected_bot_profile(),
-                session,
-                frame_state,
-                frame_age_ms,
-                frame_image,
-                frame_height,
-                frame_stopped,
-                pending_takeover,
-                action_error,
-                loading,
-                driver_reason,
-            ),
-        );
+        body = body
+            .child(panel_separator(theme))
+            .child(
+                col()
+                    .w_full()
+                    .gap(6.0)
+                    .child(panel_section_header("Bilgisayar", theme))
+                    .child(crate::computer_card::computer_card(
+                        theme,
+                        &facts,
+                        s.selected_bot_profile(),
+                        session,
+                        frame_state,
+                        frame_age_ms,
+                        frame_image,
+                        frame_height,
+                        frame_stopped,
+                        pending_takeover,
+                        action_error,
+                        loading,
+                        driver_reason,
+                    )),
+            );
         let prompts = [
             "Son yaptığın işi özetle",
             "Bu projede ilgili dosyaları bul ve açıkla",
             "Şu hatayı araştır: ",
         ];
-        let mut dene_card = panel_card("panel-try-asking", theme);
+        // Dene prompts as plain rows under their header (no card shell);
+        // each row still prefills the composer exactly as before.
+        let mut dene_rows = col().w_full().gap(6.0);
         for (i, prompt) in prompts.iter().enumerate() {
             let prompt_text = prompt.to_string();
-            dene_card = dene_card.child(
+            dene_rows = dene_rows.child(
                 row()
                     .key(format!("right-panel-prompt-{i}"))
                     .role("button")
@@ -271,13 +276,41 @@ pub(super) fn right_panel(
             );
         }
         body = body
-            .child(panel_section_header("Dene", theme))
-            .child(dene_card)
-            .child(panel_section_header("Aktivite", theme));
-        let mut any = false;
+            .child(panel_separator(theme))
+            .child(
+                col()
+                    .w_full()
+                    .gap(6.0)
+                    .child(panel_section_header("Dene", theme))
+                    .child(dene_rows),
+            );
+        // Aktivite: the last 6 tool lines by default (chronology kept),
+        // one toggle expands to the whole feed. The toggle only exists
+        // when the feed is longer than the preview.
+        let mut activity: Vec<_> = Vec::new();
         for m in s.messages.iter().filter(|m| m.bot_id == bot_id) {
             for t in &m.tools {
-                any = true;
+                activity.push(t);
+            }
+        }
+        let total = activity.len();
+        let mut activity_section = col()
+            .w_full()
+            .gap(6.0)
+            .child(panel_section_header("Aktivite", theme));
+        if total == 0 {
+            activity_section = activity_section.child(
+                text("Henüz aktivite yok.")
+                    .font(ts::LABEL)
+                    .color(theme.text_faint),
+            );
+        } else {
+            let visible = if s.panel_activity_expanded {
+                total
+            } else {
+                total.min(6)
+            };
+            for (idx, t) in activity.iter().enumerate().skip(total - visible) {
                 let mark = if t.is_error {
                     "!"
                 } else if t.done {
@@ -292,8 +325,9 @@ pub(super) fn right_panel(
                 } else {
                     theme.accent
                 };
-                body = body.child(
+                activity_section = activity_section.child(
                     row()
+                        .key(format!("panel-activity-row-{idx}"))
                         .w_full()
                         .gap(6.0)
                         .center_y()
@@ -308,14 +342,39 @@ pub(super) fn right_panel(
                         ),
                 );
             }
+            if total > 6 {
+                let toggle_label = if s.panel_activity_expanded {
+                    "Daha az göster".to_string()
+                } else {
+                    format!("Tümünü göster ({total})")
+                };
+                activity_section = activity_section.child(
+                    el().key("panel-activity-toggle")
+                        .role("button")
+                        .label(toggle_label.clone())
+                        .focusable(true)
+                        .h(hit::SM)
+                        .px(10.0)
+                        .radius(radius::ROW)
+                        .fill(with_alpha(theme.text, 0.0))
+                        .hover(theme.hover_fill)
+                        .token_hover_motion(mot::hover(), mot::hover())
+                        .token_press_motion(mot::press(), mot::press())
+                        .center_y()
+                        .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                        .on_press(|st: &mut AppState| {
+                            st.panel_activity_expanded = !st.panel_activity_expanded;
+                        })
+                        .child(
+                            text(toggle_label)
+                                .font(ts::LABEL)
+                                .color(theme.text_secondary)
+                                .truncate(),
+                        ),
+                );
+            }
         }
-        if !any {
-            body = body.child(
-                text("Henüz aktivite yok.")
-                    .font(ts::LABEL)
-                    .color(theme.text_faint),
-            );
-        }
+        body = body.child(panel_separator(theme)).child(activity_section);
         bodywrap = bodywrap.child(
             col()
                 .key("panel-work-scroll")
@@ -373,14 +432,18 @@ pub(super) fn right_panel(
                 .on_press(|st: &mut AppState| st.right_panel_open = false)
                 .child(icon(&icons::CIRCLE_X, 18.0).color(theme.text_secondary)),
         );
-    // Identity block (both screenshots): big avatar, name, model line;
-    // the main bot wears its star disc like the rail card.
+    // Identity row: one compact line — avatar button (opens the
+    // appearance popover below), bot name with the busy word beside it
+    // while a turn runs, and the provider·model line under the name.
+    // The working dot and the primary star ride the avatar's corners
+    // exactly as on the rail card. No status pill: the busy word beside
+    // the name carries that fact now.
     let identity_block = s.selected_bot_profile().map(|bot| {
         let (ident, ink) = crate::bot_list::bot_identity_pair(bot);
         let mut wrap = el()
             .key(format!("avatar-wrap-{}", bot.id))
-            .size(64.0, 64.0)
-            .child(crate::bot_list::avatar_slot_pose(bot, s, theme, 64.0));
+            .size(hit::MD, hit::MD)
+            .child(crate::bot_list::avatar_slot_pose(bot, s, theme, hit::MD));
         if s.is_bot_busy(&bot.id) {
             wrap = wrap.child(crate::bot_list::working_dot(bot, s, theme));
         }
@@ -397,47 +460,61 @@ pub(super) fn right_panel(
             );
         }
         let busy_now = s.is_bot_busy(&bot.id);
-        let status_caption = if busy_now {
-            "Çalışıyor…".to_string()
-        } else if bot.is_primary {
-            "Birincil bot".to_string()
-        } else {
-            "Çalışan bot".to_string()
-        };
-        let dot_color = if busy_now {
-            theme.accent
-        } else if bot.is_primary {
-            theme.success
-        } else {
-            theme.text_faint
-        };
-        let mut ident_col = col()
-            .key("right-panel-identity")
+        let mut name_row = row()
             .w_full()
             .gap(6.0)
-            .pb(4.0)
-            .child(el().w_full().center().child(wrap))
+            .center_y()
             .child(
-                el().w_full().center().child(
+                el().grow(1.0).min_w(0.0).child(
                     text(bot.name.clone())
                         .key("right-panel-bot-name")
-                        .font(ts::DOC)
+                        .font(ts::TITLE)
                         .color(theme.text)
                         .truncate(),
                 ),
+            );
+        if busy_now {
+            name_row = name_row.child(
+                text("Çalışıyor…")
+                    .font(ts::CAPTION)
+                    .color(theme.text_secondary),
+            );
+        }
+        row()
+            .key("right-panel-identity")
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                el().key("right-panel-avatar")
+                    .role("button")
+                    .label("Bot görünümünü kişiselleştir")
+                    .help("Bot görünümünü kişiselleştir")
+                    .focusable(true)
+                    .size(hit::MD, hit::MD)
+                    .shrink_by(0.0)
+                    .radius(radius::CARD)
+                    .fill(with_alpha(theme.text, 0.0))
+                    .hover(theme.hover_fill)
+                    .hover_scale(1.06)
+                    .press_scale(0.94)
+                    .token_hover_motion(mot::hover(), mot::hover())
+                    .token_press_motion(mot::press(), mot::press())
+                    .center()
+                    .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+                    .on_press(|st: &mut AppState| {
+                        st.bot_edit.gorunum_open = !st.bot_edit.gorunum_open;
+                    })
+                    .child(wrap),
             )
             .child(
-                el().w_full().center().child(
-                    row()
-                        .px(10.0)
-                        .py(4.0)
-                        .max_w((width - 28.0).max(0.0))
-                        .min_w(0.0)
-                        .radius(radius::SHEET)
-                        .fill(theme.inset)
-                        .border(1.0, theme.separator)
-                        .center_y()
-                        .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(4.0)
+                    .child(name_row)
+                    .child(
+                        el().w_full().min_w(0.0).child(
                             text(format!(
                                 "{} · {}",
                                 crate::bot_panel::provider_kind_label(bot.provider),
@@ -447,27 +524,8 @@ pub(super) fn right_panel(
                             .color(theme.text_secondary)
                             .truncate(),
                         ),
-                ),
-            );
-        ident_col = ident_col.child(
-            el().w_full().center().child(
-                row()
-                    .px(8.0)
-                    .py(3.0)
-                    .gap(6.0)
-                    .radius(radius::SHEET)
-                    .fill(theme.inset)
-                    .border(1.0, theme.separator)
-                    .center_y()
-                    .child(el().size(6.0, 6.0).radius(radius::ROW).fill(dot_color))
-                    .child(
-                        text(status_caption)
-                            .font(ts::CAPTION)
-                            .color(theme.text_secondary),
                     ),
-            ),
-        );
-        ident_col
+            )
     });
 
     let mut panel = col()
@@ -490,8 +548,115 @@ pub(super) fn right_panel(
     }
     panel = panel.child(tab_row).child(bodywrap);
     if !drawer {
-        // Last child, so the grip's hover layer paints above the panel surface.
+        // Last flow child, so the grip's hover layer paints above the
+        // panel surface. The avatar popover below mounts after it, so
+        // its scrim covers the grip while open.
         panel = panel.child(panel_resize_handle(s, theme, main_width));
+    }
+    // Avatar appearance popover (header model-menu pattern, panel-scoped):
+    // a panel-wide scrim that closes on tap plus a Popover card pinned
+    // under the identity row — panel padding on both sides, from just
+    // below the identity row to the panel's bottom padding, so its
+    // height follows the window and the appearance body scrolls inside.
+    // Escape closes it through the card's key preview while focus is
+    // inside the card (the root shortcut owns Escape otherwise).
+    if s.bot_edit.gorunum_open && s.selected_bot_profile().is_some() {
+        // Panel top padding + (docked only: header row + gap) + identity
+        // row + gap: the card starts one gap under the identity row in
+        // both layouts (drawer: 14+44+10 = 68, docked: 122).
+        let popover_top =
+            14.0 + if drawer { 0.0 } else { hit::MD + 10.0 } + hit::MD + 10.0;
+        panel = panel
+            .child(
+                el().key("right-panel-avatar-scrim")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .fill(rune::Color {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                        a: 0.12,
+                    })
+                    .on_press(|st: &mut AppState| st.bot_edit.gorunum_open = false),
+            )
+            .child(
+                col()
+                    .key("right-panel-avatar-menu")
+                    .role("dialog")
+                    .label("Görünüm")
+                    .pin(Some(14.0), Some(popover_top), Some(14.0), Some(14.0))
+                    .padding(10.0)
+                    .gap(8.0)
+                    .radius(radius::CARD)
+                    .fill(theme.overlay)
+                    .system_material(SystemMaterial::Popover)
+                    .shadow(0.0, 16.0, theme.shadow_color())
+                    .border(1.0, theme.border)
+                    .transition(
+                        Transition::scale(0.96)
+                            .combined(Transition::offset(0.0, -6.0))
+                            .combined(Transition::opacity())
+                            .springs(mot::pair(mot::popover())),
+                    )
+                    .focus_return("right-panel-avatar")
+                    .on_key_preview(
+                        |st: &mut AppState, ev: &rune::KeyEvent, _tx: &mut rune::Tx| -> bool {
+                            if ev.key == rune::Key::Escape {
+                                st.bot_edit.gorunum_open = false;
+                                true
+                            } else {
+                                false
+                            }
+                        },
+                    )
+                    // Swallow presses on the card body so they never fall
+                    // through to the scrim (context-menu pattern).
+                    .on_press(|_st: &mut AppState| {})
+                    .child(
+                        row()
+                            .key("right-panel-avatar-head")
+                            .w_full()
+                            .gap(8.0)
+                            .center_y()
+                            .child(text("Görünüm").font(ts::TITLE).color(theme.text))
+                            .child(el().grow(1.0))
+                            .child(
+                                el().key("right-panel-avatar-close")
+                                    .role("button")
+                                    .label("Görünümü kapat")
+                                    .help("Görünümü kapat")
+                                    .focusable(true)
+                                    .size(hit::SM, hit::SM)
+                                    .shrink_by(0.0)
+                                    .radius(radius::ROW)
+                                    .fill(with_alpha(theme.text, 0.0))
+                                    .hover(theme.hover_fill)
+                                    .hover_scale(1.06)
+                                    .press_scale(0.94)
+                                    .token_hover_motion(mot::hover(), mot::hover())
+                                    .token_press_motion(mot::press(), mot::press())
+                                    .center()
+                                    .focus_ring(
+                                        FOCUS_RING_WIDTH,
+                                        FOCUS_RING_OFFSET,
+                                        theme.focus_ring,
+                                    )
+                                    .on_press(|st: &mut AppState| {
+                                        st.bot_edit.gorunum_open = false;
+                                    })
+                                    .child(icon(&icons::CIRCLE_X, 18.0).color(theme.text_secondary)),
+                            ),
+                    )
+                    .child(
+                        col()
+                            .key("right-panel-avatar-scroll")
+                            .w_full()
+                            .grow(1.0)
+                            .min_h(0.0)
+                            .shrink()
+                            .scroll(ScrollSpec::default())
+                            .child(crate::gorunum_editoru::render_section(s, kit, theme)),
+                    ),
+            );
     }
     panel
 }

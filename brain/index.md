@@ -52,17 +52,17 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. **Oturum başında tam m
 
 <!-- BEGIN GENERATED:research -->
 - [research/README.md](research/README.md) — araştırma standardı ve kök docs/ köprüsü; tam harita ve docs listesi orada.
-Toplam 92 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+Toplam 97 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+- [Ayarlar Paneli — Sağlayıcı Gömme + Panel Cilasası Planı (ONAYLANDI)](research/2026-12-14-ayarlar-paneli-plan.md)
+- [Ayarlar Paneli + Sağlayıcılar Ekranı - Mevcut Durum Haritası](research/2026-12-14-ayarlar-paneli-mevcut-durum.md)
+- [Ayarlar Paneli — En İyi Pratikler (Birincil Kaynak Araştırması)](research/2026-12-14-ayarlar-paneli-en-iyi-pratikler.md)
+- [Sağ Inspector / Detay Paneli — En İyi Pratikler (Birincil Kaynak Araştırması)](research/2026-12-14-sag-panel-en-iyi-pratikler.md)
+- [Sağ panel — mevcut durum envanteri (2026-12-14)](research/2026-12-14-sag-panel-mevcut-durum.md)
 - [MCP klon süreçleri: tembel başlatma + boşta uyutma (idle eviction) - test kalıp…](research/2026-12-14-mcp-klon-test-ve-ornekler.md)
 - [MCP Klon Yaşam Döngüsü Haritası — tembel başlatma + boşta uyutma araştırması](research/2026-12-14-mcp-klon-yasam-dongusu.md)
 - [Computer Use Master Planı](research/2026-12-12-computer-use-master-plan.md)
 - [Harness Entegrasyon Planı](research/2026-12-13-harness-entegrasyon-plani.md)
 - [Harness Entegrasyon Araştırması](research/2026-12-13-harness-entegrasyon-arastirmasi.md)
-- [Faz D Spike Koşu Kitabı — S-D1..S-D4 (Admin Oturumu)](research/2026-12-13-faz-d-spike-runbook.md)
-- [Computer Use Rakip Fark Analizi (2026-12-13)](research/2026-12-13-computer-use-rakip-fark-analizi.md)
-- [Computer Use — Tek Plan (2026-12-13 Karar Toplamı)](research/2026-12-13-computer-use-plan.md)
-- [Computer Use Planı Değerlendirmesi (2026-12-13)](research/2026-12-13-computer-use-plan-degerlendirme.md)
-- [Computer Use Kod Çalıştırma Güvenliği](research/2026-12-13-computer-use-kod-calistirma-guvenligi.md)
 <!-- END GENERATED:research -->
 
 ---
@@ -70,7 +70,9 @@ Toplam 92 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 211 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 213 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-14** — [2026-12-14 — Sağ panel sadeleştirme (Bot/İş)](log/2026-12-14-sag-panel-sadelestirme.md)
+- **2026-12-14** — [MCP Klon Tembel Başlatma + Boşta Uyutma (2026-12-14)](log/2026-12-14-mcp-klon-tembel-uyutma.md)
 - **2026-12-14** — [2026-12-14 — KumoBot Uygulama İkonu (`E3 — Silk Hammock`) ve Native Rune Entegrasyonu](log/2026-12-14-uygulama-ikonu.md)
 - **2026-12-14** — [2026-12-14 — Computer Use: onay üçlüsü, araç sadeleştirme, hız ve etiket](log/2026-12-14-computer-use-onay-uclu-hiz-etiket.md)
 - **2026-12-13** — [Verifier tetiği kullanıcıya bağlandı + izinli durma noktaları netleşti](log/2026-12-13-verifier-tetigi-kullanici-onayi.md)
@@ -84,8 +86,6 @@ Toplam 211 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-13** — [Global görev akışı: brief → paralel araştırma → plan tartışması → orkestrasyon → verifier…](log/2026-12-13-global-gorev-akisi-arastir-tartis-orkestre-dogrula-kapi.md)
 - **2026-12-13** — [2026-12-13 — Masaüstü overlay genişlemesi: onay kartı, anlatım balonu, girdi kilidi, onay…](log/2026-12-13-desktop-overlay-onay-anlatim-kilit.md)
 - **2026-12-13** — [2026-12-13 — Computer Use Middleware, Görünürlük Koruması ve Onay/Durum Senkronu](log/2026-12-13-computer-use-middleware-ve-senkron.md)
-- **2026-12-13** — [2026-12-13 — Computer Use Wave 3 (Faz C artıkları + Faz D hazırlığı)](log/2026-12-13-computer-use-faz-d-hazirlik.md)
-- **2026-12-13** — [2026-12-13 — Computer Use: Devral tıklaması, girdi kilidi ve pencere odağı](log/2026-12-13-computer-use-devral-kilit-odak.md)
 <!-- END GENERATED:log -->
 
 ---

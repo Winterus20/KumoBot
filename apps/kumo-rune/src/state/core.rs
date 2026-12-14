@@ -235,6 +235,7 @@ impl AppState {
             right_panel_open: false,
             bot_drawer_open: false,
             right_panel_tab: 0,
+            panel_activity_expanded: false,
             right_panel_width: crate::chat::RIGHT_PANEL_WIDTH,
             panel_resizing: false,
             sidebar_width: crate::rail::SIDEBAR_MIN_W,
@@ -920,6 +921,11 @@ impl AppState {
 
     pub fn select_bot(&mut self, bot_id: &str) {
         self.close_header_model_menu();
+        // Per-bot panel surfaces reset on a switch: the expanded
+        // activity feed and the avatar appearance popover belong to the
+        // outgoing bot's panel, never the incoming one's.
+        self.panel_activity_expanded = false;
+        self.bot_edit.gorunum_open = false;
         // Park the outgoing bot's composer draft (text + attachments) and
         // restore the incoming bot's: each bot owns its conversation,
         // draft included, so unsent text can never be sent to the wrong bot.

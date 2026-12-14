@@ -1,8 +1,11 @@
 //! Bot tab (right panel, tab 0): the selected bot's autosave form --
-//! Profil, Sağlayıcı+Model, Gelişmiş (provider-kind provider_config),
-//! Sistem promptu, Eklentiler, Delegasyon derinliği, Bilgisayar
-//! (computer-use config incl. the MCP allowlist), Görünüm (embedded
-//! gorunum_editoru section) and the Tehlikeli bölge delete flow.
+//! Profil (open), Sağlayıcı+Model (expander, closed by default),
+//! Gelişmiş (expander; provider-kind provider_config plus the
+//! Delegasyon derinliği stepper), Sistem promptu (open),
+//! Eklentiler (expander), Bilgisayar (expander; computer-use config
+//! incl. the MCP allowlist) and the compact danger row's delete flow.
+//! Görünüm is not part of this form: gorunum_editoru::render_section
+//! is the avatar popover body the right-panel chrome mounts instead.
 //! There is no Kaydet button anywhere: text fields debounce-commit
 //! (~700 ms, state.rs tick_bot_edit driven by poll_app) and commit on
 //! blur/Enter; selectors, toggles and the stepper commit immediately
@@ -24,7 +27,6 @@ use kumo_proto::{AcpPreset, BotDeleteMode, BotProfile, BotRole, ProviderKind, Wi
 use rune::{col, el, icon, row, text, El, ScrollSpec, TextEdit};
 use rune_kit::{Button, ButtonVariant, Kit, Switch, TextArea, TextInput};
 
-use crate::gorunum_editoru;
 use crate::icons;
 use crate::mot;
 use crate::state::AppState;
@@ -36,9 +38,7 @@ mod sections;
 
 use computer::computer_section;
 use provider::{advanced_section, provider_section};
-use sections::{
-    appearance_section, danger_section, delegation_section, plugins_section, system_prompt_section,
-};
+use sections::{danger_section, plugins_section, system_prompt_section};
 
 /// Text fields mirrored between BotEditState strings and form_edits.
 const TEXT_FIELDS: [&str; 9] = [
@@ -106,15 +106,78 @@ pub(crate) fn ensure_bot_edits(s: &mut AppState) -> bool {
     changed
 }
 
-fn section_header(title: &str, desc: &str, theme: &UiTheme) -> El {
-    col()
+fn section_header(title: &str, desc: Option<&str>, theme: &UiTheme) -> El {
+    let mut out = col()
         .gap(3.0)
-        .child(text(title.to_string()).font(ts::TITLE).color(theme.text))
-        .child(
+        .child(text(title.to_string()).font(ts::TITLE).color(theme.text));
+    if let Some(desc) = desc.filter(|d| !d.is_empty()) {
+        out = out.child(
             text(desc.to_string())
                 .font(ts::LABEL)
                 .color(theme.text_secondary)
                 .wrap(),
+        );
+    }
+    out
+}
+
+/// One-level expander header (the Gelişmiş toggle pattern, generalised):
+/// the title plus, when given, the current-value summary on the second
+/// line — the summary stays visible while the section is closed, which
+/// is what makes a closed section glanceable instead of a black box.
+pub(crate) fn expander_header(
+    key: &str,
+    title: &str,
+    summary: Option<String>,
+    open: bool,
+    theme: &UiTheme,
+    on_toggle: impl Fn(&mut AppState) + 'static,
+) -> El {
+    let summary = summary.filter(|s| !s.is_empty());
+    let a11y_label = match &summary {
+        Some(s) => format!("{title}, {s}"),
+        None => title.to_string(),
+    };
+    let mut texts = col()
+        .grow(1.0)
+        .gap(2.0)
+        .child(text(title.to_string()).key(format!("{key}-title")).font(ts::TITLE).color(theme.text));
+    if let Some(s) = &summary {
+        texts = texts.child(
+            text(s.clone())
+                .key(format!("{key}-summary"))
+                .font(ts::LABEL)
+                .color(theme.text_secondary)
+                .truncate(),
+        );
+    }
+    el().key(key.to_string())
+        .role("button")
+        .label(a11y_label)
+        .focusable(true)
+        .focus_ring(FOCUS_RING_WIDTH, FOCUS_RING_OFFSET, theme.focus_ring)
+        .w_full()
+        .h(36.0)
+        .radius(radius::ROW)
+        .center_y()
+        .on_press(on_toggle)
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .center_y()
+                .child(texts)
+                .child(
+                    icon(
+                        if open {
+                            &icons::CHEVRON_DOWN
+                        } else {
+                            &icons::PLUS
+                        },
+                        16.0,
+                    )
+                    .color(theme.text_secondary),
+                ),
         )
 }
 
@@ -324,11 +387,7 @@ fn profile_section(
         .key("bot-profile")
         .w_full()
         .gap(14.0)
-        .child(section_header(
-            "Profil",
-            "Ad, rol ve birincil bot anahtarı. Değişiklikler anında kaydedilir.",
-            theme,
-        ))
+        .child(section_header("Profil", None, theme))
         .child(text_field(s, kit, theme, bot_id, "name", "Ad", "Bot adı"));
 
     // Role segment (BotRole is the roster role, distinct from is_primary).
@@ -414,11 +473,7 @@ pub fn render(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
                 .child(section_divider(theme))
                 .child(plugins_section(s, kit, theme))
                 .child(section_divider(theme))
-                .child(delegation_section(s, kit, theme))
-                .child(section_divider(theme))
                 .child(computer_section(s, kit, theme))
-                .child(section_divider(theme))
-                .child(appearance_section(s, kit, theme))
                 .child(section_divider(theme))
                 .child(danger_section(s, kit, theme, &profile));
         }

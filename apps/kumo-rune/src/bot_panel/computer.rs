@@ -31,7 +31,7 @@ const MCP_TITLE: &str = "Bilgisayar MCP sunucuları";
 /// the list is empty -- the user needs the split before wondering where
 /// the other servers went).
 const MCP_SCOPE_NOTE: &str =
-    "Genel MCP sunucuları Ayarlar → MCP'den yönetilir; bu liste yalnız botun bilgisayarını besler.";
+    "Bu liste yalnız botun bilgisayarını besler; genel MCP sunucuları Ayarlar → MCP'den yönetilir.";
 
 fn note_line(key: &str, body: &str, theme: &UiTheme) -> El {
     text(body.to_string())
@@ -95,17 +95,33 @@ fn orphan_allowlist_ids<'a>(
 
 pub(super) fn computer_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
     let cfg = s.computer_config_draft();
+    let open = s.bot_edit.computer_open;
+    // The mode + permission summary stays on the closed header: the
+    // security-relevant values are glanceable without opening the section.
+    let summary = format!(
+        "Mod: {} · İzin: {}",
+        computer_labels::mode_label(cfg.mode),
+        computer_labels::permission_label(cfg.permission_level)
+    );
     let mut out = col()
         .key("bot-computer")
         .w_full()
         .gap(12.0)
-        .child(section_header(
+        .child(expander_header(
+            "bot-computer-toggle",
             "Bilgisayar",
-            "Tarayıcı ve bilgisayar eylemleri için bot ayarı. Değişiklikler hemen kaydedilir.",
+            Some(summary),
+            open,
             theme,
+            |st: &mut AppState| {
+                st.bot_edit.computer_open = !st.bot_edit.computer_open;
+            },
         ));
     if let Some(err) = error_line(s, "computer", theme) {
         out = out.child(err);
+    }
+    if !open {
+        return out;
     }
 
     // Mode: four picks, two per row (the provider-kind chunk pattern).
@@ -267,18 +283,14 @@ pub(super) fn computer_section(s: &AppState, kit: &Kit, theme: &UiTheme) -> El {
         timeout_seg = timeout_seg.child(r);
     }
     out = out.child(timeout_seg);
-    out = out.child(note_line(
-        "bot-computer-approval-timeout-note",
-        "Süresiz: onay, sen karar verene kadar bekler. Süreli seçimde süre dolarsa işlem reddedilir. Bu süre Her şeyi sor ve Otomatik izin seviyelerinde geçerlidir.",
-        theme,
-    ));
-    // Scope, stated where the modes are chosen: the gate reads
-    // `computer.permission_level` on every computer-surface MCP call, and
-    // each decision is stored before the call runs. The list below the
-    // section is that storage, not a log of something else.
+    // One secondary hint line where the picks are made: the timeout
+    // consequence (indefinite waits; an expired window denies, in the
+    // Her şeyi sor / Otomatik levels) and the scope (the level gates
+    // every computer-surface MCP call, and each decision is stored in
+    // the audit list at the end of this section before the call runs).
     out = out.child(note_line(
         "bot-computer-permission-note",
-        "İzin seviyesi bilgisayar MCP sunucularındaki araç çağrılarına uygulanır; her karar kalıcı denetim kaydına yazılır (bölümün sonundaki liste).",
+        "Süresizde onay sen karar verene kadar bekler; süreli seçimde süre dolarsa işlem reddedilir (Her şeyi sor ve Otomatik için geçerli). İzin bilgisayar MCP çağrılarına uygulanır, kararlar denetim kaydına yazılır.",
         theme,
     ));
 
@@ -757,6 +769,7 @@ mod tests {
     #[test]
     fn audit_rows_render_time_mode_tool_decision_and_why() {
         let mut s = panel_state();
+        s.bot_edit.computer_open = true;
         s.computer_audit = vec![
             audit_entry("aud_1", "asked_denied", "hard_class", Some("send")),
             audit_entry("aud_2", "auto_allow", "open_mode", None),
@@ -809,6 +822,7 @@ mod tests {
     fn audit_pane_is_honest_about_loading_empty_error_and_no_bot() {
         // Loading: the first answer has not landed yet.
         let mut s = panel_state();
+        s.bot_edit.computer_open = true;
         s.computer_audit_loading = true;
         let mut rt = Runtime::new(s, bot_panel_view, (1280.0, 800.0), Env::new(true, 1.0));
         rt.frame(1.0 / 60.0);
@@ -816,7 +830,8 @@ mod tests {
         assert!(!has_key(&rt, "bot-computer-audit-empty"));
 
         // Empty: the honest line points at what fills it.
-        let s = panel_state();
+        let mut s = panel_state();
+        s.bot_edit.computer_open = true;
         let mut rt = Runtime::new(s, bot_panel_view, (1280.0, 800.0), Env::new(true, 1.0));
         rt.frame(1.0 / 60.0);
         assert!(has_key(&rt, "bot-computer-audit-empty"));
@@ -827,6 +842,7 @@ mod tests {
 
         // Error: the line stays visible, and the list keeps what it had.
         let mut s = panel_state();
+        s.bot_edit.computer_open = true;
         s.computer_audit = vec![audit_entry("aud_1", "auto_allow", "open_mode", None)];
         s.computer_audit_bot = Some("bot-1".to_string());
         s.computer_audit_error = Some("liste alınamadı".to_string());
