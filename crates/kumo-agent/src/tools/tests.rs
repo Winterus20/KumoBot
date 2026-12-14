@@ -141,10 +141,13 @@ async fn fs_read_range_inside_large_file_returns_requested_lines() {
     )
     .await
     .unwrap();
+    // Numbered lines are unchanged; fs_read appends its whole-file anchor.
+    let (body, anchor) = out.rsplit_once("\n\n").expect("body and anchor");
     assert_eq!(
-        out,
+        body,
         "9001: row 9001 -- 0123456789abcdefghijklmnop\n9002: row 9002 -- 0123456789abcdefghijklmnop\n9003: row 9003 -- 0123456789abcdefghijklmnop"
     );
+    assert!(anchor.starts_with("[large.txt#"), "got {anchor}");
 }
 
 #[tokio::test]
@@ -184,10 +187,12 @@ async fn fs_read_truncation_reports_total_lines_and_next_range() {
     )
     .await
     .unwrap();
+    let (body, anchor) = tail.rsplit_once("\n\n").expect("body and anchor");
     assert_eq!(
-        tail,
+        body,
         "11999: row 11999 -- 0123456789abcdefghijklmnop\n12000: row 12000 -- 0123456789abcdefghijklmnop"
     );
+    assert!(anchor.starts_with("[large.txt#"), "got {anchor}");
 }
 
 #[tokio::test]
@@ -226,7 +231,11 @@ async fn fs_read_multibyte_cut_never_emits_replacement_char() {
     // cut in the middle of a 3-byte character.
     let path = workspace.write("mb.txt", &"€".repeat(4000));
 
-    let raw = read_whole_file_capped(&path, 1000, 12_000).await.unwrap();
+    let (raw, hash) = read_whole_file_capped(&path, 1000, 12_000).await.unwrap();
+    assert!(
+        hash.is_none(),
+        "a budgeted read must not claim a whole-file digest"
+    );
     assert!(
         raw.contains("[truncated: kept 999 of 12000 bytes."),
         "got {raw:.80}"

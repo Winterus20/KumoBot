@@ -576,10 +576,13 @@ fn turn_groups(messages: &[WorkingMessage]) -> Vec<(usize, usize)> {
 /// the breakpoint and are never selected, so a changing roster/memory block cannot invalidate
 /// the cached prefix.
 ///
-/// Note for the provider adapters: this sets the hint on assistant and tool rows too. An adapter
-/// that only renders `cache_control` on user/system text blocks (as `build_anthropic_request_body`
-/// does today) will silently drop the breakpoint during a tool loop; it should emit
-/// `cache_control` on the assistant text block and on the `tool_result` block to honor this.
+/// The hint lands on assistant and tool rows too, so every adapter that can express a
+/// breakpoint must render it on all of them: `build_anthropic_request_body` does that today
+/// (user/system text block, assistant text block, the `tool_use` block that closes an assistant
+/// tool turn, and the last block of the coalesced `tool_result` turn), which is what keeps the
+/// breakpoint alive across a tool loop. The OpenAI-compatible adapter carries no explicit marker
+/// by design: those rails cache prompt prefixes implicitly (see
+/// `build_openai_request_body`).
 fn apply_cache_breakpoint(messages: &mut [ChatMessage], enabled: bool) {
     for msg in messages.iter_mut() {
         msg.cache_control = false;

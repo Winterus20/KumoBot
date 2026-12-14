@@ -79,6 +79,84 @@ fn openai_tool_content_carries_image_url_data_uri() {
     assert_eq!(tool_msg["content"], "desktop tree", "body: {body}");
 }
 
+/// Every object key that names a prompt-cache field — `prompt_cache_key`,
+/// `prompt_cache_options`, `prompt_cache_breakpoint`, or the Anthropic spelling
+/// `cache_control` — found anywhere in the payload, nested arrays included.
+fn explicit_cache_keys(value: &serde_json::Value) -> Vec<String> {
+    let mut found = Vec::new();
+    let mut stack = vec![value];
+    while let Some(node) = stack.pop() {
+        match node {
+            serde_json::Value::Object(map) => {
+                for (key, child) in map {
+                    if key == "cache_control" || key.contains("prompt_cache") {
+                        found.push(key.clone());
+                    }
+                    stack.push(child);
+                }
+            }
+            serde_json::Value::Array(items) => stack.extend(items.iter()),
+            _ => {}
+        }
+    }
+    found
+}
+
+#[test]
+fn openai_compat_body_never_carries_a_cache_control_field() {
+    // Decision (not an oversight): this adapter serves rails that cache prompt
+    // prefixes implicitly (OpenAI, OpenRouter, TokenHarbor, Ollama, DeepSeek,
+    // Cline), and explicit breakpoint fields are newer-model/first-party only
+    // — an unknown field is a 400 on strict proxies. The hint is ignored
+    // outright: no cache field of any name may reach this wire.
+    let mut req = request_with_tools();
+    req.messages = vec![
+        crate::ChatMessage {
+            cache_control: true,
+            ..crate::ChatMessage::user("read it")
+        },
+        crate::ChatMessage {
+            cache_control: true,
+            ..crate::ChatMessage::assistant(
+                "",
+                vec![kumo_proto::ToolCallDto {
+                    id: "call_1".into(),
+                    name: "fs_read".into(),
+                    arguments: json!({ "path": "a.txt" }),
+                }],
+            )
+        },
+        crate::ChatMessage {
+            cache_control: true,
+            ..crate::ChatMessage::tool_result("call_1", "contents")
+        },
+    ];
+
+    let body = build_openai_request_body(&req, true);
+    let cache_keys = explicit_cache_keys(&body);
+    assert!(
+        cache_keys.is_empty(),
+        "no prompt-cache field may reach this wire, found {cache_keys:?}: {body}"
+    );
+    assert!(!body.to_string().contains("cache_control"), "body: {body}");
+    // The hinted rows still render as the roles the wire expects, unchanged
+    // and in order: system prefix, user, assistant tool call, tool result.
+    let msgs = body["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 4, "body: {body}");
+    assert_eq!(msgs[0]["role"], "system");
+    assert_eq!(msgs[1]["role"], "user");
+    assert_eq!(msgs[1]["content"], "read it");
+    assert_eq!(msgs[2]["role"], "assistant");
+    assert_eq!(
+        msgs[2]["tool_calls"].as_array().map(|calls| calls.len()),
+        Some(1),
+        "body: {body}"
+    );
+    assert_eq!(msgs[3]["role"], "tool");
+    assert_eq!(msgs[3]["tool_call_id"], "call_1");
+    assert_eq!(msgs[3]["content"], "contents");
+}
+
 #[test]
 fn tool_choice_none_serializes_to_none_on_the_openai_wire() {
     let mut req = request_with_tools();

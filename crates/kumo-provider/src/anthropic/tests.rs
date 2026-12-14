@@ -3,6 +3,7 @@ use crate::{ProviderErrorClass, StreamAccumulator};
 use axum::routing::post;
 use axum::Router;
 use kumo_proto::ProviderKind;
+use serde_json::Value;
 use std::time::Duration;
 
 fn request_with_tools() -> ProviderRequest {
@@ -141,6 +142,269 @@ fn cache_breakpoint_on_assistant_tool_turn_reaches_the_wire() {
         json!({ "type": "ephemeral" }),
         "assistant tool_use breakpoint was dropped: {last}"
     );
+}
+
+/// One `fs_read` tool call, so every breakpoint test speaks the same tool-loop shape.
+fn tool_call(id: &str, path: &str) -> kumo_proto::ToolCallDto {
+    kumo_proto::ToolCallDto {
+        id: id.into(),
+        name: "fs_read".into(),
+        arguments: json!({ "path": path }),
+    }
+}
+
+/// Counts `cache_control` keys anywhere in a payload, nested arrays included.
+fn cache_marker_count(value: &Value) -> usize {
+    match value {
+        Value::Object(map) => {
+            usize::from(map.contains_key("cache_control"))
+                + map.values().map(cache_marker_count).sum::<usize>()
+        }
+        Value::Array(items) => items.iter().map(cache_marker_count).sum(),
+        _ => 0,
+    }
+}
+
+/// Smallest SSE turn the parser accepts as complete.
+const OK_MESSAGES_SSE: &str = concat!(
+    "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n\n",
+    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"ok\"}}\n\n",
+    "data: {\"type\":\"message_stop\"}\n\n",
+);
+
+/// A real `/v1/messages` endpoint that records every posted body before
+/// streaming the minimal valid turn back. Assertions then run against the bytes
+/// that actually left `stream_chat` rather than a locally rebuilt payload
+/// (`stream_chat` uses the same builder, so this pins the whole path).
+async fn spawn_capture_server() -> (
+    String,
+    std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    use axum::body::Bytes;
+    use axum::routing::post;
+    use axum::Router;
+
+    let captured: std::sync::Arc<std::sync::Mutex<Vec<Value>>> = Default::default();
+    let sink = captured.clone();
+    let app = Router::new().route(
+        "/v1/messages",
+        post(move |body: Bytes| {
+            let sink = sink.clone();
+            async move {
+                let parsed: Value =
+                    serde_json::from_slice(&body).expect("the adapter must post JSON");
+                sink.lock().expect("capture mutex").push(parsed);
+                ([("content-type", "text/event-stream")], OK_MESSAGES_SSE)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (format!("http://{addr}/v1"), captured, server_task)
+}
+
+/// End-to-end proof of the case that matters during a tool loop: the stable
+/// prefix ends on the tool-result batch, so the breakpoint must be on its last
+/// block in the JSON that reaches the endpoint.
+#[tokio::test]
+async fn tool_result_breakpoint_reaches_the_wire_end_to_end() {
+    let (base_url, captured, server_task) = spawn_capture_server().await;
+    let provider = AnthropicProvider::new("sk-test", Some(base_url));
+
+    let mut req = request_with_tools();
+    req.messages = vec![
+        crate::ChatMessage::user("read two files"),
+        crate::ChatMessage::assistant(
+            "",
+            vec![tool_call("call_1", "a.txt"), tool_call("call_2", "b.txt")],
+        ),
+        crate::ChatMessage::tool_result("call_1", "contents of a"),
+        crate::ChatMessage {
+            cache_control: true,
+            ..crate::ChatMessage::tool_result("call_2", "contents of b")
+        },
+    ];
+
+    let (tx, _rx) = mpsc::channel(16);
+    provider
+        .stream_chat(req, tx)
+        .await
+        .expect("the capture endpoint streams a complete turn");
+
+    let bodies = captured.lock().expect("capture mutex");
+    assert_eq!(bodies.len(), 1, "exactly one POST must reach the endpoint");
+    let body = &bodies[0];
+
+    // Fixed prefix: system text block and last tool definition.
+    assert_eq!(
+        body["system"][0]["cache_control"],
+        json!({ "type": "ephemeral" }),
+        "system breakpoint missing on the wire: {body}"
+    );
+    let tools = body["tools"].as_array().unwrap();
+    assert_eq!(
+        tools.last().unwrap()["cache_control"],
+        json!({ "type": "ephemeral" }),
+        "tool breakpoint missing on the wire: {body}"
+    );
+
+    // The two tool results coalesced into one user turn; the marker rides its
+    // last block, never the earlier one.
+    let msgs = body["messages"].as_array().unwrap();
+    let batch = msgs.last().unwrap();
+    assert_eq!(batch["role"], "user");
+    let blocks = batch["content"].as_array().unwrap();
+    assert_eq!(
+        blocks.len(),
+        2,
+        "both tool results must land in one turn: {batch}"
+    );
+    assert_eq!(blocks[0]["type"], "tool_result");
+    assert!(
+        blocks[0].get("cache_control").is_none(),
+        "only the turn's last block may carry the marker: {batch}"
+    );
+    assert_eq!(
+        blocks[1]["cache_control"],
+        json!({ "type": "ephemeral" }),
+        "tool_result breakpoint was lost before the wire: {batch}"
+    );
+
+    // Three markers: system + tools + message, inside Anthropic's cap of four.
+    assert_eq!(cache_marker_count(body), 3, "unexpected marker count: {body}");
+
+    server_task.abort();
+}
+
+/// The same proof one iteration earlier, where the stable tail is the assistant
+/// turn that asked for the tools.
+#[tokio::test]
+async fn assistant_tool_use_breakpoint_reaches_the_wire_end_to_end() {
+    let (base_url, captured, server_task) = spawn_capture_server().await;
+    let provider = AnthropicProvider::new("sk-test", Some(base_url));
+
+    let mut req = request_with_tools();
+    req.messages = vec![
+        crate::ChatMessage::user("read it"),
+        crate::ChatMessage {
+            cache_control: true,
+            ..crate::ChatMessage::assistant("", vec![tool_call("call_1", "a.txt")])
+        },
+    ];
+
+    let (tx, _rx) = mpsc::channel(16);
+    provider
+        .stream_chat(req, tx)
+        .await
+        .expect("the capture endpoint streams a complete turn");
+
+    let bodies = captured.lock().expect("capture mutex");
+    assert_eq!(bodies.len(), 1);
+    let body = &bodies[0];
+    let msgs = body["messages"].as_array().unwrap();
+    let turn = msgs.last().unwrap();
+    assert_eq!(turn["role"], "assistant");
+    let blocks = turn["content"].as_array().unwrap();
+    assert_eq!(blocks.len(), 1, "empty text is dropped, tool_use remains");
+    assert_eq!(blocks.last().unwrap()["type"], "tool_use");
+    assert_eq!(
+        blocks.last().unwrap()["cache_control"],
+        json!({ "type": "ephemeral" }),
+        "assistant tool_use breakpoint was lost before the wire: {turn}"
+    );
+    assert_eq!(cache_marker_count(body), 3, "unexpected marker count: {body}");
+
+    server_task.abort();
+}
+
+/// `enable_prompt_cache = false` must leave the payload marker-free on every
+/// role the hint can land on.
+#[test]
+fn prompt_cache_off_emits_no_breakpoint_anywhere() {
+    let mut req = request_with_tools();
+    req.enable_prompt_cache = false;
+    req.messages = vec![
+        crate::ChatMessage {
+            cache_control: true,
+            ..crate::ChatMessage::user("read it")
+        },
+        crate::ChatMessage {
+            cache_control: true,
+            ..crate::ChatMessage::assistant("", vec![tool_call("call_1", "a.txt")])
+        },
+        crate::ChatMessage {
+            cache_control: true,
+            ..crate::ChatMessage::tool_result("call_1", "contents")
+        },
+        crate::ChatMessage::system_update("<system-update>roster changed</system-update>"),
+    ];
+
+    let body = build_anthropic_request_body(&req);
+    assert_eq!(
+        cache_marker_count(&body),
+        0,
+        "cache-off requests must not carry a marker: {body}"
+    );
+    assert_eq!(
+        body["system"],
+        json!("Fixed"),
+        "cache off keeps the plain string system prefix"
+    );
+    assert!(body["tools"][0].get("cache_control").is_none());
+    // No separate message-level check: the marker never lives on a message object, only on
+    // content blocks, and `cache_marker_count` above already walks every nested block.
+}
+
+/// The marker belongs to the block that closes the cacheable prefix: a text
+/// message that follows a tool batch must not inherit it, and a hint on that
+/// text message must not retroactively mark the batch.
+#[test]
+fn breakpoint_stays_on_the_block_that_closes_the_prefix() {
+    let mut req = request_with_tools();
+
+    // Hint on a tool result, plain user text after it.
+    req.messages = vec![
+        crate::ChatMessage::user("read it"),
+        crate::ChatMessage::assistant("", vec![tool_call("call_1", "a.txt")]),
+        crate::ChatMessage {
+            cache_control: true,
+            ..crate::ChatMessage::tool_result("call_1", "contents")
+        },
+        crate::ChatMessage::user("next question"),
+    ];
+    let body = build_anthropic_request_body(&req);
+    let msgs = body["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 4);
+    assert_eq!(
+        msgs[2]["content"][0]["cache_control"],
+        json!({ "type": "ephemeral" }),
+        "the tool_result batch must keep its marker: {body}"
+    );
+    assert!(
+        msgs[3].get("cache_control").is_none(),
+        "trailing user text must not inherit the marker: {body}"
+    );
+    assert_eq!(msgs[3]["content"], "next question");
+    assert_eq!(cache_marker_count(&body), 3, "unexpected marker count: {body}");
+
+    // Hint on the user text instead: the batch stays clean, the text is marked.
+    req.messages[2].cache_control = false;
+    req.messages[3].cache_control = true;
+    let body = build_anthropic_request_body(&req);
+    let msgs = body["messages"].as_array().unwrap();
+    assert!(
+        msgs[2]["content"][0].get("cache_control").is_none(),
+        "unhinted tool batch must stay clean: {body}"
+    );
+    assert_eq!(msgs[3]["content"][0]["type"], "text");
+    assert_eq!(
+        msgs[3]["content"][0]["cache_control"],
+        json!({ "type": "ephemeral" }),
+        "user text breakpoint missing: {body}"
+    );
+    assert_eq!(cache_marker_count(&body), 3, "unexpected marker count: {body}");
 }
 
 #[test]
