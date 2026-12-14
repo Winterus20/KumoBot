@@ -220,12 +220,18 @@ pub fn install_spec(rail_id: &str) -> Option<InstallSpec> {
         // spawned as `kilo acp` (see kumo-external). Windows risk:
         // `kilo acp` stdio `session/prompt` failure recorded in
         // issue #10768 (@kilocode/cli 7.2.x) - not verified live.
+        // No self-upgrade: `kilo upgrade` auto-detects the install
+        // method and picks scoop on Windows even for an npm install
+        // (404 on the Main bucket's kilo.json, which does not exist;
+        // verified live 2026-12-14 on 7.7.7), and `--method npm`
+        // exits 1 silently. An update therefore reruns the npm
+        // recipe at @latest, which updated 7.7.7 -> 7.8.40 live.
         "acp_kilocode" => Some(InstallSpec {
             rail_id: "acp_kilocode",
             kind: ProviderInstallKind::Automatic,
             binary: "kilo",
             command_display: "npm i -g @kilocode/cli".to_string(),
-            upgrade_command: Some("kilo upgrade".to_string()),
+            upgrade_command: None,
             recipes: vec![InstallRecipe::Npm {
                 package: "@kilocode/cli".to_string(),
             }],

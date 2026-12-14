@@ -307,6 +307,16 @@
                 "{rail} recipe must install {package}, got {:?}",
                 spec.recipes
             );
+            // Kilo must not self-upgrade: `kilo upgrade` mis-detects the
+            // install method on Windows (picks scoop for an npm install
+            // and 404s its manifest; verified live 2026-12-14), so its
+            // update reruns the npm recipe like codex's.
+            if rail == "acp_kilocode" {
+                assert_eq!(
+                    spec.upgrade_command, None,
+                    "{rail} update must rerun the npm recipe, not `kilo upgrade`"
+                );
+            }
         }
 
         // No verified machine-readable feed: latest stays unknown and no
