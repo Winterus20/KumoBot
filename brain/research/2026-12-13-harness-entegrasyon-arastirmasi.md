@@ -70,7 +70,7 @@ FrontierHarness Arena'da üst sıralara çıkan üç harness'ın (angelX, Nomos,
 | Mekanizma | Bizde karşılığı | Karar |
 | --- | --- | --- |
 | Hashline dosya çıpası | `fs_edit` tam metin; `fs_read` satır aralığı | **Uyarla** — `fs_read` çıktısına `#hash` ekle, `fs_edit`'e opsiyonel `expect_hash`; bayat çıpa net hata + güncel hash döndürür |
-| CACHE_LOCK | ADR 0004 ön ek disiplini var; breakpoint araç döngüsünde düşüyor | **Düzelt** — mevcut eksik; adapter `tool_result`/asistan bloğuna `cache_control` yazmalı |
+| CACHE_LOCK | ADR 0004 ön ek disiplini var; adaptör breakpoint'i assistant/tool_result bloklarına da yazıyor | **Kanıtla** — telde göründüğünü testle kilitle, bayat yorumu düzelt |
 | Code-mode (V8) | yok; tek eklenti dili Luau kararı | **Alma** — ağır bağımlılık; gereksinim `fs_grep`/`fs_glob` toplu çağrısıyla karşılanabilir |
 | Doğrulanmış makbuz / `/goal` | `OnTurnEnd` + `Block` var, doğrulama koşan yok | **Uyarla** — tur sonunda beyan edilen check komutu koşulmadan `done` kabul edilmesin |
 | Atlas/Dossier fact'leri | `flush_bot_facts` compaction'dan türetiyor, doğrulama kapısı yok | **Uyarla** — fact yalnız doğrulama geçen turdan yazılsın |
@@ -87,7 +87,7 @@ FrontierHarness Arena'da üst sıralara çıkan üç harness'ın (angelX, Nomos,
 
 **P0 — Ölçüm zemini (Andorra'nın "vibes yerine ölçüm" dersi).** Küçük, sabit, yerel bir görev seti (10–15 görev: 1 dosya düzeltme, çoklu dosya refactor, test kırma, stub doldurma) + tur başına geçme/maliyet/tur sayısı kaydı. Bu olmadan aşağıdaki her madde hisle değerlendirilir. Nomos/Arena örneğinden fark: görevler kendi repomuza ait olmalı, dışarıdan kopyalanmamalı.
 
-**P1 — Cache breakpoint'in gerçekten uygulanması.** Kodda zaten eksik olduğu yazılı ([context.rs:579](../crates/kumo-memory/src/context.rs#L579)); araç döngüsünde `cache_control` düşünce maliyet artıyor. En yüksek getirili tek satırlık sınıf: Arena'da cache hit %84–95, bizde ölçülmüyor.
+**P1 — Cache breakpoint'in telde kanıtlanması (düzeltme).** İlk yazımda "kod eksik" demiştim; adaptör incelenince iddia çürüdü: `crates/kumo-provider/src/anthropic/provider.rs` breakpoint'i user/system, assistant (tool yok), assistant (tool var → son blok) ve tool_result için zaten yazıyor (~395/405/428/467). Gerçek iş: (a) her adaptör için telde göründüğünü testle kanıtlamak, (b) bayat doküman yorumunu ([context.rs:575-597](../crates/kumo-memory/src/context.rs#L575)) gerçeğe uydurmak, (c) OpenAI-compat adaptöründe karşılığı varsa (prompt cache key) kullanmak, yoksa dokunmamak. Cache hit oranı Arena'da %84–95; bizde ölçülmediği için **ölçüm** P0'a bağlı.
 
 **P2 — `fs_edit` çıpası.** `fs_read` çıktısında `[path#hash]` + satır numaraları; `fs_edit`'te opsiyonel `expect_hash`. Fayda sırası: (1) bayat düzenleme sessiz yanlış yazmadan çıkar, (2) uzun `old_string` yerine kısa çıpa + aralık → token düşer, (3) teşhis mesajı zaten güçlü, aynı üslupla "stale anchor, current #abcd1234" eklenir. Dikkat: hash için yeni bağımlılık (`blake3`/`sha2`) gerekir — **bağımlılık kuralı gereği onay ister**; alternatif `std` `DefaultHasher` (SipHash) oturum içi kararlılık için yeterli, sürümler arası kararlılık garantisi yok.
 
