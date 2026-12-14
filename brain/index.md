@@ -70,7 +70,8 @@ Toplam 105 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En 
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 217 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 218 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-15** — [2026-12-15 — Computer Use hız paketi: ölçüm, chunk, tek yürüyüş, gölge karar katmanı](log/2026-12-15-computer-use-hiz-paketi.md)
 - **2026-12-14** — [2026-12-14 — Computer Use: decision model araştırması (kod değişikliği yok)](log/2026-12-14-computer-use-decision-model-arastirmasi.md)
 - **2026-12-14** — [Kilo CLI güncelleme düzeltmesi (2026-12-14)](log/2026-12-14-kilo-cli-guncelleme-duzeltme.md)
 - **2026-12-14** — [2026-12-14 — Konuşma temizleme: harici (ACP) oturumu da sıfırlanıyor](log/2026-12-14-konusma-silme-acp-oturum.md)
@@ -85,7 +86,6 @@ Toplam 217 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-13** — [Subagent doğrulaması yalnız `cargo check` — ağır kapı tek zincire taşındı](log/2026-12-13-subagent-check-only-kapisi.md)
 - **2026-12-13** — [2026-12-13 — Overlay görünmezliği + DPI tıklama düzeltmesi (canlı doğrulamalı)](log/2026-12-13-overlay-gorunmezlik-dpi-duzeltme.md)
 - **2026-12-13** — [Kapı ajanı: ağır doğrulama ana ajanın çağırdığı ayrı ajan; ana ajan büyük görevde yalnız …](log/2026-12-13-kapi-ajani-ve-ana-ajan-orkestrasyon.md)
-- **2026-12-13** — [2026-12-13 — Harness Entegrasyonu Uygulaması (7 paket, paralel)](log/2026-12-13-harness-entegrasyon-uygulamasi.md)
 <!-- END GENERATED:log -->
 
 ---

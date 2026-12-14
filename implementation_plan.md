@@ -43,12 +43,12 @@ Bugün her küçük adımda ana model düşünüyor: 8-13 saniye. İstediğimiz 
 - Ayar: bot başına opt-in + eşik; varsayılan **kapalı** (ekran metni üçüncü tarafa gidiyor).
 - Dosyalar: `crates/kumo-agent/src/computer_gate.rs`, `crates/kumo-store` (ayar), `kumo-proto` (ayar DTO — frozen sözleşme kuralı), `apps/kumo-rune` (ayar yüzeyi; frontend 3 skill önce).
 
-### P3 — Dexter deneyi (koşullu, ayrı iş paketi)
+### P3 — Dexter deneyi (**isteğe bağlı**, ayrı iş paketi — onay verilmedi, uygulanmadı)
 
 Dexter'ı Windows'ta koşturmak (kendi istemcimiz; resmî istemci Mac-only), bizim 14 görevlik sette ölçmek: adım gecikmesi (147-157 ms / 474-491 ms / GPU VRAM 2,6 GB), başarı, yazma gerektiren görevlerdeki boşluk.
 - **Kritik tasarım değişikliği:** onay artık tıklama başına değil **talimat başına** olur; durma güvenilmez olduğu için dışarıdan bitiş kontrolü zorunlu.
 - Karar: ölçüm → "fare işini Dexter, klavyeyi cua-driver, planı ana model" iş bölümü benimsenir mi.
-- Yeni bağımlılık sayılır (Python sunucu + model ağırlığı 4,43 GB) → **ayrıca sorulur**.
+- Yeni bağımlılık sayılır (Python sunucu + model ağırlığı 4,43 GB) → **ayrıca sorulur**. Bu planın kapsamında **kod yazılmadı**.
 
 ## 3. Sıralama ve gerekçe
 
@@ -58,8 +58,9 @@ Dexter'ı Windows'ta koşturmak (kendi istemcimiz; resmî istemci Mac-only), biz
 | 2 | P0-B chunk + tek yürüyüş | UFO2 −%51,5 adım | orta (bayat öngörü → predicate keser) |
 | 3 | P1 tur kalemi | cache 0,1×, 14× decode sınıfı | düşük |
 | 4 | P2-A gölge → P2-B canlı | StepWise: maliyet −%61 (para ekseni) | **yüksek: sessiz yanlış tıklama** |
-| 5 | P3 Dexter | HardBench 2,2× süre (kendi koşusu) | yüksek (onay modeli değişir) |
-| 6 | Replay (koşullu) | PreAct 8,5-13× | tekrar sıklığı bilinmiyor |
+| 5 | P3 Dexter (isteğe bağlı) | HardBench 2,2× süre (kendi koşusu) | yüksek (onay modeli değişir) |
+
+**Kullanıcı kararı (2026-12-15):** 7. adım (**tekrarlı görev hafızası / replay**) plandan **çıkarıldı**; Dexter **isteğe bağlı** tutuldu. Onaylanan kapsam: P0-A, P0-B, P1 (ölçüme göre), P2-A/P2-B.
 
 ## 4. Sınırlar
 
