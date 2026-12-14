@@ -52,7 +52,8 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. **Oturum başında tam m
 
 <!-- BEGIN GENERATED:research -->
 - [research/README.md](research/README.md) — araştırma standardı ve kök docs/ köprüsü; tam harita ve docs listesi orada.
-Toplam 99 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+Toplam 100 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+- [Gemini Decision 1 + KumoBot computer use uygunluğu (2026-12-14 ek not)](research/2026-12-14-gemini-decision-1-uygunluk.md)
 - [Computer use'a decision model (eylem kararı veren küçük/hızlı model veya karar …](research/2026-12-14-computer-use-decision-model-dis.md)
 - [Computer-Use Maliyet Haritası (2026-12-14, kod kanıtlı)](research/2026-12-14-computer-use-decision-model-repo.md)
 - [Ayarlar Paneli — Sağlayıcı Gömme + Panel Cilasası Planı (ONAYLANDI)](research/2026-12-14-ayarlar-paneli-plan.md)
@@ -62,7 +63,6 @@ Toplam 99 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 - [Sağ panel — mevcut durum envanteri (2026-12-14)](research/2026-12-14-sag-panel-mevcut-durum.md)
 - [MCP klon süreçleri: tembel başlatma + boşta uyutma (idle eviction) - test kalıp…](research/2026-12-14-mcp-klon-test-ve-ornekler.md)
 - [MCP Klon Yaşam Döngüsü Haritası — tembel başlatma + boşta uyutma araştırması](research/2026-12-14-mcp-klon-yasam-dongusu.md)
-- [Computer Use Master Planı](research/2026-12-12-computer-use-master-plan.md)
 <!-- END GENERATED:research -->
 
 ---

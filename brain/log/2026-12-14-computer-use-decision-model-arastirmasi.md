@@ -21,3 +21,11 @@ Yöntem (§10 akışı): paralel iki araştırma — repo içi maliyet keşfi + 
 - **P2:** UIA'sız kontroller için görsel grounder fallback'i (başarı kolu).
 
 Kod değişikliği yok; canlı ölçüm koşulmadı. Açık: bench şemasına `model_ms_total` / `full_tree_reads` / batch oranı / onay süresi alanları eklenmeli.
+
+## Ek (aynı gün, sahip geri bildirimiyle): Gemini Decision 1 + DB ölçümü
+
+Bak: [research/2026-12-14-gemini-decision-1-uygunluk.md](../research/2026-12-14-gemini-decision-1-uygunluk.md)
+
+- DB (salt-okunur, sırlar hariç): bugünkü tur 175,4 sn; tipik görev ~100-180 sn. Audit aralıkları: ~1,7-3 sn taban + sık 8-13 sn model turları; 62 auditin tamamı `open/auto_allow` (onay maliyeti sıfır). 62 satır tek `turn_id` altında — harici yolda bağlantı güvenilmez, aralıklar küme olarak okundu. DB'de `gemini-decision-1` kaydı yok.
+- Gemini Decision 1 (birincil doküman): Decisions API tek geçiş, 150-250 ms, çıktı tokenı 0, $0,10/1M girdi, choice 2-255 seçenek + confidence; fonksiyon çağırma/bilgisayar kullanımı yok (yalnız puanlama).
+- Hüküm: sürücü olarak değil **karar katmanı** olarak uygun (native yol, chunk içi rutin adımlar, confidence gate, sert sınıf/onay hariç, opt-in). Harici ACP yolunda uygulanamaz. Önce yan etkisiz prototip ölçümü (öneri↔gerçek isabeti) önerildi; plan onayı kullanıcıda.
