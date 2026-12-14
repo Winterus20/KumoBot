@@ -87,8 +87,16 @@ impl AppState {
         let Some(profile) = self.selected_bot_profile().cloned() else {
             if self.bot_edit.bot_id.is_some() {
                 let advanced_open = self.bot_edit.advanced_open;
+                let provider_open = self.bot_edit.provider_open;
+                let computer_open = self.bot_edit.computer_open;
+                let gorunum_open = self.bot_edit.gorunum_open;
+                let plugins_open = self.bot_edit.plugins_open;
                 self.bot_edit = BotEditState::default();
                 self.bot_edit.advanced_open = advanced_open;
+                self.bot_edit.provider_open = provider_open;
+                self.bot_edit.computer_open = computer_open;
+                self.bot_edit.gorunum_open = gorunum_open;
+                self.bot_edit.plugins_open = plugins_open;
             }
             return;
         };
@@ -154,6 +162,10 @@ impl AppState {
             acp_isolated_profile: cfg.acp_isolated_profile,
             working_dir: cfg.working_dir.clone().unwrap_or_default(),
             advanced_open: old.advanced_open,
+            provider_open: old.provider_open,
+            computer_open: old.computer_open,
+            gorunum_open: old.gorunum_open,
+            plugins_open: old.plugins_open,
             focused_field: focused.clone(),
             field_errors: if same_bot {
                 old.field_errors.clone()

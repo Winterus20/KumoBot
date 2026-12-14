@@ -1,7 +1,9 @@
-//! "Bilgisayar" card of the right panel's İş tab (Faz C §4/§5/§7): the
-//! connection block, the selected bot's real computer settings, and —
-//! only when a session snapshot exists — the session, driver, control
-//! and frame rows. The frame area is absent, not empty, without a live
+//! "Bilgisayar" flat section of the right panel's İş tab (Faz C
+//! §4/§5/§7): the connection block and — only when a session snapshot
+//! exists — the session, driver, control and frame rows. The stored
+//! settings (mod / permission level / browser profile) are NOT echoed
+//! here: they are editable in the Bot tab and their summary rides on
+//! that expander's header. The frame area is absent, not empty, without a live
 //! session: no preview placeholder, no live dot. Every visible word
 //! comes from `computer_labels` (the one dictionary); every button
 //! calls a real `state/computer.rs` action. The card is status only:
@@ -31,12 +33,13 @@ pub(crate) struct ConnectionFacts<'a> {
 
 /// Frame-area height for a panel of `panel_w` points showing a
 /// `src_w`×`src_h` capture: the width the picture actually gets is the
-/// panel minus its chrome (panel padding 14 pt ×2 + card padding
-/// 12 pt ×2), and the height follows the capture's own aspect so the
-/// area hugs the screen instead of a magic constant. Clamped so a
-/// portrait capture or a narrow drawer cannot grow a giant box.
+/// panel minus its chrome (panel padding 14 pt ×2 — the section itself
+/// is flat and carries no padding of its own), and the height follows
+/// the capture's own aspect so the area hugs the screen instead of a
+/// magic constant. Clamped so a portrait capture or a narrow drawer
+/// cannot grow a giant box.
 pub(crate) fn frame_height_for_panel(panel_w: f32, src_w: u32, src_h: u32) -> f32 {
-    let inner_w = (panel_w - 52.0).max(120.0);
+    let inner_w = (panel_w - 28.0).max(120.0);
     let aspect = if src_w > 0 && src_h > 0 {
         src_h as f32 / src_w as f32
     } else {
@@ -115,9 +118,10 @@ fn kv(label: &str, value: String, theme: &UiTheme) -> El {
     kv_inner(None, label, value, theme)
 }
 
-/// The Bilgisayar card. `profile` is the selected bot's stored profile
-/// (`None` when no bot is selected, which keeps the card at the
-/// connection rows); `session` is the latest proto snapshot when one
+/// The Bilgisayar section. `profile` is the selected bot's stored
+/// profile (`None` when no bot is selected, which keeps the section at
+/// the connection rows; only its mode is read, never echoed as a row);
+/// `session` is the latest proto snapshot when one
 /// has landed — while it is `None` the card draws neither the session
 /// row nor a frame line. `frame_state`/`frame_image` come from the
 /// poll layer (server ages only); they are drawn only while the
@@ -150,40 +154,22 @@ pub(crate) fn computer_card(
     loading: bool,
     driver_reason: Option<&str>,
 ) -> El {
+    // Flat section, no card shell: the panel owns the rhythm (section
+    // header above, hairline between sections), the rows just stack.
+    // The heading lives in right_panel.rs alone — this file draws no
+    // title of its own.
     let mut card = col()
         .key("panel-computer")
         .w_full()
-        .padding(12.0)
         .gap(8.0)
-        .radius(radius::CARD)
-        .fill(theme.raised)
-        .border(1.0, theme.separator)
         .child(kv("Durum", facts.status.to_string(), theme))
         .child(kv("Son senkron", facts.last_sync.to_string(), theme))
         .child(kv("Daemon", facts.daemon.to_string(), theme));
+    // The profile is still read (its mode gates the driver row and the
+    // session-missing note below), but its settings are not echoed as
+    // rows: Mod / İzin seviyesi / Profil live in the Bot tab, with the
+    // security summary on that expander's header.
     let profile_mode = profile.map(|p| p.computer.mode);
-    if let Some(profile) = profile {
-        let cfg = &profile.computer;
-        card = card.child(kv(
-            "Mod",
-            computer_labels::mode_label(cfg.mode).to_string(),
-            theme,
-        ));
-        if cfg.mode != ComputerMode::Off {
-            card = card.child(kv(
-                "İzin seviyesi",
-                computer_labels::permission_label(cfg.permission_level).to_string(),
-                theme,
-            ));
-            if cfg.mode == ComputerMode::Browser {
-                card = card.child(kv(
-                    "Profil",
-                    computer_labels::profile_label(cfg.browser_profile).to_string(),
-                    theme,
-                ));
-            }
-        }
-    }
     // Mode on but no snapshot yet: say so instead of drawing nothing
     // (the error line below stays visible outside the session block).
     if session.is_none() && profile_mode.is_some_and(|m| m != ComputerMode::Off) {
