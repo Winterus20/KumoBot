@@ -52,17 +52,17 @@ Bu dosya tüm `brain/` belleğinin hızlı rotasıdır. **Oturum başında tam m
 
 <!-- BEGIN GENERATED:research -->
 - [research/README.md](research/README.md) — araştırma standardı ve kök docs/ köprüsü; tam harita ve docs listesi orada.
-Toplam 92 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
-- [MCP klon süreçleri: tembel başlatma + boşta uyutma (idle eviction) - test kalıp…](research/2026-12-14-mcp-klon-test-ve-ornekler.md)
-- [MCP Klon Yaşam Döngüsü Haritası — tembel başlatma + boşta uyutma araştırması](research/2026-12-14-mcp-klon-yasam-dongusu.md)
-- [Computer Use Master Planı](research/2026-12-12-computer-use-master-plan.md)
-- [Harness Entegrasyon Planı](research/2026-12-13-harness-entegrasyon-plani.md)
-- [Harness Entegrasyon Araştırması](research/2026-12-13-harness-entegrasyon-arastirmasi.md)
-- [Faz D Spike Koşu Kitabı — S-D1..S-D4 (Admin Oturumu)](research/2026-12-13-faz-d-spike-runbook.md)
-- [Computer Use Rakip Fark Analizi (2026-12-13)](research/2026-12-13-computer-use-rakip-fark-analizi.md)
-- [Computer Use — Tek Plan (2026-12-13 Karar Toplamı)](research/2026-12-13-computer-use-plan.md)
-- [Computer Use Planı Değerlendirmesi (2026-12-13)](research/2026-12-13-computer-use-plan-degerlendirme.md)
-- [Computer Use Kod Çalıştırma Güvenliği](research/2026-12-13-computer-use-kod-calistirma-guvenligi.md)
+Toplam 90 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En yeni 10 kayıt:
+- [Prompt Cache'ini Kırmadan Modele Kullanım ve Bütçe Göstermek](research/usage-meter-injection.md)
+- [Reason (reason.bot) — Web Arayüzü UI Dili Araştırması](research/ui-2026-12-09/reason.md)
+- [Reason Machine mi, Reason (reason.bot) mi? — UI araştırması](research/ui-2026-12-09/reason-machine.md)
+- [OpenBot UI Dili Araştırması](research/ui-2026-12-09/openbot.md)
+- [Rakozo (Rakazo) ve MausBot — UI Dili Araştırması](research/ui-2026-12-09/rakozo-mausbot.md)
+- [Mockup anti-slop incelemesi: Reason iskeleti ve Slab iskeleti](research/ui-2026-12-09/mockup-review.md)
+- [Liquid Glass araştırması ve KumoBot için "AI slop olmadan cam" kural seti](research/ui-2026-12-09/liquid-glass.md)
+- [Grok ve GrokBot Arayüzleri — UI Dili Araştırması](research/ui-2026-12-09/grokbot.md)
+- [KumoBot Mevcut Web Arayüzü Denetimi — current-ui-audit](research/ui-2026-12-09/current-ui-audit.md)
+- [KumoBot Web Arayüzü Görsel Yenileme — Kodlama Planı](research/ui-2026-12-09/coding-plan.md)
 <!-- END GENERATED:research -->
 
 ---
@@ -70,7 +70,8 @@ Toplam 92 araştırma kaydı; tam liste için glob: brain/research/**/*.md. En y
 ## Log (Oturum Günlükleri)
 
 <!-- BEGIN GENERATED:log -->
-Toplam 211 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+Toplam 212 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kayıt:
+- **2026-12-14** — [2026-12-14 — Konuşma temizleme: harici (ACP) oturumu da sıfırlanıyor](log/2026-12-14-konusma-silme-acp-oturum.md)
 - **2026-12-14** — [2026-12-14 — KumoBot Uygulama İkonu (`E3 — Silk Hammock`) ve Native Rune Entegrasyonu](log/2026-12-14-uygulama-ikonu.md)
 - **2026-12-14** — [2026-12-14 — Computer Use: onay üçlüsü, araç sadeleştirme, hız ve etiket](log/2026-12-14-computer-use-onay-uclu-hiz-etiket.md)
 - **2026-12-13** — [Verifier tetiği kullanıcıya bağlandı + izinli durma noktaları netleşti](log/2026-12-13-verifier-tetigi-kullanici-onayi.md)
@@ -85,7 +86,6 @@ Toplam 211 günlük kaydı; tam liste için glob: brain/log/*.md. En yeni 15 kay
 - **2026-12-13** — [2026-12-13 — Masaüstü overlay genişlemesi: onay kartı, anlatım balonu, girdi kilidi, onay…](log/2026-12-13-desktop-overlay-onay-anlatim-kilit.md)
 - **2026-12-13** — [2026-12-13 — Computer Use Middleware, Görünürlük Koruması ve Onay/Durum Senkronu](log/2026-12-13-computer-use-middleware-ve-senkron.md)
 - **2026-12-13** — [2026-12-13 — Computer Use Wave 3 (Faz C artıkları + Faz D hazırlığı)](log/2026-12-13-computer-use-faz-d-hazirlik.md)
-- **2026-12-13** — [2026-12-13 — Computer Use: Devral tıklaması, girdi kilidi ve pencere odağı](log/2026-12-13-computer-use-devral-kilit-odak.md)
 <!-- END GENERATED:log -->
 
 ---

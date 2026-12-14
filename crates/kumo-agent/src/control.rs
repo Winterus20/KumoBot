@@ -6,14 +6,14 @@ use super::computer_status::{build_computer_status_update, computer_mode_suffix}
 use super::reroute::rail_target_for_bot;
 use super::support::{is_computer_block, is_usage_meter_block};
 use super::usage_meter::{build_usage_meter_update, TurnUsage};
-use super::{AgentConfig, AgentLoop, AgentLoopInner, AgentResult};
+use super::{AgentConfig, AgentError, AgentLoop, AgentLoopInner, AgentResult};
 use chrono::DateTime;
 use kumo_bots::BotManager;
 use kumo_external::ExternalAgentManager;
 use kumo_hooks::PluginManager;
 use kumo_memory::MemoryEngine;
 use kumo_proto::{BotProfile, ComputerMode, EventEnvelope, ProviderConfig, ProviderKind};
-use kumo_provider::{ExternalToolProvider, ModelProvider};
+use kumo_provider::{ExternalToolProvider, ModelProvider, ProviderError};
 use kumo_security::{ApprovalGate, Vault};
 use kumo_store::{Db, QuotaView};
 use std::collections::HashMap;
@@ -454,6 +454,28 @@ impl AgentLoop {
     /// which archives the messages right after flushing.
     pub async fn flush_bot_facts(&self, bot_id: &str) -> AgentResult<u32> {
         Ok(self.inner.memory.flush_bot_facts(bot_id).await?)
+    }
+
+    /// Invalidates `bot_id`'s persistent ACP external session (cached
+    /// process eviction plus stored-row deletion) so the next external turn
+    /// starts a brand-new agent session. Used by chat clear, right after
+    /// the messages are archived. A no-op when no external-agent manager
+    /// is wired.
+    pub async fn invalidate_external_session(&self, bot_id: &str) -> AgentResult<()> {
+        let mgr = self
+            .inner
+            .external_agents
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let Some(mgr) = mgr else {
+            return Ok(());
+        };
+        mgr.invalidate_external_session(bot_id)
+            .await
+            .map_err(|err| {
+                AgentError::Provider(ProviderError::External(err.to_string()))
+            })
     }
 
     pub fn active_turn_count(&self) -> u32 {

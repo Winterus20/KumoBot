@@ -31,7 +31,7 @@ use kumo_mcp::McpManager;
 use kumo_memory::{MemoryConfig, MemoryEngine};
 use kumo_provider::{MockProvider, MockTurn, ProviderInstallManager, ProviderLoginManager};
 use kumo_security::{ApprovalGate, Vault};
-use kumo_store::{Db, NewMemory, NewMessage};
+use kumo_store::{Db, ExternalSessionRecord, NewMemory, NewMessage};
 
 use super::super::ServerLimits;
 
@@ -639,6 +639,56 @@ async fn bot_chat_clear_flushes_archives_resets_and_memory_pin_roundtrip() {
     .unwrap();
     assert_eq!(older.len(), 1);
     assert!(older[0].content_text.contains("page message 0"));
+}
+
+#[tokio::test]
+async fn bot_chat_clear_invalidates_external_session() {
+    let h = setup_state().await;
+
+    let Json(bots) = list_bots(State(h.state.clone())).await.unwrap();
+    let bot_id = bots
+        .iter()
+        .find(|bot| bot.is_primary)
+        .expect("default primary bot")
+        .id
+        .clone();
+
+    // Seed the persistent ACP external session binding for the bot, as a
+    // completed ACP turn would have persisted it.
+    h.state
+        .db
+        .upsert_external_session(&ExternalSessionRecord {
+            bot_id: bot_id.clone(),
+            preset: "opencode".into(),
+            session_id: "ses_to_clear".into(),
+            cwd: h.temp_dir.to_string_lossy().to_string(),
+            model: "opencode/free".into(),
+            effort: None,
+            updated_at: String::new(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        h.state
+            .db
+            .get_external_session(&bot_id)
+            .await
+            .unwrap()
+            .map(|stored| stored.session_id),
+        Some("ses_to_clear".to_string()),
+        "seeded external session must be readable before clear"
+    );
+
+    let Json(cleared) = clear_bot(State(h.state.clone()), Path(bot_id.clone()))
+        .await
+        .unwrap();
+    assert_eq!(cleared.bot_id, bot_id);
+
+    assert_eq!(
+        h.state.db.get_external_session(&bot_id).await.unwrap(),
+        None,
+        "chat clear must invalidate the stored external session"
+    );
 }
 
 #[tokio::test]
