@@ -1295,7 +1295,11 @@ mod tests {
         approver.abort();
     }
 
-    #[tokio::test]
+    // Thread-local tracing subscriber: the audit line is emitted from the
+    // task's polling thread, so the test must keep the future on this thread.
+    // A multi-thread runtime lets a worker emit the line where this
+    // subscriber is not installed, and the capture misses it (observed flake).
+    #[tokio::test(flavor = "current_thread")]
     async fn open_computer_surface_auto_allows_without_gate_row_or_cache() {
         use kumo_proto::{ApprovalDecision, DecideApprovalRequest, EventEnvelope, EventKind};
         use std::sync::{Arc, Mutex};

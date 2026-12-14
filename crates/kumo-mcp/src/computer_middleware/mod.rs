@@ -403,6 +403,16 @@ impl ComputerMiddlewareState {
         self.read_cost
     }
 
+    /// Point-in-time snapshot of the cumulative read cost.
+    ///
+    /// This is the outward-facing accessor the measurement path uses: the
+    /// bench needs `full_tree_reads` / `light_polls` as numbers, not as a
+    /// `tracing::debug!` line an operator has to scrape. It never mutates the
+    /// counters, so reading a snapshot cannot influence a subsequent dispatch.
+    pub fn read_cost_snapshot(&self) -> ReadCostStats {
+        self.read_cost
+    }
+
     /// Read cost of the most recent [`execute_computer_tool`] dispatch.
     pub fn last_read_cost(&self) -> ReadCostStats {
         self.last_read_cost
@@ -1258,9 +1268,10 @@ fn cache_desktop_snapshot(state: &mut ComputerMiddlewareState, result: &Value) {
 /// KumoBot middleware.
 ///
 /// Every dispatch is measured: the read-cost delta (full tree walks vs
-/// light polls) lands in [`ComputerMiddlewareState::last_read_cost`] and one
-/// `tracing::debug!` line, so a turn's read cost is observable without
-/// changing any tool result.
+/// light polls) lands in [`ComputerMiddlewareState::last_read_cost`],
+/// [`ComputerMiddlewareState::read_cost_snapshot`] holds the cumulative
+/// totals, and one `tracing::debug!` line carries both, so a turn's read cost
+/// is observable without changing any tool result.
 pub async fn execute_computer_tool(
     state: &mut ComputerMiddlewareState,
     invoker: &mut dyn RawDriverInvoker,
@@ -1273,10 +1284,13 @@ pub async fn execute_computer_tool(
         dispatch_computer_tool(state, invoker, tool_name, args, strip_injected_elements).await;
     let last = state.read_cost().delta(before);
     state.last_read_cost = last;
+    let cumulative = state.read_cost_snapshot();
     tracing::debug!(
         tool = tool_name,
         full_tree_reads = last.full_tree_reads,
         light_polls = last.light_polls,
+        full_tree_reads_total = cumulative.full_tree_reads,
+        light_polls_total = cumulative.light_polls,
         "computer read cost"
     );
     outcome
@@ -1599,5 +1613,27 @@ mod caption_tests {
         .unwrap();
         assert!(invoker.captions().is_empty());
         assert!(invoker.calls()[0].1.get("caption").is_none());
+    }
+}
+
+#[cfg(test)]
+mod read_cost_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn snapshot_reports_the_cumulative_counters_without_mutating_them() {
+        // The measurement path reads this; it must never influence a later
+        // dispatch, so a read leaves the counters exactly as they were.
+        let mut state = ComputerMiddlewareState::new_for_mock_tests();
+        state.note_full_tree_read();
+        state.note_full_tree_read();
+        state.note_light_poll();
+
+        let snapshot = state.read_cost_snapshot();
+        assert_eq!(snapshot.full_tree_reads, 2, "real counts, not zeros");
+        assert_eq!(snapshot.light_polls, 1);
+        assert_eq!(snapshot.total(), 3);
+        // Reading twice yields the same numbers.
+        assert_eq!(state.read_cost_snapshot(), snapshot);
     }
 }

@@ -12,10 +12,33 @@ use kumo_provider::{ToolCallOutcome, ToolImageBlock};
 use serde_json::json;
 
 impl AgentLoop {
+    /// Dispatches one tool call with no turn goal attached.
+    ///
+    /// Test-only: the production turn loop always has the request at hand and
+    /// calls [`Self::execute_single_tool_with_goal`], while the policy/agent
+    /// test harnesses have no turn text to offer. Keeping that shape here
+    /// means the goal-carrying signature stays the single production entry.
+    #[cfg(test)]
     pub(crate) async fn execute_single_tool(
         &self,
         ctx: &TurnContext,
         tc: &ToolCallDto,
+    ) -> AgentResult<ToolCallOutcome> {
+        self.execute_single_tool_with_goal(ctx, tc, None).await
+    }
+
+    /// Dispatches one tool call, carrying the turn's goal text (`goal`).
+    ///
+    /// `goal` reaches exactly one consumer — the shadow measurement arm of the
+    /// computer gate (`computer_gate::execute_computer_tool_call`) — and never
+    /// becomes a tool argument, an approval field or a persisted message. It
+    /// is `None` whenever the turn loop had no request text to hand down or
+    /// the measurement flag is off.
+    pub(crate) async fn execute_single_tool_with_goal(
+        &self,
+        ctx: &TurnContext,
+        tc: &ToolCallDto,
+        goal: Option<&str>,
     ) -> AgentResult<ToolCallOutcome> {
         // on_before_tool hook
         let before_payload = serde_json::json!({
@@ -501,6 +524,10 @@ impl AgentLoop {
                                                                     ),
                                                             },
                                                             self.inner.config.tool_timeout,
+                                                            // Turn goal, for the shadow
+                                                            // measurement arm only: the
+                                                            // gate never acts on it.
+                                                            goal,
                                                         )
                                                         .await;
                                                     tool_images = outcome.images;

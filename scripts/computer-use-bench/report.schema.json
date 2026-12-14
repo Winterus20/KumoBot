@@ -178,6 +178,22 @@
         "wall_ms_mean",
         "wall_ms_max",
         "tool_calls_total",
+        "model_ms_total",
+        "tool_ms_total",
+        "approval_wait_ms_total",
+        "full_tree_reads_total",
+        "light_polls_total",
+        "batch_calls_total",
+        "batch_expanded_steps_total",
+        "decision_calls_total",
+        "decision_hit_rate",
+        "prefill_ms_total",
+        "decode_ms_total",
+        "model_ms_mean",
+        "tool_ms_mean",
+        "approval_wait_ms_mean",
+        "full_tree_reads_mean",
+        "batch_calls_mean",
         "tokens",
         "errors",
         "by_class"
@@ -196,6 +212,27 @@
         "wall_ms_mean": { "type": ["number", "null"] },
         "wall_ms_max": { "type": ["integer", "null"] },
         "tool_calls_total": { "type": "integer" },
+        "model_ms_total": { "type": ["integer", "null"], "description": "All runs measured, else null: a partial sum would read as a full total." },
+        "tool_ms_total": { "type": ["integer", "null"] },
+        "approval_wait_ms_total": { "type": ["integer", "null"] },
+        "full_tree_reads_total": { "type": ["integer", "null"] },
+        "light_polls_total": { "type": ["integer", "null"] },
+        "batch_calls_total": { "type": ["integer", "null"] },
+        "batch_expanded_steps_total": { "type": ["integer", "null"] },
+        "decision_calls_total": { "type": ["integer", "null"] },
+        "decision_hit_rate": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Weighted by each run's own decision count."
+        },
+        "prefill_ms_total": { "type": ["integer", "null"] },
+        "decode_ms_total": { "type": ["integer", "null"] },
+        "model_ms_mean": { "type": ["number", "null"] },
+        "tool_ms_mean": { "type": ["number", "null"] },
+        "approval_wait_ms_mean": { "type": ["number", "null"] },
+        "full_tree_reads_mean": { "type": ["number", "null"] },
+        "batch_calls_mean": { "type": ["number", "null"] },
         "tokens": { "$ref": "#/$defs/tokenSummary" },
         "errors": { "type": "object", "additionalProperties": { "type": "integer" } },
         "by_class": {
@@ -294,7 +331,19 @@
         "note",
         "manual_verify",
         "checkpoints",
-        "poll_errors"
+        "poll_errors",
+        "model_ms_total",
+        "tool_ms_total",
+        "approval_wait_ms_total",
+        "full_tree_reads",
+        "light_polls",
+        "batch_calls",
+        "batch_expanded_steps",
+        "decision_calls",
+        "decision_hit_rate",
+        "prefill_ms",
+        "decode_ms",
+        "timing_source"
       ],
       "additionalProperties": false,
       "properties": {
@@ -327,7 +376,67 @@
         "note": { "type": ["string", "null"] },
         "manual_verify": { "type": "string" },
         "checkpoints": { "type": "array", "items": { "$ref": "#/$defs/checkpoint" } },
-        "poll_errors": { "type": "integer", "minimum": 0 }
+        "poll_errors": { "type": "integer", "minimum": 0 },
+        "model_ms_total": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Model segment time for this run. Dry run: synthetic. Live: summed gaps between a finished activity and the next model-produced activity, so local context assembly is included and tool work is not."
+        },
+        "tool_ms_total": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Tool chain time, summed over every tool call event. Approval waiting is included here (the gate waits inside the call) and also reported separately."
+        },
+        "approval_wait_ms_total": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Time spent waiting on the approval gate, a subset of tool_ms_total. Zero is a measurement ('nothing was requested'), null means it could not be measured."
+        },
+        "full_tree_reads": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Expensive `get_window_state` walks (kumo-mcp read-cost counter). Null in live runs: the event stream does not carry the middleware counters."
+        },
+        "light_polls": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Cheap `list_windows` polls (kumo-mcp read-cost counter). Null in live runs for the same reason as full_tree_reads."
+        },
+        "batch_calls": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Number of `batch_actions` tool calls: is the cheap multi-step path used at all?"
+        },
+        "batch_expanded_steps": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Actions a batch really executes (sum of per-step `repeat`)."
+        },
+        "decision_calls": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Decisions taken by the optional decision layer. Null until a shadow/live layer reports them."
+        },
+        "decision_hit_rate": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Agreement of the decision layer with the main model's action, 0..1. Null when nothing was decided."
+        },
+        "prefill_ms": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Prefill (prompt ingest) time. Null when the provider reports no such split (no provider does today); a made-up split would be fake precision."
+        },
+        "decode_ms": {
+          "type": ["integer", "null"],
+          "minimum": 0,
+          "description": "Decode (token generation) time. Same null rule as prefill_ms."
+        },
+        "timing_source": {
+          "enum": ["dry_run_synthetic", "live_event_timestamps", "not_measured"],
+          "description": "Who produced the timing block. dry_run_synthetic = every timing number is synthetic (never a capability result); live_event_timestamps = derived from the live event stream's created_at stamps; not_measured = the run ended before any timeline existed."
+        }
       }
     },
     "compare": {
@@ -358,7 +467,22 @@
             "delta_steps_mean",
             "old_wall_ms_mean",
             "new_wall_ms_mean",
-            "delta_wall_ms_mean"
+            "delta_wall_ms_mean",
+            "old_model_ms_mean",
+            "new_model_ms_mean",
+            "delta_model_ms_mean",
+            "old_tool_ms_mean",
+            "new_tool_ms_mean",
+            "delta_tool_ms_mean",
+            "old_approval_wait_ms_mean",
+            "new_approval_wait_ms_mean",
+            "delta_approval_wait_ms_mean",
+            "old_full_tree_reads_mean",
+            "new_full_tree_reads_mean",
+            "delta_full_tree_reads_mean",
+            "old_batch_calls_mean",
+            "new_batch_calls_mean",
+            "delta_batch_calls_mean"
           ],
           "additionalProperties": false,
           "properties": {
@@ -370,7 +494,22 @@
             "delta_steps_mean": { "type": ["number", "null"] },
             "old_wall_ms_mean": { "type": ["number", "null"] },
             "new_wall_ms_mean": { "type": ["number", "null"] },
-            "delta_wall_ms_mean": { "type": ["number", "null"] }
+            "delta_wall_ms_mean": { "type": ["number", "null"] },
+            "old_model_ms_mean": { "type": ["number", "null"] },
+            "new_model_ms_mean": { "type": ["number", "null"] },
+            "delta_model_ms_mean": { "type": ["number", "null"] },
+            "old_tool_ms_mean": { "type": ["number", "null"] },
+            "new_tool_ms_mean": { "type": ["number", "null"] },
+            "delta_tool_ms_mean": { "type": ["number", "null"] },
+            "old_approval_wait_ms_mean": { "type": ["number", "null"] },
+            "new_approval_wait_ms_mean": { "type": ["number", "null"] },
+            "delta_approval_wait_ms_mean": { "type": ["number", "null"] },
+            "old_full_tree_reads_mean": { "type": ["number", "null"] },
+            "new_full_tree_reads_mean": { "type": ["number", "null"] },
+            "delta_full_tree_reads_mean": { "type": ["number", "null"] },
+            "old_batch_calls_mean": { "type": ["number", "null"] },
+            "new_batch_calls_mean": { "type": ["number", "null"] },
+            "delta_batch_calls_mean": { "type": ["number", "null"] }
           }
         },
         "tasks": {
@@ -389,6 +528,21 @@
               "old_wall_ms_mean",
               "new_wall_ms_mean",
               "delta_wall_ms_mean",
+              "old_model_ms_mean",
+              "new_model_ms_mean",
+              "delta_model_ms_mean",
+              "old_tool_ms_mean",
+              "new_tool_ms_mean",
+              "delta_tool_ms_mean",
+              "old_approval_wait_ms_mean",
+              "new_approval_wait_ms_mean",
+              "delta_approval_wait_ms_mean",
+              "old_full_tree_reads_mean",
+              "new_full_tree_reads_mean",
+              "delta_full_tree_reads_mean",
+              "old_batch_calls_mean",
+              "new_batch_calls_mean",
+              "delta_batch_calls_mean",
               "status"
             ],
             "additionalProperties": false,
@@ -404,6 +558,21 @@
               "old_wall_ms_mean": { "type": ["number", "null"] },
               "new_wall_ms_mean": { "type": ["number", "null"] },
               "delta_wall_ms_mean": { "type": ["number", "null"] },
+              "old_model_ms_mean": { "type": ["number", "null"] },
+              "new_model_ms_mean": { "type": ["number", "null"] },
+              "delta_model_ms_mean": { "type": ["number", "null"] },
+              "old_tool_ms_mean": { "type": ["number", "null"] },
+              "new_tool_ms_mean": { "type": ["number", "null"] },
+              "delta_tool_ms_mean": { "type": ["number", "null"] },
+              "old_approval_wait_ms_mean": { "type": ["number", "null"] },
+              "new_approval_wait_ms_mean": { "type": ["number", "null"] },
+              "delta_approval_wait_ms_mean": { "type": ["number", "null"] },
+              "old_full_tree_reads_mean": { "type": ["number", "null"] },
+              "new_full_tree_reads_mean": { "type": ["number", "null"] },
+              "delta_full_tree_reads_mean": { "type": ["number", "null"] },
+              "old_batch_calls_mean": { "type": ["number", "null"] },
+              "new_batch_calls_mean": { "type": ["number", "null"] },
+              "delta_batch_calls_mean": { "type": ["number", "null"] },
               "status": { "enum": ["compared", "baseline-missing"] }
             }
           }

@@ -7,7 +7,23 @@
     task set in scripts/computer-use-tasks.json and records, per run:
 
         success (bool), verdict, steps, turns, tool_calls, wall_ms,
-        tokens, error type, checkpoints
+        tokens, error type, checkpoints, plus the timing split that makes a
+        turn explainable: model_ms_total / tool_ms_total /
+        approval_wait_ms_total (where the wall clock went), full_tree_reads /
+        light_polls (computer read cost), batch_calls / batch_expanded_steps
+        (is `batch_actions` actually used?), decision_calls /
+        decision_hit_rate, prefill_ms / decode_ms.
+
+    Every timing field is `null` when it was not measured; zero is a
+    measurement, null is the absence of one. Each run carries `timing_source`
+    so a synthetic number can never be read as a live one:
+
+        dry_run_synthetic      every timing value was synthesised by -DryRun
+        live_event_timestamps  derived from the live event stream's own
+                               created_at stamps (model/tool/approval split,
+                               batch counters); fields the stream does not
+                               carry stay null
+        not_measured           the run ended before any timeline existed
 
     Two modes:
 
@@ -162,6 +178,116 @@ function Get-StableHash {
         $acc = (($acc * 33) + [int][char]$ch) % 1000003
     }
     return [int]$acc
+}
+
+# ------------------------------------------------- per-run timing aggregation
+#
+# One rule holds the whole timing block together: `null` means "not measured",
+# never zero. Zero is a measurement (for example "no approval was requested,
+# so nothing waited"), which is exactly the distinction the report schema
+# enforces. Sums are all-or-nothing for the same reason: a partial total would
+# read as a full one.
+
+# Reads a field from either a JSON-decoded object (PSCustomObject) or one of
+# this script's own ordered dictionaries. A missing field is `null`, which is
+# how a baseline written before the field existed stays honestly unmeasured
+# instead of being counted as zero.
+function Get-FieldValue {
+    param($Object, [string]$Name)
+    if ($null -eq $Object) { return $null }
+    $dictionary = $Object -as [System.Collections.IDictionary]
+    if ($null -ne $dictionary) {
+        if ($dictionary.Contains($Name)) { return $dictionary[$Name] }
+        return $null
+    }
+    $property = $Object.PSObject.Properties[$Name]
+    if ($null -eq $property) { return $null }
+    return $property.Value
+}
+
+# Sum of a per-run field, or `null` when any run (or the field itself) is
+# unmeasured. Whole numbers only: milliseconds and counters.
+function Get-NullableSum {
+    param([object[]]$Runs, [string]$Name)
+    if ($null -eq $Runs) { return $null }
+    $total = 0.0
+    $counted = 0
+    foreach ($run in $Runs) {
+        $value = Get-FieldValue -Object $run -Name $Name
+        if ($null -eq $value) { return $null }
+        $total = $total + [double]$value
+        $counted++
+    }
+    if ($counted -eq 0) { return $null }
+    return [int][math]::Round($total, 0)
+}
+
+# Mean of a per-run field over the runs that actually measured it. `null` when
+# none did: a task whose runs were all unmeasured has no mean.
+function Get-NullableMean {
+    param([object[]]$Runs, [string]$Name)
+    if ($null -eq $Runs) { return $null }
+    $total = 0.0
+    $counted = 0
+    foreach ($run in $Runs) {
+        $value = Get-FieldValue -Object $run -Name $Name
+        if ($null -eq $value) { continue }
+        $total = $total + [double]$value
+        $counted++
+    }
+    if ($counted -eq 0) { return $null }
+    return [math]::Round($total / $counted, 1)
+}
+
+# Decision hit rate across runs, weighted by each run's own decision count: a
+# run that made two decisions must not weigh as much as one that made forty.
+function Get-WeightedDecisionHitRate {
+    param([object[]]$Runs)
+    if ($null -eq $Runs) { return $null }
+    $weighted = 0.0
+    $weights = 0.0
+    foreach ($run in $Runs) {
+        $calls = Get-FieldValue -Object $run -Name "decision_calls"
+        $rate = Get-FieldValue -Object $run -Name "decision_hit_rate"
+        if ($null -eq $calls -or $null -eq $rate) { continue }
+        $weight = [double]$calls
+        if ($weight -le 0) { continue }
+        $weighted = $weighted + ([double]$rate * $weight)
+        $weights = $weights + $weight
+    }
+    if ($weights -le 0) { return $null }
+    return [math]::Round($weighted / $weights, 3)
+}
+
+# Event `created_at` -> [DateTimeOffset]; `$null` when the stamp is unusable.
+function ConvertTo-EventTime {
+    param($Text)
+    if ([string]::IsNullOrWhiteSpace([string]$Text)) { return $null }
+    try {
+        return [System.DateTimeOffset]::Parse([string]$Text, [System.Globalization.CultureInfo]::InvariantCulture)
+    }
+    catch {
+        return $null
+    }
+}
+
+# Milliseconds between two event timestamps; `$null` when either is unknown.
+# Negative would mean the stamps are out of order, so it clamps to zero.
+function Get-ElapsedMs {
+    param($From, $To)
+    if ($null -eq $From -or $null -eq $To) { return $null }
+    $ms = ($To - $From).TotalMilliseconds
+    if ($ms -lt 0) { return 0 }
+    return [int][math]::Round($ms, 0)
+}
+
+# Short tool name from the qualified form the event stream carries
+# (`mcp__computer-<id>__batch_actions` -> `batch_actions`).
+function Get-ShortToolName {
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return "" }
+    $parts = $Name -split "__"
+    return [string]$parts[$parts.Count - 1]
 }
 
 function Format-AlignedTable {
@@ -457,6 +583,21 @@ function New-RunRecord {
         }
         error = $null
         note = $null
+        # Timing split (see `timing_source`): `null` = not measured. A live run
+        # starts unmeasured and is filled in as the event timeline arrives, so
+        # an early failure can never look like a fast turn.
+        model_ms_total = $null
+        tool_ms_total = $null
+        approval_wait_ms_total = $null
+        full_tree_reads = $null
+        light_polls = $null
+        batch_calls = $null
+        batch_expanded_steps = $null
+        decision_calls = $null
+        decision_hit_rate = $null
+        prefill_ms = $null
+        decode_ms = $null
+        timing_source = "not_measured"
         manual_verify = [string]$Task.verify.criterion
         checkpoints = @()
         poll_errors = 0
@@ -571,6 +712,32 @@ function Invoke-DryRunRecord {
         }
     }
 
+    # Synthetic timing split (labelled `timing_source = dry_run_synthetic`).
+    # Its job is to drive the aggregation and comparison code paths, not to
+    # claim what a real turn costs: the wall clock is divided into a model
+    # share, a tool share and the preparation remainder.
+    $record.model_ms_total = [int][math]::Round($record.wall_ms * 0.62, 0)
+    $record.tool_ms_total = [int][math]::Round($record.wall_ms * 0.30, 0)
+    if ($outcome -eq "tool_error") {
+        # This branch models a rejected approval, and the wait is real time.
+        $record.approval_wait_ms_total = [int](1200 + ($hash % 3800))
+    }
+    else {
+        # No approval was modelled, so nothing waited: a measured zero.
+        $record.approval_wait_ms_total = 0
+    }
+    $record.full_tree_reads = [int](1 + [math]::Floor($record.steps / 2))
+    $record.light_polls = [int]$record.steps
+    $record.batch_calls = [int][math]::Floor($record.steps / 4)
+    $record.batch_expanded_steps = [int]($record.batch_calls * 2 + ($hash % 3))
+    $record.decision_calls = [int][math]::Floor($record.steps / 3)
+    if ($record.decision_calls -gt 0) {
+        $record.decision_hit_rate = [math]::Round(0.55 + (($hash % 30) / 100.0), 3)
+    }
+    # prefill_ms / decode_ms stay null on purpose: no provider reports that
+    # split today, and inventing one would be fake precision.
+    $record.timing_source = "dry_run_synthetic"
+
     return $record
 }
 
@@ -661,6 +828,10 @@ function Invoke-LiveRunRecord {
     }
 
     $turnId = [string]$ack.turn_id
+    # Anchor for the first model gap: the moment the daemon accepted the
+    # prompt. The poll sleep below does not distort it, because both ends of
+    # every gap are the events' own `created_at` stamps.
+    $ackAt = [System.DateTimeOffset]::UtcNow
     $since = [int64]$script:BenchCursor
     $steps = 0
     $calls = 0
@@ -670,6 +841,24 @@ function Invoke-LiveRunRecord {
     $terminal = $null
     $usage = $null
     $cancelSent = $false
+
+    # Timing accumulators (see the `timing_source` block in the header):
+    #   model    -> gap between a finished activity and the next model-produced
+    #               activity, so local context assembly is in it and tool work
+    #               is not;
+    #   tool     -> every tool_call_start -> tool_call_result pair, summed;
+    #   approval -> ApprovalRequested -> ApprovalResolved, which is a SUBSET of
+    #               the tool chain (the gate waits inside the tool call).
+    $modelMs = 0
+    $toolMs = 0
+    $approvalWaitMs = 0
+    $batchCalls = 0
+    $batchExpanded = 0
+    $timingUsable = $true
+    $awaitingModel = $true
+    $modelGapStart = $ackAt
+    $openToolCalls = @{}
+    $openApprovals = @{}
 
     while ($null -eq $terminal) {
         if ($stopwatch.ElapsedMilliseconds -gt [int]$Task.wall_budget_ms) {
@@ -704,15 +893,75 @@ function Invoke-LiveRunRecord {
                     if ([string]$data.turn_id -eq $turnId) {
                         $steps++
                         $calls++
+                        $at = ConvertTo-EventTime -Text $event.created_at
+                        if ($null -eq $at) { $timingUsable = $false }
+                        else {
+                            # Only the first call of a batch closes the model
+                            # gap; the rest of the batch runs after it.
+                            if ($awaitingModel) {
+                                $gap = Get-ElapsedMs -From $modelGapStart -To $at
+                                if ($null -ne $gap) { $modelMs += $gap }
+                                $awaitingModel = $false
+                            }
+                            $openToolCalls[[string]$data.tool_call.id] = $at
+                        }
+                        $shortName = Get-ShortToolName -Name ([string]$data.tool_call.name)
+                        if ($shortName -eq "batch_actions") {
+                            # `batch_expanded_steps` counts what the batch really
+                            # executes: one entry per `repeat`.
+                            $batchCalls++
+                            foreach ($step in @($data.tool_call.arguments.steps)) {
+                                if ($null -eq $step) { continue }
+                                $repeat = Get-FieldValue -Object $step -Name "repeat"
+                                if ($null -eq $repeat) { $batchExpanded += 1 }
+                                else { $batchExpanded += [int]$repeat }
+                            }
+                        }
+                    }
+                }
+                "tool_call_result" {
+                    if ([string]$data.turn_id -eq $turnId) {
+                        $at = ConvertTo-EventTime -Text $event.created_at
+                        if ($null -eq $at) { $timingUsable = $false }
+                        else {
+                            $callId = [string]$data.tool_call_id
+                            if ($openToolCalls.ContainsKey($callId)) {
+                                $gap = Get-ElapsedMs -From $openToolCalls[$callId] -To $at
+                                if ($null -ne $gap) { $toolMs += $gap }
+                                $openToolCalls.Remove($callId)
+                            }
+                            # The next model call starts after the last result.
+                            $modelGapStart = $at
+                            $awaitingModel = $true
+                        }
                     }
                 }
                 "approval_requested" {
                     $approvals++
+                    $at = ConvertTo-EventTime -Text $event.created_at
+                    if ($null -eq $at) { $timingUsable = $false }
+                    else { $openApprovals[[string]$data.approval.id] = $at }
+                }
+                "approval_resolved" {
+                    $id = [string]$data.approval.id
+                    $at = ConvertTo-EventTime -Text $event.created_at
+                    if ($null -ne $at -and $openApprovals.ContainsKey($id)) {
+                        $gap = Get-ElapsedMs -From $openApprovals[$id] -To $at
+                        if ($null -ne $gap) { $approvalWaitMs += $gap }
+                        $openApprovals.Remove($id)
+                    }
                 }
                 "turn_completed" {
                     if ([string]$data.turn_id -eq $turnId) {
                         $turns++
                         if ($null -ne $data.usage) { $usage = $data.usage }
+                        # Final answer segment: the last tool result (or the
+                        # prompt itself) up to the completed turn.
+                        $at = ConvertTo-EventTime -Text $event.created_at
+                        if ($null -ne $at -and $awaitingModel) {
+                            $gap = Get-ElapsedMs -From $modelGapStart -To $at
+                            if ($null -ne $gap) { $modelMs += $gap }
+                        }
                         $terminal = [ordered]@{ type = "completed"; detail = $null }
                     }
                 }
@@ -756,6 +1005,22 @@ function Invoke-LiveRunRecord {
     $record.tool_calls = $calls
     $record.turns = $turns
     $record.poll_errors = $pollErrors
+
+    # A single unparsable stamp invalidates the whole timed split: a partly
+    # timed turn must not be published as a fully timed one. Batch counters
+    # come from the tool arguments, not from stamps, so they survive either way.
+    if ($timingUsable) {
+        $record.model_ms_total = [int][math]::Round($modelMs, 0)
+        $record.tool_ms_total = [int][math]::Round($toolMs, 0)
+        $record.approval_wait_ms_total = [int][math]::Round($approvalWaitMs, 0)
+        $record.timing_source = "live_event_timestamps"
+    }
+    $record.batch_calls = [int]$batchCalls
+    $record.batch_expanded_steps = [int]$batchExpanded
+    # full_tree_reads / light_polls (`kumo-mcp` middleware counters),
+    # decision_* (no decision shadow yet), prefill_ms / decode_ms (no provider
+    # split yet) stay null: the event stream does not carry them, and a
+    # fabricated zero would be indistinguishable from a real measurement.
 
     if ($null -ne $usage) {
         $record.tokens.uncached_input = [int]$usage.uncached_input
@@ -815,6 +1080,24 @@ function Get-BenchSummary {
         wall_ms_mean = $null
         wall_ms_max = $null
         tool_calls_total = 0
+        # Timing block: totals over every run (null when any run is unmeasured,
+        # so a total is never a partial sum) and the means the comparison uses.
+        model_ms_total = $null
+        tool_ms_total = $null
+        approval_wait_ms_total = $null
+        full_tree_reads_total = $null
+        light_polls_total = $null
+        batch_calls_total = $null
+        batch_expanded_steps_total = $null
+        decision_calls_total = $null
+        decision_hit_rate = $null
+        prefill_ms_total = $null
+        decode_ms_total = $null
+        model_ms_mean = $null
+        tool_ms_mean = $null
+        approval_wait_ms_mean = $null
+        full_tree_reads_mean = $null
+        batch_calls_mean = $null
         tokens = [ordered]@{
             uncached_input = 0
             cache_read = 0
@@ -854,6 +1137,26 @@ function Get-BenchSummary {
     $result.wall_ms_mean = [math]::Round(($Runs | Measure-Object -Property wall_ms -Average).Average, 0)
     $result.wall_ms_max = [int](($Runs | Measure-Object -Property wall_ms -Maximum).Maximum)
     $result.tool_calls_total = [int](($Runs | Measure-Object -Property tool_calls -Sum).Sum)
+
+    # Timing totals come from the nullable helpers, never from
+    # Measure-Object: a `$null` treated as zero would silently claim a
+    # measurement that never happened.
+    $result.model_ms_total = Get-NullableSum -Runs $Runs -Name "model_ms_total"
+    $result.tool_ms_total = Get-NullableSum -Runs $Runs -Name "tool_ms_total"
+    $result.approval_wait_ms_total = Get-NullableSum -Runs $Runs -Name "approval_wait_ms_total"
+    $result.full_tree_reads_total = Get-NullableSum -Runs $Runs -Name "full_tree_reads"
+    $result.light_polls_total = Get-NullableSum -Runs $Runs -Name "light_polls"
+    $result.batch_calls_total = Get-NullableSum -Runs $Runs -Name "batch_calls"
+    $result.batch_expanded_steps_total = Get-NullableSum -Runs $Runs -Name "batch_expanded_steps"
+    $result.decision_calls_total = Get-NullableSum -Runs $Runs -Name "decision_calls"
+    $result.decision_hit_rate = Get-WeightedDecisionHitRate -Runs $Runs
+    $result.prefill_ms_total = Get-NullableSum -Runs $Runs -Name "prefill_ms"
+    $result.decode_ms_total = Get-NullableSum -Runs $Runs -Name "decode_ms"
+    $result.model_ms_mean = Get-NullableMean -Runs $Runs -Name "model_ms_total"
+    $result.tool_ms_mean = Get-NullableMean -Runs $Runs -Name "tool_ms_total"
+    $result.approval_wait_ms_mean = Get-NullableMean -Runs $Runs -Name "approval_wait_ms_total"
+    $result.full_tree_reads_mean = Get-NullableMean -Runs $Runs -Name "full_tree_reads"
+    $result.batch_calls_mean = Get-NullableMean -Runs $Runs -Name "batch_calls"
 
     foreach ($run in $Runs) {
         $result.tokens.uncached_input += [int]$run.tokens.uncached_input
@@ -912,6 +1215,14 @@ function Get-TaskStatsMap {
             success_rate = [math]::Round($success / $rows.Count, 3)
             steps_mean = [math]::Round(($rows | Measure-Object -Property steps -Average).Average, 1)
             wall_ms_mean = [math]::Round(($rows | Measure-Object -Property wall_ms -Average).Average, 0)
+            # Nullable means: a baseline written before these fields existed
+            # has no timing numbers, and that stays `null` (unmeasured) instead
+            # of becoming a zero the comparison would treat as a real value.
+            model_ms_mean = Get-NullableMean -Runs $rows -Name "model_ms_total"
+            tool_ms_mean = Get-NullableMean -Runs $rows -Name "tool_ms_total"
+            approval_wait_ms_mean = Get-NullableMean -Runs $rows -Name "approval_wait_ms_total"
+            full_tree_reads_mean = Get-NullableMean -Runs $rows -Name "full_tree_reads"
+            batch_calls_mean = Get-NullableMean -Runs $rows -Name "batch_calls"
         }
     }
     return $map
@@ -940,6 +1251,26 @@ function Import-BaselineReport {
 }
 
 # -------------------------------------------------------- compare + printing
+
+# Timing metrics the comparison tracks beyond pass% / steps / wall. Each entry
+# is the per-task mean key computed by `Get-TaskStatsMap` (and the same key on
+# the summary), plus the rounding its delta needs. JSON gets all of them; the
+# terminal shows the three that explain a turn and one compact summary block.
+$script:CompareTimingMetrics = @(
+    @{ key = "model_ms_mean"; digits = 0 },
+    @{ key = "tool_ms_mean"; digits = 0 },
+    @{ key = "approval_wait_ms_mean"; digits = 0 },
+    @{ key = "full_tree_reads_mean"; digits = 1 },
+    @{ key = "batch_calls_mean"; digits = 1 }
+)
+
+# `new - old`, or `null` when either side is unmeasured: a delta against
+# nothing is not a measurement.
+function Get-Delta {
+    param($Old, $New, [int]$Digits = 0)
+    if ($null -eq $Old -or $null -eq $New) { return $null }
+    return [math]::Round([double]$New - [double]$Old, $Digits)
+}
 
 function Get-CompareBlock {
     param($CurrentSummary, [object[]]$CurrentRuns, $Baseline)
@@ -973,6 +1304,12 @@ function Get-CompareBlock {
             delta_wall_ms_mean = $null
             status = "baseline-missing"
         }
+        foreach ($metric in $script:CompareTimingMetrics) {
+            $key = [string]$metric.key
+            $row["old_" + $key] = $null
+            $row["new_" + $key] = $new[$key]
+            $row["delta_" + $key] = $null
+        }
         if ($null -ne $old) {
             $row.old_success_rate = $old.success_rate
             $row.delta_success_rate = [math]::Round($new.success_rate - $old.success_rate, 3)
@@ -981,6 +1318,14 @@ function Get-CompareBlock {
             $row.old_wall_ms_mean = $old.wall_ms_mean
             $row.delta_wall_ms_mean = [math]::Round($new.wall_ms_mean - $old.wall_ms_mean, 0)
             $row.status = "compared"
+            foreach ($metric in $script:CompareTimingMetrics) {
+                $key = [string]$metric.key
+                $oldValue = $old[$key]
+                if ($null -eq $oldValue) { continue }
+                $row["old_" + $key] = $oldValue
+                $delta = Get-Delta -Old $oldValue -New $row["new_" + $key] -Digits ([int]$metric.digits)
+                if ($null -ne $delta) { $row["delta_" + $key] = $delta }
+            }
         }
         $tasks += $row
     }
@@ -1024,6 +1369,17 @@ function Get-CompareBlock {
     if ($null -ne $baselineSummary.wall_ms_mean -and $null -ne $CurrentSummary.wall_ms_mean) {
         $block.summary.delta_wall_ms_mean =
             [math]::Round($CurrentSummary.wall_ms_mean - $baselineSummary.wall_ms_mean, 0)
+    }
+    # Timing summary deltas. `null` on either side (an older baseline, or a
+    # run whose timeline was not measured) keeps the delta `null` too.
+    foreach ($metric in $script:CompareTimingMetrics) {
+        $key = [string]$metric.key
+        $oldValue = Get-FieldValue -Object $baselineSummary -Name $key
+        $newValue = Get-FieldValue -Object $CurrentSummary -Name $key
+        $block.summary["old_" + $key] = $oldValue
+        $block.summary["new_" + $key] = $newValue
+        $block.summary["delta_" + $key] =
+            (Get-Delta -Old $oldValue -New $newValue -Digits ([int]$metric.digits))
     }
     return $block
 }
@@ -1087,6 +1443,58 @@ function Write-CompareTable {
     ) -Rows $summaryRows -RightAlign @(1, 2, 3, 4, 5, 6, 7, 8, 9)
     foreach ($line in $summaryTable) { Write-Host $line }
     Write-Host ("   d-* = new - baseline; negative steps/wall is an improvement, positive pass% is too.") -ForegroundColor DarkGray
+
+    # Per-task timing deltas print only when the baseline actually carried
+    # them: a table of nothing but "-" would look like a measurement.
+    $timingRows = @()
+    $timingSeen = $false
+    foreach ($task in $Block.tasks) {
+        $oldModel = Get-FieldValue -Object $task -Name "old_model_ms_mean"
+        $oldTool = Get-FieldValue -Object $task -Name "old_tool_ms_mean"
+        $oldReads = Get-FieldValue -Object $task -Name "old_full_tree_reads_mean"
+        if ($null -ne $oldModel -or $null -ne $oldTool -or $null -ne $oldReads) { $timingSeen = $true }
+        $timingRows += , @(
+            $task.task_id,
+            $task.class,
+            $(if ($null -eq $oldModel) { "-" } else { Format-Invariant $oldModel "F0" }),
+            $(if ($null -eq $task.new_model_ms_mean) { "-" } else { Format-Invariant $task.new_model_ms_mean "F0" }),
+            $(if ($null -eq $task.delta_model_ms_mean) { "-" } else { Format-Signed $task.delta_model_ms_mean "F0" }),
+            $(if ($null -eq $oldTool) { "-" } else { Format-Invariant $oldTool "F0" }),
+            $(if ($null -eq $task.new_tool_ms_mean) { "-" } else { Format-Invariant $task.new_tool_ms_mean "F0" }),
+            $(if ($null -eq $task.delta_tool_ms_mean) { "-" } else { Format-Signed $task.delta_tool_ms_mean "F0" }),
+            $(if ($null -eq $oldReads) { "-" } else { Format-Invariant $oldReads "F1" }),
+            $(if ($null -eq $task.new_full_tree_reads_mean) { "-" } else { Format-Invariant $task.new_full_tree_reads_mean "F1" }),
+            $(if ($null -eq $task.delta_full_tree_reads_mean) { "-" } else { Format-Signed $task.delta_full_tree_reads_mean "F1" })
+        )
+    }
+    Write-Host ""
+    if ($timingSeen) {
+        Write-Host "   timing per task (mean per run):"
+        foreach ($line in (Format-AlignedTable -Headers @(
+                    "task", "class", "old model ms", "new model ms", "d-model ms",
+                    "old tool ms", "new tool ms", "d-tool ms", "old reads", "new reads", "d-reads"
+                ) -Rows $timingRows -RightAlign @(2, 3, 4, 5, 6, 7, 8, 9, 10))) {
+            Write-Host ("   " + $line)
+        }
+    }
+    else {
+        Write-Host "   timing: the baseline carried no timing fields (unmeasured, not zero)." -ForegroundColor DarkGray
+    }
+
+    # Every tracked timing metric, including the two the task table leaves out
+    # (approval waiting and batch usage), as baseline -> now.
+    Write-Host "   timing overall (mean per run, baseline -> now):"
+    foreach ($metric in $script:CompareTimingMetrics) {
+        $key = [string]$metric.key
+        $oldValue = Get-FieldValue -Object $Block.summary -Name ("old_" + $key)
+        $newValue = Get-FieldValue -Object $Block.summary -Name ("new_" + $key)
+        $delta = Get-FieldValue -Object $Block.summary -Name ("delta_" + $key)
+        $line = "     " + $key.PadRight(24) +
+            (Format-Invariant $oldValue "F1").PadLeft(10) + " -> " +
+            (Format-Invariant $newValue "F1").PadLeft(10) + "   (" +
+            (Format-Signed $delta "F1").PadLeft(9) + ")"
+        Write-Host $line
+    }
 }
 
 function Write-RunsTable {
@@ -1109,6 +1517,11 @@ function Write-RunsTable {
             [string]$run.turns,
             [string]$run.tool_calls,
             (Format-Invariant ($run.wall_ms / 1000) "F1"),
+            # Timing split: "-" for a value this run never measured.
+            $(if ($null -eq $run.model_ms_total) { "-" } else { Format-Invariant ($run.model_ms_total / 1000) "F1" }),
+            $(if ($null -eq $run.tool_ms_total) { "-" } else { Format-Invariant ($run.tool_ms_total / 1000) "F1" }),
+            $(if ($null -eq $run.full_tree_reads) { "-" } else { [string]$run.full_tree_reads }),
+            $(if ($null -eq $run.batch_calls) { "-" } else { [string]$run.batch_calls }),
             [string]([int]$run.tokens.uncached_input + [int]$run.tokens.output),
             $verdictText,
             $errorText
@@ -1116,8 +1529,9 @@ function Write-RunsTable {
     }
 
     $table = Format-AlignedTable -Headers @(
-        "#", "task", "class", "steps", "turns", "calls", "wall s", "tokens", "result", "error"
-    ) -Rows $rows -RightAlign @(0, 3, 4, 5, 6, 7)
+        "#", "task", "class", "steps", "turns", "calls", "wall s", "model s", "tool s",
+        "reads", "batch", "tokens", "result", "error"
+    ) -Rows $rows -RightAlign @(0, 3, 4, 5, 6, 7, 8, 9, 10, 11)
     foreach ($line in $table) { Write-Host $line }
 }
 
@@ -1136,6 +1550,19 @@ function Write-SummaryTables {
     Write-Host ("   tokens: input=" + $Summary.tokens.uncached_input + " cache_read=" + $Summary.tokens.cache_read +
         " cache_write=" + $Summary.tokens.cache_write + " output=" + $Summary.tokens.output +
         " estimated_runs=" + $Summary.tokens.estimated_runs)
+    # Where the wall clock went, plus the two counters that say whether the
+    # cheap paths are used at all. "-" means not measured, never zero.
+    Write-Host ("   timing: model=" + (Format-Invariant $Summary.model_ms_total "F0") +
+        "ms tool=" + (Format-Invariant $Summary.tool_ms_total "F0") +
+        "ms approval=" + (Format-Invariant $Summary.approval_wait_ms_total "F0") +
+        "ms reads=" + (Format-Invariant $Summary.full_tree_reads_total "F0") +
+        " polls=" + (Format-Invariant $Summary.light_polls_total "F0") +
+        " batch=" + (Format-Invariant $Summary.batch_calls_total "F0") + "/" +
+        (Format-Invariant $Summary.batch_expanded_steps_total "F0") +
+        " (calls/steps) decisions=" + (Format-Invariant $Summary.decision_calls_total "F0") +
+        " hit=" + (Format-Invariant $Summary.decision_hit_rate "F3") +
+        " prefill=" + (Format-Invariant $Summary.prefill_ms_total "F0") +
+        " decode=" + (Format-Invariant $Summary.decode_ms_total "F0"))
 
     if ($Summary.errors.Count -gt 0) {
         $errorRows = @()

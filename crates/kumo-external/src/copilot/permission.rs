@@ -727,7 +727,9 @@ mod tests {
         assert_eq!(stored[0].kind, ApprovalKind::ComputerAction);
     }
 
-    #[tokio::test]
+    // Same thread-local subscriber constraint as the ACP sibling: keep the
+    // future on this thread so the audit capture is deterministic.
+    #[tokio::test(flavor = "current_thread")]
     async fn open_computer_surface_auto_allows_without_gate_row_and_audits() {
         let db = kumo_store::Db::open_in_memory().unwrap();
         let (event_tx, mut event_rx) = broadcast::channel::<EventEnvelope>(32);
